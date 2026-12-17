@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -430,10 +431,12 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     // UI still owns native descriptor sets and their shared pipeline layout.
     INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc,
                                                                   VkShaderModule vertex, VkShaderModule fragment,
-                                                                  VkPipelineLayout layout, VkPipeline &pipeline) const;
+                                                                  VkPipelineLayout layout, VkPipeline &pipeline,
+                                                                  const std::vector<char> *earlyZFragmentSpirv = nullptr) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API NativeGraphicsPipelinePreparation
     PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
-                                  VkPipelineLayout layout, std::shared_ptr<const void> program);
+                                  VkPipelineLayout layout, std::shared_ptr<const void> program,
+                                  std::vector<char> earlyZFragmentSpirv = {});
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc) override;
@@ -462,6 +465,8 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     }
     size_t CollectResourceRetirements(rhi::SubmissionSerial completedSerial) noexcept
     {
+        if (!m_pipelinePreparations.empty())
+            CollectPipelinePreparations();
         return m_resourceRetirementQueue.Collect(completedSerial);
     }
     [[nodiscard]] GpuRetirementQueue::Stats GetResourceRetirementStats() const noexcept
@@ -512,6 +517,14 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     INFERNUX_VULKAN_BACKEND_API void PrepareRasterPass(const rhi::RasterPassDescription &description,
                                                        VulkanRasterPass &result) const;
     INFERNUX_VULKAN_BACKEND_API void CheckpointPipelineCache();
+    INFERNUX_VULKAN_BACKEND_API void FlushPipelineCache() noexcept override;
+    [[nodiscard]] const std::string &PipelineCachePath() const noexcept { return m_pipelineCachePath; }
+    [[nodiscard]] bool IsPipelineCachePersisted() const noexcept
+    {
+        return m_pipelineCacheRevision.load(std::memory_order_relaxed) ==
+               m_persistedPipelineCacheRevision.load(std::memory_order_relaxed);
+    }
+    INFERNUX_VULKAN_BACKEND_API void MergePipelineCache(const std::string &sourcePath);
     struct CommandEncoderContext
     {
         VulkanRhiDevice *device = nullptr;
@@ -561,7 +574,20 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
         // Allocated once from real concurrent creation info; aliases share it.
         // Null means exclusive or unknown raw metadata, never a guessed family set.
         std::shared_ptr<const std::vector<uint32_t>> concurrentFamilies;
+        VkDeviceSize pooledReadbackBytes = 0;
     };
+
+    struct PooledReadbackBuffer
+    {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        void *mappedData = nullptr;
+        VkDeviceSize byteSize = 0;
+        bool concurrentQueueSharing = false;
+        std::shared_ptr<const std::vector<uint32_t>> concurrentFamilies;
+    };
+    void RecyclePrivateReadbackBuffer(PooledReadbackBuffer entry) noexcept;
+    void ClearPrivateReadbackPool() noexcept;
 
     struct TexturePayload
     {
@@ -692,6 +718,10 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     void DestroyOwnedResources() noexcept;
     [[nodiscard]] bool SupportsPipelineLayout(uint32_t bindingLayoutCount, uint32_t pushConstantBytes,
                                               const char *pipelineKind) const;
+    struct NativePipelineResult;
+    std::vector<std::shared_ptr<NativePipelineResult>> m_pipelinePreparations;
+    INFERNUX_VULKAN_BACKEND_API void CollectPipelinePreparations() noexcept;
+    void DrainPipelinePreparations() noexcept;
     struct NativeComputePipeline;
     struct NativeGraphicsPipeline;
     [[nodiscard]] std::unique_ptr<NativeGraphicsPipeline>
@@ -766,6 +796,7 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     rhi::DeviceId m_deviceId = rhi::InvalidDeviceId;
     VkDevice m_device = VK_NULL_HANDLE;
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
+    mutable std::shared_mutex m_pipelineCacheAccess;
     std::string m_pipelineCachePath;
     JobHandle m_pipelineCacheCheckpoint;
     mutable std::atomic_uint64_t m_pipelineCacheRevision{0};
@@ -779,6 +810,8 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     bool ReclaimStaging(const VkPhysicalDeviceMemoryProperties &memory, HeapBytes needed, VkDeviceSize localNeeded);
     std::map<std::pair<VkDeviceSize, StagingAccess>, std::vector<std::shared_ptr<VkBufferHandle>>> m_stagingPool;
     StagingPoolStatistics m_stagingStats;
+    std::map<std::pair<VkDeviceSize, uint32_t>, std::vector<PooledReadbackBuffer>> m_privateReadbackPool;
+    VkDeviceSize m_privateReadbackPoolBytes = 0;
     VkDeviceSize m_managedOtherHeapLimit = 0;
     VkDeviceSize m_deviceLocalAllocationPressure = 0;
     rhi::ManagedDeviceLocalPressure m_managedDeviceLocalPressure;

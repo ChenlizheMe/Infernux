@@ -12,6 +12,7 @@ from infernux.components.component_identity import bind_asset_script_guid
 from infernux.components.missing_script import MissingScript
 from infernux.core.asset_ref import MaterialRef
 from infernux.engine.play_mode import PlayModeState, PlayModeEvent, PlayModeManager
+from tests.python.test_play_enter_recovery import authoring_project
 
 
 class _FakeRuntimeGameObject:
@@ -318,13 +319,14 @@ class TestPlayModeManager:
         assert mgr.step_sequence == 0
         assert scene_manager.admissions == []
 
-    def test_stop_remembers_the_scene_without_restoring_its_editor_camera(self, tmp_path):
-        from infernux.engine.scene_manager import SceneFileManager
-
-        authored = str(tmp_path / "racetrack.scene")
-        runtime = str(tmp_path / "results.scene")
-        manager = SceneFileManager()
-        manager._current_scene_path = runtime
+    def test_stop_remembers_the_scene_without_restoring_its_editor_camera(self, authoring_project):
+        scene = authoring_project.scene
+        manager = authoring_project.files
+        manager._replace_scene_document(kind="scene", resource_path=str(authoring_project.path),
+                                        title=scene.name, dirty=False)
+        assert manager.activate_loaded_scene(scene)
+        authored = manager.current_scene_path
+        assert authored
         restored_cameras = []
         remembered_paths = []
         scene_changed = []
@@ -332,18 +334,15 @@ class TestPlayModeManager:
         manager._remember_last_scene = remembered_paths.append
         manager._on_scene_changed = lambda: scene_changed.append(True)
 
-        mgr = PlayModeManager()
-        mgr._scene_path_backup = authored
-        mgr._scene_document_id_backup = manager.document_id
+        mgr = authoring_project.manager
         from infernux.engine.interaction import DocumentRegistry
 
         document = DocumentRegistry.instance().require(manager.document_id)
         DocumentRegistry.instance().mark_changed(document.document_id)
-        mgr._scene_revision_backup = document.revision
-        mgr._scene_saved_revision_backup = document.saved_revision
-        mgr._scene_document_state_backup = document.state
+        mgr._save_scene_state()
+        manager._current_scene_path = str(authoring_project.path.with_name("Results.scene"))
         DocumentRegistry.instance().restore_saved_revision(document.document_id)
-        mgr._restore_scene_file_path()
+        mgr._restore_scene_documents_after_play({scene.world_id: scene})
 
         assert manager.current_scene_path == authored
         assert manager.is_dirty is True
@@ -351,7 +350,7 @@ class TestPlayModeManager:
         assert remembered_paths == [authored]
         assert scene_changed == [True]
 
-    def test_restore_unsaved_scene_preserves_document_identity_and_revision(self):
+    def test_restore_unsaved_scene_preserves_document_identity_and_revision(self, scene):
         from infernux.engine.interaction import DocumentRegistry
         from infernux.engine.scene_manager import SceneFileManager
 
@@ -361,6 +360,8 @@ class TestPlayModeManager:
         DocumentRegistry.instance().mark_changed(document.document_id)
         original_revision = document.revision
         original_saved_revision = document.saved_revision
+        mgr = PlayModeManager()
+        mgr._save_scene_state()
         manager._current_scene_path = "runtime.scene"
         DocumentRegistry.instance().restore_saved_revision(document.document_id)
         scene_changed = []
@@ -368,17 +369,12 @@ class TestPlayModeManager:
         manager._on_scene_changed = lambda: scene_changed.append(True)
         manager._remember_last_scene = remembered_paths.append
 
-        mgr = PlayModeManager()
-        mgr._scene_path_backup = None
-        mgr._scene_document_id_backup = original_document_id
-        mgr._scene_revision_backup = original_revision
-        mgr._scene_saved_revision_backup = original_saved_revision
-        mgr._scene_document_state_backup = document.state
-        mgr._restore_scene_file_path()
+        mgr._restore_scene_documents_after_play({scene.world_id: scene})
 
         assert manager.current_scene_path is None
         assert manager.document_id == original_document_id
         assert manager.is_dirty is True
+        assert (document.revision, document.saved_revision) == (original_revision, original_saved_revision)
         assert scene_changed == [True]
         assert remembered_paths == []
 
@@ -445,8 +441,6 @@ class TestPlayModeManager:
         # Keep its cancellation boundary observable without inventing an Engine.
         cancelled_loads = []
         monkeypatch.setattr(manager, "_cancel_runtime_scene_loads", lambda: cancelled_loads.append(True))
-        manager._rebuild_active_scene = lambda *args, **kwargs: pytest.fail(
-            "Stop must reactivate the retained authored graph")
         notifications = []
         manager._notify_state_change = lambda old, new: notifications.append((old, new))
 
@@ -657,141 +651,3 @@ class TestPlayModeManager:
             assert module_name not in sys.modules
         else:
             assert sys.modules[module_name] is before_module
-
-    def test_prepare_play_scene_propagates_primary_transaction_failure(self, monkeypatch):
-        class _Scene:
-            pass
-
-        class _SceneManager:
-            @staticmethod
-            def get_active_scene():
-                return _Scene()
-
-        mgr = PlayModeManager()
-        mgr._get_scene_manager = lambda: _SceneManager()
-        rebuilds = []
-        mgr._rebuild_active_scene = lambda *args, **kwargs: rebuilds.append((args, kwargs))
-
-        from infernux.engine import component_restore
-
-        def reject(*_args, **_kwargs):
-            raise RuntimeError("component transaction rejected")
-
-        monkeypatch.setattr(
-            component_restore,
-            "replace_scene_python_components_for_play",
-            reject,
-        )
-
-        with pytest.raises(RuntimeError, match="component transaction rejected"):
-            mgr._prepare_active_scene_for_play({"objects": []})
-
-        assert rebuilds == []
-
-    def test_rebuild_scene_failure_preserves_runtime_hidden_ids(self):
-        mgr = PlayModeManager()
-        mgr._runtime_hidden_object_ids = {1, 2, 3}
-
-        assert not mgr._rebuild_active_scene(None, for_play=False)
-        assert mgr._runtime_hidden_object_ids == {1, 2, 3}
-
-    def test_rejected_document_preserves_runtime_hidden_ids(self, monkeypatch):
-        class _RejectingScene:
-            def _commit_document(self, snapshot):
-                return False
-
-        class _FakeSceneManager:
-            def get_active_scene(self):
-                return _RejectingScene()
-
-        mgr = PlayModeManager()
-        mgr._runtime_hidden_object_ids = {77}
-        monkeypatch.setattr(mgr, "_get_scene_manager", lambda: _FakeSceneManager())
-
-        assert not mgr._rebuild_active_scene({"invalid": True}, for_play=False)
-        assert mgr._runtime_hidden_object_ids == {77}
-
-    def test_rebuild_scene_enters_play_after_transaction(self, monkeypatch):
-        class _FakeCommitToken:
-            def __init__(self, scene, previous_document):
-                self._scene = scene
-                self._previous_document = previous_document
-                self.is_active = True
-                self.object_id_remap = {}
-                self.component_id_remap = {}
-
-            def rollback(self):
-                if not self.is_active:
-                    return False
-                self._scene.document = self._previous_document
-                self.is_active = False
-                return True
-
-            def finalize(self):
-                self.is_active = False
-
-        class _FakeScene:
-            @property
-            def _runtime_world_id(self):
-                from infernux.lib import SceneManager
-                return SceneManager.instance()._authoring_runtime_world_id
-
-            def __init__(self):
-                self.world_id = 1
-                self.playing = None
-                self.document = {
-                    "name": "FakeLiveScene",
-                    "isPlaying": False,
-                    "objects": [],
-                }
-
-            def serialize_document(self):
-                return dict(self.document)
-
-            def get_all_objects(self):
-                return []
-
-            def find_objects_with_component(self, _type_name):
-                return []
-
-            def _commit_document_retaining_world(self, snapshot):
-                token = _FakeCommitToken(self, dict(self.document))
-                self.document = dict(snapshot)
-                return token
-
-            def set_playing(self, playing):
-                self.playing = playing
-
-        class _FakeSceneManager:
-            def __init__(self, scene):
-                self._scene = scene
-
-            def get_active_scene(self):
-                return self._scene
-
-        mgr = PlayModeManager()
-        scene = _FakeScene()
-        scene_manager = _FakeSceneManager(scene)
-        monkeypatch.setattr(mgr, "_get_scene_manager", lambda: scene_manager)
-        from infernux.engine import component_restore
-
-        monkeypatch.setattr(
-            component_restore,
-            "preflight_scene_python_components",
-            lambda snapshot, asset_database=None, **_kwargs: component_restore.PreparedPythonComponentGraph([]),
-        )
-        monkeypatch.setattr(
-            component_restore,
-            "publish_prepared_scene_python_components",
-            lambda scene, prepared, clear_registries=True, object_id_map=None, component_id_map=None: (
-                prepared.consume()
-            ),
-        )
-
-        snapshot = {
-            "name": "PlayModeRebuild",
-            "isPlaying": False,
-            "objects": [],
-        }
-        assert mgr._rebuild_active_scene(snapshot, for_play=True)
-        assert scene.playing is True

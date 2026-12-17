@@ -88,24 +88,6 @@ class ComponentCoroutineMixin:
             self._coroutine_scheduler.stop_all()
             self._sync_coroutine_scheduler_state()
 
-    def _tick_coroutines_update(self, delta_time: float):
-        """Advance coroutine work scheduled for the Update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_update(delta_time)
-
-    def _tick_coroutines_fixed_update(self, fixed_delta_time: float):
-        """Advance coroutine work scheduled for the fixed-update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_fixed_update(fixed_delta_time)
-
-    def _tick_coroutines_late_update(self, delta_time: float):
-        """Advance coroutine work scheduled for the late-update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_late_update(delta_time)
-
     def _stop_coroutines_for_game_object_deactivate(self):
         """Unity stops all coroutines when the owning GameObject is deactivated."""
         if self._coroutine_scheduler is not None:

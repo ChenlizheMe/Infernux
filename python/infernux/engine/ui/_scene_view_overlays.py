@@ -235,10 +235,6 @@ class SceneViewOverlaysMixin:
             selected = None
         self._on_particle_preview_selection(selected)
 
-    def _on_particle_preview_selection_changed(self, _change) -> None:
-        """Project the authoritative typed selection into the edit preview."""
-        self._restore_particle_preview_selection()
-
     def _restore_particle_preview_if_ready(self) -> None:
         if not self._particle_preview_restore_pending:
             return

@@ -344,7 +344,8 @@ def test_player_close_stops_before_gui_or_scene_work(monkeypatch, reason):
     assert closed == [reason]
 
 
-def test_player_profile_wait_keeps_rendering(monkeypatch):
+@pytest.mark.parametrize("startup_complete", (False, True))
+def test_player_profile_wait_keeps_rendering(monkeypatch, startup_complete):
     calls = []
     monkeypatch.setattr(Input, "set_game_focused", lambda _focused: None)
     player = PlayerGUI.__new__(PlayerGUI)
@@ -358,7 +359,7 @@ def test_player_profile_wait_keeps_rendering(monkeypatch):
     player._next_profile_time = float("inf")
     player._splash = None
     player._prepare_game_target = lambda *_args: None
-    player.begin_play_when_ready = lambda: True
+    player.begin_play_when_ready = lambda: startup_complete
     player._render_game = lambda *_args: calls.append("game")
     context = SimpleNamespace(
         get_main_viewport_bounds=lambda: (0, 0, 1280, 720),
@@ -373,7 +374,10 @@ def test_player_profile_wait_keeps_rendering(monkeypatch):
         pop_style_var=lambda count: calls.append(("pop", count)),
     )
     player.on_render(context)
-    assert calls == ["profile", (2, 0.0, 0.0, 0.0, 1.0), "begin", "game", "end", ("color", 1), ("pop", 3)]
+    assert calls == [
+        "profile", (2, 0.0, 0.0, 0.0, 1.0), "begin", "game",
+        "end", ("color", 1), ("pop", 3),
+    ]
 
 
 def test_player_control_observation_is_token_authenticated(tmp_path, monkeypatch):

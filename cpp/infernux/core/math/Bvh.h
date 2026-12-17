@@ -15,7 +15,7 @@ namespace infernux::spatial
 
 inline constexpr uint32_t kBvhLeafBit = 1u << 31u;
 inline constexpr uint32_t kBvhLeafCapacity = 4;
-inline constexpr uint32_t kBvhMaximumDepth = 48;
+inline constexpr uint32_t kBvhMaximumDepth = 32;
 
 struct Bounds
 {
@@ -100,7 +100,8 @@ class BvhRefit
 class BvhBuild
 {
   public:
-    explicit INFERNUX_FOUNDATION_API BvhBuild(const std::vector<Bounds> &primitiveBounds);
+    explicit INFERNUX_FOUNDATION_API BvhBuild(const std::vector<Bounds> &primitiveBounds,
+                                              uint32_t leafCapacity = kBvhLeafCapacity);
     INFERNUX_FOUNDATION_API ~BvhBuild();
     INFERNUX_FOUNDATION_API BvhBuild(BvhBuild &&) noexcept;
     INFERNUX_FOUNDATION_API BvhBuild &operator=(BvhBuild &&) noexcept;

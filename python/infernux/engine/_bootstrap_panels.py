@@ -588,6 +588,7 @@ class BootstrapPanelsMixin:
             if event.new_state in (PlayModeState.ENTERING, PlayModeState.RESTORING):
                 scene_handoff = game_handoff = True
                 scene = bootstrap.scene_view
+                scene._waiting_for_play_presentation = event.new_state is PlayModeState.ENTERING
                 scene._interrupt_gizmo_drag(commit=True)
                 scene._cancel_custom_handle_capture()
                 scene._end_camera_capture()
@@ -598,6 +599,7 @@ class BootstrapPanelsMixin:
             elif event.new_state is PlayModeState.PLAYING and event.old_state is PlayModeState.ENTERING:
                 bootstrap.game_view._end_play_preparation()
             elif event.new_state is PlayModeState.EDIT:
+                bootstrap.scene_view._waiting_for_play_presentation = False
                 bootstrap.game_view._end_play_preparation()
 
         self.engine.get_play_mode_manager().add_state_change_listener(play_presentation)
@@ -665,6 +667,7 @@ class BootstrapPanelsMixin:
                     # or slow Game output cannot keep Scene showing a retired World.
                     if scene_handoff and scene_ready:
                         native._end_editor_play_presentation()
+                        scene._waiting_for_play_presentation = False
                         scene_handoff = False
                     if game_handoff and game_ready:
                         game._finish_play_presentation()

@@ -370,6 +370,40 @@ void ParticleGpuCollisionScene::Destroy() noexcept
     m_uploadPending = false;
 }
 
+bool ParticleGpuCollisionScene::GrowDeviceUploadCapacity(uint32_t rows)
+{
+    if (rows <= m_capacity)
+        return true;
+    const uint64_t capacity = std::max<uint64_t>(rows, 2ull * m_capacity);
+    if (capacity > std::numeric_limits<uint32_t>::max())
+        return false;
+
+    rhi::BufferDesc desc;
+    desc.memory = rhi::BufferMemory::DeviceLocal;
+    desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute |
+                       rhi::QueueAccessFlags::Transfer;
+    desc.usage = rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination;
+    desc.byteSize = capacity * sizeof(GpuParticleColliderRecord);
+    const auto colliders = m_device->CreateBuffer(desc);
+    if (!colliders.IsValid())
+        return false;
+    desc.byteSize = capacity * MaxGridCellCount * sizeof(uint32_t);
+    const auto gridRefs = m_device->CreateBuffer(desc);
+    if (!gridRefs.IsValid()) {
+        m_device->Release(colliders);
+        return false;
+    }
+
+    // The next device upload replaces both tables in full. The RHI retains the
+    // original allocations for submissions that recorded the old handles.
+    m_device->Release(m_colliderBuffer);
+    m_device->Release(m_gridColliderIndexBuffer);
+    m_colliderBuffer = colliders;
+    m_gridColliderIndexBuffer = gridRefs;
+    m_capacity = static_cast<uint32_t>(capacity);
+    return true;
+}
+
 bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot &snapshot, std::string *error)
 {
     if (error)
@@ -383,7 +417,7 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
         const auto &value = *snapshot.device;
         if (!snapshot.staticColliders.empty() || !snapshot.dynamicColliders.empty() ||
             !snapshot.meshGeometries.empty() || snapshot.replaceMeshTopology || value.revision != snapshot.revision ||
-            value.topologyRevision != snapshot.topologyRevision || value.rowCount > m_capacity ||
+            value.topologyRevision != snapshot.topologyRevision ||
             value.staticCount > value.rowCount || value.rows.size() != value.rowCount || !value.retained ||
             uint64_t(value.gridRefCount) > uint64_t(value.rowCount) * MaxGridCellCount) {
             SetError(error, "GPU particle device publication differs from its prepared table");
@@ -418,17 +452,27 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
                 SetError(error, "GPU particle cold range has no accepted initialized writer");
                 return false;
             }
-        std::set<GpuParticleCollisionRowKey> identities;
-        for (const auto &row : value.rows)
-            if (!row.colliderId || !row.colliderGeneration || !row.geometryIdentity || !identities.insert(row).second) {
-                SetError(error, "GPU particle device publication has an invalid or duplicate leaf identity");
-                return false;
-            }
+        const bool sameValidatedRows = m_stagedDevicePayload &&
+                                       m_stagedDevicePayload->topologyRevision == value.topologyRevision &&
+                                       m_stagedDevicePayload->rows == value.rows;
+        if (!sameValidatedRows) {
+            std::set<GpuParticleCollisionRowKey> identities;
+            for (const auto &row : value.rows)
+                if (!row.colliderId || !row.colliderGeneration || !row.geometryIdentity ||
+                    !identities.insert(row).second) {
+                    SetError(error, "GPU particle device publication has an invalid or duplicate leaf identity");
+                    return false;
+                }
+        }
         const uint64_t currentRevision = m_uploadPending ? m_pendingRevision : m_publishedRevision;
         if (snapshot.revision <= currentRevision) {
             if (snapshot.revision == currentRevision && m_stagedDevicePayload == snapshot.device)
                 return true;
             SetError(error, "GPU particle device publication revision did not advance");
+            return false;
+        }
+        if (!GrowDeviceUploadCapacity(value.rowCount)) {
+            SetError(error, "GPU particle device publication could not grow the collision upload tables");
             return false;
         }
         m_stagedDevicePayload = snapshot.device;

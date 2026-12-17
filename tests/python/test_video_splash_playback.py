@@ -83,6 +83,31 @@ def clock(monkeypatch):
     return state
 
 
+def test_final_image_stays_opaque_while_player_waits(tmp_path, clock, monkeypatch):
+    player = module.SplashPlayer([
+        dict(type="image", path="Logo.png", layout="logo", duration=2.0, fade_in=0.1, fade_out=0.5)
+    ], str(tmp_path))
+    draw = DrawRecorder()
+    queue = ControlledQueue()
+
+    def load_image(_native):
+        player._tex_id = 17
+        player._img_w = player._img_h = 128
+
+    monkeypatch.setattr(player, "_load_item", load_image)
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    clock.value += 1.9
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    assert not player.allows_activation
+    assert draw.draws[-1][-1] == 1.0
+    clock.value += 8.0
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    assert player.allows_activation and not player.is_finished
+    assert draw.draws[-1][-1] == 1.0
+    player.release_held_image()
+    assert player.is_finished
+
+
 @pytest.mark.parametrize('immediate',[False,True])
 def test_video_adopts_current_frame_without_resubmitting(tmp_path,clock,immediate):
     write_video(tmp_path/'Intro.infsplash')

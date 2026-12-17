@@ -264,69 +264,24 @@ class TestSceneSerialization:
             database.delete_asset(str(asset_path))
             database.delete_asset(str(texture_path))
 
-    def test_scene_navigation_undo_redo_restores_both_session_scenes(
-        self,
-        scene,
-        monkeypatch,
-    ):
-        from infernux.engine.interaction import (
-            ContextRestoreStatus,
-            DocumentOpenStatus,
-            DocumentKind,
-            EditorInteractionCore,
-        )
+    def test_new_scene_does_not_record_an_undoable_switch(self, scene, monkeypatch):
+        from infernux.engine.interaction import EditorInteractionCore
         from infernux.engine.undo import UndoManager
 
-        previous_core = EditorInteractionCore._instance
-        previous_manager = SceneFileManager._instance
-        previous_undo = UndoManager._instance
+        monkeypatch.setattr(EditorInteractionCore, "_instance", None)
+        monkeypatch.setattr(SceneFileManager, "_instance", None)
+        monkeypatch.setattr(UndoManager, "_instance", None)
         core = EditorInteractionCore()
         manager = SceneFileManager()
         undo = UndoManager(core.action_journal)
         try:
-            monkeypatch.setattr(manager, "_prepare_native_scene_swap", lambda: None)
-            monkeypatch.setattr(manager, "_restore_camera_state", lambda _path: None)
-            monkeypatch.setattr(manager, "sync_all_prefab_instances", lambda _scene: None)
-            core.document_open.register(
-                DocumentKind.SCENE,
-                manager.restore_document_locator,
-            )
-
-            def restore_context(context, _phase):
-                if context.scene is None:
-                    return ContextRestoreStatus.READY
-                result = core.document_open.resolve_or_open(context.scene)
-                return (
-                    ContextRestoreStatus.READY
-                    if result.status is DocumentOpenStatus.READY
-                    else ContextRestoreStatus.FAILED
-                )
-
-            undo.set_context_hooks(core.capture_context, restore_context)
-            scene.create_game_object("SceneAOnly")
-            manager.mark_dirty()
-            scene_a_id = manager.document_id
-
-            manager._stage_scene_navigation()
-            assert manager._do_new_scene() is True
-            scene.create_game_object("SceneBOnly")
-            manager.mark_dirty()
-            scene_b_id = manager.document_id
-            assert scene_b_id != scene_a_id
-            assert undo.undo_description == "New Scene"
-
+            scene.create_game_object("Previous scene")
+            assert manager._do_new_scene()
+            assert not undo.can_undo
             undo.undo()
-            assert scene.find("SceneAOnly") is not None
-            assert scene.find("SceneBOnly") is None
-
-            undo.redo()
-            assert scene.find("SceneAOnly") is None
-            assert scene.find("SceneBOnly") is not None
+            assert scene.find("Previous scene") is None
         finally:
             core.shutdown()
-            EditorInteractionCore._instance = previous_core
-            SceneFileManager._instance = previous_manager
-            UndoManager._instance = previous_undo
 
     def test_scene_transaction_cancel_and_owner_thread_guard(self, scene):
         existing = scene.create_game_object("CancelledTransactionExisting")

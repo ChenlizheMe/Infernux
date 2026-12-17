@@ -881,13 +881,21 @@ def render_effect_feature(
     return decorate
 
 
-def get_render_effect_feature(type_id: str) -> RenderEffectFeature:
+def _builtin_render_effect_feature(type_id: str) -> RenderEffectFeature | None:
     _register_builtin_features()
+    feature = _FEATURES.get(type_id)
+    if feature is not None and feature.effect_class.__module__.startswith("infernux.renderstack."):
+        return feature
+    return None
+
+
+def get_render_effect_feature(type_id: str) -> RenderEffectFeature:
     if _COOKED_EFFECT_PATHS.get() is not None:
-        feature = _FEATURES.get(type_id)
-        if feature is None or not feature.effect_class.__module__.startswith("infernux.renderstack."):
+        feature = _builtin_render_effect_feature(type_id)
+        if feature is None:
             raise RenderEffectCompileError(f"effect feature {type_id!r} is prepared at runtime")
         return feature
+    _register_builtin_features()
     scope = _FEATURE_REGISTRATION_SCOPE.get()
     if scope is not None and str(type_id) in scope.pending:
         return scope.pending[str(type_id)]

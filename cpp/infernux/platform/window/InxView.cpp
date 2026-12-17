@@ -88,86 +88,6 @@ InxView::InxView()
 {
 }
 
-const char *const *InxView::GetVkExtensions(uint32_t *count)
-{
-    const char *requestedDriver = std::getenv("SDL_VIDEODRIVER");
-    const char *selectedDriver = SDL_GetCurrentVideoDriver();
-    const std::string_view videoDriver = selectedDriver ? selectedDriver : "";
-    // The selected backend is part of the platform acceptance contract.  Keep
-    // this one line at Info so release/development Players expose the actual
-    // SDL backend even when Debug logging is disabled; the per-extension detail
-    // below remains Debug-only.
-    INXLOG_INFO("Get Vulkan Extensions: SDL_VIDEODRIVER=", requestedDriver ? requestedDriver : "<default>",
-                ", selected backend=", videoDriver.empty() ? "<none>" : videoDriver);
-
-    unsigned int extensionCount = 0;
-    const char *const *extensions = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
-    if (!extensions) {
-        INXLOG_ERROR("SDL_Vulkan_GetInstanceExtensions failed: ", SDL_GetError());
-        return nullptr;
-    }
-
-    std::vector<std::string_view> extensionViews;
-    extensionViews.reserve(extensionCount);
-    for (unsigned int index = 0; index < extensionCount; ++index) {
-        const char *extension = extensions[index];
-        if (!extension || *extension == '\0') {
-            INXLOG_ERROR("SDL returned an empty Vulkan instance extension for backend ", videoDriver);
-            return nullptr;
-        }
-        extensionViews.emplace_back(extension);
-        INXLOG_DEBUG("  Vulkan instance extension: ", extension);
-    }
-
-    std::vector<VkExtensionProperties> availableProperties;
-    if (videoDriver == "x11") {
-        const auto getInstanceProcAddr =
-            reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
-        const auto enumerateExtensions =
-            getInstanceProcAddr ? reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-                                      getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"))
-                                : nullptr;
-        uint32_t availableCount = 0;
-        if (!enumerateExtensions || enumerateExtensions(nullptr, &availableCount, nullptr) != VK_SUCCESS) {
-            INXLOG_ERROR("Cannot enumerate Vulkan instance extensions for the X11 window contract");
-            return nullptr;
-        }
-        availableProperties.resize(availableCount);
-        if (enumerateExtensions(nullptr, &availableCount, availableProperties.data()) != VK_SUCCESS) {
-            INXLOG_ERROR("Cannot read Vulkan instance extensions for the X11 window contract");
-            return nullptr;
-        }
-    }
-    std::vector<std::string_view> availableViews;
-    availableViews.reserve(availableProperties.size());
-    for (const auto &property : availableProperties)
-        availableViews.emplace_back(property.extensionName);
-    const auto resolvedExtensions = ResolveVulkanWindowExtensions(videoDriver, extensionViews, availableViews);
-
-    if (!infernux::ValidateVulkanWindowExtensions(videoDriver, resolvedExtensions)) {
-        INXLOG_ERROR("SDL/Vulkan window backend contract rejected: backend=", videoDriver,
-                     " does not provide the required native surface extensions");
-        return nullptr;
-    }
-    m_vkInstanceExtensionNames.clear();
-    m_vkInstanceExtensionNames.reserve(resolvedExtensions.size());
-    for (const auto extension : resolvedExtensions)
-        m_vkInstanceExtensionNames.emplace_back(extension);
-    m_vkInstanceExtensions.clear();
-    m_vkInstanceExtensions.reserve(m_vkInstanceExtensionNames.size());
-    for (const auto &extension : m_vkInstanceExtensionNames) {
-        m_vkInstanceExtensions.push_back(extension.c_str());
-        INXLOG_DEBUG("  Enabled Vulkan instance extension: ", extension);
-    }
-    INXLOG_INFO("SDL/Vulkan window backend contract accepted: backend=", videoDriver,
-                ", extensions=", m_vkInstanceExtensions.size());
-
-    if (count) {
-        *count = static_cast<uint32_t>(m_vkInstanceExtensions.size());
-    }
-    return m_vkInstanceExtensions.data();
-}
-
 void InxView::Init(int width, int height)
 {
     m_keepRunning = true;
@@ -662,7 +582,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         break;
     }
 
-    if (event.type == SDL_EVENT_QUIT) {
+    if (event.type == SDL_EVENT_QUIT && !m_closeRequested) {
+        INXLOG_FILE_ONLY(LOG_INFO, syntheticScreenCoordinates ? "Editor received a synthetic quit event"
+                                                               : "Window received SDL_EVENT_QUIT");
         m_closeRequested = true;
     }
 
@@ -1027,12 +949,18 @@ bool InxView::PumpStartupEvents()
 
     SDL_PumpEvents();
 
-    SDL_Event event{};
-    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0)
-        m_closeRequested = true;
-    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_CLOSE_REQUESTED) >
-           0)
-        m_closeRequested = true;
+    if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
+        SDL_FilterEvents([](void *data, SDL_Event *event) {
+            auto &view = *static_cast<InxView *>(data);
+            if (event->type != SDL_EVENT_QUIT &&
+                !(event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                  event->window.windowID == SDL_GetWindowID(view.m_window)))
+                return true;
+            INXLOG_FILE_ONLY(LOG_INFO, "Startup received window close event ", event->type);
+            view.m_closeRequested = true;
+            return false;
+        }, this);
+    }
     return !m_closeRequested;
 }
 
@@ -1086,6 +1014,15 @@ void InxView::SetWindowFullscreen(bool fullscreen)
     }
     if (!SDL_SetWindowFullscreen(m_window, fullscreen)) {
         INXLOG_ERROR("SDL_SetWindowFullscreen failed: ", SDL_GetError());
+        return;
+    }
+    if (!fullscreen && m_initialWindowedSize) {
+        const auto size = *m_initialWindowedSize;
+        if (!SDL_SyncWindow(m_window) || !SDL_SetWindowSize(m_window, size.x, size.y)) {
+            INXLOG_ERROR("Could not restore the initial windowed size: ", SDL_GetError());
+            return;
+        }
+        m_initialWindowedSize.reset();
     }
 }
 
@@ -1188,6 +1125,9 @@ void InxView::SDLInit()
 
     INXLOG_DEBUG("Window engine: SDL Vulkan");
     SDL_WindowFlags windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    const bool fullscreen = playerMode && RequiredPlayerBooleanEnvironment("_INFERNUX_PLAYER_FULLSCREEN");
+    if (fullscreen)
+        windowFlags |= SDL_WINDOW_FULLSCREEN;
     if (!playerMode || playerResizable)
         windowFlags |= SDL_WINDOW_RESIZABLE;
     if (!playerMode && presentation.createMaximized)
@@ -1201,6 +1141,19 @@ void InxView::SDLInit()
         throw std::runtime_error("SDL window creation failed: " + error);
     }
     VerifyRequiredWindowsDpiPolicy(m_window);
+    m_initialWindowedSize.reset();
+    if (fullscreen && presentation.revealAfterFirstPresentation) {
+        // SDL defers fullscreen until ShowWindow. Vulkan still uses the hidden
+        // HWND's current client size when creating the first swapchain.
+        SDL_Rect desktop{};
+        if (!SDL_GetDisplayBounds(SDL_GetDisplayForWindow(m_window), &desktop))
+            throw std::runtime_error(std::string("Cannot resolve fullscreen display bounds: ") + SDL_GetError());
+        if (desktop.w != m_windowWidth || desktop.h != m_windowHeight) {
+            m_initialWindowedSize = SDL_Point{m_windowWidth, m_windowHeight};
+            if (!SDL_SetWindowSize(m_window, desktop.w, desktop.h) || !SDL_SyncWindow(m_window))
+                throw std::runtime_error(std::string("Cannot size hidden fullscreen window: ") + SDL_GetError());
+        }
+    }
     UpdateDisplayRefreshPeriod();
     INXLOG_DEBUG("Window created successfully.");
 
@@ -1231,34 +1184,16 @@ void InxView::SDLInit()
                       " pixelDensity=", SDL_GetWindowPixelDensity(m_window), " ", DescribeWindowsDpiPolicy(m_window));
 }
 
-void InxView::CreateSurface(VkInstance *vkInstance, VkSurfaceKHR *vkSurface)
+void InxView::RefreshSurfaceExtent()
 {
-    if (!m_window || !vkInstance || *vkInstance == VK_NULL_HANDLE || !vkSurface) {
-        throw std::runtime_error("Cannot create Vulkan surface before the window and instance are initialized");
-    }
-    if (!TryCreateSurface(*vkInstance, vkSurface)) {
-        const std::string error = SDL_GetError();
-        INXLOG_ERROR("Could not create Vulkan surface: ", error);
-        throw std::runtime_error("Vulkan surface creation failed: " + error);
-    }
-    INXLOG_DEBUG("Vulkan surface created successfully.");
-}
-
-bool InxView::TryCreateSurface(VkInstance vkInstance, VkSurfaceKHR *vkSurface) noexcept
-{
-    if (!m_window || vkInstance == VK_NULL_HANDLE || !vkSurface)
-        return false;
-    *vkSurface = VK_NULL_HANDLE;
-    const bool created = SDL_Vulkan_CreateSurface(m_window, vkInstance, nullptr, vkSurface);
-    if (created) {
-        int pixelWidth = 0;
-        int pixelHeight = 0;
-        SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
-        m_surfaceFramebufferWidth.store(pixelWidth, std::memory_order_relaxed);
-        m_surfaceFramebufferHeight.store(pixelHeight, std::memory_order_relaxed);
-        m_hasCreatedSurface.store(true, std::memory_order_release);
-    }
-    return created;
+    if (!m_window)
+        return;
+    int pixelWidth = 0;
+    int pixelHeight = 0;
+    SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+    m_surfaceFramebufferWidth.store(pixelWidth, std::memory_order_relaxed);
+    m_surfaceFramebufferHeight.store(pixelHeight, std::memory_order_relaxed);
+    m_hasCreatedSurface.store(true, std::memory_order_release);
 }
 
 bool SDLCALL InxView::WatchApplicationEvents(void *userdata, SDL_Event *event)
@@ -1326,3 +1261,4 @@ void InxView::SetAppMetadata(InxAppMetadata appMetaData)
     INXLOG_DEBUG("Set InxView application metadata: ", m_appMetadata.appName);
 }
 } // namespace infernux
+

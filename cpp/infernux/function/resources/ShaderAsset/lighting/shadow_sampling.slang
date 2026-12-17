@@ -68,11 +68,9 @@ float2 shadow_rotate_offset(float2 direction, float2 rotation) {
     return float2(direction.x * rotation.x - direction.y * rotation.y,
                   direction.x * rotation.y + direction.y * rotation.x);
 }
-// Reuse the filter's table storage across taps. Direct constant-array indexing
-// would materialize a temporary array at each dynamic lookup on SPIR-V.
-float2 shadow_vogel(int index, int count, float2 rotation, __constref float2 directions[32]) {
+float2 shadow_vogel_const(int index, int count, float2 rotation, float2 direction) {
     float radius = sqrt((float(index) + 0.5) / float(count));
-    return radius * shadow_rotate_offset(directions[index], rotation);
+    return radius * shadow_rotate_offset(direction, rotation);
 }
 float2 shadow_rotation(float salt) {
     float angle = 6.28318530718 * shadow_noise(salt);
@@ -93,14 +91,31 @@ float2 shadow_blue_rotation(float salt) {
     return float2(cos(angle), sin(angle));
 }
 // A rotated disc of bilinear taps, each tap clipped to the receiver plane.
-float shadow_disc_pcf(float2 atlas_uv, float2 receiver_texel, float receiver_depth, float2 gradient,
-                      float4 quad_offsets, float2 gather_min, float2 gather_max, float atlas_size,
-                      float2 radius, int taps, float2 rotation,
-                      __constref float2 vogel_directions[32]) {
+float shadow_disc_pcf<let taps : int>(float2 atlas_uv, float2 receiver_texel, float receiver_depth, float2 gradient,
+                                      float4 quad_offsets, float2 gather_min, float2 gather_max, float atlas_size,
+                                      float2 radius, float2 rotation) {
     float2 texel = float2(1.0 / atlas_size);
     float visibility = 0.0;
-    for (int tap = 0; tap < taps; ++tap) {
-        float2 offset = shadow_vogel(tap, taps, rotation, vogel_directions) * radius * texel;
+    [unroll] for (int first = 0; first + 3 < taps; first += 4) {
+        float2 p0 = (atlas_uv + shadow_vogel_const(first, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first]) * radius * texel) * atlas_size;
+        float2 g0 = shadow_gather_texel(p0, gather_min, gather_max);
+        float2 p1 = (atlas_uv + shadow_vogel_const(first + 1, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 1]) * radius * texel) * atlas_size;
+        float2 g1 = shadow_gather_texel(p1, gather_min, gather_max);
+        float2 p2 = (atlas_uv + shadow_vogel_const(first + 2, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 2]) * radius * texel) * atlas_size;
+        float2 g2 = shadow_gather_texel(p2, gather_min, gather_max);
+        float2 p3 = (atlas_uv + shadow_vogel_const(first + 3, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 3]) * radius * texel) * atlas_size;
+        float2 g3 = shadow_gather_texel(p3, gather_min, gather_max);
+        float4 d0 = shadow_image.Gather(shadow_sampler, g0 / atlas_size);
+        float4 d1 = shadow_image.Gather(shadow_sampler, g1 / atlas_size);
+        float4 d2 = shadow_image.Gather(shadow_sampler, g2 / atlas_size);
+        float4 d3 = shadow_image.Gather(shadow_sampler, g3 / atlas_size);
+        visibility += shadow_compare_gather(d0, p0, g0, receiver_texel, receiver_depth, gradient, quad_offsets);
+        visibility += shadow_compare_gather(d1, p1, g1, receiver_texel, receiver_depth, gradient, quad_offsets);
+        visibility += shadow_compare_gather(d2, p2, g2, receiver_texel, receiver_depth, gradient, quad_offsets);
+        visibility += shadow_compare_gather(d3, p3, g3, receiver_texel, receiver_depth, gradient, quad_offsets);
+    }
+    [unroll] for (int tap = (taps & ~3); tap < taps; ++tap) {
+        float2 offset = shadow_vogel_const(tap, taps, rotation, SHADOW_VOGEL_DIRECTIONS[tap]) * radius * texel;
         visibility += shadow_bilinear_pcf((atlas_uv + offset) * atlas_size, receiver_texel, receiver_depth, gradient,
                                           quad_offsets, gather_min, gather_max, atlas_size);
     }
@@ -125,23 +140,22 @@ float2 shadow_wide_texel(float2 center, float2 radius, float radial, float2 dire
     return center + offset;
 }
 float shadow_wide_disc_pcf(float2 receiver_texel, float receiver_depth, float2 gradient, float4 quad_offsets,
-                           float2 gather_min, float2 gather_max, float atlas_size, float2 radius, float2 rotation,
-                           __constref float2 vogel_directions[32], __constref float tap_radii[32]) {
+                           float2 gather_min, float2 gather_max, float atlas_size, float2 radius, float2 rotation) {
     float inv_atlas_size = 1.0 / atlas_size;
     float visibility = 0.0;
     // Issue independent fetches together. Compare and add in tap order.
-    for (int first = 0; first < 32; first += 4) {
-        float2 p0 = shadow_wide_texel(receiver_texel, radius, tap_radii[first],
-                                      vogel_directions[first], rotation);
+    [unroll] for (int first = 0; first < 32; first += 4) {
+        float2 p0 = shadow_wide_texel(receiver_texel, radius, SHADOW_WIDE_RADII[first],
+                                      SHADOW_VOGEL_DIRECTIONS[first], rotation);
         float2 g0 = shadow_gather_texel(p0, gather_min, gather_max);
-        float2 p1 = shadow_wide_texel(receiver_texel, radius, tap_radii[first + 1],
-                                      vogel_directions[first + 1], rotation);
+        float2 p1 = shadow_wide_texel(receiver_texel, radius, SHADOW_WIDE_RADII[first + 1],
+                                      SHADOW_VOGEL_DIRECTIONS[first + 1], rotation);
         float2 g1 = shadow_gather_texel(p1, gather_min, gather_max);
-        float2 p2 = shadow_wide_texel(receiver_texel, radius, tap_radii[first + 2],
-                                      vogel_directions[first + 2], rotation);
+        float2 p2 = shadow_wide_texel(receiver_texel, radius, SHADOW_WIDE_RADII[first + 2],
+                                      SHADOW_VOGEL_DIRECTIONS[first + 2], rotation);
         float2 g2 = shadow_gather_texel(p2, gather_min, gather_max);
-        float2 p3 = shadow_wide_texel(receiver_texel, radius, tap_radii[first + 3],
-                                      vogel_directions[first + 3], rotation);
+        float2 p3 = shadow_wide_texel(receiver_texel, radius, SHADOW_WIDE_RADII[first + 3],
+                                      SHADOW_VOGEL_DIRECTIONS[first + 3], rotation);
         float2 g3 = shadow_gather_texel(p3, gather_min, gather_max);
         float4 d0 = shadow_image.Gather(shadow_sampler, g0 * inv_atlas_size);
         float4 d1 = shadow_image.Gather(shadow_sampler, g1 * inv_atlas_size);
@@ -208,7 +222,6 @@ float2 shadow_view_moments<let directional : bool, let temporal : bool = false>(
                                                                    length(shadow_view.view_projection[1].xyz));
         search = clamp((angle * SHADOW_BLOCKER_REACH) * texels_per_world, 1.5, 24.0);
     }
-    float2 vogel_directions[32] = SHADOW_VOGEL_DIRECTIONS;
     // The temporal footprint rotates each frame; the spatial footprint uses fixed blue noise.
     float2 rotation = temporal ? shadow_rotation(float(view_index)) : shadow_blue_rotation(float(view_index));
     int taps = (temporal && mobile_tier > 0) ? (mobile_tier >= 2 ? 2 : 4) : 8;
@@ -218,18 +231,64 @@ float2 shadow_view_moments<let directional : bool, let temporal : bool = false>(
         float2 search_rotation = rotation.yx * float2(-1.0, 1.0);
         float separation_sum = 0.0;
         float blockers = 0.0;
-        for (int tap = 0; tap < search_taps; ++tap) {
-            float2 offset = shadow_vogel(tap, search_taps, search_rotation, vogel_directions) * search;
-            float2 gather_texel = shadow_gather_texel(receiver_texel + offset, gather_min, gather_max);
-            float4 depths = shadow_image.Gather(shadow_sampler, gather_texel / atlas_size);
-            // Compare and measure separation at each sampled texel.
-            // A single centre depth creates false blockers on a sloped plane.
-            float4 plane = shadow_receiver_quad_depths(gather_texel, receiver_texel, receiver_depth,
-                                                       gradient, quad_offsets);
-            float4 separation = depths - plane;
-            float4 blocking = step(float4(1.0e-6), separation);
-            blockers += dot(blocking, float4(1.0));
-            separation_sum += dot(blocking, separation);
+        if (temporal) {
+            [unroll] for (int first = 0; first < 12; first += 4) {
+                if (first < search_taps) {
+                    float2 g0 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first, search_taps, search_rotation, SHADOW_VOGEL_DIRECTIONS[first]) * search, gather_min, gather_max);
+                    float2 g1 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 1, search_taps, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 1]) * search, gather_min, gather_max);
+                    float4 d0 = shadow_image.Gather(shadow_sampler, g0 / atlas_size);
+                    float4 d1 = shadow_image.Gather(shadow_sampler, g1 / atlas_size);
+                    float4 s0 = d0 - shadow_receiver_quad_depths(g0, receiver_texel, receiver_depth, gradient, quad_offsets);
+                    float4 b0 = step(float4(1.0e-6), s0);
+                    blockers += dot(b0, float4(1.0));
+                    separation_sum += dot(b0, s0);
+                    float4 s1 = d1 - shadow_receiver_quad_depths(g1, receiver_texel, receiver_depth, gradient, quad_offsets);
+                    float4 b1 = step(float4(1.0e-6), s1);
+                    blockers += dot(b1, float4(1.0));
+                    separation_sum += dot(b1, s1);
+                    if (first + 2 < search_taps) {
+                        float2 g2 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 2, search_taps, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 2]) * search, gather_min, gather_max);
+                        float2 g3 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 3, search_taps, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 3]) * search, gather_min, gather_max);
+                        float4 d2 = shadow_image.Gather(shadow_sampler, g2 / atlas_size);
+                        float4 d3 = shadow_image.Gather(shadow_sampler, g3 / atlas_size);
+                        float4 s2 = d2 - shadow_receiver_quad_depths(g2, receiver_texel, receiver_depth, gradient, quad_offsets);
+                        float4 b2 = step(float4(1.0e-6), s2);
+                        blockers += dot(b2, float4(1.0));
+                        separation_sum += dot(b2, s2);
+                        float4 s3 = d3 - shadow_receiver_quad_depths(g3, receiver_texel, receiver_depth, gradient, quad_offsets);
+                        float4 b3 = step(float4(1.0e-6), s3);
+                        blockers += dot(b3, float4(1.0));
+                        separation_sum += dot(b3, s3);
+                    }
+                }
+            }
+        } else {
+            [unroll] for (int first = 0; first < 16; first += 4) {
+                float2 g0 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first, 16, search_rotation, SHADOW_VOGEL_DIRECTIONS[first]) * search, gather_min, gather_max);
+                float2 g1 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 1, 16, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 1]) * search, gather_min, gather_max);
+                float2 g2 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 2, 16, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 2]) * search, gather_min, gather_max);
+                float2 g3 = shadow_gather_texel(receiver_texel + shadow_vogel_const(first + 3, 16, search_rotation, SHADOW_VOGEL_DIRECTIONS[first + 3]) * search, gather_min, gather_max);
+                float4 d0 = shadow_image.Gather(shadow_sampler, g0 / atlas_size);
+                float4 d1 = shadow_image.Gather(shadow_sampler, g1 / atlas_size);
+                float4 d2 = shadow_image.Gather(shadow_sampler, g2 / atlas_size);
+                float4 d3 = shadow_image.Gather(shadow_sampler, g3 / atlas_size);
+                float4 s0 = d0 - shadow_receiver_quad_depths(g0, receiver_texel, receiver_depth, gradient, quad_offsets);
+                float4 b0 = step(float4(1.0e-6), s0);
+                blockers += dot(b0, float4(1.0));
+                separation_sum += dot(b0, s0);
+                float4 s1 = d1 - shadow_receiver_quad_depths(g1, receiver_texel, receiver_depth, gradient, quad_offsets);
+                float4 b1 = step(float4(1.0e-6), s1);
+                blockers += dot(b1, float4(1.0));
+                separation_sum += dot(b1, s1);
+                float4 s2 = d2 - shadow_receiver_quad_depths(g2, receiver_texel, receiver_depth, gradient, quad_offsets);
+                float4 b2 = step(float4(1.0e-6), s2);
+                blockers += dot(b2, float4(1.0));
+                separation_sum += dot(b2, s2);
+                float4 s3 = d3 - shadow_receiver_quad_depths(g3, receiver_texel, receiver_depth, gradient, quad_offsets);
+                float4 b3 = step(float4(1.0e-6), s3);
+                blockers += dot(b3, float4(1.0));
+                separation_sum += dot(b3, s3);
+            }
         }
         if (blockers < 0.5) return float2(1.0);
         if (blockers > float(search_taps * 4) - 0.5) return float2(0.0);
@@ -245,26 +304,61 @@ float2 shadow_view_moments<let directional : bool, let temporal : bool = false>(
         // Scaling by a power of two commutes with rounding the UV sum. Keep
         // the original normalized arithmetic for other atlas dimensions.
         if (max_radius > 5.0 && (atlas_width & (atlas_width - 1u)) == 0u) {
-            float tap_radii[32] = SHADOW_WIDE_RADII;
             float visibility = shadow_wide_disc_pcf(receiver_texel, receiver_depth, gradient, quad_offsets,
-                                                   gather_min, gather_max, atlas_size, radius, rotation,
-                                                   vogel_directions, tap_radii);
+                                                    gather_min, gather_max, atlas_size, radius, rotation);
             return float2(visibility, visibility * visibility);
         }
-        int disc_taps = max_radius <= 2.0 ? 12 : (max_radius <= 5.0 ? 20 : 32);
-        float visibility = shadow_disc_pcf(atlas_uv, receiver_texel, receiver_depth, gradient,
-                                           quad_offsets, gather_min, gather_max, atlas_size,
-                                           radius, disc_taps, rotation, vogel_directions);
+        float visibility = max_radius <= 2.0
+                               ? shadow_disc_pcf<12>(atlas_uv, receiver_texel, receiver_depth, gradient,
+                                                     quad_offsets, gather_min, gather_max, atlas_size,
+                                                     radius, rotation)
+                               : (max_radius <= 5.0
+                                      ? shadow_disc_pcf<20>(atlas_uv, receiver_texel, receiver_depth, gradient,
+                                                            quad_offsets, gather_min, gather_max, atlas_size,
+                                                            radius, rotation)
+                                      : shadow_disc_pcf<32>(atlas_uv, receiver_texel, receiver_depth, gradient,
+                                                            quad_offsets, gather_min, gather_max, atlas_size,
+                                                            radius, rotation));
         return float2(visibility, visibility * visibility);
     }
     float sum = 0.0;
     float square = 0.0;
-    for (int tap = 0; tap < taps; ++tap) {
-        float2 offset = shadow_vogel(tap, taps, rotation, vogel_directions) * radius * texel;
-        float visibility = shadow_bilinear_pcf((atlas_uv + offset) * atlas_size, receiver_texel, receiver_depth, gradient,
-                                               quad_offsets, gather_min, gather_max, atlas_size);
-        sum += visibility;
-        square += visibility * visibility;
+    [unroll] for (int first = 0; first < 8; first += 4) {
+        if (first + 3 < taps) {
+            float2 p0 = (atlas_uv + shadow_vogel_const(first, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first]) * radius * texel) * atlas_size;
+            float2 g0 = shadow_gather_texel(p0, gather_min, gather_max);
+            float2 p1 = (atlas_uv + shadow_vogel_const(first + 1, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 1]) * radius * texel) * atlas_size;
+            float2 g1 = shadow_gather_texel(p1, gather_min, gather_max);
+            float2 p2 = (atlas_uv + shadow_vogel_const(first + 2, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 2]) * radius * texel) * atlas_size;
+            float2 g2 = shadow_gather_texel(p2, gather_min, gather_max);
+            float2 p3 = (atlas_uv + shadow_vogel_const(first + 3, taps, rotation, SHADOW_VOGEL_DIRECTIONS[first + 3]) * radius * texel) * atlas_size;
+            float2 g3 = shadow_gather_texel(p3, gather_min, gather_max);
+            float4 d0 = shadow_image.Gather(shadow_sampler, g0 / atlas_size);
+            float4 d1 = shadow_image.Gather(shadow_sampler, g1 / atlas_size);
+            float4 d2 = shadow_image.Gather(shadow_sampler, g2 / atlas_size);
+            float4 d3 = shadow_image.Gather(shadow_sampler, g3 / atlas_size);
+            float v0 = shadow_compare_gather(d0, p0, g0, receiver_texel, receiver_depth, gradient, quad_offsets);
+            float v1 = shadow_compare_gather(d1, p1, g1, receiver_texel, receiver_depth, gradient, quad_offsets);
+            float v2 = shadow_compare_gather(d2, p2, g2, receiver_texel, receiver_depth, gradient, quad_offsets);
+            float v3 = shadow_compare_gather(d3, p3, g3, receiver_texel, receiver_depth, gradient, quad_offsets);
+            sum += v0;
+            square += v0 * v0;
+            sum += v1;
+            square += v1 * v1;
+            sum += v2;
+            square += v2 * v2;
+            sum += v3;
+            square += v3 * v3;
+        }
+    }
+    if (taps == 2) {
+        [unroll] for (int tap = 0; tap < 2; ++tap) {
+            float2 offset = shadow_vogel_const(tap, 2, rotation, SHADOW_VOGEL_DIRECTIONS[tap]) * radius * texel;
+            float visibility = shadow_bilinear_pcf((atlas_uv + offset) * atlas_size, receiver_texel, receiver_depth, gradient,
+                                                   quad_offsets, gather_min, gather_max, atlas_size);
+            sum += visibility;
+            square += visibility * visibility;
+        }
     }
     return float2(sum, square) / float(taps);
 }
@@ -310,45 +404,28 @@ float2 directional_view_moments<let temporal : bool = false>(
         keep *= 1.0 - smoothstep(last.split_data.y - fade_width, last.split_data.y, view_depth);
     }
     bool soft = shadow_params.w > 1.5;
-    float2 moments;
-    if (temporal) {
-        uint sample_view = selected;
-        if (selected + 1u < view_count) {
-            // Dither the cascade transition instead of sampling both cascades.
-            InxShadowView current = lighting.shadow_views[first_view + selected];
-            // The CPU includes this interval in DirectionalCascadeCoverageNear.
-            float overlap = max((current.split_data.y - current.split_data.x) * 0.1, 0.0001);
-            float remaining = current.split_data.y - view_depth;
-            if (remaining < overlap && shadow_noise(31.0) > smoothstep(0.0, overlap, remaining))
-                sample_view += 1u;
-        }
-        moments = shadow_view_moments<true, true>(first_view + sample_view, world_pos, normal, shadow_params, soft,
-                                                4, mobile_tier);
-        if (moments.x < 0.0 && sample_view != selected)
-            moments = shadow_view_moments<true, true>(first_view + selected, world_pos, normal, shadow_params, soft,
-                                                    4, mobile_tier);
-        if (moments.x < 0.0) moments = float2(1.0);
-    } else {
-        moments = shadow_view_moments<true>(first_view + selected, world_pos, normal, shadow_params, soft);
-        if (moments.x < 0.0) moments = float2(1.0);
-        if (selected + 1u < view_count) {
-            // Blend both cascades across the overlap band: stable without temporal history.
-            InxShadowView current = lighting.shadow_views[first_view + selected];
-            float overlap = max((current.split_data.y - current.split_data.x) * 0.1, 0.0001);
-            float blend = smoothstep(0.0, overlap, current.split_data.y - view_depth);
-            if (blend < 1.0) {
-                float2 next = shadow_view_moments<true>(first_view + selected + 1u, world_pos, normal,
-                                                       shadow_params, soft);
-                if (next.x >= 0.0)
-                    moments = lerp(next, moments, blend);
-            }
+    float2 moments = shadow_view_moments<true, temporal>(first_view + selected, world_pos, normal,
+                                                        shadow_params, soft, 4, mobile_tier);
+    if (selected + 1u < view_count) {
+        // A moving caster can enter the two cascade maps on different texels.
+        // Blend their visibility moments on the receiver instead of temporally
+        // accumulating a binary choice between disagreeing shadow maps.
+        InxShadowView current = lighting.shadow_views[first_view + selected];
+        float overlap = max((current.split_data.y - current.split_data.x) * 0.1, 0.0001);
+        float blend = smoothstep(0.0, overlap, current.split_data.y - view_depth);
+        if (blend < 1.0) {
+            float2 next = shadow_view_moments<true, temporal>(first_view + selected + 1u, world_pos, normal,
+                                                            shadow_params, soft, 4, mobile_tier);
+            if (next.x >= 0.0)
+                moments = moments.x >= 0.0 ? lerp(next, moments, blend) : next;
         }
     }
+    if (moments.x < 0.0) moments = float2(1.0);
     float mean = 1.0 - keep * (1.0 - moments.x);
     return float2(mean, mean * mean + keep * keep * max(moments.y - moments.x * moments.x, 0.0));
 }
-[noinline] float sample_directional_views(uint first_view, uint view_count, float4 shadow_params, float3 world_pos,
-                                          float3 normal, float view_depth) {
+float sample_directional_views(uint first_view, uint view_count, float4 shadow_params, float3 world_pos,
+                               float3 normal, float view_depth) {
     if (!receives_shadows) return 1.0;
     return directional_view_moments<false>(first_view, view_count, shadow_params, world_pos, normal, view_depth).x;
 }
@@ -374,8 +451,8 @@ uint point_shadow_face(float3 direction_from_light) {
     if (a.y >= a.z) return direction_from_light.y >= 0.0 ? 2u : 3u;
     return direction_from_light.z >= 0.0 ? 4u : 5u;
 }
-[noinline] float sample_local_shadow_atlas(uint first_view, uint view_count, uint light_type, float4 shadow_params,
-                                          float3 light_position, float3 world_pos, float3 normal) {
+float sample_local_shadow_atlas(uint first_view, uint view_count, uint light_type, float4 shadow_params,
+                                float3 light_position, float3 world_pos, float3 normal) {
     if (light_type == 2u || shadow_params.w < 1.5) {
         uint offset = light_type == 2u ? 0u : min(point_shadow_face(world_pos - light_position), view_count - 1u);
         return sample_shadow_view(first_view + offset, world_pos, normal, shadow_params, 2);
@@ -393,11 +470,11 @@ uint point_shadow_face(float3 direction_from_light) {
     // A world-space disc across the cube faces, rotated per pixel by the blue-noise tile; the
     // disc itself is the spatial filter, so each point takes one bilinear tap.
     const int disk_sample_count = 16;
-    float2 vogel_directions[32] = SHADOW_VOGEL_DIRECTIONS;
     float2 disc_rotation = shadow_blue_rotation(float(first_view));
     float visibility = 0.0;
-    for (int sample_index = 0; sample_index < disk_sample_count; ++sample_index) {
-        float2 disk = shadow_vogel(sample_index, disk_sample_count, disc_rotation, vogel_directions);
+    [unroll] for (int sample_index = 0; sample_index < disk_sample_count; ++sample_index) {
+        float2 disk = shadow_vogel_const(sample_index, disk_sample_count, disc_rotation,
+                                         SHADOW_VOGEL_DIRECTIONS[sample_index]);
         float3 sample_position = world_pos + (tangent * disk.x + bitangent * disk.y) * radius_world;
         uint face = min(point_shadow_face(sample_position - light_position), view_count - 1u);
         visibility += sample_shadow_view_visibility(first_view + face, sample_position, normal,

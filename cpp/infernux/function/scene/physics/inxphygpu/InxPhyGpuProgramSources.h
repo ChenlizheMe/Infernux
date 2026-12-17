@@ -16,31 +16,35 @@ struct InxPhyGpuProgramSource
     bool packedWorlds = false;
 };
 
+inline constexpr std::string_view InxPhyGpuArchiveMagic = "INXPHYG1";
+inline constexpr char InxPhyGpuArchiveFilename[] = "InxPhyGpu.bin";
+
 inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"acceleration"},
-    {"actuation"},
     {"bias"},
     {"body_controls"},
     {"broadphase"},
-    {"contact_adhesion"},
-    {"contact_cg"},
+    {"contact_avbd_dual"},
+    {"contact_avbd_graph"},
+    {"contact_avbd_primal"},
+    {"contact_avbd_reduced_graph"},
+    {"contact_avbd_reduced_mass"},
+    {"contact_avbd_reduced_primal"},
+    {"contact_avbd_status"},
+    {"constraint_transpose"},
     {"contact_constraints"},
     {"contact_force_adjoint"},
     {"constraint_adjoint"},
-    {"constraint_pcg"},
-    {"contact_newton"},
+    {"constraint_kkt"},
     {"contact_reports"},
     {"convex_contacts"},
-    {"discrete_constraints"},
-    {"discrete_metric"},
     {"euler"},
     {"fixed_substeps"},
     {"heightfield_contacts"},
-    {"implicit_free_body"},
-    {"implicit"},
     {"inertia"},
     {"joint_constraints"},
     {"mass_solve"},
+    {"mesh_speculative_motion"},
     {"pair_query"},
     {"particle_collision"},
     {"passive"},
@@ -49,7 +53,6 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"ray_bvh_refit"},
     {"ray_queries"},
     {"render_poses"},
-    {"rk4"},
     {"scene_ccd"},
     {"scene_joint_reactions"},
     {"scene_step_adjoint"},
@@ -57,14 +60,9 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"sleep"},
     {"spatial_constraints"},
     {"state_snapshot"},
-    {"tendon_constraints"},
-    {"tendon_dynamics"},
-    {"tendon"},
     {"triangle_mesh_contacts"},
     {"wrench"},
-    {"contact_cg", true},
     {"contact_constraints", true},
-    {"contact_newton", true},
     {"mass_solve", true},
     {"acceleration", true},
     {"bias", true},
@@ -73,6 +71,7 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"euler", true},
     {"fixed_substeps", true},
     {"inertia", true},
+    {"mesh_speculative_motion", true},
     {"position", true},
     {"sleep", true},
     {"spatial_constraints", true},
@@ -80,7 +79,8 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"wrench", true},
 };
 
-[[nodiscard]] ShaderTargetCode LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target,
-                                                    bool packedWorlds = false);
+void LoadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target);
+[[nodiscard]] const ShaderTargetCode &LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target,
+                                                           bool packedWorlds = false);
 
 } // namespace infernux::physics::inxphygpu

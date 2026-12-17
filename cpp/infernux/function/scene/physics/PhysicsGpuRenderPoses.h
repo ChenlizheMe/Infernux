@@ -35,7 +35,7 @@ struct PhysicsGpuRenderPoseBatch
 class PhysicsGpuRenderPoses final
 {
   public:
-    PhysicsGpuRenderPoses(rhi::ComputeHost &host, const ShaderTargetCode &target);
+    PhysicsGpuRenderPoses(rhi::ComputeHost &host, ShaderCodeTarget target);
 
     /// Prepare only: no submission, wait or state readback. Generated nodes
     /// contain finite author affine data and authored quaternion products;

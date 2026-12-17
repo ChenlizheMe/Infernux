@@ -1,4 +1,5 @@
 #include <function/renderer/RenderPoseBuffer.h>
+#include <function/renderer/RenderViewHistory.h>
 #include <function/renderer/lighting/ViewLighting.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetDependencyGraph.h>
@@ -554,6 +555,28 @@ int main()
                        [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
     assert(leftCachedResult.visibleListRevision == leftResult.visibleListRevision);
 
+    // Reflection camera layer masks belong to its selected renderer list.
+    // The immutable World list deliberately still contains the excluded mesh
+    // with frustumVisible=true and cannot be used as this view's read set.
+    leftCube->SetLayer(2);
+    leftCamera->SetCullingMask(~(uint32_t{1} << 2));
+    bridge.PrepareFrame(false);
+    auto maskedFrame = bridge.AcquirePreparedFrameForCamera(leftCamera->GetComponentID());
+    const auto worldMesh = std::find_if(maskedFrame->DrawCalls().drawCalls.begin(),
+                                      maskedFrame->DrawCalls().drawCalls.end(),
+                                      [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); });
+    assert(worldMesh != maskedFrame->DrawCalls().drawCalls.end() && worldMesh->frustumVisible);
+    const auto maskedResult = CullView(bridge, leftCamera, false);
+    const auto &maskedDraws = maskedResult.visibleDrawCallsRef ? *maskedResult.visibleDrawCallsRef
+                                                              : maskedResult.visibleDrawCalls;
+    assert(std::none_of(maskedDraws.begin(), maskedDraws.end(),
+                        [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); }));
+    leftCube->SetLayer(0);
+    leftCamera->SetCullingMask(~uint32_t{0});
+    bridge.PrepareFrame(false);
+    leftResult = CullView(bridge, leftCamera, false);
+    rightResult = CullView(bridge, rightCamera, false);
+
     // Renderer-local material parameters are dynamic draw payload, not camera
     // visibility. A camera-local compact list must patch the immutable block
     // from the newest RenderWorld publication before reusing its cull result.
@@ -569,6 +592,9 @@ int main()
                         [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
     const auto untouchedRight = CullView(bridge, rightCamera, false);
     assert(untouchedRight.visibleListRevision == rightResult.visibleListRevision);
+    assert(untouchedRight.visibleDrawCallsRef == rightResult.visibleDrawCallsRef);
+    assert(untouchedRight.worldOwner->ContentRevision() == rightResult.worldOwner->ContentRevision());
+    assert(untouchedRight.worldOwner->MeshMaterialRevision() == rightResult.worldOwner->MeshMaterialRevision());
 
     auto clonedLeft = leftCamera->Clone();
     const auto *clonedCamera = static_cast<const Camera *>(clonedLeft.get());
@@ -1018,6 +1044,16 @@ int main()
     TestAnimatedBoundsInvalidateBothCameraCaches(registry, manager);
     TestResidentLightShadows(manager);
     TestEffectiveProjectionShadowCoverage(manager);
+    RenderViewData zoom;
+    zoom.projection = glm::perspective(glm::radians(40.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+    auto next = zoom;
+    next.projection = glm::perspective(glm::radians(40.05f), 16.0f / 9.0f, 0.1f, 100.0f);
+    assert(!IsRenderViewCut(zoom, next));
+    next.projection = glm::perspective(glm::radians(70.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+    assert(IsRenderViewCut(zoom, next));
+    next = zoom;
+    ++next.temporalHistoryRevision;
+    assert(IsRenderViewCut(zoom, next));
     registry.Shutdown();
     return 0;
 }

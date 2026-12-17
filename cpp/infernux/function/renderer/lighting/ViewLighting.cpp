@@ -23,13 +23,16 @@ ShadowDepthRange VisibleShadowDepthRange(const RenderViewData &camera,
     float nearest = std::numeric_limits<float>::max();
     float farthest = 0.0f;
     for (const auto &list : receivers) {
-        for (const DrawCall &drawCall : list.get()) {
+        const auto &draws = list.get();
+        // Dynamic device-posed receivers typically sit at the tail of the scene
+        // draw list; checking in reverse exits immediately on GPU physics worlds.
+        for (auto it = draws.rbegin(); it != draws.rend(); ++it) {
+            if (it->frustumVisible && it->receivesShadows && it->devicePose.value)
+                return {};
+        }
+        for (const DrawCall &drawCall : draws) {
             if (!drawCall.frustumVisible || !drawCall.receivesShadows)
                 continue;
-            // Device-authored receivers cover the camera projection. Their final
-            // GPU bounds cannot participate in a CPU-only tightening of cascades.
-            if (drawCall.devicePose.value)
-                return {};
             if (!drawCall.worldBounds.IsValid())
                 continue;
             const glm::vec3 center = (drawCall.worldBounds.min + drawCall.worldBounds.max) * 0.5f;
@@ -62,9 +65,16 @@ ShadowDepthRange VisibleShadowDepthRange(const RenderViewData &camera,
 } // namespace
 
 bool ViewLighting::Prepare(const std::shared_ptr<const RenderLightingSource> &source, const RenderViewData &camera,
-                           uint32_t shadowResolution, std::initializer_list<ReceiverList> receivers)
+                           uint32_t shadowResolution, std::initializer_list<ReceiverList> receivers,
+                           uint64_t receiverSignature)
 {
-    const auto depth = shadowResolution ? VisibleShadowDepthRange(camera, receivers) : ShadowDepthRange{};
+    const bool reuseVisibleDepth =
+        receiverSignature != 0 && receiverSignature == m_receiverSignature && m_valid == camera.valid &&
+        m_shadowResolution == shadowResolution && std::memcmp(&m_view, &camera.view, sizeof(glm::mat4)) == 0;
+    const auto depth = reuseVisibleDepth ? m_visibleDepth
+                       : shadowResolution ? VisibleShadowDepthRange(camera, receivers)
+                                          : ShadowDepthRange{};
+    m_receiverSignature = receiverSignature;
     if (m_source == source && m_view == camera.view && m_projection == camera.projection &&
         m_position == camera.position && m_valid == camera.valid && m_shadowResolution == shadowResolution &&
         m_visibleDepth.nearDepth == depth.nearDepth && m_visibleDepth.farDepth == depth.farDepth)

@@ -329,6 +329,11 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
              "Get GameObjects hosting one or more Python components")
         .def("_get_model_instance_guids", &Scene::GetModelInstanceGuids,
              "Get sorted unique compound model asset GUIDs referenced in this scene")
+        .def("_get_model_instance_roots", &Scene::GetModelInstanceRoots, py::arg("guid"),
+             py::return_value_policy::reference,
+             "Get model container root GameObjects matching a persisted model source GUID")
+        .def("_has_shadow_casting_lights", &Scene::HasActiveShadowCastingLights,
+             "Check whether any active and enabled Light in this scene casts shadows")
         .def(
             "find_objects_with_component",
             [](Scene &scene, const std::string &typeName) {
@@ -463,6 +468,8 @@ static void BindSceneState(NativeClass<Scene> &cls)
         .def_property_readonly("physics_backend_writable", &Scene::IsPhysicsBackendWritable)
         .def_property_readonly("structure_version", &Scene::GetStructureVersion,
                                "Monotonic counter bumped on structural changes (add/remove/reparent)")
+        .def_property_readonly("_component_lifetime_version", &Scene::GetComponentLifetimeVersion,
+                               "Monotonic counter bumped when components or objects retire or replace")
         .def_property_readonly("temporal_discontinuity_revision", &Scene::GetTemporalDiscontinuityRevision,
                                "Monotonic counter bumped only by explicit world-time jumps")
         .def_property_readonly("world_id", &Scene::GetWorldId, "Unique identity of this native Scene world")
@@ -483,6 +490,115 @@ static void BindSceneState(NativeClass<Scene> &cls)
             py::return_value_policy::reference, "Get all active Game cameras in stable depth order");
 }
 
+struct FastCppPropKeys
+{
+    PyObject *cppComponent = PyUnicode_InternFromString("_cpp_component");
+    PyObject *isDestroyed = PyUnicode_InternFromString("_is_destroyed");
+    PyObject *cleanupBinding = PyUnicode_InternFromString("_native_cleanup_binding");
+    PyObject *nativeScene = PyUnicode_InternFromString("_native_scene");
+    PyObject *boundVersion = PyUnicode_InternFromString("_bound_structure_version");
+    PyObject *missSentinel = PyBaseObject_Type.tp_alloc(&PyBaseObject_Type, 0);
+
+    ~FastCppPropKeys()
+    {
+        Py_XDECREF(cppComponent);
+        Py_XDECREF(isDestroyed);
+        Py_XDECREF(cleanupBinding);
+        Py_XDECREF(nativeScene);
+        Py_XDECREF(boundVersion);
+        Py_XDECREF(missSentinel);
+    }
+};
+
+static PyObject *ResolveLiveFastCppComponent(const FastCppPropKeys &keys, PyObject *instance, PyObject *expectedType)
+{
+    PyObject **dictPtr = _PyObject_GetDictPtr(instance);
+    if (!dictPtr || !*dictPtr || !PyDict_CheckExact(*dictPtr))
+        return nullptr;
+    PyObject *dict = *dictPtr;
+    PyObject *cpp = PyDict_GetItem(dict, keys.cppComponent);
+    if (!cpp || reinterpret_cast<PyObject *>(Py_TYPE(cpp)) != expectedType)
+        return nullptr;
+    PyObject *destroyed = PyDict_GetItem(dict, keys.isDestroyed);
+    if (destroyed && destroyed != Py_False) {
+        if (destroyed == Py_True)
+            return nullptr;
+        const int truthy = PyObject_IsTrue(destroyed);
+        if (truthy < 0)
+            PyErr_Clear();
+        if (truthy != 0)
+            return nullptr;
+    }
+    if (PyDict_GetItem(dict, keys.cleanupBinding) != nullptr)
+        return nullptr;
+    PyObject *sceneObj = PyDict_GetItem(dict, keys.nativeScene);
+    PyObject *boundObj = PyDict_GetItem(dict, keys.boundVersion);
+    if (!sceneObj || !boundObj || !PyLong_CheckExact(boundObj))
+        return nullptr;
+    int overflow = 0;
+    const long long boundRev = PyLong_AsLongLongAndOverflow(boundObj, &overflow);
+    if (overflow != 0 || boundRev < 0)
+        return nullptr;
+    try {
+        py::detail::type_caster<Scene> sceneCaster;
+        if (!sceneCaster.load(py::handle(sceneObj), false))
+            return nullptr;
+        if (static_cast<Scene &>(sceneCaster).GetComponentLifetimeVersion() != static_cast<uint64_t>(boundRev))
+            return nullptr;
+    } catch (const std::runtime_error &) {
+        return nullptr;
+    }
+    return cpp;
+}
+
+static PyObject *FastCppPropertyGet(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "_fast_cpp_prop_get expects 3 arguments");
+        return nullptr;
+    }
+    const auto &keys = *static_cast<const FastCppPropKeys *>(PyCapsule_GetPointer(self, nullptr));
+    PyObject *cpp = ResolveLiveFastCppComponent(keys, args[0], args[1]);
+    if (!cpp)
+        return Py_NewRef(keys.missSentinel);
+    PyObject *res = PyObject_CallOneArg(args[2], cpp);
+    if (res)
+        return res;
+    if (PyErr_ExceptionMatches(PyExc_RuntimeError)) {
+        PyErr_Clear();
+        return Py_NewRef(keys.missSentinel);
+    }
+    return nullptr;
+}
+
+static PyObject *FastCppPropertySet(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "_fast_cpp_prop_set expects 4 arguments");
+        return nullptr;
+    }
+    const auto &keys = *static_cast<const FastCppPropKeys *>(PyCapsule_GetPointer(self, nullptr));
+    PyObject *cpp = ResolveLiveFastCppComponent(keys, args[0], args[1]);
+    if (!cpp)
+        return Py_NewRef(Py_False);
+    PyObject *callArgs[2] = {cpp, args[3]};
+    PyObject *res = PyObject_Vectorcall(args[2], callArgs, 2, nullptr);
+    if (res) {
+        Py_DECREF(res);
+        return Py_NewRef(Py_True);
+    }
+    if (PyErr_ExceptionMatches(PyExc_RuntimeError)) {
+        PyErr_Clear();
+        return Py_NewRef(Py_False);
+    }
+    return nullptr;
+}
+
+static PyMethodDef kFastCppPropGetDef = {"_fast_cpp_prop_get", reinterpret_cast<PyCFunction>(FastCppPropertyGet),
+                                         METH_FASTCALL, nullptr};
+static PyMethodDef kFastCppPropSetDef = {"_fast_cpp_prop_set", reinterpret_cast<PyCFunction>(FastCppPropertySet),
+                                         METH_FASTCALL, nullptr};
+
 void BindScene(py::module_ &m)
 {
     py::enum_<PhysicsBackend>(m, "PhysicsBackend").value("CPU", PhysicsBackend::CPU).value("GPU", PhysicsBackend::GPU);
@@ -491,6 +607,14 @@ void BindScene(py::module_ &m)
     BindSceneObjects(cls);
     BindSceneDocuments(cls);
     BindSceneState(cls);
+
+    auto *keys = new FastCppPropKeys();
+    py::capsule keysCap(keys, [](void *p) { delete static_cast<FastCppPropKeys *>(p); });
+    m.attr("_fast_cpp_prop_miss") = py::reinterpret_borrow<py::object>(keys->missSentinel);
+    m.attr("_fast_cpp_prop_get") =
+        py::reinterpret_steal<py::object>(PyCFunction_NewEx(&kFastCppPropGetDef, keysCap.ptr(), m.ptr()));
+    m.attr("_fast_cpp_prop_set") =
+        py::reinterpret_steal<py::object>(PyCFunction_NewEx(&kFastCppPropSetDef, keysCap.ptr(), m.ptr()));
 }
 
 void BindSceneManager(py::module_ &m)
@@ -854,6 +978,7 @@ void BindSceneManager(py::module_ &m)
              "Remove the shared runtime lifecycle bridge")
         .def("play", &SceneManager::Play, "Enter play mode")
         .def("_start_active_scene_for_play", &SceneManager::StartActiveSceneForPlay,
+             py::arg("present_before_update") = false,
              "Internal: publish a transactionally loaded Scene into the current play session")
         .def("_start_scene_for_play", &SceneManager::StartSceneForPlay, py::arg("scene"),
              "Internal: publish one newly loaded additive Scene without resetting World time")
@@ -981,6 +1106,31 @@ void BindSceneManager(py::module_ &m)
                 return result;
             },
             "Return recent per-fixed-step lifecycle timestamps linking FixedUpdate, GPU/CPU physics, publication, snapshot, and presentation")
+        .def(
+            "get_physics_readback_stats",
+            [](const SceneManager &, bool reset) {
+                py::list result;
+                for (const auto &entry : physics::inxphygpu::SnapshotInxPhyGpuReadbackStats(reset)) {
+                    py::dict item;
+                    item["purpose"] = entry.purpose;
+                    item["packets"] = entry.packets;
+                    item["standalone_packets"] = entry.standalonePackets;
+                    item["transfer_bytes"] = entry.transferBytes;
+                    item["payload_bytes"] = entry.payloadBytes;
+                    item["host_wait_ns"] = entry.hostWaitNs;
+                    item["packet_wall_ns"] = entry.packetWallNs;
+                    item["host_read_ns"] = entry.hostReadNs;
+                    item["host_decode_ns"] = entry.hostDecodeNs;
+                    item["host_wait_ms"] = static_cast<double>(entry.hostWaitNs) * 1e-6;
+                    item["packet_wall_ms"] = static_cast<double>(entry.packetWallNs) * 1e-6;
+                    item["host_read_ms"] = static_cast<double>(entry.hostReadNs) * 1e-6;
+                    item["host_decode_ms"] = static_cast<double>(entry.hostDecodeNs) * 1e-6;
+                    result.append(std::move(item));
+                }
+                return result;
+            },
+            py::arg("reset") = false,
+            "Return per-purpose GPU physics readback packet counts, byte volumes, and host wait/read/decode times")
         .def("dont_destroy_on_load", &SceneManager::DontDestroyOnLoad, py::arg("game_object"),
              "Mark a root GameObject so it survives scene switches. Unity: DontDestroyOnLoad()");
 

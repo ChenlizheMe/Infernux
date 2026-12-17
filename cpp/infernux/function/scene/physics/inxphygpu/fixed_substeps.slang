@@ -20,8 +20,8 @@
 [[vk::binding(10, 0)]] RWStructuredBuffer<SceneBodyActivity> previousActivity;
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> fixedSummary;
 [[vk::binding(12, 0)]] RWStructuredBuffer<uint> fixedWindowStarts;
-[[vk::binding(13, 0)]] RWStructuredBuffer<float4> sleepAnchors;
-[[vk::binding(14, 0)]] RWStructuredBuffer<float4> previousSleepAnchors;
+[[vk::binding(13, 0)]] RWStructuredBuffer<SceneSleepSpheres> sleepSpheres;
+[[vk::binding(14, 0)]] RWStructuredBuffer<SceneSleepSpheres> previousSleepSpheres;
 
 void planFixedWorlds<let Collision : bool>(uint lane)
 {
@@ -126,6 +126,7 @@ void checkpointSceneFixed<let Motion : bool, let FirstTick : bool>(uint3 id)
             {
                 fixedSummary[0] = 0u;
                 fixedSummary[1] = 0u;
+                fixedSummary[2] = 0u;
             }
         }
     }
@@ -140,10 +141,9 @@ void checkpointSceneFixed<let Motion : bool, let FirstTick : bool>(uint3 id)
     {
         const uint row = id.y * width.z + id.x;
         previousActivity[row] = activity[row];
-        // Quiet anchors are updated by every numerical substep. Keep the
+        // Quiet spheres are updated by every numerical substep. Keep the
         // accepted Fixed boundary so rejecting a later substep rolls them back.
-        previousSleepAnchors[2u * row] = sleepAnchors[2u * row];
-        previousSleepAnchors[2u * row + 1u] = sleepAnchors[2u * row + 1u];
+        previousSleepSpheres[row] = sleepSpheres[row];
     }
     if (Motion && (!FirstTick || fixedWorldEnabled(id.y)))
         checkpointMotion(id, width.xy);
@@ -159,8 +159,7 @@ void restoreSceneFixed<let Motion : bool>(uint3 id)
     {
         const uint row = id.y * width.z + id.x;
         activity[row] = previousActivity[row];
-        sleepAnchors[2u * row] = previousSleepAnchors[2u * row];
-        sleepAnchors[2u * row + 1u] = previousSleepAnchors[2u * row + 1u];
+        sleepSpheres[row] = previousSleepSpheres[row];
     }
     if (Motion)
         restoreMotion(id, width.xy);

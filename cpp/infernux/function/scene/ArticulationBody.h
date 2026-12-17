@@ -38,6 +38,11 @@ class ArticulationBody : public Rigidbody
         return "ArticulationBody";
     }
 
+    [[nodiscard]] bool IsArticulationBody() const noexcept override
+    {
+        return true;
+    }
+
     [[nodiscard]] ArticulationJointType GetJointType() const noexcept
     {
         return m_jointType;

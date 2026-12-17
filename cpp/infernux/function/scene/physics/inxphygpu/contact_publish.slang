@@ -65,18 +65,34 @@ float3 basisReference(float3 normal)
     return abs(normal.y) < 0.5 ? float3(0, 1, 0) : float3(0, 0, 1);
 }
 
-// Smooth quaternion shortest-arc orthonormal basis from +Y to normal.
-// Continuous (C-infinity) across the entire upper hemisphere, equator, and tilted domino contacts,
-// eliminating the 60-degree axis-switch discontinuity of thresholded reference vectors.
+// Shortest-arc frame from +Y. The south-pole limit depends on the approach
+// direction, so only the exact pole uses a fixed frame. In the southern
+// hemisphere, 1+y loses relative precision; (1-y) times normalized xz products
+// is the same rotation without that cancellation or an unbounded reciprocal.
 ContactBasis makeBasis(float3 normal)
 {
     normal = normalize(normal);
-    if (normal.y <= -0.999999)
-        return {normal, float3(-1.0, 0.0, 0.0), float3(0.0, 0.0, -1.0)};
-    const float k = 1.0 / (1.0 + normal.y);
-    const float3 tangent = float3(1.0 - normal.x * normal.x * k, -normal.x, -normal.x * normal.z * k);
-    const float3 bitangent = float3(normal.x * normal.z * k, normal.z, normal.z * normal.z * k - 1.0);
-    return {normal, tangent, bitangent};
+    float xx, xz, zz;
+    if (normal.y < 0.0)
+    {
+        const float radialScale = max(abs(normal.x), abs(normal.z));
+        if (radialScale == 0.0)
+            return {normal, float3(-1.0, 0.0, 0.0), float3(0.0, 0.0, -1.0)};
+        const float2 scaled = normal.xz / radialScale;
+        const float2 radial = scaled * rsqrt(dot(scaled, scaled));
+        const float scale = 1.0 - normal.y;
+        xx = scale * radial.x * radial.x;
+        xz = scale * radial.x * radial.y;
+        zz = scale * radial.y * radial.y;
+    }
+    else
+    {
+        const float k = 1.0 / (1.0 + normal.y);
+        xx = normal.x * normal.x * k;
+        xz = normal.x * normal.z * k;
+        zz = normal.z * normal.z * k;
+    }
+    return {normal, float3(1.0 - xx, -normal.x, -xz), float3(xz, normal.z, zz - 1.0)};
 }
 
 float combineSceneSurface(float a, float b, int mode)
@@ -93,6 +109,18 @@ float combineSceneSurface(float a, float b, int mode)
 ContactMaterial worldMaterial(uint world, uint row, uint stride)
 {
     return materials[world * stride + row];
+}
+
+float2 resolveMaterialMarginGap(uint world, uint4 pair, uint geomCount, uint stride)
+{
+    const int explicitPair = asint(pair.z);
+    if (explicitPair >= 0)
+        return materials[world * stride + geomCount + uint(explicitPair)].parameters.xy;
+    const uint base = world * stride;
+    float2 mg = materials[base + pair.x].parameters.xy + materials[base + pair.y].parameters.xy;
+    if (explicitPair == OverlapTrigger && materials[base + pair.x].dimensions.z != 0)
+        mg.y = 0.0;
+    return mg;
 }
 
 ContactMaterial resolveMaterial(uint world, uint4 pair, uint geomCount, uint stride)
@@ -144,15 +172,16 @@ ContactMaterial resolveMaterial(uint world, uint4 pair, uint geomCount, uint str
 }
 
 void writeContact(uint world, uint4 pair, uint ordinal, float distance, float3 point, ContactBasis basis,
-                  ContactMaterial material, uint capacity, uint secondSubShape = NoIndex)
+                  ContactMaterial material, uint capacity, inout bool emittedSupport,
+                  uint secondSubShape = NoIndex, float predictionPadding = 0.0)
 {
     const float margin = material.parameters.x;
-    const bool detected = distance < margin + material.parameters.y;
+    const bool detected = distance < margin + material.parameters.y + predictionPadding;
     const bool solid = asint(pair.z) >= -1;
-    // Scene gaps extend contact observation while a sub-millimetre touching epsilon couples resting stacks on step 1.
+    // Scene gaps constrain next-step closing speed without treating separated surfaces as touching.
     const float skin = material.dimensions.z != 0 ? min(material.parameters.y, 1.0e-4f) : 0.0;
     const bool proximity = solid && detected && material.dimensions.z != 0 && distance > margin + skin;
-    const bool constraint = solid && detected && !proximity;
+    const bool constraint = solid && detected;
     const bool sensor = asint(pair.w) >= 0 && (asint(pair.z) != OverlapTrigger || detected);
     if (!constraint && !sensor && !proximity)
         return;
@@ -160,19 +189,22 @@ void writeContact(uint world, uint4 pair, uint ordinal, float distance, float3 p
     const uint slot = contactCount[world].add(1u);
     if (slot >= capacity)
         return;
-    const uint dim = material.parameters.w != 0.0 && distance >= margin ? 1u : uint(material.dimensions.x);
+    const uint dim = proximity || (material.parameters.w != 0.0 && distance >= margin) ?
+                         1u : uint(material.dimensions.x);
     Contact contact;
     contact.positionDistance = float4(point, distance);
     contact.normalMargin = float4(basis.normal, margin);
     contact.tangentAdhesion = float4(basis.tangent, material.parameters.w);
-    contact.bitangent = float4(basis.bitangent, 0.0);
+    contact.bitangent = float4(basis.bitangent, skin);
     contact.reference = material.reference;
     contact.impedance = material.impedance;
     contact.friction = max(material.friction, float4(MinFriction));
     const float minimumRestitutionSpeed = material.extra.z > 0.0 ? asfloat(contactSettings[1].y) : 0.0;
     contact.extra = float4(material.extra.x, max(material.extra.y, MinFriction), material.extra.z, minimumRestitutionSpeed);
+    const bool firstSupport = constraint && !proximity && !emittedSupport;
+    emittedSupport = emittedSupport || firstSupport;
     const uint flags = (constraint ? ContactConstraint : 0u) | (sensor ? ContactSensor : 0u) |
-                       (proximity ? ContactProximity : 0u);
+                       (proximity ? ContactProximity : 0u) | (firstSupport ? ContactManifoldSupport : 0u);
     contact.geometry = uint4(pair.xy, dim, flags);
     contact.identity = uint4(ordinal, pair.w, NoIndex, secondSubShape);
     contacts[world * capacity + slot] = contact;

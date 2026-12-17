@@ -282,6 +282,45 @@ def test_m9_gpu_articulation_generalized_coordinates(engine, scene, _physics_pla
         assert abs(float(qvel[0])) > 1e-3
 
 
+def test_gpu_deep_articulation_publishes_the_integrated_branch(scene, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    root = scene.create_game_object("Root")
+    root.transform.position = Vector3(100.0, 5.0, 0.0)
+    root.add_component("SphereCollider").radius = 0.1
+    root.add_component("ArticulationBody").immovable = True
+
+    def add_link(name, parent, offset, joint_type):
+        obj = scene.create_game_object(name)
+        obj.set_parent(parent)
+        obj.transform.local_position = Vector3(*offset)
+        obj.add_component("SphereCollider").radius = 0.1
+        body = obj.add_component("ArticulationBody")
+        body.use_gravity = False
+        body.joint_type = int(joint_type)
+        return obj
+
+    trunk = add_link("Slider", root, (1, 0, 0), ArticulationJointType.Prismatic)
+    for index in range(34):
+        trunk = add_link(f"Segment{index}", trunk, (1, 0, 0), ArticulationJointType.Fixed)
+    add_link("TipA", trunk, (1, 0, 0), ArticulationJointType.Fixed)
+    add_link("TipB", trunk, (0, 1, 0), ArticulationJointType.Fixed)
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        slider = runtime.find("Slider").get_component("ArticulationBody")
+        dt = SceneManager.instance().get_fixed_time_step()
+        _physics_play.frames(1, dt)
+        Physics.apply_articulation_forces([slider], [500.0])
+        _physics_play.frames(1, dt)
+        state = Physics.get_articulation_states([slider])
+        displacement, speed = float(state["qpos"][0]), float(state["qvel"][0])
+        assert displacement > 1e-4 and speed > 1e-3
+        for name, x, y in (("TipA", 136.0, 5.0), ("TipB", 135.0, 6.0)):
+            tip = runtime.find(name).get_component("ArticulationBody")
+            assert tuple(tip.position) == pytest.approx((x + displacement, y, 0.0), abs=1e-4)
+            assert tuple(tip.velocity) == pytest.approx((speed, 0.0, 0.0), abs=1e-4)
+
+
 def test_m9_gpu_swept_bvh_ccd_and_fixed_joint(engine, scene, _physics_play):
     scene._set_authoring_physics_backend(PhysicsBackend.GPU)
 

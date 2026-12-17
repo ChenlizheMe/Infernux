@@ -713,13 +713,15 @@ def test_web_export_publishes_versioned_cooked_player(monkeypatch, tmp_path):
         "body { background: black; }\n",
         encoding="utf-8",
     )
-    player_assets = tmp_path / "player-assets"
-    player_assets.mkdir()
-    monkeypatch.setattr(
-        exporter_module,
-        "_cook_web_player_assets",
-        lambda _request, _staging: ("Balance", player_assets, ()),
-    )
+    platform_cook = importlib.import_module("infernux.engine.platform_content_cook")
+
+    def cook(_request, staging, *, player_runtime_root, **_kwargs):
+        assert player_runtime_root == installed / "player"
+        data = staging / "Balance_Data"
+        data.mkdir()
+        return platform_cook.PlatformContentCookResult("Balance", data, {})
+
+    monkeypatch.setattr(platform_cook, "cook_platform_content", cook)
     monkeypatch.setattr(
         exporter_module,
         "_stage_engine_python_package",
@@ -738,7 +740,7 @@ def test_web_export_publishes_versioned_cooked_player(monkeypatch, tmp_path):
     def _build_host(
         _request,
         staging,
-        _assets,
+        player_assets,
         _details,
         _source_root,
         presentation,

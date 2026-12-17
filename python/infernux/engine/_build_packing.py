@@ -818,7 +818,7 @@ class BuildContentPackingMixin:
             "frame_pacing": self.frame_pacing,
         })
 
-    def _generate_manifest(self, final_dir: str):
+    def _generate_manifest(self, final_dir: str, gpu_physics):
         """Write BuildManifest.json with display mode, splash config, etc."""
         bs = os.path.join(
             final_dir, "Data", "ProjectSettings", "BuildSettings.json"
@@ -863,6 +863,7 @@ class BuildContentPackingMixin:
             "window_resizable": self.window_resizable,
             "render_output": self.render_output,
             "scene_guids": scene_guids,
+            "gpu_physics": gpu_physics,
             "splash_items": splash_runtime,
             "runtime_contract": player_runtime_contract_sections(flavor, features),
             "build_output": {

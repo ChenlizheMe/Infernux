@@ -167,7 +167,6 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOutline(vk::Resou
             builder.SetClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         }
         builder.ReadRendererList(rendererList);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(width, height);
         return [this, rendererList](vk::RenderContext &context) {
             if (!owner.m_outlineRenderer)
@@ -188,7 +187,6 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOutline(vk::Resou
                                                         &composited](vk::PassBuilder &builder) {
         builder.Read(writtenMask, rhi::PipelineStage::FragmentShader);
         composited = builder.WriteColor(displayTarget, 0);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(width, height);
         return [this](vk::RenderContext &context) {
             if (owner.m_outlineRenderer)

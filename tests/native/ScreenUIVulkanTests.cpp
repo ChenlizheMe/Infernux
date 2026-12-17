@@ -216,6 +216,26 @@ static void CheckTextAffineGeometry()
         const float expectedDepth = .25f * (position.x - center.x) + .5f * (position.y - center.y) + 3;
         assert(std::abs(clipped.second[index] - expectedDepth) < .001f);
     }
+    {
+        draw._ResetForNewFrame();
+        draw.PushClipRectFullScreen();
+        auto &atlas = *ImGui::GetIO().Fonts;
+        const auto original = atlas.TexRef;
+        draw.PushTextureID(original);
+        draw.AddRectFilled({-100, -100}, {-90, -90}, IM_COL32_WHITE);
+        // Model a Game list whose previous geometry uses a retired atlas.
+        draw.PushTextureID(ImTextureRef(ImTextureID{}));
+        const int start = draw.VtxBuffer.Size;
+        std::vector<float> depths;
+        geometry.Render(draw, 10, 10, right, 70, {1, 1, 1, 1}, 0, 0, 1, 0, false, false, true, true, &depths,
+                        start);
+        assert(depths == clipped.second);
+        assert(draw.VtxBuffer.Size - start == static_cast<int>(clipped.first.size()));
+        for (const auto &command : draw.CmdBuffer) {
+            if (command.ElemCount)
+                assert(command.TexRef == original);
+        }
+    }
 
     geometry.SetLayout(
         {"<color=#ff000080>q</color><color=#0000ff40>\xCC\x81</color>", "", 18.f, 0.f, 1.2f, 0.f, {}, true});
@@ -765,7 +785,6 @@ int main(int argc, char **argv)
                     builder.WriteDepth(attachments.depth);
                 builder.SetClearColor(0, 0, 0, 0);
                 builder.SetClearDepth(clearDepth, 0);
-                builder.SetDepthTest(true);
                 builder.SetRenderArea(128, 128);
                 return [&](vk::RenderContext &ctx) {
                     const auto start = std::chrono::steady_clock::now();

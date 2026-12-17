@@ -249,6 +249,9 @@ void TransformECSStore::ApplyRectLayout(Handle h, bool authored)
     const auto point = m_rectLayouts[h.index]->LocalPosition();
     if (!std::isfinite(point[0]) || !std::isfinite(point[1]) || !std::isfinite(m_localPositions[h.index].z))
         return;
+    const bool unchanged = (m_localPositions[h.index].x == point[0] && m_localPositions[h.index].y == point[1]);
+    if (!authored && unchanged && (!IsFrameCacheActiveFor(h) || !HasFrameCacheWorldPositionOverride(h)))
+        return;
     m_localPositions[h.index].x = point[0];
     m_localPositions[h.index].y = point[1];
     if (authored)
@@ -680,6 +683,140 @@ void TransformECSStore::ScatterLocalPositions(Transform *const *transforms, cons
     }
     if (count > 0)
         ++m_globalTransformSerial;
+}
+
+void TransformECSStore::ApplySkeletonLocalPoses(Transform *const *bones, const glm::vec3 *positions,
+                                                const glm::quat *rotations, const glm::vec3 *scales, size_t count)
+{
+    static thread_local std::vector<std::pair<Transform *, bool>> changedBones;
+    changedBones.clear();
+    if (changedBones.capacity() < count)
+        changedBones.reserve(count);
+
+    for (size_t i = 0; i < count; ++i) {
+        Transform *bone = bones[i];
+        if (!bone)
+            continue;
+        const Handle h = bone->GetECSHandle();
+        const uint32_t slot = h.index;
+        const glm::vec3 &pos = positions[i];
+        const glm::quat &rot = rotations[i];
+        const glm::vec3 &scl = scales[i];
+
+        const bool posFinite = std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z);
+        const bool posChanged =
+            posFinite && ((m_frameCacheActive && HasFrameCacheWorldPositionOverride(h)) || m_localPositions[slot] != pos);
+        const auto normArr = rotation::NormalizeTransform(rot.x, rot.y, rot.z, rot.w);
+        const glm::quat normRot(normArr[3], normArr[0], normArr[1], normArr[2]);
+        const bool rotChanged =
+            (m_frameCacheActive && HasFrameCacheWorldRotationOverride(h)) || m_localRotations[slot] != normRot;
+        const bool scaleChanged = m_localScales[slot] != scl;
+
+        if (!posChanged && !rotChanged && !scaleChanged)
+            continue;
+
+        if (posChanged)
+            SetLocalPosition(h, pos);
+        if (rotChanged) {
+            m_localRotations[slot] = normRot;
+            m_localEulerFromRotation[slot] = 1;
+            m_hasCachedWorldEulerAngles[slot] = 0;
+        }
+        if (scaleChanged) {
+            m_localScales[slot] = scl;
+            if (m_frameCacheActive)
+                MarkFrameCacheDirty(slot, 0x48);
+        }
+        if (posChanged || rotChanged)
+            RecordLocalPoseWrite(h, posChanged, rotChanged);
+        m_dirty[slot] = 1;
+        MarkWorldMatrixDirty(slot);
+        changedBones.emplace_back(bone, rotChanged);
+    }
+
+    if (changedBones.empty())
+        return;
+
+    m_anyWorldMatrixDirty = true;
+    ++m_globalTransformSerial;
+    if (changedBones.size() == 1) {
+        const auto &[bone, rotChanged] = changedBones.front();
+        InvalidateSubtreeFrom(bone, rotChanged, nullptr, bone, rotChanged);
+        return;
+    }
+
+    static thread_local std::vector<uint8_t> localChangeMask;
+    static thread_local std::vector<uint8_t> propagatedMask;
+    static thread_local std::vector<uint32_t> changedSlots;
+    if (localChangeMask.size() < m_alive.size())
+        localChangeMask.resize(m_alive.size(), 0);
+    if (propagatedMask.size() < m_alive.size())
+        propagatedMask.resize(m_alive.size(), 0);
+    changedSlots.clear();
+    changedSlots.reserve(changedBones.size());
+
+    for (const auto &[bone, rotChanged] : changedBones) {
+        const uint32_t slot = bone->GetECSHandle().index;
+        if (localChangeMask[slot] == 0)
+            changedSlots.push_back(slot);
+        localChangeMask[slot] |= rotChanged ? uint8_t{3} : uint8_t{1};
+    }
+
+    const bool hasObserver = static_cast<bool>(m_invalidationObserver);
+    for (uint32_t rootSlot : changedSlots) {
+        bool hasChangedAncestor = false;
+        for (uint32_t p = m_parentIndex[rootSlot]; p != UINT32_MAX; p = m_parentIndex[p]) {
+            if (p < localChangeMask.size() && localChangeMask[p] != 0) {
+                hasChangedAncestor = true;
+                break;
+            }
+        }
+        if (hasChangedAncestor)
+            continue;
+
+        Transform *rootOwner = m_owners[rootSlot];
+        uint32_t cur = rootSlot;
+        while (cur != UINT32_MAX) {
+            const uint8_t ancMask = (cur == rootSlot) ? uint8_t{0} : propagatedMask[m_parentIndex[cur]];
+            const uint8_t selfMask = cur < localChangeMask.size() ? localChangeMask[cur] : uint8_t{0};
+            const uint8_t combinedMask = static_cast<uint8_t>(ancMask | selfMask);
+            propagatedMask[cur] = combinedMask;
+
+            if (cur < m_alive.size() && m_alive[cur]) {
+                MarkWorldMatrixDirty(cur);
+                if ((combinedMask & 2u) != 0u &&
+                    !(m_frameCacheActive && HasFrameCacheWorldRotationOverride({cur, m_generations[cur]}))) {
+                    m_worldEulerExact[cur] = 0;
+                    m_fcRotationValid[cur] = 0;
+                }
+                if (hasObserver) {
+                    if (Transform *curOwner = m_owners[cur]) {
+                        if (ancMask != 0u && rootOwner)
+                            m_invalidationObserver(curOwner, nullptr, rootOwner, (ancMask & 2u) != 0u);
+                        else
+                            m_invalidationObserver(curOwner, nullptr, curOwner, (selfMask & 2u) != 0u);
+                    }
+                }
+            }
+
+            uint32_t next = (cur < m_firstChildIndex.size()) ? m_firstChildIndex[cur] : UINT32_MAX;
+            if (next == UINT32_MAX) {
+                uint32_t climb = cur;
+                while (climb != rootSlot && climb != UINT32_MAX) {
+                    const uint32_t sib = m_nextSiblingIndex[climb];
+                    if (sib != UINT32_MAX) {
+                        next = sib;
+                        break;
+                    }
+                    climb = m_parentIndex[climb];
+                }
+            }
+            cur = next;
+        }
+    }
+
+    for (uint32_t slot : changedSlots)
+        localChangeMask[slot] = 0;
 }
 
 void TransformECSStore::GatherLocalScales(Transform *const *transforms, float *out, size_t count) const

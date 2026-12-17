@@ -208,6 +208,8 @@ def export_platform_player(result: dict[str, object], destination: str) -> str:
         raise RuntimeError("The parallel module does not match the Player release or target")
     target = Path(resolved_path(destination))
     target.mkdir(parents=True, exist_ok=True)
+    physics_archive = NuitkaBuilder._native_payload_dir() / "InxPhyGpu.bin"
+    shutil.copy2(physics_archive, target / physics_archive.name)
     host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
     for name in ("Runtime.inxrt", host):
         shutil.copy2(source / name, target / name)

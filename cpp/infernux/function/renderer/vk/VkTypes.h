@@ -118,6 +118,7 @@ struct DeviceConfig
     /// Headless compute still uses a graphics/compute-capable adapter, without
     /// requiring a window surface, presentation queue or rendering features.
     bool presentation = true;
+    bool compileGraphicsPipelines = false;
     /// Native host's writable Cache directory. Empty keeps the cache in memory.
     std::string pipelineCacheDirectory;
     const char *appName = "Infernux App"; ///< Application name

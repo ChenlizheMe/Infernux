@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from threading import Event, get_ident
 
@@ -521,6 +522,140 @@ def test_same_source_concurrent_preparations_can_both_publish(engine, scene, tmp
         case.close()
 
 
+@pytest.mark.skipif((os.cpu_count() or 1) < 3, reason="The default worker pool needs two compiler workers")
+def test_cold_shader_assets_share_tickets_and_prepare_concurrently(engine, tmp_path, monkeypatch):
+    from infernux._compiler import shader
+
+    database = engine.get_asset_database()
+    registry = AssetRegistry.instance()
+    owner = get_ident()
+    paths = [tmp_path / (name + ".frag.py") for name in ("first", "second")]
+    entered = {path: Event() for path in paths}
+    release = Event()
+    workers = set()
+    guids, tickets = [], []
+    prepare = shader._prepare_source
+
+    def observe(source, path, *args, **kwargs):
+        event = entered.get(Path(path))
+        if event is not None and not kwargs["metadata_only"]:
+            workers.add(get_ident())
+            event.set()
+            assert release.wait(10)
+        return prepare(source, path, *args, **kwargs)
+
+    try:
+        for index, path in enumerate(paths):
+            path.write_text(
+                'import infernux.shader as shader\n'
+                'class Cold(shader.frag):\n'
+                f'    shader_id = {("cold_" + tmp_path.name + str(index))!r}\n'
+                '    def main(self, ctx: shader.mesh_input) -> shader.vec4:\n'
+                '        return shader.vec4(0.15, 0.35, 0.65, 1.0)\n', encoding="utf-8",
+            )
+            imported = database.import_asset(str(path))
+            assert imported, imported.error
+            guids.append(imported.guid)
+        monkeypatch.setattr(shader, "_prepare_source", observe)
+        tickets = [registry.begin_load_shader_by_guid(guid) for guid in guids]
+        shared = registry.begin_load_shader_by_guid(guids[0])
+        assert shared is tickets[0]
+
+        def complete(_):
+            if all(event.is_set() for event in entered.values()):
+                assert len(workers) == 2 and owner not in workers
+                release.set()
+            return all(ticket.complete for ticket in tickets)
+
+        pump_until(engine, complete)
+        assert release.is_set()
+        for ticket in tickets:
+            assert ticket.produced_on_worker and registry.try_commit_asset_load(ticket)
+        versions = [registry.get_asset_version(guid) for guid in guids]
+        warm = [registry.begin_load_shader_by_guid(guid) for guid in guids]
+        assert all(ticket.complete and ticket.committed for ticket in warm)
+        assert [registry.get_asset_version(guid) for guid in guids] == versions
+    finally:
+        release.set()
+        if tickets:
+            pump_until(engine, lambda _: all(ticket.complete for ticket in tickets))
+        for path, guid in reversed(list(zip(paths, guids))):
+            path.unlink()
+            assert database.delete_asset(str(path))
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 3, reason="The default worker pool needs two compiler workers")
+@pytest.mark.parametrize("cancel", [False, True])
+def test_scene_shader_batch_prepares_independent_fragments_concurrently(engine, scene, tmp_path, monkeypatch, cancel):
+    from infernux._compiler import shader
+
+    cases = [ShaderPreparationCase(engine, tmp_path / name, "unchanged") for name in ("first", "second")]
+    release = Event()
+    entered = {case.fragment: Event() for case in cases}
+    workers = set()
+    vertex_lowers = []
+    owner = get_ident()
+    ticket = None
+    try:
+        pump_until(engine, lambda _: all(case.old.complete for case in cases))
+        for case in cases:
+            assert engine.try_commit_linked_shader_programs(case.old)
+            case.fragment.write_text(case.source.replace("1.0,0.0,0.0,1.0", "0.1,0.8,0.2,1.0"), encoding="utf-8")
+        vertex = cases[0].directory / "shared.vert.py"
+        vertex_id = cases[0].name + "Vertex"
+        vertex.write_text(
+            'import infernux.shader as shader\n'
+            'class Shared(shader.vert):\n'
+            f'    shader_id = {vertex_id!r}\n'
+            '    def deform(self, vertex: shader.VertexData, ctx: shader.VertexContext) -> shader.VertexData:\n'
+            '        vertex.position_os.x += 0.125\n'
+            '        return vertex\n', encoding="utf-8",
+        )
+        cases[0].assets.append(vertex)
+        imported = engine.get_asset_database().import_asset(str(vertex))
+        assert imported, imported.error
+        for case in cases:
+            case.material.vert_shader_reference = dict(guid=imported.guid, shader_id=vertex_id, path_hint="")
+        prepare = shader._prepare_source
+
+        def observe(source, path, *args, **kwargs):
+            path = Path(path)
+            if not kwargs["metadata_only"]:
+                if path == vertex:
+                    vertex_lowers.append(get_ident())
+                first = entered.get(path)
+                if first is not None and not first.is_set():
+                    workers.add(get_ident())
+                    first.set()
+                    assert release.wait(10)
+            return prepare(source, path, *args, **kwargs)
+
+        monkeypatch.setattr(shader, "_prepare_source", observe)
+        ticket = engine.begin_prepare_linked_shader_programs([case.material_guid for case in cases])
+        assert all(event.wait(5) for event in entered.values())
+        assert len(workers) == 2 and owner not in workers
+        if cancel:
+            ticket.cancel()
+        release.set()
+        pump_until(engine, lambda _: ticket.complete)
+        if cancel:
+            assert not engine.try_commit_linked_shader_programs(ticket)
+            assert AssetRegistry.instance().get_asset_version(imported.guid) == 0
+            return
+        assert ticket.produced_on_worker and engine.try_commit_linked_shader_programs(ticket)
+        assert len(vertex_lowers) == 1 and vertex_lowers[0] != owner
+        warm = engine.begin_prepare_linked_shader_programs([case.material_guid for case in cases])
+        assert warm.complete and engine.try_commit_linked_shader_programs(warm)
+        assert len(vertex_lowers) == 1
+    finally:
+        release.set()
+        if ticket is not None:
+            ticket.cancel()
+            pump_until(engine, lambda _: ticket.complete)
+        for case in reversed(cases):
+            case.close()
+
+
 def test_material_refresh_uses_imported_domain_until_source_publication(engine, tmp_path):
     case = ShaderPreparationCase(engine, tmp_path / "imported-domain", "unchanged")
     try:
@@ -531,4 +666,95 @@ def test_material_refresh_uses_imported_domain_until_source_publication(engine, 
         material.frag_shader_reference = case.material.frag_shader_reference
         assert engine.refresh_material_pipeline(material)
     finally:
+        case.close()
+
+
+@pytest.mark.parametrize("with_host_shadow", [False, True], ids=["package_only", "package_over_loose"])
+def test_shader_observations_validate_mounted_content_and_replacement(engine, tmp_path, with_host_shadow):
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+
+    case = ShaderPreparationCase(engine, tmp_path / "packaged-author", "include")
+    mounts = VfsRegistry.instance()
+    mount = None
+    try:
+        pump_until(engine, lambda _: case.old.complete)
+        assert engine.try_commit_linked_shader_programs(case.old)
+        physical = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: physical.complete)
+        assert engine.try_commit_linked_shader_programs(physical)
+        case.old = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: case.old.complete)
+        source_files = {path: path.read_bytes() for path in (case.fragment, case.library)}
+        archive = tmp_path / "Content.inxpkg"
+        write_streaming_inxpack([(path.name, data) for path, data in source_files.items()], archive,
+                               page_align=True, force_store=True)
+        mount = mounts.mount_inxpack(str(case.directory), archive)
+        if not with_host_shadow:
+            for path in source_files:
+                path.unlink()
+        # The catalog and source receipt are unchanged, while only the package
+        # can supply the bytes. A physical stat must not supersede this ticket.
+        assert engine.try_commit_linked_shader_programs(case.old)
+        warm = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: warm.complete)
+        assert engine.try_commit_linked_shader_programs(warm)
+        previous = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: previous.complete)
+
+        replacement = tmp_path / "Replacement.inxpkg"
+        source_files[case.library] = source_files[case.library].replace(b"1.0,0.0,0.0", b"0.0,0.0,1.0")
+        source_files[case.fragment] = source_files[case.fragment].replace(b"class Prepared", b"class Replaced")
+        write_streaming_inxpack([(path.name, data) for path, data in source_files.items()], replacement,
+                               page_align=True, force_store=True)
+        mounts.unmount(mount)
+        mount = mounts.mount_inxpack(str(case.directory), replacement)
+        # The optional original loose source retains its cached file stamp.
+        # Both text preparation and validation must prefer the replaced package.
+        assert not engine.try_commit_linked_shader_programs(previous) and previous.superseded
+        current = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: current.complete)
+        assert engine.try_commit_linked_shader_programs(current)
+        removed = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: removed.complete)
+        mounts.unmount(mount)
+        mount = None
+        case.library.unlink(missing_ok=True)
+        case.fragment.unlink(missing_ok=True)
+        assert not engine.try_commit_linked_shader_programs(removed) and removed.superseded
+    finally:
+        if mount is not None:
+            mounts.unmount(mount)
+        case.fragment.write_text(case.source, encoding="utf-8")
+        case.library.write_text(case.library_source, encoding="utf-8")
+        case.close()
+
+
+@pytest.mark.parametrize("source_kind, diagnostic", [("empty_package", "Import infernux.shader once"),
+                                                    ("directory", "source is unavailable")])
+def test_invalid_shader_source_reports_failure_without_superseding(engine, tmp_path, source_kind, diagnostic):
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+
+    case = ShaderPreparationCase(engine, tmp_path / "invalid-author", "unchanged")
+    mounts = VfsRegistry.instance()
+    mount = None
+    try:
+        pump_until(engine, lambda _: case.old.complete)
+        case.fragment.unlink()
+        if source_kind == "empty_package":
+            archive = tmp_path / "Empty.inxpkg"
+            write_streaming_inxpack([(case.fragment.name, b"")], archive, page_align=True, force_store=True)
+            mount = mounts.mount_inxpack(str(case.directory), archive)
+        else:
+            case.fragment.mkdir()
+        ticket = engine.begin_prepare_linked_shader_programs([case.material_guid])
+        pump_until(engine, lambda _: ticket.complete)
+        with pytest.raises((RuntimeError, ValueError), match=diagnostic):
+            engine.try_commit_linked_shader_programs(ticket)
+        assert not ticket.superseded
+    finally:
+        if mount is not None:
+            mounts.unmount(mount)
+        if case.fragment.is_dir():
+            case.fragment.rmdir()
+        case.fragment.write_text(case.source, encoding="utf-8")
         case.close()

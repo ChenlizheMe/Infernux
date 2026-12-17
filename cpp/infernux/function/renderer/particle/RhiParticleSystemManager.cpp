@@ -302,6 +302,7 @@ struct RhiParticleSystemManager::Impl
         runtimeDesc.eventTypeCount = program.eventTypeCount;
         runtimeDesc.collisionEnabled = false;
         runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering && SupportsFusedUpdate();
+        runtimeDesc.exportReadsOnlySpawnDomain = program.exportReadsOnlySpawnDomain;
         runtimeDesc.shaderTargets = program.shaderTargets.get();
         runtimeDesc.programCache = computePrograms;
         if (!UsesGraphSpawnLayout())
@@ -586,6 +587,13 @@ struct RhiParticleSystemManager::Impl
                 desc.meshVertices = {mesh->vertices->GetBuffer(), mesh->vertices->GetByteSize()};
                 desc.meshIndices = {mesh->indices->GetBuffer(), mesh->indices->GetByteSize()};
                 desc.indexCount = mesh->indexCount;
+                if (output.mesh) {
+                    const glm::vec3 maxCorner =
+                        glm::max(glm::abs(output.mesh->GetBoundsMin()), glm::abs(output.mesh->GetBoundsMax()));
+                    const float originRadius = glm::length(maxCorner);
+                    if (std::isfinite(originRadius) && originRadius > 0.0f)
+                        desc.visibilityRadiusScale = std::max(1.0f, originRadius / 1.41421356f);
+                }
             }
             auto renderer = std::make_shared<ParticleGpuRenderer>();
             if (!renderer->Create(*device, desc)) {

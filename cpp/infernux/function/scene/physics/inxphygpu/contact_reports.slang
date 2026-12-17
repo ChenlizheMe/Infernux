@@ -6,13 +6,14 @@
 #include "contact_report_layout.slang"
 #include "constraint_data.slang"
 #include "prescribed_motion.slang"
+#include "scene_motion.slang"
 
 struct ContactReportDispatch
 {
     uint worldCount;
     uint substep;
     uint fixedStepOffset;
-    uint substepCount;
+    uint substepAndStationaryWords; // Low 16 bits: substepCount, high 16 bits: stationaryWordsPerWorld.
 };
 
 [[vk::binding(0, 0)]] StructuredBuffer<uint4> settings;
@@ -31,14 +32,45 @@ struct ContactReportDispatch
 [[vk::binding(13, 0)]] StructuredBuffer<ContactReport> sweptReports;
 [[vk::binding(14, 0)]] StructuredBuffer<uint> reportFilter;
 [[vk::binding(15, 0)]] RWStructuredBuffer<ContactReport> inlineReports;
+[[vk::binding(16, 0)]] StructuredBuffer<SceneBodyActivity> reportBodyActivity;
+
+uint reportSubstepCount()
+{
+    return reportDispatch.substepAndStationaryWords & 0xFFFFu;
+}
+
+uint reportStationaryWordsPerWorld()
+{
+    return reportDispatch.substepAndStationaryWords >> 16u;
+}
+
+uint reportStationaryBase(uint worlds)
+{
+    return worlds + worlds * reportSubstepCount() + 1u;
+}
+
+uint reportFilterStride(uint geomCount)
+{
+    return 1u + max(1u, (geomCount + 15u) >> 4u);
+}
+
+uint reportFilterFlags(uint world, uint geomCount)
+{
+    return reportFilter[world * reportFilterStride(geomCount)];
+}
 
 bool observesGeometryPair(uint world, uint geomCount, uint geomA, uint geomB, bool trigger)
 {
-    const uint wordsPerWorld = (geomCount + 15u) >> 4u;
-    const uint base = world * wordsPerWorld;
+    const uint base = world * reportFilterStride(geomCount) + 1u;
     const uint bitsA = (reportFilter[base + (geomA >> 4u)] >> ((geomA & 15u) * 2u)) & 3u;
     const uint bitsB = (reportFilter[base + (geomB >> 4u)] >> ((geomB & 15u) * 2u)) & 3u;
     return ((bitsA | bitsB) & (trigger ? 2u : 1u)) != 0u;
+}
+
+bool isBodyStationaryBit(uint world, uint worlds, uint stationaryWords, uint body)
+{
+    const uint word = stepStatus[reportStationaryBase(worlds) + world * stationaryWords + (body >> 5u)].load();
+    return (word & (1u << (body & 31u))) != 0u;
 }
 
 float3 pointSpeed<let HasPrescribed : bool>(uint geometry, uint world, float3 point)
@@ -65,10 +97,49 @@ float3 pointSpeed<let HasPrescribed : bool>(uint geometry, uint world, float3 po
 void clear_contact_report_counts(uint3 id : SV_DispatchThreadID)
 {
     const uint worlds = reportDispatch.worldCount;
+    const uint substeps = reportSubstepCount();
     if (id.x < worlds)
         stepStatus[worlds + reportDispatch.substep * worlds + id.x].store(0u);
     if (reportDispatch.substep == 0u && id.x == 0u)
-        stepStatus[worlds + worlds * reportDispatch.substepCount].store(0u);
+        stepStatus[worlds + worlds * substeps].store(0u);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clear_contact_report_counts_stationary(uint3 id : SV_DispatchThreadID)
+{
+    const uint worlds = reportDispatch.worldCount;
+    const uint substeps = reportSubstepCount();
+    if (id.x < worlds)
+        stepStatus[worlds + reportDispatch.substep * worlds + id.x].store(0u);
+    if (reportDispatch.substep == 0u && id.x == 0u)
+        stepStatus[worlds + worlds * substeps].store(0u);
+
+    const uint stationaryWords = reportStationaryWordsPerWorld();
+    const uint totalStationaryWords = worlds * stationaryWords;
+    if (reportDispatch.substep == 0u && id.x < totalStationaryWords)
+    {
+        const uint world = id.x / stationaryWords;
+        const uint wordIndex = id.x - world * stationaryWords;
+        const uint ng = settings[0].x;
+        const uint nb = settings[1].x;
+        const uint currentStep = fixedSteps[world] + reportDispatch.fixedStepOffset;
+        const uint firstBody = wordIndex << 5u;
+        const uint bitCount = firstBody < nb ? min(32u, nb - firstBody) : 0u;
+        uint mask = 0u;
+        for (uint k = 0u; k < bitCount; ++k)
+        {
+            const uint body = firstBody + k;
+            const uint lastDof = topology[ng + body].x;
+            const SceneBodyActivity act = reportBodyActivity[world * nb + body];
+            const bool stationary = lastDof == NoIndex
+                                        ? (act.marker != currentStep)
+                                        : (act.group != NoIndex && act.supports != NoIndex);
+            if (stationary)
+                mask |= (1u << k);
+        }
+        stepStatus[reportStationaryBase(worlds) + id.x].store(mask);
+    }
 }
 
 void reportContacts<let HasPrescribed : bool>(uint3 id)
@@ -85,10 +156,39 @@ void reportContacts<let HasPrescribed : bool>(uint3 id)
     if (!observesGeometryPair(id.y, limits.x, source.geometry.x, source.geometry.y, trigger))
         return;
 
+    const uint filterFlags = reportFilterFlags(id.y, limits.x);
+    if ((filterFlags & ContactReportFilterWitnessOnly) != 0u)
+    {
+        if (trigger)
+        {
+            if (source.identity.x != 0u)
+                return;
+        }
+        else if ((source.geometry.w & (ContactManifoldSupport | ContactProximity)) == 0u)
+        {
+            return;
+        }
+    }
+
     const uint worlds = reportDispatch.worldCount;
+    const uint stationaryWords = reportStationaryWordsPerWorld();
+    if ((filterFlags & ContactReportFilterSkipStationary) != 0u && stationaryWords != 0u)
+    {
+        const uint bodyA = topology[source.geometry.x].x;
+        const uint bodyB = topology[source.geometry.y].x;
+        if (isBodyStationaryBit(id.y, worlds, stationaryWords, bodyA) &&
+            isBodyStationaryBit(id.y, worlds, stationaryWords, bodyB))
+            return;
+    }
+
+    const uint substeps = reportSubstepCount();
     const uint output = id.y + reportDispatch.substep * worlds;
     const uint stride = limits.y + settings[2 + worlds].x;
     const uint2 span = reservations[index].xy;
+    if ((source.geometry.w & ContactManifoldSupport) == 0u &&
+        (source.geometry.w & ContactProximity) != 0u &&
+        (span.y == 0u || constraintState[id.y * limits.z + span.x].force <= 0.0))
+        return;
     float3 force = float3(0.0);
     if (span.y != 0u)
     {
@@ -109,7 +209,9 @@ void reportContacts<let HasPrescribed : bool>(uint3 id)
                          uint4(source.identity.x, uint(trigger), uint(span.y != 0u), 0u)};
     const uint slot = stepStatus[worlds + output].add(1u);
     reports[output * stride + slot] = rec;
-    const uint inlineSlot = stepStatus[worlds + worlds * reportDispatch.substepCount].add(1u);
+    if (worlds == 1u && substeps == 1u)
+        return;
+    const uint inlineSlot = stepStatus[worlds + worlds * substeps].add(1u);
     if (inlineSlot < InlineContactReportCapacity)
     {
         rec.identity.w |= (output << 16u);
@@ -139,6 +241,7 @@ void append_swept_contact_reports(uint3 id : SV_DispatchThreadID)
         return;
     const uint4 limits = settings[0];
     const uint worlds = reportDispatch.worldCount;
+    const uint substeps = reportSubstepCount();
     const uint output = id.y + reportDispatch.substep * worlds;
     const uint sweptCapacity = settings[2 + worlds].x;
     const uint sweptBase = id.y * (sweptCapacity + 1u);
@@ -151,7 +254,9 @@ void append_swept_contact_reports(uint3 id : SV_DispatchThreadID)
         return;
     const uint slot = stepStatus[worlds + output].add(1u);
     reports[output * (limits.y + sweptCapacity) + slot] = rec;
-    const uint inlineSlot = stepStatus[worlds + worlds * reportDispatch.substepCount].add(1u);
+    if (worlds == 1u && substeps == 1u)
+        return;
+    const uint inlineSlot = stepStatus[worlds + worlds * substeps].add(1u);
     if (inlineSlot < InlineContactReportCapacity)
     {
         rec.identity.w |= (output << 16u);

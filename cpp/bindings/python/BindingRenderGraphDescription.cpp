@@ -65,7 +65,8 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
     py::enum_<GraphMaterialFilter>(m, "GraphMaterialFilter", "Shading-model compatibility filter for renderer lists")
         .value("ALL", GraphMaterialFilter::All)
         .value("DEFERRED_COMPATIBLE", GraphMaterialFilter::DeferredCompatible)
-        .value("DEFERRED_UNSUPPORTED", GraphMaterialFilter::DeferredUnsupported);
+        .value("DEFERRED_UNSUPPORTED", GraphMaterialFilter::DeferredUnsupported)
+        .value("DYNAMIC_MOTION", GraphMaterialFilter::DynamicMotion);
 
     py::enum_<GraphBufferUsage>(m, "GraphBufferUsage", py::arithmetic(), "Allowed uses of a graph buffer")
         .value("NONE", GraphBufferUsage::None)

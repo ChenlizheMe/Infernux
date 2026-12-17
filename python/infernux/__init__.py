@@ -73,30 +73,11 @@ from infernux.batch import (
 from infernux.channel import Channel, load, store, load as channel_load, store as channel_store
 from infernux.core.vfs import VfsRegistry, VfsStat, prune_unreachable_assets, write_streaming_inxpack
 from infernux.components.fields import FormerlySerializedAs as formerly_serialized_as
-from infernux.nn.dtypes import (
-    DType,
-    QuantizationSpec,
-    float16,
-    float32,
-    float64,
-    tf32,
-    bfloat16,
-    float8_e4m3fn,
-    float8_e5m2,
-    int8,
-    uint8,
-    int16,
-    uint16,
-    int32,
-    uint32,
-    int64,
-    uint64,
-    int4,
-    uint4,
-    nf4,
-    bool_,
-    complex64,
-)
+_DTYPE_EXPORTS = frozenset({
+    "DType", "QuantizationSpec", "float16", "float32", "float64", "tf32", "bfloat16",
+    "float8_e4m3fn", "float8_e5m2", "int8", "uint8", "int16", "uint16", "int32",
+    "uint32", "int64", "uint64", "int4", "uint4", "nf4", "bool_", "complex64",
+})
 from infernux.instantiate import Instantiate, Destroy
 from infernux.lifecycle import InxPreload, PreloadContext
 
@@ -109,6 +90,10 @@ def __getattr__(name: str):
         from infernux import compute
         from infernux import jit
     """
+    if name in _DTYPE_EXPORTS:
+        value = getattr(importlib.import_module("infernux.nn.dtypes"), name)
+        globals()[name] = value
+        return value
     if name == "RenderStack":
         from infernux.renderstack import RenderStack
         globals()[name] = RenderStack
@@ -148,6 +133,10 @@ def __getattr__(name: str):
         globals()[name] = module
         return module
     raise AttributeError(f"module 'infernux' has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | _DTYPE_EXPORTS)
 
 
 # ── Public game-scripting API surface ──────────────────────────────

@@ -4,11 +4,8 @@ PlayerGUI — fullscreen-borderless ImGui GUI for standalone game playback.
 Registered as a single InxGUIRenderable that fills the entire window with
 the game camera render target.  No editor chrome, no docking, no menus.
 
-Optionally shows a **splash sequence** before revealing the game.  The
-scene may finish loading while the window is black or showing splash;
-Play starts only after that loading is done and the splash (if any) has
-finished.  The game must not already be running when the player first
-sees it.
+The startup scene is visible as soon as it can draw when there is no splash.
+An authored final splash image stays visible until the first completed Game output.
 """
 
 from __future__ import annotations
@@ -138,6 +135,7 @@ class PlayerGUI(InxGUIRenderable):
                  data_root: str = "",
                  control_channel=None,
                  activate_play: Optional[Callable[[], bool]] = None,
+                 startup_ready: Optional[Callable[[], bool]] = None,
                  render_output: Optional[dict] = None):
         super().__init__()
         self._engine = engine
@@ -157,6 +155,7 @@ class PlayerGUI(InxGUIRenderable):
         self._last_frame_time = time.time()
         self._control = control_channel
         self._activate_play = activate_play
+        self._startup_ready = startup_ready
         self._play_started = False
         self._play_start_failed = False
         self._play_start_cancelled = False
@@ -191,12 +190,21 @@ class PlayerGUI(InxGUIRenderable):
             (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5)
             | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 19)
         )
+        # Start callbacks may create textures relative to this output.
+        self._prepare_game_target(vp_w, vp_h)
+        activated = self.begin_play_when_ready()
         splash = self._splash
+        first_game_texture = 0
+        if splash is not None and splash.allows_activation and activated:
+            session = self._engine.get_player_runtime()
+            if session.is_playing:
+                native = self._engine.get_native_engine()
+                output = native._game_screen_status(session._runtime_world_id)
+                if output["completed_sequence"] and native.game_presentation_ready:
+                    first_game_texture = self._engine.get_game_texture_id()
+                if output["no_camera"] or first_game_texture:
+                    splash.release_held_image()
         showing_splash = splash is not None and not splash.is_finished
-        if not showing_splash:
-            # Start callbacks may create textures relative to this output.
-            self._prepare_game_target(vp_w, vp_h)
-            self.begin_play_when_ready()
 
         ctx.push_style_var_vec2(2, 0.0, 0.0)  # WindowPadding
         ctx.push_style_var_float(3, 0.0)      # WindowRounding
@@ -206,13 +214,15 @@ class PlayerGUI(InxGUIRenderable):
             if showing_splash:
                 native = self._engine.get_native_engine()
                 if native:
-                    splash.update(ctx, native, x0, y0, vp_w, vp_h)
-            else:
+                    splash.update(ctx, native, x0, y0, vp_w, vp_h, game_ready=False)
+            elif first_game_texture:
+                self._render_game(ctx, vp_w, vp_h, first_game_texture)
+            elif activated or splash is None:
                 self._render_game(ctx, vp_w, vp_h)
         ctx.end_window()
         ctx.pop_style_color(1)
         ctx.pop_style_var(3)
-        if showing_splash and splash.is_finished:
+        if splash is not None and splash.is_finished:
             native = self._engine.get_native_engine()
             if native:
                 splash.cleanup(native)
@@ -221,12 +231,14 @@ class PlayerGUI(InxGUIRenderable):
     # ------------------------------------------------------------------
 
     def begin_play_when_ready(self) -> bool:
-        """Start Play only after loading is done and splash (if any) has finished."""
+        """Activate after startup preparation and the splash's authored duration."""
         if self._play_started:
             return True
         if self._play_start_failed or self._play_start_cancelled:
             return False
-        if self._splash is not None and not self._splash.is_finished:
+        if self._splash is not None and not self._splash.allows_activation:
+            return False
+        if self._startup_ready is not None and not self._startup_ready():
             return False
         activate = self._activate_play
         if activate is None:
@@ -295,6 +307,10 @@ class PlayerGUI(InxGUIRenderable):
                     from infernux.engine.player_bootstrap import _plog
 
                     snapshot = dict(native.renderer_frame_snapshot) if native else {}
+                    if native:
+                        screen = native._game_screen_status(scene_manager._current_runtime_world_id)
+                        snapshot["game_completed_sequence"] = screen["completed_sequence"]
+                        snapshot["game_presented_count"] = screen["presented_count"]
                     snapshot.update(self._profile_window.finish(scene_manager, scheduler))
                     _plog(f"[FrameProfile] {snapshot}")
                 except Exception as exc:
@@ -316,7 +332,7 @@ class PlayerGUI(InxGUIRenderable):
             self._last_w = target_w
             self._last_h = target_h
 
-    def _render_game(self, ctx: InxGUIContext, vp_w: float, vp_h: float):
+    def _render_game(self, ctx: InxGUIContext, vp_w: float, vp_h: float, first_game_texture: int = 0):
         display_w = max(1, int(vp_w))
         display_h = max(1, int(vp_h))
         self._prepare_game_target(vp_w, vp_h)
@@ -330,10 +346,12 @@ class PlayerGUI(InxGUIRenderable):
         touch_viewport = (pad_x / vp_w, pad_y / vp_h, display_w / vp_w, display_h / vp_h)
         Input.set_game_viewport_size(float(display_w), float(display_h))
 
-        game_tex = self._engine.get_game_live_texture_id()
-        if not game_tex or not self._engine.get_native_engine().game_presentation_ready:
-            self._publish_pointer_view(None)
-            return
+        game_tex = first_game_texture
+        if not game_tex:
+            game_tex = self._engine.get_game_live_texture_id()
+            if not game_tex or not self._engine.get_native_engine().game_presentation_ready:
+                self._publish_pointer_view(None)
+                return
 
         ctx.set_cursor_pos_x(ctx.get_cursor_pos_x() + pad_x)
         ctx.set_cursor_pos_y(ctx.get_cursor_pos_y() + pad_y)

@@ -58,7 +58,12 @@ class RayWorldGeometry final
         return m_source;
     }
 
+    [[nodiscard]] std::string
+    DescribePreparation(const std::shared_ptr<const RayWorldGeometryPublication> &publication) const;
+
   private:
+    bool TryPublishPoseOnlyInstances(const std::shared_ptr<RayWorldGeometryPublication> &publication,
+                                     const RayWorldGeometryPublication *poseBasis);
     bool TryPublishInlineInstances(const std::shared_ptr<RayWorldGeometryPublication> &publication);
     bool SubmitDeformation(RayWorldGeometryBuild &build, RayWorldGeometryPublication &publication);
     void Observe();

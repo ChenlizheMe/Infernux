@@ -1,6 +1,6 @@
 #include "SceneRenderTarget.h"
 #include "rhi/GpuRetirementQueue.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiRenderTexture.h"
 
 #include <atomic>
@@ -173,3 +173,4 @@ void SceneRenderTarget::Cleanup()
 }
 
 } // namespace infernux
+

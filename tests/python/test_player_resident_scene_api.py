@@ -182,6 +182,27 @@ def player_worlds(scene, player_runtime, tmp_path, monkeypatch):
             service.cancel_pending_load()
 
 
+def test_player_preparation_commits_scene_work_without_advancing_time(player_runtime, player_worlds):
+    from infernux.timing import Time
+
+    state = player_worlds
+    state.load("Third", hold=True)
+    session = player_runtime.session
+    frame = Time.frame_count
+    session.prepare_frame()
+    assert state.service.is_prepared and Time.frame_count == frame
+    state.native.pause()
+    assert session.is_paused
+    assert state.service.activate_prepared_load()
+    session.prepare_frame()
+    assert not state.service.is_load_pending and Time.frame_count == frame
+    assert state.native.get_scene("Third") is not None
+    state.native.play()
+    assert not session.is_paused
+    session.prepare_frame()
+    assert Time.frame_count == frame
+
+
 def test_player_selects_and_unloads_without_editor_modules(player_worlds):
     state = player_worlds
     first_world, second_world = state.first.world_id, state.second.world_id

@@ -27,6 +27,7 @@ struct GpuParticleRendererDesc
     GpuParticleStaticBuffer meshVertices;
     GpuParticleStaticBuffer meshIndices;
     uint32_t indexCount = 0;
+    float visibilityRadiusScale = 1.0f;
     std::shared_ptr<void> meshOwner;
     std::shared_ptr<ParticleGpuRibbonTopology> ribbon;
     ParticleRibbonUvMode ribbonUvMode = ParticleRibbonUvMode::Stretch;
@@ -52,6 +53,7 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
     [[nodiscard]] bool RequiresSceneDepth() const noexcept override;
     [[nodiscard]] bool CanCastShadows() const noexcept override;
     [[nodiscard]] uint32_t VertexCount() const noexcept override;
+    [[nodiscard]] float VisibilityRadiusScale() const noexcept override;
     [[nodiscard]] rhi::BufferHandle InstanceBuffer() const noexcept override;
     [[nodiscard]] rhi::BufferHandle RenderIndexBuffer() const noexcept override;
     void ReleaseViewBinding(rhi::BufferHandle renderIndices) noexcept override;
@@ -100,6 +102,7 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
     uint32_t m_columns = 1, m_rows = 1;
     ParticleRibbonUvMode m_uvMode = ParticleRibbonUvMode::Stretch;
     float m_uvScale = 1.0f;
+    float m_visibilityRadiusScale = 1.0f;
     std::vector<ViewGroup> m_viewGroups;
 };
 

@@ -229,6 +229,10 @@ class RenderWorldFrame final
     {
         return m_activeSceneId;
     }
+    [[nodiscard]] uint64_t ActiveSceneRevision() const noexcept
+    {
+        return m_activeSceneRevision;
+    }
     [[nodiscard]] const std::shared_ptr<const RenderLightingSource> &Lighting() const noexcept
     {
         return m_sourceFrame ? m_sourceFrame->Lighting() : m_lighting;
@@ -262,6 +266,15 @@ class RenderWorldFrame final
     [[nodiscard]] uint64_t ContentRevision() const noexcept
     {
         return m_contentRevision;
+    }
+
+    [[nodiscard]] uint64_t MeshMaterialRevision() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->MeshMaterialRevision();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->MeshMaterialRevision();
+        return m_meshMaterialRevision;
     }
 
     [[nodiscard]] uint64_t PoseRevision() const noexcept
@@ -333,16 +346,20 @@ class RenderWorldFrame final
     PausedAuthorProvenance m_pausedAuthor;
     uint64_t m_simulationEpoch = 0;
     uint64_t m_activeSceneId = 0;
+    uint64_t m_activeSceneRevision = 0;
     std::shared_ptr<const RenderLightingSource> m_lighting;
     uint64_t m_worldId = 0;
     uint64_t m_structuralRevision = 0;
     uint64_t m_transformRevision = 0;
     uint64_t m_rayTransformRevision = 0;
     uint64_t m_contentRevision = 0;
+    uint64_t m_meshMaterialRevision = 0;
     uint64_t m_sourceContentRevision = 0;
+    uint64_t m_sourceMeshMaterialRevision = 0;
     uint64_t m_poseRevision = 0;
     uint64_t m_ownedTransformRevision = 0;
     uint64_t m_ownedSourceContentRevision = 0;
+    uint64_t m_ownedSourceMeshMaterialRevision = 0;
     uint64_t m_ownedPoseRevision = 0;
     uint64_t m_ownedPoseBindingRevision = 0;
     uint64_t m_frameRevision = 0;
@@ -383,15 +400,20 @@ class RenderWorldSnapshot final
         frame.m_pausedAuthor = {};
         frame.m_simulationEpoch = 0;
         frame.m_activeSceneId = 0;
+        frame.m_activeSceneRevision = 0;
         frame.m_lighting.reset();
         frame.m_worldId = 0;
         frame.m_structuralRevision = 0;
         frame.m_transformRevision = 0;
         frame.m_rayTransformRevision = 0;
         frame.m_contentRevision = 0;
+        frame.m_meshMaterialRevision = 0;
+        frame.m_sourceContentRevision = 0;
+        frame.m_sourceMeshMaterialRevision = 0;
         frame.m_poseRevision = 0;
         frame.m_ownedTransformRevision = 0;
         frame.m_ownedSourceContentRevision = 0;
+        frame.m_ownedSourceMeshMaterialRevision = 0;
         frame.m_ownedPoseRevision = 0;
         frame.m_ownedPoseBindingRevision = 0;
         Publish();

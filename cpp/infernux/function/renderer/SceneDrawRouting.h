@@ -3,8 +3,10 @@
 #include "InxRenderStruct.h"
 #include "RenderGraphDescription.h"
 #include "RendererSelection.h"
+#include "shader/ShaderProgramCode.h"
 
 #include <algorithm>
+#include <array>
 #include <core/types/ShaderProgramArtifact.h>
 #include <functional>
 #include <string_view>
@@ -12,6 +14,25 @@
 
 namespace infernux
 {
+
+/// Properties describe every pass; dependencies belong only to selected entries.
+[[nodiscard]] inline bool SceneMaterialPassReadsResource(const ShaderProgramArtifact &program,
+                                                          ShaderCompileTarget pass, ShaderCodeTarget target,
+                                                          std::string_view name) noexcept
+{
+    const auto *code = program.FindPassCode(pass, target);
+    if (!code || !code->module)
+        return false;
+    for (const auto &resource : code->module->resources) {
+        if (resource.set != 0 || resource.name != name)
+            continue;
+        const std::array<uint32_t, 2> binding{resource.set, resource.binding.binding};
+        for (const auto *entry : {code->vertex, code->fragment})
+            if (entry && std::find(entry->bindings.begin(), entry->bindings.end(), binding) != entry->bindings.end())
+                return true;
+    }
+    return false;
+}
 
 [[nodiscard]] inline bool UsesUnorderedSceneMeshBatches(const GraphCommandDesc &command) noexcept
 {
@@ -79,6 +100,7 @@ void SortSceneDrawsBackToFront(Draws &draws, Depth depth, Source source)
 {
     switch (filter) {
     case GraphMaterialFilter::All:
+    case GraphMaterialFilter::DynamicMotion:
         return true;
     case GraphMaterialFilter::DeferredCompatible:
         return artifact && artifact->FindVariant(ShaderCompileTarget::GBuffer);

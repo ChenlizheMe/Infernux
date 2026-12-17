@@ -173,6 +173,7 @@ void SceneManager::ReportFailedPhysicsWorld(RuntimeWorld &world, const char *rea
     world.handle->state = "failed";
     world.handle->retirementOutcome = "failed";
     world.handle->pendingPrimary = false;
+    simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;
     simulation.isPaused = true;
     simulation.isStepping = false;
     simulation.pausedStepPending = false;
@@ -226,7 +227,8 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         slot = slot + 1 == count ? 0 : slot + 1;
         if (!world->simulation.isPlaying || world->handle->state == "failed" || world->physics->retainingSceneTopology)
             continue;
-        if (world->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed) {
+        if (world->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed ||
+            world->physics->fixedGpuPhase == PhysicsDomain::FixedGpuPhase::Failed) {
             ReportFailedPhysicsWorld(*world, "The physical step failed; stop Play before restarting the simulation");
             return true;
         }
@@ -268,7 +270,8 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         try {
             published = ServiceCurrentWorldFrame();
         } catch (const std::exception &error) {
-            if (!world->physics->UsesGpu() || world->simulation.fixedPhase != RuntimeWorld::FixedPhase::Failed)
+            if (world->simulation.fixedPhase != RuntimeWorld::FixedPhase::Failed &&
+                world->physics->fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Failed)
                 throw;
             ReportFailedPhysicsWorld(*world, error.what());
             return true;
@@ -411,9 +414,7 @@ void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
         timeline.automaticFrame = true;
         timeline.zeroScaledFrame = admission.deltaTime == 0;
         timeline.fixedInput.reset();
-        const auto first = timeline.zeroScaledFrame ? admission.LatestInput() : timeline.latest;
         const double inputStart = timeline.acceptedTime;
-        std::vector<InputFrameLease> initial;
         std::vector<InputFrameLease> updates;
         const auto appendInput = [&](double offset, const InputFrameLease &sample, bool deliverEvents) {
             const double time = inputStart + offset;
@@ -432,11 +433,10 @@ void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
         for (const auto &sample : admission.laterInputs)
             appendInput(sample.time, sample.input, sample.deliverEvents);
         timeline.acceptedTime += admission.deltaTime;
-        if (timeline.lastInitialSource != first->sampleIdentity)
-            initial.push_back(first);
-        timeline.lastInitialSource = first->sampleIdentity;
-        world.frame.input = input.ComposeWorldInput(world.id, first, initial, world.simulation.frameTime.frameCount);
-        timeline.updateInput =
+        // UI dispatch and Update share one logical frame. Both edges of a tap
+        // can precede the final Host sample, even while game time is stopped.
+        // Fixed steps still consume only the samples up to their own boundary.
+        world.frame.input =
             input.ComposeWorldInput(world.id, timeline.latest, updates, world.simulation.frameTime.frameCount);
     } else {
         world.frame.ResetAutomaticTiming();
@@ -483,7 +483,6 @@ void SceneManager::CloseRuntimeFrame(bool completed)
         if (world.inputTimeline && world.inputTimeline->automaticFrame && m_runtimeFrameWork &&
             m_runtimeFrameWork->IsActive()) {
             frame.automaticCompletionOpportunity = m_runtimeFrameWork->Opportunity();
-            frame.automaticCompletionWasLate = m_runtimeFrameWork->IsLate();
             frame.awaitingRenderDecision = m_runtimeHasRenderOpportunity;
         }
     } else {
@@ -625,13 +624,10 @@ void SceneManager::ContinueRuntimeUpdate()
     if (GetSimulationState() != admittedState)
         return;
     if (world.frame.phase == RuntimeWorld::FramePhase::Fixed) {
-        const bool automatic = world.inputTimeline && world.inputTimeline->automaticFrame;
         while (HasPendingFixedStep() || world.simulation.fixedTimeAccumulator >= world.simulation.fixedTimeStep) {
             if (!CanContinueRuntimeFrame() || !RunFixedSimulationStep(useRuntimeScheduler, admittedState))
                 return;
         }
-        if (automatic)
-            world.frame.input = world.inputTimeline->updateInput;
         world.frame.phase = RuntimeWorld::FramePhase::Update;
         BeginRuntimePhaseScenes();
         EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformResolve);
@@ -640,7 +636,6 @@ void SceneManager::ContinueRuntimeUpdate()
     }
     if (world.frame.phase != RuntimeWorld::FramePhase::Update || !CanContinueRuntimeFrame())
         return;
-    const InputReadScope updateInputScope(world.frame.input, world.id);
     const RuntimeLogicPhaseProfile phaseProfile{world.frame, m_lastFrameProfile.gameplayUpdateMs};
     if (!world.frame.updateStarted) {
         world.frame.updateStarted = true;
@@ -880,17 +875,50 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
         return;
     }
     double requiredPeriod = (std::numeric_limits<double>::max)();
+    bool initialGpuTopologyPending = false;
+    const auto prepareInitialFixed = [&](RuntimeWorld &world) {
+        const WorldExecutionScope scope(&world);
+        auto &physics = PhysicsWorld::Instance();
+        try {
+            return physics.PrepareInitialGpuFixed();
+        } catch (const std::exception &error) {
+            // Initial topology precedes the admitted Fixed step and its failure boundary.
+            physics.FailStep(*world.physics);
+            ReportFailedPhysicsWorld(world, error.what());
+            return true;
+        }
+    };
     for (const auto &world : m_runtimeWorlds) {
-        const auto &simulation = world->simulation;
+        auto &simulation = world->simulation;
+        auto &presentation = simulation.scenePresentation;
+        if (presentation != RuntimeWorld::ScenePresentation::Inactive) {
+            const WorldExecutionScope scope(world.get());
+            if (presentation == RuntimeWorld::ScenePresentation::Capture) {
+                if (hasRenderOpportunity) {
+                    const auto revision = m_publishedWorldOrderRevision;
+                    const bool published = m_runtimeFramePublication(*world);
+                    if (revision != m_publishedWorldOrderRevision)
+                        return;
+                    if (published)
+                        presentation = RuntimeWorld::ScenePresentation::AwaitPixels;
+                }
+                continue;
+            }
+            if (!m_runtimeFramePresentation(*world))
+                continue;
+            presentation = RuntimeWorld::ScenePresentation::Inactive;
+            ResetFrameDelta();
+        }
         if (simulation.isPlaying && !simulation.isPaused) {
             requiredPeriod = (std::min)(requiredPeriod, static_cast<double>(simulation.fixedTimeStep));
             if (!explicitDelta && simulation.runtimeFrameCount == 0 && simulation.fixedStepIndex == 0 &&
                 world->frame.phase == RuntimeWorld::FramePhase::Idle && world->frame.pending.empty()) {
                 // Initial layout and pipeline preparation belongs to scene
                 // loading. Start recording wall time once Fixed can run.
-                const WorldExecutionScope scope(world.get());
-                if (!PhysicsWorld::Instance().PrepareInitialGpuFixed())
+                if (!prepareInitialFixed(*world)) {
+                    initialGpuTopologyPending = true;
                     continue;
+                }
             }
         } else if (simulation.isPlaying && simulation.pausedStepPending) {
             requiredPeriod = (std::min)(requiredPeriod, static_cast<double>(simulation.fixedTimeStep));
@@ -920,13 +948,14 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     const FrameWorkOwner::RequiredHostAllowanceScope required(work, requiredNanoseconds);
     work.Wake(m_runtimeFrameSource);
     auto &physics = PhysicsWorld::Instance();
+    if (initialGpuTopologyPending)
+        (void)physics.DispatchQueuedInxPhyGpuWork();
     physics.ServiceAdmittedGpuBatches();
     bool pending = work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; });
     physics.ServiceAdmittedGpuBatches();
-    // Settle in-flight GPU physics within every rendered or explicit-delta host visit so
-    // each DrawFrame presents an advanced world frame without uncounted intermediate draws.
-    const bool waitForSubmittedFixed = explicitDelta || hasRenderOpportunity;
-    if (pending && waitForSubmittedFixed) {
+    // Explicit stepping must finish the requested interval. In normal Play the
+    // late continuation can retire this submission after graphics and editor input.
+    if (pending && explicitDelta) {
         using Clock = std::chrono::steady_clock;
         const auto deadline = Clock::now() + std::chrono::milliseconds(250);
         while (pending && work.IsAccepting()) {
@@ -1335,7 +1364,7 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 const auto ticks = pending ? 1u : ResidentFixedTickLimit(world);
                 completed = physics.Step(world.simulation.admittedFixedDeltaTime, &profile, ticks);
             } catch (...) {
-                // Accepted GPU work may have changed its retained storage. Preserve the
+                // The solver may have changed its retained storage. Preserve the
                 // last published world and never replay this admitted step.
                 accountFixed(world.physics->completedFixedTicks, true);
                 world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;

@@ -89,6 +89,7 @@ def test_native_loop_always_exits_and_restores_gc(monkeypatch, error, gc_enabled
 
     def run():
         assert gc.isenabled() is gc_enabled
+        assert gc.get_freeze_count() == previous_frozen_count
         if gc_enabled:
             assert gc.get_threshold() == (50_000, 20, 20)
         (gc.disable if gc_enabled else gc.enable)()

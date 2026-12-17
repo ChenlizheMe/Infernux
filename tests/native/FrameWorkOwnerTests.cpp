@@ -1,4 +1,5 @@
 #include <core/threading/FrameWorkOwner.h>
+#include <function/renderer/rhi/RhiUpload.h>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -986,6 +987,163 @@ static void LateDependencySuccessorAndBlockedProgress()
     owner.EndOpportunity();
 }
 
+static void CalibrationsUseReturnedCreditAcrossSources()
+{
+    uint64_t now = 0;
+    FrameWorkOwner owner([&] { return now; });
+    owner.Configure(100, 0);
+    owner.ConfigureResources(100, 10, 100, 100);
+    bool firstDone = false, secondDone = false, knownDone = false;
+    uint64_t secondGrant = 0;
+    unsigned zeroCostAttempts = 0;
+    FrameWorkSource first;
+    first.describe = [&] {
+        FrameWorkFacts facts;
+        facts.pending = !firstDone;
+        facts.gpu.ready = facts.pending && owner.CanAdmitResource(FrameWorkResource::Gpu, 0);
+        return facts;
+    };
+    first.advance = [&](bool gpu, uint64_t) {
+        assert(gpu);
+        const auto grant = owner.AdmitResource(FrameWorkResource::Gpu, 0);
+        assert(grant == 10);
+        owner.ObserveResource(FrameWorkResource::Gpu, 2, owner.Opportunity(), grant);
+        ++now;
+        firstDone = true;
+        return true;
+    };
+    const auto firstId = owner.AddSource(std::move(first));
+    FrameWorkSource second;
+    second.describe = [&] {
+        FrameWorkFacts facts;
+        facts.pending = !secondDone;
+        facts.gpu.ready = facts.pending && owner.CanAdmitResource(FrameWorkResource::Gpu, 0);
+        return facts;
+    };
+    second.advance = [&](bool gpu, uint64_t) {
+        assert(gpu);
+        secondGrant = owner.AdmitResource(FrameWorkResource::Gpu, 0);
+        ++now;
+        secondDone = true;
+        return true;
+    };
+    const auto secondId = owner.AddSource(std::move(second));
+    FrameWorkSource zeroCost;
+    zeroCost.describe = [&] {
+        FrameWorkFacts facts;
+        facts.pending = true;
+        facts.gpu.ready = owner.CanAdmitResource(FrameWorkResource::Gpu, 0);
+        return facts;
+    };
+    zeroCost.advance = [&](bool gpu, uint64_t) {
+        assert(gpu);
+        const auto grant = owner.AdmitResource(FrameWorkResource::Gpu, 0);
+        owner.ObserveResource(FrameWorkResource::Gpu, 0, owner.Opportunity(), grant);
+        ++zeroCostAttempts;
+        ++now;
+        return false;
+    };
+    const auto zeroId = owner.AddSource(std::move(zeroCost));
+    FrameWorkSource known;
+    known.describe = [&] {
+        FrameWorkFacts facts;
+        facts.pending = !knownDone;
+        facts.gpu.ready = facts.pending && owner.CanAdmitResource(FrameWorkResource::Gpu, 2);
+        return facts;
+    };
+    known.advance = [&](bool gpu, uint64_t) {
+        assert(gpu);
+        owner.AdmitResource(FrameWorkResource::Gpu, 2);
+        ++now;
+        knownDone = true;
+        return true;
+    };
+    const auto knownId = owner.AddSource(std::move(known));
+    const auto available = [] { return FrameGpuAvailability::Ready; };
+    owner.BeginOpportunity();
+    assert(!owner.AdvanceRequired(firstId, available));
+    assert(firstDone && owner.ResourceRemaining(FrameWorkResource::Gpu) == 8);
+    assert(!owner.AdvanceRequired(secondId, available));
+    assert(secondDone && secondGrant == 8 && owner.ResourceRemaining(FrameWorkResource::Gpu) == 0);
+    assert(owner.AdvanceRequired(zeroId, available));
+    assert(zeroCostAttempts == 0); // No receipt has released the second reservation.
+    owner.ObserveResource(FrameWorkResource::Gpu, 3, owner.Opportunity(), secondGrant);
+    assert(owner.AdvanceRequired(zeroId, available));
+    assert(zeroCostAttempts == 1 && owner.ResourceRemaining(FrameWorkResource::Gpu) == 5);
+    const auto serial = owner.ProgressSerial();
+    assert(owner.AdvanceRequired(zeroId, available));
+    assert(zeroCostAttempts == 1 && owner.ProgressSerial() == serial); // Same source cannot spin on zero receipts.
+    assert(!owner.AdvanceRequired(knownId, available));
+    assert(knownDone && owner.ResourceRemaining(FrameWorkResource::Gpu) == 3);
+    owner.EndOpportunity();
+    owner.BeginOpportunity();
+    assert(owner.AdvanceRequired(zeroId, available));
+    assert(zeroCostAttempts == 2 && owner.ResourceRemaining(FrameWorkResource::Gpu) == 10);
+    owner.EndOpportunity();
+}
+
+static void NewUploadTicketsShareCompletedCopyCosts()
+{
+    rhi::UploadCostProfile costs;
+    assert(costs.Predict(32) == 0);
+    costs.Observe(32, 0);
+    assert(costs.Predict(32) == 0); // An unmeasured receipt cannot fabricate credit.
+
+    uint64_t now = 0, firstGrant = 0;
+    unsigned copies = 0;
+    FrameWorkOwner owner([&] { return now; });
+    owner.Configure(1000, 0);
+    owner.ConfigureResources(1000, 100, 1000, 320);
+    FrameWorkSource source;
+    source.describe = [&] {
+        FrameWorkFacts facts;
+        facts.pending = copies < 16;
+        facts.gpu.ready = facts.pending && owner.CanAdmitResource(FrameWorkResource::Gpu, costs.Predict(32)) &&
+                          owner.CanAdmitResource(FrameWorkResource::Transfer, 32);
+        return facts;
+    };
+    source.advance = [&](bool gpu, uint64_t) {
+        assert(gpu);
+        // Each copy represents a new ticket with no per-ticket timing history.
+        const auto prediction = costs.Predict(32);
+        const auto grant = owner.AdmitResource(FrameWorkResource::Gpu, prediction);
+        owner.AdmitResource(FrameWorkResource::Transfer, 32);
+        if (!prediction)
+            firstGrant = grant;
+        ++copies;
+        ++now;
+        return true;
+    };
+    const auto id = owner.AddSource(std::move(source));
+    const auto available = [] { return FrameGpuAvailability::Ready; };
+    owner.BeginOpportunity();
+    assert(owner.AdvanceRequired(id, available));
+    assert(copies == 1 && firstGrant == 100 && owner.ResourceRemaining(FrameWorkResource::Gpu) == 0);
+    costs.Observe(32, 4);
+    owner.ObserveResource(FrameWorkResource::Gpu, 4, owner.Opportunity(), firstGrant);
+    owner.ObserveResource(FrameWorkResource::Transfer, 32, owner.Opportunity(), 32);
+    assert(owner.AdvanceRequired(id, available));
+    assert(copies == 10); // The ten-copy transfer allowance remains authoritative.
+    assert(owner.ResourceRemaining(FrameWorkResource::Transfer) == 0);
+    assert(owner.ResourceRemaining(FrameWorkResource::Gpu) == 60);
+    owner.EndOpportunity();
+    owner.BeginOpportunity();
+    assert(!owner.AdvanceRequired(id, available));
+    assert(copies == 16 && owner.ResourceRemaining(FrameWorkResource::Gpu) == 76);
+    owner.EndOpportunity();
+
+    costs.Observe(63, 8);
+    assert(costs.Predict(32) == 8); // Preserve a measured fixed copy cost within the class.
+    costs.Observe(33, 1);
+    assert(costs.Predict(32) == 8); // A short tail does not replace the representative sample.
+    assert(costs.Predict(64) == 0); // Another size class still requires a real calibration.
+    const auto maximum = (std::numeric_limits<uint64_t>::max)();
+    costs.Observe(uint64_t{1} << 63, maximum);
+    assert(costs.Predict(maximum) == maximum);
+    costs.Reset();
+    assert(costs.Predict(32) == 0 && costs.Predict(maximum) == 0);
+}
+
 int main()
 {
     SameOpportunityTicks();
@@ -1002,5 +1160,7 @@ int main()
     LateDependencySharesBackgroundCredit();
     LateDependencyPreservesForegroundPressure();
     LateDependencySuccessorAndBlockedProgress();
+    CalibrationsUseReturnedCreditAcrossSources();
+    NewUploadTicketsShareCompletedCopyCosts();
     std::cout << "FRAME_WORK_REQUIRED_OK\n";
 }

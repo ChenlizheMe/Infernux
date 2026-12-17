@@ -1326,23 +1326,32 @@ def _wire_asset_preview(ctx):
     """Wire asset inspector and file preview callbacks."""
     ip = ctx.ip
     _t = ctx._t
+    mesh_selection_key = None
+    mesh_selection_paths = ()
 
     def _render_asset_inspector(ctx_arg, file_path, category):
+        nonlocal mesh_selection_key, mesh_selection_paths
         from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
         from infernux.engine.ui.asset_details_renderer import render_asset_inspector
         from infernux.engine.interaction import SelectionDomain, SelectionService
         try:
-            snapshot = SelectionService.instance().snapshot
             selected_paths = ()
-            if snapshot.domain is SelectionDomain.ASSET:
+            if category == "mesh":
                 from infernux.core.assets import AssetManager
 
-                database = AssetManager.require_asset_database()
-                selected_paths = tuple(
-                    str(database.get_path_from_guid(target.target_id) or "")
-                    for target in snapshot.targets
-                    if target.domain is SelectionDomain.ASSET
-                )
+                selection = SelectionService.instance()
+                snapshot = selection.snapshot
+                if snapshot.domain is SelectionDomain.ASSET:
+                    database = AssetManager.require_asset_database()
+                    key = (selection.revision, database, database.query_generation)
+                    if key != mesh_selection_key:
+                        mesh_selection_paths = tuple(
+                            str(database.get_path_from_guid(target.target_id) or "")
+                            for target in snapshot.targets
+                            if target.domain is SelectionDomain.ASSET
+                        )
+                        mesh_selection_key = key
+                    selected_paths = mesh_selection_paths
             with PostGuiMutationQueue.instance().gui_draw_scope():
                 render_asset_inspector(
                     ctx_arg,

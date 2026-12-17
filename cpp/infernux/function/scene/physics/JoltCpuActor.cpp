@@ -259,8 +259,10 @@ JPH::BodyID JoltCpuScene::ReplaceBody(uint32_t bodyId, const PreparedCpuActor &a
             previousBounds = body.GetWorldSpaceBounds();
     }
     const auto newBounds = replacement->GetWorldSpaceBounds();
-    if (previousBounds)
+    if (previousBounds) {
         bodies.RemoveBody(previousId);
+        ++m_unreclaimedBroadphaseRemovals;
+    }
     auto *previous = bodies.UnassignBodyID(previousId);
     // This owner has just released an ID slot and the replacement has no ID.
     next.native = InstallBodyAllocation(replacement);
@@ -277,6 +279,7 @@ JPH::BodyID JoltCpuScene::ReplaceBody(uint32_t bodyId, const PreparedCpuActor &a
     MarkPoseUpdate(bodyId, current);
     if (previousBounds) {
         bodies.AddBody(native, JPH::EActivation::Activate);
+        ++m_unoptimizedBroadphaseAdds;
         WakeBodiesInBounds(*previousBounds, native);
         if (!(*previousBounds == newBounds))
             WakeBodiesInBounds(newBounds, native);

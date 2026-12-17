@@ -197,6 +197,20 @@ class _ParticleGpuGraphMixin:
                     ParticleRuntimeCompatibility.LAYOUT_MIGRATABLE,
                 }
             )
+            emitter_ir = kernel.emitters[index]
+            rendering_writes_spawn = any(
+                inst.opcode in {"store_parameter", "burst_enqueue", "emitter_set_playing"}
+                for inst in emitter_ir.rendering.instructions
+            )
+            fused_writes_spawn = rendering_writes_spawn or any(
+                inst.opcode in {"store_parameter", "burst_enqueue", "emitter_set_playing"}
+                for inst in emitter_ir.update.instructions
+            )
+            export_reads_only_spawn_domain = (
+                not fused_writes_spawn
+                if source_update_render_fusion.get("eligible")
+                else not rendering_writes_spawn
+            )
             programs.append(
                 {
                     "id": emitter_id,
@@ -211,6 +225,7 @@ class _ParticleGpuGraphMixin:
                     "event_type_count": source_emitter["event_type_count"],
                     "collision_enabled": source_emitter["collision_enabled"],
                     "update_render_fusion": dict(source_update_render_fusion),
+                    "export_reads_only_spawn_domain": export_reads_only_spawn_domain,
                     "continuation": continuation_program,
                     "parameter_words": list(
                         pack_gpu_particle_parameters(

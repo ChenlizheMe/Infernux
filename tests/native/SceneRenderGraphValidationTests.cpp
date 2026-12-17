@@ -31,6 +31,44 @@ using namespace infernux;
 namespace
 {
 
+void CheckMaterialPassResourceReads()
+{
+    for (const auto target : {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl}) {
+        auto module = std::make_shared<ShaderTargetCode>();
+        module->target = target;
+        module->entries.resize(3);
+        auto &vertex = module->entries[0];
+        auto &shadow = module->entries[1];
+        auto &forward = module->entries[2];
+        vertex.stage = rhi::ShaderStage::Vertex;
+        shadow.stage = forward.stage = rhi::ShaderStage::Fragment;
+        vertex.bindings = {{0, 9}}; // A real vertex deformation buffer.
+        shadow.bindings = {{0, 1}}; // Alpha coverage samples only the cutout texture.
+        forward.bindings = {{0, 3}, {0, 7}}; // Reflection texture and color-only buffer.
+        const std::array<std::pair<const char *, uint32_t>, 4> resources{{
+            {"coverage", 1}, {"reflection", 3}, {"color_data", 7}, {"deformation", 9}}};
+        for (const auto &[name, binding] : resources) {
+            ShaderResourceLayout resource;
+            resource.name = name;
+            resource.set = 0;
+            resource.binding.binding = binding;
+            module->resources.push_back(std::move(resource));
+        }
+        ShaderProgramArtifact program;
+        program.variants.push_back({ShaderCompileTarget::Forward, 0, {{module, &vertex, &forward}}});
+        program.variants.push_back({ShaderCompileTarget::Shadow, 0, {{module, &vertex, &shadow}}});
+        assert(SceneMaterialPassReadsResource(program, ShaderCompileTarget::Forward, target, "reflection"));
+        assert(!SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "reflection"));
+        assert(!SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "color_data"));
+        assert(SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "coverage"));
+        assert(SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "deformation"));
+        shadow.bindings.clear();
+        assert(!SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "coverage"));
+        assert(SceneMaterialPassReadsResource(program, ShaderCompileTarget::Shadow, target, "deformation"));
+        assert(!SceneMaterialPassReadsResource(program, ShaderCompileTarget::Depth, target, "coverage"));
+    }
+}
+
 void CheckComputeWorkDeclarations()
 {
     using namespace rhi;
@@ -156,6 +194,41 @@ void CheckGroupedShadowCulling()
     SceneShadowMeshDemand::PrepareGroups(draws, groups);
     compare();
     assert(masks[64] == 0);
+
+    // Directional cascade frustum-extrusion planes must retain upstream casters
+    // that project onto the camera slice while rejecting casters inside the
+    // light-space ortho box whose shadow falls outside the camera slice.
+    lighting::ShadowCamera cam{};
+    cam.position = glm::vec3(0.0f, 2.0f, 0.0f);
+    cam.forward = glm::vec3(0.0f, 0.0f, 1.0f);
+    cam.right = glm::vec3(1.0f, 0.0f, 0.0f);
+    cam.up = glm::vec3(0.0f, 1.0f, 0.0f);
+    cam.verticalFovRadians = glm::radians(48.0f);
+    cam.aspect = 16.0f / 9.0f;
+    const glm::vec3 sunRayDir = glm::normalize(glm::vec3(0.6f, -0.7f, -0.35f));
+    lighting::ShadowFrame dirFrame{};
+    dirFrame.atlasSize = 4096;
+    dirFrame.views.push_back(lighting::BuildStableDirectionalCascade(
+        1u, 3u, cam, sunRayDir, 32.0f, 112.0f, lighting::ShadowAtlasRect{0, 0, 2048, 4}));
+    assert(dirFrame.views[0].cullingPlaneCount >= 6u);
+    SceneShadowMeshDemand dirDemand(dirFrame);
+    DrawCall upstreamCaster{};
+    upstreamCaster.castsShadows = true;
+    upstreamCaster.layerMask = 1;
+    const glm::vec3 receiverPt = cam.position + cam.forward * 60.0f;
+    const glm::vec3 upstreamPt = receiverPt - sunRayDir * 40.0f;
+    upstreamCaster.worldBounds = {upstreamPt - glm::vec3(0.5f), upstreamPt + glm::vec3(0.5f)};
+    assert(dirDemand.Includes(upstreamCaster));
+
+    // A caster near splitNear = 32m but shifted laterally to x = +55m (inside the
+    // far-slice width of the light ortho box, yet outside the narrow near camera
+    // frustum and downstream of the sun ray) cannot shadow the slice.
+    DrawCall offSliceCaster{};
+    offSliceCaster.castsShadows = true;
+    offSliceCaster.layerMask = 1;
+    const glm::vec3 offSlicePt = cam.position + cam.forward * 34.0f + cam.right * 62.0f + sunRayDir * 12.0f;
+    offSliceCaster.worldBounds = {offSlicePt - glm::vec3(0.5f), offSlicePt + glm::vec3(0.5f)};
+    assert(!dirDemand.Includes(offSliceCaster));
 }
 
 rhi::RenderViewContext FixtureView(uint32_t samples, uint32_t width, uint32_t height)
@@ -512,6 +585,27 @@ void CheckFullscreenBufferInput()
     assert(range.offset == 256 && range.size == 32 && range.dataOffset == 8);
     assert((range.size - range.dataOffset) / layout.stride == 2);
 
+    const GraphFullscreenBufferSource capturedSource{
+        static_cast<uint32_t>(inputs[0].buffer - graph.buffers.data())};
+    auto replacement = graph;
+    assert(RenderGraphTopologyEquals(graph, replacement));
+    // ApplyPythonGraph replaces the resource vector without rebuilding the
+    // compiled commands. Keep and invalidate its old storage deterministically
+    // so an accidentally captured address would no longer describe this input.
+    auto retiredBuffers = std::move(graph.buffers);
+    graph.buffers = std::move(replacement.buffers);
+    retiredBuffers[0].name.clear();
+    retiredBuffers[0].byteOffset = 1;
+    const auto rebind = [&graph, capturedSource, layout, &capabilities](uint64_t liveBytes) {
+        return layout.BindRange(capturedSource.Resolve(graph), liveBytes, capabilities);
+    };
+    const auto rebound = rebind(48);
+    assert(capturedSource.Resolve(graph).name == "packed_values");
+    assert(rebound.offset == 256 && rebound.size == 56 && rebound.dataOffset == 8);
+    retiredBuffers.clear();
+    retiredBuffers.shrink_to_fit();
+    assert(rebind(24).size == 32);
+
     graph.buffers[0].exportLayout->scalarType = rhi::ComputeScalarType::UInt32;
     bool rejected = false;
     try {
@@ -679,6 +773,42 @@ void CheckWorldUIDepthReplay()
 
 void CheckRayHistoryOwnership()
 {
+    // Dynamic TLAS publications may change every accepted pose while the
+    // immutable mesh-slot layout and material evidence retain their owners.
+    // Aliases deliberately have the same raw address: allocation ownership,
+    // rather than BufferResource pointer equality, defines a history cut.
+    RenderWorldFrame world;
+    const auto meshSlots = std::make_shared<int>(0);
+    const auto materialSlots = std::make_shared<int>(0);
+    raytracing::RayWorldGeometryBinding geometry;
+    geometry.meshes = std::shared_ptr<const rhi::BufferResource>(meshSlots, nullptr);
+    auto materials = std::shared_ptr<const raytracing::RayWorldMaterialPublication>(materialSlots, nullptr);
+    raytracing::RayHistoryWorldState state;
+    assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::Reset);
+    state.Accept();
+    for (uint32_t pose = 1; pose <= 96; ++pose) {
+        const auto tlas = std::make_shared<int>(0);
+        geometry.buffer = std::shared_ptr<const rhi::BufferResource>(tlas, nullptr);
+        geometry.visibilitySerial = pose;
+        assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::None);
+        assert(state.AcceptedGeometry() == pose - 1);
+        assert(state.ViewFlags() == 0);
+        state.Accept();
+        assert(state.AcceptedGeometry() == pose);
+    }
+    const auto reboundSlots = std::make_shared<int>(0);
+    const auto previousMeshes = geometry.meshes;
+    geometry.meshes = std::shared_ptr<const rhi::BufferResource>(reboundSlots, nullptr);
+    assert(geometry.meshes == previousMeshes);
+    assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::Reset);
+    state.Accept();
+    assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::None);
+    const auto reboundMaterials = std::make_shared<int>(0);
+    materials = std::shared_ptr<const raytracing::RayWorldMaterialPublication>(reboundMaterials, nullptr);
+    assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::Reset);
+    state.Accept();
+    assert(state.Update(world, geometry, materials) == raytracing::RayHistoryChange::None);
+
     RenderLightingSource day;
     day.lights.emplace_back();
     day.generation = 1;
@@ -1631,6 +1761,7 @@ RenderGraphDescription MakeAttachmentGraph(int secondColorSlot, uint32_t readOnl
 
 int main(int argc, char **argv)
 {
+    CheckMaterialPassResourceReads();
     CheckComputeWorkDeclarations();
     CheckCameraColorCommit();
     CheckScreenColorContract();

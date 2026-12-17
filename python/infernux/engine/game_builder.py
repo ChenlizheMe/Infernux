@@ -372,6 +372,7 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         package_root: str,
         *,
         platform_host: dict[str, object],
+        player_runtime_root: str | Path | None = None,
         gpu_compute_aot: bool = False,
         on_progress: Optional[Callable[[str, float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -438,11 +439,11 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                     source_snapshots=self._player_python_source_texts,
                     resource_root=resource_root,
                 )
-            self._stage_scene_shader_programs(final_dir, resource_root)
+            gpu_physics = self._stage_scene_shader_programs(final_dir, resource_root, player_runtime_root)
             self._process_build_icon(final_dir)
             self._process_splash_items(final_dir)
             self._relativize_scenes(final_dir)
-            self._generate_manifest(final_dir)
+            self._generate_manifest(final_dir, gpu_physics)
             self._cleanup_dist(final_dir)
 
             data_root = os.path.join(final_dir, f"{self.project_name}_Data")
@@ -518,7 +519,7 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
             source_snapshots=self._player_python_source_texts,
             resource_root=resource_root,
         )
-        self._stage_scene_shader_programs(final_dir, resource_root)
+        gpu_physics = self._stage_scene_shader_programs(final_dir, resource_root, self.player_runtime_root)
 
         _p(t("build.step.processing_splash"), 0.93)
         self._process_build_icon(final_dir)
@@ -528,7 +529,7 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         self._relativize_scenes(final_dir)
 
         _p(t("build.step.generating_manifest"), 0.97)
-        self._generate_manifest(final_dir)
+        self._generate_manifest(final_dir, gpu_physics)
 
         _p(t("build.step.cleaning_redundant"), 0.98)
         self._cleanup_dist(final_dir)
@@ -1449,15 +1450,27 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         self._runtime_script_guid_map = guid_map
         self._finalize_runtime_script_catalog(data_dir)
 
-    def _stage_scene_shader_programs(self, final_dir, resource_root):
+    def _stage_scene_shader_programs(self, final_dir, resource_root, player_runtime_root):
         from infernux.engine.build.shader_programs import WEB_STARTUP_GRAPHICS_FILENAME, stage_scene_shader_programs
 
         data_root = Path(final_dir, "Data")
         web = self._runtime_platform == "web"
         startup_graphics = Path(final_dir, WEB_STARTUP_GRAPHICS_FILENAME) if web else None
-        stage_scene_shader_programs(data_root, data_root / "Library" / self._RUNTIME_ASSET_RECORDS_FILENAME,
-                                    self._cooked_asset_entries, self._build_scene_guids(), resource_root,
-                                    Path(self.project_path, "Cache"), web, startup_graphics=startup_graphics)
+        gpu_physics = stage_scene_shader_programs(
+            data_root, data_root / "Library" / self._RUNTIME_ASSET_RECORDS_FILENAME, self._cooked_asset_entries,
+            self._build_scene_guids(), resource_root, Path(self.project_path, "Library", "Cache"), web,
+            startup_graphics=startup_graphics, script_sources=self._player_python_source_texts,
+            script_programs=Path(self.project_path, "ProjectSettings", "PlayerShaders.json"))
+        if gpu_physics["required"]:
+            if not player_runtime_root:
+                raise ValueError("GPU physics cook requires the selected platform Player payload directory")
+            source = Path(player_runtime_root, "InxPhyGpu.bin")
+            if not source.is_file():
+                raise FileNotFoundError(f"GPU physics archive missing from the selected Player payload: {source}")
+            destination = data_root / "Library" / "ShaderPrograms"
+            destination.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination / source.name)
+        return gpu_physics
 
 
     # Splash items

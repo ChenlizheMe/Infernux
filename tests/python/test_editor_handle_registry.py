@@ -1,5 +1,9 @@
 """Public custom Scene View handles and plugin-owned retirement."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
 import pytest
 
 from infernux.editor import (
@@ -10,6 +14,7 @@ from infernux.editor import (
 )
 from infernux.engine.ui.panel_registry import PanelRegistry
 from infernux.gizmos import Gizmos
+from infernux.lib import InxGUIContext
 from infernux.plugins.preload import _remove_editor_contribution_owner
 
 
@@ -51,6 +56,24 @@ def test_public_provider_submits_position_direction_radius_and_limit(registry):
     assert lease.close()
     assert not lease.close()
     assert registry.frame_handles == ()
+
+
+def test_scene_handle_labels_clip_with_the_native_gui_context(registry):
+    register_handle_provider("label", lambda handles: handles.label((0, 0, 0.5), "Wall"))
+    registry.collect(object())
+    ctx = Mock(spec=InxGUIContext)
+    camera = SimpleNamespace(projection_matrix=np.eye(4), view_matrix=np.eye(4))
+    viewport = SimpleNamespace(
+        image_min_x=10, image_min_y=20, image_max_x=110, image_max_y=100, width=100, height=80
+    )
+
+    registry.draw_labels(ctx, SimpleNamespace(editor_camera=camera), viewport)
+
+    assert [call[0] for call in ctx.mock_calls] == [
+        "push_draw_list_clip_rect", "draw_text", "pop_draw_list_clip_rect"
+    ]
+    ctx.push_draw_list_clip_rect.assert_called_once_with(10, 20, 110, 100)
+    ctx.draw_text.assert_called_once_with(68.0, 52.0, "Wall", 1.0, 1.0, 1.0, 1.0, 0.0)
 
 
 def test_capture_cancel_restores_value_before_resource_retirement(registry):

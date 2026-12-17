@@ -132,6 +132,8 @@ class PreloadManager:
         self._reload_adapter = None
         self._bytecode_owners = {}
         self._readiness_records = None
+        self._package_files_document = None
+        self._package_files = {}
         self._package_readiness = {}
         self.on_failure = None
         # ``infernux`` is the process-wide public facade. Gameplay modules and
@@ -463,8 +465,11 @@ class PreloadManager:
         ]
 
     def _package_file_records(self) -> dict[str, Mapping[str, object]]:
+        document = self.registry._query_document()
+        if self._package_files_document is document:
+            return self._package_files
         records: dict[str, Mapping[str, object]] = {}
-        for package in self.registry.installed():
+        for package in document["installed"]:
             for item in package.get("files", []):
                 if not isinstance(item, Mapping):
                     continue
@@ -474,6 +479,8 @@ class PreloadManager:
                         continue
                     candidate = os.path.join(self.project_root, *hint.split("/"))
                     records.setdefault(path_key(candidate), item)
+        self._package_files_document = document
+        self._package_files = records
         return records
 
     def _read_path_declarations(
@@ -600,13 +607,16 @@ class PreloadManager:
         guid_paths, native = project_guid_paths(
             self.project_root,
             engine=self.engine,
+            scripts_only=True,
         )
         if native:
+            # Published catalog paths and resolved ledger hints are canonical.
+            # Keep this batch's comparisons lexical instead of resolving each
+            # same file again for collection, ordering and owner lookup.
             candidates = {
-                path_key(path): path
+                lexical_path_key(path): path
                 for path in guid_paths.values()
                 if path.casefold().endswith((".py", ".pyc"))
-                and os.path.isfile(path)
             }
             for package in self.registry.installed():
                 for item in package.get("files", []):
@@ -626,10 +636,10 @@ class PreloadManager:
                         os.path.join(self.project_root, *hint.split("/"))
                     )
                     if os.path.isfile(path):
-                        candidates[path_key(path)] = path
+                        candidates[lexical_path_key(path)] = path
             ownership = self._path_ownership(guid_paths)
-            for path in sorted(candidates.values(), key=path_key):
-                owner = ownership.get(path_key(path))
+            for path in sorted(candidates.values(), key=lexical_path_key):
+                owner = ownership.get(lexical_path_key(path))
                 if owner is not None and (not bool(owner.get("enabled", True))
                         or self._package_readiness.get(str(owner.get("reference", "")).casefold())):
                     continue
@@ -672,6 +682,7 @@ class PreloadManager:
         guid_paths, _native = project_guid_paths(
             self.project_root,
             engine=self.engine,
+            scripts_only=True,
         )
         result: dict[str, str] = {}
         # Current catalog membership includes scripts authored after install;
@@ -725,6 +736,7 @@ class PreloadManager:
             guid_paths, _native = project_guid_paths(
                 self.project_root,
                 engine=self.engine,
+                scripts_only=True,
             )
         for package in self.registry.installed():
             for item in package.get("files", []):
@@ -805,6 +817,10 @@ class PreloadManager:
         for key in records:
             inspect_package(key)
         self._readiness_records = records
+        # Reload boundaries also re-resolve package path aliases, even when
+        # the durable ledger itself has not changed. Between those boundaries
+        # the registry's observed snapshot invalidates the shared file index.
+        self._package_files_document = None
         self._package_readiness = errors
 
     def package_readiness_errors(self, reference, *, refreshing=()):
@@ -1318,6 +1334,9 @@ def _file_stamp(path: str) -> tuple[int, int]:
 def _read_declarations(path: str, project_root: str) -> tuple[_ClassDeclaration, ...]:
     with open(path, "r", encoding="utf-8") as stream:
         tree = ast.parse(stream.read(), filename=path)
+    classes = tuple(node for node in tree.body if isinstance(node, ast.ClassDef))
+    if not classes:
+        return ()
     module = _module_name(path, project_root)
     aliases: dict[str, str] = {}
     for node in tree.body:
@@ -1333,9 +1352,7 @@ def _read_declarations(path: str, project_root: str) -> tuple[_ClassDeclaration,
                 target = f"{imported_module}.{alias.name}" if imported_module else alias.name
                 aliases[alias.asname or alias.name] = target
     result = []
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in classes:
         bases = tuple(
             value
             for base in node.bases

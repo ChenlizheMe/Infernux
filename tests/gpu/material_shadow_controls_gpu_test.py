@@ -119,6 +119,10 @@ def main():
             other_caster.enabled = False
             pipeline.msaa_samples = MSAASamples.OFF
             pipeline.shadow_resolution = 1024
+            if hasattr(pipeline, 'ssao'):
+                pipeline.ssao = False
+            if hasattr(pipeline, 'temporal_aa'):
+                pipeline.temporal_aa = False
             frontend.set_render_pipeline(pipeline)
             engine.set_game_camera_enabled(True)
             names = ('baseline','shadow','renderer_cast_off','renderer_receive_off',

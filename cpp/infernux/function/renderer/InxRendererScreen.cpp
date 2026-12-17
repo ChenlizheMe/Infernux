@@ -4,7 +4,7 @@
 #include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
 #include "gui/InxGUI.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include <algorithm>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
@@ -196,7 +196,7 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
 {
     const auto completedSample = AcquireGameScreenOutput(worldId);
     const auto output = m_gameScreenOutputs ? m_gameScreenOutputs->Find(worldId) : nullptr;
-    if (!output)
+    if (!output || output->hasScreenCamera == false)
         return 0;
     const auto &fallback = output->PresentationFallback();
     const auto &seed = completedSample ? completedSample : (fallback ? fallback : output->lastAccepted);
@@ -206,7 +206,7 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
         "GameScreenLive/" + std::to_string(worldId), seed->image->sampledColor,
         [this, worldId]() -> InxGUI::FrameImage {
             const auto output = GameScreens().Find(worldId);
-            if (!output || !GameScreens().Requested(worldId))
+            if (!output || !GameScreens().Requested(worldId) || output->hasScreenCamera == false)
                 return {};
             if (const auto &previous = output->PresentationFallback())
                 return {GetGameScreenTextureId(previous), previous};
@@ -223,7 +223,7 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
         },
         [this, worldId]() -> std::pair<uint64_t, uint64_t> {
             const auto output = GameScreens().Find(worldId);
-            if (!output || !GameScreens().Requested(worldId))
+            if (!output || !GameScreens().Requested(worldId) || output->hasScreenCamera == false)
                 return {};
             if (const auto &previous = output->PresentationFallback())
                 return {previous->generation, previous->sequence};
@@ -243,9 +243,16 @@ bool InxRenderer::IsGamePresentationReady() const
 {
     const auto worldId = PrimaryScreenWorldId();
     const auto output = m_gameScreenOutputs ? m_gameScreenOutputs->Find(worldId) : nullptr;
+    if (!output || output->hasScreenCamera == false)
+        return false;
+    if (output->PresentationFallback())
+        return true;
     const auto sample =
-        output ? (output->inFlight ? output->inFlight : (output->lastAccepted ? output->lastAccepted : output->front))
-               : nullptr;
+        output->inFlight ? output->inFlight : (output->lastAccepted ? output->lastAccepted : output->front);
+    const auto *runtime = SceneManager::Instance().GetPrimaryRuntimeWorld();
+    if (sample && runtime && runtime->id == worldId &&
+        runtime->simulation.scenePresentation != RuntimeWorld::ScenePresentation::Inactive)
+        return true;
     const auto source = SceneRenderBridge::Instance().AcquirePreparedGameFrame();
     return sample && source && sample->generation == output->generation && sample->worldId == source->WorldId() &&
            sample->simulationEpoch == source->SimulationEpoch();
@@ -280,3 +287,4 @@ void InxRenderer::ResizeGameRenderTarget(uint32_t width, uint32_t height, rhi::F
 }
 
 } // namespace infernux
+

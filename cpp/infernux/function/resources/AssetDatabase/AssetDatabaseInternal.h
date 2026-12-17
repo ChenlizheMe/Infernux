@@ -12,6 +12,7 @@
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetImporter/ConcreteImporters.h>
 #include <function/resources/AssetImporter/PluginPageTextureMetadata.h>
+#include <function/resources/AssetImporter/SceneDocumentArtifact.h>
 #include <function/resources/AssetRegistry/ArtifactFileReader.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -836,6 +837,11 @@ inline std::string
 RuntimeArtifactRelativePath(const std::string &guid, ResourceType type,
                             ImportArtifact::RuntimeArtifactKind kind = ImportArtifact::RuntimeArtifactKind::Primary)
 {
+    if (kind == ImportArtifact::RuntimeArtifactKind::SceneDocument) {
+        if (type != ResourceType::DefaultText || !IsCanonicalAssetGuid(guid))
+            throw std::invalid_argument("Invalid imported scene document identity");
+        return scene_document_artifact::RelativePath(guid);
+    }
     if (type != ResourceType::Mesh && type != ResourceType::Texture && type != ResourceType::ParticleGraph &&
         type != ResourceType::RenderTexture)
         return {};
@@ -901,8 +907,6 @@ inline nlohmann::json ReadRuntimeCatalogDocument(const std::filesystem::path &pa
 inline bool HasCurrentRuntimeArtifactHeader(const std::filesystem::path &path, ResourceType type,
                                             ImportArtifact::RuntimeArtifactKind kind)
 {
-    if (!InputFileExists(path))
-        return false;
     char buffer[32]{};
     size_t got = 0;
     if (!ReadFilePrefix(path, buffer, sizeof(buffer), got))
@@ -925,6 +929,16 @@ inline bool HasReusableRuntimeArtifact(const AssetIndexEntry &entry, ResourceTyp
         return false;
     const auto extension = asset_formats::SourceExtension(entry.normalizedPath);
     if (extension == ".scene" || extension == ".prefab") {
+        if (extension == ".scene") {
+            if (!entry.metadata.HasKey("scene_resource_references") || !entry.metadata.HasKey("scene_physics_backend"))
+                return false;
+            char header[scene_document_artifact::HeaderSize];
+            size_t got = 0;
+            const auto path = projectRoot / ToFsPath(scene_document_artifact::RelativePath(entry.guid));
+            if (!ReadFilePrefix(path, header, sizeof(header), got) ||
+                !scene_document_artifact::HasHeader(std::string_view(header, got)))
+                return false;
+        }
         if (!entry.metadata.HasKey("inline_mesh_artifacts"))
             return false;
         const auto meshes = nlohmann::json::parse(entry.metadata.GetDataAs<std::string>("inline_mesh_artifacts"));
@@ -1019,6 +1033,7 @@ TakeRuntimeArtifactWrites(std::vector<ImportArtifact::RuntimeCpuArtifact> &artif
             throw std::logic_error("Importer produced an invalid runtime CPU artifact");
         switch (artifact.kind) {
         case ImportArtifact::RuntimeArtifactKind::Primary:
+        case ImportArtifact::RuntimeArtifactKind::SceneDocument:
             if (hasPrimary)
                 throw std::logic_error("Importer produced duplicate primary runtime CPU artifacts");
             hasPrimary = true;
@@ -1141,11 +1156,27 @@ inline bool ReadFingerprint(const std::filesystem::directory_entry &entry, Asset
     return true;
 }
 
+class AssetSourceChanged final : public std::runtime_error
+{
+  public:
+    explicit AssetSourceChanged(const std::string &path)
+        : std::runtime_error("asset source changed during asynchronous refresh: " + path)
+    {
+    }
+};
+
 inline void RequireUnchangedFingerprint(const std::string &path, const AssetFileFingerprint &expected)
 {
     AssetFileFingerprint current;
-    if (!ReadFingerprint(ToFsPath(path), current) || current != expected)
-        throw std::runtime_error("asset source changed during asynchronous refresh: " + path);
+    const auto source = ToFsPath(path);
+    if (!ReadFingerprint(source, current)) {
+        std::error_code error;
+        if (std::filesystem::exists(source, error) || error)
+            throw std::runtime_error("cannot inspect asset source during asynchronous refresh: " + path);
+        throw AssetSourceChanged(path);
+    }
+    if (current != expected)
+        throw AssetSourceChanged(path);
 }
 
 inline bool IsFileRevisionCurrent(const std::filesystem::path &path, const FileInput::Revision &expected)

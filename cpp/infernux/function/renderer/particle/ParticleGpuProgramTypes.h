@@ -242,6 +242,7 @@ struct GpuParticleEmitterProgram
     uint32_t eventTypeCount = 0;
     bool collisionEnabled = false;
     bool supportsFusedUpdateRendering = false;
+    bool exportReadsOnlySpawnDomain = false;
     std::vector<uint32_t> parameterWords;
     bool preserveState = false;
     struct StateMigration

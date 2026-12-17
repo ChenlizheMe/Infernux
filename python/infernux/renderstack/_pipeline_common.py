@@ -247,16 +247,19 @@ def add_motion_vector_pass(
     clear: bool = False,
     sort_mode: str = "front_to_back",
     msaa_samples: int = 1,
+    initial_motion=None,
 ) -> object | None:
     """Rasterize motion only when this graph revision demands it."""
     from infernux.rendergraph.graph import Format
 
-    target = graph.create_texture(
+    multisampled = int(msaa_samples) > 1
+    seeded = initial_motion is not None and not multisampled
+    camera_seeded = not seeded and not multisampled
+    target = initial_motion if seeded else graph.create_texture(
         _result_texture_name(source, MOTION_TEXTURE),
         format=Format.RG16_SFLOAT,
         samples=1,
     )
-    multisampled = int(msaa_samples) > 1
     draw_target = target
     if multisampled:
         draw_target = graph.create_texture(
@@ -264,15 +267,21 @@ def add_motion_vector_pass(
             format=Format.RG16_SFLOAT,
             samples=int(msaa_samples),
         )
+    if camera_seeded:
+        with graph.add_pass(f"{source}/CameraMotion") as seed_pass:
+            seed_pass.set_texture("depth_tex", depth)
+            seed_pass.write_color(draw_target)
+            seed_pass.fullscreen_quad("infernux/internal/camera_motion")
     with graph.add_pass(f"{source}/Motion") as render_pass:
         render_pass.read(depth)
         render_pass.write_color(draw_target)
-        if clear:
+        if clear and not seeded and not camera_seeded:
             render_pass.set_clear(color=(0.0, 0.0, 0.0, 0.0))
         render_pass.draw_renderers(
             queue_range=queue_range,
             sort_mode=sort_mode,
             material_pass="motion",
+            material_filter="deferred_unsupported" if seeded else ("dynamic_motion" if camera_seeded else "all"),
         )
     if multisampled:
         # Depth resolves to the closest covered sample. Motion must come from
@@ -367,25 +376,6 @@ def add_base_color_buffer_pass(
             material_pass="base_color",
         )
     return target
-
-
-def add_standard_post_process_section(graph: "RenderGraph", result=None, *, temporal_aa: bool = False) -> None:
-    """Append the canonical camera-UI, post-process, and screen-UI tail.
-
-    Screen UI is part of the standard camera output contract, not an optional
-    RenderStack feature.  Keeping this tail unconditional also guarantees that
-    a scene without RenderStack and an empty default RenderStack compile the
-    same visible pipeline.
-
-    Temporal AA resolves after Camera UI and before every post-process effect.
-    """
-    resources = result_resources(result)
-    if temporal_aa and result is not None:
-        from infernux.renderstack._temporal_aa import add_temporal_aa
-
-        graph.camera_ui_section(resources=resources or {COLOR_TEXTURE})
-        add_temporal_aa(graph, result)
-    graph.screen_ui_section(resources=resources)
 
 
 def ensure_standard_post_process_points(graph: "RenderGraph") -> None:

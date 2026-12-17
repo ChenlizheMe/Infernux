@@ -94,6 +94,8 @@ struct ShaderProgramVariantKey
     /// set layout and other enabled device contracts.
     uint64_t deviceContract = 0;
     bool visibleInstances = false;
+    bool alphaClipEnabled = true;
+    bool rigidGeometry = false;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -105,7 +107,8 @@ struct ShaderProgramVariantKey
     friend bool operator==(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept
     {
         return lhs.program == rhs.program && lhs.target == rhs.target && lhs.deviceContract == rhs.deviceContract &&
-               lhs.visibleInstances == rhs.visibleInstances;
+               lhs.visibleInstances == rhs.visibleInstances && lhs.alphaClipEnabled == rhs.alphaClipEnabled &&
+               lhs.rigidGeometry == rhs.rigidGeometry;
     }
 
     friend bool operator!=(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept

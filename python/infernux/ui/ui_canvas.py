@@ -290,6 +290,8 @@ class UICanvas(InxUIComponent):
             self._elements_owner = go
             self._cached_elements = None
         version = self._element_dependencies.poll()
+        if self._cached_elements is not None and version == self._cached_elements_version:
+            return self._cached_elements
         topology = self._element_dependencies.topology_revision
         if self._cached_elements is None or topology != self.__dict__.get('_elements_topology'):
             self._cached_elements = tuple(self.iter_ui_elements())
@@ -298,7 +300,7 @@ class UICanvas(InxUIComponent):
             from .inx_ui_screen_component import _invalidate_rect_cache
 
             _invalidate_rect_cache(canvas=self)
-        elif version != self._cached_elements_version:
+        else:
             from .inx_ui_screen_component import _invalidate_rect_cache
             from .ui_render_revision import _invalidate_ui_command_groups
 
@@ -306,9 +308,13 @@ class UICanvas(InxUIComponent):
             # branch needs new commands.
             _invalidate_rect_cache(layout=False)
             mark_runtime_ui_dirty(self)
-            pending = list(dict.fromkeys(self._element_dependencies.policy_changes))
+            pending = list(self._element_dependencies.policy_changes)
+            visited = set()
             while pending:
                 owner = pending.pop()
+                if owner in visited:
+                    continue
+                visited.add(owner)
                 for component in owner.get_py_components():
                     _invalidate_ui_command_groups(component)
                 pending.extend(owner.get_children())
@@ -412,7 +418,13 @@ class UICanvas(InxUIComponent):
                     scene.temporal_discontinuity_revision, id(elements), policy)
         if self.__dict__.get('_hit_topology') != topology:
             self._hit_elements = tuple(element for element in elements if element.raycast_target)
-            self._hit_geometry = create_ui_transform_dependencies([e.game_object for e in self._hit_elements], [])
+            tracked = {}
+            for element in self._hit_elements:
+                go = element.game_object
+                tracked[go.id] = go
+                for ancestor in element._layout_ancestors():
+                    tracked.setdefault(ancestor.id, ancestor)
+            self._hit_geometry = create_ui_transform_dependencies(list(tracked.values()), [])
             self._hit_topology = topology
             self._hit_pose = None
             self._hit_key = None

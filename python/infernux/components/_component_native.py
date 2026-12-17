@@ -69,7 +69,7 @@ class ComponentNativeMixin:
                     # Script lifecycles invalidate their owner binding directly.
                     if valid and not self._tracks_scene_structure_binding():
                         return cached
-                    current = int(getattr(scene, "structure_version"))
+                    current = self._native_binding_scene_revision()
                 except (RuntimeError, TypeError, ValueError):
                     current, valid = None, False
                 if valid and current == version:
@@ -87,13 +87,7 @@ class ComponentNativeMixin:
             if self._game_object is not go:
                 self._game_object = go
                 self._game_object_ref = weakref.ref(go)
-            scene = getattr(self, "_native_scene", None)
-            try:
-                self._game_object_bound_version = (
-                    int(getattr(scene, "structure_version")) if scene is not None else None
-                )
-            except (RuntimeError, TypeError, ValueError):
-                self._game_object_bound_version = None
+            self._game_object_bound_version = self._native_binding_scene_revision()
             return go
         # Use weak reference if available for safety
         if self._game_object_ref is not None:
@@ -316,24 +310,41 @@ class ComponentNativeMixin:
         """
         return bool(getattr(self, "_is_builtin_component_wrapper", False))
 
+    _cached_scene_cls = None
+    _cached_scene_structure_fget = None
+
     def _capture_bound_structure_version(self) -> None:
         if not self._tracks_scene_structure_binding():
             self._bound_structure_version = None
             return
-        try:
-            scene = getattr(self, "_native_scene", None)
-            self._bound_structure_version = (
-                int(getattr(scene, "structure_version")) if scene is not None else None
-            )
-        except (TypeError, ValueError, AttributeError, RuntimeError):
-            self._bound_structure_version = None
+        self._bound_structure_version = self._native_binding_scene_revision()
 
     def _native_binding_scene_revision(self):
-        scene = getattr(self, "_native_scene", None)
+        scene = self.__dict__.get("_native_scene")
         if scene is None:
             return None
+        cls = type(scene)
+        if cls is ComponentNativeMixin._cached_scene_cls:
+            try:
+                return int(ComponentNativeMixin._cached_scene_structure_fget(scene))
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                return None
+        prop = getattr(cls, "_component_lifetime_version", None)
+        if prop is None:
+            prop = getattr(cls, "structure_version", None)
+        fget = getattr(prop, "fget", None)
+        if fget is not None:
+            ComponentNativeMixin._cached_scene_cls = cls
+            ComponentNativeMixin._cached_scene_structure_fget = fget
+            try:
+                return int(fget(scene))
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                return None
         try:
-            return int(getattr(scene, "structure_version"))
+            rev = getattr(scene, "_component_lifetime_version", None)
+            if rev is None:
+                rev = getattr(scene, "structure_version")
+            return int(rev)
         except (TypeError, ValueError, AttributeError, RuntimeError):
             return None
 
@@ -360,22 +371,34 @@ class ComponentNativeMixin:
 
     def _get_bound_native_component(self):
         """Return the native component if still alive, otherwise invalidate it."""
-        cleanup_binding = self.__dict__.get("_native_cleanup_binding")
-        if cleanup_binding is not None and not self._is_destroyed:
-            return cleanup_binding[0]
+        inst_dict = self.__dict__
+        if "_native_cleanup_binding" in inst_dict and not self._is_destroyed:
+            return inst_dict["_native_cleanup_binding"][0]
         cpp_component = self._cpp_component
         if cpp_component is None:
             return None
-        if not self._tracks_scene_structure_binding():
+        if not self._is_builtin_component_wrapper:
             return cpp_component
         if self._is_destroyed:
             self._invalidate_native_binding()
             return None
         bound = self._bound_structure_version
-        if bound is not None and self._native_binding_scene_revision() == bound:
-            return cpp_component
+        scene = inst_dict.get("_native_scene")
+        current_rev = None
+        if scene is not None:
+            fget = ComponentNativeMixin._cached_scene_structure_fget
+            if fget is not None and type(scene) is ComponentNativeMixin._cached_scene_cls:
+                try:
+                    current_rev = fget(scene)
+                    if bound is not None and current_rev == bound:
+                        return cpp_component
+                except RuntimeError:
+                    current_rev = None
+            else:
+                current_rev = self._native_binding_scene_revision()
+                if bound is not None and current_rev == bound:
+                    return cpp_component
         handle = self._native_handle
-        scene = self._native_scene
         if handle is not None and scene is not None:
             try:
                 resolved = scene._resolve_native_component(handle, self)
@@ -385,8 +408,9 @@ class ComponentNativeMixin:
                 self._invalidate_native_binding()
                 return None
             self._cpp_component = resolved
-            if self._tracks_scene_structure_binding():
-                self._capture_bound_structure_version()
+            self._bound_structure_version = (
+                int(current_rev) if current_rev is not None else self._native_binding_scene_revision()
+            )
             return resolved
         try:
             comp_id = int(cpp_component.component_id)

@@ -1,6 +1,7 @@
 #include "InxRenderer.h"
 
 #include "CaptureService.h"
+#include "FullscreenRenderer.h"
 #include "GameScreenOutputs.h"
 #include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
@@ -8,22 +9,49 @@
 #include "SceneSkyboxDraw.h"
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <core/threading/FrameWorkOwner.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <function/resources/InxMesh/InxMesh.h>
+#include <function/resources/ShaderAsset/FullscreenProgramAsset.h>
+#include <function/scene/MeshRenderer.h>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
 #include <function/scene/SceneRenderExtractor.h>
+#include <function/scene/SkinnedMeshRenderer.h>
 #include <function/scene/TransformECSStore.h>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace infernux
 {
+
+void InxRenderer::PrepareStartupGraphics(const std::string &document)
+{
+    auto cache = m_vkCore->ShaderPrograms().GetFullscreenPipelineCache();
+    for (auto &[id, key] : ReadFullscreenPipelineRecipes(document)) {
+        key.program = cache->AcquireProgram(key.shaderName);
+        m_startupGraphicsPipelines.emplace_back(id, cache->PreparePipeline(key));
+    }
+}
+
+std::vector<uint32_t> InxRenderer::PollStartupGraphics()
+{
+    std::vector<uint32_t> ready;
+    auto &pipelines = m_startupGraphicsPipelines;
+    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(), [&ready](const auto &entry) {
+                        if (!entry.second->TryPublish())
+                            return false;
+                        ready.push_back(entry.first);
+                        return true;
+                    }), pipelines.end());
+    return ready;
+}
 
 void InxRenderer::WaitForPresentation()
 {
@@ -100,15 +128,112 @@ void InxRenderer::PrepareSceneAssets(bool waitForMeshUploads)
 
     std::vector<const DrawCall *> required;
     const auto &draws = world->DrawCalls().drawCalls;
-    required.reserve(draws.size() + 1);
+    std::vector<DrawCall> inactiveDraws;
+    if (waitForMeshUploads) {
+        std::unordered_set<uint64_t> activeObjects;
+        activeObjects.reserve(draws.size());
+        for (const auto &draw : draws)
+            activeObjects.insert(draw.objectId);
+        auto &registry = AssetRegistry::Instance();
+        for (auto *renderer : manager.GetActiveMeshRenderers()) {
+            if (!renderer)
+                continue;
+            auto *object = renderer->GetGameObject();
+            if (!object || activeObjects.count(object->GetID()))
+                continue;
+            bool attachedGeometry = false;
+            const uint32_t slotCount = std::max(1u, renderer->GetMaterialCount());
+            for (uint32_t slot = 0; slot < slotCount; ++slot) {
+                DrawCall dc;
+                dc.objectId = object->GetID();
+                dc.material = renderer->GetEffectiveMaterial(slot);
+                if (!attachedGeometry && renderer->HasMeshAsset()) {
+                    const auto &assetRef = renderer->GetMeshAssetRef();
+                    if (registry.IsLoaded(assetRef.GetGuid()) &&
+                        assetRef.GetCachedVersion() == registry.GetAssetVersion(assetRef.GetGuid())) {
+                        if (auto meshPtr = assetRef.Get()) {
+                            if (auto geometry = renderer->GetAssetGeometry()) {
+                                dc.meshVertices = &geometry->vertices;
+                                dc.meshIndices = &geometry->indices;
+                                dc.meshAssetGuid = assetRef.GetGuid();
+                                dc.meshRuntimeVersion = assetRef.GetCachedVersion();
+                                dc.meshGeometryView = renderer->IsModelNodeLocal() ? MeshGeometryView::NodeLocal
+                                                                                   : MeshGeometryView::MergedModelSpace;
+                                dc.meshIndexFormat = meshPtr->GetIndexFormat();
+                                dc.meshDataOwner = geometry;
+                                if (auto *skinned = dynamic_cast<SkinnedMeshRenderer *>(renderer);
+                                    skinned && skinned->HasRuntimeSkinnedMesh()) {
+                                    dc.meshVertices = &skinned->GetRuntimeSkinnedVertices();
+                                    dc.meshIndices = &skinned->GetRuntimeSkinnedIndices();
+                                    if (const auto runtimeModel = skinned->GetRuntimeModelSnapshot()) {
+                                        dc.meshIndexFormat = runtimeModel->indexFormat;
+                                        dc.meshDataOwner = runtimeModel;
+                                    }
+                                }
+                                attachedGeometry = true;
+                            }
+                        }
+                    }
+                }
+                if (dc.material || (dc.meshVertices && dc.meshIndices))
+                    inactiveDraws.push_back(std::move(dc));
+            }
+        }
+    }
+    required.reserve(draws.size() + inactiveDraws.size() + 1);
     for (const auto &draw : draws)
+        required.push_back(&draw);
+    for (const auto &draw : inactiveDraws)
         required.push_back(&draw);
     DrawCall skyboxDraw;
     if (const auto &lighting = world->Lighting(); lighting && lighting->skyboxMaterial) {
         skyboxDraw = MakeSceneSkyboxDraw(lighting->skyboxMaterial);
         required.push_back(&skyboxDraw);
     }
+    if (waitForMeshUploads) {
+        for (const auto &scene : manager.GetAllScenes()) {
+            if (scene)
+                SceneRenderExtractor::PrepareSceneMaterials(*scene);
+        }
+        if (const auto *persistent = manager.GetRuntimePersistentScene())
+            SceneRenderExtractor::PrepareSceneMaterials(*persistent);
+    }
     m_vkCore->PrepareSceneAssets(required, waitForMeshUploads);
+    SDL_PumpEvents();
+}
+
+void InxRenderer::WarmUIMaterials(const std::vector<UIShaderMaterialBinding> &screenMaterials,
+                                  const std::vector<UIShaderMaterialBinding> &worldMaterials)
+{
+    if (!m_vkCore)
+        return;
+    auto &registry = AssetRegistry::Instance();
+    auto *database = registry.GetAssetDatabase();
+    const auto warmMaterialTextures = [&](const UIShaderMaterialBinding &binding) {
+        if (binding.materialGuid.empty())
+            return;
+        const auto material = registry.GetAsset<InxMaterial>(binding.materialGuid);
+        if (!material)
+            return;
+        m_vkCore->PrepareMaterialTextureAssets(material);
+        for (const auto &[name, property] : material->GetAllProperties()) {
+            if (property.type != MaterialPropertyType::Texture2D || material->HasRuntimeTextureOverride(name))
+                continue;
+            const auto &guid = std::get<std::string>(property.value);
+            if (guid.empty() || guid == "white" || guid == "black" || guid == "normal")
+                continue;
+            if (!database ||
+                (database->GetMetaByGuid(guid) && database->GetMetaByGuid(guid)->GetResourceType() == ResourceType::Texture)) {
+                (void)m_vkCore->ResolveMaterialTexture(guid, name, material->GetTextureSampler(name), true);
+            }
+        }
+    };
+    for (const auto &binding : screenMaterials)
+        warmMaterialTextures(binding);
+    for (const auto &binding : worldMaterials)
+        warmMaterialTextures(binding);
+    if (m_screenUIRenderer)
+        m_screenUIRenderer->WarmMaterials(screenMaterials, worldMaterials);
     SDL_PumpEvents();
 }
 
@@ -436,6 +561,17 @@ void InxRenderer::PollGpuCompletions()
     SceneManager::Instance().FinishReadyStepPresentations();
 }
 
+bool InxRenderer::HasPendingGameScreenCompletion() const
+{
+    return m_gameScreenOutputs && m_gameScreenOutputs->HasPendingCompletion();
+}
+
+void InxRenderer::PollGameScreenCompletions()
+{
+    if (HasPendingGameScreenCompletion())
+        m_gameScreenOutputs->Poll(true);
+}
+
 void InxRenderer::RetireReplacedViewTargets()
 {
     if (m_replacedViewTargets.empty())
@@ -493,40 +629,16 @@ size_t InxRenderer::TrimGpuResidencyBudget()
     auto bytesToRetire = (std::max)(snapshot.runtimeOverBudgetBytes, uncoveredPressure);
     size_t evicted = m_gui ? m_gui->TrimImGuiTextureBudget() : 0;
     while (bytesToRetire) {
-        enum class Domain
-        {
-            None,
-            Mesh,
-            Texture,
-        };
-        Domain domain = Domain::None;
-        GpuEvictionCandidate selected;
-        const auto consider = [&](Domain candidateDomain, GpuEvictionCandidate candidate) {
-            if (!candidate.valid)
-                return;
-            if (!selected.valid || candidate.lastUsedFrame < selected.lastUsedFrame ||
-                (candidate.lastUsedFrame == selected.lastUsedFrame &&
-                 candidate.residentBytes > selected.residentBytes)) {
-                selected = candidate;
-                domain = candidateDomain;
-            }
-        };
-        consider(Domain::Mesh, m_vkCore->Residency().PeekOldestMeshGpuEvictable());
-        consider(Domain::Texture, m_vkCore->Residency().PeekOldestTextureGpuEvictable());
-        if (!selected.valid)
+        auto &residency = m_vkCore->Residency();
+        const auto mesh = residency.PeekOldestMeshGpuEvictable();
+        const auto texture = residency.PeekOldestTextureGpuEvictable();
+        if (!mesh.valid && !texture.valid)
             break;
 
-        uint64_t releasedBytes = 0;
-        switch (domain) {
-        case Domain::Mesh:
-            releasedBytes = m_vkCore->Residency().EvictOldestMeshGpu();
-            break;
-        case Domain::Texture:
-            releasedBytes = m_vkCore->Residency().EvictOldestTextureGpu();
-            break;
-        case Domain::None:
-            break;
-        }
+        const bool evictTexture =
+            texture.valid && (!mesh.valid || texture.lastUsedFrame < mesh.lastUsedFrame ||
+                              (texture.lastUsedFrame == mesh.lastUsedFrame && texture.residentBytes > mesh.residentBytes));
+        const uint64_t releasedBytes = evictTexture ? residency.EvictOldestTextureGpu() : residency.EvictOldestMeshGpu();
         if (releasedBytes == 0)
             break;
         bytesToRetire -= (std::min)(bytesToRetire, releasedBytes);
@@ -541,3 +653,4 @@ std::vector<GpuAssetResidencyRecord> InxRenderer::GetAssetGpuResidency() const
 }
 
 } // namespace infernux
+

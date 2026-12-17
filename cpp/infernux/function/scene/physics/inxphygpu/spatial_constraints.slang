@@ -4,14 +4,14 @@
 
 #include "model.slang"
 #include "constraint_data.slang"
-#include "constraint_parameters.slang"
+#include "constraint_rigid_columns.slang"
+#include "contact_avbd_data.slang"
 #include "constraint_stream.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
 #include "solver_worlds.slang"
 #include "scene_joint_state.slang"
 
-static const uint SpatialEqualityWords = 9;
 static const uint SceneHinge = 1;
 static const uint SceneSlider = 2;
 static const uint SceneDistance = 3;
@@ -25,7 +25,6 @@ struct HingeDrive
 };
 
 [[vk::binding(1, 0)]] StructuredBuffer<uint4> spatialModel;
-[[vk::binding(2, 0)]] StructuredBuffer<uint> equalityActive;
 [[vk::binding(3, 0)]] StructuredBuffer<Pose> bodyPose;
 [[vk::binding(4, 0)]] StructuredBuffer<float4> subtreeCom;
 [[vk::binding(6, 0)]] StructuredBuffer<SpatialMotion> centeredDof;
@@ -46,6 +45,19 @@ struct HingeDrive
 [[vk::binding(23, 0)]] RWStructuredBuffer<uint4> anchorParameters;
 [[vk::binding(24, 0)]] StructuredBuffer<uint2> anchorCopies;
 [[vk::binding(25, 0)]] StructuredBuffer<uint4> predecessorParameters;
+[[vk::binding(26, 0)]] StructuredBuffer<uint4> prescribedVelocityBodies;
+
+void storeSpatialColumn(uint world, uint offset, ConstraintColumn value)
+{
+    const uint4 limits = settings[0];
+    uint address = world * limits.w + offset;
+    if ((settings[1].w & RigidContactColumns) != 0u)
+    {
+        const uint capacity = rigidHardColumnCapacity(settings);
+        address = rigidHardColumnBase(limits, world, capacity) + offset % capacity;
+    }
+    columns[address] = value;
+}
 
 struct SpatialEndpoint
 {
@@ -86,6 +98,7 @@ struct AxialRow
     float4 response; // Distance, reference acceleration, inverse regularization, force cap.
     float direction;
     uint kind;
+    uint avbdRole;
 };
 
 struct AxialRows
@@ -202,12 +215,11 @@ void read_scene_joint_motion(uint3 id : SV_DispatchThreadID)
 
 void appendAxisResponse(inout AxialRows result, float reference, float diagonal, uint kind, float cap)
 {
-    result.rows[result.count++] = {float4(0.0, reference, diagonal, cap), 1.0, kind};
+    result.rows[result.count++] = {float4(0.0, reference, diagonal, cap), 1.0, kind, 0u};
 }
 
 void appendAxisLimit<let Linear : bool>(inout AxialRows result, float2 limit, float value, float speed, float weight,
-                                       float timestep, uint flags, ConstraintParameters parameters, float2 spring,
-                                       bool lowerCanBind)
+                                       float timestep, float2 spring, bool lowerCanBind)
 {
     const float predicted = value + timestep * speed;
     const bool locked = limit.x == limit.y;
@@ -219,6 +231,7 @@ void appendAxisLimit<let Linear : bool>(inout AxialRows result, float2 limit, fl
         const float error = direction * (value - (upper ? limit.y : limit.x));
         const float velocity = direction * speed;
         const uint kind = locked ? EqualityRow : LimitRow;
+        const float hardDiagonal = 1.0 / max(weight, ContactSolverMinValue);
         float reference, diagonal;
         if (spring.x > 0.0)
         {
@@ -226,30 +239,19 @@ void appendAxisLimit<let Linear : bool>(inout AxialRows result, float2 limit, fl
             diagonal = timestep * damping;
             reference = -(spring.x * error + damping * velocity) / diagonal;
         }
-        else if (Linear && !locked)
-        {
-            // Limit the end-of-substep velocity to the remaining travel. Correct any
-            // existing penetration gradually instead of injecting a restitution impulse.
-            const float gap = error < 0.0 ? 0.2 * error : error;
-            diagonal = constraintDiagonal(weight, MaxImpedance);
-            reference = -(gap + timestep * velocity) / (timestep * timestep);
-        }
         else
         {
-            const float3 kbi = impedanceParameters(parameters, error, timestep, false);
-            const ConstraintRow row = makeConstraintRow(uint4(0u), kind, kbi, error, 0.0, velocity, weight,
-                                                       0.0, 0.0, timestep, flags, parameters.reference.x);
-            reference = row.state.w;
-            diagonal = row.diagonal;
-            if (!locked && velocity < 0.0)
-                reference = max(reference, -(error + timestep * velocity) / (timestep * timestep));
+            const float gap = !locked && error < 0.0 ? (1.0 - AvbdAlpha) * error :
+                              (locked ? (1.0 - AvbdAlpha) * error : error);
+            diagonal = hardDiagonal;
+            reference = -(gap + timestep * velocity) / (timestep * timestep);
         }
-        result.rows[result.count++] = {float4(error, reference, diagonal, 0.0), direction, kind};
+        const uint role = spring.x > 0.0 ? 0u : avbdLimitRole(Linear ? 2u : 5u, locked, upper);
+        result.rows[result.count++] = {float4(error, reference, diagonal, 0.0), direction, kind, role};
     }
 }
 
-AxialRows hingeRows(uint4 controls, HingeDrive drive, float angle, float speed, float weight, float timestep, uint flags,
-                    ConstraintParameters parameters)
+AxialRows hingeRows(uint4 controls, HingeDrive drive, float angle, float speed, float weight, float timestep)
 {
     AxialRows result;
     result.count = 0;
@@ -258,7 +260,7 @@ AxialRows hingeRows(uint4 controls, HingeDrive drive, float angle, float speed, 
     const float3 passive = drive.passive.xyz;
     const bool limited = controls.x != 0;
     if (limited)
-        appendAxisLimit<false>(result, limit, angle, speed, weight, timestep, flags, parameters, float2(0.0), true);
+        appendAxisLimit<false>(result, limit, angle, speed, weight, timestep, float2(0.0), true);
     const float motorDiagonal = timestep * (motor.z + motor.y * timestep);
     if (motorDiagonal > 0.0 && motor.w > 0.0)
     {
@@ -282,6 +284,7 @@ struct AngularRow
     float3 axis; // Jacobian direction in the connected endpoint frame.
     float4 response;
     uint kind;
+    uint avbdRole;
 };
 
 struct AngularRows
@@ -341,7 +344,7 @@ float4 limitSwingTwistTarget(float4 q, float4 limits, bool elliptic)
 }
 
 void appendAngularLimit(inout AngularRows result, float value, float2 bounds, float3 gradient,
-                        float3 relativeVelocity, float weight, float timestep, bool hasLower = true,
+                        float3 relativeVelocity, float weight, float timestep, uint coordinate, bool hasLower = true,
                         float2 spring = float2(0.0))
 {
     const float width = length(gradient);
@@ -357,13 +360,14 @@ void appendAngularLimit(inout AngularRows result, float value, float2 bounds, fl
         return;
     const float direction = upper ? -1.0 : 1.0;
     const float distance = direction * (value - (upper ? bounds.y : bounds.x)) / width;
-    const float gap = locked || distance < 0.0 ? 0.2 * distance : distance;
+    const float gap = locked || distance < 0.0 ? (1.0 - AvbdAlpha) * distance : distance;
     const float damping = spring.y + timestep * spring.x;
-    const float diagonal = spring.x > 0.0 ? timestep * damping : constraintDiagonal(weight, MaxImpedance);
+    const float diagonal = spring.x > 0.0 ? timestep * damping : 1.0 / max(weight, ContactSolverMinValue);
     const float reference = spring.x > 0.0 ? -(spring.x * distance + damping * direction * speed) / diagonal :
         -(gap + timestep * direction * speed) / (timestep * timestep);
     result.rows[result.count++] = {direction * axis, float4(distance, reference, diagonal, 0.0),
-                                   locked ? EqualityRow : LimitRow};
+                                   locked ? EqualityRow : LimitRow,
+                                   spring.x > 0.0 ? 0u : avbdLimitRole(coordinate, locked, upper)};
 }
 
 struct SwingTwistDifferential
@@ -430,7 +434,7 @@ AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, floa
     if (angles.x > -PhysicsPi || angles.y < PhysicsPi)
     {
         const float angle = wrapTwistToRange(coordinates.twist, angles.xy);
-        appendAngularLimit(result, angle, angles.xy, twist, relativeVelocity, weight, timestep);
+        appendAngularLimit(result, angle, angles.xy, twist, relativeVelocity, weight, timestep, 3u);
     }
 
     const bool elliptic = modes.x == 0 && all(swingLimits > 0.0) && any(swingLimits < PhysicsPi);
@@ -442,7 +446,7 @@ AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, floa
         {
             const float2 gradient = 2.0 * midSwing.yz / (radius * radius);
             appendAngularLimit(result, dot(ellipse, ellipse), float2(0.0, 1.0),
-                               gradient.x * swingY + gradient.y * swingZ, relativeVelocity, weight, timestep, false);
+                               gradient.x * swingY + gradient.y * swingZ, relativeVelocity, weight, timestep, 6u, false);
         }
         else
         {
@@ -450,7 +454,7 @@ AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, floa
             const float2 direction = normalize(midSwing.yz);
             const float bound = 2.0 * asin(min(1.0, 1.0 / length(direction / radius)));
             appendAngularLimit(result, 2.0 * atan2(length(swing.yz), swing.x), float2(0.0, bound),
-                               float3(0.0, direction), relativeVelocity, weight, timestep, false);
+                               float3(0.0, direction), relativeVelocity, weight, timestep, 6u, false);
         }
     }
     else
@@ -466,7 +470,7 @@ AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, floa
                 const float angle = swing.x == 0.0 && currentPart == 0.0 ? 0.0 : 2.0 * atan2(currentPart, swing.x);
                 const float3 gradient = (2.0 / norm) * (h * derivatives[axis] - part * dh);
                 appendAngularLimit(result, angle, float2(-swingLimits[axis], swingLimits[axis]), gradient,
-                                   relativeVelocity, weight, timestep);
+                                   relativeVelocity, weight, timestep, 3u+axis);
             }
         }
     }
@@ -501,7 +505,7 @@ AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, floa
             reference = (spring.x * (2.0 * offset[axis + 1] + timestep * errorVelocity) +
                 spring.y * errorVelocity) / diagonal;
         }
-        result.rows[result.count++] = {direction, float4(0.0, reference, diagonal, cap), FrictionRow};
+        result.rows[result.count++] = {direction, float4(0.0, reference, diagonal, cap), FrictionRow, 0u};
     }
     return result;
 }
@@ -533,7 +537,7 @@ void emitSceneAxisLocks<let Controlled : bool>(uint3 id)
 
     const uint4 limits = settings[0];
     const uint dofBase = id.y * config.y + body.dofs.x;
-    uint column = id.y * limits.w + block.y;
+    uint column = block.y;
     uint row = id.y * limits.z + block.x;
     const SpatialMotion motion = bodyVelocity[bodyIndex];
     const float4 rotation = bodyPose[bodyIndex].rotation;
@@ -556,13 +560,15 @@ void emitSceneAxisLocks<let Controlled : bool>(uint3 id)
             weight = dot(principal, principal / body.inertiaMass.xyz);
         }
         const float target = -speed * invDt - (angular ? 0.0 : transport[axis]);
-        rows[row++] = {uint4(column - id.y * limits.w, width, bodyRow, bit), float4(0.0, 0.0, speed, target),
-                      constraintDiagonal(weight, MaxImpedance), 0.0, EqualityRow};
+        const ConstraintRow lockRow = {uint4(column, width, bodyRow, bit),
+            float4(0.0, 0.0, speed, target), 1.0 / max(weight, ContactSolverMinValue), 0.0, EqualityRow, 0u};
+        rows[row++] = avbdSceneHardRow(lockRow, config.w, avbdHardRole(bit, angular) | AvbdAxisLockRole,
+                                       weight, angular ? 0.0 : transport[axis], 1.0 / invDt);
         // The independent free body's centered motion basis is already based at its COM.
         for (uint entry = 0; entry < width; ++entry)
         {
             const SpatialMotion basis = centeredDof[dofBase + entry];
-            columns[column++] = {body.dofs.x + entry, angular ? basis.angular[axis] : basis.linear[axis]};
+            storeSpatialColumn(id.y, column++, {body.dofs.x + entry, angular ? basis.angular[axis] : basis.linear[axis]});
         }
     }
 }
@@ -594,13 +600,13 @@ uint4 worldSceneJointWeights(uint world, uint row)
     return spatialModel[(rows == tableRows ? 0u : world * tableRows) + row];
 }
 
-void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions : bool>(uint3 id)
+void emitSpatialRows<let Controlled : bool, let Reactions : bool>(uint3 id)
 {
-    const uint4 model = spatialModel[0]; // Descriptor count, then parameter or equality activation stride.
+    const uint4 model = spatialModel[0]; // Descriptor count, then parameter stride.
     if (id.x >= model.x)
         return;
-    const uint record = 1 + (SceneJoint ? SceneJointWords : SpatialEqualityWords) * id.x;
-    const uint4 source = spatialModel[record]; // equality id, first body, second body, Jacobian width
+    const uint record = 1 + SceneJointWords * id.x;
+    const uint4 source = spatialModel[record]; // joint id, first body, second body, Jacobian width
     const uint reactionIndex = id.y * model.x + source.x;
     if (Reactions)
     {
@@ -610,14 +616,12 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
     }
     if (Controlled && !jointHasAwakeEndpoint(id.y, source.yz))
         return;
-    if (!SceneJoint && equalityActive[id.y * model.y + source.x] == 0)
-        return;
     const uint4 span = spatialModel[record + 1]; // first welded body, second welded body, support offset, height
     const uint4 limits = settings[0];
     const uint4 config = settings[1];
     const uint bodyBase = id.y * config.x;
     const uint dofBase = id.y * config.y;
-    const uint4 joint = SceneJoint ? spatialModel[record + 9] : uint4(0u, 0u, 0u, NoIndex);
+    const uint4 joint = spatialModel[record + 9];
     const uint jointType = joint.x;
     const bool hinge = jointType == SceneHinge;
     const bool slider = jointType == SceneSlider;
@@ -625,20 +629,19 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
     const bool swingTwist = jointType == SceneSwingTwist;
     const uint linearRows = distance ? 0u : (slider ? 2u : 3u);
     const uint angularRows = span.w - linearRows;
-    const uint4 reference = SceneJoint ? worldSceneJointWeights(id.y, record + 8u)
-                                           : spatialModel[record + 8u]; // roots and inverse weights
+    const uint4 reference = worldSceneJointWeights(id.y, record + 8u); // roots and inverse weights
     const float4 anchorA = asfloat(spatialModel[record + 4]);
     const float4 orientationA = asfloat(spatialModel[record + 6]);
     const uint parameterBase = id.y * model.y;
     Pose frameB = {asfloat(spatialModel[record + 5]), asfloat(spatialModel[record + 7])};
-    if (SceneJoint && joint.w != NoIndex)
+    if (joint.w != NoIndex)
         frameB = connectedFrame(record, parameterBase, joint.w);
     const SpatialEndpoint a = equalityEndpoint(bodyBase, source.y, span.x, reference.x, anchorA.xyz,
                                                orientationA);
     const SpatialEndpoint b = equalityEndpoint(bodyBase, source.z, span.y, reference.y, frameB.position.xyz,
                                                frameB.rotation);
-    const SpatialMotion bodyVelA = SceneJoint ? bodyVelocity[bodyBase + source.y] : spatial(float3(0.0), float3(0.0));
-    const SpatialMotion bodyVelB = SceneJoint ? bodyVelocity[bodyBase + source.z] : spatial(float3(0.0), float3(0.0));
+    const SpatialMotion bodyVelA = bodyVelocity[bodyBase + source.y];
+    const SpatialMotion bodyVelB = bodyVelocity[bodyBase + source.z];
     const float4 orientationBInverse = conjugateQuaternion(b.orientation);
     const float4 relative = mulQuat(orientationBInverse, a.orientation);
     const float3 relativeVelocity = rotateVector(a.omega - b.omega, orientationBInverse);
@@ -652,7 +655,6 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
         rotateVector(pointVelocity - cross(b.omega, separation), orientationBInverse) : float3(0.0);
     const float speed = hinge ? dot(hingeAxis, a.omega - b.omega) :
                        (slider ? slideVelocity.z : dot(radial, pointVelocity));
-    const ConstraintParameters parameters = {asfloat(spatialModel[record + 2]), asfloat(spatialModel[record + 3])};
     const float timestep = asfloat(settings[2 + id.y].x);
     const uint parameterIndex = parameterBase + joint.y;
     AxialRows axial;
@@ -676,7 +678,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
             if (any(target != 0.0))
                 drive.motor.x = hingeCoordinate(target);
         }
-        axial = hingeRows(controls, drive, theta, speed, asfloat(reference.w), timestep, config.w, parameters);
+        axial = hingeRows(controls, drive, theta, speed, asfloat(reference.w), timestep);
     }
     else if (slider || distance)
     {
@@ -687,7 +689,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
             const float2 spring = distance ? asfloat(sceneParameters[parameterIndex + 1].xy) : float2(0.0);
             // A range starting at zero permits its attachment points to cross.
             appendAxisLimit<true>(axial, limit, slider ? slide.z : separationLength, speed, asfloat(reference.z),
-                                  timestep, config.w, parameters, spring, !distance || limit.x > 0.0);
+                                  timestep, spring, !distance || limit.x > 0.0);
         }
     }
     const uint totalRows = span.w + axial.count + swing.count;
@@ -696,7 +698,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
     const uint2 block = reserveConstraintBlock(id.y, totalRows, source.w);
     if (block.x == NoIndex)
         return;
-    const uint columnBase = id.y * limits.w + block.y;
+    const uint columnBase = block.y;
     const float torqueScale = anchorA.w;
     float3 linearVelocity = float3(0.0);
     float3 angularVelocity = float3(0.0);
@@ -713,10 +715,8 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
         const SpatialMotion motion = centeredDof[index];
         const SpatialMotion derivative =
             support.z == NoIndex
-                ? (SceneJoint ? spatial(float3(0.0), float3(0.0)) : centeredDofDerivative[index])
-                : motionCross(SceneJoint ? (support.z == source.y ? bodyVelA : bodyVelB)
-                                         : bodyVelocity[bodyBase + support.z],
-                              motion);
+                ? spatial(float3(0.0), float3(0.0))
+                : motionCross(support.z == source.y ? bodyVelA : bodyVelB, motion);
         const float speed = qvel[index];
         const float3 linear = (inA ? pointJacobian(motion, a) : float3(0.0)) -
                               (inB ? pointJacobian(motion, b) : float3(0.0));
@@ -725,7 +725,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
         const float3 linearJacobian = slider ? rotateVector(
             linear - (inB ? cross(motion.angular.xyz, separation) : float3(0.0)), orientationBInverse) : linear;
         for (uint axis = 0; axis < linearRows; ++axis)
-            columns[columnBase + axis * source.w + j] = {support.x, linearJacobian[axis]};
+            storeSpatialColumn(id.y, columnBase + axis * source.w + j, {support.x, linearJacobian[axis]});
         linearVelocity += linear * speed;
         linearShift += linearDot * speed;
 
@@ -738,7 +738,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
                 float4(0.0, direction * motion.angular.xyz)), a.orientation);
             const float3 angular = (0.5 * torqueScale) * relativeAxis.yzw;
             for (uint axis = 0; axis < angularRows; ++axis)
-                columns[columnBase + (axis + linearRows) * source.w + j] = {support.x, angular[axis]};
+                storeSpatialColumn(id.y, columnBase + (axis + linearRows) * source.w + j, {support.x, angular[axis]});
             angularVelocity += angular * speed;
         }
         if (slider && inB)
@@ -748,13 +748,15 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
             const float value = hinge ? direction * dot(hingeAxis, motion.angular.xyz) :
                                 (slider ? linearJacobian.z : dot(radial, linear));
             for (uint extra = 0; extra < axial.count; ++extra)
-                columns[columnBase + (span.w + extra) * source.w + j] = {support.x, axial.rows[extra].direction * value};
+                storeSpatialColumn(id.y, columnBase + (span.w + extra) * source.w + j,
+                                   {support.x, axial.rows[extra].direction * value});
         }
         if (swing.count != 0)
         {
             const float3 value = rotateVector(direction * motion.angular.xyz, orientationBInverse);
             for (uint extra = 0; extra < swing.count; ++extra)
-                columns[columnBase + (span.w + extra) * source.w + j] = {support.x, dot(swing.rows[extra].axis, value)};
+                storeSpatialColumn(id.y, columnBase + (span.w + extra) * source.w + j,
+                                   {support.x, dot(swing.rows[extra].axis, value)});
         }
     }
 
@@ -775,14 +777,11 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
         angularShift = (0.5 * torqueScale) * shift.yzw;
     }
 
-    if (SceneJoint)
-    {
-        // Independent scene bodies may be driven kinematically without a DOF.
-        // Their endpoint motion still enters the error derivative.
-        linearVelocity = pointVelocity;
-        angularVelocity = (0.5 * torqueScale) * mulQuat(
-            mulQuat(orientationBInverse, float4(0.0, a.omega - b.omega)), a.orientation).yzw;
-    }
+    // Independent scene bodies may be driven kinematically without a DOF.
+    // Their endpoint motion still enters the error derivative.
+    linearVelocity = pointVelocity;
+    angularVelocity = (0.5 * torqueScale) * mulQuat(
+        mulQuat(orientationBInverse, float4(0.0, a.omega - b.omega)), a.orientation).yzw;
     if (slider)
     {
         // The connected prismatic frame's rotating axes contribute to J-dot.
@@ -799,9 +798,6 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
             axialShift += (dot(pointVelocity, pointVelocity) - speed * speed) / separationLength;
     }
 
-    const float impedancePosition = sqrt(dot(linearError, linearError) + dot(angularError, angularError));
-    const bool unclamped = (config.w & (UnclampedReference | DiscreteConstraints)) != 0;
-    const float3 kbi = impedanceParameters(parameters, impedancePosition, timestep, unclamped);
     const uint rowBase = id.y * limits.z + block.x;
     if (Reactions)
     {
@@ -836,26 +832,32 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
             writeSceneJointBasis(reactionIndex, span.w + extra, float3(0.0),
                 rotateVector(swing.rows[extra].axis, b.orientation));
     }
+    const float linearDiagonal = 1.0 / max(asfloat(reference.z), ContactSolverMinValue);
+    const float angularDiagonal = 1.0 / max(asfloat(reference.w), ContactSolverMinValue);
     for (uint axis = 0; axis < linearRows; ++axis)
     {
-        rows[rowBase + axis] = makeConstraintRow(uint4(block.y + axis * source.w, source.w, source.x, axis),
-            EqualityRow, kbi, linearError[axis], 0.0, linearVelocity[axis], asfloat(reference.z), 0.0, linearShift[axis],
-            timestep, config.w, parameters.reference.x);
+        const ConstraintRow baseRow = {uint4(block.y + axis * source.w, source.w, source.x, axis),
+            float4(linearError[axis], 0.0, linearVelocity[axis], 0.0), linearDiagonal, 0.0, EqualityRow, 0u};
+        rows[rowBase + axis] = avbdSceneHardRow(baseRow, config.w, avbdHardRole(axis, false),
+                                                asfloat(reference.z), linearShift[axis], timestep);
     }
     for (uint axis = 0; axis < angularRows; ++axis)
     {
         const uint ordinal = axis + linearRows;
-        rows[rowBase + ordinal] = makeConstraintRow(uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
-            EqualityRow, kbi, angularError[axis], 0.0, angularVelocity[axis], asfloat(reference.w), 0.0,
-            angularShift[axis], timestep, config.w, parameters.reference.x);
+        const ConstraintRow baseRow = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
+            float4(angularError[axis], 0.0, angularVelocity[axis], 0.0), angularDiagonal, 0.0, EqualityRow, 0u};
+        rows[rowBase + ordinal] = avbdSceneHardRow(baseRow, config.w, avbdHardRole(ordinal, true),
+                                                  asfloat(reference.w), angularShift[axis], timestep);
     }
     for (uint extra = 0; extra < axial.count; ++extra)
     {
         const uint ordinal = span.w + extra;
         const AxialRow row = axial.rows[extra];
-        rows[rowBase + ordinal] = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
+        const ConstraintRow extraRow = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
             float4(row.response.x, 0.0, row.direction * speed, row.response.y - row.direction * axialShift),
-            row.response.z, row.response.w, row.kind};
+            row.response.z, row.response.w, row.kind, 0u};
+        rows[rowBase + ordinal] = avbdSceneHardRow(extraRow, config.w, row.avbdRole,
+            hinge ? asfloat(reference.w) : asfloat(reference.z), row.direction * axialShift, timestep);
     }
     if (swing.count != 0)
     {
@@ -864,18 +866,13 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions
         {
             const uint ordinal = span.w + extra;
             const AngularRow row = swing.rows[extra];
-            rows[rowBase + ordinal] = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
+            const ConstraintRow extraRow = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
                 float4(row.response.x, 0.0, dot(row.axis, relativeVelocity), row.response.y - dot(row.axis, bias)),
-                row.response.z, row.response.w, row.kind};
+                row.response.z, row.response.w, row.kind, 0u};
+            rows[rowBase + ordinal] = avbdSceneHardRow(extraRow, config.w, row.avbdRole, asfloat(reference.w),
+                                                       dot(row.axis, bias), timestep);
         }
     }
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void emit_spatial_equality_rows(uint3 id : SV_DispatchThreadID)
-{
-    emitSpatialRows<false, false, false>(id);
 }
 
 [shader("compute")]
@@ -885,7 +882,7 @@ void emit_scene_joint_rows(uint3 id : SV_DispatchThreadID)
     const uint4 model = spatialModel[0];
     if (id.x >= model.x - model.z)
         return;
-    emitSpatialRows<true, false, false>(id);
+    emitSpatialRows<false, false>(id);
 }
 
 [shader("compute")]
@@ -895,7 +892,7 @@ void emit_controlled_scene_joint_rows(uint3 id : SV_DispatchThreadID)
     id = solverDispatchId(id);
     const uint4 model = spatialModel[0];
     if (id.x < model.x - model.z && id.y != NoIndex)
-        emitSpatialRows<true, true, false>(id);
+        emitSpatialRows<true, false>(id);
 }
 
 [shader("compute")]
@@ -904,7 +901,7 @@ void emit_watched_scene_joint_rows(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     if (id.y != NoIndex && id.x < spatialModel[0].x - spatialModel[0].z)
-        emitSpatialRows<true, true, true>(id);
+        emitSpatialRows<true, true>(id);
 }
 
 void appendSixAxisMotor(inout AngularRows result, float3 direction, float speed, float error, float targetSpeed,
@@ -921,7 +918,7 @@ void appendSixAxisMotor(inout AngularRows result, float3 direction, float speed,
         diagonal = timestep * (spring.y + timestep * spring.x);
         reference = (spring.x * (error + timestep * errorVelocity) + spring.y * errorVelocity) / diagonal;
     }
-    result.rows[result.count++] = {direction, float4(0.0, reference, diagonal, cap), FrictionRow};
+    result.rows[result.count++] = {direction, float4(0.0, reference, diagonal, cap), FrictionRow, 0u};
 }
 
 AngularRows sixLinearRows(uint record, uint2 modes, float3 position, float3 velocity, float weight, float timestep)
@@ -940,7 +937,7 @@ AngularRows sixLinearRows(uint record, uint2 modes, float3 position, float3 velo
         const float4 springs = asfloat(sceneParameters[record + 7 + axis]);
         if (motion != 2u)
             appendAngularLimit(result, position[axis], controls.xy, direction,
-                               velocity, weight, timestep, true, springs.zw);
+                               velocity, weight, timestep, axis, true, springs.zw);
         if (motion != 0u)
             appendSixAxisMotor(result, direction, velocity[axis], target[axis] - position[axis], targetVelocity[axis],
                               motor, controls, springs.xy, weight, timestep);
@@ -990,7 +987,7 @@ AngularRows sixAngularRows(uint record, float4 poseTarget, uint2 modes, float4 r
     const SwingTwistCoordinates coordinates = swingTwistCoordinates(rotation);
     if ((motion & 3u) != 2u)
         appendAngularLimit(result, wrapTwistToRange(coordinates.twist, controls[0].xy), controls[0].xy,
-                           d.twist, velocity, weight, timestep);
+                           d.twist, velocity, weight, timestep, 3u);
     const float3 derivatives[2] = {d.y, d.z};
     for (uint axis = 1; axis < 3; ++axis)
     {
@@ -999,7 +996,7 @@ AngularRows sixAngularRows(uint record, float4 poseTarget, uint2 modes, float4 r
         const float norm = h * h + part * part;
         if (((motion >> (2 * axis)) & 3u) != 2u && norm > 1e-14)
             appendAngularLimit(result, swingCoordinate(coordinates.swing.x, coordinates.swing[axis]), controls[axis].xy,
-                               (2.0 / norm) * (h * derivatives[axis - 1] - part * d.h), velocity, weight, timestep);
+                               (2.0 / norm) * (h * derivatives[axis - 1] - part * d.h), velocity, weight, timestep, 3u+axis);
     }
     uint positionMask = 0u;
     for (uint axis = 0; axis < 3; ++axis)
@@ -1083,7 +1080,7 @@ void emitSceneSixDofRows<let Controlled : bool, let Reactions : bool>(uint3 id)
     const uint2 block = reserveConstraintBlock(id.y, linear.count + angular.count, source.w);
     if (block.x == NoIndex)
         return;
-    const uint columnBase = id.y * limits.w + block.y;
+    const uint columnBase = block.y;
     float3 linearShift = float3(0.0);
     float3 angularShift = float3(0.0);
     const SpatialMotion bodyVelA = bodyVelocity[bodyBase + source.y];
@@ -1104,10 +1101,11 @@ void emitSceneSixDofRows<let Controlled : bool, let Reactions : bool>(uint3 id)
             (inB ? pointJacobian(motion, b) + cross(motion.angular.xyz, delta) : float3(0.0)), inverse);
         const float3 angularColumn = rotateVector(direction * motion.angular.xyz, inverse);
         for (uint row = 0; row < linear.count; ++row)
-            columns[columnBase + row * source.w + column] = {support.x, dot(linear.rows[row].axis, linearColumn)};
+            storeSpatialColumn(id.y, columnBase + row * source.w + column,
+                               {support.x, dot(linear.rows[row].axis, linearColumn)});
         for (uint row = 0; row < angular.count; ++row)
-            columns[columnBase + (linear.count + row) * source.w + column] =
-                {support.x, dot(angular.rows[row].axis, angularColumn)};
+            storeSpatialColumn(id.y, columnBase + (linear.count + row) * source.w + column,
+                               {support.x, dot(angular.rows[row].axis, angularColumn)});
         linearShift += ((inA ? pointJacobianDerivative(motion, derivative, a) : float3(0.0)) -
             (inB ? pointJacobianDerivative(motion, derivative, b) + cross(derivative.angular.xyz, delta) :
                    float3(0.0))) * qvel[index];
@@ -1130,9 +1128,11 @@ void emitSceneSixDofRows<let Controlled : bool, let Reactions : bool>(uint3 id)
         }
         const float speed = dot(row.axis, isLinear ? linearVelocity : angularVelocity);
         const float bias = dot(row.axis, isLinear ? linearBias : angularBias);
-        rows[rowBase + ordinal] = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
+        const ConstraintRow extraRow = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
             float4(row.response.x, 0.0, speed, row.response.y - bias),
-            row.response.z, row.response.w, row.kind};
+            row.response.z, row.response.w, row.kind, 0u};
+        rows[rowBase + ordinal] = avbdSceneHardRow(extraRow,config.w,row.avbdRole,
+            isLinear ? asfloat(reference.z) : asfloat(reference.w),bias,timestep);
     }
 }
 
@@ -1166,18 +1166,15 @@ INX_WORLD_ELEMENT_THREADS
 void write_scene_prescribed_velocities(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
-    const ModelDimensions size = sceneDimensions[0];
-    if (id.x >= size.state.z || id.y == NoIndex)
+    const uint3 layout = prescribedVelocityBodies[0].xyz;
+    if (id.x >= layout.z || id.y == NoIndex)
         return;
-    const BodyModel body = worldBody(sceneBodies, id.y, id.x);
-    const uint row = prescribedRow(body, size.layout.y);
-    if (row == NoIndex)
-        return;
-    const PrescribedMotion motion = scenePrescribed[id.y * prescribedStride(size, sceneBodies[0]) + row];
+    const uint3 body = prescribedVelocityBodies[1u + id.x].xyz;
+    const PrescribedMotion motion = scenePrescribed[id.y * layout.y + body.y];
     if (motion.step != sceneFixedSteps[id.y] + 1u)
         return;
-    const uint base = id.y * size.state.z;
-    const float3 offset = subtreeCom[base + body.subtree.x].xyz - motion.center;
-    sceneBodyVelocity[base + id.x] = spatial(motion.angular.xyz,
+    const uint base = id.y * layout.x;
+    const float3 offset = subtreeCom[base + body.z].xyz - motion.center;
+    sceneBodyVelocity[base + body.x] = spatial(motion.angular.xyz,
         motion.linear.xyz + cross(motion.angular.xyz, offset));
 }

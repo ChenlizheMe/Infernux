@@ -100,6 +100,43 @@ def test_particle_preload_restores_the_library_artifact_after_restart(particle_p
     assert artifact_path.stat().st_mtime_ns == modified
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_startup_particle_preparation_satisfies_later_scene_preload(particle_project, cached, monkeypatch):
+    from infernux.particle.kernel_ir import ParticleKernelProgram
+
+    path = particle_project
+    artifact = ParticleArtifactRegistry.save_graph_asset(ParticleGraphAsset(name="Next scene"), str(path))
+    artifact_path = Path(artifact.artifact_path)
+    modified = artifact_path.stat().st_mtime_ns
+    if not cached:
+        artifact_path.unlink()
+    ParticleArtifactRegistry.clear()
+    root = str(path.parent.parent)
+    decode = ParticleKernelProgram.from_dict
+    decode_calls = 0
+
+    def count_decode(payload):
+        nonlocal decode_calls
+        decode_calls += 1
+        return decode(payload)
+
+    monkeypatch.setattr(ParticleKernelProgram, "from_dict", staticmethod(count_decode))
+
+    result = ParticleArtifactRegistry.ensure_project_compiled(root, prepare_runtime=True, raise_on_error=True)
+    assert [Path(filename) for filename in result["skipped" if cached else "compiled"]] == [path]
+    if cached:
+        assert artifact_path.stat().st_mtime_ns == modified
+        assert decode_calls == 1
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("A current startup product should satisfy the scene preload")
+
+    monkeypatch.setattr(ParticleArtifactRegistry, "_submit_artifact_work", unexpected_worker)
+    assert ParticleArtifactRegistry.begin_scene_preload(((str(path), ""),), root).result() == (
+        [], ["infernux/particle/unlit"], ("white",),
+    )
+
+
 def test_particle_move_retires_an_existing_request_for_the_destination(particle_project):
     source = particle_project
     destination = source.with_name("Moved.particlegraph")

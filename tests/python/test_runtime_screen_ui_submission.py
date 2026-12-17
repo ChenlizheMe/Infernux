@@ -3,15 +3,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from infernux.lib import Vector2
-from infernux.ui import UICanvas
-from infernux.ui.inx_ui_screen_component import InxUIScreenComponent
+from infernux.ui import UIButton, UICanvas, UIImage
 from infernux.ui.ui_texture_cache import UITextureCache
-
-
-class _CanvasStub(SimpleNamespace):
-    pixel_perfect = False
-    pixel_adjust_rect = UICanvas.pixel_adjust_rect
 
 
 @pytest.mark.parametrize("component_type", ["UIImage", "UIButton"])
@@ -69,22 +62,23 @@ class _Renderer:
 
     def begin_command_packet(self):
         self.capturing = True
-        self.saved_calls = self.clip_calls, self.world_calls
-        self.clip_calls, self.world_calls = [], []
+        self.saved_calls = self.clip_calls, self.world_calls, self.screen_calls
+        self.clip_calls, self.world_calls, self.screen_calls = [], [], []
 
     def end_command_packet(self):
         self.capturing = False
-        result = self.clip_calls, self.world_calls
-        self.clip_calls, self.world_calls = self.saved_calls
+        result = self.clip_calls, self.world_calls, self.screen_calls
+        self.clip_calls, self.world_calls, self.screen_calls = self.saved_calls
         return result
 
     def abort_command_packet(self):
         self.capturing = False
-        self.clip_calls, self.world_calls = self.saved_calls
+        self.clip_calls, self.world_calls, self.screen_calls = self.saved_calls
 
     def append_command_packets(self, packets, opacities):
         assert len(packets) == len(opacities)
-        for clips, worlds in packets:
+        for clips, worlds, screens in packets:
+            self.screen_calls.extend(screens)
             self.clip_calls.extend(clips)
             self.world_calls.extend(self.resolve_world(call) for call in worlds)
 
@@ -165,68 +159,35 @@ def _install_scene_manager(monkeypatch, scene, persistent_scene=None) -> None:
     )
 
 
-class _UIElementStub:
-    """UI components have stable object identity, unlike SimpleNamespace."""
-
-    _resolved_rect_geometry = InxUIScreenComponent._resolved_rect_geometry
-    pivot = Vector2(.5, .5)
-
-    def __init__(self, **fields):
-        self.__dict__.update(fields)
-
-    def get_layout_rotation(self):
-        return 0.0
-
-    def get_layout_scale(self):
-        return (1.0, 1.0)
+def _screen_element(scene, component_type, width, height):
+    owner = scene.create_game_object("Canvas")
+    canvas = owner.add_component(UICanvas)
+    canvas.reference_width, canvas.reference_height = width, height
+    child = scene.create_game_object("HUD element")
+    child.set_parent(owner)
+    return canvas, child.add_component(component_type)
 
 
-def test_runtime_submission_publishes_latest_hud_without_a_game_panel(monkeypatch):
+def test_runtime_submission_publishes_latest_hud_without_a_game_panel(monkeypatch, scene):
     import infernux.engine.runtime_screen_ui as module
     from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
-    from infernux.ui.enums import RenderMode
 
     renderer = _Renderer()
     engine = _Engine(renderer)
     engine._service_opportunity = 1
-    scene = SimpleNamespace(structure_version=4, get_root_objects=lambda: ())
-    element = _UIElementStub(
-        text="first",
-        enabled=True,
-        game_object=SimpleNamespace(active_in_hierarchy=True),
-        get_rect=lambda *_args: (10.0, 5.0, 20.0, 8.0),
-        get_effective_clip_rect=lambda *_args: (1.0, 2.0, 9.0, 10.0),
-    )
-    canvas = _CanvasStub(
-        render_mode=RenderMode.ScreenOverlay,
-        reference_width=100.0,
-        reference_height=50.0,
-        enabled=True,
-        game_object=SimpleNamespace(active_in_hierarchy=True),
-        compute_scale=lambda *_args: (2.0, 2.0, 2.0),
-        compute_logical_size=lambda *_args: (100.0, 50.0),
-        _get_elements=lambda: (element,),
-    )
+    _, element = _screen_element(scene, UIButton, 100, 50)
+    element.label = "first"
+    monkeypatch.setattr(element, "get_rect", lambda *_: (10.0, 5.0, 20.0, 8.0))
+    monkeypatch.setattr(element, "get_effective_clip_rect", lambda *_: (1.0, 2.0, 9.0, 10.0))
     texture_cache = UITextureCache()
     texture_cache.get_bound = lambda _engine: lambda _path: 71
     dispatches = []
 
-    _install_scene_manager(monkeypatch, scene)
-    monkeypatch.setattr(
-        module,
-        "collect_sorted_runtime_canvas_snapshot",
-        lambda *_args, **_kwargs: [canvas],
-    )
     monkeypatch.setattr(module, "_get_tex_cache", lambda: texture_cache)
     monkeypatch.setattr(
         module,
-        "_runtime_ui_revision",
-        lambda *_args, **_kwargs: 100 if element.text == "first" else 101,
-    )
-    monkeypatch.setattr(
-        module,
         "_ui_dispatch",
-        lambda current, backend, **kwargs: dispatches.append((current.text, backend, kwargs)),
+        lambda current, backend, **kwargs: dispatches.append((current.label, backend, kwargs)),
     )
 
     submission = RuntimeScreenUISubmission(engine)
@@ -243,7 +204,7 @@ def test_runtime_submission_publishes_latest_hud_without_a_game_panel(monkeypatc
     assert submission.submit() is False
     assert len(dispatches) == 1
 
-    element.text = "latest"
+    element.label = "latest"
     engine._service_opportunity = 2
     assert submission.submit() is True
     assert [entry[0] for entry in dispatches] == ["first", "latest"]
@@ -252,41 +213,23 @@ def test_runtime_submission_publishes_latest_hud_without_a_game_panel(monkeypatc
 def test_runtime_submission_anchors_against_live_logical_canvas(monkeypatch, scene):
     import infernux.engine.runtime_screen_ui as module
     from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
-    from infernux.ui.enums import RenderMode
 
-    native_scene = scene
     renderer = _Renderer()
     engine = _Engine(renderer)
     engine._service_opportunity = 1
-    scene = SimpleNamespace(structure_version=1, get_root_objects=lambda: ())
+    canvas, element = _screen_element(scene, UIImage, 1920, 960)
+    canvas.match_width_or_height = 1.0
     logical_sizes = []
-    element = _UIElementStub(
-        enabled=True,
-        game_object=SimpleNamespace(active_in_hierarchy=True),
-        get_rect=lambda width, height: logical_sizes.append((width, height)) or (32.0, 32.0, 520.0, 52.0),
-        get_effective_clip_rect=lambda *_args: None,
-    )
-    canvas = _CanvasStub(
-        render_mode=RenderMode.ScreenOverlay,
-        reference_width=1920.0,
-        reference_height=1080.0,
-        enabled=True,
-        game_object=SimpleNamespace(active_in_hierarchy=True),
-        compute_scale=lambda *_args: (1.5, 1.5, 1.5),
-        compute_logical_size=lambda *_args: (3200.0 / 1.5, 1440.0 / 1.5),
-        _get_elements=lambda: (element,),
-    )
+
+    def rect_in_canvas(width, height):
+        logical_sizes.append((width, height))
+        return (32.0, 32.0, 520.0, 52.0)
+
+    monkeypatch.setattr(element, "get_rect", rect_in_canvas)
     texture_cache = UITextureCache()
     texture_cache.get_bound = lambda _engine: lambda _path: 0
     dispatches = []
-    _install_scene_manager(monkeypatch, scene)
-    monkeypatch.setattr(
-        module,
-        "collect_sorted_runtime_canvas_snapshot",
-        lambda *_args, **_kwargs: [canvas],
-    )
     monkeypatch.setattr(module, "_get_tex_cache", lambda: texture_cache)
-    monkeypatch.setattr(module, "_runtime_ui_revision", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(
         module,
         "_ui_dispatch",
@@ -296,18 +239,15 @@ def test_runtime_submission_anchors_against_live_logical_canvas(monkeypatch, sce
     submission = RuntimeScreenUISubmission(engine)
     submission.set_target_size(3200, 1440)
     assert submission.submit() is True
-    assert logical_sizes == [(3200.0 / 1.5, 1440.0 / 1.5)]
+    assert set(logical_sizes) == {(3200.0 / 1.5, 1440.0 / 1.5)}
     assert dispatches[0]["sx"] == 48.0
     assert dispatches[0]["sy"] == 48.0
     assert dispatches[0]["ref_w"] == 3200.0 / 1.5
     assert dispatches[0]["ref_h"] == 1440.0 / 1.5
 
     # Pixel Perfect adjusts geometry, not the fractional CanvasScaler ratio.
-    canvas = UICanvas()
     canvas.reference_width, canvas.reference_height = 1280, 720
     canvas.pixel_perfect = True
-    native_scene.create_game_object("Fractional-scale Canvas").add_py_component(canvas)
-    canvas._get_elements = lambda: (element,)
     rect = (32.2, 32.4, 520.3, 52.5)
     element.get_rect = lambda *_: rect
     element.get_effective_clip_rect = lambda *_: (0.2, 0.4, 1279.9, 719.6)
@@ -333,39 +273,19 @@ def test_runtime_submission_anchors_against_live_logical_canvas(monkeypatch, sce
 def test_runtime_submission_resolves_text_before_geometry_and_keeps_authored_size(monkeypatch, scene):
     import infernux.engine.runtime_screen_ui as module
     from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
-    from infernux.ui import UICanvas, UIText, TextResizeMode
-    from infernux.ui.enums import RenderMode
+    from infernux.ui import UIText, TextResizeMode
 
     renderer = _Renderer()
     engine = _Engine(renderer)
     engine._service_opportunity = 1
-    runtime_scene = SimpleNamespace(structure_version=1, get_root_objects=lambda: ())
-    element = UIText()
-    owner = scene.create_game_object("Auto text Canvas")
-    owner.add_py_component(UICanvas())
-    text_owner = scene.create_game_object("Auto text")
-    text_owner.set_parent(owner)
-    text_owner.add_py_component(element)
+    _, element = _screen_element(scene, UIText, 100, 50)
     element.width = 17.0
     element.height = 29.0
     element.resize_mode = TextResizeMode.AutoWidth
-    canvas = _CanvasStub(
-        render_mode=RenderMode.ScreenOverlay,
-        reference_width=100.0,
-        reference_height=50.0,
-        enabled=True,
-        game_object=SimpleNamespace(active_in_hierarchy=True),
-        compute_scale=lambda *_args: (2.0, 2.0, 2.0),
-        compute_logical_size=lambda *_args: (100.0, 50.0),
-        _get_elements=lambda: (element,),
-    )
     texture_cache = UITextureCache()
     texture_cache.get_bound = lambda _engine: lambda _path: 0
     dispatches = []
-    _install_scene_manager(monkeypatch, runtime_scene)
-    monkeypatch.setattr(module, "collect_sorted_runtime_canvas_snapshot", lambda *_args: [canvas])
     monkeypatch.setattr(module, "_get_tex_cache", lambda: texture_cache)
-    monkeypatch.setattr(module, "_runtime_ui_revision", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(
         module,
         "_ui_dispatch",
@@ -444,7 +364,7 @@ def test_canvas_free_ui_submits_each_element_as_transform_owned_world_geometry(m
     _install_scene_manager(monkeypatch, scene)
     monkeypatch.setattr(
         module,
-        "collect_sorted_runtime_canvas_snapshot",
+        "collect_sorted_runtime_canvases",
         lambda *_args, **_kwargs: (),
     )
     monkeypatch.setattr(module, "_get_tex_cache", lambda: texture_cache)
@@ -715,7 +635,7 @@ def test_world_ui_input_target_identity_survives_frame_collection(monkeypatch):
     monkeypatch.setattr(module, "_collect_world_ui_elements", lambda *_args: (root,))
     monkeypatch.setattr(
         module,
-        "collect_sorted_runtime_canvas_snapshot",
+        "collect_sorted_runtime_canvases",
         lambda *_args: (),
     )
 

@@ -7,7 +7,7 @@
 #include "RenderWorld.h"
 #include "RendererList.h"
 #include "gui/CompletedUISnapshot.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include <function/scene/Camera.h>
 #include <function/scene/PrimitiveMeshes.h>
 #include <function/scene/RuntimeWorld.h>
@@ -83,7 +83,7 @@ struct RenderViewPlan
     std::vector<GraphParameterBlockUpdate> parameters;
     CullingResults culling;
     std::vector<DrawCall> draws;
-    std::vector<RenderCommand> commands;
+    std::vector<DrawMeshCommand> commands;
     RenderViewPlanState state = RenderViewPlanState::Pending;
     CompletedUIFrame ui;
     CompletedUIFrame worldUI;
@@ -281,20 +281,6 @@ class ScriptableRenderContext
     /// Commands are buffered and actually executed during Submit().
     void ExecuteCommandBuffer(CommandBuffer &cmd);
 
-    /// @brief Static predicate: does the render backend currently honour @p type?
-    ///
-    /// CommandBuffer rejects unsupported target setters and clears before
-    /// recording. This native predicate describes the accepted command set;
-    /// attachment selection and clear values belong to RenderGraph passes.
-    [[nodiscard]] static bool IsCommandImplemented(RenderCommandType type) noexcept;
-
-    // ====================================================================
-    // Render target operations
-    // ====================================================================
-
-    /// @brief Get a handle representing the final camera render target.
-    RenderTargetHandle GetCameraTarget() const;
-
     // ====================================================================
     // Scene access (RenderStack integration)
     // ====================================================================
@@ -316,6 +302,7 @@ class ScriptableRenderContext
     void SetScreenUISnapshot(CompletedUIFrame snapshot);
     bool TryOmitScreenUI();
     bool CaptureScreenUI(InxScreenUIRenderer &renderer);
+    bool CaptureEmptyScreenUI(InxScreenUIRenderer &renderer, uint32_t width, uint32_t height);
     [[nodiscard]] bool UsesSharedSceneUI() const noexcept
     {
         return m_renderWorldOwner->IsSharedSceneView();
@@ -373,12 +360,13 @@ class ScriptableRenderContext
     bool m_retainUnappliedParameters = false;
     bool m_waitingForFullscreenShaders = false;
     bool m_prepareInitialFullscreen = false;
+    mutable std::optional<std::pair<uint64_t, bool>> m_checkedGraphRevision;
     std::optional<WorldExecutionScope> m_captureWorldScope;
 
     // Deferred CommandBuffer execution state
     // ExecuteCommandBuffer captures commands immediately; the Python/local
     // CommandBuffer may be cleared or destroyed before this context submits.
-    std::vector<RenderCommand> m_pendingCommands;
+    std::vector<DrawMeshCommand> m_pendingCommands;
 
     /// @brief Process all pending CommandBuffers' commands (RT management, globals).
     RenderDomainMask ProcessPendingCommandBuffers();
@@ -446,3 +434,4 @@ class RenderPipelineCallback
 };
 
 } // namespace infernux
+

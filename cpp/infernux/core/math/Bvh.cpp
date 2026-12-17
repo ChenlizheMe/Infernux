@@ -73,7 +73,8 @@ struct NodeRange
 
 struct BvhBuild::State
 {
-    explicit State(const std::vector<Bounds> &source) : primitiveBounds(source)
+    explicit State(const std::vector<Bounds> &source, uint32_t maxLeafPrimitives)
+        : primitiveBounds(source), leafCapacity(std::max(1u, maxLeafPrimitives))
     {
         if (source.size() > kBvhLeafBit / 2u)
             throw std::length_error("BVH exceeds its node index range");
@@ -162,7 +163,7 @@ struct BvhBuild::State
             auto &parent = result.nodes[range.parent];
             (range.right ? parent.second : parent.first) = node;
         }
-        if (count <= kBvhLeafCapacity) {
+        if (count <= leafCapacity) {
             NextNode();
             return;
         }
@@ -221,7 +222,7 @@ struct BvhBuild::State
             rightCost[index - 1] = rightBucket.count ? rightBucket.count * rightBucket.bounds.Area() : 0.0;
         }
 
-        const uint64_t childCapacity = uint64_t{kBvhLeafCapacity} << (kBvhMaximumDepth - range.depth - 1);
+        const uint64_t childCapacity = uint64_t{leafCapacity} << (kBvhMaximumDepth - range.depth - 1);
         Bucket leftBucket;
         for (uint32_t index = 0; index < BucketCount - 1; ++index) {
             leftBucket.bounds.Include(buckets[index].bounds);
@@ -283,6 +284,7 @@ struct BvhBuild::State
     }
 
     const std::vector<Bounds> &primitiveBounds;
+    const uint32_t leafCapacity;
     std::vector<glm::vec3> centers;
     std::vector<uint32_t> scratch;
     Bvh result;
@@ -302,7 +304,8 @@ struct BvhBuild::State
     Phase phase = Phase::Initialize;
 };
 
-BvhBuild::BvhBuild(const std::vector<Bounds> &primitiveBounds) : m_state(std::make_unique<State>(primitiveBounds))
+BvhBuild::BvhBuild(const std::vector<Bounds> &primitiveBounds, uint32_t leafCapacity)
+    : m_state(std::make_unique<State>(primitiveBounds, leafCapacity))
 {
 }
 

@@ -4,15 +4,17 @@ from pathlib import Path
 import time
 
 import numpy as np
+import pytest
 
 from infernux.engine.runtime_scene_transaction import SceneDocumentTransaction
 from infernux.lib import PrimitiveType, _resolve_imported_scene_meshes
 
 
-def _make_source(engine, scene, name):
+def _make_source(engine, scene, name, *, mesh_count=2):
     positions = np.array([[-1, -1, 0], [0, 1, 0], [1, -1, 0]], dtype=np.float32)
     normals = np.tile(np.array([0, 0, -1], dtype=np.float32), (3, 1))
-    for label in ("First", "Second"):
+    labels = ("First", "Second") if mesh_count == 2 else (f"Inline-{index:03d}" for index in range(mesh_count))
+    for label in labels:
         renderer = scene.create_game_object(label).add_component("MeshRenderer")
         renderer.set_inline_mesh_data(positions, normals, np.zeros((3, 2), dtype=np.float32),
                                       np.array([0, 1, 2], dtype=np.uint32))
@@ -64,6 +66,56 @@ def test_imported_mesh_survives_play_restore_and_detaches_on_edit(engine, scene,
     assert SceneDocumentTransaction(scene, document=snapshot, borrow_document=True).run_to_completion()
     assert _mesh_data(scene.serialize_asset_document()) == before
     assert json.loads(source.read_text(encoding="utf-8")) == authored
+
+
+@pytest.mark.parametrize("mesh_count", [253, 256], ids=["serial-255-roots", "parallel-258-roots"])
+def test_play_snapshot_preserves_prepared_mesh_policy_across_native_root_jobs(engine, scene, tmp_path, mesh_count):
+    source, authored, _ = _make_source(engine, scene, tmp_path.name, mesh_count=mesh_count)
+    projected = _mesh_data(_resolve_imported_scene_meshes(str(source), authored))
+    assert SceneDocumentTransaction(scene, path=str(source)).run_to_completion()
+
+    # Fresh procedural data and an edited imported mesh have no prepared
+    # artifact. They must retain their streams even in a Play snapshot.
+    positions = np.array([[-2, -1, 0], [0, 1, 0], [1, -1, 0]], dtype=np.float32)
+    for renderer in (scene.find("Inline-000").get_component("MeshRenderer"),
+                     scene.create_game_object("Unprepared").add_component("MeshRenderer")):
+        renderer.set_inline_mesh_data(positions, np.zeros((3, 3), dtype=np.float32),
+                                      np.zeros((3, 2), dtype=np.float32), np.array([0, 1, 2], dtype=np.uint32))
+    assert len(scene.get_root_objects()) == mesh_count + 2
+    author_data = _mesh_data(scene.serialize_asset_document())
+    prepared = set(projected) - {"Inline-000"}
+    for _ in range(3):
+        snapshot = scene._capture_play_mode_snapshot()
+        data = _mesh_data(snapshot._to_dict())
+        for name in prepared:
+            assert data[name].get("inlineMeshArtifact") == projected[name]["inlineMeshArtifact"], name
+            assert "inlineVertices" not in data[name] and "inlineIndices" not in data[name], name
+        for name in ("Inline-000", "Unprepared"):
+            assert "inlineMeshArtifact" not in data[name]
+            assert data[name]["inlineVertices"] == author_data[name]["inlineVertices"]
+            assert data[name]["inlineIndices"] == author_data[name]["inlineIndices"]
+        # Reusing the pool for an author export must not inherit snapshot mode.
+        assert _mesh_data(scene.serialize_asset_document()) == author_data
+    assert SceneDocumentTransaction(scene, document=snapshot, borrow_document=True).run_to_completion()
+    assert _mesh_data(scene.serialize_asset_document()) == author_data
+    assert json.loads(source.read_text(encoding="utf-8")) == authored
+
+
+def test_refresh_recreates_missing_scene_document_with_meshes_still_present(engine, scene, tmp_path):
+    source, authored, _ = _make_source(engine, scene, tmp_path.name)
+    database = engine.get_asset_database()
+    guid = database.get_guid_from_path(str(source))
+    artifact = Path(database.assets_root).parent / "Library/Artifacts/Scene" / f"{guid}.inxscene"
+    imported = artifact.read_bytes()
+    artifact.unlink()
+    database.begin_refresh()
+    deadline = time.monotonic() + 30
+    while not database.try_commit_refresh():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    assert artifact.read_bytes() == imported
+    assert SceneDocumentTransaction(scene, path=str(source)).run_to_completion()
+    assert _mesh_data(scene.serialize_asset_document()) == _mesh_data(authored)
 
 
 def test_source_edits_do_not_read_an_older_cached_shape(engine, scene, tmp_path):

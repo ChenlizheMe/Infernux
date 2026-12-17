@@ -183,11 +183,16 @@ void InxVkCoreModular::PrepareSceneAssets(const std::vector<const DrawCall *> &d
             }
         }
         if (!hasWork)
-            return;
+            break;
         m_resourceManager.DrainBufferUploads();
         if (m_resourceManager.GetPendingGpuTransferCount())
             throw std::runtime_error("Scene uploads did not finish");
     }
+
+    // Graphics pipelines belong to the captured view graph. Its compiled live
+    // pass contracts prepare only the required targets and keep the first
+    // output pending until every demanded pipeline is published.
+
 }
 
 void InxVkCoreModular::PumpPendingMeshUploads()
@@ -440,11 +445,14 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
             }
         }
         if (active != m_runtimeMeshUploads.end()) {
-            active->second.requestedFrame = m_ensureFrameCounter;
-            if (auto pending = m_pendingSharedMeshBuffers.find(active->second.key);
-                pending != m_pendingSharedMeshBuffers.end())
+            const auto pending = m_pendingSharedMeshBuffers.find(active->second.key);
+            const auto completed = m_sharedMeshBuffers.find(active->second.key);
+            if (pending != m_pendingSharedMeshBuffers.end() && completed == m_sharedMeshBuffers.end()) {
+                active->second.requestedFrame = m_ensureFrameCounter;
                 pending->second.requiredFrame = m_ensureFrameCounter;
-            if (auto completed = m_sharedMeshBuffers.find(active->second.key); completed != m_sharedMeshBuffers.end()) {
+            } else {
+                // Completion may have been retired before the requested draw bound it.
+                // An upload record with no remaining work must allow a new request.
                 if (sharedIt == m_sharedMeshBuffers.end())
                     sharedIt = completed;
                 m_runtimeMeshUploads.erase(active);
@@ -603,6 +611,7 @@ void InxVkCoreModular::CaptureResidentGeometryReads(const std::vector<DrawCall> 
 void InxVkCoreModular::KeepObjectBuffers(const std::vector<DrawCall> &drawCalls, const SceneShadowMeshDemand *shadows)
 {
     uint64_t previous = 0;
+    const bool hasRuntimeUploads = !m_runtimeMeshUploads.empty();
     for (const auto &draw : drawCalls) {
         if (draw.objectId == previous || (shadows && !shadows->Includes(draw)))
             continue;
@@ -610,12 +619,14 @@ void InxVkCoreModular::KeepObjectBuffers(const std::vector<DrawCall> &drawCalls,
         const auto binding = m_perObjectBuffers.find(draw.objectId);
         if (binding != m_perObjectBuffers.end())
             binding->second.ensuredOnFrame = m_ensureFrameCounter;
-        const auto upload = m_runtimeMeshUploads.find(draw.objectId);
-        if (upload != m_runtimeMeshUploads.end()) {
-            upload->second.requestedFrame = m_ensureFrameCounter;
-            if (const auto pending = m_pendingSharedMeshBuffers.find(upload->second.key);
-                pending != m_pendingSharedMeshBuffers.end())
-                pending->second.requiredFrame = m_ensureFrameCounter;
+        if (hasRuntimeUploads) {
+            const auto upload = m_runtimeMeshUploads.find(draw.objectId);
+            if (upload != m_runtimeMeshUploads.end()) {
+                upload->second.requestedFrame = m_ensureFrameCounter;
+                if (const auto pending = m_pendingSharedMeshBuffers.find(upload->second.key);
+                    pending != m_pendingSharedMeshBuffers.end())
+                    pending->second.requiredFrame = m_ensureFrameCounter;
+            }
         }
     }
 }
@@ -695,7 +706,10 @@ void InxVkCoreModular::RetireUnusedRuntimeMeshBuffers()
             continue;
         }
         const auto object = m_perObjectBuffers.find(key.dynamicObjectId);
+        const auto requested = m_runtimeMeshUploads.find(key.dynamicObjectId);
+        // The view can still own a completed upload before its first binding.
         if ((object != m_perObjectBuffers.end() && object->second.sharedKey == key) ||
+            (requested != m_runtimeMeshUploads.end() && requested->second.key == key) ||
             isDynamicObjectLive(key.dynamicObjectId)) {
             ++entry;
             continue;

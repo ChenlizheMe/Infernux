@@ -167,6 +167,86 @@ void TestNonGuidRenderEffectFieldsDoNotCreateDependenciesOnInitialRefresh()
     std::filesystem::remove_all(root);
 }
 
+void TestScriptSavedDuringEditorStartup()
+{
+    const auto root = std::filesystem::temp_directory_path() / "infernux-startup-script-save";
+    std::filesystem::remove_all(root);
+    const auto script = root / "Assets" / "Scripts" / "Gameplay.py";
+    WriteText(script, "VALUE = 1\n");
+
+    // Inline jobs make the boundary between directory enumeration, metadata
+    // preparation and the final transaction deterministic without sleeps.
+    infernux::JobSystem::InitializeInline();
+    auto &registry = infernux::AssetRegistry::Instance();
+    try {
+        auto database = std::make_unique<infernux::AssetDatabase>();
+        database->Initialize(infernux::FromFsPath(root));
+        registry.Initialize(std::move(database));
+        registry.RegisterLoader(infernux::ResourceType::Script, std::make_unique<infernux::InxPythonScriptLoader>());
+        registry.PopulateAssetDatabaseLoaders();
+        auto *db = registry.GetAssetDatabase();
+        db->Refresh();
+        const auto path = infernux::FromFsPath(script);
+        const auto guid = db->GetGuidFromPath(path);
+        Require(!guid.empty(), "initial script missing");
+        for (bool afterPreparation : {true, false}) {
+            const auto generation = db->GetQueryGeneration();
+            WriteText(script, "VALUE = 22\n");
+            db->BeginEditorStartupRefresh();
+            Require(infernux::JobSystem::Get().RunPendingJobs() > 0, "startup scan was not queued");
+            if (afterPreparation) {
+                Require(!db->TryCommitRefresh(), "startup published before source validation");
+                Require(infernux::JobSystem::Get().RunPendingJobs() > 0, "metadata preparation was not queued");
+            }
+            const std::string saved = afterPreparation ? "VALUE = 333\n" : "VALUE = 4444\n";
+            WriteText(script, saved);
+            db->CompletePendingRefresh();
+            Require(!db->IsRefreshPending() && db->GetQueryGeneration() == generation + 1,
+                    "startup must publish only the accepted generation");
+            Require(db->GetGuidFromPath(path) == guid, "concurrent save changed the script GUID");
+            const auto hash = db->GetMetaByGuid(guid)->GetDataAs<std::string>("content_hash");
+            infernux::AssetIndex index;
+            Require(index.Load(infernux::FromFsPath(root / "Library" / "AssetIndex.json"),
+                               infernux::FilesystemPathKey(infernux::FromFsPath(root))),
+                    "missing refreshed startup index");
+            const auto *entry = index.Find(infernux::FilesystemPathKey(path));
+            Require(entry && entry->source.size == saved.size() && entry->contentHash == hash,
+                    "startup indexed a stale script revision");
+            Require(db->ReimportAsset(path).succeeded &&
+                        db->GetMetaByGuid(guid)->GetDataAs<std::string>("content_hash") == hash,
+                    "published script differs from a fresh import of the saved file");
+        }
+        // A second invalidation must surface to the caller rather than
+        // trapping the launch thread in an endless sequence of scans.
+        const auto generation = db->GetQueryGeneration();
+        WriteText(script, "VALUE = 5\n");
+        db->BeginEditorStartupRefresh();
+        bool rejected = false;
+        for (int step = 0; step < 12 && db->IsRefreshPending(); ++step) {
+            infernux::JobSystem::Get().RunPendingJobs();
+            WriteText(script, "VALUE = 5" + std::string(step + 1, '0') + "\n");
+            try {
+                (void)db->TryCommitRefresh();
+            } catch (const std::runtime_error &error) {
+                rejected = std::string(error.what()).find(path) != std::string::npos;
+                break;
+            }
+        }
+        Require(rejected && !db->IsRefreshPending() && db->GetQueryGeneration() == generation,
+                "continuous edits must leave the previously accepted catalog in place");
+        db->Refresh();
+        Require(db->GetGuidFromPath(path) == guid, "failed scan prevented a later stable refresh");
+        registry.Shutdown();
+        infernux::JobSystem::Shutdown();
+    } catch (...) {
+        if (registry.IsInitialized())
+            registry.Shutdown();
+        infernux::JobSystem::Shutdown();
+        throw;
+    }
+    std::filesystem::remove_all(root);
+}
+
 void TestScriptReimportRefreshesContentHashAndPreservesGuid()
 {
     const auto root = std::filesystem::temp_directory_path() / "infernux-script-reimport-content-hash";
@@ -642,6 +722,11 @@ void TestStartupCatalogSurvivesLiveIndexInvalidation()
     std::filesystem::remove_all(root);
     const auto script = root / "Assets" / "Scripts" / "Startup.py";
     WriteText(script, "class Startup:\n    pass\n");
+    const auto textureArtifacts = root / "Library" / "Artifacts" / "Texture";
+    const auto abandonedTexture = textureArtifacts / ".inx-stage.inx-tmp.2147483647.1.0";
+    const auto activeTexture = infernux::MakeAtomicTemporaryPath(textureArtifacts / ".inx-stage");
+    WriteText(abandonedTexture, "abandoned private texture");
+    WriteText(activeTexture, "private texture in use");
 
     infernux::JobSystem::Initialize(2);
     try {
@@ -656,8 +741,14 @@ void TestStartupCatalogSurvivesLiveIndexInvalidation()
             registry.PopulateAssetDatabaseLoaders();
             auto *assetDatabase = registry.GetAssetDatabase();
             assetDatabase->Refresh();
+            Require(!std::filesystem::exists(abandonedTexture) && std::filesystem::is_regular_file(activeTexture),
+                    "initial refresh did not distinguish abandoned and active private texture writes");
             scriptGuid = assetDatabase->GetGuidFromPath(infernux::FromFsPath(script));
             Require(!scriptGuid.empty(), "initial refresh did not register the startup fixture");
+            WriteText(abandonedTexture, "abandoned private texture with a valid index");
+            assetDatabase->Refresh();
+            Require(!std::filesystem::exists(abandonedTexture) && std::filesystem::is_regular_file(activeTexture),
+                    "retained asset index prevented cleanup of an abandoned private texture write");
             registry.Shutdown();
         }
 
@@ -801,6 +892,112 @@ void TestRuntimeAssetCatalogInstallsStableIdentityWithoutSidecar()
     const auto playerMetadata = player.GetMetaByGuid("runtime-material-guid");
     Require(playerMetadata->GetDataAs<std::string>("last_modified") == "build-time",
             "trusted catalog replaced build metadata with a local file timestamp");
+    std::filesystem::remove_all(root);
+}
+
+void TestShaderSourceMetadataUsesOnePublishedSnapshot()
+{
+    const auto root = std::filesystem::temp_directory_path() / "infernux-shader-picker-catalog";
+    std::filesystem::remove_all(root);
+    const auto path = root / "Library" / "RuntimeAssetRecords.json";
+    nlohmann::json document{{"$schema", "infernux.runtime_asset_records"}, {"entries", nlohmann::json::array()}};
+    for (const auto &stage : {std::string("fragment"), std::string("vertex")}) {
+        const std::string source = "Assets/picker" + (stage == "vertex" ? std::string(".vert.py") : ".frag.py");
+        nlohmann::json values;
+        const auto field = [&values](const char *name, const char *type, const auto &value) {
+            values[name] = {{"type", type}, {"value", value}};
+        };
+        field("guid", "string", stage);
+        field("content_hash", "string", "accepted");
+        field("file_path", "string", source);
+        field("resource_type", "enum infernux::ResourceType", "Shader");
+        field("type", "string", stage);
+        field("shader_id", "string", "picker/" + stage);
+        field("shader_domain", "string", stage == "vertex" ? "vertex" : "mesh");
+        field("shader_hidden", "bool", stage == "fragment");
+        document["entries"].push_back({{"guid", stage}, {"runtime_path", source},
+                                        {"metadata", {{"metadata", std::move(values)}}}});
+    }
+    auto draft = document["entries"][0];
+    draft["guid"] = "draft";
+    draft["runtime_path"] = "Assets/draft.frag.py";
+    auto &draftMetadata = draft["metadata"]["metadata"];
+    draftMetadata["guid"]["value"] = "draft";
+    draftMetadata["file_path"]["value"] = "Assets/draft.frag.py";
+    draftMetadata.erase("shader_domain");
+    draftMetadata.erase("shader_hidden");
+    document["entries"].push_back(std::move(draft));
+    WriteText(path, document.dump());
+    infernux::AssetDatabase database;
+    database.InitializeRuntime(infernux::FromFsPath(root));
+    database.InstallRuntimeAssetCatalog(infernux::FromFsPath(path), true);
+    const auto accepted = database.CaptureShaderCatalog();
+    const auto rows = accepted.GetSourceMetadata();
+    Require(rows.size() == 3, "published shader catalog omitted typed source identities");
+    for (const auto &row : rows) {
+        if (row.guid == "draft") {
+            Require(row.hidden && row.domain.empty(), "incomplete declaration became a visible picker candidate");
+            continue;
+        }
+        Require(row.shaderId == "picker/" + row.stage, "shader catalog lost the authored ID");
+        Require(row.hidden == (row.stage == "fragment"), "shader catalog lost hidden metadata");
+        Require(row.domain == (row.stage == "fragment" ? "mesh" : "vertex"), "shader catalog lost domain metadata");
+        Require(!std::filesystem::exists(infernux::ToFsPath(row.path)),
+                "fixture unexpectedly depends on local shader source files");
+    }
+    document["entries"][0]["metadata"]["metadata"]["shader_id"]["value"] = "picker/changed";
+    WriteText(path, document.dump());
+    database.InstallRuntimeAssetCatalog(infernux::FromFsPath(path), true);
+    const auto current = database.CaptureShaderCatalog();
+    Require(current.GetGeneration() != accepted.GetGeneration(), "catalog refresh did not change query generation");
+    Require(accepted.GetSourceMetadata()[0].shaderId == rows[0].shaderId,
+            "retained shader catalog observed a later metadata publication");
+    const auto changed = current.GetSourceMetadata();
+    Require(std::any_of(changed.begin(), changed.end(), [](const auto &row) { return row.shaderId == "picker/changed"; }),
+            "new shader catalog did not observe accepted source metadata");
+    std::filesystem::remove_all(root);
+}
+
+void TestScriptGuidPathsUsePublishedTypesAndIncludeBytecode()
+{
+    using namespace infernux;
+    const auto root = std::filesystem::temp_directory_path() / "infernux-script-discovery-catalog";
+    std::filesystem::remove_all(root);
+    const auto path = root / "Library/RuntimeAssetRecords.json";
+    nlohmann::json document{{"$schema", "infernux.runtime_asset_records"}, {"entries", nlohmann::json::array()}};
+    const auto add = [&](const char *guid, const char *source, const char *type) {
+        nlohmann::json metadata;
+        metadata["guid"] = {{"type", "string"}, {"value", guid}};
+        metadata["file_path"] = {{"type", "string"}, {"value", source}};
+        metadata["content_hash"] = {{"type", "string"}, {"value", "accepted"}};
+        metadata["resource_type"] = {{"type", "enum infernux::ResourceType"}, {"value", type}};
+        document["entries"].push_back({{"guid", guid}, {"runtime_path", source},
+                                        {"metadata", {{"metadata", std::move(metadata)}}}});
+    };
+    add("source", "Assets/Actor.py", "Script");
+    add("compiled", "Packages/vendor/tool/runtime/Actor.pyc", "Script");
+    add("managed", "Assets/Managed.PYC", "DefaultBinary");
+    add("shader", "Assets/Surface.frag.py", "Shader");
+    add("data", "Assets/Other.json", "DefaultText");
+    WriteText(path, document.dump());
+    AssetDatabase database;
+    database.InitializeRuntime(FromFsPath(root));
+    database.InstallRuntimeAssetCatalog(FromFsPath(path), true);
+    const auto accepted = database.GetScriptGuidPaths();
+    Require(accepted.size() == 3, "script query omitted source/compiled code or included another asset type");
+    for (const auto &[guid, source] : accepted)
+        Require(!std::filesystem::exists(ToFsPath(source)), "script query depends on materialized source files");
+    document["entries"][0]["runtime_path"] = "Assets/Moved.py";
+    document["entries"][0]["metadata"]["metadata"]["file_path"]["value"] = "Assets/Moved.py";
+    WriteText(path, document.dump());
+    database.InstallRuntimeAssetCatalog(FromFsPath(path), true);
+    const auto current = database.GetScriptGuidPaths();
+    Require(std::any_of(current.begin(), current.end(), [](const auto &row) {
+                return row.first == "source" && row.second.find("Moved.py") != std::string::npos;
+            }), "new script query retained an old location after catalog publication");
+    Require(std::none_of(accepted.begin(), accepted.end(), [](const auto &row) {
+                return row.second.find("Moved.py") != std::string::npos;
+            }), "a retained script result changed after publication");
     std::filesystem::remove_all(root);
 }
 
@@ -1527,6 +1724,7 @@ int main()
     try {
         TestImporterExtensionsAreCaseInsensitive();
         TestNonGuidRenderEffectFieldsDoNotCreateDependenciesOnInitialRefresh();
+        TestScriptSavedDuringEditorStartup();
         TestScriptReimportRefreshesContentHashAndPreservesGuid();
         TestValidButStaleSidecarIsRebuiltFromCurrentSource();
         TestProjectPackagesScanRootSharesTheGuidCatalog();
@@ -1544,6 +1742,8 @@ int main()
         TestStartupCatalogUsesRegisteredScanRoots();
         TestPluginPageImagesAndCachedImportPolicy();
         TestRuntimeAssetCatalogInstallsStableIdentityWithoutSidecar();
+        TestShaderSourceMetadataUsesOnePublishedSnapshot();
+        TestScriptGuidPathsUsePublishedTypesAndIncludeBytecode();
         TestCompositeModelPublishesExternalTextureGuidDependencies();
         TestModelSubAssetsPublishOnlyTheirOwner();
         TestModelSettingsPublishOnlyAfterSuccessfulImport();

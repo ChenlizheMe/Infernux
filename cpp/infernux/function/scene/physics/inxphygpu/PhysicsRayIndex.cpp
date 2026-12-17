@@ -5,7 +5,9 @@
 #include "InxPhyGpuCollisionModel.h"
 
 #include <algorithm>
+#include <cstring>
 #include <glm/gtc/quaternion.hpp>
+#include <mutex>
 #include <utility>
 
 namespace infernux::physics::inxphygpu
@@ -213,6 +215,82 @@ uint32_t AppendPhysicsRayMesh(std::vector<RayIndexWord> &records, const std::vec
     }
     for (const auto index : tree.primitiveOrder) {
         const auto &face = faces[index];
+        records.push_back({vertexBase + face[0], vertexBase + face[1], vertexBase + face[2], index});
+    }
+    return descriptor;
+}
+
+std::shared_ptr<const InxPhyGpuTriangleMesh::CachedBvh> EnsurePhysicsRayMeshBvh(const InxPhyGpuTriangleMesh &mesh)
+{
+    static std::mutex s_cacheMutex;
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        if (mesh.cachedBvh)
+            return mesh.cachedBvh;
+    }
+
+    auto built = std::make_shared<InxPhyGpuTriangleMesh::CachedBvh>();
+    built->packedVertices.reserve(mesh.vertices.size());
+    float radius = 0.0f;
+    for (const auto &vertex : mesh.vertices) {
+        built->packedVertices.push_back(
+            {glm::floatBitsToUint(vertex.x), glm::floatBitsToUint(vertex.y), glm::floatBitsToUint(vertex.z), 0u});
+        radius = std::max(radius, glm::length(vertex));
+    }
+    built->radius = radius;
+
+    std::vector<spatial::Bounds> bounds;
+    bounds.reserve(mesh.faces.size());
+    for (const auto &face : mesh.faces) {
+        const auto &a = mesh.vertices[face[0]];
+        const auto &b = mesh.vertices[face[1]];
+        const auto &c = mesh.vertices[face[2]];
+        bounds.push_back({glm::min(a, glm::min(b, c)), glm::max(a, glm::max(b, c))});
+    }
+    const spatial::Bvh tree = spatial::BuildBvh(bounds);
+    const auto escape = BuildEscapeLinks(tree.nodes);
+    const auto nodeCount = static_cast<uint32_t>(tree.nodes.size());
+    built->nodeRecords.reserve(2ull * nodeCount);
+    for (uint32_t index = 0; index < nodeCount; ++index) {
+        const auto &node = tree.nodes[index];
+        const auto &lo = node.minimum;
+        const auto &hi = node.maximum;
+        built->nodeRecords.push_back(
+            {glm::floatBitsToUint(lo[0]), glm::floatBitsToUint(lo[1]), glm::floatBitsToUint(lo[2]), node.first});
+        built->nodeRecords.push_back({glm::floatBitsToUint(hi[0]), glm::floatBitsToUint(hi[1]), glm::floatBitsToUint(hi[2]),
+                                      (node.second & spatial::kBvhLeafBit) ? node.second : escape[index]});
+    }
+    built->primitiveOrder = tree.primitiveOrder;
+
+    const size_t scalarCount = mesh.features.size() * 3u;
+    built->packedFeatures.resize((scalarCount + 3u) / 4u, {0u, 0u, 0u, 0u});
+    for (size_t f = 0; f < mesh.features.size(); ++f) {
+        for (size_t k = 0; k < 3u; ++k) {
+            const size_t idx = 3u * f + k;
+            built->packedFeatures[idx / 4u][idx % 4u] = mesh.features[f][k];
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+    if (!mesh.cachedBvh)
+        mesh.cachedBvh = std::move(built);
+    return mesh.cachedBvh;
+}
+
+uint32_t AppendPhysicsRayMesh(std::vector<RayIndexWord> &records, const InxPhyGpuTriangleMesh &mesh,
+                              uint32_t vertexBase)
+{
+    const auto bvh = EnsurePhysicsRayMeshBvh(mesh);
+    const auto descriptor = static_cast<uint32_t>(records.size());
+    const auto nodeStart = descriptor + 1u;
+    const auto nodeCount = static_cast<uint32_t>(bvh->nodeRecords.size() / 2u);
+    const auto faceStart = nodeStart + 2u * nodeCount;
+    records.reserve(records.size() + 1u + bvh->nodeRecords.size() + bvh->primitiveOrder.size() +
+                    bvh->packedFeatures.size());
+    records.push_back({nodeStart, faceStart, nodeCount, 0u});
+    records.insert(records.end(), bvh->nodeRecords.begin(), bvh->nodeRecords.end());
+    for (const auto index : bvh->primitiveOrder) {
+        const auto &face = mesh.faces[index];
         records.push_back({vertexBase + face[0], vertexBase + face[1], vertexBase + face[2], index});
     }
     return descriptor;

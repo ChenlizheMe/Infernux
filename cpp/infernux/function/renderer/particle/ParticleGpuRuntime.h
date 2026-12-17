@@ -172,6 +172,7 @@ struct GpuEmitterDesc
     uint32_t eventTypeCount = 0;
     bool collisionEnabled = false;
     bool supportsFusedUpdateRendering = false;
+    bool exportReadsOnlySpawnDomain = false;
     const ParticleSimulationTargets *shaderTargets = nullptr;
     std::shared_ptr<ParticleComputeProgramCache> programCache;
     std::vector<GpuMeshInterfaceDesc> meshInterfaces;
@@ -289,13 +290,18 @@ class ParticleGpuRuntime
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RecordRenderReset(const rhi::ComputeCommandEncoder &encoder,
                                                                        rhi::BindGroupHandle graphSpawnGroup,
                                                                        bool resetCollisionDiagnostics = false,
-                                                                       bool prepareAliveWrite = false) const;
+                                                                       bool prepareAliveWrite = false,
+                                                                       bool resetRenderExport = true) const;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RecordRendering(const rhi::ComputeCommandEncoder &encoder,
                                                                      uint32_t systemSeed, uint32_t simulationStep,
                                                                      rhi::BindGroupHandle graphSpawnGroup) const;
     [[nodiscard]] bool SupportsFusedUpdateRendering() const noexcept
     {
         return m_supportsFusedUpdateRendering;
+    }
+    [[nodiscard]] bool ExportReadsOnlySpawnDomain() const noexcept
+    {
+        return m_exportReadsOnlySpawnDomain;
     }
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool HasContinuations() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const GpuParticleContinuationResources &
@@ -383,8 +389,9 @@ class ParticleGpuRuntime
 
   private:
     friend class ParticleGpuSystemManager;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RefreshCollisionGeometry(rhi::BufferHandle geometry,
-                                                                              rhi::BindGroupHandle &retired);
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RefreshCollisionBuffers(
+        rhi::BufferHandle colliders, rhi::BufferHandle gridReferences, rhi::BufferHandle geometry,
+        rhi::BindGroupHandle &retired);
     struct ResidentState;
     struct DataInterfaceState;
     struct VectorFieldState;
@@ -411,6 +418,7 @@ class ParticleGpuRuntime
     uint32_t m_eventTypeCount = 0;
     bool m_collisionEnabled = false;
     bool m_supportsFusedUpdateRendering = false;
+    bool m_exportReadsOnlySpawnDomain = false;
     mutable uint64_t m_contactPrepareRecordCalls = 0;
     mutable uint64_t m_contactSolveRecordCalls = 0;
     mutable uint64_t m_contactDispatchRecordCalls = 0;

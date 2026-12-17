@@ -101,6 +101,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     JPH::Vec3 UpdateBody(uint32_t bodyId, const PreparedCpuActor &actor);
     /// Caller has detached this body's constraints before destruction.
     void DestroyBody(uint32_t bodyId);
+    void DestroyBodiesBatch(const uint32_t *bodyIds, size_t count);
     [[nodiscard]] JPH::BodyID NativeBody(uint32_t bodyId) const;
     [[nodiscard]] bool HasBody(uint32_t bodyId) const noexcept;
     [[nodiscard]] const PreparedBodyMass &GetAcceptedMass(uint32_t bodyId) const;
@@ -152,6 +153,7 @@ class JoltCpuScene final : private JPH::ContactListener,
                          const std::optional<JPH::Vec3> &angular);
     void SetBodyAwake(uint32_t bodyId, bool awake);
     void SetBodyGravityFactor(uint32_t bodyId, float factor);
+    void SetBodyGravityFactorsBatch(const std::pair<uint32_t, float> *items, size_t count);
     void ResetBodyMotion(uint32_t bodyId);
     struct MotionReset
     {
@@ -324,6 +326,8 @@ class JoltCpuScene final : private JPH::ContactListener,
     std::vector<BodyRecord *> m_nativeRecords;
     std::vector<FastNativeBody> m_fastBodies;
     uint32_t m_broadphaseDynamicCount = 0;
+    uint32_t m_unreclaimedBroadphaseRemovals = 0;
+    uint32_t m_unoptimizedBroadphaseAdds = 0;
     struct PendingPoseUpdate
     {
         uint32_t bodyId;

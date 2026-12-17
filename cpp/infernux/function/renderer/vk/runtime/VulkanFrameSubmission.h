@@ -2,7 +2,7 @@
 
 #include <function/renderer/rhi/RenderStatistics.h>
 #include <function/renderer/rhi/RenderSubmissionPlan.h>
-#include <function/renderer/rhi/RhiBackendHost.h>
+#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/vk/VulkanSubmissionWaits.h>
 #include <vulkan/vulkan_core.h>
 
@@ -116,3 +116,4 @@ class VulkanFrameSubmission final : public rhi::FrameSubmissionHost
 };
 
 } // namespace infernux::vk
+

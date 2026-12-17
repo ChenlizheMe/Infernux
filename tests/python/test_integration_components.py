@@ -23,6 +23,7 @@ from infernux.renderstack.render_stack import RenderStack
 from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 from infernux.renderstack.effect_slot import EffectSlot
 from infernux.core.asset_ref import RenderEffectRef
+from tests.python.test_play_enter_recovery import authoring_project, playing_clone
 
 from infernux.lib import (
     SceneManager,
@@ -634,33 +635,25 @@ class TestComponentLifecycle:
         finally:
             UndoManager._instance = previous_manager
 
-    def test_dynamic_mesh_collider_survives_play_mode_document_rebuild(self, scene):
-        from infernux.engine.play_mode import PlayModeManager
-
+    def test_dynamic_mesh_collider_survives_play_and_stop(self, authoring_project):
+        scene = authoring_project.scene
         owner = scene.create_primitive(PrimitiveType.Cube, "PlayModeDynamicMesh")
         mesh = owner.add_component("MeshCollider")
         owner.add_component("Rigidbody")
         snapshot = scene.serialize_document()
         mesh_document = next(
             component
-            for component in snapshot["objects"][0]["components"]
+            for obj in snapshot["objects"] if obj["name"] == owner.name
+            for component in obj["components"]
             if component["type_id"] == "native:infernux.MeshCollider"
         )
         assert mesh_document["data"]["convex"] is True
 
-        previous_manager = PlayModeManager.instance()
-        manager = PlayModeManager()
-        manager.set_asset_database(AssetRegistry.instance().get_asset_database())
-        try:
-            assert manager._rebuild_active_scene(snapshot, for_play=True)
-            runtime_owner = SceneManager.instance().get_active_scene().find("PlayModeDynamicMesh")
+        with playing_clone(authoring_project) as runtime_scene:
+            runtime_owner = runtime_scene.find("PlayModeDynamicMesh")
             assert runtime_owner.get_component("MeshCollider").convex is True
-
-            assert manager._rebuild_active_scene(snapshot, for_play=False)
-            restored_owner = SceneManager.instance().get_active_scene().find("PlayModeDynamicMesh")
-            assert restored_owner.get_component("MeshCollider").convex is True
-        finally:
-            PlayModeManager._instance = previous_manager
+        assert scene.find("PlayModeDynamicMesh") is owner
+        assert mesh.convex is True
 
     def test_inactive_component_awakens_once_and_orders_enable_disable_and_destruction(self, scene):
         SceneManager.instance().play()
@@ -899,9 +892,8 @@ class TestComponentLifecycle:
         finally:
             manager.unload_scene(second_scene)
 
-    def test_renderstack_effect_authoring_survives_component_restore_and_play_rebuild(self, scene):
-        from infernux.engine.play_mode import PlayModeManager
-
+    def test_renderstack_effect_authoring_survives_component_restore_and_play(self, authoring_project):
+        scene = authoring_project.scene
         owner = scene.create_game_object("PlayModeRenderStack")
         stack = owner.add_component(RenderStack)
         slots = (
@@ -920,20 +912,14 @@ class TestComponentLifecycle:
         assert [slot.slot_id for slot in restored_slots] == ["empty-slot", "effect-slot"]
         assert restored_slots[1].effect_ref.guid == "missing-effect-guid"
         assert not hasattr(stack, "effect_stage_bindings_json")
-        snapshot = scene.serialize_document()
-        previous = PlayModeManager.instance()
-        manager = PlayModeManager()
-        manager.set_asset_database(AssetRegistry.instance().get_asset_database())
-        try:
-            assert RenderStack.instance() is stack
-            assert manager._rebuild_active_scene(snapshot, for_play=True)
-            rebuilt = SceneManager.instance().get_active_scene().find("PlayModeRenderStack").get_component(RenderStack)
+        assert RenderStack.instance() is stack
+        with playing_clone(authoring_project) as runtime_scene:
+            rebuilt = runtime_scene.find("PlayModeRenderStack").get_component(RenderStack)
             assert rebuilt is not stack and RenderStack.instance() is rebuilt
             slots = rebuilt.get_effect_stage_slots("final")
             assert [slot.slot_id for slot in slots] == ["empty-slot", "effect-slot"]
             assert slots[1].effect_ref.guid == "missing-effect-guid"
-        finally:
-            PlayModeManager._instance = previous
+        assert scene.find("PlayModeRenderStack").get_component(RenderStack) is stack
 
 
 # ═══════════════════════════════════════════════════════════════════════════

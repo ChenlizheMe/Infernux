@@ -92,6 +92,7 @@ class SceneRenderBridge final
                                                uint64_t renderPolicyRevision,
                                                const GameScreenSourceConfig &screenConfig, const CaptureViews &capture);
     void RetireRuntimeWorld(uint64_t worldId);
+    void DiscardPendingRuntimeFrame(uint64_t worldId);
     /// Latest complete producer value, before this Host's prepared view index.
     [[nodiscard]] std::shared_ptr<const RenderWorldPublication> AcquireLatestRuntimePublication(uint64_t worldId) const;
     [[nodiscard]] std::shared_ptr<const RenderWorldFrame> AcquirePreparedRuntimeFrame() const noexcept

@@ -246,16 +246,33 @@ def render_resource_preview_rect(ctx: Any, panel: Any, file_path: str, width: fl
     return True
 
 
+def render_preview_wait(ctx, identity: str, message: str, height: float) -> None:
+    """Keep asynchronous preview activity inside its reserved image rectangle."""
+    from .editor_modal import render_editor_activity_card
+    from .theme import ImGuiWindowFlags
+
+    visible = ctx.begin_child(f"##preview_wait:{identity}", 0.0, float(height), False,
+                              ImGuiWindowFlags.NoInputs | ImGuiWindowFlags.NoScrollbar, True)
+    try:
+        if visible:
+            render_editor_activity_card(ctx, message, None, height=18.0)
+            ctx.record_semantic_item("status", message, False, "editor.preview_wait", string_value=identity)
+    finally:
+        ctx.end_child()
+
+
 def render_preview_placeholder(ctx, file_path: str, icon: str, height: float) -> None:
     """Keep pending previews distinct from failures without querying the renderer again."""
     from infernux.engine.i18n import t
     from .asset_load_errors import AssetLoadErrors
     errors = AssetLoadErrors.instance()
     error = errors.error(file_path) if errors is not None else ""
-    ctx.empty_state(f"preview:{file_path}", "warning" if error else icon,
-                    t("asset.preview_failed" if error else "asset.preview_rendering"),
-                    t("asset.preview_console") if error else "", height)
-    if error and ctx.is_item_hovered():
+    if not error:
+        render_preview_wait(ctx, file_path, t("asset.preview_rendering"), height)
+        return
+    ctx.empty_state(f"preview:{file_path}", "warning",
+                    t("asset.preview_failed"), t("asset.preview_console"), height)
+    if ctx.is_item_hovered():
         ctx.set_tooltip(error)
 
 

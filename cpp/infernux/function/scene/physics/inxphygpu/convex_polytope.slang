@@ -53,11 +53,11 @@ float3 epaPoint(ConvexPolytope polytope, uint index, RWStructuredBuffer<uint4> s
     return asfloat(scratch[base].xyz) - asfloat(scratch[base + 1].xyz);
 }
 
-float3 sampleEpaVertex(ConvexPolytope polytope, uint index, ConvexGeometry first, ConvexGeometry second,
+float3 sampleEpaVertex<let TriangleFirst : bool = false>(ConvexPolytope polytope, uint index, ConvexGeometry first, ConvexGeometry second,
                        float3 direction, StructuredBuffer<uint4> model,
                        RWStructuredBuffer<uint4> scratch, out int2 cached)
 {
-    const ConvexSupportPoint a = convexSupport(first, direction, model);
+    const ConvexSupportPoint a = firstConvexSupport<TriangleFirst>(first, direction, model);
     const ConvexSupportPoint b = convexSupport(second, -direction, model);
     cached = int2(a.cachedVertex, b.cachedVertex);
     const ConvexSimplexVertex vertex = {a.point, b.point, int2(a.vertex, b.vertex)};
@@ -112,7 +112,7 @@ void epaSelectTriangle(inout ConvexPolytope polytope, uint3 face, RWStructuredBu
     polytope.faceCount = 0;
 }
 
-uint seedEpaTriangle(inout ConvexPolytope polytope, float distance, ConvexGeometry first, ConvexGeometry second,
+uint seedEpaTriangle<let TriangleFirst : bool = false>(inout ConvexPolytope polytope, float distance, ConvexGeometry first, ConvexGeometry second,
                      StructuredBuffer<uint4> model, RWStructuredBuffer<uint4> scratch)
 {
     const float3 a = epaPoint(polytope, 0, scratch);
@@ -125,8 +125,8 @@ uint seedEpaTriangle(inout ConvexPolytope polytope, float distance, ConvexGeomet
         return EpaBoundary;
     const float3 direction = normal / norm;
     int2 cached;
-    const float3 d = sampleEpaVertex(polytope, 3, first, second, -direction, model, scratch, cached);
-    const float3 e = sampleEpaVertex(polytope, 4, first, second, direction, model, scratch, cached);
+    const float3 d = sampleEpaVertex<TriangleFirst>(polytope, 3, first, second, -direction, model, scratch, cached);
+    const float3 e = sampleEpaVertex<TriangleFirst>(polytope, 4, first, second, direction, model, scratch, cached);
     if (epaOnTriangle(a,b,c,d) || epaOnTriangle(a,b,c,e))
         return EpaBoundary;
     if (distance > 1.0e-5 && !epaTetrahedronContainsOrigin(a,b,c,d) && !epaTetrahedronContainsOrigin(a,b,c,e))
@@ -141,7 +141,7 @@ uint seedEpaTriangle(inout ConvexPolytope polytope, float distance, ConvexGeomet
     return 0;
 }
 
-uint seedEpaSegment(inout ConvexPolytope polytope, float distance, ConvexGeometry first, ConvexGeometry second,
+uint seedEpaSegment<let TriangleFirst : bool = false>(inout ConvexPolytope polytope, ConvexGeometry first, ConvexGeometry second,
                     StructuredBuffer<uint4> model, RWStructuredBuffer<uint4> scratch)
 {
     const float3 a = epaPoint(polytope, 0, scratch);
@@ -160,10 +160,10 @@ uint seedEpaSegment(inout ConvexPolytope polytope, float distance, ConvexGeometr
     const float3 direction = normalize(cross(basis, edge));
     const float3 tangent = cross(axis, direction) * 0.86602540378;
     int2 cached;
-    const float3 c = sampleEpaVertex(polytope, 2, first, second, direction, model, scratch, cached);
-    const float3 d = sampleEpaVertex(polytope, 3, first, second, tangent - 0.5 * direction,
+    const float3 c = sampleEpaVertex<TriangleFirst>(polytope, 2, first, second, direction, model, scratch, cached);
+    const float3 d = sampleEpaVertex<TriangleFirst>(polytope, 3, first, second, tangent - 0.5 * direction,
                                     model, scratch, cached);
-    const float3 e = sampleEpaVertex(polytope, 4, first, second, -tangent - 0.5 * direction,
+    const float3 e = sampleEpaVertex<TriangleFirst>(polytope, 4, first, second, -tangent - 0.5 * direction,
                                     model, scratch, cached);
     const uint3 faces[6] = {uint3(0,2,3), uint3(0,4,2), uint3(0,3,4), uint3(1,3,2), uint3(1,2,4), uint3(1,4,3)};
     for (uint i = 0; i < 6; ++i)
@@ -171,7 +171,7 @@ uint seedEpaSegment(inout ConvexPolytope polytope, float distance, ConvexGeometr
         if (attachEpaFace(polytope, faces[i], scratch) < 1.0e-10)
         {
             epaSelectTriangle(polytope, faces[i], scratch);
-            return seedEpaTriangle(polytope, distance, first, second, model, scratch);
+            return 0;
         }
     }
     const float3 signs = float3(dot(c-a, cross(d-a, edge)), dot(d-a, cross(e-a, edge)), dot(e-a, cross(c-a, edge)));
@@ -181,20 +181,8 @@ uint seedEpaSegment(inout ConvexPolytope polytope, float distance, ConvexGeometr
     return 0;
 }
 
-uint seedEpaPolytope(inout ConvexPolytope polytope, ConvexDistance seed, ConvexGeometry first, ConvexGeometry second,
-                     StructuredBuffer<uint4> model, RWStructuredBuffer<uint4> scratch)
+uint seedEpaTetrahedron(inout ConvexPolytope polytope, RWStructuredBuffer<uint4> scratch)
 {
-    polytope.vertexCount = seed.count;
-    polytope.faceCount = 0;
-    if (polytope.vertexCapacity < 5 || polytope.faceCapacity < 6)
-        return EpaCapacity;
-    for (uint i = 0; i < seed.count; ++i)
-        storeEpaVertex(polytope, i, seed.simplex[i], scratch);
-    if (seed.count == 2)
-        return seedEpaSegment(polytope, seed.distance, first, second, model, scratch);
-    if (seed.count == 3)
-        return seedEpaTriangle(polytope, seed.distance, first, second, model, scratch);
-
     const float3 a = epaPoint(polytope, 0, scratch);
     const float3 b = epaPoint(polytope, 1, scratch);
     const float3 c = epaPoint(polytope, 2, scratch);
@@ -209,7 +197,7 @@ uint seedEpaPolytope(inout ConvexPolytope polytope, ConvexDistance seed, ConvexG
         if (distance < 1.0e-17)
         {
             epaSelectTriangle(polytope, faces[i], scratch);
-            return seedEpaTriangle(polytope, seed.distance, first, second, model, scratch);
+            return 0;
         }
         if (distance < nearest || (i == 1 && distance == nearest))
         {
@@ -222,5 +210,25 @@ uint seedEpaPolytope(inout ConvexPolytope polytope, ConvexDistance seed, ConvexG
     if (nearest > MinValue)
         return EpaBoundary;
     epaSelectTriangle(polytope, faces[closest], scratch);
-    return seedEpaTriangle(polytope, seed.distance, first, second, model, scratch);
+    return 0;
+}
+
+uint seedEpaPolytope<let TriangleFirst : bool = false>(inout ConvexPolytope polytope, ConvexDistance seed, ConvexGeometry first, ConvexGeometry second,
+                     StructuredBuffer<uint4> model, RWStructuredBuffer<uint4> scratch)
+{
+    polytope.vertexCount = seed.count;
+    polytope.faceCount = 0;
+    if (polytope.vertexCapacity < 5 || polytope.faceCapacity < 6)
+        return EpaCapacity;
+    for (uint i = 0; i < seed.count; ++i)
+        storeEpaVertex(polytope, i, seed.simplex[i], scratch);
+    uint status = 0;
+    if (seed.count == 2)
+        status = seedEpaSegment<TriangleFirst>(polytope, first, second, model, scratch);
+    else if (seed.count != 3)
+        status = seedEpaTetrahedron(polytope, scratch);
+    // A degenerate seed selects its three retained vertices in epaSelectTriangle.
+    if (status == 0 && polytope.vertexCount == 3)
+        return seedEpaTriangle<TriangleFirst>(polytope, seed.distance, first, second, model, scratch);
+    return status;
 }

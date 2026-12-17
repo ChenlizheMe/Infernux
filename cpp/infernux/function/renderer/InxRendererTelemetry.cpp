@@ -4,7 +4,7 @@
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include <algorithm>
 #include <function/scene/LightingData.h>
 #include <function/scene/SceneManager.h>
@@ -194,14 +194,17 @@ uint64_t InxRenderer::BeginFramePerformanceWindow(size_t sampleCount)
 }
 
 void InxRenderer::RecordFramePerformanceSample(const RenderFrameResult &result, FrameClock::time_point drawEnd,
-                                               double lateWorkMs)
+                                               double lateWorkMs, double runtimeContinuationMs)
 {
     auto &sample = m_framePerformanceSample;
     sample.frame = m_frameCount;
     sample.opportunity = m_frameWorkOwner->Opportunity();
+    sample.startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         m_framePerformanceStart.time_since_epoch()).count();
     sample.frameMs = std::chrono::duration<double, std::milli>(drawEnd - m_framePerformanceStart).count();
     sample.hostMs = std::chrono::duration<double, std::milli>(FrameClock::now() - m_framePerformanceStart).count();
     sample.lateWorkMs = lateWorkMs;
+    sample.runtimeContinuationMs = runtimeContinuationMs;
     sample.submitted = result.submitted;
     sample.presented = result.presentationAcceptedNs != 0;
     m_framePerformanceStart = {};
@@ -309,6 +312,10 @@ RendererFramePerformanceSnapshot InxRenderer::GetFramePerformanceWindow() const
     snapshot.prepare = metric([](const auto &sample) { return sample.prepareMs; });
     snapshot.input = metric([](const auto &sample) { return sample.inputMs; });
     snapshot.callbacks = metric([](const auto &sample) { return sample.callbacksMs; });
+    snapshot.preDrawSetup = metric([](const auto &sample) { return sample.preDrawSetupMs; });
+    snapshot.viewSchedule = metric([](const auto &sample) { return sample.viewScheduleMs; });
+    snapshot.postSubmit = metric([](const auto &sample) { return sample.postSubmitMs; });
+    snapshot.postDrawCallback = metric([](const auto &sample) { return sample.postDrawCallbackMs; });
     snapshot.gpuWait = metric([](const auto &sample) { return sample.gpuWaitMs; });
     snapshot.draw = metric([](const auto &sample) { return sample.drawMs; });
     for (size_t index = 0; index < snapshot.inputPhases.size(); ++index)
@@ -407,3 +414,4 @@ RendererUIPerformanceSnapshot InxRenderer::GetUIPerformanceSnapshot(size_t maxSa
 }
 
 } // namespace infernux
+

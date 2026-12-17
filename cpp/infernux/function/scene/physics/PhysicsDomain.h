@@ -175,19 +175,36 @@ struct PhysicsDomain final
         PhysicsStateFields fields = PhysicsStateFields::None;
     };
     std::unordered_map<uint32_t, CachedMotionState> requestedMotion;
-    mutable std::vector<uint32_t> hotTrackedBodies;
-    mutable uint64_t hotTrackedEpoch = 0;
-    mutable uint64_t hotTrackedRevision = 0;
+    // Scalar getters and prepared batches have independent lifetimes. Keep
+    // submitted selections immutable while scripts discover more bodies.
+    std::vector<uint32_t> hotTrackedBodies;
+    std::shared_ptr<const PhysicsFixedMotionRows> hotTrackedRows;
+    uint32_t hotTrackedSteps = 0;
+    uint64_t hotTrackedEpoch = 0;
+    uint64_t hotTrackedRevision = 0;
+    std::vector<uint32_t> freshMotionBodies;
     mutable std::vector<uint64_t> hotTrackedJoints;
     mutable uint64_t hotTrackedJointsEpoch = 0;
     mutable uint32_t stickyFixedJointsSteps = 0;
+    mutable std::weak_ptr<const void> stickyParticleConsumer;
+    mutable const class Scene *stickyParticleScene = nullptr;
+    mutable std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> stickyParticlePrevious;
+    mutable std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> stickyParticlePreviousAlt;
+    mutable uint64_t stickyParticleEpoch = 0;
+    mutable uint64_t stickyParticleNextRevision = 0;
+    mutable uint32_t stickyParticleSteps = 0;
     struct CachedJointMotionEntry
     {
         uint64_t generation = 0;
         PhysicsGpuJointMotion motion{};
     };
     mutable std::unordered_map<uint64_t, CachedJointMotionEntry> cachedJointMotion;
-    uint32_t gpuCapacityScale = 1;
+    struct GpuCapacityScale
+    {
+        uint32_t contacts = 1;
+        uint32_t ccdImpacts = 1;
+    };
+    GpuCapacityScale gpuCapacityScale;
     uint64_t bodyIdentityRevision = 0;
     std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> nextFixedMotion;
     uint64_t nextFixedMotionEpoch = 0;

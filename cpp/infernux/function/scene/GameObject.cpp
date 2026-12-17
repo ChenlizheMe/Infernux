@@ -1106,6 +1106,8 @@ std::shared_ptr<PrefabComponentEdit> GameObject::StagePrefabComponentEdit(const 
     }
     InvalidateComponentExecutionCache();
     RefreshLifecycleDispatchFlags();
+    if (!edit->m_removed.empty())
+        m_scene->BumpComponentLifetimeVersion();
     m_scene->BumpStructureVersion();
     return edit;
 }
@@ -1178,8 +1180,10 @@ void PrefabComponentEdit::Rollback()
     owner->InvalidateComponentExecutionCache();
     owner->RefreshLifecycleDispatchFlags();
     const bool restored = owner->SetComponentOrder(m_previousOrder);
-    if (owner->m_scene)
+    if (owner->m_scene) {
+        owner->m_scene->BumpComponentLifetimeVersion();
         owner->m_scene->BumpStructureVersion();
+    }
     Close();
     if (!restored)
         throw std::runtime_error("Prefab component slots changed during rollback");
@@ -1282,6 +1286,7 @@ bool GameObject::RemoveComponent(Component *component)
             auto removed = std::move(*it);
             m_components.erase(it);
             if (m_scene) {
+                m_scene->BumpComponentLifetimeVersion();
                 m_scene->BumpStructureVersion();
             }
             InvalidateComponentExecutionCache();
@@ -1358,6 +1363,7 @@ Component *GameObject::ReplacePythonComponent(Component *current, std::unique_pt
         static_cast<PyComponentProxy *>(published)->RefreshPythonMirrorIdentity();
 
         if (m_scene) {
+            m_scene->BumpComponentLifetimeVersion();
             m_scene->BumpStructureVersion();
         }
         InvalidateComponentExecutionCache();
@@ -1649,18 +1655,20 @@ nlohmann::json GameObject::SerializeDocument() const
 
     // Preserve the actual component order across native and Python types.
     json componentsArray = json::array();
+    componentsArray.get_ref<json::array_t &>().reserve(m_components.size());
     for (const auto &comp : m_components) {
         componentsArray.push_back(SerializeComponentRecord(*comp));
     }
-    j["components"] = componentsArray;
+    j["components"] = std::move(componentsArray);
 
     // Serialize children
     json childrenArray = json::array();
+    childrenArray.get_ref<json::array_t &>().reserve(m_children.size());
     for (const auto &child : m_children) {
         if (!m_scene || !m_scene->IsPendingDestroy(child.get()))
             childrenArray.push_back(child->SerializeDocument());
     }
-    j["children"] = childrenArray;
+    j["children"] = std::move(childrenArray);
 
     return j;
 }

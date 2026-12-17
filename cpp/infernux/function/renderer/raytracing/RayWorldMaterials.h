@@ -93,6 +93,7 @@ class RayWorldMaterials final
     [[nodiscard]] FrameWorkFacts Describe();
     bool Advance();
     bool AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest> &request);
+    [[nodiscard]] bool TryPublishInline(const std::shared_ptr<RayWorldMaterialRequest> &request);
     [[nodiscard]] uint64_t AvailableAtlasBytes();
 
     FrameWorkOwner &m_owner;

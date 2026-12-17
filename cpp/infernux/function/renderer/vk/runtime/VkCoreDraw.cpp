@@ -18,6 +18,7 @@
 #include "SceneDrawRouting.h"
 #include "SceneRenderGraph.h"
 #include "VkSceneMeshVisibility.h"
+#include <function/resources/ShaderAsset/ShaderAsset.h>
 #include "vk/DescriptorBindTrace.h"
 #include "vk/GpuPassTiming.h"
 #include "vk/RenderStatisticsScope.h"
@@ -706,7 +707,7 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
     // instance upload cache without tearing down and rehashing the 8k+ per-object metadata table.
     if (drawCalls && bufferIdentity != 0 && m_drawListBufferIdentity == bufferIdentity && metadataMatches &&
         !m_drawListMetadata.empty()) {
-        const bool keepShadowScratch = m_shadowScratchValid && m_shadowScratchStatic &&
+        const bool keepShadowScratch = m_shadowScratchValid &&
                                        (m_shadowDrawCallsPtr ? m_shadowScratchBufferIdentity != 0
                                                              : m_shadowScratchBufferIdentity == bufferIdentity);
         InvalidateDrawBufferCaches();
@@ -796,7 +797,7 @@ void InxVkCoreModular::SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls
         !m_shadowListMetadata.empty()) {
         m_shadowDrawCallsPtr = drawCalls;
         m_shadowListMetadataSource = drawCalls;
-        m_shadowScratchValid = m_shadowScratchValid && m_shadowScratchStatic &&
+        m_shadowScratchValid = m_shadowScratchValid &&
                                m_shadowScratchBufferIdentity == bufferIdentity;
         return;
     }
@@ -858,6 +859,7 @@ void InxVkCoreModular::ReleaseActiveDrawLists() noexcept
 
     m_eligibleScratch.clear();
     m_shadowDrawScratch.clear();
+    m_shadowBindlessIndicesScratch.clear();
     m_shadowCullGroups.Clear();
     m_shadowAllVisible.clear();
     m_shadowScratchValid = false;
@@ -872,12 +874,22 @@ void InxVkCoreModular::ReleaseActiveDrawLists() noexcept
 // Filtered draw — renders only draw calls within a queue range
 // ============================================================================
 
-ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(const MaterialRenderData &forward,
+ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRenderData &forward,
                                                                         ShaderCompileTarget target,
-                                                                        bool visibleInstances)
+                                                                        bool visibleInstances,
+                                                                        bool alphaClipEnabled)
 {
     ShaderProgramPublication program = forward.shaderProgram;
-    if (visibleInstances || target != ShaderCompileTarget::Forward) {
+    if (visibleInstances || target != ShaderCompileTarget::Forward || !alphaClipEnabled) {
+        // A geometry publication can change the visible population without
+        // changing the committed shader. Skip entry lookup and the owning
+        // program-key copies on subsequent preparations of the same pass.
+        const auto slot = (static_cast<uint32_t>(target) << 2) | (visibleInstances ? 2u : 0u) |
+                          (alphaClipEnabled ? 1u : 0u);
+        for (const auto &[key, cached] : forward.meshPassPrograms) {
+            if (key == slot)
+                return cached;
+        }
         // Every semantic pass belongs to the same committed generation as
         // Forward. The material may currently hold a rejected shader pair,
         // so resolving from the mutable asset fields would mix two ABIs.
@@ -898,9 +910,10 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(const Material
             return {};
         }
         program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram,
-                                                          visibleInstances);
+                                                          visibleInstances, alphaClipEnabled);
         if (!program)
             return {};
+        forward.meshPassPrograms.emplace_back(slot, program);
     }
     return program;
 }
@@ -909,10 +922,11 @@ bool InxVkCoreModular::PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial
                                                const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
                                                GraphMaterialFilter filter)
 {
-    const auto *forward = ResolveMeshMaterial(material);
+    auto *forward = ResolveMeshMaterial(material);
     if (!forward || !SceneDrawMatchesMaterial(filter, forward->shaderArtifact.get()))
         return true;
-    const auto program = ResolveMeshPassProgram(*forward, pass.target, visibleInstances);
+    const auto program =
+        ResolveMeshPassProgram(*forward, pass.target, visibleInstances, material->GetRenderState().alphaClipEnabled);
     return !program || m_materialPipelineManager.PrepareScenePassPipeline(*material, program, pass);
 }
 
@@ -1001,7 +1015,8 @@ void InxVkCoreModular::DrawSceneFiltered(
     const uint64_t materialPublicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
     auto staticFilterCache = m_staticFilteredListCaches.end();
     if (!meshVisibility && !selection && excludedObjectId == 0 && !requireSourceDepthWrite &&
-        overrideMaterial.empty() && sortMode != "back_to_front") {
+        overrideMaterial.empty() && sortMode != "back_to_front" &&
+        materialFilter != GraphMaterialFilter::DynamicMotion) {
         staticFilterCache =
             std::find_if(m_staticFilteredListCaches.begin(), m_staticFilteredListCaches.end(),
                          [&](const StaticFilteredListCache &cache) {
@@ -1030,7 +1045,13 @@ void InxVkCoreModular::DrawSceneFiltered(
     const bool hasExcludedVisibilityIndices =
         meshVisibility && !skyboxPass && activeDrawCalls.data() == meshVisibility->sourceDrawsData &&
         activeDrawCalls.size() == meshVisibility->sourceDrawsSize;
-    const size_t candidateCount = hasCachedSkyboxIndices         ? m_skyboxDrawCallIndices.size()
+    const bool allCoveredByMeshVisibility =
+        meshVisibility && !skyboxPass && meshVisibility->excludedDrawIndices.empty() &&
+        (hasExcludedVisibilityIndices ||
+         (m_shadowDrawCallsPtr && m_shadowDrawCallsPtr->data() == meshVisibility->sourceDrawsData &&
+          m_shadowDrawCallsPtr->size() == meshVisibility->sourceDrawsSize));
+    const size_t candidateCount = allCoveredByMeshVisibility     ? 0
+                                  : hasCachedSkyboxIndices       ? m_skyboxDrawCallIndices.size()
                                   : hasExcludedVisibilityIndices ? meshVisibility->excludedDrawIndices.size()
                                                                  : activeDrawCalls.size();
     size_t filterCandidateCount = 0;
@@ -1101,6 +1122,15 @@ void InxVkCoreModular::DrawSceneFiltered(
             const auto *artifact = committed ? committed->shaderArtifact.get() : nullptr;
             if (!SceneDrawMatchesMaterial(materialFilter, artifact))
                 continue;
+            if (materialFilter == GraphMaterialFilter::DynamicMotion && overrideMatRaw == nullptr &&
+                selection == nullptr && motionHistory != nullptr && !dc.skinBoneMatrices && !dc.isLineGeometry &&
+                !dc.devicePose.value && IsSceneMeshVisibilityMaterial(*material) &&
+                material->GetVertShaderName() == kStandardVertexShaderId &&
+                SceneDrawMatchesMaterial(GraphMaterialFilter::DeferredCompatible, artifact)) {
+                const auto *prev = motionHistory->Previous(dc.identity, dc.skinContinuity, dc.devicePose);
+                if (prev && !prev->devicePose.value && prev->model == dc.worldMatrix)
+                    continue;
+            }
         }
 
         // Compute view-space depth for transparent sort only.
@@ -1169,9 +1199,14 @@ void InxVkCoreModular::DrawSceneFiltered(
                                         false))
                 continue;
             if (materialFilter != GraphMaterialFilter::All) {
-                const auto *committed = ResolveMeshMaterial(*entry.materialOwner);
-                if (!SceneDrawMatchesMaterial(materialFilter, committed ? committed->shaderArtifact.get() : nullptr))
-                    continue;
+                if (materialFilter == GraphMaterialFilter::DynamicMotion) {
+                    if (head.stationaryCameraMotion)
+                        continue;
+                } else {
+                    const auto *committed = ResolveMeshMaterial(*entry.materialOwner);
+                    if (!SceneDrawMatchesMaterial(materialFilter, committed ? committed->shaderArtifact.get() : nullptr))
+                        continue;
+                }
             }
             entry.visibilityBatch = head.batch;
             entry.visibilityFirst = head.firstInstance;
@@ -1261,6 +1296,14 @@ void InxVkCoreModular::DrawSceneFiltered(
             // This order is stable across frames for static material assignments,
             // so is_sorted() returns true and std::sort is skipped entirely.
             auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
+                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
+                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
+                if (clipA != clipB)
+                    return !clipA;
+                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
+                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
+                if (qA != qB)
+                    return qA < qB;
                 if (a.materialHash != b.materialHash)
                     return a.materialHash < b.materialHash;
                 if (a.vertexBuf != b.vertexBuf)
@@ -1277,6 +1320,14 @@ void InxVkCoreModular::DrawSceneFiltered(
                                       [](const auto &entry) -> const DrawCall & { return *entry.dc; });
         } else {
             auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
+                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
+                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
+                if (clipA != clipB)
+                    return !clipA;
+                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
+                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
+                if (qA != qB)
+                    return qA < qB;
                 if (a.materialHash != b.materialHash)
                     return a.materialHash < b.materialHash;
                 if (a.vertexBuf != b.vertexBuf)
@@ -1292,7 +1343,8 @@ void InxVkCoreModular::DrawSceneFiltered(
     } // size() > 1
 
     if (!meshVisibility && !reusedStaticFilter && !selection && overrideMaterial.empty() &&
-        sortMode != "back_to_front" && m_eligibleScratch.size() >= 256 &&
+        sortMode != "back_to_front" && materialFilter != GraphMaterialFilter::DynamicMotion &&
+        m_eligibleScratch.size() >= 256 &&
         std::all_of(m_eligibleScratch.begin(), m_eligibleScratch.end(), [](const SortableDrawCall &entry) {
             return entry.dc && entry.dc->isStatic && !entry.dc->skinBoneMatrices;
         })) {
@@ -1397,7 +1449,8 @@ void InxVkCoreModular::DrawSceneFiltered(
                     forward->descriptorSet, forward->shaderProgram};
         }
 
-        auto program = ResolveMeshPassProgram(*forward, activePass.target, visibleInstances);
+        auto program = ResolveMeshPassProgram(*forward, activePass.target, visibleInstances,
+                                              owner->GetRenderState().alphaClipEnabled);
         if (!program)
             return {};
         MaterialPassRenderData *pass = m_materialPipelineManager.GetOrCreatePassRenderData(owner, program, activePass);

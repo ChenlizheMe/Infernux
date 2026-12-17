@@ -85,6 +85,7 @@ def test_platform_cook_consumes_editor_catalog_snapshot_without_rescanning(monke
             captured["entries"] = entries
 
         def cook_platform_content(self, package_root, **_kwargs):
+            captured["player_runtime_root"] = _kwargs["player_runtime_root"]
             data = Path(package_root) / "SnapshotGame_Data"
             data.mkdir(parents=True)
             return str(data)
@@ -108,6 +109,7 @@ def test_platform_cook_consumes_editor_catalog_snapshot_without_rescanning(monke
     result = cook_platform_content(
         request,
         output,
+        player_runtime_root=tmp_path / "selected-player",
         platform_host={
             "identity": "fixture",
             "entry_point": "index.html",
@@ -117,6 +119,7 @@ def test_platform_cook_consumes_editor_catalog_snapshot_without_rescanning(monke
     )
 
     assert result.game_name == "SnapshotGame"
+    assert captured["player_runtime_root"] == tmp_path / "selected-player"
     assert captured["entries"] == [{"guid": "a" * 32}]
     assert captured["builder_kwargs"]["include_jit_runtime"] is False
     assert "allow_python_jit_fallback" not in captured["builder_kwargs"]

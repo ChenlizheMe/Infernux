@@ -99,9 +99,14 @@ void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget ta
                                ReadSource(file.path())});
     }
     std::sort(sources.begin(), sources.end(), [](const auto &a, const auto &b) { return a.path < b.path; });
+    using physics::inxphygpu::InxPhyGpuArchiveMagic;
     using physics::inxphygpu::InxPhyGpuProgramSources;
-    WritePrograms(output, "InxPhyGpuArchive", std::size(InxPhyGpuProgramSources), [&](unsigned index) {
-        const auto &program = InxPhyGpuProgramSources[index];
+    std::ofstream file(output, std::ios::binary | std::ios::trunc);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    std::string header(InxPhyGpuArchiveMagic);
+    shader_target_archive::AppendCount(header, std::size(InxPhyGpuProgramSources));
+    file.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto &program : InxPhyGpuProgramSources) {
         const std::string path = std::string(program.module) + ".slang";
         const auto found =
             std::find_if(sources.begin(), sources.end(), [&](const auto &file) { return file.path == path; });
@@ -121,8 +126,15 @@ void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget ta
         libraries.reserve(sources.size() - 1);
         libraries.insert(libraries.end(), sources.begin(), found);
         libraries.insert(libraries.end(), found + 1, sources.end());
-        return SlangCompiler::Get().Compile(source, libraries, {target}, true);
-    });
+        auto compiled = SlangCompiler::Get().Compile(source, libraries, {target}, true);
+        auto &artifact = compiled.targets.front();
+        artifact.reflection.clear();
+        const auto bytes = EncodeShaderTarget(artifact);
+        std::string record;
+        shader_target_archive::AppendString(record, bytes);
+        file.write(record.data(), static_cast<std::streamsize>(record.size()));
+    }
+    file.close();
 }
 
 void CookUI(const std::filesystem::path &root, ShaderCodeTarget target, const std::filesystem::path &output)
@@ -157,11 +169,13 @@ void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const
         regionVariant("inx_texture_region_depth", true, false),
         regionVariant("inx_texture_region_depth_ms", true, true),
         LoadModule(shaders, "inx_ray_texture_page", "ray_texture_page.slang"),
-        LoadModule(shaders / "../raytracing/shaders", "inx_ray_deformation", "ray_deformation.slang")};
+        LoadModule(shaders / "../raytracing/shaders", "inx_ray_deformation", "ray_deformation.slang"),
+        LoadModule(shaders, "inx_scene_hiz_pyramid", "scene_hiz_pyramid.slang")};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinSceneProgram::Count));
     const std::vector<ShaderSourceModule> noLibraries;
     WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs), [&](unsigned index) {
-        if (index == static_cast<unsigned>(BuiltinSceneProgram::RayDeformation))
+        if (index == static_cast<unsigned>(BuiltinSceneProgram::RayDeformation) ||
+            index == static_cast<unsigned>(BuiltinSceneProgram::HiZPyramid))
             return SlangCompiler::Get().CompileRootProgram(programs[index], {}, {target}, true);
         const auto &libraries =
             index >= static_cast<unsigned>(BuiltinSceneProgram::TextureRegionColor) ? fullscreenLibraries : noLibraries;
@@ -222,7 +236,7 @@ int main(int argc, char **argv)
 try {
     if (argc != 5)
         throw std::invalid_argument("Usage: InfernuxBuiltinShaderCook <inxphygpu|ui|scene|particle> <engine-source> "
-                                    "<spirv|spirv-mobile|wgsl> <output.c>");
+                                    "<spirv|spirv-mobile|wgsl> <output>");
     const std::string_view kind = argv[1];
     const auto root = std::filesystem::u8path(argv[2]);
     const std::string_view format = argv[3];

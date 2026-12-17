@@ -82,19 +82,38 @@ def _promote_shared_library_types(root):
     declarations by identity; never rewrite values or reexecute their module.
     """
     from types import ModuleType
+    import os
     from infernux.engine.path_utils import is_lexical_path_within, resolved_path
 
     root = resolved_path(root)
     modules = {}
+    directories = {}
     for name, module in tuple(sys.modules.items()):
         if not isinstance(module, ModuleType) or name.startswith('_infernux_runtime_'):
             continue
         catalog = vars(module).get('__infernux_serializable_catalog__')
-        if (catalog is not None and catalog is not _SHARED_SERIALIZABLE_REGISTRY
-                and catalog is not _AUTHOR_SERIALIZABLE_REGISTRY):
+        if catalog is _SHARED_SERIALIZABLE_REGISTRY:
+            continue
+        if catalog is not None and catalog is not _AUTHOR_SERIALIZABLE_REGISTRY:
             continue  # A real private loader retains its publication authority.
         path = vars(module).get('__file__')
-        if path and is_lexical_path_within(resolved_path(path), root, allow_root=False):
+        fact = vars(module).get('__infernux_source__')
+        # Loaded code retains the canonical identity of its executed snapshot.
+        if fact is not None:
+            belongs = is_lexical_path_within(fact[0], root, allow_root=False)
+        elif path:
+            if os.path.islink(path):
+                belongs = is_lexical_path_within(resolved_path(path), root, allow_root=False)
+            else:
+                # This sweep only needs directory ownership. Resolve a shared
+                # parent once; file links still need their own final target.
+                parent = os.path.dirname(path)
+                if parent not in directories:
+                    directories[parent] = resolved_path(parent or os.curdir)
+                belongs = is_lexical_path_within(directories[parent], root)
+        else:
+            belongs = False
+        if belongs:
             modules[name] = module
     promoted = {identity: cls for identity, cls in _AUTHOR_SERIALIZABLE_REGISTRY.items()
                 if cls.__module__ in modules}
@@ -273,36 +292,36 @@ class SerializableObject:
     # ------------------------------------------------------------------
 
     def __getattribute__(self, name: str):
-        if not name.startswith("__"):
-            from .fields import get_serialized_fields
+        if not name.startswith("_"):
             cls = object.__getattribute__(self, "__class__")
-            fields = get_serialized_fields(cls)
-            meta = fields.get(name)
-            if meta is not None:
-                from .fields import resolve_runtime_field_value
-                data = object.__getattribute__(self, "__dict__")
-                if name not in data:
-                    from .fields import copy_serialized_field_default
-                    setattr(self, name, copy_serialized_field_default(
-                        meta, _owner_world_id=data.get("_value_owner_world_id")))
-                raw = data[name]
-                return resolve_runtime_field_value(raw, meta)
+            fields = cls.__dict__.get("_serialized_fields_")
+            if fields:
+                meta = fields.get(name)
+                if meta is not None:
+                    data = object.__getattribute__(self, "__dict__")
+                    if name not in data:
+                        from .fields import copy_serialized_field_default
+                        setattr(self, name, copy_serialized_field_default(
+                            meta, _owner_world_id=data.get("_value_owner_world_id")))
+                    raw = data[name]
+                    from .fields import resolve_runtime_field_value
+                    return resolve_runtime_field_value(raw, meta)
         return object.__getattribute__(self, name)
 
     def __setattr__(self, name: str, value):
-        from .fields import get_serialized_fields
-        cls = type(self)
-        fields = get_serialized_fields(cls)
-        meta = fields.get(name)
-        if meta is not None:
-            from .fields import normalize_runtime_field_value
-            value = normalize_runtime_field_value(value, meta)
-            from .fields import FieldType
-            leaf_type = meta.element_type if meta.field_type == FieldType.LIST else meta.field_type
-            if leaf_type in (FieldType.GAME_OBJECT, FieldType.COMPONENT, FieldType.ASSET):
-                from .value_ownership import bind_scene_value, is_owned_reference_field
-                if is_owned_reference_field(meta):
-                    value = bind_scene_value(value, meta, self.__dict__.get("_value_owner_world_id"))
+        if not name.startswith("_"):
+            cls = type(self)
+            fields = cls.__dict__.get("_serialized_fields_")
+            if fields:
+                meta = fields.get(name)
+                if meta is not None:
+                    from .fields import FieldType, normalize_runtime_field_value
+                    value = normalize_runtime_field_value(value, meta)
+                    leaf_type = meta.element_type if meta.field_type == FieldType.LIST else meta.field_type
+                    if leaf_type in (FieldType.GAME_OBJECT, FieldType.COMPONENT, FieldType.ASSET):
+                        from .value_ownership import bind_scene_value, is_owned_reference_field
+                        if is_owned_reference_field(meta):
+                            value = bind_scene_value(value, meta, self.__dict__.get("_value_owner_world_id"))
         object.__setattr__(self, name, value)
 
     def __init__(self, **kwargs):

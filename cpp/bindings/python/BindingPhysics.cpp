@@ -1465,6 +1465,13 @@ void RegisterPhysicsBindings(py::module_ &m)
             "collider", [](const CollisionInfo &c) { return c.target.GetCollider(); },
             py::return_value_policy::reference, "The other Collider involved in the collision")
         .def_property_readonly(
+            "collider_id",
+            [](const CollisionInfo &c) {
+                const auto *collider = c.target.GetCollider();
+                return collider ? collider->GetComponentID() : uint64_t{0};
+            },
+            "Other Collider component ID, or zero if it no longer exists")
+        .def_property_readonly(
             "game_object",
             [collisionTransform](const CollisionInfo &c) {
                 auto *transform = collisionTransform(c);
@@ -1927,7 +1934,10 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def_property_readonly("reaction_force", &Joint::GetReactionForce,
                                "Peak signed world-space force on the owner at the joint anchor, in N.")
         .def_property_readonly("reaction_torque", &Joint::GetReactionTorque,
-                               "Peak signed world-space couple on the owner, in N m.");
+                               "Peak signed world-space couple on the owner, in N m.")
+        .def("_read_inspector_motion", [](const Joint &joint) {
+            return PhysicsWorld::Instance().ReadJointInspectorMotion(joint);
+        });
 
     py::enum_<JointMotorMode>(m, "JointMotorMode")
         .value("Off", JointMotorMode::Off)
@@ -2232,6 +2242,17 @@ void RegisterPhysicsBindings(py::module_ &m)
         });
 
     py::class_<PhysicsWorld, std::unique_ptr<PhysicsWorld, py::nodelete>>(m, "Physics")
+        .def_static("_prepare_startup_gpu_programs", [](const std::string &archive) {
+            auto &world = PhysicsWorld::Instance();
+            world.LoadGpuProgramArchive(archive);
+            world.PrepareStartupGpuPrograms();
+        }, py::arg("archive"))
+        .def_static("_poll_startup_gpu_programs", [] {
+            return PhysicsWorld::Instance().PollStartupGpuPrograms();
+        }, py::call_guard<py::gil_scoped_release>())
+        .def_static("_prepare_scene_programs", [](Scene *scene) {
+            return PhysicsWorld::Instance().PrepareScenePrograms(scene);
+        }, py::arg("scene"), py::call_guard<py::gil_scoped_release>())
         .def_static("_record_constraint_tape", [](bool enabled) {
             PhysicsWorld::Instance().SetInxPhyGpuConstraintRecording(enabled);
         })
@@ -2249,7 +2270,8 @@ void RegisterPhysicsBindings(py::module_ &m)
             for (const auto &buffers : tape->substeps) {
                 py::dict substep;
                 for (size_t field = 0; field < buffers.size(); ++field)
-                    substep[names[field]] = py::cast(buffers[field]);
+                    if (buffers[field])
+                        substep[names[field]] = py::cast(buffers[field]);
                 substeps.append(std::move(substep));
             }
             py::dict result;

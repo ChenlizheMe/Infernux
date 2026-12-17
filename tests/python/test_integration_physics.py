@@ -60,6 +60,145 @@ def _make_ball(scene, *, pos=None, mass=1.0, radius=0.5):
     return ball, rb
 
 
+def test_large_zero_restitution_stack_does_not_rebound_after_impact(scene, _physics_play, monkeypatch):
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    frictionless = InxPhysicMaterial()
+    frictionless.friction = frictionless.bounciness = 0.0
+    ground = scene.create_game_object("Ground")
+    ground.transform.position = Vector3(0.0, -0.375, 0.0)
+    ground.transform.local_scale = Vector3(20.0, 0.75, 20.0)
+    ground.add_component("BoxCollider").physic_material = frictionless
+
+    # Neighboring columns share one contact island through their speculative contacts.
+    names = []
+    for level in range(8):
+        for column in range(17):
+            name = f"Brick-{level}-{column}"
+            brick = scene.create_game_object(name)
+            brick.transform.position = Vector3((column - 8) * 0.228, 0.113 + level * 0.228, 0.0)
+            brick.transform.local_scale = Vector3(0.226, 0.226, 0.226)
+            brick.add_component("BoxCollider").physic_material = frictionless
+            rb = brick.add_component("Rigidbody")
+            rb.mass = 0.35
+            rb.drag = 0.0
+            rb.angular_drag = 0.055
+            names.append(name)
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = 0.02
+        SceneManager.instance().set_fixed_time_step(dt)
+        Physics.set_gravity(Vector3(0.0, -9.81, 0.0))
+        bodies = [runtime.find(name).get_component("Rigidbody") for name in names]
+        for body in bodies:
+            body.velocity = Vector3(0.0, -3.0, 0.0)
+        highest_mean_vertical_speed = -3.0
+        lowest_bottom_height = 0.113
+        for _ in range(32):
+            _physics_play.frames(1, dt)
+            state = PublicPhysics.get_rigidbody_states(bodies, fields=("position", "linear_velocity"))
+            mean_vertical_speed = state["linear_velocity"][-17:, 1].mean()
+            highest_mean_vertical_speed = max(highest_mean_vertical_speed, mean_vertical_speed)
+            lowest_bottom_height = min(lowest_bottom_height, state["position"][:17, 1].min())
+        assert highest_mean_vertical_speed < 0.1
+        assert lowest_bottom_height > 0.108
+        assert abs(mean_vertical_speed) < 0.02
+
+
+def test_frictional_pile_retains_support_and_dissipates_energy(scene, _physics_play, monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    ground = _make_ground(scene)
+    ground.transform.position = Vector3(0, -0.5, 0)
+    width, mass = 0.226, 0.35
+    names = []
+    for y in range(4):
+        for z in range(4):
+            for x in range(4):
+                obj = scene.create_game_object(f"Brick-{x}-{y}-{z}")
+                obj.transform.position = Vector3((x - 1.5)*0.228, 0.114 + y*0.228, (z - 1.5)*0.228)
+                obj.transform.local_scale = Vector3(width, width, width)
+                obj.add_component("BoxCollider")
+                body = obj.add_component("Rigidbody")
+                body.mass, body.drag, body.angular_drag = mass, 0.0, 0.055
+                names.append(obj.name)
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        bodies = [runtime.find(name).get_component("Rigidbody") for name in names]
+        SceneManager.instance().set_fixed_time_step(0.02)
+        Physics.set_gravity(Vector3(0, -9.81, 0))
+        rng = np.random.default_rng(147)
+        for body in bodies:
+            body.linear_velocity = Vector3(*rng.uniform(-0.035, 0.035, 3))
+            body.angular_velocity = Vector3(*rng.uniform(-0.4, 0.4, 3))
+
+        # Gravity can exchange potential and kinetic energy throughout the pile.
+        # A contact iteration formerly injected over 100 kJ before one second.
+        initial_potential = mass * 9.81 * 16 * sum(0.114 + y*0.228 for y in range(4))
+        for _ in range(10):
+            _physics_play.frames(5, 0.02)
+            state = PublicPhysics.get_rigidbody_states(bodies, fields=("position", "linear_velocity", "angular_velocity"))
+            height = state["position"][:, 1]
+            kinetic = 0.5 * mass * (np.square(state["linear_velocity"]).sum() +
+                                     width**2 / 6 * np.square(state["angular_velocity"]).sum())
+            assert height.min() > 0
+            assert kinetic + mass * 9.81 * height.sum() <= 1.05 * initial_potential
+
+
+@pytest.mark.parametrize("backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu", "gpu"])
+def test_releasing_kinematic_body_retains_accepted_motion(scene, _physics_play, backend):
+    scene._set_authoring_physics_backend(backend)
+    _, body = _make_ball(scene)
+    body.is_kinematic = True
+    body.use_gravity = False
+    body.drag = body.angular_drag = 0.0
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = SceneManager.instance().get_fixed_time_step()
+        body = runtime.find("Ball").get_component("Rigidbody")
+        body.velocity = Vector3(3.0, 0.0, 0.0)
+        body.angular_velocity = Vector3(0.0, 0.5, 0.0)
+        _physics_play.frames(1, dt)
+        start = body.position.x
+        body.is_kinematic = False
+        _physics_play.frames(1, dt)
+        assert body.velocity.x == pytest.approx(3.0, abs=1e-4)
+        assert body.angular_velocity.y == pytest.approx(0.5, abs=1e-4)
+        assert body.position.x == pytest.approx(start + 3.0 * dt, abs=1e-4)
+
+
+@pytest.mark.parametrize("backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu", "gpu"])
+def test_resized_static_support_wakes_only_touching_sleeper(scene, _physics_play, backend):
+    scene._set_authoring_physics_backend(backend)
+    scene.create_game_object("Support").add_component("BoxCollider").size = Vector3(1, 1, 1)
+    near, first = _make_ball(scene, pos=Vector3(1.4, 0, 0))
+    far, second = _make_ball(scene, pos=Vector3(10, 0, 0))
+    near.name, far.name = "Near", "Far"
+    first.use_gravity = second.use_gravity = False
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = SceneManager.instance().get_fixed_time_step()
+        first = runtime.find("Near").get_component("Rigidbody")
+        second = runtime.find("Far").get_component("Rigidbody")
+        _physics_play.frames(1, dt)
+        first.sleep()
+        second.sleep()
+        _physics_play.frames(3, dt)
+        assert first.is_sleeping() and second.is_sleeping()
+        runtime.find("Support").get_component("BoxCollider").size = Vector3(2, 1, 1)
+        _physics_play.frames(1, dt)
+        assert not first.is_sleeping()
+        assert second.is_sleeping()
+        _physics_play.frames(2, dt)
+        assert first.position.x > 1.4 + 1e-4
+
+
 def _rotate_vector(rotation, vector):
     """Rotate a Vector3 by the engine's xyzw quaternion value."""
     x, y, z, w = rotation.x, rotation.y, rotation.z, rotation.w
@@ -102,15 +241,19 @@ def test_additive_scene_rigidbody_collides_with_other_scene_ground(scene, _colli
 
 
 class TestHingeJoint:
-    @pytest.mark.parametrize("backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu_scene", "gpu_scene"])
-    def test_world_hinge_preserves_anchor_and_limits_rotation(self, scene, backend, _physics_play):
+    @pytest.mark.parametrize(
+        "backend,with_collider",
+        [(PhysicsBackend.CPU, True), (PhysicsBackend.GPU, True), (PhysicsBackend.GPU, False)],
+        ids=["cpu_scene", "gpu_scene", "gpu_without_geometry"],
+    )
+    def test_world_hinge_preserves_anchor_and_limits_rotation(self, scene, backend, with_collider, _physics_play):
         scene._set_authoring_physics_backend(backend)
         body = scene.create_game_object("WorldHinge")
         body.transform.position = Vector3(1.0, 3.0, 0.0)
         rigidbody = body.add_component("Rigidbody")
         rigidbody.angular_drag = 0.05
-        collider = body.add_component("BoxCollider")
-        collider.size = Vector3(0.5, 0.5, 0.5)
+        if with_collider:
+            body.add_component("BoxCollider").size = Vector3(0.5, 0.5, 0.5)
         hinge = body.add_component("HingeJoint")
         hinge.anchor = Vector3(-1.0, 0.0, 0.0)
         hinge.axis = Vector3(0.0, 0.0, 1.0)
@@ -682,6 +825,38 @@ class TestColliderRaycast:
 
 
 class TestRigidbodyStateBatch:
+    @pytest.mark.parametrize("substeps", [1, 2])
+    def test_gpu_contact_report_growth_preserves_each_pair(self, scene, _physics_play, monkeypatch, substeps):
+        monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", substeps)
+        scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+        _make_ground(scene).get_component("BoxCollider").is_trigger = True
+        # More than the initial 64 report slots, with one stationary trigger pair per sphere.
+        for index in range(80):
+            ball, body = _make_ball(scene, pos=Vector3(2 * (index % 10), 0.9, 2 * (index // 10)))
+            ball.name = f"Probe{index}"
+            body.use_gravity = False
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            dt = SceneManager.instance().get_fixed_time_step()
+            ground = runtime.find("Ground").get_component("BoxCollider").component_id
+            expected = {
+                tuple(sorted((ground, runtime.find(f"Probe{i}").get_component("SphereCollider").component_id)))
+                for i in range(80)
+            }
+            PublicPhysics.set_contact_event_stream_enabled(True, include_triggers=True)
+        try:
+            for step, event_type in ((1, 3), (2, 4)):
+                _physics_play.frames(1, dt)
+                with _physics_play.scope():
+                    events = PublicPhysics.get_contact_events()
+                assert events["fixed_step_index"] == step
+                pairs = events["collider_ids"][events["type"] == event_type]
+                assert len(pairs) == len(expected)
+                assert {tuple(sorted(pair)) for pair in pairs.tolist()} == expected
+        finally:
+            with _physics_play.scope():
+                PublicPhysics.set_contact_event_stream_enabled(False)
+
     @pytest.mark.parametrize("backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu_scene", "gpu_scene"])
     def test_contact_stream_publishes_resolved_geometry_for_custom_solvers(self, scene, _physics_play, backend):
         import numpy as np
@@ -1776,6 +1951,136 @@ class TestRigidbodyNumerics:
 
 
 class TestContinuousCollisionDetection:
+    def test_gpu_unrelated_impact_preserves_cast_threshold(self, scene, _physics_play, monkeypatch):
+        monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+        monkeypatch.setattr(EngineConfig.get(), "physics_linear_cast_threshold", .5)
+        scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            # Two independent slow contacts are below the configured sweep
+            # threshold. An early impact in a third lane must not turn just
+            # one of them into a new high-speed collision.
+            bodies = []
+            for i in range(3):
+                z = 4.0 * i
+                wall = runtime.create_game_object(f"Lane {i}")
+                wall.transform.position = Vector3(.65, 2, z)
+                collider = wall.add_component("BoxCollider")
+                collider.size = Vector3(.2, 2, 2)
+                _assign_physic_material(collider, friction=0.0)
+                obj, body = _make_ball(runtime, pos=Vector3(0, 2, z), radius=.4)
+                body.use_gravity = False
+                body.drag = 0.0
+                _assign_physic_material(obj.get_component("SphereCollider"), friction=0.0)
+                if i != 0:
+                    body.collision_detection_mode = CollisionDetectionMode.ContinuousDynamic
+                bodies.append(body)
+            dt = SceneManager.instance().get_fixed_time_step()
+            _physics_play.frames(1, dt)
+            for body, distance in zip(bodies, (.16, .16, 1.6)):
+                body.velocity = Vector3(distance / dt, 0, 0)
+            _physics_play.frames(1, dt)
+            slow, continuous, fast = bodies
+            assert fast.position.x == pytest.approx(.15, abs=.003)
+            assert continuous.position.x == pytest.approx(slow.position.x, abs=.001)
+            assert continuous.velocity.x == pytest.approx(slow.velocity.x, abs=.01)
+
+    def test_gpu_ccd_resolves_a_pinned_body(self, scene, _physics_play, monkeypatch):
+        monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+        scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            wall = runtime.create_game_object("Support")
+            wall.transform.position = Vector3(1, 2, 0)
+            collider = wall.add_component("BoxCollider")
+            collider.size = Vector3(0.2, 2, 2)
+            _assign_physic_material(collider, friction=0.0)
+            bodies = []
+            for x, mass in ((0., 30.), (.65, 1.)):
+                obj, body = _make_ball(runtime, pos=Vector3(x, 2, 0), radius=.1, mass=mass)
+                body.use_gravity = False
+                body.drag = 0.0
+                _assign_physic_material(obj.get_component("SphereCollider"), friction=0.0)
+                bodies.append(body)
+            bodies[0].collision_detection_mode = CollisionDetectionMode.ContinuousDynamic
+            dt = SceneManager.instance().get_fixed_time_step()
+            _physics_play.frames(1, dt)
+            bodies[0].velocity = Vector3(1.2 / dt, 0, 0)
+            _physics_play.frames(1, dt)
+            # Both contacts stay closed at the same instant. Sequential
+            # bounces alone would take hundreds of zero-time transfers.
+            for body, x in zip(bodies, (.6, .8)):
+                assert body.position.x == pytest.approx(x, abs=.003)
+                assert body.velocity.x == pytest.approx(0, abs=.01)
+
+    def test_gpu_ccd_grows_for_secondary_impacts(self, scene, _physics_play, monkeypatch):
+        monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+        scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            # Thirteen transfers exhaust both the initial six rounds and the
+            # first doubled allocation. Only the first ball requests CCD.
+            count, diameter, gap = 14, 0.2, 0.12
+            bodies = []
+            for i in range(count):
+                obj, body = _make_ball(runtime, pos=Vector3(i * (diameter + gap), 2, 0), radius=diameter / 2)
+                body.use_gravity = False
+                body.drag = 0.0
+                body.max_linear_velocity = 1000.0
+                _assign_physic_material(obj.get_component("SphereCollider"), friction=0.0, bounciness=1.0)
+                bodies.append(body)
+            bodies[0].collision_detection_mode = CollisionDetectionMode.ContinuousDynamic
+            dt = SceneManager.instance().get_fixed_time_step()
+            _physics_play.frames(1, dt)
+            travel = (count - 1) * gap + 0.08
+            speed = travel / dt
+            bodies[0].velocity = Vector3(speed, 0, 0)
+            _physics_play.frames(1, dt)
+
+            for i, body in enumerate(bodies[:-1]):
+                assert body.position.x == pytest.approx(i * (diameter + gap) + gap, abs=0.003)
+                assert body.velocity.x == pytest.approx(0.0, abs=0.01)
+            end = (count - 1) * diameter + travel
+            assert bodies[-1].position.x == pytest.approx(end, abs=0.003)
+            assert bodies[-1].velocity.x == pytest.approx(speed, rel=0.001)
+            _physics_play.frames(1, dt)
+            assert bodies[-1].position.x == pytest.approx(end + travel, abs=0.003)
+
+    @pytest.mark.parametrize("backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu", "gpu"])
+    def test_struck_discrete_body_sweeps_remaining_substep(self, scene, _physics_play, monkeypatch, backend):
+        monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+        scene._set_authoring_physics_backend(backend)
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            wall = runtime.create_game_object("ThinWall")
+            wall.transform.position = Vector3(1.1, 2, 0)
+            collider = wall.add_component("BoxCollider")
+            collider.size = Vector3(0.02, 2, 2)
+            _assign_physic_material(collider, friction=0.0, bounciness=1.0)
+
+            bodies = []
+            for x in (0.0, 0.6):
+                obj, rb = _make_ball(runtime, pos=Vector3(x, 2, 0), radius=0.1)
+                rb.use_gravity = False
+                rb.drag = 0.0
+                rb.max_linear_velocity = 1000.0
+                _assign_physic_material(obj.get_component("SphereCollider"), friction=0.0, bounciness=1.0)
+                bodies.append(rb)
+            striker, struck = bodies
+            striker.collision_detection_mode = CollisionDetectionMode.ContinuousDynamic
+            struck.collision_detection_mode = CollisionDetectionMode.Discrete
+            dt = SceneManager.instance().get_fixed_time_step()
+            _physics_play.frames(1, dt)
+            speed = 1.0 / dt
+            striker.velocity = Vector3(speed, 0, 0)
+            _physics_play.frames(1, dt)
+
+            # The striker travels 0.40 m. The struck ball then travels 0.39 m
+            # to the wall and returns another 0.21 m within that same step.
+            assert striker.position.x == pytest.approx(0.40, abs=0.01)
+            assert struck.position.x == pytest.approx(0.78, abs=0.01)
+            assert struck.velocity.x == pytest.approx(-speed, rel=0.02)
+
     @pytest.mark.parametrize(
         "mode,should_cross_wall",
         [
@@ -1845,6 +2150,192 @@ class TestContinuousCollisionDetection:
             assert pair[1][0].transform.position.x > 0.0
             assert pair[0][1].velocity.x < 1.0
             assert pair[1][1].velocity.x > -1.0
+
+
+def test_gpu_box_contact_event_keeps_first_witness_without_impulse_stream(scene, _physics_play, monkeypatch):
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    _make_ground(scene)
+    box = scene.create_game_object("Box")
+    box.transform.position = Vector3(0, 0.999, 0)
+    box.add_component("BoxCollider").size = Vector3(1, 1, 1)
+    box.add_component("Rigidbody")
+
+    def first_contact(include_impulses):
+        _physics_play.start()
+        try:
+            with _physics_play.scope():
+                PublicPhysics.set_contact_event_stream_enabled(True)
+                PublicPhysics.set_contact_impulse_stream_enabled(include_impulses)
+                dt = SceneManager.instance().get_fixed_time_step()
+                _physics_play.frames(1, dt)
+                events = PublicPhysics.get_contact_events()
+                enters = events["contact_point"][events["type"] == 0]
+                assert len(enters) == 1
+                if include_impulses:
+                    impulses = PublicPhysics.get_contact_impulses()
+                    assert sorted(impulses["point_index"]) == [0, 1, 2, 3]
+                    assert enters[0] == pytest.approx(impulses["contact_point"][0])
+                return enters[0]
+        finally:
+            _physics_play.stop()
+
+    assert first_contact(False) == pytest.approx(first_contact(True))
+
+
+def test_gpu_box_on_mesh_triangle_publishes_four_support_points(scene, _physics_play):
+    import numpy as np
+
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    ground = scene.create_primitive(PrimitiveType.Cube, "Mesh ground")
+    ground.transform.position = Vector3(0, -0.5, 0)
+    ground.transform.local_scale = Vector3(20, 1, 20)
+    ground.remove_component(ground.get_component("BoxCollider"))
+    ground.add_component("MeshCollider")
+
+    # All four corners lie on one triangle, away from either possible diagonal.
+    box = scene.create_game_object("Box")
+    box.transform.position = Vector3(-4, 0.499, 1)
+    box.add_component("BoxCollider").size = Vector3(1, 1, 1)
+    box.add_component("Rigidbody")
+
+    _physics_play.start()
+    with _physics_play.scope():
+        PublicPhysics.set_contact_impulse_stream_enabled(True)
+        try:
+            _physics_play.frames(1, SceneManager.instance().get_fixed_time_step())
+            contacts = PublicPhysics.get_contact_impulses()
+        finally:
+            PublicPhysics.set_contact_impulse_stream_enabled(False)
+        points = contacts["contact_point"]
+        assert len(points) >= 4
+        footprint = points[:, [0, 2]]
+        for x in (-4.5, -3.5):
+            for z in (0.5, 1.5):
+                assert np.linalg.norm(footprint - [x, z], axis=1).min() < 0.03
+
+
+def test_gpu_capsule_rests_on_static_triangle_mesh(scene, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    ground = scene.create_primitive(PrimitiveType.Cube, "Mesh ground")
+    ground.transform.position = Vector3(0, -0.5, 0)
+    ground.transform.local_scale = Vector3(20, 1, 20)
+    ground.remove_component(ground.get_component("BoxCollider"))
+    ground.add_component("MeshCollider")
+
+    capsule = scene.create_game_object("Capsule")
+    capsule.transform.position = Vector3(-4, 1.1, 1)
+    collider = capsule.add_component("CapsuleCollider")
+    collider.radius = 0.25
+    collider.height = 1.0
+    capsule.add_component("Rigidbody")
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        body = runtime.find("Capsule").get_component("Rigidbody")
+        _physics_play.frames(100, SceneManager.instance().get_fixed_time_step())
+        assert body.position.y == pytest.approx(0.5, abs=0.025)
+        assert body.linear_velocity.magnitude < 0.01
+
+
+def test_gpu_box_rests_on_two_parallel_mesh_edges(scene, _physics_play):
+    import numpy as np
+
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    ledges = scene.create_game_object("Mesh ledges")
+    vertices, indices = [], []
+    for left, right in ((-0.625, -0.125), (0.125, 0.625)):
+        first = len(vertices)
+        vertices.extend(((left, -0.25, -1), (left, -0.25, 1), (right, -0.25, 1), (right, -0.25, -1),
+                         (left, 0, -1), (left, 0, 1), (right, 0, 1), (right, 0, -1)))
+        for a, b, c, d in ((4, 5, 6, 7), (3, 2, 1, 0), (0, 1, 5, 4),
+                           (2, 3, 7, 6), (1, 2, 6, 5), (3, 0, 4, 7)):
+            indices.extend(first + corner for corner in (a, b, c, a, c, d))
+    ledges.add_component("MeshRenderer").set_inline_mesh_data(
+        np.array(vertices, dtype=np.float32), np.tile([0, 1, 0], (len(vertices), 1)).astype(np.float32),
+        np.zeros((len(vertices), 2), dtype=np.float32), np.array(indices, dtype=np.uint32),
+    )
+    ledges.add_component("MeshCollider")
+
+    brick = scene.create_game_object("Brick")
+    brick.transform.position = Vector3(0.001, 0.04, 0)
+    brick.transform.rotation = quatf(0, 0, float(np.sin(np.pi / 8)), float(np.cos(np.pi / 8)))
+    brick.add_component("BoxCollider").size = Vector3(0.226, 0.226, 0.226)
+    body = brick.add_component("Rigidbody")
+    body.mass = 0.35
+    body.drag = 0.0
+    body.angular_drag = 0.055
+
+    manager = SceneManager.instance()
+    previous_dt = manager.get_fixed_time_step()
+    dt = 0.02
+    manager.set_fixed_time_step(dt)
+    try:
+        runtime = _physics_play.start()
+        with _physics_play.scope():
+            settled = runtime.find("Brick").get_component("Rigidbody")
+            _physics_play.frames(60, dt)
+            # Both edges must support the brick without pitch or downward drift.
+            expected_height = 0.113 * np.sqrt(2.0) - 0.125
+            assert settled.position.y == pytest.approx(expected_height, abs=0.003)
+            assert settled.is_sleeping()
+            assert np.linalg.norm(tuple(settled.linear_velocity)) < 0.005
+            assert np.linalg.norm(tuple(settled.angular_velocity)) < 0.01
+    finally:
+        manager.set_fixed_time_step(previous_dt)
+
+
+@pytest.mark.parametrize("world_count", (1, 2))
+def test_gpu_fast_tilted_box_does_not_cross_triangle_floor(scene, _physics_play, world_count):
+    import numpy as np
+
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    ground = scene.create_game_object("Triangle floor")
+    vertices = np.array([[-10, 0, -10], [-10, 0, 10], [10, 0, -10], [10, 0, 10]], dtype=np.float32)
+    ground.add_component("MeshRenderer").set_inline_mesh_data(
+        vertices, np.tile([0, 1, 0], (4, 1)).astype(np.float32), np.zeros((4, 2), dtype=np.float32),
+        np.array([0, 1, 2, 2, 1, 3], dtype=np.uint32),
+    )
+    ground.add_component("MeshCollider")
+
+    for name, x in (("Falling box", 4.37666), ("Outside edge", 10.25)):
+        obj = scene.create_game_object(name)
+        # At the recorded incident pose all four lower corners exceed the 20 mm contact band.
+        obj.transform.position = Vector3(x, .164796, -2.23679)
+        obj.transform.rotation = quatf(-.23329136, .11902288, -.69090050, .67384368)
+        obj.add_component("BoxCollider").size = Vector3(.226, .226, .226)
+        body = obj.add_component("Rigidbody")
+        body.mass = .35
+        body.drag = 0
+        body.angular_drag = .055
+
+    previous_dt = SceneManager.instance().get_fixed_time_step()
+    dt = .02
+    SceneManager.instance().set_fixed_time_step(dt)
+    try:
+        runtime = _physics_play.start(world_count=world_count)
+        with _physics_play.scope():
+            falling = runtime.find("Falling box").get_component("Rigidbody")
+            outside = runtime.find("Outside edge").get_component("Rigidbody")
+            for body in (falling, outside):
+                body.linear_velocity = Vector3(2.46404, -7.57792, -.93510)
+                body.angular_velocity = Vector3(-.39315, .24087, -1.43800)
+            _physics_play.frames(1, dt)
+            x, y, z, w = falling.rotation
+            up = (2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x))
+            lowest = falling.position.y - .113 * sum(abs(value) for value in up)
+            assert lowest > -.01
+            assert outside.position.y < .02
+        if world_count > 1:
+            from infernux.lib import _Infernux
+            from infernux.world import WorldManager
+
+            peer = WorldManager.get_worlds()[1]
+            with _Infernux._RuntimeWorldScope(peer.id):
+                stationary = peer.get_active_scene().find("Falling box").get_component("Rigidbody")
+                assert stationary.position.y > .15
+    finally:
+        SceneManager.instance().set_fixed_time_step(previous_dt)
 
 
 class TestRaycast:
@@ -2224,6 +2715,77 @@ class TestColliderCollisionIgnore(_PreparedPhysicsPlay):
             _normal_play.frames(1)
             velocity = replacement_body.velocity
             assert all(math.isfinite(value) for value in (velocity.x, velocity.y, velocity.z))
+
+
+def test_jolt_box_crosses_coplanar_mesh_t_junction(scene, _physics_play, monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    scene._set_authoring_physics_backend(PhysicsBackend.CPU)
+    ground = scene.create_game_object("T-junction floor")
+    renderer = ground.add_component("MeshRenderer")
+    # The long edge at x=0 is split at z=0 on the right side only.
+    vertices = np.array([
+        [-2, 0, -2], [-2, 0, 2], [0, 0, -2], [0, 0, 2],
+        [0, 0, 0], [2, 0, -2], [2, 0, 0], [2, 0, 2],
+    ], dtype=np.float32)
+    indices = np.array([0, 1, 2, 2, 1, 3, 2, 4, 5, 5, 4, 6, 4, 3, 6, 6, 3, 7], dtype=np.uint32)
+    renderer.set_inline_mesh_data(vertices, np.tile([0, 1, 0], (len(vertices), 1)).astype(np.float32),
+                                  np.zeros((len(vertices), 2), dtype=np.float32), indices)
+    frictionless = _assign_physic_material(ground.add_component("MeshCollider"), friction=0.0)
+
+    box = scene.create_game_object("Sliding box")
+    box.transform.position = Vector3(-0.44, 0.15, 0.05)
+    collider = box.add_component("BoxCollider")
+    collider.size = Vector3(0.226, 0.226, 0.226)
+    collider.physic_material = frictionless
+    body = box.add_component("Rigidbody")
+    body.mass = 0.35
+    body.drag = body.angular_drag = 0.0
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = 0.02
+        SceneManager.instance().set_fixed_time_step(dt)
+        Physics.set_gravity(Vector3(0.0, -9.81, 0.0))
+        body = runtime.find("Sliding box").get_component("Rigidbody")
+        body.velocity = Vector3(1.4, 0.0, 0.0)
+        _physics_play.frames(55, dt)
+        assert body.position.x > 0.9
+        assert body.position.y == pytest.approx(0.113, abs=0.01)
+        assert body.velocity.x == pytest.approx(1.4, abs=0.05)
+
+
+@pytest.mark.parametrize("vertical_speed", (-0.2, 0.2))
+def test_gpu_kinematic_support_preserves_contact_through_the_fixed_step(
+    scene, _physics_play, monkeypatch, vertical_speed
+):
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    platform = scene.create_game_object("Moving platform")
+    platform.transform.position = Vector3(0, -0.25, 0)
+    platform.add_component("BoxCollider").size = Vector3(4, 0.5, 4)
+    platform.add_component("Rigidbody").is_kinematic = True
+    block = scene.create_game_object("Carried block")
+    block.transform.position = Vector3(0, 0.1, 0)
+    block.add_component("BoxCollider").size = Vector3(0.2, 0.2, 0.2)
+    carried = block.add_component("Rigidbody")
+    carried.drag = carried.angular_drag = 0.0
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = 0.02
+        SceneManager.instance().set_fixed_time_step(dt)
+        Physics.set_gravity(Vector3(0, -9.81, 0))
+        support = runtime.find("Moving platform").get_component("Rigidbody")
+        carried = runtime.find("Carried block").get_component("Rigidbody")
+        _physics_play.frames(40, dt)
+        support.velocity = carried.velocity = Vector3(0, vertical_speed, 0)
+        for steps in (1, 39):
+            _physics_play.frames(steps, dt)
+            assert support.velocity.y == pytest.approx(vertical_speed, abs=1e-4)
+            assert carried.velocity.y == pytest.approx(vertical_speed, abs=1e-3)
+            assert carried.position.y - support.position.y == pytest.approx(0.35, abs=3e-4)
 
 
 class TestRaycastBatch(_PreparedPhysicsPlay):
@@ -3028,3 +3590,109 @@ class TestCompoundCollider:
         assert primary_hit is not None
         assert primary_hit.collider.component_id == primary.component_id
         assert removed_hit is None
+
+
+def test_gpu_avbd_high_mass_ratio_pendulum_momentum_matches_cpu(scene, _physics_play, monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    dt = 0.02
+
+    ground = scene.create_game_object("FoundryGround")
+    ground.transform.position = Vector3(0.0, -0.25, 0.0)
+    ground.add_component("BoxCollider").size = Vector3(12.0, 0.5, 12.0)
+
+    brick_names = []
+    cos45 = math.sqrt(0.5)
+    sin45 = math.sqrt(0.5)
+    # 5x6x3 rotated brick stack (90 bricks * 0.35 kg = 31.5 kg total vs 920 kg pendulum = 2628:1 per-brick ratio).
+    for layer in range(6):
+        for row in range(5):
+            for col in range(3):
+                lx = (row - 2) * 0.232
+                lz = (col - 1) * 0.232
+                wx = lx * cos45 + lz * sin45
+                wz = -lx * sin45 + lz * cos45
+                wy = 0.116 + layer * 0.230
+                name = f"StackBrick_{layer}_{row}_{col}"
+                brick = scene.create_game_object(name)
+                brick.transform.position = Vector3(wx, wy, wz)
+                brick.transform.euler_angles = Vector3(0.0, 45.0, 0.0)
+                brick.add_component("BoxCollider").size = Vector3(0.226, 0.226, 0.226)
+                rb = brick.add_component("Rigidbody")
+                rb.mass = 0.35
+                rb.drag = 0.0
+                rb.angular_drag = 0.05
+                brick_names.append(name)
+
+    pivot_world = np.array([-0.55, 4.15, 0.0], dtype=np.float64)
+    arm_len = 3.5
+    angle = math.radians(52.0)
+    bob_pos = Vector3(
+        float(pivot_world[0] - arm_len * math.sin(angle)),
+        float(pivot_world[1] - arm_len * math.cos(angle)),
+        0.0,
+    )
+    hammer = scene.create_game_object("IronPendulum")
+    hammer.transform.position = bob_pos
+    hammer.transform.euler_angles = Vector3(0.0, 0.0, -52.0)
+    hammer.add_component("BoxCollider").size = Vector3(0.75, 0.75, 0.75)
+    hammer_rb = hammer.add_component("Rigidbody")
+    hammer_rb.mass = 920.0
+    hammer_rb.drag = 0.0
+    hammer_rb.angular_drag = 0.02
+    hinge = hammer.add_component("HingeJoint")
+    hinge.anchor = Vector3(0.0, arm_len, 0.0)
+    hinge.axis = Vector3(0.0, 0.0, 1.0)
+
+    def run_backend(backend):
+        scene._set_authoring_physics_backend(backend)
+        runtime = _physics_play.start()
+        try:
+            with _physics_play.scope():
+                SceneManager.instance().set_fixed_time_step(dt)
+                Physics.set_gravity(Vector3(0.0, -9.81, 0.0))
+                bricks = [runtime.find(n).get_component("Rigidbody") for n in brick_names]
+                bob = runtime.find("IronPendulum").get_component("Rigidbody")
+                bob_tf = runtime.find("IronPendulum").transform
+
+                peak_px = 0.0
+                peak_ke_y = 0.0
+                max_pin_drift = 0.0
+                min_hammer_vx_after_hit = 1e9
+                hit_seen = False
+
+                for _ in range(75):
+                    _physics_play.frames(1, dt)
+                    state = PublicPhysics.get_rigidbody_states(bricks, fields=("position", "linear_velocity"))
+                    vel = state["linear_velocity"]
+                    pos = state["position"]
+                    assert np.isfinite(vel).all() and np.isfinite(pos).all()
+                    px = float(np.sum(vel[:, 0]) * 0.35)
+                    ke_y = float(0.5 * 0.35 * np.sum(vel[:, 1] ** 2))
+                    peak_px = max(peak_px, px)
+                    peak_ke_y = max(peak_ke_y, ke_y)
+                    if px > 25.0:
+                        hit_seen = True
+                        min_hammer_vx_after_hit = min(min_hammer_vx_after_hit, float(bob.velocity.x))
+
+                    up = bob_tf.up
+                    p = bob.position
+                    current_pin = np.array([p.x + up.x * arm_len, p.y + up.y * arm_len, p.z + up.z * arm_len])
+                    max_pin_drift = max(max_pin_drift, float(np.linalg.norm(current_pin - pivot_world)))
+
+                return peak_px, peak_ke_y, max_pin_drift, hit_seen, min_hammer_vx_after_hit
+        finally:
+            _physics_play.stop()
+
+    cpu_px, cpu_ke_y, cpu_drift, cpu_hit, _ = run_backend(PhysicsBackend.CPU)
+    gpu_px, gpu_ke_y, gpu_drift, gpu_hit, gpu_min_hammer_vx = run_backend(PhysicsBackend.GPU)
+
+    assert cpu_hit and gpu_hit
+    assert gpu_drift < 0.02 and cpu_drift < 0.02
+    # Heavy pendulum must plow forward through the 2628:1 brick stack without bouncing backward or exploding vertically.
+    assert gpu_px >= 0.75 * cpu_px
+    assert gpu_px <= 1.35 * cpu_px
+    assert gpu_ke_y < max(80.0, 2.5 * cpu_ke_y)
+    assert gpu_min_hammer_vx > 0.5
+

@@ -234,6 +234,63 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
     return input;
 }
 
+bool RayLitMaterialLayout::SameParameters(const InxMaterial &material, const RendererParameterBlock *a,
+                                          const RendererParameterBlock *b) const
+{
+    if (a == b)
+        return true;
+    const auto &layout = *m_state;
+    auto participation = ClassifyRayMaterial(material);
+    const auto custom = layout.authored.find(material.GetShaderStages().fragmentKey);
+    const bool authored = custom != layout.authored.end();
+    const auto &program = material.GetSelectedShaderArtifact();
+    if (program && program->hasRaySurface && !authored)
+        participation = RayMaterialParticipation::Unknown;
+    if (participation != RayMaterialParticipation::Lit && participation != RayMaterialParticipation::Unlit)
+        return true;
+    const auto *payload = authored ? &custom->second : &layout.builtin;
+    if (payload->stride > 0) {
+        std::array<std::byte, 512> stackA{}, stackB{};
+        std::vector<std::byte> heapA, heapB;
+        std::byte *bufA = stackA.data();
+        std::byte *bufB = stackB.data();
+        if (payload->stride > stackA.size()) {
+            heapA.resize(static_cast<size_t>(payload->stride));
+            heapB.resize(static_cast<size_t>(payload->stride));
+            bufA = heapA.data();
+            bufB = heapB.data();
+        }
+        payload->uniforms.Write(bufA, material);
+        if (a)
+            payload->uniforms.Apply(bufA, material, *a);
+        payload->uniforms.Write(bufB, material);
+        if (b)
+            payload->uniforms.Apply(bufB, material, *b);
+        if (std::memcmp(bufA, bufB, static_cast<size_t>(payload->stride)) != 0)
+            return false;
+    }
+    for (const auto &[name, field] : payload->textures) {
+        (void)field;
+        if (participation == RayMaterialParticipation::Unlit && !material.HasProperty(name))
+            continue;
+        if (material.GetRenderTextureGeneration(name))
+            continue;
+        const auto resolveGuid = [&](const RendererParameterBlock *params) -> std::string_view {
+            const auto *value = material.GetProperty(name);
+            if (params) {
+                const auto ov = params->properties.find(name);
+                if (ov != params->properties.end())
+                    value = &ov->second;
+            }
+            const auto *guid = value ? std::get_if<std::string>(&value->value) : nullptr;
+            return guid && !guid->empty() ? std::string_view(*guid) : material.GetTextureDefault(name);
+        };
+        if (resolveGuid(a) != resolveGuid(b))
+            return false;
+    }
+    return true;
+}
+
 void RayLitMaterialInput::ApplyPageSlots(const std::vector<RayTexturePageSlot> &slots)
 {
     // The low three bits select a page or a uniform texel. The rest address its array layer.

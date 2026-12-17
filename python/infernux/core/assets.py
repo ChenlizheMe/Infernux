@@ -3009,11 +3009,12 @@ class AssetManager:
 
         from infernux.ui import get_shared_cache
         cache = get_shared_cache()
-        for ident in identifiers:
-            if ident:
-                cache.invalidate(ident)
-
         native = cls._native_engine()
+        if guid:
+            cache.release_imported(native, (guid,))
+        for ident in identifiers:
+            if ident and ident != guid:
+                cache.invalidate(ident)
 
         if native is not None:
             for ident in identifiers:

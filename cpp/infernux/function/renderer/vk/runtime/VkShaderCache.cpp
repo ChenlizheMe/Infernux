@@ -184,7 +184,9 @@ uint64_t VkShaderCache::GetCodeFingerprint(const std::string &name, const std::s
     return hash == 0 ? 1 : hash;
 }
 
-ShaderProgramArtifactPublishResult VkShaderCache::PublishProgramArtifact(const ShaderProgramArtifact &artifact)
+ShaderProgramArtifactPublishResult
+VkShaderCache::PublishPreparedProgramArtifact(const ShaderProgramArtifact &artifact,
+                                              std::shared_ptr<ShaderProgram> prepared)
 {
     ShaderProgramArtifactPublishResult result;
     if (!artifact.IsValid()) {
@@ -198,6 +200,12 @@ ShaderProgramArtifactPublishResult VkShaderCache::PublishProgramArtifact(const S
                          m_programCache.HasProgram({artifact.key, ShaderCompileTarget::Forward}))) {
         result.accepted = true;
         return result;
+    }
+
+    if (prepared && artifact.domain != ShaderProgramDomain::ParticleSprite) {
+        const ShaderProgramVariantKey forwardKey{artifact.key, ShaderCompileTarget::Forward};
+        if (!m_programCache.HasProgram(forwardKey))
+            (void)m_programCache.AdoptPreparedProgram(forwardKey, std::move(prepared));
     }
 
     if (!PrepareProgramArtifact(artifact))
@@ -283,32 +291,50 @@ std::shared_ptr<const ShaderProgramArtifact> VkShaderCache::TakeProgramArtifact(
 ShaderProgramPublication
 VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgramArtifact> &artifact,
                                          ShaderCompileTarget target, ShaderProgramPublication forwardLayoutOwner,
-                                         bool visibleInstances)
+                                         bool visibleInstances, bool alphaClipEnabled, bool rigidGeometry)
 {
     if (!artifact)
         return nullptr;
     const auto *variant = artifact->FindPassCode(target, ShaderCodeTarget::SpirV);
-    if (!variant || !variant->vertex)
+    if (!variant || !variant->vertex || !variant->fragment)
         return nullptr;
 
     const bool borrowsForward =
-        (target != ShaderCompileTarget::Forward || visibleInstances) && artifact->domain == ShaderProgramDomain::Mesh;
+        (target != ShaderCompileTarget::Forward || visibleInstances || !alphaClipEnabled || rigidGeometry) &&
+        artifact->domain == ShaderProgramDomain::Mesh;
     if (borrowsForward && (!forwardLayoutOwner || !forwardLayoutOwner->IsValid() ||
                            forwardLayoutOwner->GetCompileTarget() != ShaderCompileTarget::Forward ||
                            forwardLayoutOwner->GetVariantKey().program != artifact->key)) {
         INXLOG_ERROR("Semantic material variant requires its committed Forward artifact/layout owner");
         return nullptr;
     }
+    const ShaderEntryPointCode *fragment = variant->fragment;
+    if (!alphaClipEnabled) {
+        const auto opaqueName = fragment->name + "_opaque";
+        const auto &entries = variant->module->entries;
+        const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+            return entry.stage == rhi::ShaderStage::Fragment && entry.name == opaqueName;
+        });
+        if (found != entries.end())
+            fragment = &*found;
+    }
+    const auto &vertex = *SelectMaterialVertexEntry(*variant, visibleInstances, alphaClipEnabled, rigidGeometry);
+    const bool usesOpaqueSelection =
+        !alphaClipEnabled &&
+        (fragment != variant->fragment ||
+         &vertex != SelectMaterialVertexEntry(*variant, visibleInstances, true, rigidGeometry));
+    const bool usesRigidSelection =
+        rigidGeometry && !visibleInstances &&
+        &vertex != SelectMaterialVertexEntry(*variant, visibleInstances, alphaClipEnabled, false);
     const ShaderProgramVariantKey key{artifact->key, target,
                                       forwardLayoutOwner ? forwardLayoutOwner->GetVariantKey().deviceContract : 0,
-                                      visibleInstances};
-    const auto &vertex = *SelectMaterialVertexEntry(*variant, visibleInstances);
-    ShaderProgramMetadata metadata{artifact->domain, vertex.name, variant->fragment->name, *variant->module,
+                                      visibleInstances, usesOpaqueSelection ? false : true, usesRigidSelection};
+    ShaderProgramMetadata metadata{artifact->domain, vertex.name, fragment->name, *variant->module,
                                    *variant->module};
     if (borrowsForward)
         metadata.materialLayoutOwner = forwardLayoutOwner;
     ShaderProgramPublication program =
-        m_programCache.GetOrCreateProgram(key, vertex.code, variant->fragment->code, metadata);
+        m_programCache.GetOrCreateProgram(key, vertex.code, fragment->code, metadata);
     if (!program || !program->IsValid() || program->GetVariantKey().program != artifact->key ||
         program->GetCompileTarget() != target) {
         INXLOG_ERROR("VkShaderCache: failed to materialize committed shader variant '", key.ToString(), "'");

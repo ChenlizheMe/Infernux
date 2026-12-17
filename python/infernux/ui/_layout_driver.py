@@ -14,11 +14,32 @@ def _layout_key(elements, width, height):
     return elements, _get_layout_revision(), _rect_layout_input_revision(), float(width), float(height)
 
 
+def _canvas_has_layout_drivers(canvas, elements) -> bool:
+    if canvas.__dict__.get('_native_layout_targets'):
+        return True
+    layout_rev = _get_canvas_layout_revision(canvas)
+    cached = canvas.__dict__.get('_canvas_driver_presence')
+    if cached is not None and cached[0] is elements and cached[1] == layout_rev:
+        return cached[2]
+    frames, labels = _layout_candidates(canvas, elements)
+    has_drivers = (
+        any(frame.layout_direction != UILayoutDirection.None_ for frame in frames)
+        or any(not label.is_fixed_size() for label in labels)
+    )
+    if type(elements) is tuple:
+        canvas.__dict__['_canvas_driver_presence'] = (elements, layout_rev, has_drivers)
+    return has_drivers
+
+
 def _canvas_layout_key(canvas, elements, width, height):
     if type(canvas) is not UICanvas:
         return _layout_key(elements, width, height)
-    return (elements, _get_canvas_layout_revision(canvas),
-            canvas._element_dependencies.rect_input_revision(), width, height)
+    rect_rev = (
+        canvas._element_dependencies.rect_input_revision()
+        if _canvas_has_layout_drivers(canvas, elements)
+        else 0
+    )
+    return (elements, _get_canvas_layout_revision(canvas), rect_rev, width, height)
 
 
 def release_frame(frame):

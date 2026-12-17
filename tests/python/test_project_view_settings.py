@@ -44,7 +44,8 @@ def test_opening_editor_views_does_not_create_shared_settings(tmp_path, monkeypa
     assert not (tmp_path / "Library" / "GameView.ini").exists()
 
 
-def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, monkeypatch):
+def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, monkeypatch, scene):
+    from infernux.lib import SceneManager
     from infernux.engine.interaction import ViewCommandService
     from infernux.engine.ui import game_view_panel as module
     from infernux.engine.undo import UndoManager
@@ -53,12 +54,22 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     monkeypatch.setattr(UndoManager, "_instance", None)
     monkeypatch.setattr(ViewCommandService, "_instance", None)
     resized = []
+    requested = []
+    manager = SceneManager.instance()
+    world = manager._current_runtime_world_id
+    sample = SimpleNamespace(world_id=world, generation=1, simulation_epoch=manager.simulation_epoch,
+                             active_scene_id=scene.world_id, active_scene_revision=scene.temporal_discontinuity_revision)
     engine = SimpleNamespace(
+        _track_runtime_input_view=lambda panel: None,
         get_play_mode_manager=lambda: None,
         resize_game_render_target=lambda width, height, **options: resized.append((width, height, options)),
-        get_game_texture_id=lambda: 1,
+        _request_game_screen=lambda _, world, width, height, *, nearest: requested.append((world, width, height, nearest)),
+        _acquire_game_screen=lambda _: sample,
+        _game_screen_status=lambda _: {"generation": 1, "no_camera": False, "error": ""},
+        _game_screen_live_image=lambda _: 1,
     )
-    panel = module.GameViewPanel(engine=engine)
+    world_view = SimpleNamespace(mode=module.PlayModeState.EDIT, layout=0, input_mode=0, world_id=world, ordinals={world: 1})
+    panel = module.GameViewPanel(engine=engine, world_view=world_view)
     panel._display_scale, panel._fit_mode = 0.375, False
     panel._apply_project_output({"build": {"render_output": {"width": 480, "height": 270, "filter": "nearest"}}})
 
@@ -102,7 +113,7 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     assert panel._display_scale == 0.375 and panel._fit_mode is False
     assert len(toolbar.combos) == 3
 
-    manager = UndoManager()
+    undo = UndoManager()
     toolbar.selected = panel._AUTO_RESOLUTION_INDEX
     panel._render_resolution_toolbar(toolbar, 1.0)
     assert toolbar.combos[-1][2][5:] == ("Custom", "Auto")
@@ -117,17 +128,17 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     screen = SimpleNamespace(logical_width=1200, logical_height=800,
                              framebuffer_width=2400, framebuffer_height=1600, pixel_ratio=3.0)
     published_rects = []
-    native = SimpleNamespace(screen_state=screen,
+    native = SimpleNamespace(screen_state=screen, get_mouse_button=lambda _: False,
+                             _set_world_game_view=lambda *_: None,
                              set_editor_game_viewport=lambda *rects: published_rects.append(rects))
     monkeypatch.setattr(module, "_NativeInputManager", SimpleNamespace(instance=lambda: native))
     monkeypatch.setattr(module.Input, "_game_viewport_origin", (0.0, 0.0))
     monkeypatch.setattr(module.Input, "_game_viewport_size", (0.0, 0.0))
-    monkeypatch.setattr(module, "capture_viewport_info", lambda ctx: SimpleNamespace(image_min_x=20, image_min_y=30))
     routed_sizes = []
     monkeypatch.setattr(panel, "_route_game_input", lambda ctx, w, h, clicked: routed_sizes.append((w, h)))
-    monkeypatch.setattr(panel, "_render_screen_ui", lambda *args: None)
 
     class Viewport:
+        semantic_capture_enabled = False
         available = (600.0, 300.0)
         child = False
         images = []
@@ -135,6 +146,18 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
         def begin_child(self, *args):
             self.child = True
             return True
+
+        def get_dpi_scale(self):
+            return 1.0
+
+        def get_item_rect_min_x(self):
+            return 20
+
+        def get_item_rect_min_y(self):
+            return 30
+
+        def is_item_hovered(self):
+            return False
 
         def end_child(self):
             self.child = False
@@ -164,21 +187,35 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
         def record_semantic_item(self, *args):
             pass
 
+        def record_semantic_rect(self, *args):
+            semantic_rects.append(args)
+
         def is_item_clicked(self, button):
             return False
 
         def get_item_visible_rect(self):
             return (20, 30, *self.available)
 
+    from infernux.ui import UIButton, UICanvas
+    owner = scene.create_game_object("Canvas")
+    owner.add_py_component(UICanvas())
+    child = scene.create_game_object("Resume")
+    child.set_parent(owner)
+    child.add_py_component(UIButton())
+    semantic_rects = []
     viewport = Viewport()
-    for available, expected in (((600.0, 300.0), (1200, 600)), ((400.0, 500.0), (800, 1000))):
+    for available, expected, capture in (((600.0, 300.0), (1200, 600), False), ((400.0, 500.0), (800, 1000), True)):
         viewport.available = available
-        panel._render_game_viewport(viewport, *panel._current_target_resolution(), 1.0)
-        assert resized[-1] == (*expected, {"point_filter": False})
+        viewport.semantic_capture_enabled = capture
+        sample.width, sample.height = expected
+        panel._render_game_viewport(viewport, *panel._current_target_resolution(), 1.0,
+                                    world_rows=((world, 'ready', '', True),))
+        assert requested[-1] == (world, *expected, False)
         assert panel.render_target_size == expected == routed_sizes[-1]
         assert viewport.images[-1] == available
         assert published_rects[-1][0] == (20, 30, *available)
         assert panel._display_scale == 0.5
+        assert [row[-1] for row in semantic_rects] == ([f"game_view.ui_button.{child.id}"] if capture else [])
 
     assert panel._render_scale_toolbar(toolbar, 1.0) == (800, 1000, 1.0)
     auto_state = panel._capture_view_state()
@@ -188,10 +225,10 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     assert resized[-1] == (800, 1000, {"point_filter": True})
     panel._save_resolution_settings()
     assert load_project_view_settings(panel._settings_ini_path())["GameView"].getint("preset_index") == panel._AUTO_RESOLUTION_INDEX
-    manager.undo()
+    undo.undo()
     assert panel._current_target_resolution() == (1600, 1000)
     assert panel._fit_mode is False
-    manager.redo()
+    undo.redo()
     assert panel._current_target_resolution() == (0, 0)
     assert panel._fit_mode is True
     panel._set_resolution_preset(2)

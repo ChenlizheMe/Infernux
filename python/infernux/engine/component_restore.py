@@ -287,9 +287,39 @@ def _prepare_python_component_records(*args, **kwargs) -> PreparedPythonComponen
     return _finish_component_preflight(_iter_prepare_python_component_records(*args, **kwargs))
 
 
+class _SnapshotObjectIds:
+    __slots__ = ("_snapshots",)
+
+    def __init__(self, *snapshots):
+        self._snapshots = snapshots
+
+    def __contains__(self, object_id) -> bool:
+        return type(object_id) is int and object_id > 0 and any(
+            snapshot._has_object_id(object_id) for snapshot in self._snapshots
+        )
+
+
+class _SnapshotNativeTypes:
+    __slots__ = ("_snapshots",)
+
+    def __init__(self, *snapshots):
+        self._snapshots = snapshots
+
+    def __contains__(self, item) -> bool:
+        if not isinstance(item, tuple) or len(item) != 2:
+            return False
+        object_id, type_name = item
+        return (
+            type(object_id) is int
+            and object_id > 0
+            and isinstance(type_name, str)
+            and any(snapshot._has_native_type(object_id, type_name) for snapshot in self._snapshots)
+        )
+
+
 def _iter_prepare_python_component_records(
-    object_ids: set[int],
-    native_types: set[tuple[int, str]],
+    object_ids,
+    native_types,
     raw_descriptors: list[tuple[Optional[int], str, dict]],
     asset_database=None,
     *,
@@ -300,11 +330,16 @@ def _iter_prepare_python_component_records(
     validate_only: bool = False,
 ) -> Generator[None, None, PreparedPythonComponentGraph]:
     pending_types: set[tuple[int, str]] = set()
-    available_constraint_types: set[tuple[int, str]] = {
-        (object_id, token)
-        for object_id, native_type in native_types
-        for token in (native_type, f"native:{native_type}")
-    }
+    lazy_native_constraints = isinstance(native_types, _SnapshotNativeTypes)
+    available_constraint_types: set[tuple[int, str]] = (
+        set()
+        if lazy_native_constraints
+        else {
+            (object_id, token)
+            for object_id, native_type in native_types
+            for token in (native_type, f"native:{native_type}")
+        }
+    )
     component_type_counts: dict[tuple[int, str], int] = {}
     python_component_ids: set[int] = set()
     parsed: list[
@@ -367,7 +402,11 @@ def _iter_prepare_python_component_records(
                 raise PythonComponentRestoreError(
                     f"Python component '{type_name}' has an invalid required component declaration"
                 )
-            if object_id is None or (object_id, required_token) not in available_constraint_types:
+            satisfied = object_id is not None and (object_id, required_token) in available_constraint_types
+            if not satisfied and lazy_native_constraints and object_id is not None and not required_token.startswith("python:"):
+                native_token = required_token[7:] if required_token.startswith("native:") else required_token
+                satisfied = (object_id, native_token) in native_types
+            if not satisfied:
                 raise PythonComponentRestoreError(
                     f"Python component '{type_name}' requires missing component '{required_token}'"
                 )
@@ -543,11 +582,43 @@ def preflight_scene_python_components(
         ))
 
 
+class _SnapshotPythonDescriptors:
+    __slots__ = ("_snapshot", "_count")
+
+    def __init__(self, snapshot):
+        self._snapshot = snapshot
+        self._count = int(snapshot._python_only_descriptor_count())
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __iter__(self):
+        at = self._snapshot._python_only_descriptor_at
+        for idx in range(self._count):
+            yield at(idx)
+
+
 def _iter_preflight_scene_python_components(
     document, asset_database=None, *, prefer_loaded_types=False,
     reference_scene=None, allow_missing_scripts=True,
 ):
     """Detached preparation cursor; its caller owns every execution scope."""
+    count_fn = getattr(document, "_python_only_descriptor_count", None)
+    at_fn = getattr(document, "_python_only_descriptor_at", None)
+    if callable(count_fn) and callable(at_fn):
+        return _iter_prepare_python_component_records(
+            _SnapshotObjectIds(document), _SnapshotNativeTypes(document),
+            _SnapshotPythonDescriptors(document),
+            asset_database, prefer_loaded_types=prefer_loaded_types, reference_scene=reference_scene,
+            allow_missing_scripts=allow_missing_scripts,
+        )
+    only_descriptors = getattr(document, "_python_only_descriptors", None)
+    if callable(only_descriptors):
+        return _iter_prepare_python_component_records(
+            _SnapshotObjectIds(document), _SnapshotNativeTypes(document), list(only_descriptors()),
+            asset_database, prefer_loaded_types=prefer_loaded_types, reference_scene=reference_scene,
+            allow_missing_scripts=allow_missing_scripts,
+        )
     records = getattr(document, "_python_component_records", None)
     if callable(records):
         object_ids, native_types, raw_descriptors = records()
@@ -1459,11 +1530,6 @@ def create_component_instance(
     )
     from infernux.engine.runtime_worlds import source_module_name
 
-    script_path = resolve_script_from_guid(script_guid, asset_database)
-
-    instance = None
-    loaded_from_asset = False
-    asset_exists = bool(script_path and os.path.exists(script_path))
     from infernux.components.registry import get_type_by_identity
     registered_type = get_type_by_identity(type_name, script_guid, type_guid)
     registered_is_builtin = bool(
@@ -1478,7 +1544,13 @@ def create_component_instance(
         component_type = registered_type
         instance = component_type()
         instance._script_guid = script_guid
-        return instance, script_path
+        return instance, resolve_script_from_guid(script_guid, asset_database)
+
+    script_path = resolve_script_from_guid(script_guid, asset_database)
+
+    instance = None
+    loaded_from_asset = False
+    asset_exists = bool(script_path and os.path.exists(script_path))
     if prefer_loaded_type and registered_type is not None and asset_exists:
         component_type = registered_type
         if component_type is not None:

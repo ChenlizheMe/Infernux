@@ -141,6 +141,8 @@ struct GpuParticleCollisionDevicePayload
     std::shared_ptr<const void> geometryLease;
     std::vector<std::pair<uint64_t, uint64_t>> geometryWordRanges;
     std::vector<GpuParticleCollisionRowKey> rows;
+    std::shared_ptr<const void> sourcePublication;
+    bool sourcePublicationStationary = false;
 };
 
 struct GpuParticleCollisionSceneSnapshot
@@ -269,6 +271,7 @@ class ParticleGpuCollisionScene
     }
 
   private:
+    bool GrowDeviceUploadCapacity(uint32_t rows);
     rhi::Device *m_device = nullptr;
     rhi::BufferHandle m_headerBuffer;
     rhi::BufferHandle m_colliderBuffer;

@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pybind11/stl.h>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -435,15 +436,24 @@ void RegisterShaderCompilerBindings(py::module_ &m)
     m.def(
         "_cook_shader_author_programs",
         [](const std::string &contentRoot, const std::string &resourceRoot, const std::string &buildCache,
-           const std::string &catalog, bool web, const std::vector<std::pair<std::string, std::string>> &selections) {
+           const std::string &catalog, bool web, std::vector<std::pair<std::string, std::string>> selections) {
             AssetDatabase database;
             database.InitializeRuntime(contentRoot);
             database.AddReadOnlyScanRoot(resourceRoot);
             database.InstallRuntimeAssetCatalog(catalog, true);
             const auto library = FromFsPath(ToFsPath(contentRoot) / "Library");
             const auto target = web ? ShaderCodeTarget::Wgsl : ShaderCodeTarget::SpirV;
-            for (const auto &[author, vertex] : selections)
-                ShaderLoader::CookAuthorProgram(database, author, vertex, target, buildCache, library);
+            std::set<std::pair<std::string, std::string>> scheduled(selections.begin(), selections.end());
+            while (!selections.empty()) {
+                auto [author, vertex] = std::move(selections.back());
+                selections.pop_back();
+                // Runtime dependency publication loads these sources as standalone assets.
+                for (auto &dependency : ShaderLoader::CookAuthorProgram(database, author, vertex, target, buildCache,
+                                                                       library)) {
+                    if (scheduled.emplace(dependency, "").second)
+                        selections.emplace_back(std::move(dependency), "");
+                }
+            }
         },
         py::call_guard<py::gil_scoped_release>());
     m.def(

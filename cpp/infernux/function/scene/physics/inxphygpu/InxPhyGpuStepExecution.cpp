@@ -9,20 +9,21 @@ namespace infernux::physics::inxphygpu
 {
 using namespace detail;
 
-void InxPhyGpuStep::RequireSceneFixedPipelines(rhi::PreparedComputeBatch &initialization) const
+void InxPhyGpuStep::PrepareSceneFixedPipelines() const
 {
     auto dispatches = m_substeps.begin;
     dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
     AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
     AppendBodyPublication(dispatches, true);
-    std::vector<std::shared_ptr<rhi::ComputeKernel>> kernels{
-        m_controls.publish.kernel, m_controls.apply.kernel, m_controls.edit.kernel, m_controls.finish.kernel,
-        m_controls.clearResetWarmstart.kernel, m_controls.deviceMotion.kernel, m_controls.deviceImpulse.kernel,
-        m_controls.planWorlds.kernel, m_snapshot.kernel, m_sceneJoints.motionKernel};
-    kernels.reserve(kernels.size() + dispatches.size());
+    // Explicit state edits, snapshots and queries prepare their own batch on first use.
+    std::vector<std::shared_ptr<rhi::ComputeKernel>> kernels;
+    kernels.reserve(dispatches.size());
     for (const auto &dispatch : dispatches)
         kernels.push_back(dispatch.kernel);
-    initialization.RequirePipelines(kernels);
+    // Initial poses do not execute the solver. Start reusable Fixed programs
+    // now, while each actual Fixed packet retains its own program prerequisites.
+    for (const auto &kernel : kernels)
+        (void)kernel->TryPreparePipeline();
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
@@ -306,11 +307,14 @@ InxPhyGpuStep::RecordConstraints(std::vector<SubstepStages> &stages) const
     auto host = m_work->GetRecipe().GetHost();
     StepBuilder builder(host, m_shaderTarget, 1);
     const auto copy = builder.Kernel("constraint_adjoint", "capture_constraint_buffer", {16, 17});
-    const auto clear = builder.Kernel("contact_cg", "clear_tape_transpose", {0, 23, 24});
-    const auto count = builder.Kernel("contact_cg", "count_tape_transpose", {0, 2, 3, 4, 23});
-    const auto prefix = builder.Kernel("contact_cg", "prefix_tape_transpose", {0, 23});
-    const auto scatter = builder.Kernel("contact_cg", "scatter_tape_transpose", {0, 2, 3, 4, 23, 24});
-    const auto sort = builder.Kernel("contact_cg", "sort_tape_transpose", {0, 23, 24});
+    const auto expandColumns = m_rigidContactColumns
+        ? builder.Kernel("constraint_transpose", "capture_rigid_contact_columns", {0, 2, 3, 4, 25})
+        : nullptr;
+    const auto clear = builder.Kernel("constraint_transpose", "clear_tape_transpose", {0, 23, 24});
+    const auto count = builder.Kernel("constraint_transpose", "count_tape_transpose", {0, 2, 3, 4, 23});
+    const auto prefix = builder.Kernel("constraint_transpose", "prefix_tape_transpose", {0, 23});
+    const auto scatter = builder.Kernel("constraint_transpose", "scatter_tape_transpose", {0, 2, 3, 4, 23, 24});
+    const auto sort = builder.Kernel("constraint_transpose", "sort_tape_transpose", {0, 23, 24});
     auto tape = std::make_shared<InxPhyGpuConstraintTape>();
     tape->worlds = m_controls.worlds;
     tape->dofs = m_dimensions.state[1];
@@ -353,11 +357,15 @@ InxPhyGpuStep::RecordConstraints(std::vector<SubstepStages> &stages) const
         };
         for (size_t field = 0; field < m_constraintSources.size(); ++field) {
             const auto &source = m_constraintSources[field];
+            if (!source)
+                continue;
             if (field == static_cast<size_t>(ConstraintTapeBuffer::MassTopology)) {
                 // Mass topology is immutable for the lifetime of this numerical layout.
                 outputs[field] = source;
                 continue;
             }
+            if (expandColumns && field == static_cast<size_t>(ConstraintTapeBuffer::Columns))
+                continue;
             const auto words = source->GetByteSize() / sizeof(uint32_t);
             outputs[field] = allocate(words);
             dispatch(copy, groups(words), {{source, R}, {outputs[field], W}});
@@ -366,6 +374,11 @@ InxPhyGpuStep::RecordConstraints(std::vector<SubstepStages> &stages) const
         const auto &settings = get(ConstraintTapeBuffer::Settings);
         const auto &counts = get(ConstraintTapeBuffer::Counts);
         const auto &rows = get(ConstraintTapeBuffer::Rows);
+        if (expandColumns) {
+            auto &decoded = get(ConstraintTapeBuffer::Columns) = allocate(2 * columnItems);
+            const auto &packed = m_constraintSources[static_cast<size_t>(ConstraintTapeBuffer::Columns)];
+            dispatch(expandColumns, groups(rowItems), {{settings, R}, {counts, R}, {rows, R}, {packed, R}, {decoded, W}});
+        }
         const auto &columns = get(ConstraintTapeBuffer::Columns);
         const auto &offsets = get(ConstraintTapeBuffer::TransposeOffsets) = allocate(addressWords);
         const auto &entries = get(ConstraintTapeBuffer::TransposeEntries) = allocate(2 * columnItems);
@@ -458,11 +471,19 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
     if (publication == InxPhyGpuBodyPublication::Cpu)
         outputReads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
     if (publication == InxPhyGpuBodyPublication::Status && FixedStatus() && !statusPackedWithOutput)
-        outputReads.push_back({m_controls.fixedStatus, 0, 2 * sizeof(uint32_t)});
+        outputReads.push_back({m_controls.fixedStatus, 0, m_controls.fixedStatus->GetByteSize()});
     if (reportContacts) {
-        outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes + sizeof(uint32_t)});
-        if (m_reports.inlineRecords)
-            outputReads.push_back({m_reports.inlineRecords, 0, m_reports.inlineRecords->GetByteSize()});
+        // With one world and substep the authoritative slice starts at zero.
+        // Multiple slices share the compact stream and its additional raw count.
+        const bool singleSlice = m_reports.countsBytes == sizeof(uint32_t);
+        const uint64_t stationaryBytes =
+            uint64_t{m_controls.worlds} * m_reports.stationaryWordsPerWorld * sizeof(uint32_t);
+        const auto countBytes =
+            m_reports.countsBytes + (singleSlice && stationaryBytes == 0 ? 0 : sizeof(uint32_t)) + stationaryBytes;
+        outputReads.push_back({m_reports.counts, m_reports.countsOffset, countBytes});
+        const auto &source = singleSlice ? m_reports.records : m_reports.inlineRecords;
+        const auto available = std::min(m_reports.records->GetByteSize(), source->GetByteSize());
+        outputReads.push_back({source, 0, m_contactReadbackPrefix.ByteSize(available, sizeof(InxPhyGpuContactReport))});
     }
     auto host = m_work->GetRecipe().GetHost();
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks,
@@ -768,8 +789,30 @@ void InxPhyGpuStep::AppendContactReportFilter(std::vector<rhi::ComputeBufferUpda
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch>
-InxPhyGpuStep::PrepareContactReports(const std::vector<uint32_t> &counts) const
+InxPhyGpuStep::ReadSingleSliceContactReports(uint32_t count, rhi::ComputeReadback &prefix,
+                                            std::vector<InxPhyGpuContactReport> &reports) const
 {
+    constexpr auto recordBytes = sizeof(InxPhyGpuContactReport);
+    const auto received = m_contactReadbackPrefix.AcceptSingleSlice(count, m_reports.capacity, prefix.GetByteSize(),
+                                                                   recordBytes);
+    reports.reserve(count);
+    reports.resize(received);
+    const uint64_t prefixBytes = uint64_t{received} * recordBytes;
+    prefix.ReadPrefixInto(reports.data(), prefixBytes);
+    if (received == count)
+        return {};
+    // Keep the accepted prefix in the pending publication and append just the missing records.
+    const uint64_t tailBytes = uint64_t{count - received} * recordBytes;
+    auto host = m_work->GetRecipe().GetHost();
+    return rhi::PrepareComputeBatch(host, {}, {}, {{m_reports.records, prefixBytes, tailBytes}});
+}
+
+std::shared_ptr<rhi::PreparedComputeBatch>
+InxPhyGpuStep::PrepareContactReports(const std::vector<uint32_t> &counts, uint32_t inlineCount) const
+{
+    // Learn the raw compact count, including rejected worlds whose earlier
+    // substeps can still occupy that shared prefix. Only accepted rows are read.
+    m_contactReadbackPrefix.Observe(inlineCount, InlineContactReportCapacity);
     constexpr auto recordBytes = sizeof(InxPhyGpuContactReport);
     std::vector<rhi::BufferCopyRegion> ranges;
     uint64_t total = 0;
@@ -921,8 +964,9 @@ const std::shared_ptr<rhi::ComputeBuffer> &InxPhyGpuStep::AppliedForces() const 
 
 // Snapshot only state that survives a fixed boundary. Every range is one world
 // slice, including the separately packed publication header. Contact generation,
-// island graphs, constraint rows and CG scratch are reconstructed by fixed work.
-std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world, bool capacityHandoff) const
+// island graphs, constraint rows and AVBD scratch are reconstructed by fixed work.
+std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world, bool capacityHandoff,
+                                                                 const InxPhyGpuStep *sourceLayout) const
 {
     if (world >= m_controls.worlds || !m_controls.states)
         throw std::invalid_argument("GPU snapshot requires an enrolled controlled world");
@@ -930,12 +974,32 @@ std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world
     const auto &buffers = m_work->GetBuffers();
     for (const auto &port : m_work->GetRecipe().GetPorts()) {
         const auto &name = port.name;
+        if (name == "avbdContactHistory") {
+            // The sorted row map indexes raw contact records. Capacity growth relocates
+            // these sections independently. Material-anchor scratch and the geometry
+            // lookup cache are rebuilt by the solver and absent from snapshots.
+            const auto &source = sourceLayout ? *sourceLayout : *this;
+            if (source.m_constraintRowCapacity > m_constraintRowCapacity || source.m_contactCapacity > m_contactCapacity)
+                throw std::invalid_argument("AVBD state transfer requires sufficient contact and row capacity");
+            const uint64_t stride = port.range.byteSize / m_controls.worlds;
+            const uint64_t worldOffset = port.range.offset + world * stride;
+            const auto append = [&](uint64_t word, uint64_t size) {
+                if (size)
+                    ranges.push_back({buffers[port.range.slot], worldOffset + word * sizeof(uint32_t), size * sizeof(uint32_t)});
+            };
+            append(0, 1ull + source.m_constraintRowCapacity);
+            append(1ull + m_constraintRowCapacity, uint64_t{AvbdHistoryRecordWords} * source.m_contactCapacity);
+            const uint64_t jointOffset = 1ull + m_constraintRowCapacity +
+                                         uint64_t{AvbdHistoryRecordWords + AvbdHistoryAnchorWords} * m_contactCapacity;
+            append(jointOffset, stride / sizeof(uint32_t) - jointOffset - 2ull * m_dimensions.layout[0]);
+            continue;
+        }
         const bool persistent = name == "qpos" || name == "qvel" || name == "time" ||
             name == "timestep" || name == "fixedTimestep" || name == "gravity" ||
             name == "appliedForce" || name == "kinematicPoses" || name == "staticPoses" ||
             name == "prescribedMotion" || name == "acceptedFixedSteps" || name == "bodyActivity" ||
-            name == "pendingWrenches" || name == "warmstartAcceleration" ||
-            name == "sceneSleepAnchors" || name == "sceneJointParameters" ||
+            name == "pendingWrenches" || name == "previousAcceleration" ||
+            name == "sceneSleepSpheres" || name == "sceneJointParameters" ||
             name == "sceneJointState" || name == "sceneJointReaction" ||
             (name == "bodies" && m_controls.hasEditableBodies);
         if (!persistent)
@@ -945,7 +1009,7 @@ std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world
         // Empty generalized arrays and absent pose tables have a shared, unused
         // placeholder allocation. They carry no state for any world.
         if ((name == "qpos" && !m_controls.hasPositions) ||
-            ((name == "qvel" || name == "appliedForce" || name == "warmstartAcceleration") &&
+            ((name == "qvel" || name == "appliedForce" || name == "previousAcceleration") &&
              !m_controls.hasVelocities) ||
             (name == "kinematicPoses" && !m_controls.hasKinematicPoses) ||
             (name == "staticPoses" && !m_controls.hasStaticPoses))
@@ -1210,7 +1274,8 @@ InxPhyGpuStep::RestoreWorldsDeviceMask(const std::shared_ptr<rhi::ComputeBuffer>
                                  {0, templateBuf->GetByteSize()}, {0, dstBuf->GetByteSize()}};
         dispatch.groupCountX = (wordsPerWorld + 63u) / 64u;
         dispatch.groupCountY = static_cast<uint32_t>(entries.size());
-        dispatch.groupCountZ = 1u;
+        dispatch.groupCountZ = (dispatch.groupCountX - 1u) / 65535u + 1u;
+        dispatch.groupCountX = std::min(dispatch.groupCountX, 65535u);
         dispatch.proof = rhi::ComputeDispatchProof{{{0, sliceMetaByteOffset, sliceMetaBytes},
                                                     {1, 0, maskBuffer->GetByteSize()},
                                                     {2, 0, templateBuf->GetByteSize()},

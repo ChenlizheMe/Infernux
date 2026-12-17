@@ -44,6 +44,9 @@ def test_pipeline_subclass_only_registers_its_own_name(monkeypatch):
     class Stylized(ProjectImplementation):
         name = "Stylized"
 
+    module = sys.modules[__name__]
+    for cls in (Deferred, Stylized):
+        monkeypatch.setattr(module, cls.__name__, cls, raising=False)
     catalog = {}
     assert _collect_subclasses(Base, catalog, "name") == {}
     assert catalog == {"Deferred": Deferred, "Stylized": Stylized}
@@ -51,9 +54,38 @@ def test_pipeline_subclass_only_registers_its_own_name(monkeypatch):
     class Duplicate(Base):
         name = "Stylized"
 
+    monkeypatch.setattr(module, Duplicate.__name__, Duplicate, raising=False)
     catalog = {}
     assert set(_collect_subclasses(Base, catalog, "name")) == {"Stylized"}
     assert catalog == {"Deferred": Deferred}
+
+
+def test_player_pipeline_catalog_follows_published_bytecode_module(monkeypatch):
+    from infernux.renderstack.discovery import _collect_subclasses
+
+    monkeypatch.setenv("_INFERNUX_PLAYER_MODE", "1")
+
+    class Base:
+        pass
+
+    def publish(module_name):
+        module = types.ModuleType(module_name)
+        module.__file__ = f"Assets/Scripts/{module_name}.pyc"
+        module.Deferred = type("Deferred", (Base,), {"__module__": module_name, "name": "Atelier"})
+        monkeypatch.setitem(sys.modules, module_name, module)
+        return module.Deferred
+
+    retained = publish("atelier")
+    active = publish("atelier")
+    catalog = {}
+    assert retained is not active
+    assert _collect_subclasses(Base, catalog, "name") == {}
+    assert catalog == {"Atelier": active}
+
+    publish("other_atelier")
+    catalog = {}
+    assert len(_collect_subclasses(Base, catalog, "name")["Atelier"]) == 2
+    assert catalog == {}
 
 
 def test_pipeline_file_callback_adopts_transactionally_published_module(monkeypatch):
@@ -165,6 +197,47 @@ def test_set_pipeline_replaces_runtime_pipeline_and_invalidates_graph_once(monke
     # their material/effect state without rebuilding the same graph twice.
     stack.set_pipeline("Pipeline B")
     assert invalidations == [True]
+
+
+def test_default_forward_restores_authored_lighting_on_deserialize():
+    import json
+
+    from infernux.renderstack.ray_tracer import RayTracingQuality
+    from infernux.renderstack.render_stack import RenderStack
+
+    stack = RenderStack()
+    authored = {
+        "global_illumination": True,
+        "ray_quality": {"$type": "enum", "enum_type": "RayTracingQuality", "name": "STANDARD"},
+        "ssao": True,
+        "ssao_radius": 1.5,
+        "shadows_enabled": False,
+    }
+    stack.pipeline_params_json = json.dumps({"__default__": authored})
+    stack.on_after_deserialize()
+
+    assert stack.pipeline.global_illumination
+    assert stack.pipeline.ray_quality == RayTracingQuality.STANDARD
+    assert stack.pipeline.ssao and stack.pipeline.ssao_radius == 1.5
+    assert stack.pipeline.shadows_enabled is False
+    stack.sync_pipeline_parameters()
+    saved = json.loads(stack.pipeline_params_json)["__default__"]
+    assert {name: saved[name] for name in authored} == authored
+
+
+@pytest.mark.parametrize("enabled, has_lights", [(False, True), (True, False), (True, True)])
+def test_shadow_topology_preserves_authoring_toggle(monkeypatch, enabled, has_lights):
+    from infernux.renderstack.render_stack import RenderStack
+
+    stack = RenderStack()
+    stack.set_pipeline_parameter("shadows_enabled", enabled)
+    monkeypatch.setattr(stack, "_scene_has_shadow_casting_lights", lambda: has_lights)
+
+    graph = stack._build_full_topology_probe()
+
+    assert graph.has_pass("ShadowCasterPass") == (enabled and has_lights)
+    assert stack.pipeline.shadows_enabled is enabled
+    assert stack._shadow_lights_present is None
 
 
 @pytest.mark.parametrize("base", [RenderPipeline, FullScreenEffect])

@@ -101,6 +101,14 @@ class _ProjectDeleteSemanticContext:
     def begin_popup_modal(_popup_id: str, _flags: int) -> bool:
         return True
 
+    @staticmethod
+    def begin_child(_label, _width=0.0, _height=0.0, _border=False):
+        return True
+
+    @staticmethod
+    def end_child():
+        pass
+
     def record_semantic_window(self, _kind, _label, semantic_id) -> None:
         self.semantics.append(semantic_id)
 

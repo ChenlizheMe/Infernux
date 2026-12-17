@@ -87,7 +87,15 @@ class RenderStackPipeline(RenderPipeline):
         # Selection runs inside this new view's native WorldExecutionScope.
         # A presentation variant bypasses selection and keeps its sealed F.
         stack = self._find_scene_render_stack(SceneManager.instance().get_active_scene())
-        return stack.pipeline.should_render_view(view) if stack is not None else True
+        if stack is None:
+            return True
+        pipeline = stack._pipeline
+        if pipeline is None:
+            pipeline = stack.pipeline
+        should_render = pipeline.should_render_view
+        if getattr(should_render, "__func__", None) is RenderPipeline.should_render_view:
+            return True
+        return should_render(view)
 
     # ------------------------------------------------------------------
     # Private

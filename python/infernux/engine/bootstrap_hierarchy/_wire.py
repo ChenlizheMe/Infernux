@@ -50,13 +50,13 @@ def _wire_canvas_queries(ctx):
             _clear_query_cache()
             return query_cache
 
-        from infernux.engine.ui.runtime_canvas_snapshot import (
-            collect_runtime_canvas_snapshot_with_go,
+        from infernux.ui.ui_canvas_utils import (
+            collect_runtime_canvases_with_go,
         )
         from infernux.lib import SceneManager as _SM
         from infernux.ui.ui_canvas_utils import runtime_ui_scenes
 
-        canvases_with_go = collect_runtime_canvas_snapshot_with_go(
+        canvases_with_go = collect_runtime_canvases_with_go(
             *runtime_ui_scenes(_SM.instance()),
         )
         canvas_list_token = id(canvases_with_go)

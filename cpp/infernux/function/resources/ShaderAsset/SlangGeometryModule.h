@@ -62,6 +62,7 @@ public struct InxProjectionContext
     public column_major float4x4 view_matrix;
     public column_major float4x4 projection_matrix;
 };
+[ForceInline]
 public InxVertexData inx_vertex_data(InxVertexInput input)
 {
     InxVertexData result;
@@ -306,17 +307,46 @@ public InxMeshInput inx_transform_vertex(InxVertexInput input, float4x4 model, f
     result.color = input.color;
     result.uv0 = input.uv0;
     result.uv1 = input.uv1;
-    result.view_depth = mul(view, world).z;
+    float4 view_pos = mul(view, world);
+    result.view_depth = view_pos.z;
     result.line_color = line ? float4(input.color, input.bone_weights.y) : float4(1.0);
     result.object_id = instance.object_id;
     result.object_flags = instance.object_flags;
     result.layer_mask = instance.layer_mask;
     result.surface_id = instance.pose_indices.w;
-    result.position = mul(projection, mul(view, world));
+    result.position = mul(projection, view_pos);
     result.motion_current_clip = result.position;
     result.motion_previous_clip = result.position;
     // The existing shared camera buffer stores a Vulkan viewport projection.
     // Return canonical Y-up before the common target compiler's clip lowering.
+    result.position.y = -result.position.y;
+    return result;
+}
+[ForceInline]
+public InxMeshInput inx_transform_rigid_vertex(InxVertexInput input, float4x4 model, float4x4 view,
+                                               float4x4 projection, InxInstanceData instance)
+{
+    InxMeshInput result;
+    float4 world = mul(model, float4(input.position, 1.0));
+    float3 normal = inx_transform_normal(model, input.normal);
+    float3 tangent = normalize(mul((float3x3)model, input.tangent.xyz));
+    float tangent_sign = input.tangent.w * sign(determinant((float3x3)model));
+    float4 view_pos = mul(view, world);
+    result.position_ws = world.xyz;
+    result.normal_ws = normal;
+    result.tangent_ws = float4(tangent, tangent_sign);
+    result.color = input.color;
+    result.uv0 = input.uv0;
+    result.uv1 = input.uv1;
+    result.view_depth = view_pos.z;
+    result.line_color = float4(1.0);
+    result.object_id = instance.object_id;
+    result.object_flags = instance.object_flags;
+    result.layer_mask = instance.layer_mask;
+    result.surface_id = instance.pose_indices.w;
+    result.position = mul(projection, view_pos);
+    result.motion_current_clip = result.position;
+    result.motion_previous_clip = result.position;
     result.position.y = -result.position.y;
     return result;
 }

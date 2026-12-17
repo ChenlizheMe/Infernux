@@ -106,7 +106,7 @@ ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry
 void ParticleViewStage::Record(rhi::ComputePassContext &context, const ParticleGpuCuller &culler,
                                const ParticleGpuSorter *sorter, ParticleSortMode sortMode,
                                const std::array<float, ParticleGpuCuller::PlaneCount * 4> &planes,
-                               const std::array<float, 16> &view, bool enabled) const
+                               const std::array<float, 16> &view, bool enabled, rhi::BufferHandle sceneHiZ) const
 {
     auto &commands = context.GetComputeCommandEncoder();
     const auto direct = [&](uint64_t inputs) { context.RecordComputeDispatch(1, 1, 1, inputs, false); };
@@ -117,7 +117,7 @@ void ParticleViewStage::Record(rhi::ComputePassContext &context, const ParticleG
         direct(culler.Capacity());
         break;
     case Operation::Cull:
-        culler.RecordCull(commands, planes);
+        culler.RecordCull(commands, planes, sceneHiZ);
         indirect(culler.Capacity());
         break;
     case Operation::Finalize:

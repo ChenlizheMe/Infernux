@@ -116,6 +116,8 @@ def wire_project_callbacks(bs: EditorBootstrap) -> None:
         if command_id == "asset.open":
             kind, separator, path = str(argument or "").partition("\t")
             return {"kind": kind, "path": path} if separator else {}
+        if command_id == "file.open_scene":
+            return {"path": str(argument or "").strip()}
         if command_id == "asset.rename":
             source_path, separator, new_name = str(argument or "").partition("\t")
             return (

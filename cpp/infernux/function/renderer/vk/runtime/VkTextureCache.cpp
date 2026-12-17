@@ -205,7 +205,13 @@ size_t VkTextureCache::TrimToBudget()
     std::lock_guard<std::mutex> lock(m_mutex);
     SweepRetiredLeasesLocked();
     size_t evicted = 0;
-    while (m_residentBytes > m_budgetBytes) {
+    // Keep physical residency visible until the final draw releases its view.
+    // Retired views have already left the lookup table. Charging them again
+    // here can evict the entire next scene on every upload.
+    uint64_t projected = m_residentBytes;
+    for (const auto &lease : m_retiredLeases)
+        projected -= lease.residentBytes;
+    while (projected > m_budgetBytes) {
         auto candidate = m_textures.end();
         for (auto entry = m_textures.begin(); entry != m_textures.end(); ++entry) {
             if (entry->second.permanentlyPinned || !entry->second.slot || entry->second.slot.use_count() != 1 ||
@@ -216,6 +222,7 @@ size_t VkTextureCache::TrimToBudget()
         }
         if (candidate == m_textures.end())
             break;
+        projected -= candidate->second.residentBytes;
         Entry retired = std::move(candidate->second);
         m_textures.erase(candidate);
         RetireEntryLocked(std::move(retired));

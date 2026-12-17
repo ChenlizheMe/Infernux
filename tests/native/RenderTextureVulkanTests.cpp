@@ -1446,7 +1446,6 @@ static void CheckFullscreenRasterState(vk::VkDeviceContext &context, VkCommandBu
                     depth = builder.WriteDepth(depth);
                     if (resolved.IsValid())
                         resolved = builder.WriteResolve(resolved);
-                    builder.SetDepthTest(true);
                     builder.SetRenderArea(desc.width, desc.height);
                     return [&, pipeline, parameters](vk::RenderContext &render) {
                         renderer.DrawProgram(render.GetGraphicsCommandEncoder(), pipeline, nullptr, parameters);
@@ -1598,7 +1597,6 @@ float4 fragment_main(Vertex input, uint sample : SV_SampleIndex) : SV_Target0 {
         depth = builder.WriteDepth(depth);
         builder.SetClearColor(0, 0, 0, 0);
         builder.SetClearDepth(1, 0);
-        builder.SetDepthTest(true);
         builder.SetRenderArea(desc.width, desc.height);
         return [&, writePipeline](vk::RenderContext &ctx) {
             writer.DrawProgram(ctx.GetGraphicsCommandEncoder(), writePipeline, nullptr, {});
@@ -1616,7 +1614,6 @@ float4 fragment_main(Vertex input, uint sample : SV_SampleIndex) : SV_Target0 {
     graph.AddPass("copy-depth-samples", [&](vk::PassBuilder &builder) {
         builder.ReadSampledDepth(depth);
         copiedDepth = builder.WriteDepth(copiedDepth);
-        builder.SetDepthTest(true);
         builder.SetRenderArea(desc.width, desc.height);
         return [&](vk::RenderContext &ctx) {
             depthCopy.Record(ctx.GetGraphicsCommandEncoder(), owners->Acquire()->depth, 0, 0, 0, 0);
@@ -2154,7 +2151,6 @@ static int RunTests(int argc, char **argv)
             if (msaa)
                 attachments.resolve = builder.WriteResolve(attachments.resolve);
             builder.SetRenderArea(width, height);
-            builder.SetDepthTest(false);
             builder.SetClearColor(expected[0], expected[1], expected[2], expected[3]);
             return [](vk::RenderContext &) {};
         });
@@ -2179,7 +2175,6 @@ static int RunTests(int argc, char **argv)
             if (msaa)
                 overlay.resolve = builder.WriteResolve(overlay.resolve);
             builder.SetRenderArea(width, height);
-            builder.SetDepthTest(false);
             // No clear: rebinding a second writer must preserve the first.
             return [](vk::RenderContext &) {};
         });

@@ -2,9 +2,7 @@
  * @file CommandBuffer.cpp
  * @brief Implementation of the deferred-recording CommandBuffer.
  *
- * Supported operations capture a RenderCommand in the internal command list.
- * Unsupported target mutations are rejected before recording. GPU work is deferred to
- * ScriptableRenderContext::ExecuteCommandBuffer().
+ * Mesh draws capture their parameters before ScriptableRenderContext submits them.
  */
 
 #include "CommandBuffer.h"
@@ -233,40 +231,6 @@ void CommandBuffer::Clear()
     m_commands.clear();
 }
 
-// ============================================================================
-// Render Target Management
-// ============================================================================
-
-RenderTargetHandle CommandBuffer::GetTemporaryRT(int, int, rhi::PixelFormat, rhi::SampleCount)
-{
-    throw std::logic_error(
-        "CommandBuffer.get_temporary_rt is not supported; create textures in RenderGraphDescription");
-}
-
-void CommandBuffer::ReleaseTemporaryRT(RenderTargetHandle)
-{
-    throw std::logic_error(
-        "CommandBuffer.release_temporary_rt is not supported; texture lifetime belongs to RenderGraphDescription");
-}
-
-void CommandBuffer::SetRenderTarget(RenderTargetHandle)
-{
-    throw std::logic_error("CommandBuffer.set_render_target is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
-void CommandBuffer::SetRenderTarget(RenderTargetHandle, RenderTargetHandle)
-{
-    throw std::logic_error("CommandBuffer.set_render_target_with_depth is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
-void CommandBuffer::ClearRenderTarget(bool, bool, float, float, float, float, float)
-{
-    throw std::logic_error("CommandBuffer.clear_render_target is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
 void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::mat4 &worldMatrix,
                              const std::shared_ptr<InxMaterial> &material, int submeshIndex, int pass,
                              const DrawParameterBlock *parameters)
@@ -282,7 +246,7 @@ void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::ma
     if (pass != 0)
         throw std::out_of_range("draw_mesh currently exposes the material's primary pass only");
 
-    DrawMeshParams params;
+    DrawMeshCommand params;
     params.geometry = mesh->GetGeometrySnapshot();
     params.vertices = &params.geometry->vertices;
     params.indices = &params.geometry->indices;
@@ -300,8 +264,7 @@ void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::ma
         params.meshGeneration = AssetRegistry::Instance().GetAssetVersion(params.meshGuid);
     params.meshIndexFormat = mesh->GetIndexFormat();
     params.submeshIndex = submeshIndex;
-    params.pass = pass;
-    m_commands.push_back({RenderCommandType::DrawMesh, std::move(params)});
+    m_commands.push_back(std::move(params));
 }
 
 } // namespace infernux

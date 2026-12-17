@@ -201,6 +201,28 @@ def test_constraint_tape_freezes_each_accepted_scene_substep(authoring_project, 
         with _Infernux._RuntimeWorldScope(world.id):
             assert RecordedConstraintStep.latest() is None
 
+        # Independently assemble the accepted active-set KKT system. The box
+        # manifold can contain redundant hard rows with nonunique multipliers.
+        active = first_states[:, 3].view(np.uint32) == 1
+        projector = np.diag(active.astype(np.float64))
+        compliance = np.zeros(count, dtype=np.float64)
+        for index, row in enumerate(row_table[:count]):
+            axis, kind = row[3], row[10]
+            if kind == 6 and axis == 1 and not active[index] and first_states[index, 4] > 0:
+                pair = slice(index, index + 2)
+                slip = first_states[pair, 1].astype(np.float64)
+                length = np.linalg.norm(slip)
+                normal = slip / length if length else first_states[pair, 2] / np.linalg.norm(first_states[pair, 2])
+                projector[pair, pair] = np.eye(2) - np.outer(normal, normal)
+                compliance[pair] = length / first_states[index, 4]
+            elif kind not in (0, 6) and active[index] and not (int(row[11]) & 0x80000000):
+                compliance[index] = 1 / row[8].view(np.float32)
+        constraint = projector @ jacobian
+        resistance = np.diag(compliance) @ projector + np.eye(count) - projector
+        kkt = np.block([[mass_matrix, constraint.T], [constraint, -resistance]])
+        rhs = np.r_[seed_values, np.zeros(count)]
+        expected = np.linalg.lstsq(kkt, rhs, rcond=1.e-10)[0]
+
         # The native batch consumes the old tape after subsequent live ticks.
         with compute.recording():
             seed = nn.tensor(seed_values, device="gpu")
@@ -209,9 +231,11 @@ def test_constraint_tape_freezes_each_accepted_scene_substep(authoring_project, 
         assert words[0] == 1 and 0 < words[1] <= 32
         residual, reference = words[2:].view(np.float32)
         assert residual <= 1.e-10 * reference
-        np.testing.assert_allclose(gradients.generalized_force.cpu().numpy(), values, rtol=2.e-4, atol=2.e-4)
+        force_gradient = gradients.generalized_force.cpu().numpy()
         reference_gradient = gradients.reference_acceleration.cpu().numpy()
-        np.testing.assert_allclose(reference_gradient[:count], curvature_values, rtol=2.e-4, atol=2.e-4)
+        np.testing.assert_allclose(force_gradient, expected[:dofs], rtol=2.e-4, atol=2.e-4)
+        measured = np.r_[force_gradient, reference_gradient[:count]]
+        np.testing.assert_allclose(kkt @ measured, rhs, rtol=2.e-4, atol=2.e-4)
         np.testing.assert_array_equal(reference_gradient[count:], 0.0)
 
         limited = recorded.vjp(0, seed, iterations=1)
@@ -224,7 +248,16 @@ def test_constraint_tape_freezes_each_accepted_scene_substep(authoring_project, 
         state.manager.exit_play_mode()
 
 
-def test_live_constraint_force_vjp_matches_scene_finite_difference(authoring_project, compute_host, monkeypatch):
+@pytest.mark.parametrize("height, velocity, axis, collider", [
+    pytest.param(.482, (0., -.25, 0.), 1, "SphereCollider", id="normal"),
+    pytest.param(.482, (0., -.25, 0.), 0, "SphereCollider", id="stick-and-roll"),
+    pytest.param(.482, (2., -.25, 0.), 0, "SphereCollider", id="along-slip"),
+    pytest.param(.482, (2., -.25, 0.), 2, "SphereCollider", id="across-slip"),
+    pytest.param(.485, (0., -.25, 0.), 1, "BoxCollider", id="normal-manifold"),
+    pytest.param(2., (0., 0., 0.), 1, "SphereCollider", id="separated"),
+])
+def test_live_constraint_force_vjp_matches_scene_finite_difference(
+        authoring_project, compute_host, monkeypatch, height, velocity, axis, collider):
     from infernux.lib import EngineConfig, ForceMode
     from tests.python.test_physics_unity67_accuracy_and_rw import _add_ground
     from tests.python.test_play_enter_recovery import complete_transition
@@ -233,8 +266,8 @@ def test_live_constraint_force_vjp_matches_scene_finite_difference(authoring_pro
     monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
     _add_ground(state.scene)
     obj = state.scene.create_game_object("Force VJP contact sphere")
-    obj.transform.position = Vector3(0, .482, 0)
-    obj.add_component("SphereCollider")
+    obj.transform.position = Vector3(0, height, 0)
+    obj.add_component(collider)
     rb = obj.add_component("Rigidbody")
     rb.mass = 2.5
     rb.drag = rb.angular_drag = 0
@@ -245,30 +278,33 @@ def test_live_constraint_force_vjp_matches_scene_finite_difference(authoring_pro
         try:
             with _Infernux._RuntimeWorldScope(world.id):
                 body = world.get_active_scene().find(obj.name).get_component("Rigidbody")
-                body.velocity = Vector3(0, -.25, 0)
-                body.add_force(Vector3(0, force, 0), ForceMode.Force)
+                body.velocity = Vector3(*velocity)
+                load = [0., -7., 0.]
+                load[axis] = force
+                body.add_force(Vector3(*load), ForceMode.Force)
                 RecordedConstraintStep.record(record)
             _step_world(state, delta_time=dt)
             with _Infernux._RuntimeWorldScope(world.id):
                 output = Physics.get_rigidbody_states([body], fields=("linear_velocity",))
                 tape = RecordedConstraintStep.latest()
-            return float(output["linear_velocity"][0, 1]), tape
+            return float(output["linear_velocity"][0, axis]), tape
         finally:
             assert state.manager.exit_play_mode()
             complete_transition(state)
 
-    force = -7.0
+    force = -7. if axis == 1 else 0.
     step = .5
     _, tape = first_step(force, record=True)
     above, _ = first_step(force + step)
     below, _ = first_step(force - step)
     finite_difference = (above - below) / (2 * step)
     assert tape is not None and tape.substep_count == 1 and tape.dofs == 6
-    seed = nn.tensor([0, dt, 0, 0, 0, 0], device="gpu", dtype="float32")
+    seed = nn.tensor(np.eye(6, dtype=np.float32)[axis] * dt, device="gpu")
     gradient = tape.vjp(0, seed, iterations=16)
     assert gradient.diagnostics.cpu().numpy()[0] == 1
-    assert abs(finite_difference) < .9 * dt / rb.mass, "A live normal constraint must change the free-body derivative"
-    np.testing.assert_allclose(gradient.generalized_force.cpu().numpy()[1], finite_difference, rtol=2.e-2, atol=5.e-6)
+    if axis == 1 and height < .5:
+        assert abs(finite_difference) < .9 * dt / rb.mass, "A live normal constraint must change the free-body derivative"
+    np.testing.assert_allclose(gradient.generalized_force.cpu().numpy()[axis], finite_difference, rtol=2.e-2, atol=5.e-6)
 
 
 def _reference_contact_force(residual, diagonals, coefficients, mode):

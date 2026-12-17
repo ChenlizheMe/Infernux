@@ -388,12 +388,14 @@ class InxLog
 #define INXLOG_FATAL(...)                                                                                              \
     do {                                                                                                               \
         INXLOG_INTERNAL(LOG_FATAL, __VA_ARGS__);                                                                       \
+        InxLog::GetInstance().FlushLogFile();                                                                          \
         std::abort();                                                                                                  \
     } while (false)
 
 #define INXLOG_FATAL_INTERNAL(...)                                                                                     \
     do {                                                                                                               \
         INXLOG_FILE_ONLY(LOG_FATAL, __VA_ARGS__);                                                                      \
+        InxLog::GetInstance().FlushLogFile();                                                                          \
         std::abort();                                                                                                  \
     } while (false)
 

@@ -541,15 +541,19 @@ def test_cooked_catalog_keeps_ui_material_shader_and_texture_guids():
     assert material["unresolved_dependencies"] == []
 
 
-def test_generated_player_boot_requires_build_manifest_in_the_data_tree(tmp_path):
+def test_generated_player_boot_requires_sealed_catalog_not_loose_manifest(tmp_path):
+    import pytest
+    from infernux.engine.platform_player_bootstrap import read_player_build_manifest
+
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     source = Path(builder._generate_boot_script()).read_text(encoding="utf-8")
 
-    required = "if not os.path.isfile(_BUILD_MANIFEST_PATH):"
-    assert required in source
-    assert '_BUILD_MANIFEST_PATH = os.path.join(_DATA_DIR, "BuildManifest.json")' in source
+    assert "_data_dir = prepare_platform_player(_data_root, _cache_root)" in source
+    assert "BuildManifest.json" not in source
     assert "_copy_player_file_atomic" not in source
-    assert "if os.path.isfile(_BUILD_MANIFEST_PATH):" not in source
+    (tmp_path / "BuildManifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="package index is unreadable"):
+        read_player_build_manifest(tmp_path)
 
 
 def test_desktop_player_keeps_project_content_in_native_package(tmp_path):

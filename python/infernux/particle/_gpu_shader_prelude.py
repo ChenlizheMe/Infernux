@@ -837,11 +837,12 @@ bool inx_sweep_triangle(float3 start_position, float3 end_position, float radius
                         out float hit_time, out float3 hit_normal) {{
     hit_time = float(0.0);
     hit_normal = float3(0.0);
+    float3 displacement = end_position - start_position;
+    if (dot(displacement, displacement) <= 1.0e-12) return false;
     float3 raw_normal = cross(b - a, c - a);
     float normal_length = length(raw_normal);
     if (normal_length <= 1.0e-8) return false;
     float3 triangle_normal = raw_normal / normal_length;
-    float3 displacement = end_position - start_position;
     float start_distance = dot(start_position - a, triangle_normal);
     float distance_delta = dot(displacement, triangle_normal);
     bool found = false;
@@ -964,6 +965,9 @@ bool inx_collision_mesh(InxParticleCollider collider, float3 previous_world_posi
             float3 a = asfloat(particle_collision_mesh_vertices[ia]).xyz;
             float3 b = asfloat(particle_collision_mesh_vertices[ib]).xyz;
             float3 c = asfloat(particle_collision_mesh_vertices[ic]).xyz;
+            float3 tri_min = min(a, min(b, c));
+            float3 tri_max = max(a, max(b, c));
+            if (any(swept_max < tri_min) || any(swept_min > tri_max)) continue;
             float candidate_time = 0.0;
             float3 candidate_normal = float3(0.0);
             if (inx_sweep_triangle(local_previous, local_position, local_radius, a, b, c,
@@ -1021,9 +1025,12 @@ struct InxDeviceMeshContact
     float3 overlapNormal;
 }};
 
-void inx_device_triangle_contact(float3 previous, float3 end, float radius, float3 a, float3 b, float3 c,
-                                  inout InxDeviceMeshContact contact)
+void inx_device_triangle_contact(float3 previous, float3 end, float radius, float3 low, float3 high,
+                                  float3 a, float3 b, float3 c, inout InxDeviceMeshContact contact)
 {{
+    const float3 triMin = min(a, min(b, c));
+    const float3 triMax = max(a, max(b, c));
+    if (any(high < triMin) || any(low > triMax)) return;
     const float3 face = cross(b - a, c - a);
     if (all(face == float3(0.0))) return;
     float time;
@@ -1075,13 +1082,14 @@ bool inx_collision_device_mesh(InxParticleCollider collider, float3 previousWorl
             worldNormal = inx_collision_world_normal(collider, nearestNormal);
             return true;
         }}
+        const float3 low = min(p, previous) - radius, high = max(p, previous) + radius;
         for (uint face = hull.x; face < hull.y; ++face) {{
             const uint4 entry = particle_collision_mesh_vertices[ranges.z + face];
             const float3 a = inx_device_collision_vertex(vertices, inx_device_face_vertex(ranges.w, entry.x));
             for (uint corner = 1u; corner + 1u < entry.y; ++corner) {{
                 const float3 b = inx_device_collision_vertex(vertices, inx_device_face_vertex(ranges.w, entry.x + corner));
                 const float3 c = inx_device_collision_vertex(vertices, inx_device_face_vertex(ranges.w, entry.x + corner + 1u));
-                inx_device_triangle_contact(previous, p, radius, a, b, c, contact);
+                inx_device_triangle_contact(previous, p, radius, low, high, a, b, c, contact);
             }}
         }}
     }} else {{
@@ -1101,7 +1109,7 @@ bool inx_collision_device_mesh(InxParticleCollider collider, float3 previousWorl
                 const uint last = lower.w + (upper.w & 0x7fffffffu);
                 for (uint row = lower.w; row < last; ++row) {{
                     const uint3 indices = particle_collision_mesh_vertices[base + tree.y + row].xyz;
-                    inx_device_triangle_contact(previous, p, radius,
+                    inx_device_triangle_contact(previous, p, radius, low, high,
                         inx_device_collision_vertex(ranges.x, indices.x),
                         inx_device_collision_vertex(ranges.x, indices.y),
                         inx_device_collision_vertex(ranges.x, indices.z), contact);

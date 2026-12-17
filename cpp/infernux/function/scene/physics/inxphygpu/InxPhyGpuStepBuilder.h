@@ -12,6 +12,7 @@
 #include "InxPhyGpuParticleExport.h"
 #include "InxPhyGpuProgramSources.h"
 #include "InxPhyGpuStep.h"
+#include "InxPhyGpuKernelCache.h"
 #include "PhysicsRayIndex.h"
 #include "contact_report_layout.slang"
 
@@ -35,6 +36,9 @@ using Access = ComputeBufferAccess;
 constexpr auto R = Access::Read;
 constexpr auto W = Access::Write;
 constexpr auto RW = Access::ReadWrite;
+// Match contact_avbd_dual.slang. Snapshots retain records and discard scratch.
+constexpr uint32_t AvbdHistoryRecordWords = 32;
+constexpr uint32_t AvbdHistoryAnchorWords = 6;
 static_assert(sizeof(InxPhyGpuRay) == 48);
 static_assert(sizeof(InxPhyGpuRayHit) == 32);
 static_assert(sizeof(InxPhyGpuShapeCastHit) == 48);
@@ -71,14 +75,6 @@ struct Use
     bool complete = false;
 };
 
-struct MassSolve
-{
-    std::string_view entry;
-    uint32_t count;
-    std::vector<Use> uses;
-    bool groups = false;
-};
-
 struct InitialValue
 {
     uint32_t slot;
@@ -99,9 +95,14 @@ class StepBuilder
 {
   public:
     StepBuilder(ComputeHost &host, ShaderCodeTarget target, uint32_t worlds,
-                const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds = nullptr)
-        : worlds(worlds), host(host), target(target), initialWorlds(initialWorlds)
+                const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds = nullptr, bool programsOnly = false)
+        : worlds(worlds), host(host), target(target), initialWorlds(initialWorlds), programsOnly(programsOnly)
     {
+    }
+
+    std::vector<std::shared_ptr<ComputeKernel>> Programs() const
+    {
+        return programOrder;
     }
 
     uint32_t Slot(uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
@@ -129,6 +130,10 @@ class StepBuilder
     {
         const auto slot = Slot(rowWords * rows, BufferUsageFlags::TransferDestination | usage);
         ports.push_back({std::move(name), Range(slot), true});
+        if (programsOnly) {
+            initial.push_back({slot, {}});
+            return slot;
+        }
         auto &value = initial.emplace_back(InitialValue{slot, std::vector<uint8_t>(Range(slot).byteSize)});
         if (row && rowWords != 0) {
             const auto rowBytes = rowWords * sizeof(uint32_t);
@@ -149,6 +154,8 @@ class StepBuilder
             return Seed(std::move(name), rowWords, values.empty() ? nullptr : values.data(), worlds);
         }
         const auto slot = Seed(std::move(name), rowWords, nullptr, worlds);
+        if (programsOnly)
+            return slot;
         auto &upload = initial.back().data;
         const auto rowBytes = rowCount * sizeof(T);
         for (uint32_t world = 0; world < worlds; ++world) {
@@ -202,6 +209,8 @@ class StepBuilder
             return Seed(std::move(name), rowBytes / sizeof(uint32_t), reference.empty() ? nullptr : reference.data(),
                         worlds);
         const auto slot = Seed(std::move(name), rowBytes / sizeof(uint32_t), nullptr, worlds);
+        if (programsOnly)
+            return slot;
         auto &upload = initial.back().data;
         for (uint32_t world = 0; world < worlds; ++world) {
             const auto &rows = read(world);
@@ -253,6 +262,8 @@ class StepBuilder
         if (!varying)
             return Shared("collisionMaterials", collision.materials);
         const auto slot = Seed("collisionMaterials", 24u * uint64_t{count}, collision.materials.data(), worlds);
+        if (programsOnly)
+            return slot;
         auto &upload = initial.back().data;
         for (uint32_t world = 0; world < worlds; ++world) {
             const auto *state = (*initialWorlds)[world].state;
@@ -303,14 +314,22 @@ class StepBuilder
         return Kernel(program, entry, bindings, [](uint32_t binding) { return binding; });
     }
 
+    void PrepareKernelInBindingOrder(std::string_view module, std::string_view name)
+    {
+        const auto &[program, entry] = Resolve(module, name);
+        auto bindings = entry.bindings;
+        std::sort(bindings.begin(), bindings.end());
+        (void)Kernel(program, entry, bindings, [](const auto &binding) { return binding[1]; });
+    }
+
     std::pair<const ShaderTargetCode &, const ShaderEntryPointCode &>
     Resolve(std::string_view module, std::string_view name, bool packedWorlds = false)
     {
         auto &cache = programs[packedWorlds];
         auto foundProgram = cache.find(module);
         if (foundProgram == cache.end())
-            foundProgram = cache.emplace(module, LoadInxPhyGpuProgram(module, target, packedWorlds)).first;
-        const auto &program = foundProgram->second;
+            foundProgram = cache.emplace(module, &LoadInxPhyGpuProgram(module, target, packedWorlds)).first;
+        const auto &program = *foundProgram->second;
         const auto entry = std::find_if(program.entries.begin(), program.entries.end(),
                                         [name](const auto &item) { return item.name == name; });
         if (entry == program.entries.end())
@@ -328,6 +347,8 @@ class StepBuilder
                                    std::to_string(bindings.size()));
         auto &kernel = kernels[&entry];
         std::vector<ComputeBufferBinding> descriptors;
+        if (!kernel)
+            descriptors.reserve(bindings.size());
         for (const auto &use : bindings) {
             const auto binding = bindingOf(use);
             const std::array<uint32_t, 2> key{0, binding};
@@ -343,11 +364,8 @@ class StepBuilder
             }
         }
         if (!kernel) {
-            const ShaderModuleDesc shader{target == ShaderCodeTarget::SpirV ? ShaderSourceLanguage::SpirV
-                                                                            : ShaderSourceLanguage::Wgsl,
-                                          entry.code.data(), entry.code.size()};
-            kernel = std::make_shared<ComputeKernel>(host, shader, entry.name, std::move(descriptors), 0,
-                                                     ComputeKernel::PipelineCreation::FirstDispatch);
+            kernel = AcquireCachedKernel(entry, std::move(descriptors));
+            programOrder.push_back(kernel);
         }
         return kernel;
     }
@@ -451,26 +469,20 @@ class StepBuilder
     std::vector<InitialValue> initial;
 
   private:
+    std::shared_ptr<ComputeKernel> AcquireCachedKernel(const ShaderEntryPointCode &entry,
+                                                       std::vector<ComputeBufferBinding> descriptors)
+    {
+        return InxPhyGpuKernelCache::Acquire(host, target, entry, std::move(descriptors));
+    }
+
     ComputeHost &host;
     ShaderCodeTarget target;
     const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds;
-    std::array<std::unordered_map<std::string_view, ShaderTargetCode>, 2> programs;
+    bool programsOnly;
+    std::array<std::unordered_map<std::string_view, const ShaderTargetCode *>, 2> programs;
     std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
+    std::vector<std::shared_ptr<ComputeKernel>> programOrder;
 };
-
-inline ComputeWorkDispatch BindMassSolve(StepBuilder &builder, const MassSolve &solve, uint32_t input, uint32_t output,
-                                         uint32_t activeWorlds = NoModelIndex, bool useFixedAdmission = false)
-{
-    auto uses = solve.uses;
-    uses.push_back({13, input, R});
-    uses.push_back({14, output, W});
-    if (useFixedAdmission)
-        return builder.BindAdmitted("mass_solve", solve.entry, solve.count, uses, solve.groups);
-    const bool packed = activeWorlds != NoModelIndex;
-    if (packed)
-        uses.push_back({PackedWorldBinding, activeWorlds, R});
-    return builder.Bind("mass_solve", solve.entry, solve.count, uses, solve.groups, packed);
-}
 
 inline ComputeDispatchDesc BindDispatch(ComputeWorkDispatch command,
                                         const std::vector<std::shared_ptr<ComputeBuffer>> &buffers)
@@ -508,6 +520,15 @@ struct GeometrySlots
     uint32_t geometries, bounds, frames, shapes, data;
 };
 
+struct CollisionPredictionInputs
+{
+    uint32_t bodies = NoModelIndex;
+    uint32_t velocities = NoModelIndex;
+    uint32_t timesteps = NoModelIndex;
+    uint32_t prescribed = NoModelIndex;
+    uint32_t fixedSteps = NoModelIndex;
+};
+
 struct CandidateSlots
 {
     uint32_t counts, pairs, rules, settings;
@@ -533,11 +554,6 @@ struct RaySlots
 constexpr uint32_t SavedMotionWords = 44;
 constexpr uint32_t MaxBodyCommands = UINT32_MAX / SavedMotionWords;
 
-struct SceneIslandCompletion
-{
-    uint32_t candidates, contacts, narrowphase, remaining;
-};
-
 struct ContactWorkSlots
 {
     uint32_t offsets = NoModelIndex;
@@ -555,6 +571,12 @@ inline void SetContactWorkGrid(ComputeWorkDispatch &dispatch, ContactWorkSlots w
         ComputeWorkRange{work.grids, uint64_t{phase} * sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
 }
 
+struct AvbdHistoryPublication
+{
+    uint32_t acceptedRows = NoModelIndex;
+    ComputeWorkDispatch begin, rows, header;
+};
+
 struct ContactResponse
 {
     uint32_t acceleration;
@@ -566,17 +588,20 @@ struct ContactResponse
     ModelWords worldDefaults;
     std::vector<ComputeWorkDispatch> appendSweptReports;
     uint32_t reportCapacity = 0;
-    std::optional<SceneIslandCompletion> islands;
-    bool integrated = false;
-    ContactWorkSlots contactWork{};
     ComputeWorkDispatch captureJointReactions{};
-    std::array<uint32_t, static_cast<size_t>(ConstraintTapeBuffer::TransposeOffsets)> constraintSources{};
+    ConstraintTapeBuffers<uint32_t> constraintSources{};
     uint32_t constraintRows = 0;
     uint32_t constraintColumns = 0;
+    bool rigidContactColumns = false;
     uint32_t reportFilter = NoModelIndex;
     uint32_t inlineReportRecords = NoModelIndex;
     uint32_t reportFilterWordsPerWorld = 0;
+    uint32_t reportStationaryWordsPerWorld = 0;
     std::vector<ComputeWorkDispatch> clearReports;
+    uint32_t solvedSceneDisplacement = NoModelIndex;
+    AvbdHistoryPublication historyPublication{};
+    ContactWorkSlots contactWakeWork{};
+    bool detectContacts = false;
 };
 
 struct SweptContactReports
@@ -585,33 +610,26 @@ struct SweptContactReports
     uint32_t capacity = 0;
 };
 
-struct ReferenceWeights
-{
-    uint32_t dimensions, dofs, mass, centeredDof, inertiaFrames, subtreeCom, topology;
-};
-
 struct ContactDynamics
 {
     uint32_t dofs;
     uint32_t bodyModel;
     uint32_t bodyPose;
     uint32_t centeredDof;
-    uint32_t centeredDofDerivative;
     uint32_t subtreeCom;
     uint32_t velocities;
     uint32_t mass;
     uint32_t smoothForce;
     uint32_t smoothAcceleration;
-    uint32_t warmstart;
+    uint32_t previousAcceleration;
     uint32_t motionModel;
     uint32_t fixedSteps;
     uint32_t prescribedMotion;
     uint32_t bodyVelocity;
-    uint32_t stepSizes = NoModelIndex;
     uint32_t positions = NoModelIndex;
     uint32_t joints = NoModelIndex;
     uint32_t sceneMotion = NoModelIndex;
-    bool allowFusedLocalAdvance = false;
+    uint32_t geometryFrames = NoModelIndex;
 };
 
 struct SceneWakeWork
@@ -619,6 +637,8 @@ struct SceneWakeWork
     const BodyControlSlots *control;
     uint32_t groups;
     uint32_t applied;
+    InxPhyGpuSleepSettings sleep{};
+    uint32_t gravity = NoModelIndex;
 };
 
 constexpr uint32_t CompactSceneActivityWidth = 64;
@@ -636,7 +656,8 @@ GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const In
                            bool rays);
 ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                           uint32_t dimensions, uint32_t bodyPose, const GeometrySlots &geometry,
-                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed);
+                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed,
+                          CollisionPredictionInputs prediction);
 ContactSlots BindEmptyContactStream(StepBuilder &b);
 RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                     const GeometrySlots &geometry, InxPhyGpuRayBatchLayout layout,
@@ -645,7 +666,7 @@ BodyBoundsSlots AddPublishedBodyBounds(StepBuilder &b, const GeometrySlots &geom
                                        uint32_t bodyCount, const std::vector<ModelGeometry> &geometries,
                                        std::vector<uint32_t> bodyRows);
 
-// Wake graph, constraint assembly, 3-tier island CG solver, and CCD builders (InxPhyGpuStepSolver.cpp)
+// Wake graph, constraint assembly, AVBD solver and CCD builders (InxPhyGpuStepSolver.cpp).
 BodyControlSlots BindBodyControls(StepBuilder &b, const InxPhyGpuModel &model, uint32_t capacity, bool multiple);
 struct SceneCcdSlots
 {
@@ -664,20 +685,17 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
 void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                                  const GeometrySlots &geometry, const ContactSlots &contacts, uint32_t stepSizes,
                                  const SceneCcdSlots &ccd, uint32_t bodies, uint32_t start, uint32_t positions,
-                                 uint32_t velocities, uint32_t status, const BodyControlSlots &controls,
-                                 uint32_t reportSlot, uint32_t factors, uint32_t inverse);
-void InitializeWeights(StepBuilder &b, const InxPhyGpuModel &model, const ReferenceWeights &ref);
+                                 uint32_t velocities, uint32_t previousAcceleration, uint32_t status,
+                                 const BodyControlSlots &controls, uint32_t reportSlot);
 void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const ContactDynamics &dyn,
                       const SceneWakeWork &wake, const ContactSlots *contacts = nullptr, ContactWorkSlots work = {},
                       uint32_t settings = NoModelIndex, uint32_t colliderTopology = NoModelIndex,
                       uint32_t joints = NoModelIndex, bool compactContacts = false);
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
                                    InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver &solver,
-                                   float timestep, const ContactDynamics &dyn, const std::vector<MassSolve> &massSolves,
-                                   uint32_t factors, bool contactReports, uint32_t substeps,
-                                   const rhi::DeviceLimits &deviceLimits,
-                                   const SceneWakeWork &wake, uint32_t sceneJoints,
-                                    uint32_t jointParameters,
-                                   SweptContactReports swept, bool independentScene);
+                                   float timestep, const ContactDynamics &dyn, uint32_t factors, uint32_t inverse,
+                                   bool contactReports, uint32_t substeps, const rhi::DeviceLimits &deviceLimits,
+                                   const SceneWakeWork &wake, uint32_t sceneJoints, uint32_t jointParameters,
+                                   SweptContactReports swept, bool independentScene, bool hasArticulatedBodies);
 
 } // namespace infernux::physics::inxphygpu::detail

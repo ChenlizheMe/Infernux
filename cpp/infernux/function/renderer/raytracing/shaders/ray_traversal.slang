@@ -5,10 +5,11 @@ import inx_ray_layout;
 static const uint ray_leaf_bit = 0x80000000u;
 static const uint ray_invalid_index = 0xffffffffu;
 static const uint ray_page_ready = 1u;
-// Both BVH2 and 8-wide CWBVH traversals spill deeper levels to 64-level Laine restart trails,
-// keeping per-thread stacks compact so traversal stays in registers instead of local memory.
-static const uint ray_cursor_stack_depth = 12u;
-static const uint ray_wide_stack_depth = 10u;
+// Both BVH2 and 8-wide CWBVH traversals retain their 8 deepest active levels in
+// uint4 shift registers (zero local-memory array spills), reconstructing shallower
+// evicted ancestors on demand via compact register bit-trails.
+static const uint ray_register_stack_depth = 8u;
+static const uint ray_wide_stack_depth = 8u;
 
 StructuredBuffer<uint4> world_ray_geometry;
 StructuredBuffer<uint4> world_ray_meshes;
@@ -33,7 +34,8 @@ RayPage ray_page()
     uint4 geometry = world_ray_geometry[0];
     uint4 meshes = world_ray_meshes[0];
     uint4 wide = world_ray_meshes[1];
-    return {geometry.x, geometry.y, geometry.z, geometry.w, 0u, meshes.y, meshes.z, meshes.w, 0u, wide.x, wide.y};
+    return {geometry.x, geometry.y, geometry.z, geometry.w, 0u, meshes.y, meshes.z, meshes.w, 0u,
+            wide.x, wide.y};
 }
 
 struct RayNode
@@ -102,88 +104,48 @@ struct RayHit
     uint surface_id;
 };
 
+struct RayInstanceFilter
+{
+    bool enabled;
+    bool test_triangles;
+};
+
 interface RayHitPolicy
 {
+    RayInstanceFilter filter_instance(uint surface_id, uint instance_index);
     bool accepts(RayPage page, TraceRay ray, RayHit candidate);
 }
 
-struct RayCursor
+struct OpaqueRayHitPolicy : RayHitPolicy
 {
-    // Short stack backed by a 64-level Laine restart trail so deep or pathological
-    // BVH2 trees neither index out-of-bounds nor drop hit sibling subtrees.
-    uint2 pending[ray_cursor_stack_depth];
-    uint3 pending_levels;
-    uint count;
-    uint2 current;
-    uint root;
-    float root_entry;
-    uint level;
-    uint2 trail;
-    bool overflowed;
+    RayInstanceFilter filter_instance(uint surface_id, uint instance_index)
+    {
+        return {true, false};
+    }
+
+    bool accepts(RayPage page, TraceRay ray, RayHit candidate)
+    {
+        return true;
+    }
 };
 
-bool ray_trail_get(uint2 trail, uint lvl)
+struct RayCursor
 {
-    if (lvl >= 64u)
-        return true;
-    return lvl < 32u ? (((trail.x >> lvl) & 1u) != 0u) : (((trail.y >> (lvl - 32u)) & 1u) != 0u);
-}
-
-void ray_trail_set(inout uint2 trail, uint lvl, bool value)
-{
-    if (lvl >= 64u)
-        return;
-    if (lvl < 32u)
-    {
-        uint mask = 1u << lvl;
-        trail.x = value ? (trail.x | mask) : (trail.x & ~mask);
-    }
-    else
-    {
-        uint mask = 1u << (lvl - 32u);
-        trail.y = value ? (trail.y | mask) : (trail.y & ~mask);
-    }
-}
-
-void ray_trail_clear_from(inout uint2 trail, uint from_lvl)
-{
-    if (from_lvl == 0u)
-    {
-        trail = uint2(0u, 0u);
-    }
-    else if (from_lvl < 32u)
-    {
-        trail.x &= (1u << from_lvl) - 1u;
-        trail.y = 0u;
-    }
-    else if (from_lvl == 32u)
-    {
-        trail.y = 0u;
-    }
-    else if (from_lvl < 64u)
-    {
-        trail.y &= (1u << (from_lvl - 32u)) - 1u;
-    }
-}
-
-void ray_pack_pending_level(inout uint3 levels, uint slot, uint lvl)
-{
-    uint shift = (slot & 3u) * 8u;
-    uint mask = ~(0xffu << shift);
-    uint bits = (lvl & 0xffu) << shift;
-    if (slot < 4u)
-        levels.x = (levels.x & mask) | bits;
-    else if (slot < 8u)
-        levels.y = (levels.y & mask) | bits;
-    else
-        levels.z = (levels.z & mask) | bits;
-}
-
-uint ray_unpack_pending_level(uint3 levels, uint slot)
-{
-    uint word = slot < 4u ? levels.x : (slot < 8u ? levels.y : levels.z);
-    return (word >> ((slot & 3u) * 8u)) & 0xffu;
-}
+    // 8-slot shift-register stack (zero local-memory arrays) plus a 32-bit
+    // physical child trail and evicted-ancestor mask for trees up to depth 32.
+    uint4 s_idx0;
+    uint4 s_idx1;
+    uint4 s_meta0;
+    uint4 s_meta1;
+    uint count;
+    uint root;
+    uint level;
+    uint child_trail;
+    uint evicted_mask;
+    uint2 current_links;
+    float current_entry;
+    bool has_current;
+};
 
 // Precompute each axis once in the instance's coordinate system. Keep exactly
 // parallel axes explicit so rays in a slab face work the same on WGSL and SPIR-V.
@@ -222,104 +184,170 @@ bool ray_box_entry(RayBoundsQuery ray, RayNode node, float maximum, out float en
 
 void ray_begin(uint nodes, out RayCursor cursor, RayBoundsQuery ray, uint root, float maximum)
 {
-    cursor.pending_levels = uint3(0u, 0u, 0u);
+    cursor.s_idx0 = uint4(0u);
+    cursor.s_idx1 = uint4(0u);
+    cursor.s_meta0 = uint4(0u);
+    cursor.s_meta1 = uint4(0u);
     cursor.count = 0u;
     cursor.root = root;
     cursor.level = 0u;
-    cursor.trail = uint2(0u, 0u);
-    cursor.overflowed = false;
-    float entry = ray.minimum;
-    cursor.root_entry = entry;
-    cursor.current = uint2(ray_invalid_index, asuint(entry));
-    if (root != ray_invalid_index && ray_box_entry(ray, ray_node(nodes, root), maximum, entry))
+    cursor.child_trail = 0u;
+    cursor.evicted_mask = 0u;
+    cursor.current_links = uint2(0u, 0u);
+    cursor.current_entry = ray.minimum;
+    cursor.has_current = false;
+    if (root != ray_invalid_index)
     {
-        cursor.root_entry = entry;
-        cursor.current = uint2(root, asuint(entry));
+        RayNode root_node = ray_node(nodes, root);
+        float entry;
+        if (ray_box_entry(ray, root_node, maximum, entry))
+        {
+            cursor.current_links = uint2(root_node.first, root_node.second);
+            cursor.current_entry = entry;
+            cursor.has_current = true;
+        }
     }
 }
 
-uint2 ray_continue(inout RayCursor cursor)
+void ray_continue(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, float maximum)
 {
-    if (cursor.count > 0u)
+    while (cursor.count > 0u)
     {
+        uint next_index = cursor.s_idx0.x;
+        uint meta = cursor.s_meta0.x;
+        cursor.s_idx0 = uint4(cursor.s_idx0.yzw, cursor.s_idx1.x);
+        cursor.s_idx1 = uint4(cursor.s_idx1.yzw, 0u);
+        cursor.s_meta0 = uint4(cursor.s_meta0.yzw, cursor.s_meta1.x);
+        cursor.s_meta1 = uint4(cursor.s_meta1.yzw, 0u);
         cursor.count -= 1u;
-        uint split_lvl = ray_unpack_pending_level(cursor.pending_levels, cursor.count);
-        ray_trail_set(cursor.trail, split_lvl, true);
-        ray_trail_clear_from(cursor.trail, split_lvl + 1u);
-        cursor.level = split_lvl + 1u;
-        return cursor.pending[cursor.count];
-    }
-    if (cursor.overflowed)
-    {
-        uint max_lvl = min(cursor.level, 64u);
-        for (uint rem = max_lvl; rem > 0u; --rem)
+
+        uint far_entry_bits = meta & 0xffffffc0u;
+        if (maximum < ray.minimum || (far_entry_bits != 0u && asfloat(far_entry_bits) > maximum))
+            continue;
+
+        uint d = (meta >> 1u) & 31u;
+        uint far_side = meta & 1u;
+        if (d < 32u)
+            cursor.child_trail = (cursor.child_trail & ~(1u << d)) | (far_side << d);
+        cursor.level = d + 1u;
+        cursor.current_entry = max(ray.minimum, asfloat(far_entry_bits));
+        if ((next_index & ray_leaf_bit) != 0u)
         {
-            uint split_lvl = rem - 1u;
-            if (!ray_trail_get(cursor.trail, split_lvl))
-            {
-                ray_trail_set(cursor.trail, split_lvl, true);
-                ray_trail_clear_from(cursor.trail, split_lvl + 1u);
-                cursor.level = 0u;
-                return uint2(cursor.root, asuint(cursor.root_entry));
-            }
+            cursor.current_links = uint2(next_index & ~ray_leaf_bit, 1u | ray_leaf_bit);
+            cursor.has_current = true;
+            return;
         }
-        cursor.overflowed = false;
+        uint offset = nodes + 2u * next_index;
+        cursor.current_links = uint2(world_ray_geometry[offset].w, world_ray_geometry[offset + 1u].w);
+        cursor.has_current = true;
+        return;
     }
-    return uint2(ray_invalid_index, 0u);
+
+    while (cursor.evicted_mask != 0u)
+    {
+        uint split_d = firstbithigh(cursor.evicted_mask);
+        cursor.evicted_mask &= ~(1u << split_d);
+        uint cur = cursor.root;
+        for (uint k = 0u; k < split_d; ++k)
+        {
+            uint side = (cursor.child_trail >> k) & 1u;
+            cur = world_ray_geometry[nodes + 2u * cur + side].w;
+        }
+        uint far_side = 1u - ((cursor.child_trail >> split_d) & 1u);
+        uint far_index = world_ray_geometry[nodes + 2u * cur + far_side].w;
+        RayNode next_node = ray_node(nodes, far_index);
+        float entry;
+        if (ray_box_entry(ray, next_node, maximum, entry))
+        {
+            cursor.child_trail = (cursor.child_trail & ~(1u << split_d)) | (far_side << split_d);
+            cursor.level = split_d + 1u;
+            cursor.current_links = uint2(next_node.first, next_node.second);
+            cursor.current_entry = entry;
+            cursor.has_current = true;
+            return;
+        }
+    }
+
+    cursor.has_current = false;
 }
 
 uint2 ray_next_leaf(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, float maximum)
 {
-    while (cursor.current.x != ray_invalid_index)
+    if (!cursor.has_current)
+        ray_continue(nodes, cursor, ray, maximum);
+
+    for (uint iter = 0u; iter < 4096u && cursor.has_current; ++iter)
     {
-        if (asfloat(cursor.current.y) <= maximum)
+        if (cursor.current_entry <= maximum)
         {
-            RayNode node = ray_node(nodes, cursor.current.x);
-            if ((node.second & ray_leaf_bit) != 0u)
+            uint2 links = cursor.current_links;
+            if ((links.y & ray_leaf_bit) != 0u)
             {
-                cursor.current = ray_continue(cursor);
-                return uint2(node.first, node.second & ~ray_leaf_bit);
+                // The caller can find a nearer hit in this leaf or finish a
+                // visibility query. Advance only when it requests another leaf.
+                cursor.has_current = false;
+                return uint2(links.x, links.y & ~ray_leaf_bit);
             }
 
+            RayNode left_node = ray_node(nodes, links.x);
+            RayNode right_node = ray_node(nodes, links.y);
             float left_entry, right_entry;
-            bool left = ray_box_entry(ray, ray_node(nodes, node.first), maximum, left_entry);
-            bool right = ray_box_entry(ray, ray_node(nodes, node.second), maximum, right_entry);
-            uint2 left_record = uint2(node.first, asuint(left_entry));
-            uint2 right_record = uint2(node.second, asuint(right_entry));
+            bool left = ray_box_entry(ray, left_node, maximum, left_entry);
+            bool right = ray_box_entry(ray, right_node, maximum, right_entry);
+            uint2 left_links = uint2(left_node.first, left_node.second);
+            uint2 right_links = uint2(right_node.first, right_node.second);
             if (left && right)
             {
                 bool left_first = left_entry <= right_entry;
-                uint2 near_record = left_first ? left_record : right_record;
-                uint2 far_record = left_first ? right_record : left_record;
-                if (ray_trail_get(cursor.trail, cursor.level))
+                uint near_side = left_first ? 0u : 1u;
+                uint far_side = 1u - near_side;
+                uint2 near_links = left_first ? left_links : right_links;
+                uint2 far_links = left_first ? right_links : left_links;
+                float near_entry = left_first ? left_entry : right_entry;
+                float far_entry = left_first ? right_entry : left_entry;
+                uint far_index = left_first ? links.y : links.x;
+                uint pushed_index = (far_links.y == (1u | ray_leaf_bit) && (far_links.x & ray_leaf_bit) == 0u)
+                                        ? (far_links.x | ray_leaf_bit)
+                                        : far_index;
+                if (cursor.level < 32u)
                 {
-                    cursor.current = far_record;
-                    cursor.level += 1u;
-                    continue;
+                    cursor.child_trail = (cursor.child_trail & ~(1u << cursor.level)) | (near_side << cursor.level);
+                    if (cursor.count == ray_register_stack_depth)
+                    {
+                        uint evicted_d = (cursor.s_meta1.w >> 1u) & 31u;
+                        if (evicted_d < 32u)
+                            cursor.evicted_mask |= (1u << evicted_d);
+                    }
+                    else
+                    {
+                        cursor.count += 1u;
+                    }
+                    uint far_entry_bits = far_entry > 0.0f ? (asuint(far_entry) & 0xffffffc0u) : 0u;
+                    uint meta = far_entry_bits | ((cursor.level & 31u) << 1u) | far_side;
+                    cursor.s_idx1 = uint4(cursor.s_idx0.w, cursor.s_idx1.xyz);
+                    cursor.s_idx0 = uint4(pushed_index, cursor.s_idx0.xyz);
+                    cursor.s_meta1 = uint4(cursor.s_meta0.w, cursor.s_meta1.xyz);
+                    cursor.s_meta0 = uint4(meta, cursor.s_meta0.xyz);
                 }
-                if (cursor.count < ray_cursor_stack_depth)
-                {
-                    ray_pack_pending_level(cursor.pending_levels, cursor.count, cursor.level);
-                    cursor.pending[cursor.count++] = far_record;
-                }
-                else
-                {
-                    cursor.overflowed = true;
-                }
-                cursor.current = near_record;
                 cursor.level += 1u;
+                cursor.current_links = near_links;
+                cursor.current_entry = near_entry;
                 continue;
             }
             if (left || right)
             {
-                ray_trail_set(cursor.trail, cursor.level, true);
-                cursor.current = left ? left_record : right_record;
+                uint only_side = left ? 0u : 1u;
+                if (cursor.level < 32u)
+                    cursor.child_trail = (cursor.child_trail & ~(1u << cursor.level)) | (only_side << cursor.level);
                 cursor.level += 1u;
+                cursor.current_links = left ? left_links : right_links;
+                cursor.current_entry = left ? left_entry : right_entry;
                 continue;
             }
         }
-        cursor.current = ray_continue(cursor);
+        ray_continue(nodes, cursor, ray, maximum);
     }
+    cursor.has_current = false;
     return uint2(0u);
 }
 
@@ -400,32 +428,41 @@ bool ray_intersect_corners(TraceRay ray, RayProjection projection, float3 vertex
     float2 a = ray_project_point(local_a, projection);
     float2 b = ray_project_point(vertex_b - ray.origin, projection);
     float2 c = ray_project_point(vertex_c - ray.origin, projection);
-    float3 edge = float3(ray_edge(b, c), ray_edge(c, a), ray_edge(a, b));
-    float det = edge.x + edge.y + edge.z;
+    float edge_bc = ray_edge(b, c);
+    float edge_ca = ray_edge(c, a);
     distance = maximum;
     weights = float2(0.0f);
+    if ((edge_bc < 0.0f && edge_ca > 0.0f) || (edge_bc > 0.0f && edge_ca < 0.0f))
+        return false;
+    float edge_ab = ray_edge(a, b);
+    float3 edge = float3(edge_bc, edge_ca, edge_ab);
+    float det = edge_bc + edge_ca + edge_ab;
     if ((any(edge < 0.0f) && any(edge > 0.0f)) || det == 0.0f)
         return false;
-    weights = edge.yz / det;
 
     // The coverage test remains watertight. Compute t from the original plane,
     // avoiding cancellation of large sheared vertex depths on long triangles.
     float3 e1 = vertex_b - vertex_a;
     float3 e2 = vertex_c - vertex_a;
     float3 plane = cross(e1, e2);
-    float3 plane_error = ray_gamma(5.0f) * (abs(e1.yzx * e2.zxy) + abs(e1.zxy * e2.yzx));
     float numerator = dot(plane, local_a);
     float denominator = dot(plane, ray.direction);
+    distance = numerator / denominator;
+    // A rounded quotient can put an endpoint on the preceding float. Test the
+    // original ray interval in the plane equation as well, before accepting it.
+    if (!(distance > 0.0f && distance >= ray.minimum && distance <= maximum &&
+          abs(numerator) <= abs(denominator) * ray.maximum))
+        return false;
+
+    float3 plane_error = ray_gamma(5.0f) * (abs(e1.yzx * e2.zxy) + abs(e1.zxy * e2.yzx));
     float numerator_error = ray_gamma(5.0f) * dot(abs(plane), abs(local_a)) +
                               (1.0f + ray_gamma(3.0f)) * dot(plane_error, abs(local_a));
     float denominator_error = ray_gamma(4.0f) * dot(abs(plane), abs(ray.direction)) +
                                 (1.0f + ray_gamma(3.0f)) * dot(plane_error, abs(ray.direction));
-    distance = numerator / denominator;
-    // A rounded quotient can put an endpoint on the preceding float. Test the
-    // original ray interval in the plane equation as well, before accepting it.
-    return distance > 0.0f && distance >= ray.minimum && distance <= maximum &&
-           abs(numerator) <= abs(denominator) * ray.maximum &&
-           abs(numerator) > numerator_error && abs(denominator) > denominator_error;
+    if (!(abs(numerator) > numerator_error && abs(denominator) > denominator_error))
+        return false;
+    weights = edge.yz / det;
+    return true;
 }
 
 TraceRay ray_to_object(TraceRay ray, RayInstanceTransform inverse)
@@ -447,9 +484,9 @@ RayPage ray_deformed_page(RayPage page, uint tagged_root)
     return page;
 }
 
-[noinline] void trace_deformed_instance<Policy : RayHitPolicy>(
+void trace_deformed_instance<Policy : RayHitPolicy>(
     RayPage page, TraceRay world_ray, TraceRay local_ray, uint instance_index, RayInstance instance,
-    bool stop_on_first_hit, Policy policy, inout RayHit hit)
+    bool stop_on_first_hit, Policy policy, RayInstanceFilter filter, inout RayHit hit)
 {
     page = ray_deformed_page(page, instance.root);
     RayProjection projection = ray_projection(local_ray.direction);
@@ -473,7 +510,7 @@ RayPage ray_deformed_page(RayPage page, uint tagged_root)
             if (distance < hit.distance || earlier)
             {
                 RayHit candidate = {distance, weights, instance_index, primitive, face.w, instance.surface_id};
-                if (!policy.accepts(page, world_ray, candidate))
+                if (filter.test_triangles && !policy.accepts(page, world_ray, candidate))
                     continue;
                 hit = candidate;
                 if (stop_on_first_hit)
@@ -485,8 +522,12 @@ RayPage ray_deformed_page(RayPage page, uint tagged_root)
 
 // Hit bits of one compressed node: inner children in bits 24-31, permuted by the
 // ray octant so the highest bit is the nearest child; leaf triangles in 0-23.
+// Outputs conservative lower-bound entry distances for all hit inner children
+// (first_inner_entry) and for all remaining siblings after popping the highest
+// inner bit (second_inner_entry).
 uint ray_wide_hits<let DecodeBounds : bool>(uint4 w0, uint4 w1, uint4 w2, uint4 w3, uint4 w4,
-                                           RayBoundsQuery ray, uint octant_inverse, float maximum)
+                                           RayBoundsQuery ray, uint octant_inverse, float maximum,
+                                           out float first_inner_entry, out float second_inner_entry)
 {
     float3 base = asfloat(w0.xyz);
     float3 scale = asfloat(((w0.www >> uint3(0u, 8u, 16u)) & 255u) << 23u);
@@ -495,6 +536,8 @@ uint ray_wide_hits<let DecodeBounds : bool>(uint4 w0, uint4 w1, uint4 w2, uint4 
     float3 offset = (base - ray.origin) * ray.inverse_direction;
     bool3 negative = ray.inverse_direction < 0.0f;
     uint hits = 0u;
+    uint4 part_mask[2];
+    float4 part_entry[2];
     [unroll] for (uint part = 0u; part < 2u; ++part)
     {
         bool first = part == 0u;
@@ -504,69 +547,86 @@ uint ray_wide_hits<let DecodeBounds : bool>(uint4 w0, uint4 w1, uint4 w2, uint4 
         uint child_bits = (meta >> 5u) & 0x07070707u;
         uint3 lower = first ? uint3(w2.x, w2.z, w3.x) : uint3(w2.y, w2.w, w3.y);
         uint3 upper = first ? uint3(w3.z, w4.x, w4.z) : uint3(w3.w, w4.y, w4.w);
-        uint3 near_bytes = select(negative, upper, lower);
-        uint3 far_bytes = select(negative, lower, upper);
-        [unroll] for (uint j = 0u; j < 4u; ++j)
+        if (DecodeBounds)
         {
-            uint shift = 8u * j;
-            bool intersects;
-            if (DecodeBounds)
+            uint4 dm = uint4(0u);
+            float4 de = float4(1.0e38f);
+            [unroll] for (uint j = 0u; j < 4u; ++j)
             {
                 // Decode the same outward-quantized bounds as the CPU encoder.
+                uint shift = 8u * j;
                 float3 minimum = base + float3((lower >> shift) & 255u) * scale;
                 float3 far_corner = base + float3((upper >> shift) & 255u) * scale;
                 RayNode child = {minimum, 0u, far_corner, 0u};
                 float entry;
-                intersects = ray_box_entry(ray, child, maximum, entry);
+                if (ray_box_entry(ray, child, maximum, entry))
+                {
+                    uint m = ((child_bits >> shift) & 7u) << ((bit_index >> shift) & 31u);
+                    hits |= m;
+                    dm[j] = m;
+                    de[j] = entry;
+                }
             }
-            else
-            {
-                float3 near_t = float3((near_bytes >> shift) & 255u) * step + offset;
-                float3 far_t = float3((far_bytes >> shift) & 255u) * step + offset;
-                float entry = max(max(near_t.x, near_t.y), max(near_t.z, ray.minimum)) * 0.9999996f;
-                float exit = min(min(far_t.x, far_t.y), min(far_t.z, maximum)) * 1.0000004f;
-                intersects = entry <= exit;
-            }
-            if (intersects)
-                hits |= ((child_bits >> shift) & 7u) << ((bit_index >> shift) & 31u);
+            part_mask[part] = dm;
+            part_entry[part] = de;
+        }
+        else
+        {
+            // Each axis holds four child bounds packed into one word. Reduce
+            // all four slab tests before expanding the traversal mask.
+            uint3 near_bytes = select(negative, upper, lower);
+            uint3 far_bytes = select(negative, lower, upper);
+            const uint4 shift = uint4(0u, 8u, 16u, 24u);
+            float4 near_x = float4((near_bytes.x >> shift) & 255u) * step.x + offset.x;
+            float4 near_y = float4((near_bytes.y >> shift) & 255u) * step.y + offset.y;
+            float4 near_z = float4((near_bytes.z >> shift) & 255u) * step.z + offset.z;
+            float4 far_x = float4((far_bytes.x >> shift) & 255u) * step.x + offset.x;
+            float4 far_y = float4((far_bytes.y >> shift) & 255u) * step.y + offset.y;
+            float4 far_z = float4((far_bytes.z >> shift) & 255u) * step.z + offset.z;
+            float4 entry = max(max(near_x, near_y), max(near_z, ray.minimum)) * 0.9999996f;
+            float4 exit = min(min(far_x, far_y), min(far_z, maximum)) * 1.0000004f;
+            uint4 mask = ((child_bits >> shift) & 7u) << ((bit_index >> shift) & 31u);
+            mask = select(entry <= exit, mask, uint4(0u));
+            hits |= mask.x | mask.y | mask.z | mask.w;
+            part_mask[part] = mask;
+            part_entry[part] = entry;
         }
     }
+    uint inner_hits = hits & 0xff000000u;
+    uint first_bit = inner_hits != 0u ? (1u << firstbithigh(inner_hits)) : 0u;
+    float4 e0 = select((part_mask[0] & 0xff000000u) != uint4(0u), part_entry[0], float4(1.0e38f));
+    float4 e1 = select((part_mask[1] & 0xff000000u) != uint4(0u), part_entry[1], float4(1.0e38f));
+    float4 m_all = min(e0, e1);
+    first_inner_entry = min(min(m_all.x, m_all.y), min(m_all.z, m_all.w));
+
+    float4 s0 = select(((part_mask[0] & 0xff000000u) & ~uint4(first_bit)) != uint4(0u), part_entry[0], float4(1.0e38f));
+    float4 s1 = select(((part_mask[1] & 0xff000000u) & ~uint4(first_bit)) != uint4(0u), part_entry[1], float4(1.0e38f));
+    float4 m_rem = min(s0, s1);
+    second_inner_entry = min(min(m_rem.x, m_rem.y), min(m_rem.z, m_rem.w));
     return hits;
 }
 
-void ray_wide_trail_set(inout uint4 trail0, inout uint4 trail1, uint d, uint choice)
+void ray_wide_trail_set(inout uint4 trail, uint d, uint choice)
 {
     uint word = d >> 3u;
     uint shift = (d & 7u) << 2u;
     uint clear_mask = ~(0xfu << shift);
     uint set_bits = (choice & 0xfu) << shift;
-    if (word < 4u)
-    {
-        bool4 sel = bool4(word == 0u, word == 1u, word == 2u, word == 3u);
-        trail0 = select(sel, (trail0 & clear_mask) | set_bits, trail0);
-    }
-    else
-    {
-        bool4 sel = bool4(word == 4u, word == 5u, word == 6u, word == 7u);
-        trail1 = select(sel, (trail1 & clear_mask) | set_bits, trail1);
-    }
+    bool4 sel = bool4(word == 0u, word == 1u, word == 2u, word == 3u);
+    trail = select(sel, (trail & clear_mask) | set_bits, trail);
 }
 
-uint ray_wide_trail_get(uint4 trail0, uint4 trail1, uint d)
+uint ray_wide_trail_get(uint4 trail, uint d)
 {
     uint word = d >> 3u;
-    uint lane;
-    if (word < 4u)
-        lane = word < 2u ? (word == 0u ? trail0.x : trail0.y) : (word == 2u ? trail0.z : trail0.w);
-    else
-        lane = word < 6u ? (word == 4u ? trail1.x : trail1.y) : (word == 6u ? trail1.z : trail1.w);
+    uint lane = word < 2u ? (word == 0u ? trail.x : trail.y) : (word == 2u ? trail.z : trail.w);
     return (lane >> ((d & 7u) << 2u)) & 7u;
 }
 
 bool trace_wide_leaf_triangles<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, TraceRay local_ray,
                                                       RayProjection projection, uint instance_index,
                                                       RayInstance instance, uint2 triangles, bool stop_on_first_hit,
-                                                      Policy policy, inout RayHit hit)
+                                                      Policy policy, RayInstanceFilter filter, inout RayHit hit)
 {
     while (triangles.y != 0u)
     {
@@ -586,7 +646,7 @@ bool trace_wide_leaf_triangles<Policy : RayHitPolicy>(RayPage page, TraceRay wor
         if (distance < hit.distance || earlier)
         {
             RayHit candidate = {distance, weights, instance_index, a.w, b.w, instance.surface_id};
-            if (!policy.accepts(page, world_ray, candidate))
+            if (filter.test_triangles && !policy.accepts(page, world_ray, candidate))
                 continue;
             hit = candidate;
             if (stop_on_first_hit)
@@ -598,7 +658,7 @@ bool trace_wide_leaf_triangles<Policy : RayHitPolicy>(RayPage page, TraceRay wor
 
 void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, TraceRay local_ray, uint instance_index,
                                                 RayInstance instance, bool stop_on_first_hit,
-                                                Policy policy, inout RayHit hit)
+                                                Policy policy, RayInstanceFilter filter, inout RayHit hit)
 {
     float3 direction = local_ray.direction;
     RayBoundsQuery bounds = ray_bounds_query(local_ray);
@@ -615,10 +675,14 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
     uint4 rw3 = world_ray_meshes[root_node + 3u];
     uint4 rw4 = world_ray_meshes[root_node + 4u];
     uint root_hits;
+    float root_first_entry;
+    float root_second_entry;
     [branch] if (decode_bounds)
-        root_hits = ray_wide_hits<true>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance);
+        root_hits = ray_wide_hits<true>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance, root_first_entry,
+                                        root_second_entry);
     else
-        root_hits = ray_wide_hits<false>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance);
+        root_hits = ray_wide_hits<false>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance, root_first_entry,
+                                         root_second_entry);
     if (root_hits == 0u)
         return;
 
@@ -626,81 +690,92 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
     uint root_leaves = root_hits & 0x00ffffffu;
     if (root_leaves != 0u &&
         trace_wide_leaf_triangles(page, world_ray, local_ray, projection, instance_index, instance,
-                                  uint2(rw1.y, root_leaves), stop_on_first_hit, policy, hit))
+                                  uint2(rw1.y, root_leaves), stop_on_first_hit, policy, filter, hit))
         return;
 
     uint root_inner = root_hits & 0xff000000u;
-    if (root_inner == 0u)
+    if (root_inner == 0u || root_first_entry > hit.distance * 1.0000004f)
         return;
 
-    // Retain up to ray_wide_stack_depth levels on the register stack and spill deeper
-    // levels (up to 64 wide levels) into two register uint4 octary trails + 64-bit spilled_mask.
-    uint2 stack[ray_wide_stack_depth];
+    // Retain the 8 deepest active levels in uint4 shift registers (zero local-memory
+    // arrays), packing 6-bit tree depth into group.x[26..31] and conservative bfloat16
+    // lower-bound entry distance for remaining siblings into group.y[8..23].
+    uint4 sx0 = uint4(0u);
+    uint4 sx1 = uint4(0u);
+    uint4 sy0 = uint4(0u);
+    uint4 sy1 = uint4(0u);
     uint count = 0u;
-    uint4 trail0 = uint4(0u);
-    uint4 trail1 = uint4(0u);
-    uint2 spilled_mask = uint2(0u, 0u);
-    uint2 group = uint2(rw1.x, root_inner | (rw0.w >> 24u));
-    for (;;)
+    uint4 trail = uint4(0u);
+    uint spilled_mask = 0u;
+    uint root_top16 = root_second_entry > 0.0f ? ((asuint(root_second_entry) >> 16u) & 0xffffu) : 0u;
+    uint2 group = uint2(rw1.x & 0x03ffffffu, root_inner | (root_top16 << 8u) | (rw0.w >> 24u));
+    for (uint iter = 0u; iter < 4096u; ++iter)
     {
-        uint2 triangles = uint2(0u);
+        uint d = group.x >> 26u;
+        uint bit = firstbithigh(group.y);
+        group.y &= ~(1u << bit);
+        uint slot = (bit - 24u) ^ (7u - octant);
+        uint child = (group.x & 0x03ffffffu) + countbits(group.y & ((1u << slot) - 1u));
+        if (d < 32u)
+            ray_wide_trail_set(trail, d, bit - 24u);
         if ((group.y & 0xff000000u) != 0u)
         {
-            uint d = (group.y >> 8u) & 0xffu;
-            uint bit = firstbithigh(group.y);
-            group.y &= ~(1u << bit);
-            uint slot = (bit - 24u) ^ (7u - octant);
-            uint child = group.x + countbits(group.y & ((1u << slot) - 1u));
-            if (d < 64u)
-                ray_wide_trail_set(trail0, trail1, d, bit - 24u);
-            if ((group.y & 0xff000000u) != 0u)
+            if (count == ray_wide_stack_depth)
             {
-                if (count < ray_wide_stack_depth)
-                    stack[count++] = group;
-                else if (d < 32u)
-                    spilled_mask.x |= (1u << d);
-                else if (d < 64u)
-                    spilled_mask.y |= (1u << (d - 32u));
+                uint bd = sx1.w >> 26u;
+                if (bd < 32u)
+                    spilled_mask |= (1u << bd);
             }
-            uint node = page.wide_nodes + 5u * child;
-            uint4 w0 = world_ray_meshes[node];
-            uint4 w1 = world_ray_meshes[node + 1u];
-            uint4 w2 = world_ray_meshes[node + 2u];
-            uint4 w3 = world_ray_meshes[node + 3u];
-            uint4 w4 = world_ray_meshes[node + 4u];
-            uint hits;
-            [branch] if (decode_bounds)
-                hits = ray_wide_hits<true>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
             else
-                hits = ray_wide_hits<false>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
-            uint next_d = d + 1u;
-            group = (next_d < 64u) ? uint2(w1.x, (hits & 0xff000000u) | (w0.w >> 24u) | (next_d << 8u))
-                                   : uint2(0u, 0u);
-            triangles = uint2(w1.y, hits & 0x00ffffffu);
+            {
+                count += 1u;
+            }
+            sx1 = uint4(sx0.w, sx1.xyz);
+            sx0 = uint4(group.x, sx0.xyz);
+            sy1 = uint4(sy0.w, sy1.xyz);
+            sy0 = uint4(group.y, sy0.xyz);
         }
-        if (triangles.y != 0u &&
+        uint node = page.wide_nodes + 5u * child;
+        uint4 w0 = world_ray_meshes[node];
+        uint4 w1 = world_ray_meshes[node + 1u];
+        uint4 w2 = world_ray_meshes[node + 2u];
+        uint4 w3 = world_ray_meshes[node + 3u];
+        uint4 w4 = world_ray_meshes[node + 4u];
+        uint hits;
+        float first_entry;
+        float second_entry;
+        [branch] if (decode_bounds)
+            hits = ray_wide_hits<true>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance, first_entry,
+                                       second_entry);
+        else
+            hits = ray_wide_hits<false>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance, first_entry,
+                                        second_entry);
+        uint leaves = hits & 0x00ffffffu;
+        if (leaves != 0u &&
             trace_wide_leaf_triangles(page, world_ray, local_ray, projection, instance_index, instance,
-                                      triangles, stop_on_first_hit, policy, hit))
+                                      uint2(w1.y, leaves), stop_on_first_hit, policy, filter, hit))
             return;
-        if ((group.y & 0xff000000u) == 0u)
+        uint inner_hits = hits & 0xff000000u;
+        uint next_d = d + 1u;
+        uint entry_top16 = second_entry > 0.0f ? ((asuint(second_entry) >> 16u) & 0xffffu) : 0u;
+        group = (next_d < 32u && inner_hits != 0u && first_entry <= hit.distance * 1.0000004f)
+                    ? uint2((w1.x & 0x03ffffffu) | (next_d << 26u), inner_hits | (entry_top16 << 8u) | (w0.w >> 24u))
+                    : uint2(0u, 0u);
+        while ((group.y & 0xff000000u) == 0u)
         {
-            bool has_spill = (spilled_mask.x | spilled_mask.y) != 0u;
-            uint spilled_d = (spilled_mask.y != 0u) ? (32u + firstbithigh(spilled_mask.y))
-                                                    : (has_spill ? firstbithigh(spilled_mask.x) : 0u);
-            uint stack_d = (count > 0u) ? ((stack[count - 1u].y >> 8u) & 0xffu) : 0u;
+            bool has_spill = spilled_mask != 0u;
+            uint spilled_d = has_spill ? firstbithigh(spilled_mask) : 0u;
+            uint stack_d = (count > 0u) ? (sx0.x >> 26u) : 0u;
             if (has_spill && (count == 0u || spilled_d > stack_d))
             {
-                if (spilled_d < 32u)
-                    spilled_mask.x &= ~(1u << spilled_d);
-                else
-                    spilled_mask.y &= ~(1u << (spilled_d - 32u));
+                spilled_mask &= ~(1u << spilled_d);
                 uint cur = wide_root;
                 for (uint k = 0u; k < spilled_d; ++k)
                 {
                     uint k_node = page.wide_nodes + 5u * cur;
                     uint4 kw0 = world_ray_meshes[k_node];
                     uint4 kw1 = world_ray_meshes[k_node + 1u];
-                    uint k_b = ray_wide_trail_get(trail0, trail1, k);
+                    uint k_b = ray_wide_trail_get(trail, k);
                     uint k_slot = k_b ^ (7u - octant);
                     cur = kw1.x + countbits((kw0.w >> 24u) & ((1u << k_slot) - 1u));
                 }
@@ -711,23 +786,39 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
                 uint4 sw3 = world_ray_meshes[s_node + 3u];
                 uint4 sw4 = world_ray_meshes[s_node + 4u];
                 uint s_hits;
+                float s_first_entry;
+                float s_second_entry;
                 [branch] if (decode_bounds)
-                    s_hits = ray_wide_hits<true>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
+                    s_hits = ray_wide_hits<true>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance,
+                                                 s_first_entry, s_second_entry);
                 else
-                    s_hits = ray_wide_hits<false>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
-                uint last_b = ray_wide_trail_get(trail0, trail1, spilled_d);
+                    s_hits = ray_wide_hits<false>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance,
+                                                  s_first_entry, s_second_entry);
+                uint last_b = ray_wide_trail_get(trail, spilled_d);
                 uint rem_mask = (last_b == 0u) ? 0u : (((1u << last_b) - 1u) << 24u);
-                group = uint2(sw1.x, (s_hits & rem_mask) | (sw0.w >> 24u) | (spilled_d << 8u));
+                uint rem_hits = s_hits & rem_mask;
+                uint s_top16 = s_first_entry > 0.0f ? ((asuint(s_first_entry) >> 16u) & 0xffffu) : 0u;
+                if (rem_hits != 0u && s_first_entry <= hit.distance * 1.0000004f)
+                    group = uint2((sw1.x & 0x03ffffffu) | (spilled_d << 26u), rem_hits | (s_top16 << 8u) | (sw0.w >> 24u));
                 continue;
             }
             if (count == 0u)
                 return;
-            group = stack[--count];
+            uint cand_x = sx0.x;
+            uint cand_y = sy0.x;
+            sx0 = uint4(sx0.yzw, sx1.x);
+            sx1 = uint4(sx1.yzw, 0u);
+            sy0 = uint4(sy0.yzw, sy1.x);
+            sy1 = uint4(sy1.yzw, 0u);
+            count -= 1u;
+            if (asfloat((cand_y & 0x00ffff00u) << 8u) <= hit.distance * 1.0000004f)
+                group = uint2(cand_x, cand_y);
         }
     }
 }
 
-bool trace_world_instance<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint index, uint layer_mask,
+bool trace_world_instance<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, RayBoundsQuery world_bounds,
+                                                 uint instance_bounds, uint index, uint layer_mask,
                                                  bool stop_on_first_hit, Policy policy, inout RayHit hit)
 {
     uint offset = ray_instance_offset(page, index);
@@ -735,11 +826,25 @@ bool trace_world_instance<Policy : RayHitPolicy>(RayPage page, TraceRay world_ra
     if ((instance.layer_mask & layer_mask) == 0u)
         return false;
 
+    if (instance_bounds != 0u)
+    {
+        float entry;
+        if (!ray_box_entry(world_bounds, ray_node(instance_bounds, index), hit.distance, entry))
+            return false;
+    }
+
+    // Match the material and shadow mask once for this instance. Every
+    // triangle in its range carries the same surface ID.
+    RayInstanceFilter filter = policy.filter_instance(instance.surface_id, index);
+    if (!filter.enabled)
+        return false;
     TraceRay local_ray = ray_to_object(world_ray, ray_instance_transform(offset));
+    // Mixed material lanes follow the same traversal. Only accepted geometric
+    // candidates need coverage work, and opaque candidates bypass that work.
     if ((instance.root & ray_leaf_bit) != 0u)
-        trace_deformed_instance(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
+        trace_deformed_instance(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, filter, hit);
     else
-        trace_instance_wide(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
+        trace_instance_wide(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, filter, hit);
     return stop_on_first_hit && hit.triangle_index != ray_invalid_index;
 }
 
@@ -754,6 +859,10 @@ RayHit trace_ray<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint l
     hit.primitive = ray_invalid_index;
     hit.surface_id = ray_invalid_index;
 
+    if (page.root == ray_invalid_index)
+        return hit;
+
+    uint instance_bounds = world_ray_geometry[1u].z;
     RayBoundsQuery world_bounds = ray_bounds_query(world_ray);
     RayCursor world;
     ray_begin(page.top_nodes, world, world_bounds, page.root, hit.distance);
@@ -762,9 +871,11 @@ RayHit trace_ray<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint l
         uint2 leaf = ray_next_leaf(page.top_nodes, world, world_bounds, hit.distance);
         if (leaf.y == 0u)
             return hit;
+        uint leaf_instance_bounds = leaf.y > 1u ? instance_bounds : 0u;
         for (uint index = leaf.x; index < leaf.x + leaf.y; ++index)
         {
-            if (trace_world_instance(page, world_ray, index, layer_mask, stop_on_first_hit, policy, hit))
+            if (trace_world_instance(page, world_ray, world_bounds, leaf_instance_bounds, index, layer_mask,
+                                     stop_on_first_hit, policy, hit))
                 return hit;
         }
     }
@@ -780,14 +891,6 @@ bool trace_visibility<Policy : RayHitPolicy>(RayPage page, TraceRay ray, uint la
     return page.status == ray_page_ready &&
            trace_ray(page, ray, layer_mask, true, policy).triangle_index == ray_invalid_index;
 }
-
-struct OpaqueRayHitPolicy : RayHitPolicy
-{
-    bool accepts(RayPage page, TraceRay ray, RayHit candidate)
-    {
-        return true;
-    }
-};
 
 RayHit trace_closest(RayPage page, TraceRay ray, uint layer_mask)
 {
@@ -878,7 +981,7 @@ float3 ray_interpolate_direction(float3 a, float3 b, float3 c, float3 weights,
 }
 
 // Keep surface reconstruction shared by the two vertex stores and by cutout queries.
-[noinline] RaySurfaceHit ray_surface_at_hit_impl(RayPage page, TraceRay ray, RayHit hit, bool compute_error_bounds)
+RaySurfaceHit ray_surface_at_hit_impl(RayPage page, TraceRay ray, RayHit hit, bool compute_error_bounds)
 {
     uint offset = ray_instance_offset(page, hit.instance_index);
     RayInstance instance = ray_instance(offset);
@@ -978,6 +1081,48 @@ RaySurfaceHit ray_surface_at_hit_fast(RayPage page, TraceRay ray, RayHit hit)
     return ray_surface_at_hit_impl(page, ray, hit, false);
 }
 
+float4 ray_triangle_uv_at_hit_typed<let Dynamic : bool>(RayPage page, uint triangle_index, float2 barycentrics)
+{
+    uint3 vertices = world_ray_meshes[page.triangles + triangle_index].xyz;
+    uint3 local = vertices - page.vertex_base;
+    float4 uv_a = asfloat(ray_mesh_word<Dynamic>(page.attributes + 4u * local.x));
+    float4 uv_b = asfloat(ray_mesh_word<Dynamic>(page.attributes + 4u * local.y));
+    float4 uv_c = asfloat(ray_mesh_word<Dynamic>(page.attributes + 4u * local.z));
+    float w0 = 1.0f - barycentrics.x - barycentrics.y;
+    return uv_a * w0 + uv_b * barycentrics.x + uv_c * barycentrics.y;
+}
+
+float4 ray_triangle_uv_at_hit(RayPage page, RayHit hit)
+{
+    uint offset = ray_instance_offset(page, hit.instance_index);
+    uint root = world_ray_geometry[offset + 3u].x;
+    [branch] if ((root & ray_leaf_bit) != 0u)
+        return ray_triangle_uv_at_hit_typed<true>(ray_deformed_page(page, root), hit.triangle_index, hit.barycentrics);
+    return ray_triangle_uv_at_hit_typed<false>(page, hit.triangle_index, hit.barycentrics);
+}
+
+float3 ray_triangle_position_local_typed<let Dynamic : bool>(RayPage page, uint triangle_index, float2 barycentrics)
+{
+    uint3 vertices = world_ray_meshes[page.triangles + triangle_index].xyz;
+    uint3 local = vertices - page.vertex_base;
+    float3 a = asfloat(ray_mesh_word<Dynamic>(page.positions + local.x).xyz);
+    float3 b = asfloat(ray_mesh_word<Dynamic>(page.positions + local.y).xyz);
+    float3 c = asfloat(ray_mesh_word<Dynamic>(page.positions + local.z).xyz);
+    return a + barycentrics.x * (b - a) + barycentrics.y * (c - a);
+}
+
+float3 ray_triangle_position_ws_at_hit(RayPage page, RayHit hit)
+{
+    uint offset = ray_instance_offset(page, hit.instance_index);
+    uint root = world_ray_geometry[offset + 3u].x;
+    float3 local_position = (root & ray_leaf_bit) != 0u
+        ? ray_triangle_position_local_typed<true>(ray_deformed_page(page, root), hit.triangle_index, hit.barycentrics)
+        : ray_triangle_position_local_typed<false>(page, hit.triangle_index, hit.barycentrics);
+    RayInstanceTransform model = ray_instance_transform(offset + 4u);
+    float4 homogeneous = float4(local_position, 1.0f);
+    return float3(dot(model.x, homogeneous), dot(model.y, homogeneous), dot(model.z, homogeneous));
+}
+
 struct RayEmissiveSelection
 {
     RayHit hit;
@@ -995,6 +1140,26 @@ float ray_emissive_pmf(uint4 header, uint index)
 bool ray_has_emissive()
 {
     return world_ray_geometry[2u].z != 0u;
+}
+
+float ray_emitter_mis_share(float3 origin)
+{
+    uint4 header = world_ray_geometry[2u];
+    if (header.z == 0u)
+        return 0.0f;
+    uint bounds_offset = header.y + header.z;
+    uint4 low_and_flux = world_ray_geometry[bounds_offset];
+    float flux_scale = asfloat(low_and_flux.w);
+    if (!isfinite(flux_scale))
+        return 0.25f;
+    float3 low = asfloat(low_and_flux.xyz);
+    float3 high = asfloat(world_ray_geometry[bounds_offset + 1u].xyz);
+    float3 clamped = clamp(origin, low, high);
+    float3 delta = origin - clamped;
+    float dist_sq = dot(delta, delta);
+    if (!(dist_sq > 1.0e-4f))
+        return 0.25f;
+    return clamp(flux_scale / dist_sq, 1.0e-6f, 0.25f);
 }
 
 // The discrete distribution uses a frozen radiance/area proxy. Its uniform

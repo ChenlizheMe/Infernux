@@ -262,6 +262,10 @@ class SceneManager
     {
         return CurrentWorld().render.renderContentRevision;
     }
+    [[nodiscard]] uint64_t GetRenderMeshMaterialRevision() const noexcept
+    {
+        return CurrentWorld().render.renderMeshMaterialRevision;
+    }
 
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     [[nodiscard]] EditorCameraController &GetEditorCameraController()
@@ -276,7 +280,7 @@ class SceneManager
         return CurrentWorld().simulation.isPlaying;
     }
     void Play();
-    void StartActiveSceneForPlay();
+    void StartActiveSceneForPlay(bool presentBeforeUpdate = false);
     void StartSceneForPlay(Scene *scene);
     void Stop();
     void SetPlayStateChangedCallback(std::function<void(bool)> cb)
@@ -386,6 +390,7 @@ class SceneManager
     void UnregisterMeshRenderer(MeshRenderer *renderer);
     void NotifyMeshRendererChanged(MeshRenderer *renderer);
     void NotifyMeshRendererContentChanged(MeshRenderer *renderer);
+    void NotifyMeshRendererParameterChanged(MeshRenderer *renderer);
     void QueueSkinPoseHistoryCommit(SkinnedMeshRenderer *renderer);
     void CommitSkinPoseHistories();
     void RegisterSkeletonBone(Transform *bone, SkeletonInstance *skeleton);

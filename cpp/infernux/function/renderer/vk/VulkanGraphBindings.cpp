@@ -17,7 +17,7 @@
 #include <core/error/InxError.h>
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/RenderGraphRaster.h>
-#include <function/renderer/rhi/RhiBackendHost.h>
+#include <function/renderer/host/RendererBackendHost.h>
 
 #include <algorithm>
 #include <array>
@@ -1131,3 +1131,4 @@ const RendererList *VulkanGraphBindings::ResolveRendererList(ResourceHandle hand
 
 } // namespace vk
 } // namespace infernux
+

@@ -42,7 +42,7 @@ void PhysicsWorld::AcceptInxPhyGpuLayout(PhysicsDomain &domain, const PhysicsGpu
     }
     // Deduplicate identical author models, but retain this world's full
     // physical parameters when sharing a topology with a different model.
-    if (domain.nativeSetup->model->Matches(*batch.model)) {
+    if (domain.nativeSetup->model != batch.model && domain.nativeSetup->model->Matches(*batch.model)) {
         domain.nativeSetup->model = batch.model;
         domain.nativeSetup->world.model = batch.model;
     }
@@ -146,18 +146,33 @@ namespace
 {
 using namespace physics::inxphygpu;
 
+using GpuCapacityScale = PhysicsDomain::GpuCapacityScale;
+
+GpuCapacityScale BatchCapacityScale(const std::vector<PhysicsDomain *> &members)
+{
+    GpuCapacityScale scale;
+    for (const auto *domain : members) {
+        scale.contacts = std::max(scale.contacts, domain->gpuCapacityScale.contacts);
+        scale.ccdImpacts = std::max(scale.ccdImpacts, domain->gpuCapacityScale.ccdImpacts);
+    }
+    return scale;
+}
+
 std::pair<InxPhyGpuCollisionCapacity, InxPhyGpuContactSolver> InxPhyGpuSceneLimits(
-    const InxPhyGpuSceneModel &model, size_t worldCount, uint32_t capacityScale,
+    const InxPhyGpuSceneModel &model, size_t worldCount, GpuCapacityScale capacityScale,
     const rhi::DeviceCaps &device, uint32_t substeps)
 {
     const auto &config = EngineConfig::Get();
     const uint64_t shapes = model.geometries.size();
-    const uint64_t scale = std::max(1u, capacityScale);
+    const uint64_t scale = capacityScale.contacts;
     if (worldCount == 0 || worldCount > UINT32_MAX || substeps == 0 || shapes > UINT32_MAX)
         throw std::length_error("GPU physics scene exceeds the device index range");
-    InxPhyGpuContactSolver solver{1, 12};
+    InxPhyGpuContactSolver solver{};
+    solver.rowsPerWorld = 1;
+    solver.columnsPerWorld = 12;
     solver.minimumRestitutionSpeed = config.physicsMinVelocityForRestitution;
     solver.linearCastThreshold = config.physicsLinearCastThreshold;
+    solver.penetrationSlop = config.physicsPenetrationSlop;
     solver.maxPenetrationRecovery = config.physicsMaxPenetrationDistance;
     solver.maxDepenetrationVelocity = config.physicsMaxDepenetrationVelocity;
     const bool detectContacts = shapes != 0 && model.collision.hasCandidatePairs;
@@ -200,20 +215,21 @@ std::pair<InxPhyGpuCollisionCapacity, InxPhyGpuContactSolver> InxPhyGpuSceneLimi
     const uint64_t maxRows = std::min(words / 12 - extraRows, (words / 2 - extraColumns) / 12);
     const bool largeWorldBatch = worldCount > 16;
     const bool compactMultiWorld = worldCount >= 32 && shapes <= 32;
-    const uint64_t jointRows = model.jointBindings.size() * 6ull + (compactMultiWorld ? 4ull : 0ull);
+    const bool independentBodies = model.model.articulationDriveOffset == NoModelIndex;
+    // Spatial joints reserve up to 32 rows each in hardColumnCapacity; sizing jointRows directly
+    // avoids inflating rowsPerContact from 3 to 4 across every contact in independent-body scenes.
+    const uint64_t rowsPerJoint = (independentBodies && !compactMultiWorld) ? 32ull : 6ull;
+    const uint64_t jointRows = model.jointBindings.size() * rowsPerJoint + (compactMultiWorld ? 4ull : 0ull);
     if (maxRows < jointRows)
         throw std::length_error("GPU physics joints exceed the device storage binding limit");
-    const uint64_t rowsPerContact = compactMultiWorld ? 3 : 4;
+    int32_t rowsPerContact = (independentBodies && !compactMultiWorld) ? 1 : (compactMultiWorld ? 3 : 4);
+    for (const auto &material : model.collision.materials)
+        rowsPerContact = std::max(rowsPerContact, material.dimensions[0]);
     uint64_t contactLimit = (maxRows - jointRows) / rowsPerContact;
     // Runtime layouts support contact reporting at every substep. Its buffer
     // also reserves the same bounded swept contacts as the numerical step.
     if (detectContacts) {
-        uint64_t sweptContacts = 0;
-        if (!model.model.sceneContinuousCollision.empty()) {
-            const auto &ccd = model.model.sceneContinuousCollision;
-            const auto sources = std::count_if(ccd.begin(), ccd.end(), [](const auto &row) { return row[2] != 0; });
-            sweptContacts = std::max<uint64_t>(32, 2ull * sources);
-        }
+        const auto sweptContacts = InxPhyGpuCollisionCapacity::SceneImpactCapacity(model.model, capacityScale.ccdImpacts);
         const uint64_t reportLimit = words / (24ull * substeps);
         contactLimit = std::min(contactLimit, words / 40);
         contactLimit = std::min(contactLimit, reportLimit > sweptContacts ? reportLimit - sweptContacts : 0);
@@ -221,37 +237,53 @@ std::pair<InxPhyGpuCollisionCapacity, InxPhyGpuContactSolver> InxPhyGpuSceneLimi
     const uint64_t minimumContacts = compactMultiWorld ? 32 : 64;
     if (contactLimit < minimumContacts)
         throw std::length_error("GPU physics contacts exceed the device storage binding limit");
-    const uint64_t singleWorldPerShape = shapes > 8200ull ? 16ull : 24ull;
+    // Surface narrowphase emits unmerged per-triangle speculative contacts across dynamic bodies,
+    // whereas convex/primitive narrowphase clips each pair to at most a 4-point manifold.
+    const bool hasSurfaceMeshes = model.collision.triangleMeshes || model.collision.heightfields;
+    const uint64_t midScalePerShape = hasSurfaceMeshes ? 40ull : 24ull;
+    const uint64_t singleWorldPerShape = shapes > 8200ull ? 16ull : (shapes > 1024ull ? midScalePerShape : 24ull);
     const uint64_t perShapeContacts =
         multiply(compactMultiWorld ? 3ull : (largeWorldBatch ? 8ull : singleWorldPerShape), scale);
-    // physicsMaxContactConstraints bounds 4-point manifolds on CPU; scale point-contact capacity accordingly.
-    const uint64_t maxPointContacts = std::min(
-        contactLimit, std::max(minimumContacts, multiply(std::max<uint64_t>(
-            uint64_t{config.physicsMaxContactConstraints} * (largeWorldBatch ? 1ull : 4ull),
-            largeWorldBatch ? 0ull : shapes * singleWorldPerShape), scale)));
     const uint64_t baselineContacts = multiply(shapes, perShapeContacts);
     // Share bounded headroom for dense face contacts across the whole batch.
     constexpr uint64_t batchContactHeadroom = 4096;
     const auto headroom = std::min(baselineContacts, multiply(batchContactHeadroom, scale) / worldCount);
-    const auto contacts = compactMultiWorld
-                              ? std::clamp(baselineContacts, minimumContacts, maxPointContacts)
-                              : std::clamp(add(baselineContacts, headroom), minimumContacts, maxPointContacts);
+    const uint64_t targetContacts = compactMultiWorld ? baselineContacts : add(baselineContacts, headroom);
+    // physicsMaxContactConstraints bounds 4-point manifolds on CPU; scale point-contact capacity accordingly.
+    const uint64_t surfaceTarget = (shapes > 1024ull && hasSurfaceMeshes && !largeWorldBatch)
+                                       ? targetContacts
+                                       : (largeWorldBatch ? 0ull : multiply(shapes * singleWorldPerShape, scale));
+    const uint64_t maxPointContacts = std::min(
+        contactLimit, std::max(minimumContacts, std::max(
+            multiply(uint64_t{config.physicsMaxContactConstraints} * (largeWorldBatch ? 1ull : 4ull), scale),
+            surfaceTarget)));
+    const auto contacts = std::clamp(targetContacts, minimumContacts, maxPointContacts);
     const auto rows = contacts * rowsPerContact + jointRows;
-    const uint64_t singleWorldCandidateMult = shapes > 8200ull ? 32ull : 48ull;
+    const uint64_t singleWorldCandidateMult = shapes > 8200ull ? 48ull : 96ull;
     const uint64_t candidateMult = compactMultiWorld ? 8ull : (largeWorldBatch ? 16ull : singleWorldCandidateMult);
     const auto candidates = std::min(words / 4, std::max(contacts, multiply(shapes * candidateMult, scale)));
-    const InxPhyGpuCollisionCapacity collision{static_cast<uint32_t>(candidates), static_cast<uint32_t>(contacts)};
+    const InxPhyGpuCollisionCapacity collision{static_cast<uint32_t>(candidates), static_cast<uint32_t>(contacts),
+                                              capacityScale.ccdImpacts};
     solver.rowsPerWorld = static_cast<uint32_t>(rows);
     solver.columnsPerWorld = static_cast<uint32_t>(rows * 12);
     return {collision, solver};
 }
 
-uint32_t NextGpuCapacityScale(const InxPhyGpuSceneModel &model, const GpuSceneRuntime &runtime,
-                             uint32_t scale, uint32_t status, const rhi::DeviceCaps &device, uint32_t substeps)
+std::optional<GpuCapacityScale> NextGpuCapacityScale(const InxPhyGpuSceneModel &model, const GpuSceneRuntime &runtime,
+                                                     GpuCapacityScale scale, uint32_t status,
+                                                     const rhi::DeviceCaps &device, uint32_t substeps)
 {
     const auto old = runtime.CollisionCapacity();
     const auto rows = runtime.ConstraintRowCapacity();
     constexpr uint32_t candidates = 1u, contacts = 2u, constraints = 4u;
+    // The CCD schedule is unrolled into indirect dispatches. Bound its growth
+    // independently of the (much larger) contact and constraint buffers.
+    scale.ccdImpacts = old.ccdImpactScale;
+    if (status & SceneCcdImpactCapacityExceeded) {
+        if (scale.ccdImpacts >= 8u)
+            return std::nullopt;
+        scale.ccdImpacts *= 2;
+    }
     try {
         for (;;) {
             const auto [next, solver] = InxPhyGpuSceneLimits(model, 1, scale, device, substeps);
@@ -261,29 +293,100 @@ uint32_t NextGpuCapacityScale(const InxPhyGpuSceneModel &model, const GpuSceneRu
                 (!(status & contacts) || next.contactsPerWorld > old.contactsPerWorld) &&
                 (!(status & constraints) || solver.rowsPerWorld > rows))
                 return scale;
-            if (scale == UINT32_MAX)
-                return 0;
-            scale = scale > UINT32_MAX / 2 ? UINT32_MAX : std::max(1u, scale * 2);
+            if (scale.contacts == UINT32_MAX)
+                return std::nullopt;
+            scale.contacts = scale.contacts > UINT32_MAX / 2 ? UINT32_MAX : scale.contacts * 2;
         }
     } catch (const std::length_error &) {
         // Let the normal final-failure path publish any accepted prefix first.
-        return 0;
+        return std::nullopt;
     }
 }
 
 std::shared_ptr<InxPhyGpuSceneRuntime> CreateInxPhyGpuRuntime(
     FrameWorkOwner &work, rhi::ComputeHost &host, const InxPhyGpuSceneModel &model,
     std::vector<InxPhyGpuRegisteredWorld> worlds, PhysicsFixedInputs input, uint32_t substeps,
-    const std::vector<InxPhyGpuScenePredecessor> &predecessors = {}, uint32_t capacityScale = 1)
+    const std::vector<InxPhyGpuScenePredecessor> &predecessors = {}, GpuCapacityScale capacityScale = {})
 {
     const auto [collision, solver] = InxPhyGpuSceneLimits(model, worlds.size(), capacityScale,
                                                        host.device.GetCapabilities(), substeps);
+    const auto commandCapacity =
+        std::clamp<uint32_t>(static_cast<uint32_t>(model.model.dimensions.state[2]), 16u, 8192u);
     return std::make_shared<InxPhyGpuSceneRuntime>(
         work, host, PhysicsShaderTarget(host), model, std::move(worlds), input.duration,
-        ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, 16, true, substeps,
-        InxPhyGpuRayBatchLayout{}, predecessors);
+        ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, commandCapacity, true,
+        substeps, InxPhyGpuRayBatchLayout{}, predecessors);
 }
 } // namespace
+
+std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>> PhysicsWorld::PrepareCoreScenePrograms(
+    bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes)
+{
+    RequireOwnerThread();
+    if (!m_initialized || !m_gpuHost)
+        return {0, {}};
+    const auto substeps = EngineConfig::Get().physicsCollisionSteps;
+    if (substeps <= 0)
+        throw std::invalid_argument("Physics substeps must be positive");
+    return physics::inxphygpu::InxPhyGpuStep::PrepareCoreScenePrograms(
+        *m_gpuHost, PhysicsShaderTarget(*m_gpuHost), substeps, independentRigidDynamics, sceneDynamics, triangleMeshes);
+}
+
+void PhysicsWorld::LoadGpuProgramArchive(const std::string &path)
+{
+    RequireOwnerThread();
+    if (!m_gpuHost)
+        throw std::logic_error("Loading InxPhyGPU programs requires an initialized GPU backend");
+    physics::inxphygpu::LoadInxPhyGpuArchive(path, PhysicsShaderTarget(*m_gpuHost));
+}
+
+void PhysicsWorld::PrepareStartupGpuPrograms()
+{
+    RequireOwnerThread();
+    if (!m_initialized || !m_gpuHost)
+        return;
+    auto &host = *m_gpuHost;
+    m_startupGpuPrograms = physics::inxphygpu::InxPhyGpuStep::PrepareStartupPrograms(
+        host, PhysicsShaderTarget(host));
+    PollStartupGpuPrograms();
+}
+
+bool PhysicsWorld::PollStartupGpuPrograms()
+{
+    if (!m_startupGpuPrograms)
+        return true;
+    if (!m_startupGpuPrograms->PreparePipelines())
+        return false;
+    m_startupGpuPrograms.reset();
+    INXLOG_INFO("InxPhyGPU startup pipelines ready");
+    return true;
+}
+
+std::pair<bool, std::shared_ptr<rhi::PreparedComputeBatch>> PhysicsWorld::PrepareScenePrograms(Scene *scene)
+{
+    RequireOwnerThread();
+    if (!scene)
+        throw std::invalid_argument("Physics program preparation requires a Scene");
+    auto &world = *scene->GetRuntimeWorld();
+    auto &domain = *world.physics;
+    if (!m_initialized || !domain.UsesGpu() || !m_gpuHost || world.simulation.isPlaying)
+        return {true, {}};
+    const WorldExecutionScope scope(&world);
+    EnsureSceneBodiesRegistered(scene);
+    if (domain.bodyIds.empty())
+        return {true, {}};
+    auto setup = CaptureInxPhyGpuSceneSetup(domain, false);
+    if (!setup)
+        return {false, {}};
+    const auto substeps = EngineConfig::Get().physicsCollisionSteps;
+    if (substeps <= 0)
+        throw std::invalid_argument("Physics substeps must be positive");
+    const auto [capacity, solver] = InxPhyGpuSceneLimits(*setup->model, 1, domain.gpuCapacityScale,
+                                                       m_gpuHost->device.GetCapabilities(), substeps);
+    return {true, physics::inxphygpu::InxPhyGpuStep::PreparePrograms(
+        *m_gpuHost, PhysicsShaderTarget(*m_gpuHost), setup->model->model, *setup->world.initial,
+        {world.simulation.fixedTimeStep, domain.gravity}, setup->model->collision, capacity, solver, substeps)};
+}
 
 void PhysicsWorld::LaunchInxPhyGpuTopologies(const std::vector<PhysicsDomain *> &domains, uint32_t substeps)
 {
@@ -302,10 +405,8 @@ void PhysicsWorld::LaunchInxPhyGpuTopologies(const std::vector<PhysicsDomain *> 
             const PhysicsFixedInputs input{first.owner.simulation.fixedTimeStep, first.gravity};
             const auto &model = first.SetupForGpuAdmission()->model;
             batch->model = model;
-            uint32_t capacityScale = 1;
-            for (const auto *domain : members)
-                capacityScale = std::max(capacityScale, domain->gpuCapacityScale);
-            if (members.size() == 1 && first.nativeRuntime) {
+            const auto capacityScale = BatchCapacityScale(members);
+            if (members.size() == 1 && first.nativeSetup) {
                 const auto [collision, solver] = InxPhyGpuSceneLimits(*model, members.size(), capacityScale,
                                                                     m_gpuHost->device.GetCapabilities(), substeps);
                 batch->runtime = first.nativeRuntime->Rebuild(*first.SetupForGpuAdmission(),
@@ -476,8 +577,7 @@ std::shared_ptr<const PhysicsFixedMotionRows> PhysicsWorld::CaptureGpuViewMotion
 PhysicsGpuRenderPoses &PhysicsWorld::EnsureGpuRenderPoses()
 {
     if (!m_gpuRenderProgram)
-        m_gpuRenderProgram = std::make_unique<PhysicsGpuRenderPoses>(
-            *m_gpuHost, physics::inxphygpu::LoadInxPhyGpuProgram("render_poses", PhysicsShaderTarget(*m_gpuHost)));
+        m_gpuRenderProgram = std::make_unique<PhysicsGpuRenderPoses>(*m_gpuHost, PhysicsShaderTarget(*m_gpuHost));
     return *m_gpuRenderProgram;
 }
 
@@ -533,8 +633,9 @@ void PhysicsWorld::AcceptInxPhyGpuPublication(
     PhysicsDomain &domain, std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> publication,
     bool numericalChange, const std::shared_ptr<PhysicsGpuRenderJob> &job)
 {
-    if (publication)
+    if (publication) {
         domain.nativeFixedPublication = std::move(publication);
+    }
     if (numericalChange) {
         domain.queryGeneration.fetch_add(1, std::memory_order_release);
         domain.requestedMotion.clear();
@@ -563,8 +664,11 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     auto policy = physics.CaptureContactPolicy(*this);
     auto edits = CaptureGpuJointEdits();
     if (hotTrackedEpoch != owner.simulation.simulationEpoch || hotTrackedRevision != bodyIdentityRevision) {
-        hotTrackedBodies.clear();
-        hotTrackedEpoch = owner.simulation.simulationEpoch;
+        if (hotTrackedEpoch != owner.simulation.simulationEpoch) {
+            hotTrackedBodies.clear();
+            hotTrackedRows.reset();
+            hotTrackedEpoch = owner.simulation.simulationEpoch;
+        }
         hotTrackedRevision = bodyIdentityRevision;
         const auto preEnrollObject = [&](GameObject *obj) {
             if (!obj || !obj->IsActiveInHierarchy() || hotTrackedBodies.size() >= 512)
@@ -596,12 +700,25 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     // Contact callbacks and impulse streams consume every Fixed tick. The
     // resident window stores reports only for its final tick, so those readers
     // require individual admissions rather than discarding intermediate reports.
-    const auto fixedTicks = participants.empty() && nextFixedMotion.empty() && !policy.Requested() &&
-                                    gpuObservedJointCount == 0
-                                ? requestedFixedTicks
-                                : 1u;
+    const auto fixedTicks =
+        participants.empty() && nextFixedMotion.empty() && !policy.RequiresEveryFixedTick() &&
+                gpuObservedJointCount == 0
+            ? requestedFixedTicks
+            : 1u;
     auto motion = std::exchange(nextFixedMotion, {});
-    if (motion.empty() && stickyFixedMotion) {
+    // Pack observations into the same fixed-step readback. An explicit
+    // selection (e.g. AI) need not include the bodies read by other scripts.
+    if (hotTrackedSteps && !hotTrackedBodies.empty()) {
+        if (!hotTrackedRows)
+            hotTrackedRows = std::make_shared<PhysicsFixedMotionRows>(
+                PhysicsFixedMotionRows{hotTrackedBodies, PhysicsStateFields::All});
+        motion.push_back(hotTrackedRows);
+        if (--hotTrackedSteps == 0) {
+            hotTrackedBodies.clear();
+            hotTrackedRows.reset();
+        }
+    }
+    if (stickyFixedMotion) {
         if (stickyFixedMotionEpoch == owner.simulation.simulationEpoch &&
             stickyFixedMotionRevision == bodyIdentityRevision && stickyFixedMotionSteps > 0) {
             --stickyFixedMotionSteps;
@@ -610,6 +727,18 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
             stickyFixedMotion.reset();
             stickyFixedMotionSteps = 0;
         }
+    }
+    if (!freshMotionBodies.empty()) {
+        // Never add a submission or extend the lease for newly staged bodies.
+        // The shared motion plan skips bodies withdrawn before admission.
+        if (!motion.empty()) {
+            auto fields = static_cast<uint32_t>(PhysicsStateFields::None);
+            for (const auto &request : motion)
+                fields |= static_cast<uint32_t>(request->fields);
+            motion.push_back(std::make_shared<PhysicsFixedMotionRows>(
+                PhysicsFixedMotionRows{std::move(freshMotionBodies), static_cast<PhysicsStateFields>(fields)}));
+        }
+        freshMotionBodies.clear();
     }
     // A view consumes the final accepted pose of the frame. It can share the
     // final output of a resident window without adding a per-tick barrier.
@@ -627,7 +756,7 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     }
     const bool canQuiescentSkip = nativeRuntime && !nativeNeedsLayout && gpuBodyCommands.empty() &&
                                   gpuImpulseBatches.empty() && edits.empty() &&
-                                  !policy.Requested() && participants.empty() &&
+                                  !policy.RequiresEveryFixedTick() && participants.empty() &&
                                   motion.empty() && joints.empty() && !recordConstraints &&
                                   nativeRuntime->CanSkipQuiescentFixed(identity, input);
     auto job = physics.CaptureGpuRenderJob(*this, !canQuiescentSkip);
@@ -705,7 +834,7 @@ bool PhysicsWorld::WaitForSubmittedFixedBatch(uint64_t timeoutNanoseconds)
     for (const auto &batch : m_runningGpuBatches) {
         if (batch->begin || (!batch->admissions && !batch->initialize) || !batch->HasExecutionTurn())
             continue;
-        const auto result = batch->runtime->WaitForSubmittedReceipt(timeoutNanoseconds);
+        const auto result = batch->runtime->WaitForProgress(timeoutNanoseconds);
         if (result != FrameWorkWaitResult::Blocked)
             return result == FrameWorkWaitResult::Progress;
     }
@@ -780,7 +909,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
             const auto substeps = members.front()->admittedSubsteps;
             const auto &model = members.front()->SetupForGpuAdmission()->model;
             batch->model = model;
-            auto runtime = members.front()->nativeRuntime;
+            // A withdrawn runtime can outlive its enrollment while its last GPU ticket retires.
+            auto runtime = first.nativeSetup ? first.nativeRuntime : nullptr;
             std::vector<GpuSceneRuntime::FixedMember> fixedMembers;
             fixedMembers.reserve(members.size());
             for (const auto *domain : members) {
@@ -802,9 +932,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                     worlds.push_back(domain->SetupForGpuAdmission()->world);
                     predecessors.push_back({domain->nativeFixedPublication.get(), domain->nativeRuntime.get()});
                 }
-                uint32_t capacityScale = 1;
-                for (const auto *domain : members)
-                    capacityScale = std::max(capacityScale, domain->gpuCapacityScale);
+                const auto capacityScale = BatchCapacityScale(members);
                 const auto input = members.front()->nativeFixedAdmission->input;
                 if (members.size() == 1 && runtime) {
                     const auto [collision, solver] = InxPhyGpuSceneLimits(*model, members.size(), capacityScale,
@@ -885,10 +1013,49 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                     joints.push_back({domain->owner.id,
                                       admission.mayResize ? admission.joints : std::move(admission.joints)});
             }
+            std::optional<GpuSceneRuntime::FixedParticleRequest> particleReq;
+            if (members.size() == 1) {
+                auto *domain = members.front();
+                if (!domain->nativeFixedAdmission->capacityRetry && domain->nativeFixedAdmission->numericalChange &&
+                    domain->stickyParticleSteps > 0) {
+                    const auto *priorPub = domain->nativeFixedPublication.get();
+                    std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> priorPubPayload;
+                    if (priorPub && priorPub->precomputedParticles &&
+                        priorPub->precomputedParticles->scene == domain->stickyParticleScene) {
+                        const auto &priorPre = *priorPub->precomputedParticles;
+                        priorPubPayload = priorPre.stationary            ? priorPre.stationary
+                                        : priorPre.movingFromPriorPub    ? priorPre.movingFromPriorPub
+                                        : priorPre.movingFromSticky      ? priorPre.movingFromSticky
+                                                                         : priorPre.movingFromStickyAlt;
+                    }
+                    if (!priorPubPayload && priorPub && domain->stickyParticlePrevious &&
+                        domain->stickyParticlePrevious->sourcePublication.get() == priorPub) {
+                        priorPubPayload = domain->stickyParticlePrevious;
+                    }
+                    if (domain->stickyParticleEpoch == domain->owner.simulation.simulationEpoch &&
+                        !domain->stickyParticleConsumer.expired() && domain->stickyParticleScene &&
+                        domain->owner.scenes.active == domain->stickyParticleScene) {
+                        --domain->stickyParticleSteps;
+                        const uint64_t baseRev = std::max<uint64_t>(1u, domain->stickyParticleNextRevision);
+                        domain->stickyParticleNextRevision = baseRev + 4u;
+                        particleReq.emplace(GpuSceneRuntime::FixedParticleRequest{
+                            fixedMembers.front().row, fixedMembers.front().identity, domain->stickyParticleScene,
+                            priorPub, std::move(priorPubPayload), domain->stickyParticlePrevious,
+                            domain->stickyParticlePreviousAlt, baseRev});
+                    } else {
+                        domain->stickyParticleConsumer.reset();
+                        domain->stickyParticleScene = nullptr;
+                        domain->stickyParticlePrevious.reset();
+                        domain->stickyParticlePreviousAlt.reset();
+                        domain->stickyParticleSteps = 0;
+                    }
+                }
+            }
             GpuSceneRuntime::FixedOutputPreparation prepareOutput;
-            if (!consumers.empty() || !motion.empty() || !joints.empty())
+            if (!consumers.empty() || !motion.empty() || !joints.empty() || particleReq.has_value())
                 prepareOutput = [this, runtime = runtime.get(), consumers = std::move(consumers),
-                                 motion = std::move(motion), joints = std::move(joints)](const auto &poses) mutable {
+                                 motion = std::move(motion), joints = std::move(joints),
+                                 particleReq = std::move(particleReq)](const auto &poses) mutable {
                     auto &program = EnsureGpuRenderPoses();
                     auto output = consumers.empty() ? GpuSceneRuntime::FixedOutput{}
                                                     : PrepareInxPhyGpuRender(poses, consumers, program);
@@ -896,6 +1063,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                         runtime->AppendFixedMotion(output, poses, std::move(motion), program);
                     if (!joints.empty())
                         runtime->AppendFixedJoints(output, poses, std::move(joints));
+                    if (particleReq.has_value())
+                        runtime->AppendFixedParticles(output, *particleReq);
                     return output;
                 };
             batch->runtime = runtime;
@@ -983,7 +1152,7 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
                                ? NextGpuCapacityScale(*admission.batch->model, *admission.batch->runtime,
                                                       gpuCapacityScale, result.status,
                                                       physics.m_gpuHost->device.GetCapabilities(), admittedSubsteps)
-                               : 0u;
+                               : std::nullopt;
     if (nextScale || (result.status == 0 && admission.remainingTicks != 0)) {
         if (result.completedTicks != 0) {
             admission.commands.clear();
@@ -999,7 +1168,7 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
                 admission.retryPublication = completed;
                 admission.retryState = std::move(retryState);
             }
-            gpuCapacityScale = nextScale;
+            gpuCapacityScale = *nextScale;
             nativeNeedsLayout = true;
             admission.capacityRetry = true;
         }
@@ -1070,8 +1239,19 @@ void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
     stickyFixedMotion.reset();
     stickyFixedMotionSteps = 0;
     hotTrackedBodies.clear();
+    hotTrackedRows.reset();
+    hotTrackedSteps = 0;
+    freshMotionBodies.clear();
     hotTrackedJoints.clear();
     stickyFixedJointsSteps = 0;
+    stickyParticlePrevious.reset();
+    stickyParticlePreviousAlt.reset();
+    if (stickyParticleEpoch != owner.simulation.simulationEpoch || stickyParticleConsumer.expired() ||
+        owner.scenes.active != stickyParticleScene) {
+        stickyParticleConsumer.reset();
+        stickyParticleScene = nullptr;
+        stickyParticleSteps = 0;
+    }
     cachedJointMotion.clear();
     if (nativeTopology)
         nativeTopology->Withdraw(*this);

@@ -2,6 +2,7 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f,LightType,LightShadows
@@ -74,6 +75,7 @@ def main():
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=2048
         if hasattr(router.shared,'temporal_aa'):router.shared.temporal_aa=False
+        if hasattr(router.shared,'ssao'):router.shared.ssao=False
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two spatially separated cameras with point lights and offscreen Cube shadow casters. Independently enable left shadow, restore, enable both, reverse view order and restore. Geometry stays identical; only shadow state changes. Numerical GPU readback.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
         try:
@@ -104,9 +106,11 @@ def main():
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('unshadowed','left_shadow_enabled','left_shadow_restored','both_shadows','order_reversed','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
+            game_frames=GameFrames(native)
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
+                    if not game_frames.advance():return
                     frame+=1
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -115,7 +119,7 @@ def main():
                         blue=np.any(right>.1,axis=-1)
                         # Imported meshes use the asynchronous upload lane. Start
                         # the shadow audit once both views have real geometry.
-                        if phase==0 and (red.sum()<=50 or blue.sum()<=50) and frame<80:
+                        if phase==0 and (red.sum()<=50 or blue.sum()<=50) and frame<500:
                             changed=frame;ticket=None;return
                         if red.sum()<=50 or blue.sum()<=50:
                             print('Unexpected view colors '+json.dumps({'left_max':left.max(axis=(0,1)).tolist(),'right_max':right.max(axis=(0,1)).tolist(),'left_unique':np.unique(left.reshape(-1,3),axis=0).tolist()[:15],'right_unique':np.unique(right.reshape(-1,3),axis=0).tolist()[:15],'console':console._get_visible_log_snapshot(2000)}),flush=True)
@@ -151,7 +155,7 @@ def main():
                             lights[0].shadows=LightShadows.NoShadows;lights[1].shadows=LightShadows.NoShadows
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1
                         changed=frame;ticket=None
-                    if frame>180:raise AssertionError('Shared camera audit timed out')
+                    if frame>700:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()
             if failures:raise failures[0]

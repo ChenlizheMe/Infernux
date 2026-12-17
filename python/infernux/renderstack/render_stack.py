@@ -204,6 +204,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     _pipeline = None  # Optional[RenderPipeline]
     _graph_states: dict[int, _ViewGraphState] = None
     _lighting_graph_variants: dict[tuple, dict[int, _ViewGraphState]] = None
+    _effect_graph_variants: dict[int, list[_ViewGraphState]] = None
     _active_graph_state: Optional[_ViewGraphState] = None
     _output_samples: int = 0
     _resource_bus: Optional[ResourceBus] = None
@@ -218,6 +219,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     _pipeline_console_message: str = ""
     _owning_scene = None
     _observed_effect_slots = ()
+    _shadow_lights_present: bool | None = None
 
     @property
     def _graph_state(self) -> _ViewGraphState:
@@ -309,14 +311,14 @@ class RenderStack(PipelineReloadMixin, InxComponent):
 
     def update(self, delta_time: float) -> None:
         """Poll light shadow state so topology follows authored light changes."""
-        if not hasattr(self.pipeline, "shadows_enabled"):
+        if not getattr(self.pipeline, "shadows_enabled", False):
             return
         self._shadow_poll_elapsed = getattr(self, "_shadow_poll_elapsed", 0.0) + delta_time
         if self._shadow_poll_elapsed < 0.5:
             return
         self._shadow_poll_elapsed = 0.0
         present = self._scene_has_shadow_casting_lights()
-        if present != getattr(self, "_shadow_lights_present", None):
+        if present != self._shadow_lights_present:
             self._shadow_lights_present = present
             self.invalidate_graph()
 
@@ -699,6 +701,9 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         scene = owner.scene if owner is not None else None
         if scene is None:
             return True
+        native_query = getattr(scene, "_has_shadow_casting_lights", None)
+        if callable(native_query):
+            return bool(native_query())
         version = int(getattr(scene, "structure_version", 0))
         if version != getattr(self, "_shadow_light_scene_version", -1):
             from infernux import Light
@@ -733,9 +738,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
 
         try:
             g = RenderGraph("_FullTopologyProbe")
-            if hasattr(self.pipeline, "shadows_enabled"):
-                self.pipeline.shadows_enabled = self._scene_has_shadow_casting_lights()
-                self._shadow_lights_present = self.pipeline.shadows_enabled
+            if getattr(self.pipeline, "shadows_enabled", False):
+                g._shadow_lights_present = self._scene_has_shadow_casting_lights()
             self.pipeline._defining_graph = g
             try:
                 owner = self._pipeline_owner
@@ -827,6 +831,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
 
     def _clear_graph_cache(self) -> None:
         self._lighting_graph_variants = None
+        self._effect_graph_variants = None
         for state in (self._graph_states or {}).values():
             state.description = None
             state.bindings = []
@@ -959,9 +964,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         )
 
         # Pipeline populates graph with passes + injection points
-        if hasattr(self.pipeline, "shadows_enabled"):
-            self.pipeline.shadows_enabled = self._scene_has_shadow_casting_lights()
-            self._shadow_lights_present = self.pipeline.shadows_enabled
+        if getattr(self.pipeline, "shadows_enabled", False):
+            graph._shadow_lights_present = self._shadow_lights_present = self._scene_has_shadow_casting_lights()
         self.pipeline._defining_graph = graph
         try:
             owner = self._pipeline_owner
@@ -1065,7 +1069,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
                     context, force=not context.is_graph_revision_current(state.description.source_revision),
                 )
                 if requires_rebuild:
-                    self._clear_graph_cache()
+                    state, updates = self._switch_effect_graph_variant(context)
         elif (
             state.rejected_shader_revision is not None
             and state.rejected_shader_revision != Shader._runtime_revision
@@ -1110,6 +1114,43 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             if not context.render_with_graph(state.description, updates):
                 self._reject_graph_publication(state.description, context._graph_rejection)
                 return
+
+    def _switch_effect_graph_variant(self, context):
+        samples = self._output_samples
+        previous = self._graph_state
+        variants = self._effect_graph_variants
+        if variants is None:
+            variants = self._effect_graph_variants = {}
+        pool = variants.setdefault(samples, [])
+        current_gen = RenderEffectArtifactRegistry.topology_generation()
+        for idx, candidate in enumerate(list(pool)):
+            if (
+                candidate.description is None
+                or candidate.build_failed
+                or candidate.artifact_generation != current_gen
+                or not candidate.description._render_texture_layouts_current()
+            ):
+                continue
+            self._graph_states[samples] = self._active_graph_state = candidate
+            cand_rebuild, cand_updates = self._collect_effect_parameter_updates(
+                context,
+                force=not context.is_graph_revision_current(candidate.description.source_revision),
+            )
+            if not cand_rebuild:
+                pool.remove(candidate)
+                if previous.description is not None and not previous.build_failed:
+                    pool.append(previous)
+                    if len(pool) > 6:
+                        del pool[0]
+                return candidate, cand_updates
+        if previous.description is not None and not previous.build_failed:
+            pool.append(previous)
+            if len(pool) > 6:
+                del pool[0]
+        fresh = _ViewGraphState()
+        self._graph_states[samples] = self._active_graph_state = fresh
+        self._pipeline_console_message = ""
+        return fresh, []
 
     def _collect_effect_parameter_updates(self, context, *, force=False):
         state = self._graph_state

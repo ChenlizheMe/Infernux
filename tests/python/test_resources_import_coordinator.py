@@ -1028,6 +1028,8 @@ def test_engine_exit_drains_resources_before_plugin_and_native_cleanup(monkeypat
     engine._before_exit_callback = None
     engine._play_mode_manager = None
     engine._player_runtime = None
+    engine._initial_game_warmup = None
+    engine._screen_ui_submission = None
     engine._runtime_scene_manager = None
     engine._authoring_scheduler = SimpleNamespace(clear=lambda: None)
     engine._resources_manager = SimpleNamespace(cleanup=lambda: order.append("resources"))
@@ -1074,6 +1076,66 @@ def test_dependency_transaction_publishes_helper_and_dependent_only_after_both_r
     assert published == [str(helper.resolve()), str(dependent.resolve())]
     assert handler._script_change_collector.last_known_good(str(helper)) is not None
     assert handler._script_change_collector.last_known_good(str(dependent)) is not None
+
+
+def test_saved_play_reuses_startup_bytes_and_detects_unobserved_same_stat_edit(monkeypatch, tmp_path):
+    import builtins
+
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    path = assets / "play_preflight.py"
+    path.write_bytes(b"value = 1\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.dependency_graph.index_assets()
+    handler._check_script(str(path), origin="initial_scan")
+
+    read_paths = []
+    original_open = builtins.open
+
+    def observe_open(file, *args, **kwargs):
+        if os.fspath(file) == str(path):
+            read_paths.append(str(path))
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", observe_open)
+    assert handler._capture_play_snapshot((str(path),)) == {}
+    assert read_paths == []
+
+    # No watchdog notification, and the Python bytecode fingerprint is unchanged.
+    previous = path.stat()
+    path.write_bytes(b"value = 2\n")
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert handler._capture_play_snapshot((str(path),)) == {str(path): b"value = 2\n"}
+    assert read_paths == [str(path)]
+
+
+def test_saved_play_reconciles_unobserved_addition_and_deletion(tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    first = assets / "first.py"
+    first.write_bytes(b"value = 1\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.dependency_graph.index_assets()
+    assert handler._capture_play_snapshot((str(first),)) == {}
+    second = assets / "second.py"
+    second.write_bytes(b"value = 2\n")
+    assert handler._capture_play_snapshot((str(first), str(second))) == {str(second): b"value = 2\n"}
+    first.unlink()
+    handler._capture_play_snapshot((str(second),))
+    assert handler.dependency_graph.module_for_path(str(first)) is None
+
+
+def test_startup_warmup_index_follows_durable_publication(monkeypatch, tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    path = assets / "indexed.py"
+    path.write_bytes(b"def _infernux_startup_warmup(): pass\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.publish_script_sources((str(path),))
+    assert tuple(handler._startup_warmup_paths.values()) == (str(path.resolve()),)
+    path.write_bytes(b"value = 2\n")
+    handler.publish_script_sources((str(path),))
+    assert handler._startup_warmup_paths == {}
 
 
 def test_dependency_failure_aborts_root_without_live_graph_or_lkg_change(monkeypatch, tmp_path):

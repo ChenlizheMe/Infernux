@@ -10,27 +10,173 @@
 #include <function/resources/ShaderAsset/ShaderLoader.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
+#include <filesystem>
+#include <mutex>
+#include <platform/filesystem/InxPath.h>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace infernux
 {
 namespace
 {
-std::optional<std::string> ReadAuthorText(const std::string &path)
+struct AuthorFileStat
 {
+    bool exists = false;
+    bool cacheable = false;
+    bool virtualFile = false;
+    uint64_t fileSize = 0;
+    uint64_t writeStamp = 0;
+};
+
+struct CachedAuthorText
+{
+    uint64_t fileSize = 0;
+    uint64_t writeStamp = 0;
+    bool virtualFile = false;
+    std::string text;
+};
+
+std::mutex &AuthorTextCacheMutex()
+{
+    static std::mutex s_mutex;
+    return s_mutex;
+}
+
+std::unordered_map<std::string, CachedAuthorText> &AuthorTextCache()
+{
+    static std::unordered_map<std::string, CachedAuthorText> s_cache;
+    return s_cache;
+}
+
+AuthorFileStat StatAuthorFile(const std::string &path)
+{
+    AuthorFileStat result{};
+    if (path.empty())
+        return result;
+    const auto fsPath = ToFsPath(path);
+    try {
+        const auto opened = vfs::VfsRegistry::Instance().Open(FromFsPath(fsPath.lexically_normal()));
+        if (opened && std::dynamic_pointer_cast<const vfs::InxPackVfsMount>(opened->mount)) {
+            result.exists = true;
+            result.cacheable = opened->stat.rawBytes <= (512u * 1024u);
+            result.virtualFile = true;
+            result.fileSize = opened->stat.rawBytes;
+            result.writeStamp = opened->generation;
+            return result;
+        }
+    } catch (const std::invalid_argument &) {
+        // FileInput also permits ordinary host filenames outside the VFS namespace.
+    }
+    bool fastStatDone = false;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA attrData{};
+    if (GetFileAttributesExW(fsPath.c_str(), GetFileExInfoStandard, &attrData)) {
+        if ((attrData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            return result;
+        if ((attrData.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+            result.exists = true;
+            result.fileSize = (static_cast<uint64_t>(attrData.nFileSizeHigh) << 32) |
+                              static_cast<uint64_t>(attrData.nFileSizeLow);
+            result.writeStamp = (static_cast<uint64_t>(attrData.ftLastWriteTime.dwHighDateTime) << 32) |
+                                static_cast<uint64_t>(attrData.ftLastWriteTime.dwLowDateTime);
+            if (result.fileSize <= (512u * 1024u)) {
+                FILETIME nowFt{};
+                GetSystemTimeAsFileTime(&nowFt);
+                const uint64_t nowStamp =
+                    (static_cast<uint64_t>(nowFt.dwHighDateTime) << 32) | static_cast<uint64_t>(nowFt.dwLowDateTime);
+                result.cacheable = nowStamp > result.writeStamp && (nowStamp - result.writeStamp) > 500000ULL;
+            }
+            fastStatDone = true;
+        }
+    } else {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME)
+            return result;
+    }
+#endif
+    if (!fastStatDone) {
+        std::error_code ec;
+        const auto status = std::filesystem::status(fsPath, ec);
+        if (!ec && std::filesystem::is_regular_file(status)) {
+            result.exists = true;
+            const auto sz = std::filesystem::file_size(fsPath, ec);
+            if (!ec && sz <= (512u * 1024u)) {
+                const auto writeTime = std::filesystem::last_write_time(fsPath, ec);
+                if (!ec) {
+                    result.fileSize = static_cast<uint64_t>(sz);
+                    result.writeStamp = static_cast<uint64_t>(writeTime.time_since_epoch().count());
+                    const auto now = std::filesystem::file_time_type::clock::now();
+                    result.cacheable = now > writeTime && (now - writeTime) > std::chrono::milliseconds(50);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<std::string> TryReadCachedAuthorText(const std::string &path, const AuthorFileStat &stat)
+{
+    if (!stat.exists || !stat.cacheable)
+        return std::nullopt;
+    const std::lock_guard lock(AuthorTextCacheMutex());
+    auto &cache = AuthorTextCache();
+    const auto found = cache.find(path);
+    if (found != cache.end() && found->second.fileSize == stat.fileSize && found->second.writeStamp == stat.writeStamp &&
+        found->second.virtualFile == stat.virtualFile)
+        return found->second.text;
+    return std::nullopt;
+}
+
+std::optional<std::string> ReadAuthorTextWithStat(const std::string &path, const AuthorFileStat &stat)
+{
+    if (auto cached = TryReadCachedAuthorText(path, stat))
+        return cached;
     std::vector<char> bytes;
     if (!AssetDatabase::ReadFile(path, bytes))
         return std::nullopt;
-    return std::string(bytes.begin(), bytes.end());
+    std::string text(bytes.begin(), bytes.end());
+    if (stat.cacheable) {
+        const std::lock_guard lock(AuthorTextCacheMutex());
+        auto &cache = AuthorTextCache();
+        if (cache.size() >= 1024)
+            cache.clear();
+        cache[path] = {stat.fileSize, stat.writeStamp, stat.virtualFile, text};
+    }
+    return text;
+}
+
+std::optional<std::string> ReadAuthorText(const std::string &path)
+{
+    const auto stat = StatAuthorFile(path);
+    if (!stat.exists && !path.empty()) {
+        std::vector<char> bytes;
+        if (!AssetDatabase::ReadFile(path, bytes))
+            return std::nullopt;
+        return std::string(bytes.begin(), bytes.end());
+    }
+    return ReadAuthorTextWithStat(path, stat);
 }
 
 } // namespace
 
 struct LinkedShaderProgramLoadTicket::SourceIdentity
 {
-    uint64_t sourceStamp = binary_codec::Fnv1a64Basis;
+    mutable uint64_t sourceStamp = binary_codec::Fnv1a64Basis;
+    uint64_t statStamp = binary_codec::Fnv1a64Basis;
+    mutable bool stampResolved = true;
     std::vector<std::pair<std::string, std::shared_ptr<const InxResourceMeta>>> inputs;
     mutable std::vector<std::weak_ptr<State>> pending;
     mutable std::shared_ptr<const ShaderAuthorObservations> accepted;
@@ -41,7 +187,11 @@ struct LinkedShaderProgramLoadTicket::SourceIdentity
 
     bool operator==(const SourceIdentity &other) const noexcept
     {
-        return sourceStamp == other.sourceStamp && inputs == other.inputs;
+        if (inputs != other.inputs)
+            return false;
+        if (stampResolved && other.stampResolved)
+            return sourceStamp == other.sourceStamp;
+        return statStamp == other.statStamp;
     }
 };
 
@@ -50,10 +200,16 @@ struct LinkedShaderProgramLoadTicket::State
     struct Asset
     {
         std::string guid;
+        std::string stageName;
+        AuthorFileStat fileStat;
+        bool needsDiskRead = false;
         ShaderSourceModule source;
+        std::once_flag prepareOnce;
+        std::once_flag compileOnce;
         std::optional<FrozenShaderAuthorProgram> author;
         ShaderAuthorObservations observed;
         std::shared_ptr<ShaderAsset> compiled;
+        bool published = false;
     };
     struct Work
     {
@@ -64,6 +220,7 @@ struct LinkedShaderProgramLoadTicket::State
         std::shared_ptr<const SourceIdentity> identity;
         ShaderAuthorObservations observed;
         ShaderProgramArtifact program;
+        std::shared_ptr<void> preparedDeviceProgram;
         std::exception_ptr failure;
         bool ui = false;
         bool prepareMaterialDefaults = false;
@@ -83,11 +240,14 @@ struct LinkedShaderProgramLoadTicket::State
     std::vector<MaterialBinding> materials;
     std::string cacheDirectory;
     const Infernux *owner = nullptr;
+    InxRenderer *renderer = nullptr;
     const AssetDatabase *database = nullptr;
     std::optional<AssetDatabase::ShaderCatalog> catalog;
     ShaderAuthorObservations sourceReads;
     std::vector<std::pair<std::string, std::string>> sourcePaths;
     uint64_t checkedAssetGeneration = 0;
+    size_t commitCursor = 0;
+    bool completeObservationsValidated = false;
     JobHandle job;
     std::exception_ptr failure;
     std::thread::id ownerThread;
@@ -116,24 +276,24 @@ struct LinkedShaderProgramLoadTicket::State
 
 FrozenShaderAuthorProgram &LinkedShaderProgramLoadTicket::State::PrepareAsset(Asset &asset)
 {
-    if (!asset.author) {
+    std::call_once(asset.prepareOnce, [&] {
         asset.author = FreezeShaderAuthorProgram(*catalog, asset.source, {}, asset.observed);
         asset.observed.AddInputs(asset.author->inputs);
-    }
+    });
     return *asset.author;
 }
 
 void LinkedShaderProgramLoadTicket::State::CompileAsset(Asset &asset)
 {
-    if (asset.compiled)
-        return;
-    auto &author = PrepareAsset(asset);
-    if (Canceled())
-        return;
-    const bool compiled = author.Compile();
-    asset.compiled = ShaderLoader::RestoreAuthorAsset(asset.source, asset.guid, author.record);
-    if (compiled)
-        author.Store(cacheDirectory);
+    std::call_once(asset.compileOnce, [&] {
+        auto &author = PrepareAsset(asset);
+        if (Canceled())
+            return;
+        const bool compiled = author.Compile();
+        asset.compiled = ShaderLoader::RestoreAuthorAsset(asset.source, asset.guid, author.record);
+        if (compiled)
+            author.Store(cacheDirectory);
+    });
 }
 
 void LinkedShaderProgramLoadTicket::State::CompileMaterial(Work &item)
@@ -198,17 +358,77 @@ void LinkedShaderProgramLoadTicket::State::CompileMaterial(Work &item)
     }
     preparation->program = std::make_shared<const ShaderProgramArtifact>(item.program);
     item.fragment->compiled->materialPrograms->entries[item.stages.vertexKey] = std::move(preparation);
+    if (!Canceled() && renderer)
+        item.preparedDeviceProgram = renderer->PrepareShaderProgramOnWorker(item.program);
 }
 
 void LinkedShaderProgramLoadTicket::State::Compile()
 {
     producerThread = std::this_thread::get_id();
     try {
-        for (auto &item : work) {
+        for (const auto &asset : assets) {
             if (Canceled())
                 return;
-            CompileMaterial(item);
+            if (asset && asset->needsDiskRead) {
+                auto text = ReadAuthorTextWithStat(asset->source.path, asset->fileStat);
+                if (!text) {
+                    asset->observed.files.emplace_back(asset->source.path, std::nullopt);
+                    throw std::invalid_argument(std::string("Material ") + asset->stageName +
+                                                " source is unavailable: " + asset->source.path);
+                }
+                const auto revision = binary_codec::Fnv1a64(*text);
+                asset->source.source = std::move(*text);
+                asset->observed.files.emplace_back(asset->source.path, revision);
+                asset->needsDiskRead = false;
+            }
         }
+        // A fragment owns its mutable vertex-pair cache. Keep its selections
+        // ordered, while unrelated fragments use the existing compiler workers.
+        // Vertex assets can be shared across these groups; the Asset guards
+        // prepare and compile each snapshot once before owner publication.
+        std::vector<std::vector<size_t>> groups;
+        std::unordered_map<const Asset *, size_t> fragments;
+        for (size_t index = 0; index < work.size(); ++index) {
+            const auto [entry, inserted] = fragments.try_emplace(work[index].fragment.get(), groups.size());
+            if (inserted)
+                groups.emplace_back();
+            groups[entry->second].push_back(index);
+        }
+        const auto compileGroup = [&](const std::vector<size_t> &indices) {
+            for (const auto index : indices) {
+                if (Canceled())
+                    return;
+                try {
+                    CompileMaterial(work[index]);
+                } catch (...) {
+                    work[index].failure = std::current_exception();
+                    return;
+                }
+            }
+        };
+        if (groups.size() > 1 && JobSystem::IsAvailable() && !JobSystem::Get().IsInline()) {
+            auto &jobs = JobSystem::Get();
+            std::vector<JobHandle> pending;
+            pending.reserve(groups.size());
+            try {
+                for (const auto &group : groups)
+                    pending.push_back(jobs.Schedule([&, indices = &group] { compileGroup(*indices); },
+                                                    JobDomain::Asset, JobPriority::Normal, JobAffinity::WorkerOnly));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            // Help only these dependencies and release the parent's domain
+            // permit. Even a pool occupied by scene tickets can run their
+            // compiler groups, and cancellation cannot leave a child using us.
+            for (const auto &pendingGroup : pending)
+                jobs.WaitDependency(pendingGroup);
+        } else {
+            for (const auto &group : groups)
+                compileGroup(group);
+        }
+        for (const auto &item : work)
+            if (item.failure)
+                std::rethrow_exception(item.failure);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -261,6 +481,25 @@ bool LinkedShaderProgramLoadTicket::Cancel() noexcept
     return !m_state->job.IsValid() || m_state->job.Cancel();
 }
 
+void Infernux::DrainShaderPreparations()
+{
+    for (auto &[stages, identity] : m_linkedShaderPreparations) {
+        if (!identity)
+            continue;
+        for (const auto &weakState : identity->pending) {
+            if (auto state = weakState.lock()) {
+                state->Supersede();
+                if (state->job.IsValid() && JobSystem::IsAvailable())
+                    JobSystem::Get().WaitPassiveCompletion(state->job);
+                for (auto &item : state->work)
+                    item.preparedDeviceProgram.reset();
+            }
+        }
+        identity->pending.clear();
+    }
+    m_linkedShaderPreparations.clear();
+}
+
 void Infernux::RetireShaderPreparations(const std::vector<std::string> &sourcePaths)
 {
     const std::unordered_set<std::string> changed(sourcePaths.begin(), sourcePaths.end());
@@ -288,6 +527,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(
     auto state = ticket->m_state;
     state->ownerThread = std::this_thread::get_id();
     state->owner = this;
+    state->renderer = m_renderer.get();
     auto *database = GetAssetDatabase();
     state->database = database;
     if (!m_renderer || !database)
@@ -295,7 +535,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(
     state->checkedAssetGeneration = database->GetQueryGeneration();
     state->cacheDirectory = ProjectCacheDirectory(database->GetProjectRoot());
     state->catalog = database->CaptureShaderCatalog();
-    ShaderAuthorObservationValidator validate(*database);
+    ShaderAuthorObservationValidator validate(*state->catalog);
 
     const auto pathFor = [&](const ShaderAssetReference &reference, const char *stage) {
         if (!reference.guid.empty()) {
@@ -320,14 +560,41 @@ Infernux::BeginPrepareLinkedShaderPrograms(
         const auto found = snapshots.find(path);
         if (found != snapshots.end())
             return found->second;
-        auto text = path.empty() ? std::nullopt : ReadAuthorText(path);
+        if (path.empty())
+            throw std::invalid_argument(std::string("Material ") + stage + " source is unavailable: " + path);
+        const auto stat = StatAuthorFile(path);
+        if (stat.exists && stat.cacheable) {
+            if (auto cachedText = TryReadCachedAuthorText(path, stat)) {
+                auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
+                asset->guid = state->catalog->GetGuidFromPath(path);
+                asset->stageName = stage;
+                asset->fileStat = stat;
+                const auto revision = binary_codec::Fnv1a64(*cachedText);
+                asset->source = {"asset_" + asset->guid, path, std::move(*cachedText)};
+                state->sourceReads.files.emplace_back(path, revision);
+                snapshots.emplace(path, asset);
+                state->assets.push_back(asset);
+                return asset;
+            }
+            auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
+            asset->guid = state->catalog->GetGuidFromPath(path);
+            asset->stageName = stage;
+            asset->fileStat = stat;
+            asset->needsDiskRead = true;
+            asset->source = {"asset_" + asset->guid, path, {}};
+            snapshots.emplace(path, asset);
+            state->assets.push_back(asset);
+            return asset;
+        }
+        auto text = ReadAuthorTextWithStat(path, stat);
         if (!text) {
-            if (!path.empty())
-                state->sourceReads.files.emplace_back(path, std::nullopt);
+            state->sourceReads.files.emplace_back(path, std::nullopt);
             throw std::invalid_argument(std::string("Material ") + stage + " source is unavailable: " + path);
         }
         auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
         asset->guid = state->catalog->GetGuidFromPath(path);
+        asset->stageName = stage;
+        asset->fileStat = stat;
         const auto revision = binary_codec::Fnv1a64(*text);
         asset->source = {"asset_" + asset->guid, path, std::move(*text)};
         state->sourceReads.files.emplace_back(path, revision);
@@ -383,9 +650,30 @@ Infernux::BeginPrepareLinkedShaderPrograms(
             if (!vertexPath.empty() && !standardVertex) {
                 work.vertex = freeze(vertexPath, "vertex");
             }
-            identity.sourceStamp = binary_codec::Fnv1a64(work.fragment->source.source);
-            if (work.vertex)
-                identity.sourceStamp = binary_codec::Fnv1a64(work.vertex->source.source, identity.sourceStamp);
+            const auto hashWord = [](uint64_t word, uint64_t seed) {
+                return binary_codec::Fnv1a64(
+                    std::string_view(reinterpret_cast<const char *>(&word), sizeof(uint64_t)), seed);
+            };
+            // Preserve the same file receipt before and after deferred bytes
+            // become available. Resolving a source must not supersede another
+            // ticket for that unchanged receipt.
+            identity.statStamp = binary_codec::Fnv1a64(work.fragment->source.path);
+            identity.statStamp = hashWord(work.fragment->fileStat.fileSize, identity.statStamp);
+            identity.statStamp = hashWord(work.fragment->fileStat.writeStamp, identity.statStamp);
+            identity.statStamp = hashWord(work.fragment->fileStat.virtualFile, identity.statStamp);
+            if (work.vertex) {
+                identity.statStamp = binary_codec::Fnv1a64(work.vertex->source.path, identity.statStamp);
+                identity.statStamp = hashWord(work.vertex->fileStat.fileSize, identity.statStamp);
+                identity.statStamp = hashWord(work.vertex->fileStat.writeStamp, identity.statStamp);
+                identity.statStamp = hashWord(work.vertex->fileStat.virtualFile, identity.statStamp);
+            }
+            if (work.fragment->needsDiskRead || (work.vertex && work.vertex->needsDiskRead)) {
+                identity.stampResolved = false;
+            } else {
+                identity.sourceStamp = binary_codec::Fnv1a64(work.fragment->source.source);
+                if (work.vertex)
+                    identity.sourceStamp = binary_codec::Fnv1a64(work.vertex->source.source, identity.sourceStamp);
+            }
         } catch (...) {
             work.failure = std::current_exception();
         }
@@ -400,7 +688,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(
         // edit must supersede a ticket even when it needed no compiler work.
         state->sources.emplace_back(stages, current);
         const auto cached = m_linkedShaderProgramCache.find(stages);
-        const bool programReady = cached != m_linkedShaderProgramCache.end() &&
+        const bool programReady = current->stampResolved && cached != m_linkedShaderProgramCache.end() &&
                                   cached->second.sourceStamp == current->sourceStamp &&
                                   m_renderer->HasShaderProgramArtifact(cached->second.programKey);
         // A renderer artifact alone does not retain the ShaderAsset pair cache
@@ -426,7 +714,8 @@ Infernux::BeginPrepareLinkedShaderPrograms(
     return ticket;
 }
 
-bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket)
+bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket,
+                                             size_t maxPrograms)
 {
     if (!ticket || !ticket->m_state)
         return false;
@@ -468,7 +757,8 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
         materials.push_back(std::move(material));
     }
     const auto generation = database ? database->GetQueryGeneration() : 0;
-    if (complete || generation != state.checkedAssetGeneration) {
+    const bool generationChanged = generation != state.checkedAssetGeneration;
+    if ((complete && !state.completeObservationsValidated) || generationChanged) {
         for (const auto &[guid, path] : state.sourcePaths)
             current = current && database && database->GetPathFromGuid(guid) == path;
         for (const auto &[stages, identity] : state.sources) {
@@ -479,15 +769,18 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
         }
         state.checkedAssetGeneration = generation;
     }
-    if (complete && current && database) {
+    if (complete && current && database &&
+        (maxPrograms == 0 || !state.completeObservationsValidated || generationChanged)) {
         ShaderAuthorObservationValidator validate(*database);
         current = validate.IsCurrent(state.sourceReads);
         for (const auto &accepted : state.cached)
             current = current && validate.IsCurrent(*accepted);
         for (const auto &asset : state.assets)
             current = current && validate.IsCurrent(asset->observed);
-        for (const auto &work : state.work)
-            current = current && validate.IsCurrent(work.observed);
+        for (size_t index = state.commitCursor; index < state.work.size(); ++index)
+            current = current && validate.IsCurrent(state.work[index].observed);
+        if (current)
+            state.completeObservationsValidated = true;
     }
     if (!current) {
         state.Supersede();
@@ -497,25 +790,98 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
         return false;
     if (state.failure)
         std::rethrow_exception(state.failure);
+
+    if (maxPrograms > 0) {
+        auto publishAsset = [&](const std::shared_ptr<LinkedShaderProgramLoadTicket::State::Asset> &asset) {
+            if (asset && asset->compiled && !asset->published) {
+                registry.PublishShader(asset->guid, asset->compiled);
+                asset->published = true;
+            }
+        };
+        size_t publishedPrograms = 0;
+        while (state.commitCursor < state.work.size()) {
+            auto &work = state.work[state.commitCursor];
+            publishAsset(work.fragment);
+            publishAsset(work.vertex);
+            if (!work.identity->stampResolved && work.fragment) {
+                uint64_t resolvedStamp = binary_codec::Fnv1a64(work.fragment->source.source);
+                if (work.vertex)
+                    resolvedStamp = binary_codec::Fnv1a64(work.vertex->source.source, resolvedStamp);
+                work.identity->sourceStamp = resolvedStamp;
+                work.identity->stampResolved = true;
+            }
+            if (!work.ui) {
+                if (!m_renderer->PublishPreparedShaderProgramArtifact(work.program, work.preparedDeviceProgram))
+                    throw std::runtime_error("Renderer rejected the prepared shader program batch");
+                work.preparedDeviceProgram.reset();
+                for (const auto &material : materials) {
+                    if (material->GetShaderStages() == work.stages)
+                        material->SynchronizeShaderPropertyDefaults(work.program);
+                }
+                auto &entry = m_linkedShaderProgramCache[work.stages];
+                entry.sourceStamp = work.identity->sourceStamp;
+                entry.programKey = work.program.key;
+                entry.lastError.clear();
+                const auto &meta = work.renderMeta;
+                m_renderer->StoreShaderRenderMeta(work.stages.fragmentKey, meta.cullMode, meta.depthWrite,
+                                                  meta.depthTest, meta.blend, meta.queue, meta.passTag, meta.stencil,
+                                                  meta.alphaClip);
+                ++publishedPrograms;
+            }
+            work.identity->accepted = std::make_shared<const ShaderAuthorObservations>(std::move(work.observed));
+            work.identity->acceptedUi = work.ui;
+            ++state.commitCursor;
+            if (publishedPrograms >= maxPrograms && state.commitCursor < state.work.size())
+                return false;
+        }
+        for (const auto &asset : state.assets)
+            publishAsset(asset);
+        state.committed = true;
+        return true;
+    }
+
     std::vector<ShaderProgramArtifact> programs;
     std::unordered_map<ShaderStagePair, const ShaderProgramArtifact *, ShaderStagePairHash> publications;
+    bool allHavePreparedDevice = true;
     for (const auto &work : state.work) {
         if (work.ui)
             continue;
         programs.push_back(work.program);
-        publications.emplace(work.stages, &work.program);
+        if (!publications.emplace(work.stages, &work.program).second || !work.program.IsValid())
+            throw std::runtime_error("Renderer rejected the prepared shader program batch");
+        allHavePreparedDevice = allHavePreparedDevice && static_cast<bool>(work.preparedDeviceProgram);
     }
-    if (!programs.empty() && !m_renderer->PublishShaderProgramArtifacts(programs))
-        throw std::runtime_error("Renderer rejected the prepared shader program batch");
+    if (!programs.empty()) {
+        if (allHavePreparedDevice) {
+            for (auto &work : state.work) {
+                if (work.ui)
+                    continue;
+                if (!m_renderer->PublishPreparedShaderProgramArtifact(work.program, work.preparedDeviceProgram))
+                    throw std::runtime_error("Renderer rejected the prepared shader program batch");
+                work.preparedDeviceProgram.reset();
+            }
+        } else if (!m_renderer->PublishShaderProgramArtifacts(programs)) {
+            throw std::runtime_error("Renderer rejected the prepared shader program batch");
+        }
+    }
     for (const auto &asset : state.assets)
-        if (asset->compiled)
+        if (asset->compiled && !asset->published) {
             registry.PublishShader(asset->guid, asset->compiled);
+            asset->published = true;
+        }
     for (const auto &material : materials) {
         const auto program = publications.find(material->GetShaderStages());
         if (program != publications.end())
             material->SynchronizeShaderPropertyDefaults(*program->second);
     }
     for (auto &work : state.work) {
+        if (!work.identity->stampResolved && work.fragment) {
+            uint64_t resolvedStamp = binary_codec::Fnv1a64(work.fragment->source.source);
+            if (work.vertex)
+                resolvedStamp = binary_codec::Fnv1a64(work.vertex->source.source, resolvedStamp);
+            work.identity->sourceStamp = resolvedStamp;
+            work.identity->stampResolved = true;
+        }
         work.identity->accepted = std::make_shared<const ShaderAuthorObservations>(std::move(work.observed));
         work.identity->acceptedUi = work.ui;
         if (work.ui)
@@ -528,6 +894,7 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
         m_renderer->StoreShaderRenderMeta(work.stages.fragmentKey, meta.cullMode, meta.depthWrite, meta.depthTest,
                                           meta.blend, meta.queue, meta.passTag, meta.stencil, meta.alphaClip);
     }
+    state.commitCursor = state.work.size();
     state.committed = true;
     return true;
 }

@@ -39,7 +39,9 @@ struct MaterialRevision
     };
 
     MaterialRevision(const RenderWorldFrame &world, uint64_t textureGeneration)
-        : worldId(world.WorldId()), epoch(world.SimulationEpoch()), textures(textureGeneration)
+        : worldId(world.WorldId()), epoch(world.SimulationEpoch()), textures(textureGeneration),
+          structuralRevision(world.StructuralRevision()), meshMaterialRevision(world.MeshMaterialRevision()),
+          contentRevision(world.ContentRevision())
     {
         surfaces.reserve(world.DrawCalls().drawCalls.size());
         for (const auto &draw : world.DrawCalls().drawCalls)
@@ -48,10 +50,15 @@ struct MaterialRevision
                                     UsesRayMaterialParameters(draw.material.get()) ? draw.parameterBlock : nullptr});
     }
 
-    bool Matches(const RenderWorldFrame &world, uint64_t textureGeneration) const noexcept
+    bool Matches(const RenderWorldFrame &world, uint64_t textureGeneration, const RayLitMaterialLayout &layout) const
     {
         if (worldId != world.WorldId() || epoch != world.SimulationEpoch() || textures != textureGeneration)
             return false;
+        if (structuralRevision == world.StructuralRevision() &&
+            meshMaterialRevision == world.MeshMaterialRevision() &&
+            contentRevision == world.ContentRevision()) {
+            return true;
+        }
         size_t surface = 0;
         for (const auto &draw : world.DrawCalls().drawCalls) {
             if (!draw.indexCount)
@@ -59,18 +66,36 @@ struct MaterialRevision
             if (surface == surfaces.size())
                 return false;
             const auto &previous = surfaces[surface++];
-            if (previous.id != draw.surfaceId || previous.material != draw.material ||
-                (previous.parameters != draw.parameterBlock && UsesRayMaterialParameters(draw.material.get())))
+            if (previous.id != draw.surfaceId || previous.material != draw.material)
                 return false;
+            if (previous.parameters != draw.parameterBlock && UsesRayMaterialParameters(draw.material.get()) &&
+                !layout.SameParameters(*draw.material, previous.parameters.get(), draw.parameterBlock.get())) {
+                return false;
+            }
         }
-        return surface == surfaces.size();
+        if (surface != surfaces.size())
+            return false;
+        size_t updateIdx = 0;
+        for (const auto &draw : world.DrawCalls().drawCalls) {
+            if (!draw.indexCount)
+                continue;
+            auto &previous = surfaces[updateIdx++];
+            previous.parameters = UsesRayMaterialParameters(draw.material.get()) ? draw.parameterBlock : nullptr;
+        }
+        structuralRevision = world.StructuralRevision();
+        meshMaterialRevision = world.MeshMaterialRevision();
+        contentRevision = world.ContentRevision();
+        return true;
     }
 
     uint64_t worldId, epoch, textures;
+    mutable uint64_t structuralRevision = 0;
+    mutable uint64_t meshMaterialRevision = 0;
+    mutable uint64_t contentRevision = 0;
     // These are immutable publications from the frozen World, not the live authors.
     // Retain their owners after publication so allocator address reuse cannot match
     // a later material edit. Pose, camera and light changes do not change this key.
-    std::vector<Surface> surfaces;
+    mutable std::vector<Surface> surfaces;
 };
 
 uint64_t PageWindow(uint64_t gpuNanoseconds) noexcept
@@ -105,12 +130,24 @@ bool SameMaterialRecords(const ShaderTargetCode &a, const ShaderTargetCode &b)
            nlohmann::json::parse(b.reflection).value("infernux_ray_surfaces", nlohmann::json::array());
 }
 
+constexpr uint64_t InlineTableByteLimit = 4 * 1024 * 1024;
+
+uint64_t RoundTableStorageBytes(const rhi::Device &device, uint64_t bytes) noexcept
+{
+    uint64_t capacity = 64ull * 1024ull;
+    while (capacity < bytes && capacity <= (std::numeric_limits<uint64_t>::max)() / 2)
+        capacity *= 2;
+    if (capacity < bytes || !device.GetCapabilities().IsStorageBufferRangeValid(0, capacity))
+        return bytes;
+    return capacity;
+}
+
 std::shared_ptr<const rhi::BufferResource> AllocateTable(rhi::Device &device, uint64_t bytes)
 {
     if (!device.GetCapabilities().IsStorageBufferRangeValid(0, bytes))
         throw std::length_error("Ray material table exceeds the device storage range");
     rhi::BufferDesc desc;
-    desc.byteSize = bytes;
+    desc.byteSize = RoundTableStorageBytes(device, bytes);
     desc.usage = rhi::BufferUsageFlags::Storage;
     desc.memory = rhi::BufferMemory::Upload;
     desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute;
@@ -326,14 +363,14 @@ RayWorldMaterialBinding RayWorldMaterials::Acquire(const std::shared_ptr<const R
             layout = std::make_shared<RayLitMaterialLayout>(*program);
         m_layouts.push_back({program, layout});
     }
-    if (!request || !request->revision.Matches(*world, textureContentGeneration) || request->layout != layout) {
+    if (!request || !request->revision.Matches(*world, textureContentGeneration, *layout) || request->layout != layout) {
         request.reset();
         m_requests.erase(
             std::remove_if(m_requests.begin(), m_requests.end(), [](const auto &entry) { return entry.expired(); }),
             m_requests.end());
         for (const auto &entry : m_requests) {
-            if (auto item = entry.lock(); item && item->revision.Matches(*world, textureContentGeneration) &&
-                                                item->layout == layout) {
+            if (auto item = entry.lock(); item && item->layout == layout &&
+                                                item->revision.Matches(*world, textureContentGeneration, *layout)) {
                 request = std::move(item);
                 break;
             }
@@ -342,12 +379,71 @@ RayWorldMaterialBinding RayWorldMaterials::Acquire(const std::shared_ptr<const R
             auto item = std::make_shared<RayWorldMaterialRequest>(
                 world, layout, MaterialRevision(*world, textureContentGeneration));
             m_requests.emplace_back(item);
-            m_waiting.emplace_back(item);
+            if (!TryPublishInline(item)) {
+                m_waiting.emplace_back(item);
+                m_owner.Wake(m_source);
+            }
             request = std::move(item);
-            m_owner.Wake(m_source);
         }
     }
     return {request->value, static_cast<bool>(request->world), request->error};
+}
+
+bool RayWorldMaterials::TryPublishInline(const std::shared_ptr<RayWorldMaterialRequest> &request)
+{
+    if (m_active || !m_waiting.empty() || m_atlases.empty())
+        return false;
+    try {
+        std::map<RayWorldMaterialBuild::TextureKey, std::optional<RayLitTexture>> capturedTextures;
+        const std::shared_ptr<RaySourceTextureLease> noLease;
+        auto input = request->layout->Capture(
+            request->world->DrawCalls(),
+            [&](const InxMaterial &material, const RendererParameterBlock *parameters, std::string_view property)
+                -> std::optional<RayLitTexture> {
+                const RayWorldMaterialBuild::TextureKey key{reinterpret_cast<uintptr_t>(&material),
+                                                           reinterpret_cast<uintptr_t>(parameters), property};
+                auto [it, inserted] = capturedTextures.try_emplace(key);
+                if (inserted)
+                    it->second = m_resolve(material, parameters, property, noLease);
+                return it->second;
+            });
+        if (!input || input->materials.empty() || input->materials.size() > InlineTableByteLimit)
+            return false;
+        auto prepared =
+            PrepareRayTexturePages(m_device.GetDeviceId(), m_device.GetCapabilities(), m_atlasByteBudget,
+                                   PageWindow(m_owner.ResourceState(FrameWorkResource::Gpu).limit), input->sources);
+        if (!prepared.plan)
+            return false;
+        std::shared_ptr<const RayWorldMaterialAtlas> matchedAtlas;
+        for (const auto &entry : m_atlases) {
+            if (auto atlas = entry.lock()) {
+                if (auto slots = atlas->FindSlots(*prepared.plan)) {
+                    prepared.plan->slots = std::move(*slots);
+                    matchedAtlas = std::move(atlas);
+                    break;
+                }
+            }
+        }
+        if (!matchedAtlas)
+            return false;
+        input->ApplyPageSlots(prepared.plan->slots);
+        auto materials = AllocateTable(m_device, input->materials.size());
+        if (!m_device.WriteBuffer(materials->GetBuffer(), 0, input->materials.data(), input->materials.size()))
+            return false;
+        auto value = std::make_shared<RayWorldMaterialPublication>();
+        value->materials = std::move(materials);
+        value->pages = matchedAtlas->pages;
+        value->atlas = matchedAtlas;
+        m_residentAtlases.erase(std::remove(m_residentAtlases.begin(), m_residentAtlases.end(), matchedAtlas),
+                                m_residentAtlases.end());
+        m_residentAtlases.push_back(std::move(matchedAtlas));
+        request->value = std::move(value);
+        request->world.reset();
+        m_lastCompletedRequest = request;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::string RayWorldMaterials::DescribePreparation(

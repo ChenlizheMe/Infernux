@@ -14,8 +14,8 @@ if __name__ != "__main__":
 
 CASES = [
     *(f"timeline-{kind}-{mode}" for kind in ("sprite", "skeletal")
-      for mode in ("transition", "hold", "loop", "clear")),
-    "sprite-shared", "sprite-distinct", "sprite-restart",
+      for mode in ("transition", "hold", "loop", "clear", "additive")),
+    "sprite-shared", "sprite-distinct", "sprite-restart", "sprite-external-sample",
     "sprite-terminal-exact", "sprite-terminal-overshoot",
     "events-long", "events-partitioned", "events-boundary",
     "events-reentrant-switch", "events-reentrant-terminal", "events-reentrant-restart",
@@ -43,7 +43,7 @@ def exercise(project, case):
     from infernux.components.skeletal_animator import SkeletalAnimator
     from infernux.components.builtin.sprite_renderer import SpriteRenderer
     from infernux.components.builtin.skinned_mesh_renderer import SkinnedMeshRenderer
-    from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe, APPLY_ABSOLUTE
+    from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe, APPLY_ABSOLUTE, APPLY_ADDITIVE
     from infernux.core.anim_state_machine import AnimStateMachine, AnimState, AnimTransition
     from infernux.core.animation_clip import AnimationClip, AnimationFrame
     from infernux.core.animation_event import AnimationEvent
@@ -65,9 +65,11 @@ def exercise(project, case):
         assert handle and handle.guid
         return handle.guid
 
-    def attach(fsm, kind="sprite"):
+    def attach(fsm, kind="sprite", *, base_pose=None):
         guid = save("Controller", ".animfsm", fsm)
         owner = SceneManager.instance().get_active_scene().create_game_object("Animator")
+        if base_pose is not None:
+            owner.transform.set_local_trs(*base_pose)
         owner.add_component(SpriteRenderer if kind == "sprite" else SkinnedMeshRenderer)
         actor = owner.add_component(SpriteAnimator if kind == "sprite" else SkeletalAnimator)
         actor.controller = AnimStateMachineRef(guid=guid)
@@ -82,10 +84,14 @@ def exercise(project, case):
         manager.set_active_scene(manager.create_scene("Playback"))
         if case.startswith("timeline-"):
             _, kind, mode = case.split("-")
-            timeline = AnimationTimeline(duration=1.0, apply_mode=APPLY_ABSOLUTE, keyframes=[
-                TimelineKeyframe(time=0.0, position=[0.0, 0.0, 0.0]),
-                TimelineKeyframe(time=1.0, position=[8.0, 0.0, 0.0]),
-            ])
+            additive = mode == "additive"
+            timeline = AnimationTimeline(
+                duration=1.0, apply_mode=APPLY_ADDITIVE if additive else APPLY_ABSOLUTE, keyframes=[
+                    TimelineKeyframe(time=0.0, position=[0.0, 0.0, 0.0]),
+                    TimelineKeyframe(time=1.0, position=[8.0, 0.0, 0.0],
+                                     rotation=[0.0, 20.0, 0.0], scale=[3.0, 2.0, 1.0]),
+                ],
+            )
             guid = save("Motion", ".animtimeline", timeline)
             first = AnimState(name="A", kind="timeline", timeline_guid=guid, loop=mode == "loop")
             second = AnimState(name="B", kind="timeline", timeline_guid=guid, loop=False)
@@ -93,8 +99,14 @@ def exercise(project, case):
                 first.transitions = [AnimTransition(target_state="B")]
             owner, actor = attach(AnimStateMachine(
                 mode="2d" if kind == "sprite" else "3d", default_state="A", states=[first, second],
-            ), kind)
+            ), kind, base_pose=(5, 2, 3, 0, 10, 0, 2, 4, 1) if additive else None)
             advance = actor.animation_update if kind == "skeletal" else actor.update
+            if additive:
+                advance(0.5)
+                assert tuple(owner.transform.local_position) == pytest.approx((9.0, 2.0, 3.0))
+                assert tuple(owner.transform.local_euler_angles) == pytest.approx((0.0, 20.0, 0.0), abs=1e-4)
+                assert tuple(owner.transform.local_scale) == pytest.approx((4.0, 6.0, 1.0))
+                return
             if mode == "clear":
                 actor.controller = None
                 actor.reload_controller()
@@ -125,12 +137,13 @@ def exercise(project, case):
         Image.new("RGBA", (3, 1), (255, 255, 255, 255)).save(texture_path)
         texture = AssetManager.import_asset(str(texture_path))
         ids = [f"{index + 1:032x}" for index in range(3)]
-        assert write_texture_import_settings(str(texture_path), TextureImportSettings(
+        settings = TextureImportSettings(
             texture_type=TextureType.SPRITE, sprite_frames=[
                 SpriteFrame(stable_id=value, name=str(index), x=index, y=0, w=1, h=1)
                 for index, value in enumerate(ids)
             ],
-        ))
+        )
+        assert write_texture_import_settings(str(texture_path), settings)
 
         def clip(name, frames, *, events=()):
             return save(name, ".animclip2d", AnimationClip(
@@ -138,6 +151,60 @@ def exercise(project, case):
                 frames=[AnimationFrame(sprite_frame_id=value) for value in frames],
                 fps=2.0, events=list(events),
             ))
+
+        if case == "sprite-external-sample":
+            assert AssetManager.reimport_asset(str(texture_path))
+            second_path = project / "Assets" / "NextSheet.png"
+            Image.new("RGBA", (3, 1), (0, 0, 0, 255)).save(second_path)
+            second = AssetManager.import_asset(str(second_path))
+            assert second.guid != texture.guid
+            assert write_texture_import_settings(str(second_path), settings)
+            assert AssetManager.reimport_asset(str(second_path))
+
+            calls = []
+
+            class Receiver(InxComponent):
+                def on_animation_event(self, function, string_arg, number_arg):
+                    calls.append(function)
+
+            owner = manager.get_active_scene().create_game_object("Externally clocked sprite")
+            renderer = owner.add_component(SpriteRenderer)
+            actor = owner.add_component(SpriteAnimator)
+            owner.add_component(Receiver)
+            sample = AnimationClip(frames=[AnimationFrame(sprite_frame_id=id_) for id_ in ids],
+                                   fps=2.0, events=[AnimationEvent(0.25, "crossed")])
+            # A timeline may expose the opening frame before the first start callback.
+            actor.sample_clip(sample, 0.5, texture_guid=texture.guid)
+            native = renderer._get_bound_native_component()
+            assert (native.sprite_guid, native.frame_id) == (texture.guid, ids[1])
+            # Both pages deliberately reuse the same local sprite IDs.
+            actor.sample_clip(sample, 0.5, texture_guid=second.guid)
+            assert (native.sprite_guid, native.frame_id) == (second.guid, ids[1])
+            for time, loop, expected in ((10, False, ids[2]), (1.5, True, ids[0]),
+                                         (0.5, False, ids[1]), (-1, False, ids[0])):
+                actor.sample_clip(sample, time, loop=loop)
+                assert (native.sprite_guid, native.frame_id) == (second.guid, expected)
+            actor.sample_clip(AnimationClip(), 1.0, texture_guid=texture.guid)
+            assert (native.sprite_guid, native.frame_id) == (second.guid, ids[0])
+            assert not actor.is_playing and actor.current_state == "" and actor.normalized_time == 0.0
+
+            # Sampling a running FSM leaves its clock and event cursor intact.
+            playing = clip("Playing", ids, events=[AnimationEvent(0.25, "crossed")])
+            actor.controller = AnimStateMachineRef(guid=save(
+                "Clocked", ".animfsm", AnimStateMachine(default_state="A", states=[
+                    AnimState(name="A", clip_guid=playing, loop=False),
+                ]),
+            ))
+            actor.awake()
+            actor.start()
+            actor.update(0.125)
+            actor.sample_clip(sample, 1.0, texture_guid=texture.guid)
+            assert actor.normalized_time == pytest.approx(0.125 / sample.duration)
+            assert actor.current_state == "A" and actor.is_playing and not calls
+            assert native.frame_id == ids[2]
+            actor.update(0.375)
+            assert native.frame_id == ids[1] and calls == ["crossed"]
+            return
 
         if case.startswith("events-reentrant-"):
             terminal = case.endswith("terminal")

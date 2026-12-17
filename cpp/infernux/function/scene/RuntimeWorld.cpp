@@ -50,6 +50,15 @@ PhysicsBackend RuntimeWorld::GetPhysicsBackend() const noexcept
     return physics->backend;
 }
 
+bool RuntimeWorld::HasGpuPhysicsComputeWork() const noexcept
+{
+    if (!physics || physics->backend != PhysicsBackend::GPU)
+        return false;
+    if (stores.physics && stores.physics->GetAliveRigidbodyCount(*this) > 0)
+        return true;
+    return !physics->participants.empty() || !physics->gpuJointAuthors.empty() || physics->HasUnsealedGpuWork();
+}
+
 RuntimeWorld::~RuntimeWorld()
 {
     const WorldExecutionScope worldScope(this);

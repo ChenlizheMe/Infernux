@@ -212,6 +212,10 @@ void Component::CallOnDestroy()
     }
 
     m_isBeingDestroyed = true;
+    if (m_gameObject) {
+        if (Scene *scene = m_gameObject->GetScene())
+            scene->BumpComponentLifetimeVersion();
+    }
 
     if (m_wasEnabled) {
         CallOnDisable();

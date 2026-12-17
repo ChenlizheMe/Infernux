@@ -73,8 +73,7 @@ def _publish():
             publication.rollback()
 
 
-@pytest.mark.parametrize("scheduled", [False, True])
-def test_callback_diagnostic_resolves_only_after_that_phase_succeeds(monkeypatch, scheduled, _publish):
+def test_callback_diagnostic_resolves_only_after_that_phase_succeeds(monkeypatch, _publish):
     from infernux.debug import Debug, DebugConsole
 
     monkeypatch.setattr(DebugConsole, "_instance", None)
@@ -99,10 +98,7 @@ def test_callback_diagnostic_resolves_only_after_that_phase_succeeds(monkeypatch
     frame = scheduler.begin_frame()
 
     def invoke(phase):
-        if scheduled:
-            frame.execute_phase(phase, 0.016)
-        else:
-            getattr(probe, "_call_" + phase)(0.016)
+        frame.execute_phase(phase, 0.016)
 
     try:
         Debug.log_error("unrelated history")
@@ -276,7 +272,52 @@ def test_phase_plan_is_not_rebuilt_for_update_or_helper_replacement(_publish):
     assert scheduler.profiler_snapshot()["plan_builds"] == 1
 
 
-def test_direct_lifecycle_entry_requires_a_published_epoch_descriptor():
+def test_native_phase_continuations_keep_their_admission_clock_and_delta(monkeypatch):
+    from types import SimpleNamespace
+    from infernux.components import _component_lifecycle as lifecycle
+
+    manager = SimpleNamespace(simulation_epoch=1, fixed_step_index=3,
+                              _frame_time=SimpleNamespace(frame_count=8))
+    monkeypatch.setattr(lifecycle, "_get_scene_manager", lambda: manager)
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    calls = []
+
+    class YieldingFrame:
+        dispatch_plan = {"update": (1, 2), "fixed_update": (1, 2), "physics_pre_step": (1, 2)}
+        update_callbacks = {}
+
+        def execute_phase(self, phase, delta, *, cursor, dispatch_frame):
+            calls.append((phase, delta, dispatch_frame, cursor[0]))
+            cursor[0] += 1
+
+    first, later = YieldingFrame(), YieldingFrame()
+    scheduler._native_frame = first
+    scheduler.execute_native_phase("update", .1)
+    scheduler.execute_native_phase("fixed_update", .02)
+    scheduler._native_frame = later
+    scheduler.execute_native_phase("physics_pre_step", .02)
+    assert scheduler._resume_native_phase("update")
+    assert calls[-1] == ("update", .1, first, 1)
+
+    manager.fixed_step_index += 1
+    assert scheduler._resume_native_phase("fixed_update")
+    assert len(calls) == 4
+    scheduler.execute_native_phase("fixed_update", .03)
+    assert calls[-1] == ("fixed_update", .03, later, 0)
+    assert scheduler._resume_native_phase("physics_pre_step")
+    assert len(calls) == 5
+    scheduler.execute_native_phase("fixed_update", .09)
+    assert calls[-1] == ("fixed_update", .03, later, 1)
+
+    manager._frame_time.frame_count += 1
+    scheduler.execute_native_phase("update", .2)
+    assert calls[-1] == ("update", .2, later, 0)
+    manager.simulation_epoch += 1
+    assert scheduler._resume_native_phase("update")
+    assert len(calls) == 7
+
+
+def test_scheduled_lifecycle_uses_published_epoch_for_instance_static_and_class_methods():
     extra_calls = []
 
     class DirectEntryProbe(ComponentLifecycleMixin):
@@ -307,19 +348,24 @@ def test_direct_lifecycle_entry_requires_a_published_epoch_descriptor():
     probe = DirectEntryProbe()
     publication = publish_runtime_dispatch_epoch((DirectEntryProbe,))
     publication.commit()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    scheduler.register_component(probe)
+    frame = scheduler.begin_frame()
     try:
-        probe._call_update(0.1)
-        probe._call_fixed_update(0.1)
-        probe._call_late_update(0.1)
+        frame.execute_phase("fixed_update", 0.1)
+        frame.execute_phase("update", 0.1)
+        frame.execute_phase("late_update", 0.1)
         descriptor = current_runtime_epoch().require_descriptor(DirectEntryProbe)
         assert len(descriptor.phase_invokers) == 6
-        descriptor.phase_invokers[3](probe, 0.2)
-        descriptor.phase_invokers[4](probe, 0.3)
+        frame.execute_phase("physics_pre_step", 0.2)
+        frame.execute_phase("physics_post_step", 0.3)
         assert extra_calls == [("static", 0.2), (DirectEntryProbe, 0.3)]
-        assert probe.calls == ["update", "fixed", "late"]
+        assert probe.calls == ["fixed", "update", "late"]
         assert "_runtime_phase_dispatch" not in DirectEntryProbe.__dict__
         assert "_runtime_phase_invokers" not in DirectEntryProbe.__dict__
     finally:
+        frame.close()
+        scheduler.unregister_component(probe)
         publication.rollback()
 
 

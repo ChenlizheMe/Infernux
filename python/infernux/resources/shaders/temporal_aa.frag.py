@@ -85,11 +85,12 @@ class TemporalAA(shader.fullscreen):
         near_y = shader.exp2(near_scale * y_squared)
         wide_x = shader.exp2(wide_scale * x_squared)
         wide_y = shader.exp2(wide_scale * y_squared)
+        ones = shader.vec3(1.0)
+        current_weight = shader.dot(near_x, ones) * shader.dot(near_y, ones)
+        inverse_moment_weight = 1.0 / (shader.dot(wide_x, ones) * shader.dot(wide_y, ones))
         current = shader.vec4(0.0)
-        current_weight = 0.0
         moment = shader.vec4(0.0)
         moment_sq = shader.vec4(0.0)
-        moment_weight = 0.0
         color_min = shader.vec4(1.0e30)
         color_max = shader.vec4(-1.0e30)
         horizontal = shader.vec3(0.0)
@@ -106,10 +107,8 @@ class TemporalAA(shader.fullscreen):
                 near = near_x[x + 1] * near_y[y + 1]
                 wide = wide_x[x + 1] * wide_y[y + 1]
                 current += value * near
-                current_weight += near
                 moment += value * wide
                 moment_sq += value * value * wide
-                moment_weight += wide
                 color_min = shader.min(color_min, value)
                 color_max = shader.max(color_max, value)
         current /= shader.max(1.0e-5, current_weight)
@@ -165,8 +164,8 @@ class TemporalAA(shader.fullscreen):
         elif nearest_depth > 0.0:
             depth_span = 1.0 - raster_eye_depth(center_uv, nearest_depth, camera) / raster_eye_depth(center_uv, farthest_depth, camera)
 
-        mean = moment / moment_weight
-        deviation = shader.sqrt(shader.max(moment_sq / moment_weight - mean * mean, 0.0))
+        mean = moment * inverse_moment_weight
+        deviation = shader.sqrt(shader.max(moment_sq * inverse_moment_weight - mean * mean, 0.0))
         crest = shader.vec2(horizontal.y - shader.max(horizontal.x, horizontal.z),
                            vertical.y - shader.max(vertical.x, vertical.z))
         trough = shader.vec2(shader.min(horizontal.x, horizontal.z) - horizontal.y,
@@ -287,11 +286,15 @@ class TemporalAA(shader.fullscreen):
         if not filtered_history:
             history = taa_color_to_ycbcr(taa_history_sample(self.history_tex, previous_uv, history_size))
         if not depth_matches:
-            # At a silhouette the previous raster phase may have missed this
-            # surface altogether. Carry only color supported by this frame,
-            # with limited feedback and no inherited detail age.
-            bounded = shader.clamp(history, color_min, color_max)
-            resolved = shader.mix(current, bounded, shader.min(self.feedback, 0.5) * detail_confidence)
+            # Thin geometry can miss the center sample at either jitter phase.
+            # Use its wider color footprint while the history stays on this
+            # output pixel. Moving silhouettes still need fast rejection.
+            stable_coverage = (1.0 - shader.smoothstep(0.08, 0.35, raster_motion)) * (
+                1.0 - shader.smoothstep(0.08, 0.35, residual_motion))
+            extent_margin = deviation * (0.5 * stable_coverage)
+            bounded = shader.clamp(history, color_min - extent_margin, color_max + extent_margin)
+            feedback = shader.min(self.feedback, shader.lerp(0.5, 0.88, stable_coverage))
+            resolved = shader.mix(current, bounded, feedback * detail_confidence)
             return (taa_ycbcr_to_color(resolved), guide)
         variation = deviation.x / (mean.x + 1e-5)
         scale = shader.mix(0.5, 1.0, shader.smoothstep(-0.1, 0.3, variation))
@@ -324,6 +327,7 @@ class TemporalAA(shader.fullscreen):
             detail_history = shader.clamp(history, color_min - spread, color_max + spread)
         clipped = shader.mix(shader.clamp(history, lo, hi), detail_history, retain_detail)
         weight = shader.mix(weight, (1.0 - self.feedback) * 0.5, retain_detail)
+        weight = shader.lerp(weight, shader.min(weight, 0.045), stable_edge)
         # A fast depth discontinuity exposes new background within the filter footprint.
         uncovered = (1.0 - detail_confidence) * shader.smoothstep(0.025, 0.14, depth_span)
         # A raster depth plane is affine. A kink between opaque layers can

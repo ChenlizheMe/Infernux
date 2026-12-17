@@ -1,14 +1,20 @@
+#include <core/threading/JobSystem.h>
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/RenderGraphFullscreen.h>
 #include <function/renderer/rhi/RenderViewContext.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
+#include <function/renderer/vk/VkDeviceContext.h>
+#include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
+#include <function/resources/ShaderAsset/FullscreenProgramAsset.h>
 #include <function/resources/ShaderAsset/ShaderAuthorProgramCache.h>
 
 #include <algorithm>
 #include <array>
 #include <nlohmann/json.hpp>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+#include <set>
 #include <unordered_map>
 
 namespace infernux
@@ -117,31 +123,39 @@ struct StartupGraphicsArchive
     }
 };
 
-std::string CookGraphics(const RenderGraphDescription &source, const std::string &contentRoot,
-                         const std::string &resourceRoot, const std::string &catalog)
+class CookedFullscreenPrograms : public FullscreenRendererHost
 {
-    AssetDatabase database;
-    database.InitializeRuntime(contentRoot);
-    database.AddReadOnlyScanRoot(resourceRoot);
-    database.InstallRuntimeAssetCatalog(catalog, true);
-    const auto surfaces = ShaderProjectSurfaceReader(database);
-    std::unordered_map<std::string, std::shared_ptr<const FullscreenProgram>> programs;
-    const auto acquire = [&](const std::string &name) -> std::shared_ptr<const FullscreenProgram> {
-        auto [entry, inserted] = programs.try_emplace(name);
+  public:
+    CookedFullscreenPrograms(const std::string &contentRoot, const std::string &resourceRoot,
+                             const std::string &catalog, ShaderCodeTarget target, rhi::Device *device = nullptr)
+        : m_target(target), m_device(device)
+    {
+        m_database.InitializeRuntime(contentRoot);
+        m_database.AddReadOnlyScanRoot(resourceRoot);
+        m_database.InstallRuntimeAssetCatalog(catalog, true);
+    }
+
+    rhi::Device &GetRhiDevice() noexcept override { return *m_device; }
+    uint32_t GetFrameCount() const noexcept override { return 1; }
+    uint32_t GetCurrentFrame() const noexcept override { return 0; }
+
+    std::shared_ptr<const FullscreenProgram> AcquireProgram(const std::string &name) override
+    {
+        auto [entry, inserted] = m_programs.try_emplace(name);
         if (!inserted)
             return entry->second;
-        auto guid = database.GetGuidFromPath(name);
+        auto guid = m_database.GetGuidFromPath(name);
         if (guid.empty())
-            guid = database.GetPathFromGuid(name).empty() ? database.FindShaderGuidById(name, "fragment") : name;
+            guid = m_database.GetPathFromGuid(name).empty() ? m_database.FindShaderGuidById(name, "fragment") : name;
         if (guid.empty())
             return {};
-        const auto selected = ShaderAuthorProgramSelection(guid, {}, ShaderCodeTarget::Wgsl);
-        const auto record = FindShaderAuthorProgram(database, selected, surfaces);
+        const auto selected = ShaderAuthorProgramSelection(guid, {}, m_target);
+        const auto record = FindShaderAuthorProgram(m_database, selected, ShaderProjectSurfaceReader(m_database));
         if (!record)
             return {};
         const auto &targets = record->compilation->targets;
-        const auto target = std::find_if(targets.begin(), targets.end(), [](const auto &code) {
-            return code.target == ShaderCodeTarget::Wgsl;
+        const auto target = std::find_if(targets.begin(), targets.end(), [this](const auto &code) {
+            return code.target == m_target;
         });
         if (target == targets.end())
             return {};
@@ -152,6 +166,21 @@ std::string CookGraphics(const RenderGraphDescription &source, const std::string
         program->schema = record->schema;
         entry->second = std::move(program);
         return entry->second;
+    }
+
+  private:
+    AssetDatabase m_database;
+    std::unordered_map<std::string, std::shared_ptr<const FullscreenProgram>> m_programs;
+    ShaderCodeTarget m_target;
+    rhi::Device *m_device;
+};
+
+std::string CookGraphics(const RenderGraphDescription &source, const std::string &contentRoot,
+                         const std::string &resourceRoot, const std::string &catalog)
+{
+    CookedFullscreenPrograms programs(contentRoot, resourceRoot, catalog, ShaderCodeTarget::Wgsl);
+    const auto acquire = [&](const std::string &name) {
+        return programs.AcquireProgram(name);
     };
     rhi::RenderViewContext view;
     view.colorFormat = rhi::PixelFormat::RGBA16SFloat;
@@ -173,10 +202,87 @@ std::string CookGraphics(const RenderGraphDescription &source, const std::string
     }
     return archive.entries.empty() ? std::string{} : archive.entries.dump();
 }
+
+std::string CookVulkanGraphics(const std::vector<RenderGraphDescription> &graphs, const std::string &contentRoot,
+                               const std::string &resourceRoot, const std::string &catalog)
+{
+    CookedFullscreenPrograms programs(contentRoot, resourceRoot, catalog, ShaderCodeTarget::SpirV);
+    std::set<std::string> signatures;
+    Json pipelines = Json::array();
+    for (const auto &graph : graphs) {
+        rhi::RenderViewContext view;
+        view.colorFormat = rhi::PixelFormat::RGBA16SFloat;
+        view.depthFormat = rhi::PixelFormat::D32SFloat;
+        view.samples = static_cast<rhi::SampleCount>(std::max(1, graph.msaaSamples));
+        for (const auto &pass : graph.passes) {
+            const auto *command = pass.PrimaryCommand();
+            if (pass.type != GraphPassType::Raster || !command || command->type != GraphCommandType::FullscreenQuad)
+                continue;
+            const bool readsWorldRays = std::any_of(command->inputBindings.begin(), command->inputBindings.end(),
+                                                    [](const auto &input) { return input.first == "ray_lit_materials"; });
+            if (!readsWorldRays || pass.writeColors.empty())
+                continue;
+            const auto attachments = ResolveMaterialPass(graph, pass, view);
+            const auto key = GraphFullscreenPipelineKey(pass, *command, attachments, {});
+            const auto program = programs.AcquireProgram(key.shaderName);
+            size_t cost = 0;
+            if (program) {
+                for (const auto &entry : program->code->entries)
+                    cost += entry.code.size();
+            }
+            Json entry = {{"shader", key.shaderName}, {"samples", key.samples}, {"colors", attachments.colorFormats},
+                          {"depth", key.depthFormat}, {"depth_test", key.depth.testEnabled},
+                          {"depth_write", key.depth.writeEnabled}, {"compare", key.depth.compare},
+                          {"blend", key.alphaBlend}, {"write_mask", key.colorWriteMask},
+                          {"cost", cost}};
+            if (signatures.insert(entry.dump()).second)
+                pipelines.push_back(std::move(entry));
+        }
+    }
+    return pipelines.empty() ? std::string{} : pipelines.dump();
+}
+
+std::string CompileVulkanGraphicsCache(const std::string &document, const std::string &contentRoot,
+                                       const std::string &resourceRoot, const std::string &catalog,
+                                       const std::string &directory, uint32_t workers)
+{
+    struct WorkerJobs {
+        explicit WorkerJobs(uint32_t count) { JobSystem::Initialize(count); }
+        ~WorkerJobs() { JobSystem::Shutdown(); }
+    } jobs(workers);
+    vk::VkDeviceContext context;
+    vk::DeviceConfig config;
+    config.presentation = false;
+    config.compileGraphicsPipelines = true;
+    config.pipelineCacheDirectory = directory;
+    if (!context.InitializeInstance(config) || !context.InitializeDevice(VK_NULL_HANDLE, config))
+        throw std::runtime_error("Could not initialize the Vulkan compile worker");
+
+    auto &device = context.GetRhiDevice();
+    auto programs = std::make_shared<CookedFullscreenPrograms>(contentRoot, resourceRoot, catalog,
+                                                               ShaderCodeTarget::SpirV, &device);
+    FullscreenPipelineCache cache(programs);
+    std::vector<std::shared_ptr<FullscreenPipeline>> pending;
+    for (auto &recipe : ReadFullscreenPipelineRecipes(document)) {
+        auto &key = recipe.second;
+        key.program = cache.AcquireProgram(key.shaderName);
+        pending.push_back(cache.PreparePipeline(key));
+    }
+    for (const auto &pipeline : pending) {
+        pipeline->WaitUntilReady();
+        (void)pipeline->TryPublish();
+    }
+    device.FlushPipelineCache();
+    return device.PipelineCachePath();
+}
 } // namespace
 
 void RegisterWebStartupGraphicsCook(pybind11::module_ &module)
 {
     module.def("_cook_web_startup_graphics", &CookGraphics, pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("_cook_vulkan_startup_graphics", &CookVulkanGraphics,
+               pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("_compile_vulkan_graphics_cache", &CompileVulkanGraphicsCache,
+               pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 } // namespace infernux

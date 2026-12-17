@@ -995,6 +995,9 @@ void infernux::RegisterComputeBindings(py::module_ &m)
         .def_property_readonly("transfer_bytes", &rhi::PreparedComputeBatch::GetTransferBytes)
         .def_property_readonly("execution_signature", &rhi::PreparedComputeBatch::GetExecutionSignature)
         .def_property_readonly("requires_preparation", &rhi::PreparedComputeBatch::RequiresPreparation)
+        .def("prepare_pipelines", &rhi::PreparedComputeBatch::PreparePipelines,
+             py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("pipeline_preparation_blocked", &rhi::PreparedComputeBatch::IsPipelinePreparationBlocked)
         .def_property_readonly("preparation_bytes", &rhi::PreparedComputeBatch::GetPreparationBytes)
         .def_property_readonly("has_preservation_work", &rhi::PreparedComputeBatch::HasPreservationWork)
         .def(
@@ -1126,6 +1129,7 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                                    d["adapter_name"] = std::string(caps.AdapterName());
                                    d["vendor_id"] = caps.vendorId;
                                    d["device_id"] = caps.deviceId;
+                                   d["driver_version"] = caps.driverVersion;
                                    d["shader_float16"] = p.shaderFloat16;
                                    d["shader_int8"] = p.shaderInt8;
                                    d["shader_int16"] = p.shaderInt16;

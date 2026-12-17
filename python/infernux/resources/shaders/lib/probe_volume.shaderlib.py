@@ -53,9 +53,10 @@ def probe_random(cell: shader.ivec2, index: shader.uint) -> float:
 
 
 def probe_direction(texel: shader.ivec2, index: shader.uint, ray: int) -> shader.vec3:
-    """Jittered spherical Fibonacci direction of one probe ray, re-rotated every update."""
-    twist = probe_random(shader.ivec2(texel.x, texel.y + 4099), index)
-    lift = probe_random(shader.ivec2(texel.y, texel.x + 7919), index)
+    """Jittered spherical Fibonacci direction of one probe ray, coherent within an 8-probe warp strip."""
+    group = shader.ivec2(texel.x >> 3, texel.y & 3)
+    twist = probe_random(shader.ivec2(group.x, group.y + 4099), index)
+    lift = probe_random(shader.ivec2(group.y, group.x + 7919), index)
     z = 1.0 - (2.0 * (shader.float(ray) + lift)) / 8.0
     radius = shader.sqrt(shader.max(0.0, 1.0 - z * z))
     phi = 6.283185307 * (shader.float(ray) * 0.6180339887 + twist)

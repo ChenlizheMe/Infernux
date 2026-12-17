@@ -92,6 +92,7 @@ enum class GraphMaterialFilter : uint8_t
     All,
     DeferredCompatible,
     DeferredUnsupported,
+    DynamicMotion,
 };
 
 /// A single camera-local witness separates ordinary transparent fragments
@@ -444,6 +445,9 @@ struct RenderGraphDescription
     /// Weak cache of a sealed graph. Command resource publications are checked
     /// before reuse; World/UI/culling/parameters belong to each RenderViewPlan.
     mutable std::weak_ptr<const RenderGraphDescription> captureCache;
+
+    // A completed screen can retain the shader identities without retaining graph resources.
+    std::shared_ptr<const std::vector<std::string>> fullscreenShaderGuids;
 
     [[nodiscard]] bool RenderTextureLayoutsCurrent() const;
 };

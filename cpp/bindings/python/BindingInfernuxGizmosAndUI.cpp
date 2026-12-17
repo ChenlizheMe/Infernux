@@ -228,6 +228,7 @@ void BindInfernuxEditorAndUITypes(py::module_ &m)
              py::arg("pivot_x"), py::arg("pivot_y"), py::arg("scale_x") = 1.0f, py::arg("scale_y") = 1.0f,
              "Bind retained screen UI geometry to a live scene pose")
         .def("end_screen_object", &InxScreenUIRenderer::EndScreenObject, "Finish a retained screen UI object")
+        .def_property_readonly("_packet_glyphs_incomplete", &InxScreenUIRenderer::IsRecordingPacketIncomplete)
         .def("add_filled_rect", &InxScreenUIRenderer::AddFilledRect, py::arg("list"), py::arg("min_x"),
              py::arg("min_y"), py::arg("max_x"), py::arg("max_y"), py::arg("r") = 1.0f, py::arg("g") = 1.0f,
              py::arg("b") = 1.0f, py::arg("a") = 1.0f, py::arg("rounding") = 0.0f, py::arg("rotation") = 0.0f,

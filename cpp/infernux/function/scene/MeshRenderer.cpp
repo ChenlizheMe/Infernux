@@ -882,7 +882,7 @@ void MeshRenderer::EnsureParameterSlot(uint32_t slot)
         m_parameterBlocks.resize(required);
 }
 
-void MeshRenderer::PublishParameterSlot(uint32_t slot)
+void MeshRenderer::PublishParameterSlot(uint32_t slot, bool refreshTextures)
 {
     EnsureParameterSlot(slot);
     auto values = m_persistentParameters[slot];
@@ -899,6 +899,11 @@ void MeshRenderer::PublishParameterSlot(uint32_t slot)
         values[name] = entry->property;
 
     if (values.empty()) {
+        if (m_parameterBlocks[slot]) {
+            ++m_parameterRevision;
+            if (m_parameterRevision == 0)
+                ++m_parameterRevision;
+        }
         m_parameterBlocks[slot].reset();
     } else {
         ++m_parameterRevision;
@@ -909,8 +914,9 @@ void MeshRenderer::PublishParameterSlot(uint32_t slot)
         publication->revision = m_parameterRevision;
         m_parameterBlocks[slot] = std::move(publication);
     }
-    RefreshParameterTextureDependencies();
-    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+    if (refreshTextures)
+        RefreshParameterTextureDependencies();
+    SceneManager::Instance().NotifyMeshRendererParameterChanged(this);
 }
 
 void MeshRenderer::RefreshParameterTextureDependencies()
@@ -979,6 +985,7 @@ void MeshRenderer::SetParameter(uint32_t slot, const std::string &name, Material
     if (declaration->type == MaterialPropertyType::Texture2D)
         value = InxMaterial::RequireTextureGuid(std::get<std::string>(value));
 
+    const bool isTexture = declaration->type == MaterialPropertyType::Texture2D;
     MaterialProperty property{name, declaration->type, std::move(value), declaration->hdr, declaration->range};
     if (persistent) {
         EnsureParameterSlot(slot);
@@ -990,7 +997,7 @@ void MeshRenderer::SetParameter(uint32_t slot, const std::string &name, Material
         SetRuntimeParameterProperty(slot, std::move(property), owner);
         return;
     }
-    PublishParameterSlot(slot);
+    PublishParameterSlot(slot, isTexture);
 }
 
 void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty property, const std::string &owner)
@@ -999,6 +1006,7 @@ void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty p
         throw std::invalid_argument("runtime renderer parameter owner cannot be empty");
     EnsureParameterSlot(slot);
     const std::string name = property.name;
+    const bool isTexture = property.type == MaterialPropertyType::Texture2D;
     auto &owners = m_runtimeParameters[slot];
     auto ownerLayer = owners.find(owner);
     if (ownerLayer != owners.end()) {
@@ -1021,7 +1029,7 @@ void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty p
     if (m_runtimeParameterWriteRevision == std::numeric_limits<uint64_t>::max())
         throw std::overflow_error("runtime renderer parameter write revision overflow");
     owners[owner][name] = RuntimeParameterEntry{std::move(property), ++m_runtimeParameterWriteRevision};
-    PublishParameterSlot(slot);
+    PublishParameterSlot(slot, isTexture);
 }
 
 const MaterialProperty *MeshRenderer::GetParameter(uint32_t slot, const std::string &name, bool persistentOnly,

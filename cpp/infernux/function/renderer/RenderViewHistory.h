@@ -23,10 +23,18 @@ inline bool IsRenderViewCut(const RenderViewData &previous, const RenderViewData
         glm::dot(glm::normalize(glm::vec3(previousInverse[2])), glm::normalize(glm::vec3(currentInverse[2])));
     if (glm::dot(offset, offset) > 100.0f || directionCosine < 0.70710678f)
         return true;
-    for (glm::length_t column = 0; column < 4; ++column)
-        for (glm::length_t row = 0; row < 4; ++row)
-            if (std::abs(current.projection[column][row] - previous.projection[column][row]) > 1e-3f)
+    for (glm::length_t column = 0; column < 4; ++column) {
+        for (glm::length_t row = 0; row < 4; ++row) {
+            const float before = previous.projection[column][row];
+            const float after = current.projection[column][row];
+            // Motion vectors include the previous projection. An animated focal
+            // length can reproject until the image scale jumps in a single frame.
+            const bool focalScale = column == row && row < 2;
+            const float tolerance = focalScale ? 0.125f * std::min(std::abs(before), std::abs(after)) : 1e-3f;
+            if (std::abs(after - before) > tolerance)
                 return true;
+        }
+    }
     return false;
 }
 

@@ -69,11 +69,14 @@ def draw_surface_replay(context):
     graph = context.graph
     stem = f"_result/{context.source}/ray_surface"
     replay = graph.create_texture(f"{stem}_witness", format=Format.RGBA32_UINT, samples=1)
+    seeded_motion = graph.create_texture(f"{stem}_seeded_motion", format=Format.RG16_SFLOAT, samples=1)
     depth = graph.create_texture(f"{stem}_depth", format=Format.D32_SFLOAT, samples=1)
     with graph.add_pass(f"{context.source}/Ray Surface Replay") as render_pass:
-        render_pass.write_color(replay)
+        render_pass.write_color(replay, slot=0)
+        render_pass.write_color(seeded_motion, slot=1)
         draw_deferred_geometry(render_pass, depth, context.queue_range, context.sort_mode, "ray_surface")
     context.publish("ray_surface_depth", depth)
+    context.publish("ray_surface_seeded_motion", seeded_motion)
     return replay
 
 

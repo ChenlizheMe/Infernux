@@ -61,10 +61,7 @@ uint inx_contact_record_capacity() {{
 }}
 
 uint inx_contact_hash_capacity() {{
-    uint target = max(inx_contact_record_capacity() * 2u, 1u);
-    uint capacity = 1u;
-    while (capacity < target) capacity <<= 1u;
-    return capacity;
+    return 1u;
 }}
 
 uint inx_contact_join_capacity() {{
@@ -227,17 +224,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Gr
         contact_continuation_join_states[particle_index].lifetime.store(uint4(0u));
     }
 
-    uint hash_capacity = inx_contact_hash_capacity();
-    if (particle_index < hash_capacity) {
-        uint first_page = reset_all ? 0u : current_page;
-        uint page_count = reset_all ? 2u : 1u;
-        for (uint page_offset = 0u; page_offset < page_count; ++page_offset) {
-            uint hash_slot = (first_page + page_offset) * hash_capacity + particle_index;
-            contact_hash_slots[hash_slot].key.store(uint4(INX_CONTACT_INVALID_INDEX));
-            contact_hash_slots[hash_slot].value = uint4(0u);
-        }
-    }
-
     if (particle_index == 0u) {
         contact_counters_words[0].store(0u);
         contact_counters_words[1].store(0u);
@@ -276,80 +262,77 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Gr
     if (particle_state.x != generation || particle_state.y != pc.simulation_step)
         return;
 
+    uint contact_count = min(particle_state.z, INX_CONTACTS_PER_PARTICLE);
+    uint previous_count = min(particle_state.w, INX_CONTACTS_PER_PARTICLE);
+    if (contact_count == 0u && previous_count == 0u) {
+        if (particle_state.w != 0u) {
+            particle_state.w = 0u;
+            contact_particle_states[particle_index] = particle_state;
+        }
+        return;
+    }
+
     uint current_page = pc.simulation_step & 1u;
     uint previous_page = current_page ^ 1u;
     uint record_capacity = inx_contact_record_capacity();
-    uint hash_capacity = inx_contact_hash_capacity();
-    uint hash_mask = hash_capacity - 1u;
     uint index_base = current_page * pc.capacity * INX_CONTACTS_PER_PARTICLE
         + particle_index * INX_CONTACTS_PER_PARTICLE;
-    uint contact_count = min(particle_state.z, INX_CONTACTS_PER_PARTICLE);
-    for (uint contact_slot = 0u; contact_slot < contact_count; ++contact_slot) {
-        uint record_index = contact_particle_record_indices[index_base + contact_slot].load();
-        if (record_index == INX_CONTACT_INVALID_INDEX) continue;
-        uint4 key = contact_records[record_index].identity;
-        uint previous_record = inx_find_contact_record(previous_page, key, contact_records[record_index].lifetime);
-        contact_records[record_index].metadata.w =
-            previous_record != INX_CONTACT_INVALID_INDEX
-                ? contact_records[previous_record].metadata.w
-                : pc.simulation_step; // Exact entered-step episode within the uint32 step domain.
-        uint hash_slot = inx_contact_hash(key) & hash_mask;
-        for (uint probe = 0u; probe < hash_capacity; ++probe) {
-            uint physical_hash_slot = current_page * hash_capacity + hash_slot;
-            uint owner = contact_hash_slots[physical_hash_slot].key.x.compareExchange(INX_CONTACT_INVALID_INDEX, key.x);
-            if (owner == INX_CONTACT_INVALID_INDEX || owner == key.x) {
-                if (owner == INX_CONTACT_INVALID_INDEX)
-                    contact_hash_slots[physical_hash_slot].key.store_tail(key.yzw);
-                if (all((contact_hash_slots[physical_hash_slot].key.load() == key))
-                    && (owner == INX_CONTACT_INVALID_INDEX
-                        || all(contact_records[contact_hash_slots[physical_hash_slot].value.x].lifetime
-                               == contact_records[record_index].lifetime))) {
-                    contact_hash_slots[physical_hash_slot].value = uint4(
-                        record_index,
-                        pc.simulation_step,
-                        contact_slot,
-                        contact_records[record_index].metadata.x);
-                    break;
-                }
-            }
-            hash_slot = (hash_slot + 1u) & hash_mask;
-            if (probe + 1u == hash_capacity
-                && (pc.diagnostic_flags & 1u) != 0u)
-                contact_counters_words[0].add(1u);
-        }
-    }
-
-    // Count this particle's lifecycle work before reserving one contiguous
-    // range from the bounded global pool. The packed range stays on the
-    // per-particle contact state, so dispatch remains one invocation per
-    // particle and executes Enter, Stay, Exit in stable collider order.
-    uint work_capacity = record_capacity * 2u;
-    uint work_count = 0u;
-    uint previous_count = min(particle_state.w, INX_CONTACTS_PER_PARTICLE);
     uint previous_base = previous_page * pc.capacity * INX_CONTACTS_PER_PARTICLE
         + particle_index * INX_CONTACTS_PER_PARTICLE;
 
-    for (uint lifecycle = 0u; lifecycle < 2u; ++lifecycle) {
-        for (uint contact_slot = 0u; contact_slot < contact_count; ++contact_slot) {
-            uint record_index = contact_particle_record_indices[index_base + contact_slot].load();
-            if (record_index == INX_CONTACT_INVALID_INDEX) continue;
-            uint4 key = contact_records[record_index].identity;
-            bool existed = inx_find_contact_record(previous_page, key, contact_records[record_index].lifetime)
-                != INX_CONTACT_INVALID_INDEX;
-            if ((lifecycle == 0u && existed) || (lifecycle == 1u && !existed))
-                continue;
-            ++work_count;
-        }
+    // Match each particle's <= 8 current contacts directly against its <= 8
+    // previous-step contacts in local registers without touching any global
+    // atomic hash table.
+    uint prev_records[8];
+    uint4 prev_keys[8];
+    uint4 prev_lifetimes[8];
+    uint prev_episodes[8];
+    uint prev_valid_mask = 0u;
+    for (uint slot = 0u; slot < previous_count; ++slot) {
+        uint rec = contact_particle_record_indices[previous_base + slot].load();
+        prev_records[slot] = rec;
+        if (rec == INX_CONTACT_INVALID_INDEX) continue;
+        prev_valid_mask |= (1u << slot);
+        prev_keys[slot] = contact_records[rec].identity;
+        prev_lifetimes[slot] = contact_records[rec].lifetime;
+        prev_episodes[slot] = contact_records[rec].metadata.w;
     }
 
-    for (uint contact_slot = 0u; contact_slot < previous_count; ++contact_slot) {
-        uint record_index = contact_particle_record_indices[previous_base + contact_slot].load();
-        if (record_index == INX_CONTACT_INVALID_INDEX) continue;
-        uint4 key = contact_records[record_index].identity;
-        if (inx_find_contact_record(current_page, key, contact_records[record_index].lifetime) != INX_CONTACT_INVALID_INDEX)
-            continue;
-        ++work_count;
+    uint curr_records[8];
+    uint4 curr_keys[8];
+    uint curr_episodes[8];
+    uint curr_valid_mask = 0u;
+    uint curr_existed_mask = 0u;
+    uint prev_survived_mask = 0u;
+    for (uint slot = 0u; slot < contact_count; ++slot) {
+        uint rec = contact_particle_record_indices[index_base + slot].load();
+        curr_records[slot] = rec;
+        if (rec == INX_CONTACT_INVALID_INDEX) continue;
+        curr_valid_mask |= (1u << slot);
+        uint4 key = contact_records[rec].identity;
+        uint4 life = contact_records[rec].lifetime;
+        curr_keys[slot] = key;
+        uint episode = pc.simulation_step;
+        bool existed = false;
+        for (uint p = 0u; p < previous_count; ++p) {
+            if (((prev_valid_mask >> p) & 1u) == 0u) continue;
+            if (all(prev_keys[p] == key) && all(prev_lifetimes[p] == life)) {
+                existed = true;
+                episode = prev_episodes[p];
+                prev_survived_mask |= (1u << p);
+            }
+        }
+        if (existed)
+            curr_existed_mask |= (1u << slot);
+        curr_episodes[slot] = episode;
+        contact_records[rec].metadata.w = episode;
     }
+
+    uint enter_mask = curr_valid_mask & ~curr_existed_mask;
+    uint stay_mask = curr_valid_mask & curr_existed_mask;
+    uint exit_mask = prev_valid_mask & ~prev_survived_mask;
+    uint work_capacity = record_capacity * 2u;
+    uint work_count = countbits(curr_valid_mask) + countbits(exit_mask);
 
     uint work_base = work_count == 0u
         ? 0u
@@ -365,39 +348,26 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Gr
     contact_particle_states[particle_index] = particle_state;
 
     uint local_work = 0u;
-    for (uint lifecycle = 0u;
-         lifecycle < 2u && local_work < accepted_work_count;
-         ++lifecycle) {
-        for (uint contact_slot = 0u;
-             contact_slot < contact_count && local_work < accepted_work_count;
-             ++contact_slot) {
-            uint record_index = contact_particle_record_indices[index_base + contact_slot].load();
-            if (record_index == INX_CONTACT_INVALID_INDEX) continue;
-            uint4 key = contact_records[record_index].identity;
-            bool existed = inx_find_contact_record(previous_page, key, contact_records[record_index].lifetime)
-                != INX_CONTACT_INVALID_INDEX;
-            if ((lifecycle == 0u && existed) || (lifecycle == 1u && !existed))
-                continue;
-            uint work_index = work_base + local_work++;
-            contact_work_items[work_index].identity = key;
-            contact_work_items[work_index].dispatch = uint4(
-                lifecycle, record_index, pc.simulation_step,
-                contact_records[record_index].metadata.w);
-        }
-    }
-    for (uint contact_slot = 0u;
-         contact_slot < previous_count && local_work < accepted_work_count;
-         ++contact_slot) {
-        uint record_index = contact_particle_record_indices[previous_base + contact_slot].load();
-        if (record_index == INX_CONTACT_INVALID_INDEX) continue;
-        uint4 key = contact_records[record_index].identity;
-        if (inx_find_contact_record(current_page, key, contact_records[record_index].lifetime) != INX_CONTACT_INVALID_INDEX)
-            continue;
+    for (uint slot = 0u; slot < contact_count && local_work < accepted_work_count; ++slot) {
+        if (((enter_mask >> slot) & 1u) == 0u) continue;
         uint work_index = work_base + local_work++;
-        contact_work_items[work_index].identity = key;
+        contact_work_items[work_index].identity = curr_keys[slot];
         contact_work_items[work_index].dispatch = uint4(
-            2u, record_index, pc.simulation_step,
-            contact_records[record_index].metadata.w);
+            0u, curr_records[slot], pc.simulation_step, curr_episodes[slot]);
+    }
+    for (uint slot = 0u; slot < contact_count && local_work < accepted_work_count; ++slot) {
+        if (((stay_mask >> slot) & 1u) == 0u) continue;
+        uint work_index = work_base + local_work++;
+        contact_work_items[work_index].identity = curr_keys[slot];
+        contact_work_items[work_index].dispatch = uint4(
+            1u, curr_records[slot], pc.simulation_step, curr_episodes[slot]);
+    }
+    for (uint slot = 0u; slot < previous_count && local_work < accepted_work_count; ++slot) {
+        if (((exit_mask >> slot) & 1u) == 0u) continue;
+        uint work_index = work_base + local_work++;
+        contact_work_items[work_index].identity = prev_keys[slot];
+        contact_work_items[work_index].dispatch = uint4(
+            2u, prev_records[slot], pc.simulation_step, prev_episodes[slot]);
     }
 }
 """

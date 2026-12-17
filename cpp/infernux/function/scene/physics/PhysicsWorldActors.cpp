@@ -152,6 +152,11 @@ uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorH
             entry.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
             entry.stagedOn = Backend::Gpu;
             domain.pendingStatic.erase(id);
+            // A script cannot select a new rigidbody until it has an ID.
+            // Cover its first sample only in worlds already observing motion.
+            if (!boundary && domain.stepIndex && domain.freshMotionBodies.size() < 512 &&
+                (!domain.nextFixedMotion.empty() || domain.hotTrackedSteps || domain.stickyFixedMotionSteps))
+                domain.freshMotionBodies.push_back(id);
         }
     } catch (...) {
         UnregisterBodyIdentity(domain, id);
@@ -216,7 +221,7 @@ bool PhysicsWorld::RebindBody(PhysicsActorData &actor)
     if (!authoring)
         return false;
     std::optional<PreparedCpuActor> cpu;
-    std::shared_ptr<const PhysicsActorAuthoring> native;
+    std::shared_ptr<PhysicsActorAuthoring> native;
     if (domain.UsesGpu()) {
         native = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
     } else {
@@ -470,28 +475,47 @@ void PhysicsWorld::SetBodyGravityFactor(uint32_t id, float factor)
     if (!std::isfinite(factor))
         throw std::invalid_argument("Gravity factor must be finite");
     RequireOwnerThread();
-    auto &actor = ActorForBody(id);
-    auto &domain = DomainForActor(actor);
-    const auto found = domain.bodyActors.find(id);
-    if (found != domain.bodyActors.end() && !NeedsBodyBindingChange(actor) &&
-        !dynamic_cast<const ArticulationBody *>(actor.rigidbody)) {
-        auto &entry = found->second;
-        if (!domain.UsesGpu() && entry.HasCpuBody() && !entry.staticModel) {
-            RequireHealthyStep(domain);
-            domain.cpuControl->Queue(id, JoltCpuControl::GravityFactor{factor});
-            return;
-        }
-        if (domain.UsesGpu() && entry.HasGpuBody() && entry.nativeAuthor && domain.nativeRuntime &&
-            !domain.nativeNeedsLayout && !domain.nativeTopology) {
-            RequireHealthyStep(domain);
-            auto updated = std::make_shared<PhysicsActorAuthoring>(*entry.nativeAuthor);
-            if (updated->body)
-                updated->body->gravityFactor = factor;
-            entry.nativeAuthor = std::move(updated);
-            QueueGpuBodyCommand(domain, {id, PhysicsBodyCommand::GravityFactor{factor}});
-            return;
+    const auto [domainPtr, regPtr] = FindBodyEntry(id);
+    if (domainPtr && regPtr) {
+        auto &domain = *domainPtr;
+        auto &entry = *const_cast<BodyRegistration *>(regPtr);
+        {
+            const auto &actor = domain.owner.stores.physics->GetActor(entry.actor);
+            const auto desiredBackend = SelectBodyBackend(actor, &entry);
+            const bool bindingChanged =
+                entry.backend != desiredBackend ||
+                (desiredBackend != Backend::StaticBoundary && entry.rigidbody != actor.rigidbody->GetECSHandle());
+            if (!bindingChanged && !(actor.rigidbody && actor.rigidbody->IsArticulationBody())) {
+                if (!domain.UsesGpu() && entry.HasCpuBody() && !entry.staticModel) {
+                    RequireHealthyStep(domain);
+                    domain.cpuControl->Queue(id, JoltCpuControl::GravityFactor{factor});
+                    return;
+                }
+                if (domain.UsesGpu() && entry.HasGpuBody()) {
+                    RequireHealthyStep(domain);
+                    RequireGpuCommandOwner(domain);
+                    auto &author = entry.nativeAuthor;
+                    if (author && author->body && author->body->gravityFactor != factor) {
+                        // A pending scene transaction may still own the previous body settings.
+                        if (author.use_count() > 1)
+                            author = std::make_shared<PhysicsActorAuthoring>(*author);
+                        author->body->gravityFactor = factor;
+                    }
+                    if (domain.nativeRuntime && !domain.nativeNeedsLayout && !domain.nativeTopology) {
+                        if (domain.gpuBodyCommands.empty())
+                            domain.gpuBodyCommands.reserve(domain.bodyActors.size());
+                        domain.gpuBodyCommands.push_back(
+                            {domain.owner.id, {id, PhysicsBodyCommand::GravityFactor{factor}}, {}});
+                        domain.RequestInxPhyGpuAuthorPresentation();
+                    } else {
+                        domain.MarkInxPhyGpuTopology();
+                    }
+                    return;
+                }
+            }
         }
     }
+    auto &actor = ActorForBody(id);
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body)
             a.body->gravityFactor = factor;
@@ -683,18 +707,21 @@ void PhysicsWorld::EnsureSceneBodiesRegistered(Scene *scene)
 }
 
 std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
-PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
+PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRestoredReactions) const
 {
     using namespace physics::inxphygpu;
     RequireOwnerThread();
     RequireHealthyStep(domain);
-    domain.ConsumeRestoredJointReactions();
+    if (consumeRestoredReactions)
+        domain.ConsumeRestoredJointReactions();
     auto &world = domain.owner;
-    const auto &clock = world.simulation;
     const auto *previous = domain.nativeFixedPublication.get();
-    const auto lastPhysicalStep =
-        previous ? previous->WorldState(world.id).identity.fixedStepIndex : clock.publishedFixedStepIndex;
-    const ContactStreamIdentity identity{world.id, clock.simulationEpoch, lastPhysicalStep};
+    if (domain.nativeSetup && !previous)
+        throw std::logic_error("inxphygpu accepted topology is missing its world publication");
+    // A world may publish FixedUpdate ticks before its first GPU body is created.
+    // Only an accepted device publication can supply a physical predecessor.
+    const auto lastPhysicalStep = previous ? previous->WorldState(world.id).identity.fixedStepIndex : 0;
+    const ContactStreamIdentity identity{world.id, world.simulation.simulationEpoch, lastPhysicalStep};
     if (domain.stepPending && (domain.solverStarted || domain.fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Solver))
         throw std::logic_error("inxphygpu topology requires the pre-solver boundary");
 
@@ -724,26 +751,30 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
         const auto id = actorKey.second;
         auto &binding = domain.bodyActors.at(id);
         const auto &actor = store.GetActor(binding.actor);
-        auto author = binding.nativeAuthor ? std::optional<PhysicsActorAuthoring>(*binding.nativeAuthor)
-                                           : PhysicsActorAuthoring::Capture(actor);
-        if (!author)
+        auto captured = binding.nativeAuthor ? std::nullopt : PhysicsActorAuthoring::Capture(actor);
+        if (!binding.nativeAuthor && !captured)
             return nullptr;
+        const auto *author = binding.nativeAuthor ? binding.nativeAuthor.get() : &*captured;
         if (const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
             body && author->body && author->body->articulation) {
-            auto &drive = *author->body->articulation;
+            if (!captured)
+                captured.emplace(*author);
+            auto &drive = *captured->body->articulation;
             drive.stiffness = body->GetStiffness();
             drive.damping = body->GetDamping();
             drive.targetPosition = body->GetTargetPosition();
             if (drive.RefreshBind(*body))
-                binding.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(*author);
+                binding.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(*captured);
+            author = &*captured;
         }
+        auto prepared = PrepareInxPhyGpuSceneActor(*author);
         if (binding.staticModel) {
-            author->position = binding.staticModel->position;
-            author->rotation = binding.staticModel->rotation;
+            prepared.actor.position = binding.staticModel->position;
+            prepared.actor.rotation = binding.staticModel->rotation;
         }
-        const auto bodyTarget = author->body ? author->body->target : PhysicsTargetReference{};
-        auto prepared = PrepareInxPhyGpuSceneActor(std::move(*author));
-        bodies.push_back({id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), bodyTarget});
+        auto bodyTarget = author->body ? author->body->target : PhysicsTargetReference{};
+        bodies.push_back({id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces),
+                          std::move(bodyTarget)});
         actors.push_back(std::move(prepared.actor));
     }
 

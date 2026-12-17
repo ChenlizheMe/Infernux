@@ -7,6 +7,7 @@
 #include "MeshCollider.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "SceneRenderBridge.h"
 #include "SkeletonInstance.h"
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
@@ -659,7 +660,6 @@ void SceneManager::BindRuntimeFrameWork(FrameWorkOwner &work)
     m_runtimeFrameWork = &work;
     for (const auto &world : m_runtimeWorlds) {
         world->frame.automaticCompletionOpportunity = 0;
-        world->frame.automaticCompletionWasLate = false;
     }
     FrameWorkSource source;
     source.describe = [this] { return DescribeRuntimeFrames(); };
@@ -922,6 +922,8 @@ void SceneManager::PrepareActiveSceneReplacement()
     world.simulation.fixedTimeAccumulator = 0.0;
     world.inputTimeline.reset();
     world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+    world.simulation.scenePresentation = RuntimeWorld::ScenePresentation::Inactive;
+    SceneRenderBridge::Instance().DiscardPendingRuntimeFrame(world.id);
     world.simulation.pausedStepPending = false;
     world.simulation.stepFrameOpen = false;
     world.ClearPendingFrames();

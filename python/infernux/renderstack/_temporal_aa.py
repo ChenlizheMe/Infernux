@@ -9,14 +9,15 @@ TAA_FEEDBACK = 0.875
 
 
 def add_temporal_aa(graph, result, *, feedback: float = TAA_FEEDBACK) -> None:
-    """Resolve the jittered HDR color against its history, in place."""
+    """Resolve opaque scene color and sky before transparency and Camera UI."""
     from infernux.rendergraph.graph import Format
 
     graph.set_temporal_jitter()
-    history_read, history_write = graph._unwritten_scene_radiance_history() or graph.create_temporal_history(
-        "_taa_history", format=Format.RGBA16_SFLOAT)
-    guide_read, guide_write = graph.create_temporal_history("_taa_surface_guide", format=Format.RG16_SFLOAT)
     color = graph.get_texture(COLOR_TEXTURE)
+    # Screen-space transport keeps the current opaque radiance before TAA.
+    graph._record_scene_radiance(color)
+    history_read, history_write = graph.create_temporal_history("_taa_history", format=Format.RGBA16_SFLOAT)
+    guide_read, guide_write = graph.create_temporal_history("_taa_surface_guide", format=Format.RG16_SFLOAT)
     with graph.add_pass("TAA_Resolve") as render_pass:
         render_pass.set_textures({
             "source_tex": color,

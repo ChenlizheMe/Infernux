@@ -663,7 +663,7 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
         feature_deadline = time.monotonic() + args.startup_timeout
         assertion_results: list[dict[str, Any]] = []
         component_fields: dict[str, Any] = {}
-        last_feature_error = "renderer submission is not ready"
+        last_feature_error = "the active scene has no completed Game frame"
         while time.monotonic() < feature_deadline:
             feature_observation = control.call(
                 "observe",
@@ -674,7 +674,7 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
                 timeout=max(0.1, feature_deadline - time.monotonic()),
                 process=player_process,
             )
-            if not bool(feature_observation.get("submission_ready")):
+            if not feature_observation["scene_frame_completed"]:
                 time.sleep(0.05)
                 continue
             try:

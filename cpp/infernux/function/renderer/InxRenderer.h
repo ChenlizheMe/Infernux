@@ -73,7 +73,7 @@ class InxMaterial;
 class InxMesh;
 namespace rhi
 {
-class BackendContext;
+class Backend;
 class ComputeHost;
 class RendererBackendHost;
 class RenderTexture;
@@ -92,6 +92,7 @@ class InxGUIContext;
 class InxScreenUIRenderer;
 struct UIShaderMaterialBinding;
 class GameScreenOutputs;
+class FullscreenPipeline;
 struct ShaderProgramArtifact;
 struct ShaderStagePair;
 struct ShaderProgramKey;
@@ -243,9 +244,11 @@ struct RendererFramePerformanceSample
     static constexpr size_t InputPhaseCount = 8;
     uint64_t frame = 0;
     uint64_t opportunity = 0;
+    uint64_t startNs = 0;
     double frameMs = 0.0;
     double hostMs = 0.0;
     double lateWorkMs = 0.0;
+    double runtimeContinuationMs = 0.0;
     bool submitted = false;
     bool presented = false;
     bool gpuSlotUnavailable = false;
@@ -261,6 +264,10 @@ struct RendererFramePerformanceSample
     uint32_t dispatchedMouseMotionCount = 0;
     bool inputIdle = false;
     double callbacksMs = 0.0;
+    double preDrawSetupMs = 0.0;
+    double viewScheduleMs = 0.0;
+    double postSubmitMs = 0.0;
+    double postDrawCallbackMs = 0.0;
     double gpuWaitMs = 0.0;
     double drawMs = 0.0;
     std::array<double, 6> drawPhases{};
@@ -282,7 +289,7 @@ struct RendererFramePerformanceSnapshot
     UIPerformanceMetricStats scene;
     UIPerformanceMetricStats gui;
     UIPerformanceMetricStats prepare;
-    UIPerformanceMetricStats input, callbacks, gpuWait, draw;
+    UIPerformanceMetricStats input, callbacks, preDrawSetup, viewSchedule, postSubmit, postDrawCallback, gpuWait, draw;
     std::array<UIPerformanceMetricStats, RendererFramePerformanceSample::InputPhaseCount> inputPhases;
     std::array<UIPerformanceMetricStats, 6> drawPhases;
     uint64_t queuedInputEvents = 0;
@@ -310,7 +317,7 @@ struct RenderFrameResult
 class InxRenderer
 {
   public:
-    explicit InxRenderer(rhi::BackendContext &backend);
+    explicit InxRenderer(rhi::Backend &backend);
     ~InxRenderer();
     [[nodiscard]] std::shared_ptr<rhi::RenderTexture> CreateRenderTexture(const rhi::RenderTextureDesc &description,
                                                                           const std::string &assetGuid = {});
@@ -331,7 +338,8 @@ class InxRenderer
 
     void SetAppMetadata(InxAppMetadata appMetaData);
 
-    void Init(int width, int height, InxAppMetadata appMetaData, const std::string &pipelineCacheDirectory = {});
+    void Init(int width, int height, InxAppMetadata appMetaData, const std::string &pipelineCacheDirectory = {},
+              const std::function<void(const char *, double)> &startupPhase = {});
     void PreparePipeline();
     RenderFrameResult DrawFrame(bool pace);
     [[nodiscard]] bool IsDrawingFrame() const noexcept
@@ -356,6 +364,8 @@ class InxRenderer
     void QueueSceneMaterialAssets(const std::vector<std::string> &materialGuids);
     void SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs);
     void SetAuthoringScreenMaterials(std::vector<UIShaderMaterialBinding> materials);
+    void WarmUIMaterials(const std::vector<UIShaderMaterialBinding> &screenMaterials,
+                         const std::vector<UIShaderMaterialBinding> &worldMaterials);
     [[nodiscard]] bool PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait);
     [[nodiscard]] size_t GetPendingMeshUploadCount() const;
     [[nodiscard]] uint64_t GetSubmittedMeshUploadCount() const;
@@ -392,18 +402,24 @@ class InxRenderer
     /// Non-blocking completion poll for headless/tool loops that are not
     /// currently advancing DrawFrame(). Never waits for a queue or device.
     void PollGpuCompletions();
+    [[nodiscard]] bool HasPendingGameScreenCompletion() const;
+    void PollGameScreenCompletions();
     bool AdvanceRequiredRenderResources(const std::function<FrameGpuAvailability()> &gpuAvailability);
     [[nodiscard]] uint64_t RegisterFrameWork(FrameWorkOwner &owner);
     [[nodiscard]] bool HasPendingBackgroundGpuWork(bool includeScreenOutputs = true) const;
     [[nodiscard]] RendererFrameTelemetrySnapshot GetFrameTelemetrySnapshot();
     [[nodiscard]] uint64_t BeginFramePerformanceWindow(size_t sampleCount = 240);
     [[nodiscard]] RendererFramePerformanceSnapshot GetFramePerformanceWindow() const;
+    [[nodiscard]] const auto &GetFramePerformanceHistory() const noexcept
+    {
+        return m_framePerformanceHistory;
+    }
     [[nodiscard]] bool HasFramePerformanceSample() const
     {
         return m_framePerformanceStart != FrameClock::time_point{};
     }
     void RecordFramePerformanceSample(const RenderFrameResult &result, std::chrono::steady_clock::time_point drawEnd,
-                                      double lateWorkMs);
+                                      double lateWorkMs, double runtimeContinuationMs);
     [[nodiscard]] uint64_t RequestGpuParticleViewDiagnostics(bool gameView, uint64_t graphInstanceId,
                                                              uint64_t cameraComponentId = 0);
     [[nodiscard]] particle::GpuParticleViewDiagnosticSnapshot
@@ -417,6 +433,9 @@ class InxRenderer
     void LoadShader(const char *name, const std::vector<char> &code, const char *type);
     void SetShaderAssetResolver(std::function<bool(const std::string &, const std::string &)> resolver);
     bool PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact);
+    [[nodiscard]] std::shared_ptr<void> PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const;
+    bool PublishPreparedShaderProgramArtifact(const ShaderProgramArtifact &artifact,
+                                              const std::shared_ptr<void> &prepared);
     bool PublishShaderProgramArtifacts(const std::vector<ShaderProgramArtifact> &artifacts);
     void InvalidateUIMaterialProgram(const ShaderStagePair &stages);
     void RetireShaderProgramArtifact(const ShaderProgramKey &key);
@@ -648,6 +667,8 @@ class InxRenderer
 
     /// Screen-camera graphs have executed and initial uploads have drained.
     [[nodiscard]] bool IsGamePresentationReady() const;
+    void PrepareStartupGraphics(const std::string &document);
+    [[nodiscard]] std::vector<uint32_t> PollStartupGraphics();
 
     /// @brief Monotonic generation of the native Game render target.
     ///
@@ -867,6 +888,7 @@ class InxRenderer
     uint64_t m_frameCount = 0;
 
     std::unique_ptr<rhi::RendererBackendHost> m_vkCore;
+    rhi::Backend *m_backend = nullptr;
     std::function<void(const std::shared_ptr<InxMaterial> &, std::optional<ShaderProgramDomain>)>
         m_shaderProgramArtifactResolver;
     std::function<std::optional<ShaderProgramDomain>(const std::shared_ptr<InxMaterial> &)>
@@ -1035,6 +1057,7 @@ class InxRenderer
     std::unordered_map<uint64_t, std::shared_ptr<const RenderWorldPublication>> m_gamePublications;
     using FullscreenShaderLoads = std::unordered_map<std::string, std::shared_ptr<AssetLoadTicket>>;
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, FullscreenShaderLoads>> m_initialFullscreenShaderLoads;
+    std::vector<std::pair<uint32_t, std::shared_ptr<FullscreenPipeline>>> m_startupGraphicsPipelines;
     void SyncRequiredScreenWork();
     std::unordered_map<uint64_t, uint64_t> m_gameGraphWorlds;
     std::vector<std::shared_ptr<SceneRenderGraph>> m_retiringGameGraphs;

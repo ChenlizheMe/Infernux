@@ -596,6 +596,13 @@ class BuildRuntimeLayoutMixin:
             except FileNotFoundError:
                 pass
 
+        # Publish loose documentation and examples only after the native
+        # archives have been sealed. This stays inside the output transaction.
+        from infernux.engine._build_player_files import desktop_files, stage_desktop_files
+
+        self._desktop_files = desktop_files(Path(self.project_path))
+        stage_desktop_files(Path(final_dir), self._desktop_files)
+
     def _audit_direct_player_layout(self, final_dir: str) -> None:
         """Validate the runnable desktop layout after transport archives are gone."""
 
@@ -610,7 +617,10 @@ class BuildRuntimeLayoutMixin:
         if not executable.is_file() or not runtime_root.is_dir():
             raise RuntimeError("Direct Player layout is missing its executable or Runtime")
         root_entries = {path.name for path in root.iterdir()}
-        if root_entries != {executable.name, data_root.name}:
+        from infernux.engine._build_player_files import audit_desktop_files
+
+        companions = audit_desktop_files(root, self._desktop_files)
+        if root_entries != {executable.name, data_root.name, *companions}:
             raise RuntimeError(
                 "Direct Player root contains unexpected entries: "
                 + ", ".join(sorted(root_entries))

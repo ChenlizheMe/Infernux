@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 from pathlib import Path
 import sys
+import time
 import types
 from collections import ChainMap
 from collections.abc import Mapping
@@ -40,7 +41,8 @@ def current_world_runtime():
     from infernux.lib import SceneManager
     manager = SceneManager.instance()
     identity = int(manager._current_runtime_world_id)
-    if identity == int(manager._authoring_runtime_world_id):
+    # Native queries return zero when the caller has no World scope.
+    if identity == 0 or identity == int(manager._authoring_runtime_world_id):
         return None
     return engine._world_runtimes[identity]
 
@@ -259,7 +261,9 @@ class ProjectModules:
             root_child = name.split('.')[1]
             setattr(self.importlib, root_child, getattr(importlib, root_child))
             return module if fromlist else self.importlib
-        if self._path(name) is None and name not in self.modules:
+        # The world owns an accepted module until reload or retirement. Resolving
+        # its source again probes every script root on each local import.
+        if name not in self.modules and self._path(name) is None:
             return builtins.__import__(name, globals, locals, fromlist, 0)
         module = self.load(name)
         if fromlist:
@@ -392,11 +396,13 @@ class RuntimeWorldSession:
         self.sources = self.snapshots + ((self.persistent_source,) if self.persistent_source else ())
         # Template descriptors are gathered once for the entire Play, never from
         # live worlds. Each materialization still creates its own Python realm.
-        self.records = tuple(item.snapshot._python_component_records() for item in self.sources)
+        self.descriptors = tuple(item.snapshot._python_only_descriptors() for item in self.sources)
         self.scene_service = scene_service
         self._player_startup_records = player_startup_records
         self._preparations = deque()
         self._component_activations = deque()
+        self._held_scene_loads = {}
+        self._early_scene_load_opportunity = None
         self._cpu_work_modules = {}
         # Authored Scene identity -> Play Mode runtime identity for every cloned
         # object and component. The Editor keeps its selection across the Play
@@ -483,7 +489,7 @@ class RuntimeWorldSession:
     def _prepare(self, handle, *, start_play):
         from infernux.lib import Physics, SceneManager, _Infernux
         from infernux.engine.component_restore import (
-            _prepare_python_component_records, PreparedPythonComponentGraph,
+            _prepare_python_component_records, _SnapshotNativeTypes, _SnapshotObjectIds, PreparedPythonComponentGraph,
             publish_prepared_scene_python_components,
         )
         manager = SceneManager.instance()
@@ -503,12 +509,12 @@ class RuntimeWorldSession:
             _invalidate_external_update_snapshot(self.engine)
             yield
             with _Infernux._RuntimeWorldScope(identity):
-                object_ids = set().union(*(set(record[0]) for record in self.records))
-                native_types = set().union(*(set(record[1]) for record in self.records))
-                descriptors = [item for record in self.records for item in record[2]]
+                snapshots = tuple(source.snapshot for source in self.sources)
+                descriptors = [descriptor for scene_descriptors in self.descriptors for descriptor in scene_descriptors]
                 from infernux.components.value_ownership import value_world
                 with value_world(identity):
-                    prepared = _prepare_python_component_records(object_ids, native_types, descriptors,
+                    prepared = _prepare_python_component_records(
+                        _SnapshotObjectIds(*snapshots), _SnapshotNativeTypes(*snapshots), descriptors,
                         self.engine.get_asset_database(), allow_missing_scripts=False)
             yield
             scenes = []
@@ -521,10 +527,12 @@ class RuntimeWorldSession:
                     if token is None:
                         raise RuntimeError(f'cannot clone Scene {item.name}')
                     tokens.append(token)
-                    object_map.update(token.object_id_remap)
-                    component_map.update(token.component_id_remap)
-                    self.object_id_remap.update(token.object_id_remap)
-                    self.component_id_remap.update(token.component_id_remap)
+                    scene_objects = token.object_id_remap
+                    scene_components = token.component_id_remap
+                    object_map.update(scene_objects)
+                    component_map.update(scene_components)
+                    self.object_id_remap.update(scene_objects)
+                    self.component_id_remap.update(scene_components)
                     scenes.append(scene)
                     if item.was_active:
                         manager.set_active_scene(scene)
@@ -534,9 +542,9 @@ class RuntimeWorldSession:
             yield
             attached = []
             cursor = 0
-            for scene, record in zip(scenes, self.records):
+            for scene, descriptors in zip(scenes, self.descriptors):
                 with _Infernux._RuntimeWorldScope(identity):
-                    count = len(record[2])
+                    count = len(descriptors)
                     graph = PreparedPythonComponentGraph(prepared.components[cursor:cursor + count])
                     cursor += count
                     attached.extend(publish_prepared_scene_python_components(scene, graph,
@@ -627,8 +635,7 @@ class RuntimeWorldSession:
             if handle.pending_primary:
                 self.apply_primary(handle)
             if start_play:
-                self.engine._prepare_world_render_assets(identity)
-                domain.initializing = False
+                self.finish_initialization(identity)
         except BaseException as error:
             if materialized:
                 with _Infernux._RuntimeWorldScope(identity):
@@ -654,12 +661,10 @@ class RuntimeWorldSession:
         manager = self.engine._play_mode_manager
         return manager is not None and manager.is_paused
 
-    def finish_initialization(self):
-        """Seal the cold world's first Awake/Start/warmup declaration window."""
-        from infernux.lib import SceneManager
-        for identity in SceneManager.instance()._runtime_world_ids:
-            self.engine._prepare_world_render_assets(int(identity))
-            self.engine._world_runtimes[int(identity)].initializing = False
+    def finish_initialization(self, identity):
+        """Prepare this world's assets after its own Start callbacks have finished."""
+        self.engine._prepare_world_render_assets(identity)
+        self.engine._world_runtimes[identity].initializing = False
 
     def apply_primary(self, handle):
         from infernux.lib import SceneManager
@@ -697,11 +702,16 @@ class RuntimeWorldSession:
 
     def _describe_preparations(self):
         from infernux.lib import _Infernux
-        pending = not self.closed and bool(self._preparations or self._component_activations)
+        work = self.engine._frame_work
+        if not self._preparations and not self._component_activations:
+            pending = not self.closed and bool(self._held_scene_loads)
+            candidate = (_Infernux._FrameWorkCandidate(next(iter(self._held_scene_loads)), 0, True, False)
+                         if pending and work.late else _Infernux._FrameWorkCandidate())
+            return _Infernux._FrameWorkFacts(host=candidate, pending=pending)
+        pending = not self.closed
         component_first = bool(self._component_activations) and (not self._preparations or self._prefer_component_preparation)
         identity = (self._component_activations[0][0] if component_first else
                     self._preparations[0][0].id if self._preparations else 0)
-        work = self.engine._frame_work
         # Give a clone one budgeted quantum before rendering can spend the late
         # allowance. Further preparation keeps its regular late service turn.
         early_clone = (bool(self._preparations) and not component_first and not work.late
@@ -717,6 +727,21 @@ class RuntimeWorldSession:
         if (self.closed or gpu or not work.active or not work.accepting
                 or work.remaining(background=True) <= 0):
             return False
+        if not self._preparations and not self._component_activations:
+            if not work.late or token not in self._held_scene_loads:
+                return False
+            process_load = self._held_scene_loads.pop(token)
+            domain = self.engine._world_runtimes.get(token)
+            if domain is not None and domain.scene_loads._active_scene_hold_for_activation:
+                from infernux.lib import _Infernux
+                scheduler = domain.scheduler
+                if scheduler._native_frame is not None or getattr(scheduler, '_active_frames', ()):
+                    return True
+                _assert_world_dispatch_safe_point(domain)
+                domain.scene_loads._held_scene_last_service = work.opportunity
+                with _Infernux._RuntimeWorldScope(token):
+                    process_load()
+            return True
         component_first = bool(self._component_activations) and (not self._preparations or self._prefer_component_preparation)
         self._prefer_component_preparation = not component_first
         if component_first:
@@ -785,11 +810,33 @@ class RuntimeWorldSession:
         self._component_activations.append((int(identity), _ParticipantObservation(lease)))
         self.pump()
 
+    def defer_held_scene_load(self, identity, process_load):
+        # Held transactions only prepare. Activation and graph mutation stay
+        # at the pre-frame boundary, including when an earlier poll went late.
+        identity = int(identity)
+        state = self.engine._world_runtimes[identity].scene_loads
+        opportunity = self.engine._frame_work.opportunity
+        last_service = state._held_scene_last_service
+        if last_service is None:
+            state._held_scene_last_service = opportunity
+        elif opportunity - last_service >= 8 and self._early_scene_load_opportunity != opportunity:
+            # A renderer that spends all its late allowance can otherwise
+            # starve a held transaction. Allow one preparation slice per host.
+            from infernux.lib import _Infernux
+            self._early_scene_load_opportunity = opportunity
+            state._held_scene_last_service = opportunity
+            self._held_scene_loads.pop(identity, None)
+            with _Infernux._RuntimeWorldScope(identity):
+                process_load()
+            return
+        self._held_scene_loads[identity] = process_load
+        self.pump()
+
     def pump(self):
         """Advertise ready preparation to the existing Host work driver."""
         from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
         assert_runtime_owner_thread()
-        if not self.closed and (self._preparations or self._component_activations):
+        if not self.closed and (self._preparations or self._component_activations or self._held_scene_loads):
             self.engine._frame_work.wake(self._source)
 
     def close(self, *, defer_retirement=False):
@@ -797,6 +844,8 @@ class RuntimeWorldSession:
         if self.closed:
             return
         self.closed = True
+        phases = {}
+        phase_started = time.perf_counter()
         self.engine._frame_work.remove_source(self._source)
         manager = SceneManager.instance()
         for handle, preparation in self._preparations:
@@ -808,20 +857,27 @@ class RuntimeWorldSession:
         for _identity, preparation in self._component_activations:
             preparation.cancel()
         self._component_activations.clear()
+        self._held_scene_loads.clear()
         self._cpu_work_modules.clear()
+        phases['cancel_preparations'] = (time.perf_counter() - phase_started) * 1000.0
+        phase_started = time.perf_counter()
         published = set(manager._runtime_world_ids)
         for handle in manager._managed_runtime_world_handles:
             if handle.state == 'preparing':
                 self._cancel_reservation(handle, 'Play session closed')
             elif handle.id in published:
                 manager._begin_runtime_world_retirement(handle.id)
+        phases['begin_world_retirement'] = (time.perf_counter() - phase_started) * 1000.0
         if not defer_retirement:
+            phase_started = time.perf_counter()
             manager._collect_retired_runtime_worlds()
+            phases['collect_retired_worlds'] = (time.perf_counter() - phase_started) * 1000.0
         manager._end_runtime_world_management_session()
         if self.engine._runtime_world_session is self:
             self.engine._runtime_world_session = None
-        self.snapshots = self.sources = self.records = ()
+        self.snapshots = self.sources = self.descriptors = ()
         self.persistent_source = self.scene_service = None
+        return phases
 
 class WorldScriptPublication:
     """Compose existing per-owner reload transactions under one source publication."""

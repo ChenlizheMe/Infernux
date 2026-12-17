@@ -2,7 +2,7 @@
 
 #include "../GpuResidency.h"
 #include "../InxRenderStruct.h"
-#include "../rhi/RhiBackendHost.h"
+#include "../host/RendererBackendHost.h"
 #include "../rhi/RhiRenderTexture.h"
 #include "DesktopPresentationState.h"
 #include "EditorGuiFrameScheduler.h"
@@ -199,8 +199,6 @@ class InxGUI
         return m_textureEvictionCount;
     }
     [[nodiscard]] uint64_t GetScheduledTextureReleaseBytes() const noexcept;
-    [[nodiscard]] GpuEvictionCandidate PeekOldestImGuiTextureEvictable() const noexcept;
-    [[nodiscard]] uint64_t EvictOldestImGuiTexture();
 
     ResourcePreviewManager &GetResourcePreviewManager()
     {
@@ -344,3 +342,4 @@ class InxGUI
 };
 
 } // namespace infernux
+

@@ -33,7 +33,10 @@ def make_joint(scene, kind, support_scene=None):
     body.interpolation = 0
     owner.add_component("BoxCollider")
     joint = owner.add_component(kind)
-    joint.axis = Vector3(0, 0, 1) if kind == "HingeJoint" else Vector3(1, 0, 0)
+    if kind == "HingeJoint":
+        joint.axis = Vector3(0, 0, 1)
+    elif kind == "SliderJoint":
+        joint.axis = Vector3(1, 0, 0)
     joint.connected_body = support_body
     return owner, body, joint, support, support_body
 
@@ -49,6 +52,29 @@ def displacement(body, play):
 
 def current(joint, kind):
     return getattr(joint, "current_angle" if kind == "HingeJoint" else "current_position")
+
+
+@pytest.mark.parametrize("kind", ["HingeJoint", "SliderJoint", "DistanceJoint"])
+def test_gpu_inspector_reads_only_accepted_joint_motion(scene, kind, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    _, _, authored_joint, _, _ = make_joint(scene, kind)
+    assert authored_joint._require_cpp_component()._read_inspector_motion() is None
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        owner = runtime.find("Joint mechanism")
+        joint = owner.get_component(kind)
+        native_joint = joint._require_cpp_component()
+        assert native_joint._read_inspector_motion() is None
+        _physics_play.frames(2)
+
+        motion = native_joint._read_inspector_motion()
+        assert motion is not None
+        expected = joint.current_distance if kind == "DistanceJoint" else current(joint, kind)
+        assert motion.x == pytest.approx(expected, abs=1e-3)
+
+        joint.enabled = False
+        assert native_joint._read_inspector_motion() is None
 
 
 @pytest.mark.parametrize("kind", ["HingeJoint", "SliderJoint"])

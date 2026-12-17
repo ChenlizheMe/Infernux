@@ -257,6 +257,7 @@ class InspectorPanel : public EditorPanel
     std::unordered_map<uint64_t, float> m_cachedComponentBodyHeights;
     RevisionSnapshot m_frameRevisions;
     bool m_revisionSnapshotErrorReported = false;
+    bool m_propertiesDrawErrorReported = false;
     uint64_t m_cachedObjectTargetRevision = 0;
     uint64_t m_cachedObjectValueRevision = 0;
     uint64_t m_cachedComponentTargetRevision = 0;

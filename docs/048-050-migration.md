@@ -14,6 +14,8 @@
 | 渲染脚本和图 | 失效的管线、效果和粒子产物停止提交。修复后从当前源重新构建。 |
 | 编辑器界面 | 接入主题入口和资源选择图标。顶栏搜索与布局使用同一行对齐。编辑器与 Player 共用 Maple Mono CN，ImGui 编译时关闭内置字体。截图完成由原生采集回调发出信号。 |
 
+自定义渲染脚本用 `RenderGraph.create_texture()` 声明临时纹理，用 pass 的 `write_color()`、`write_depth()` 和 `set_clear()` 选择附件与清除值。已移除 `CommandBuffer` 上原先会报错的目标创建、切换和清除方法，以及配套的 `ScriptableRenderContext.get_camera_target()`。显式绘制仍用 `CommandBuffer.draw_mesh()`。
+
 ## 验证
 
 - Windows Release 原生构建与 wheel 打包通过。wheel 为 45.53 MiB，唯一随包分发的字体是 `MapleMono-CN-Regular.ttf`。内置 MCP 包与 `v0.3.0` 远程制品逐字节一致。制品检查通过 23 个原生二进制的依赖检查，以及 Slang 的 SPIR-V 和 WGSL 编译检查。

@@ -6,9 +6,9 @@
 #include "model.slang"
 #include "contact.slang"
 #include "constraint_data.slang"
-#include "constraint_parameters.slang"
+#include "constraint_rigid_columns.slang"
+#include "contact_avbd_data.slang"
 #include "constraint_stream.slang"
-#include "constraint_transpose.slang"
 #include "solver_worlds.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
@@ -16,6 +16,9 @@
 #include "contact_work.slang"
 
 static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
+static const uint ContactMaskFirstBody = 0x40000000u;
+static const uint ContactMaskSecondBody = 0x80000000u;
+static const uint ContactReservationWidthMask = 0x3fffffffu;
 
 [[vk::binding(1, 0)]] StructuredBuffer<Contact> contacts;
 [[vk::binding(2, 0)]] RWStructuredBuffer<Atomic<uint>> contactCount;
@@ -25,29 +28,18 @@ static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 [[vk::binding(9, 0)]] StructuredBuffer<SpatialMotion> centeredDof;
 [[vk::binding(10, 0)]] StructuredBuffer<float4> subtreeCom;
 [[vk::binding(11, 0)]] StructuredBuffer<float> qvel;
-[[vk::binding(12, 0)]] StructuredBuffer<float> smoothAcceleration;
-[[vk::binding(13, 0)]] StructuredBuffer<float> warmstartAcceleration;
-[[vk::binding(14, 0)]] RWStructuredBuffer<float> acceleration;
-[[vk::binding(15, 0)]] RWStructuredBuffer<float4> searchHistory;
 [[vk::binding(18, 0)]] StructuredBuffer<PrescribedMotion> prescribedMotion;
 [[vk::binding(19, 0)]] StructuredBuffer<uint> fixedSteps;
-[[vk::binding(20, 0)]] RWStructuredBuffer<uint> contactOrder;
+// Packed 16-byte key: (geomA, geomB, subshapeB, (min(ordinal, 254) << 24) | (source & 0x00ffffff)).
+// subshapeA (identity.z) is always NoIndex across all contact writers; capacity < 2^24.
+[[vk::binding(20, 0)]] RWStructuredBuffer<uint4> contactOrder;
 [[vk::binding(22, 0)]] StructuredBuffer<uint> contactMergeLevel;
 [[vk::binding(25, 0)]] StructuredBuffer<SceneBodyActivity> sceneActivity;
-[[vk::binding(40, 0)]] RWStructuredBuffer<Atomic<uint>> contactIslandCounts;
-[[vk::binding(41, 0)]] RWStructuredBuffer<uint4> contactIslandDispatch;
 [[vk::binding(43, 0)]] RWStructuredBuffer<uint4> contactWorkGrids;
 [[vk::binding(45, 0)]] RWStructuredBuffer<uint2> contactRowPrefixes;
 [[vk::binding(46, 0)]] RWStructuredBuffer<Atomic<uint>> activeContactCounts;
 
-struct ContactOrderKey
-{
-    uint4 pairAndSubshapes;
-    uint feature;
-    uint source;
-};
-
-groupshared ContactOrderKey contactKeys[ContactSortTileSize];
+groupshared uint4 contactKeys[ContactSortTileSize];
 groupshared uint activeContacts;
 groupshared uint3 sortTile;
 groupshared uint workScan[2][ContactWorkGroupSize];
@@ -61,31 +53,34 @@ groupshared uint reservedTileStart;
 // root body, translational inverse weight as float bits and subtree body count.
 uint4 contactBody(uint world, uint geometry)
 {
-    uint rows, elementBytes;
-    topology.GetDimensions(rows, elementBytes);
-    const uint count = settings[0].x + settings[1].x;
-    const uint base = rows == count ? 0u : world * count;
-    return topology[base + settings[0].x + topology[geometry].x];
+    return contactBodyTopology(topology, world, geometry, settings[0].x, settings[1].x);
 }
 
-uint nextContactDof(uint first, uint second)
+uint4 packContactKey(uint2 geom, uint4 identity, uint source)
 {
-    return first == NoIndex ? second : (second == NoIndex ? first : max(first, second));
+    return uint4(geom, identity.w, (min(identity.x, 254u) << 24u) | (source & 0x00ffffffu));
 }
 
-ContactOrderKey readContactKey(uint base, uint source)
+uint contactKeySource(uint4 key)
+{
+    return key.w & 0x00ffffffu;
+}
+
+uint4 readContactKey(uint base, uint source)
 {
     const uint index = base + source;
-    const uint4 identity = contacts[index].identity;
-    return {uint4(contacts[index].geometry.xy, identity.zw), identity.x, source};
+    return packContactKey(contacts[index].geometry.xy, contacts[index].identity, source);
 }
 
-bool precedesContact(ContactOrderKey a, ContactOrderKey b)
+bool precedesContact(uint4 a, uint4 b)
 {
-    for (uint i = 0; i < 4; ++i)
-        if (a.pairAndSubshapes[i] != b.pairAndSubshapes[i])
-            return a.pairAndSubshapes[i] < b.pairAndSubshapes[i];
-    return a.feature < b.feature || (a.feature == b.feature && a.source < b.source);
+    if (a.x != b.x)
+        return a.x < b.x;
+    if (a.y != b.y)
+        return a.y < b.y;
+    if (a.z != b.z)
+        return a.z < b.z;
+    return a.w < b.w;
 }
 
 uint groupContactCount(uint world, uint lane, uint capacity)
@@ -160,32 +155,6 @@ void plan_filtered_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         planContactWork(group, lane);
 }
 
-void resetIslandWork(uint worlds)
-{
-    contactIslandCounts[worlds].store(0u);
-    contactIslandCounts[worlds + 1u].store(0u);
-    contactIslandCounts[worlds + 2u].store(0u);
-    contactIslandDispatch[0] = uint4(0u, 1u, 1u, 0u);
-    contactIslandDispatch[1] = uint4(0u, 1u, 1u, 0u);
-    contactIslandDispatch[2] = uint4(0u, 1u, 1u, 0u);
-}
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void reset_contact_island_work()
-{
-    resetIslandWork(settings[1].z);
-}
-
-[shader("compute")]
-[numthreads(ContactWorkGroupSize, 1, 1)]
-void plan_scene_island_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    if (group.x == 0u && lane == 0u)
-        resetIslandWork(settings[1].z);
-    planContactWork(group, lane);
-}
-
 void resetConstraintRows(uint world, uint worlds)
 {
     if (world < worlds)
@@ -202,17 +171,6 @@ void reset_constraint_rows(uint3 id : SV_DispatchThreadID)
     resetConstraintRows(linearWorkIndex<64>(id), settings[1].z);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void reset_island_constraint_rows(uint3 id : SV_DispatchThreadID)
-{
-    const uint world = linearWorkIndex<64>(id);
-    const uint worlds = settings[1].z;
-    resetConstraintRows(world, worlds);
-    if (world == 0u)
-        resetIslandWork(worlds);
-}
-
 uint3 resolveSortTile(uint3 group, uint capacity)
 {
     const uint2 tile = resolveContactTile(group, ContactSortWork, settings[1].z, ContactSortTileSize);
@@ -225,11 +183,12 @@ void sortContactTile<let PreFiltered : bool>(uint base, uint planeOffset, uint f
     uint length = 1u;
     while (length < size)
         length *= 2;
-    const ContactOrderKey empty = {uint4(NoIndex), NoIndex, NoIndex};
+    const uint4 empty = uint4(NoIndex);
     for (uint i = lane; i < length; i += ContactWorkGroupSize)
     {
-        const uint src = i < size ? (PreFiltered ? contactOrder[base + planeOffset + first + i] : (first + i)) : 0u;
-        contactKeys[i] = i < size ? readContactKey(base, src) : empty;
+        contactKeys[i] =
+            i < size ? (PreFiltered ? contactOrder[base + planeOffset + first + i] : readContactKey(base, first + i))
+                     : empty;
     }
     GroupMemoryBarrierWithGroupSync();
     for (uint span = 2; span <= length; span *= 2)
@@ -240,7 +199,7 @@ void sortContactTile<let PreFiltered : bool>(uint base, uint planeOffset, uint f
             {
                 const uint left = 2u * pair - (pair & (stride - 1u));
                 const uint right = left + stride;
-                const ContactOrderKey a = contactKeys[left], b = contactKeys[right];
+                const uint4 a = contactKeys[left], b = contactKeys[right];
                 if (precedesContact(a, b) != ((left & span) == 0))
                 {
                     contactKeys[left] = b;
@@ -275,7 +234,7 @@ void runSortContactTiles<let PreFiltered : bool>(uint3 group, uint lane)
     const uint base = tile.x * capacity;
     sortContactTile<PreFiltered>(base, worlds * capacity, first, size, lane);
     for (uint i = lane; i < size; i += ContactWorkGroupSize)
-        contactOrder[base + first + i] = contactKeys[i].source;
+        contactOrder[base + first + i] = contactKeys[i];
 }
 
 [shader("compute")]
@@ -318,18 +277,17 @@ void merge_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint other = left ? mid : start;
     uint lo = other;
     uint hi = left ? end : mid;
-    const uint source = contactOrder[input + index];
-    const ContactOrderKey key = readContactKey(base, source);
+    const uint4 key = contactOrder[input + index];
     while (lo < hi)
     {
         const uint split = (lo + hi) / 2;
-        if (precedesContact(readContactKey(base, contactOrder[input + split]), key))
+        if (precedesContact(contactOrder[input + split], key))
             lo = split + 1;
         else
             hi = split;
     }
     const uint rank = index - (left ? start : mid) + lo - other;
-    contactOrder[output + start + rank] = source;
+    contactOrder[output + start + rank] = key;
 }
 
 uint contactColumnCount(uint a, uint b)
@@ -351,20 +309,36 @@ uint2 measureContactRows<let Controlled : bool>(uint world, Contact contact, boo
 {
     const float skin = Controlled ? 1.0e-4f : 0.0;
     const bool separated = contact.positionDistance.w - contact.normalMargin.w > skin;
-    if ((contact.geometry.w & ContactConstraint) == 0 || (separated && contact.tangentAdhesion.w == 0.0))
+    const bool speculative = Controlled && (contact.geometry.w & ContactProximity) != 0u;
+    if ((contact.geometry.w & ContactConstraint) == 0 ||
+        (separated && !speculative && contact.tangentAdhesion.w == 0.0))
         return uint2(0u);
-    const uint a = contactBody(world, contact.geometry.x).x;
-    const uint b = contactBody(world, contact.geometry.y).x;
+    uint a = contactBody(world, contact.geometry.x).x;
+    uint b = contactBody(world, contact.geometry.y).x;
+    uint maskFlags = 0u;
     if (Controlled)
     {
         const uint bodyBase = world * settings[1].x;
-        const bool awakeA = a != NoIndex && sceneActivity[bodyBase + topology[contact.geometry.x].x].group == NoIndex;
-        const bool awakeB = b != NoIndex && sceneActivity[bodyBase + topology[contact.geometry.y].x].group == NoIndex;
-        if (!awakeA && !awakeB)
+        const bool sleepA = a != NoIndex && sceneActivity[bodyBase + topology[contact.geometry.x].x].group != NoIndex;
+        const bool sleepB = b != NoIndex && sceneActivity[bodyBase + topology[contact.geometry.y].x].group != NoIndex;
+        if (sleepA)
+        {
+            a = NoIndex;
+            maskFlags |= ContactMaskFirstBody;
+        }
+        if (sleepB)
+        {
+            b = NoIndex;
+            maskFlags |= ContactMaskSecondBody;
+        }
+        if (a == NoIndex && b == NoIndex)
             return uint2(0u);
     }
     const uint height = contactConstraintRows(contact, elliptic);
-    return uint2(height, height == 0u ? 0u : contactColumnCount(a, b));
+    const bool rigid = (settings[1].w & RigidContactColumns) != 0u;
+    const uint width = rigid ? (a == b ? 0u : 6u * (uint(a != NoIndex) + uint(b != NoIndex)))
+                             : contactColumnCount(a, b);
+    return uint2(height, height == 0u ? 0u : (width | maskFlags));
 }
 
 uint2 scanContactRows(uint lane, uint2 inclusive, out uint2 total)
@@ -414,13 +388,14 @@ void reserveContactRows<let Controlled : bool, let SingleTile : bool, let EmitLo
         {
             const uint position = first + lane;
             if (localOrder)
-                index = base + (count == 1u ? 0u : contactKeys[position].source);
+                index = base + (count == 1u ? 0u : contactKeySource(contactKeys[position]));
             else if (!SingleTile)
-                index = base + contactOrder[order + position];
+                index = base + contactKeySource(contactOrder[order + position]);
             contact = contacts[index];
             shape = measureContactRows<Controlled>(world, contact, elliptic);
         }
-        const uint2 size = uint2(shape.x, shape.x * shape.y);
+        const uint width = shape.y & ContactReservationWidthMask;
+        const uint2 size = uint2(shape.x, shape.x * width);
         uint2 tileTotal;
         const uint2 finish = totals + scanContactRows(lane, size, tileTotal);
         totals += tileTotal;
@@ -429,10 +404,13 @@ void reserveContactRows<let Controlled : bool, let SingleTile : bool, let EmitLo
         {
             const bool accepted = shape.x != 0 && all(finish <= limits.zw);
             const uint2 block = finish - size;
-            const uint4 span = accepted ? uint4(block.x, shape.x, block.y, shape.y) : uint4(0u);
-            reservations[index] = span;
+            const uint4 span = accepted ? uint4(block.x, shape.x, block.y, width) : uint4(0u);
+            reservations[index] = accepted ? uint4(span.xyz, shape.y) : uint4(0u);
             if (emitLocal && accepted)
-                emitContactRows<true>(world, index - base, span, contact);
+            {
+                reservations[index] = span;
+                emitContactRows<true>(world, index - base, uint4(span.xyz, shape.y), contact);
+            }
         }
     }
     if (EmitLocal && SingleTile)
@@ -525,17 +503,40 @@ void filter_active_scene_contacts(uint3 group : SV_GroupID, uint lane : SV_Group
         return;
     const uint count = min(contactCount[tile.x].load(), capacity);
     const uint pos = tile.y + lane;
-    if (pos >= count)
-        return;
     const uint base = tile.x * capacity;
-    const uint index = base + pos;
-    reservations[index] = uint4(0u);
-    const bool elliptic = (settings[1].w & EllipticCone) != 0u;
-    if (measureContactRows<true>(tile.x, contacts[index], elliptic).x != 0u)
+    bool active = false;
+    uint4 key = uint4(0u, 0u, 0u, pos & 0x00ffffffu);
+    if (pos < count)
+    {
+        const uint index = base + pos;
+        reservations[index] = uint4(0u);
+        const Contact contact = contacts[index];
+        const bool elliptic = (settings[1].w & EllipticCone) != 0u;
+        if (measureContactRows<true>(tile.x, contact, elliptic).x != 0u)
+        {
+            active = true;
+            key = packContactKey(contact.geometry.xy, contact.identity, pos);
+        }
+    }
+#ifndef INX_SHADER_TARGET_WGSL
+    const uint warpTotal = WaveActiveCountBits(active);
+    if (warpTotal != 0u)
+    {
+        const uint warpRank = WavePrefixCountBits(active);
+        uint warpBase = 0u;
+        if (WaveIsFirstLane())
+            warpBase = activeContactCounts[tile.x].add(warpTotal);
+        warpBase = WaveReadLaneFirst(warpBase);
+        if (active)
+            contactOrder[base + worlds * capacity + warpBase + warpRank] = key;
+    }
+#else
+    if (active)
     {
         const uint slot = activeContactCounts[tile.x].add(1u);
-        contactOrder[base + worlds * capacity + slot] = pos;
+        contactOrder[base + worlds * capacity + slot] = key;
     }
+#endif
 }
 
 uint sortedContactIndex(uint world, uint position, uint count, uint capacity, uint worlds)
@@ -543,7 +544,7 @@ uint sortedContactIndex(uint world, uint position, uint count, uint capacity, ui
     const uint base = world * capacity;
     const uint merges = count <= ContactSortTileSize ? 0u :
         uint(firstbithigh(count - 1u) - firstbithigh(ContactSortTileSize - 1u));
-    return base + contactOrder[base + (merges & 1u) * worlds * capacity + position];
+    return base + contactKeySource(contactOrder[base + (merges & 1u) * worlds * capacity + position]);
 }
 
 void measureContactTile<let Controlled : bool>(uint3 group, uint lane)
@@ -571,7 +572,8 @@ void measureContactTile<let Controlled : bool>(uint3 group, uint lane)
     const uint index = live ? sortedContactIndex(tile.x, position, tile.z, capacity, worlds) : 0u;
     const uint2 shape = live ? measureContactRows<Controlled>(tile.x, contacts[index],
         (settings[1].w & EllipticCone) != 0u) : uint2(0u);
-    const uint2 size = uint2(shape.x, shape.x * shape.y);
+    const uint width = shape.y & ContactReservationWidthMask;
+    const uint2 size = uint2(shape.x, shape.x * width);
     uint2 total;
     const uint2 offset = scanContactRows(lane, size, total) - size;
     if (live)
@@ -671,37 +673,46 @@ SpatialMotion contactPrescribedMotion(uint geometry, uint world, uint step, floa
 
 void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span, Contact contact)
 {
+    const bool maskA = (span.w & ContactMaskFirstBody) != 0u;
+    const bool maskB = (span.w & ContactMaskSecondBody) != 0u;
+    span.w &= ContactReservationWidthMask;
     const uint4 limits = settings[0];
     const uint4 config = settings[1];
-    const float2 world = asfloat(settings[2 + worldIndex].xy);
+    const float h = asfloat(settings[2 + worldIndex].x);
     const bool elliptic = (config.w & EllipticCone) != 0;
-    const bool implicitContact = (config.w & (DiscreteConstraints | ImplicitContactStabilization)) != 0;
-    const bool unclamped = implicitContact || (config.w & UnclampedReference) != 0;
-    const uint4 bodyA = contactBody(worldIndex, contact.geometry.x);
-    const uint4 bodyB = contactBody(worldIndex, contact.geometry.y);
-    float weight = asfloat(bodyA.z) + asfloat(bodyB.z);
-    const float ratio = world.y * world.y;
-    const float friction = contact.friction.x;
-    if (!elliptic && span.y > 1)
-        weight = (weight + friction * friction * weight) * 2.0 * friction * friction * ratio;
+    uint4 bodyA = contactBody(worldIndex, contact.geometry.x);
+    uint4 bodyB = contactBody(worldIndex, contact.geometry.y);
+    const float wA = asfloat(bodyA.z);
+    const float wB = asfloat(bodyB.z);
+    const float weight = max(wA + wB, ContactSolverMinValue);
+    const float baseDiagonal = 1.0 / weight;
+    const float normalPenaltyCap = avbdPairPenaltyCap(wA, wB, h);
+    const bool maskedDynamicPeer = maskA || maskB;
+    if (maskA)
+    {
+        bodyA.x = NoIndex;
+        bodyA.z = 0u;
+    }
+    if (maskB)
+    {
+        bodyB.x = NoIndex;
+        bodyB.z = 0u;
+    }
 
     const float position = contact.positionDistance.w - contact.normalMargin.w;
-    const bool subStepRigidRef = implicitContact && contact.reference.x > 0.0 && contact.reference.x < world.x;
-    const bool staticBoundary = subStepRigidRef && (bodyA.x == NoIndex || bodyB.x == NoIndex);
-    const float4 effectiveImpedance = staticBoundary
-                                          ? float4(max(contact.impedance.x, 0.97), max(contact.impedance.y, 0.998),
-                                                   contact.impedance.z, contact.impedance.w)
-                                          : contact.impedance;
-    const float3 kbi = impedanceParameters(contact.reference.xy, effectiveImpedance, contact.extra.x, position,
-                                           world.x, unclamped);
-    const uint contactFlags = implicitContact ? (config.w | DiscreteConstraints) : config.w;
-    const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, contactFlags, contact.reference.x);
-    const float2 frictionReference = any(contact.reference.zw != float2(0.0)) ?
-                                        contact.reference.zw : contact.reference.xy;
-    const float tangentialDamping = impedanceParameters(frictionReference, effectiveImpedance, contact.extra.x,
-                                                        position, world.x, unclamped).y;
-    const float tangentialFactor = implicitContact ? 1.0 + world.x * tangentialDamping : 1.0;
-    const uint base = worldIndex * limits.w + span.z;
+    const bool speculative = (contact.geometry.w & ContactProximity) != 0u && position > 0.0;
+    const bool rigid = (config.w & RigidContactColumns) != 0u;
+    const uint hardCapacity = rigid ? rigidHardColumnCapacity(settings) : 0u;
+    const uint base = rigid ? rigidContactColumnBase(limits, worldIndex, hardCapacity) + span.z / 2u :
+                              worldIndex * limits.w + span.z;
+    if (rigid)
+    {
+        const uint a = bodyA.x;
+        const uint b = bodyB.x;
+        const uint first = span.w == 0u ? NoIndex : rigidContactBlockIndex(nextContactDof(a, b));
+        const float second = span.w == 12u ? float(rigidContactBlockIndex(min(a, b))) : -1.0;
+        columns[rigidContactHeader(limits, worldIndex, hardCapacity, i)] = {first, second};
+    }
     const uint dofBase = worldIndex * config.y;
     float3 prescribedLinear = float3(0.0);
     float3 prescribedAngular = float3(0.0);
@@ -714,6 +725,9 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
         prescribedLinear = b.linear.xyz - a.linear.xyz;
         prescribedAngular = b.angular.xyz - a.angular.xyz;
     }
+    const float prescribedNormalVelocity = dot(contact.normalMargin.xyz, prescribedLinear);
+    // Collision samples the advanced support. A velocity row already includes its relative motion.
+    const float initialGap = position - h * prescribedNormalVelocity;
     precise float velocities[MaxContactRows];
     for (uint row = 0; row < span.y; ++row)
         velocities[row] = Prescribed ? contactRowVelocity(contact, row, span.y, elliptic, prescribedLinear,
@@ -735,7 +749,13 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
         for (uint row = 0; row < span.y; ++row)
         {
             const float value = contactRowVelocity(contact, row, span.y, elliptic, linear, angular);
-            columns[base + row * span.w + j] = {dof, value};
+            const uint column = row * span.w + j;
+            if (!rigid)
+                columns[base + column] = {dof, value};
+            else if ((j & 1u) == 0u)
+                columns[base + column / 2u].dof = asuint(value);
+            else
+                columns[base + column / 2u].value = value;
             velocities[row] += value * speed;
         }
         if (negative)
@@ -745,69 +765,44 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
     }
 
     const bool coulomb = (config.w & CoulombFriction) != 0u;
-    const float tangentSlip = (elliptic && span.y > 1)
-                                  ? length(float2(velocities[1], span.y > 2 ? velocities[2] : 0.0))
-                                  : 0.0;
-    const float motionSpeed = max(abs(velocities[0]), tangentSlip);
-    const float deepOverlap = saturate((-position - 0.025) * 25.0);
-    const float slideAtten = saturate((motionSpeed - 0.04) * 6.25) * (1.0 - deepOverlap);
-    const float depenRate = lerp(min(0.20 / world.x, 10.0), 0.35, slideAtten);
-    const float maxRecovery = asfloat(settings[2u + config.z].w);
-    const float maxDepenVel = asfloat(settings[3u + config.z].x);
-    const float slop = min(0.001, 0.25 * maxRecovery);
-    const float excessPos = clamp(position + slop, -maxRecovery, 0.0);
-    const float clampedPos = clamp(position, -maxRecovery, 0.0);
     for (uint row = 0; row < span.y; ++row)
     {
         const float velocity = velocities[row];
-        float d = response.x;
-        // Deep overlap (spawned bodies, tunnelling impacts) recovers at a bounded rate. The
-        // impedance above still sees the true depth; only the spring target is limited.
-        // Resting scene contacts use 1 mm slop and 0.20/dt Baumgarte; shallow fast-sliding
-        // contacts attenuate depenetration rate, while genuine >2.5 cm overlaps keep full recovery.
-        const float depenVel = subStepRigidRef
-                                   ? min(-depenRate * excessPos, maxDepenVel)
-                                   : min(-response.y * clampedPos * world.x / response.w, maxDepenVel);
-        const float posAccel = depenVel / world.x;
-        float acceleration = posAccel - (response.z * velocity) / response.w;
-        if (((velocity < -0.05 && -velocity * world.x >= -position) ||
-             (tangentSlip > 0.08 && velocity < 0.0 && -position < 0.025)) &&
-            contact.extra.z == 0.0)
-            acceleration = min(acceleration, -velocity / world.x);
         float frictionCoefficient = 0.0;
+        float acceleration = 0.0;
         if (elliptic && row > 0)
         {
             const float mu = contactFriction(contact, row - 1);
-            const float scale = row == 1 ? ratio : ratio * friction * friction / (mu * mu);
-            d /= scale;
-            if (coulomb)
-            {
-                // Coulomb rows aim to arrest slip within this step while staying bounded by mu * normalForce.
-                frictionCoefficient = mu;
-                acceleration = -velocity / world.x;
-            }
-            else
-            {
-                acceleration = -tangentialDamping * velocity / tangentialFactor;
-            }
+            frictionCoefficient = coulomb ? mu : 0.0;
+            acceleration = -velocity / h;
         }
-        else if (elliptic && contact.extra.z > 0.0 && velocity < -contact.extra.w)
+        else if (elliptic && contact.extra.z > 0.0 && velocity < -contact.extra.w &&
+                 (!speculative || velocity < -max(initialGap, 0.0) / h))
         {
-            // Restitution targets a separating velocity. The incoming speed
-            // is sampled before applying this step's accelerations.
-            d = constraintDiagonal(weight, MaxImpedance);
-            acceleration = -(1.0 + contact.extra.z) * velocity / world.x;
+            // Restitution targets a separating velocity from the incoming speed.
+            acceleration = -(1.0 + contact.extra.z) * velocity / h;
         }
-        else if (contact.tangentAdhesion.w != 0.0)
-            acceleration += contact.tangentAdhesion.w / (d * (elliptic ? 1 : span.y));
+        else if (speculative)
+        {
+            // Permit closing the positive gap, rather than arresting motion before touching.
+            acceleration = -(velocity + max(initialGap, 0.0) / h) / h;
+        }
+        else
+        {
+            acceleration = -((1.0 - AvbdAlpha) * min(initialGap, 0.0) / h + velocity) / h;
+            if (contact.tangentAdhesion.w != 0.0)
+                acceleration += contact.tangentAdhesion.w / (baseDiagonal * (elliptic ? 1 : span.y));
+        }
 
         ConstraintRow result;
         result.layout = uint4(span.z + row * span.w, span.w, i, row);
         result.state = float4(elliptic && row > 0 ? contact.normalMargin.w : contact.positionDistance.w,
                               contact.normalMargin.w, velocity, acceleration);
-        result.diagonal = d;
-        result.frictionLoss = frictionCoefficient;
+        result.diagonal = baseDiagonal;
+        const float signedPenaltyCap = maskedDynamicPeer ? -normalPenaltyCap : normalPenaltyCap;
+        result.frictionLoss = coulomb && row > 0 ? frictionCoefficient : (row == 0 ? signedPenaltyCap : 0.0);
         result.kind = coulomb && row > 0 ? ContactFrictionRow : ContactRow;
+        result.contactDim = contact.geometry.z;
         rows[worldIndex * limits.z + span.x + row] = result;
     }
 }
@@ -826,7 +821,10 @@ void buildContactRows<let Prescribed : bool>(uint3 group, uint lane)
     const uint index = first + lane;
     const uint4 span = reservations[index];
     if (span.y != 0)
+    {
+        reservations[index] = uint4(span.xyz, span.w & ContactReservationWidthMask);
         emitContactRows<Prescribed>(world, i, span, contacts[index]);
+    }
 }
 
 [shader("compute")]
@@ -856,6 +854,8 @@ void buildTiledContactRows<let Prescribed : bool>(uint3 group, uint lane)
         return;
     const uint index = sortedContactIndex(tile.x, position, count, limits.y, worlds);
     uint4 span = reservations[index];
+    const uint maskFlags = span.w & ~ContactReservationWidthMask;
+    span.w &= ContactReservationWidthMask;
     span.xz += contactRowPrefixes[linearWorkIndex<1>(group)];
     if (span.y == 0u || any(span.xz + uint2(span.y, span.y * span.w) > limits.zw))
     {
@@ -863,7 +863,7 @@ void buildTiledContactRows<let Prescribed : bool>(uint3 group, uint lane)
         return;
     }
     reservations[index] = span;
-    emitContactRows<Prescribed>(tile.x, index - tile.x * limits.y, span, contacts[index]);
+    emitContactRows<Prescribed>(tile.x, index - tile.x * limits.y, uint4(span.xyz, span.w | maskFlags), contacts[index]);
 }
 
 [shader("compute")]
@@ -878,56 +878,4 @@ void build_tiled_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupInde
 void build_tiled_controlled_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     buildTiledContactRows<true>(group, lane);
-}
-
-uint activeConstraintRows(uint world, uint4 limits)
-{
-    const uint rowCount = rowCounts[2 * world].load();
-    const uint columnCount = rowCounts[2 * world + 1].load();
-    // Keep the overflow in the counters and skip any incomplete matrix.
-    return rowCount <= limits.z && columnCount <= limits.w ? rowCount : NoIndex;
-}
-
-void seedContactAcceleration<let ResetTranspose : bool, let SceneActivity : bool>(uint3 id)
-{
-    id = solverDispatchId(id);
-    const uint4 config = settings[1];
-    if (id.x >= config.y || id.y == NoIndex)
-        return;
-    const uint nv = config.y;
-    if (ResetTranspose)
-        transposeAddress[transposeCursorBase(id.y, nv) + id.x].store(0u);
-    const uint count = activeConstraintRows(id.y, settings[0]);
-    if (count == NoIndex)
-        return;
-    const uint index = id.y * config.y + id.x;
-    const bool warmstart = (config.w & DisableWarmstart) == 0 && count != 0u;
-    acceleration[index] = warmstart ? warmstartAcceleration[index] : smoothAcceleration[index];
-    if (SceneActivity && count != 0u)
-    {
-        const uint body = id.y * config.x + dofs[id.x].indices.x;
-        // The local solver consumes the activity bit before writing search history.
-        searchHistory[index].w = sceneActivity[body].group == NoIndex ? 1.0 : 0.0;
-    }
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void seed_contact_acceleration(uint3 id : SV_DispatchThreadID)
-{
-    seedContactAcceleration<true, false>(id);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void seed_local_contact_acceleration(uint3 id : SV_DispatchThreadID)
-{
-    seedContactAcceleration<false, false>(id);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void seed_scene_local_contact_acceleration(uint3 id : SV_DispatchThreadID)
-{
-    seedContactAcceleration<false, true>(id);
 }

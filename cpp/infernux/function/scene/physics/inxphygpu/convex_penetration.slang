@@ -64,12 +64,12 @@ ConvexPenetration epaWitness(ConvexPolytope polytope, uint face, uint status, RW
     return {first, second, -length(projection), face, status};
 }
 
-ConvexPenetration expandConvexPenetration(ConvexDistance seed, ConvexGeometry first, ConvexGeometry second,
+ConvexPenetration expandConvexPenetration<let TriangleFirst : bool = false>(ConvexDistance seed, ConvexGeometry first, ConvexGeometry second,
                                            float tolerance, uint iterations, ConvexPolytope polytope,
                                            StructuredBuffer<uint4> model,
                                            RWStructuredBuffer<uint4> scratch, RWStructuredBuffer<uint> horizon)
 {
-    const uint initial = seedEpaPolytope(polytope, seed, first, second, model, scratch);
+    const uint initial = seedEpaPolytope<TriangleFirst>(polytope, seed, first, second, model, scratch);
     if (initial == EpaBoundary)
         return {seed.first, seed.second, seed.distance, NoIndex, EpaBoundary};
     if (initial == EpaCapacity)
@@ -117,7 +117,7 @@ ConvexPenetration expandConvexPenetration(ConvexDistance seed, ConvexGeometry fi
         const float3 projection = asfloat(face.xyz);
         const float lower = sqrt(lower2);
         int2 cached;
-        const float3 point = sampleEpaVertex(polytope, newVertex, first, second, projection / lower,
+        const float3 point = sampleEpaVertex<TriangleFirst>(polytope, newVertex, first, second, projection / lower,
                                             model, scratch, cached);
         first.cachedVertex = cached.x;
         second.cachedVertex = cached.y;

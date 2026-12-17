@@ -50,10 +50,12 @@ ScriptableRenderContext::ScriptableRenderContext(rhi::RendererBackendHost *vkCor
     m_captureServices.acquireProgram = [vkCore](const auto &name) {
         return vkCore->ShaderPrograms().GetFullscreenPipelineCache()->AcquireProgram(name);
     };
-    if (graph && graph->HasExecutedCurrentGraph() && !view.editorView && !view.renderToTexture)
+    if (graph && (!graph->HasExecutedCurrentGraph() || (!view.editorView && !view.renderToTexture))) {
         m_captureServices.prepareFullscreenShaders = [graph](const auto &description) {
             return graph->PrepareFullscreenShaders(description);
         };
+        m_prepareInitialFullscreen = !graph->HasExecutedCurrentGraph();
+    }
     const auto worldId = view.worldId;
     m_captureServices.retainedPlan = [graph, completedWorld, worldId](uint64_t cameraId) -> std::shared_ptr<const RenderViewPlan> {
         if (completedWorld) {
@@ -158,6 +160,10 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     const bool shadowListReusable = culling.shadowCasters.Empty() || culling.shadowCasters.IsBorrowed();
     const bool visibleListReusable = culling.visibleRenderers.IsBorrowed();
     const bool graphAvailable = m_graph != nullptr;
+    const bool borrowedFullWorldList = visibleListReusable && m_renderWorldOwner &&
+                                       &culling.visibleRenderers.DrawCalls() == &m_renderWorldOwner->DrawCalls().drawCalls;
+    const bool borrowFinalList = graphAvailable && borrowedFullWorldList && culling.renderWorldOwner == m_renderWorldOwner &&
+                                 !hasEditorAppenders && !signatureSkyboxMaterial;
     const uint64_t objectBufferRevision = m_vkCore->GetObjectBufferRevision();
     const bool signatureReusable =
         graphAvailable && m_graph->CanReuseCachedSubmission(submissionSignature, objectBufferRevision);
@@ -184,7 +190,8 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     g_srcProfileSnapshot.submissionRejectSignature += signatureReusable ? 0.0 : 1.0;
     if (baseRendererListBorrowed) {
         g_srcProfileSnapshot.borrowedRendererListSubmits += 1.0;
-        g_srcProfileSnapshot.materializedDrawCalls += static_cast<double>(baseDrawCount);
+        if (!borrowFinalList)
+            g_srcProfileSnapshot.materializedDrawCalls += static_cast<double>(baseDrawCount);
     } else {
         g_srcProfileSnapshot.ownedRendererListSubmits += 1.0;
     }
@@ -194,12 +201,8 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     auto t0 = Clock::now();
 #endif
     RenderDomainMask submittedDomains = culling.visibleRenderers.Domains();
-    const bool borrowedFullWorldList =
-        culling.visibleRenderers.IsBorrowed() && m_renderWorldOwner &&
-        culling.visibleRenderers.DrawCalls().data() == m_renderWorldOwner->DrawCalls().drawCalls.data() &&
-        culling.visibleRenderers.Size() == m_renderWorldOwner->DrawCalls().drawCalls.size();
     const size_t baseVisibleCount = culling.visibleRenderers.Size();
-    if (culling.visibleRenderers.IsBorrowed() && m_graph) {
+    if (!borrowFinalList && culling.visibleRenderers.IsBorrowed() && m_graph) {
         const auto &srcDraws = culling.visibleRenderers.DrawCalls();
         m_orderedDrawCalls = m_graph->TakeReusableOwnedDrawCalls();
         if (m_orderedDrawCalls.capacity() < srcDraws.size() + 16)
@@ -228,6 +231,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
                 dst.castsShadows = src.castsShadows;
                 dst.receivesShadows = src.receivesShadows;
                 dst.isStatic = src.isStatic;
+                dst.isLineGeometry = src.isLineGeometry;
                 dst.forceBufferUpdate = false;
                 dst.skinContinuity = src.skinContinuity;
                 if (dst.devicePose.element != src.devicePose.element ||
@@ -256,7 +260,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
             m_orderedDrawCalls.insert(m_orderedDrawCalls.end(), srcDraws.begin() + static_cast<ptrdiff_t>(commonCount),
                                       srcDraws.end());
         culling.visibleRenderers.Clear();
-    } else {
+    } else if (!borrowFinalList) {
         m_orderedDrawCalls = culling.visibleRenderers.Consume();
         if (m_orderedDrawCalls.capacity() < m_orderedDrawCalls.size() + 16)
             m_orderedDrawCalls.reserve(m_orderedDrawCalls.size() + 16);
@@ -355,6 +359,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 
     const std::vector<DrawCall> *shadowSource =
         culling.shadowCasters.Empty() ? nullptr : &culling.shadowCasters.DrawCalls();
+    const auto &visibleDraws = borrowFinalList ? culling.visibleRenderers.DrawCalls() : m_orderedDrawCalls;
 
     uint64_t bufferIdentity = 1469598103934665603ULL;
     bool hasForcedBufferUpdate = false;
@@ -377,10 +382,10 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     if (borrowedFullWorldList && m_renderWorldOwner->MeshBufferIdentity() != 0) {
         bufferIdentity = m_renderWorldOwner->MeshBufferIdentity();
         hasForcedBufferUpdate = m_renderWorldOwner->HasForcedBufferUpdate();
-        for (size_t i = baseVisibleCount; i < m_orderedDrawCalls.size(); ++i)
-            accumulateBufferIdentity(m_orderedDrawCalls[i]);
+        for (size_t i = baseVisibleCount; i < visibleDraws.size(); ++i)
+            accumulateBufferIdentity(visibleDraws[i]);
     } else {
-        for (const DrawCall &dc : m_orderedDrawCalls)
+        for (const DrawCall &dc : visibleDraws)
             accumulateBufferIdentity(dc);
     }
 
@@ -394,7 +399,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     bool objectBuffersReady = true;
     if (!reuseObjectBuffers) {
         uint64_t lastEnsuredId = 0;
-        for (const auto &draw : m_orderedDrawCalls) {
+        for (const auto &draw : visibleDraws) {
             if (draw.objectId == lastEnsuredId || !draw.meshVertices || !draw.meshIndices)
                 continue;
             lastEnsuredId = draw.objectId;
@@ -409,8 +414,11 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
 #endif
-        m_graph->SetCachedRendererList(
-            RendererList::Own(std::move(m_orderedDrawCalls), RendererListPurpose::CameraVisible, submittedDomains));
+        // The cached submission retains the World that owns the borrowed list.
+        m_graph->SetCachedRendererList(borrowFinalList ? std::move(culling.visibleRenderers)
+                                                       : RendererList::Own(std::move(m_orderedDrawCalls),
+                                                                           RendererListPurpose::CameraVisible,
+                                                                           submittedDomains));
         const uint64_t shadowIdentity =
             (shadowSource && m_renderWorldOwner && !m_renderWorldOwner->HasForcedBufferUpdate() &&
              shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)
@@ -465,6 +473,19 @@ bool ScriptableRenderContext::CaptureScreenUI(InxScreenUIRenderer &renderer)
         throw std::logic_error("World UI preparation requires its owning view capture");
     if (!m_recordedPlan->ui) {
         if (auto snapshot = renderer.CaptureWorldCommands(m_renderWorldOwner))
+            SetScreenUISnapshot(std::move(snapshot));
+        else
+            return false;
+    }
+    return renderer.PrepareSnapshot(m_recordedPlan->ui);
+}
+
+bool ScriptableRenderContext::CaptureEmptyScreenUI(InxScreenUIRenderer &renderer, uint32_t width, uint32_t height)
+{
+    if (!m_captureCompletedWorld || !m_recordedPlan)
+        throw std::logic_error("World UI preparation requires its owning view capture");
+    if (!m_recordedPlan->ui) {
+        if (auto snapshot = renderer.CaptureEmptyWorldCommands(m_renderWorldOwner, width, height))
             SetScreenUISnapshot(std::move(snapshot));
         else
             return false;

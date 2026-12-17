@@ -34,7 +34,7 @@
 #include "particle/ParticleGpuSorter.h"
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
@@ -327,6 +327,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             callback();
     };
 
+    const auto preDrawSetupStart =
+        samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!pace)
         m_vkCore->WaitForPresentation();
     static const bool auditPresent = SDL_getenv("INFERNUX_PRESENT_AUDIT") != nullptr;
@@ -374,6 +376,10 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool forceGuiBuild = m_view->NeedsImmediateGuiRefresh() ||
                                ((!m_guiPlayerMode || windowSuspended) && InxGUISemantics::HasPendingCaptureRequest());
     const bool guiScheduled = (!windowSuspended || forceGuiBuild) && m_gui->ScheduleFrameBuild(forceGuiBuild);
+    if (samplePerformanceFrame) {
+        performanceSample.preDrawSetupMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preDrawSetupStart).count();
+    }
 #if INFERNUX_FRAME_PROFILE
     double gpuPrepareMs = 0.0;
 #endif
@@ -446,10 +452,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const auto gamePacing = pace && !explicitDelta ? GetGameFramePacing() : GameFramePacing{};
     const float gameFrameRate = gamePacing.framesPerSecond;
     const std::function<bool(const RuntimeWorld &)> acceptsNextGameFrame =
-        gameFrameRate > 0 && !windowSuspended
-            ? std::function<bool(const RuntimeWorld &)>([this](const RuntimeWorld &world) {
-                  return HasAcceptedGameFrame(world);
-              })
+        !windowSuspended && !explicitDelta
+            ? std::function<bool(const RuntimeWorld &)>(
+                  [this](const RuntimeWorld &world) { return HasAcceptedGameFrame(world); })
             : nullptr;
     struct RuntimeRenderOpportunity
     {
@@ -457,8 +462,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         const std::function<bool(const RuntimeWorld &)> &acceptsNextFrame;
         ~RuntimeRenderOpportunity()
         {
-            // Let visible paced Game outputs accept the current publication
-            // before admitting another. Scene drawing and Present are independent.
+            // The next logical frame may open once the visible Game output
+            // accepts this publication, before GPU completion or Present.
             scenes.FinishRuntimeRenderOpportunity(acceptsNextFrame);
         }
     } renderOpportunity{sceneManager, acceptsNextGameFrame};
@@ -478,21 +483,25 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #endif
     auto _sceneUpdateEnd = std::chrono::high_resolution_clock::now();
     m_sceneUpdateMs = std::chrono::duration<double, std::milli>(_sceneUpdateEnd - _sceneUpdateStart).count();
-    // Logic and input have had their turn. If the next graphics slot is still
-    // occupied, wait briefly for a reusable graphics slot instead of spinning
-    // the Host or waiting on a physics submission. Explicit Tick only polls.
-    constexpr uint64_t pacedGraphicsSlotWaitNs = 500'000;
+    // A graphics fence cannot advance a pending Fixed publication. Give the
+    // host another chance to service it promptly when both queues are busy.
+    // Explicit Tick only polls.
+    constexpr uint64_t shortGraphicsSlotWaitNs = 500'000;
     constexpr uint64_t uncappedGraphicsSlotWaitNs = 5'000'000;
     constexpr uint64_t emptyAuthoringSlotWaitNs = 25'000'000;
     const bool emptyAuthoringWorld =
         sceneManager.GetSceneCount() == 0 && !sceneManager.IsRuntimeWorldManagementActive();
     if (!emptyAuthoringWorld)
         m_pendingEmptyWorldDrain = true;
+    const bool isFramePaced =
+        pace && (gameFrameRate > 0.0f || GetDisplaySyncInterval() > 0 || !sceneManager.IsPlaying() ||
+                 sceneManager.IsPaused());
+    const bool shortGraphicsWait = isFramePaced || sceneManager.HasPendingRuntimeContinuation();
     const uint64_t slotWaitNs =
         (explicitDelta || windowSuspended)
             ? 0
             : (emptyAuthoringWorld ? emptyAuthoringSlotWaitNs
-                                   : (pace ? pacedGraphicsSlotWaitNs : uncappedGraphicsSlotWaitNs));
+                                   : (shortGraphicsWait ? shortGraphicsSlotWaitNs : uncappedGraphicsSlotWaitNs));
     if (!slotReady)
         slotReady = prepareGpuFrame(true, slotWaitNs);
     // Calls after view selection belong to the next opportunity. A skipped
@@ -660,15 +669,34 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                 m_sceneRenderedTargetGeneration == m_sceneRenderTargetGeneration;
             if (view && (!alreadyDrawn || HasPendingCapture(CaptureSource::Scene) ||
                          (m_scenePickingService && m_scenePickingService->HasPendingRecord()))) {
-                ScriptableRenderContext capture(m_vkCore.get(), m_sceneRenderGraph.get(), m_viewRequestSerial, gizmoCtx,
-                                                frame, *view);
-                if (frame->IsSharedSceneView()) {
-                    const auto &publication = bridge.AcquirePreparedEditorPublication();
-                    if (publication && publication->worldUI)
-                        capture.SetWorldUISnapshot(publication->worldUI);
+                std::shared_ptr<const RenderViewPlan> plan;
+                const auto &pending = m_sceneRenderGraph->GetAppliedPlan();
+                // A gizmo edits transforms without changing the Scene structure. Only
+                // replay an authored plan while it still describes the visible view.
+                // RayWorldGeometry keeps pending work for compatible draw slots.
+                if (!sceneManager.IsRuntimeWorldManagementActive() && m_sceneRenderGraph->HasPendingRayInputs() &&
+                    pending && pending->world->MatchesSource(frame->WorldId(), frame->StructuralRevision()) &&
+                    pending->world->SimulationEpoch() == frame->SimulationEpoch() &&
+                    pending->world->TransformRevision() == frame->TransformRevision() &&
+                    pending->world->ContentRevision() == frame->ContentRevision() &&
+                    pending->view->viewProjection == view->viewProjection &&
+                    pending->world->ActiveSceneId() == frame->ActiveSceneId() &&
+                    pending->world->ActiveSceneRevision() == frame->ActiveSceneRevision() &&
+                    pending->view->cameraId == view->cameraId && pending->view->outputWidth == view->outputWidth &&
+                    pending->view->outputHeight == view->outputHeight && !HasPendingCapture(CaptureSource::Scene) &&
+                    !(m_scenePickingService && m_scenePickingService->HasPendingRecord())) {
+                    plan = pending;
+                } else {
+                    ScriptableRenderContext capture(m_vkCore.get(), m_sceneRenderGraph.get(), m_viewRequestSerial,
+                                                    gizmoCtx, frame, *view);
+                    if (frame->IsSharedSceneView()) {
+                        const auto &publication = bridge.AcquirePreparedEditorPublication();
+                        if (publication && publication->worldUI)
+                            capture.SetWorldUISnapshot(publication->worldUI);
+                    }
+                    m_renderPipeline->RenderSelectedView(capture, capture.GetView());
+                    plan = capture.CapturePlan();
                 }
-                m_renderPipeline->RenderSelectedView(capture, capture.GetView());
-                const auto plan = capture.CapturePlan();
                 if (plan->state == RenderViewPlanState::Skipped)
                     m_consumedSceneFrame = {view->worldId, view->simulationEpoch, view->completedWorldFrame};
                 ScriptableRenderContext context(m_vkCore.get(), m_sceneRenderGraph.get(), m_viewRequestSerial, gizmoCtx,
@@ -716,6 +744,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                     auto *previousGraph = existing == m_gameRenderGraphs.end() ? nullptr : existing->second.get();
                     ScriptableRenderContext capture(m_vkCore.get(), previousGraph, m_viewRequestSerial, content, frame,
                                                     *view);
+                    if (!previousGraph)
+                        capture.SetInitialFullscreenPreparation(
+                            [this, view](const auto &description) {
+                                return PrepareInitialFullscreenShaders(view->worldId, view->cameraId, description);
+                            });
                     m_renderPipeline->RenderSelectedView(capture, capture.GetView());
                     plan = capture.CapturePlan();
                     if (!view->renderToTexture) {
@@ -755,6 +788,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                      "Call engine.set_render_pipeline(DefaultRenderPipelineAsset()) to activate rendering.");
     }
 
+    const auto viewScheduleStart =
+        samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (sceneViewActive && m_sceneViewVisible && !windowSuspended && m_sceneCameraPreviewId)
         PrepareSceneCameraPreview();
 
@@ -848,7 +883,16 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             m_gui->InvalidatePresentation();
     }
     const auto desktopRevision = m_gui->RefreshPresentationRevision();
-    const bool presentDesktop = allowPresentation && (needsWindowCapture || m_gui->NeedsPresentation());
+    bool presentDesktop = allowPresentation && (needsWindowCapture || m_gui->NeedsPresentation());
+    if (presentDesktop && !m_guiPlayerMode && pace && !explicitDelta && !isFramePaced && !forceGuiBuild &&
+        !needsWindowCapture && !stepping && !sceneViewActive && m_viewSchedule.order.empty()) {
+        const auto output = GameScreens().Find(PrimaryScreenWorldId());
+        // Combine the next GUI revision with Game work while the previous Game image
+        // is already queued for display and its GPU work still owns a frame slot.
+        if (output && output->HasPresentationConsumer() && !output->pending.empty() && output->lastAccepted &&
+            output->presentedSequence == output->lastAccepted->sequence)
+            presentDesktop = false;
+    }
     using WindowOutput = rhi::PresentationWindowOutput;
     const auto windowOutput = !presentDesktop      ? WindowOutput::Disabled
                               : needsWindowCapture ? WindowOutput::DisplayAndCapture
@@ -860,6 +904,10 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                                                  : rhi::PresentationSchedule::Queued;
     const auto drawStart =
         samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (samplePerformanceFrame) {
+        performanceSample.viewScheduleMs =
+            std::chrono::duration<double, std::milli>(drawStart - viewScheduleStart).count();
+    }
     const auto previousCompletionEpoch = m_vkCore->GetLastSubmittedCompletionEpoch();
     const auto windowFlags = auditPresent && presentDesktop ? SDL_GetWindowFlags(m_view->GetNativeWindow()) : 0;
     const auto submittedPresentation = m_vkCore->DrawFrame(
@@ -879,9 +927,10 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         else
             m_pendingDesktopPresentationRevision = desktopRevision;
     }
+    const auto postSubmitStart =
+        samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (samplePerformanceFrame)
-        performanceSample.drawMs =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
+        performanceSample.drawMs = std::chrono::duration<double, std::milli>(postSubmitStart - drawStart).count();
     const bool renderSubmitted = m_vkCore->GetLastSubmittedCompletionEpoch() != previousCompletionEpoch;
     if (renderSubmitted) {
         if (desktopSubmitted && screenPeriod != FrameClock::duration{} && screenTime >= m_nextPlayerScreenFrame) {
@@ -921,20 +970,26 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 
     if (m_vkCore) {
         m_vkCore->CollectRetiredGpuResources();
-        const auto materialResidency = m_vkCore->Residency().GetMaterialGpuResidency();
+        const size_t retiredDescriptorSets = m_vkCore->Residency().GetRetiredMaterialDescriptorSetCount();
         const size_t pendingRetired = m_vkCore->GetRetirementQueue().PendingCount();
         const bool isEmptyAuthoring =
             sceneManager.GetSceneCount() == 0 && !sceneManager.IsRuntimeWorldManagementActive();
         const bool emptyAuthoringTransition =
-            isEmptyAuthoring &&
-            (m_pendingEmptyWorldDrain || pendingRetired > 0 || materialResidency.retiredDescriptorSetCount > 0);
+            isEmptyAuthoring && (m_pendingEmptyWorldDrain || pendingRetired > 0 || retiredDescriptorSets > 0);
         const bool uncappedRetirementBacklog =
-            !pace && !explicitDelta && (pendingRetired > 4096 || materialResidency.retiredDescriptorSetCount > 4096);
+            !pace && !explicitDelta && (pendingRetired > 4096 || retiredDescriptorSets > 4096);
         if (emptyAuthoringTransition || uncappedRetirementBacklog) {
             m_vkCore->DrainRetiredGpuResources(explicitDelta ? 0 : 25'000'000);
             if (isEmptyAuthoring)
                 m_pendingEmptyWorldDrain = false;
         }
+    }
+
+    const auto postDrawStart =
+        samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (samplePerformanceFrame) {
+        performanceSample.postSubmitMs =
+            std::chrono::duration<double, std::milli>(postDrawStart - postSubmitStart).count();
     }
 
     // ========================================================================
@@ -946,6 +1001,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     runDeferredTasks();
 
     if (samplePerformanceFrame) {
+        performanceSample.postDrawCallbackMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - postDrawStart).count();
         performanceSample.gameOnlyMs = m_gameOnlyFrameMs;
         performanceSample.renderMs = m_lastGameRenderMs;
         performanceSample.sceneMs = m_sceneUpdateMs;
@@ -1261,3 +1318,4 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 // ============================================================================
 
 } // namespace infernux
+

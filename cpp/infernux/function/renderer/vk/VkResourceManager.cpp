@@ -298,6 +298,7 @@ void VkResourceManager::Destroy() noexcept
     m_readbackOwner = nullptr;
     m_readbackTimingBytes = m_readbackTimingNanoseconds = 0;
     m_textureUploadProfiledBytes = m_textureUploadProfiledNanoseconds = 0;
+    m_bufferUploadCosts.Reset();
 
     // Destroy samplers
     if (m_linearSampler != VK_NULL_HANDLE) {
@@ -481,7 +482,8 @@ VkDeviceSize VkResourceManager::PlanBufferUploadBlock(const BufferUploadTicket &
     bytes -= bytes % unit;
     if (!bytes)
         bytes = unit;
-    return CanPrepareGpuWork(&owner, ticket.m_work.lastExecutionNanoseconds, bytes, bytes == unit) ? bytes : 0;
+    const auto prediction = (std::max)(ticket.m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
+    return CanPrepareGpuWork(&owner, prediction, bytes, bytes == unit) ? bytes : 0;
 }
 
 bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, const void *data,
@@ -494,7 +496,8 @@ bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTic
         throw std::invalid_argument("GPU buffer upload ticket belongs to another resource manager");
     if (!data || !bytes || bytes > ticket->m_size - ticket->m_submittedBytes)
         throw std::invalid_argument("GPU buffer upload block exceeds its remaining destination");
-    const auto gpuNanoseconds = ticket->m_work.lastExecutionNanoseconds;
+    const auto gpuNanoseconds =
+        (std::max)(ticket->m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
     if (ticket->IsPending() || !CanPrepareGpuWork(owner, gpuNanoseconds, bytes, indivisible))
         return false;
     auto staging = m_rhiDevice->AcquireStagingBuffer(bytes, owner != nullptr);
@@ -709,6 +712,8 @@ void VkResourceManager::PollGpuUploads()
 
 void VkResourceManager::SetAsyncTransferContext(AsyncTransferContext *transfer)
 {
+    if (transfer != m_asyncTransfer)
+        m_bufferUploadCosts.Reset();
     m_asyncTransfer = transfer;
     m_transferTimestampsSupported =
         transfer && m_context->QueryTimestampSupport(transfer->GetQueueFamily()).validBits > 0;
@@ -805,7 +810,9 @@ uint64_t VkResourceManager::RetireGpuWork(GpuWorkReceipt &work)
 
 void VkResourceManager::RetireBufferUpload(BufferUploadTicket &ticket)
 {
-    RetireGpuWork(ticket.m_work);
+    const auto bytes = ticket.m_submittedBytes - ticket.m_completedBytes;
+    const auto elapsed = RetireGpuWork(ticket.m_work);
+    m_bufferUploadCosts.Observe(bytes, elapsed);
     m_rhiDevice->RecycleStagingBuffer(std::move(ticket.m_staging));
     ticket.m_completedBytes = ticket.m_submittedBytes;
     ticket.m_complete = ticket.m_completedBytes == ticket.m_size;

@@ -210,17 +210,27 @@ def runtime_ui_scenes(scene_manager) -> tuple:
     return scenes + (persistent,) if persistent is not None else scenes
 
 
+def _resident_scenes(scenes):
+    return tuple({id(scene): scene for scene in scenes if scene is not None}.values())
+
+
+def _canvas_snapshot_key(scenes):
+    return tuple(scene_canvas_cache_key(scene) for scene in scenes), _canvas_membership_revision
+
+
+def runtime_canvas_snapshot_token(*scenes) -> tuple:
+    """Identify the ordered resident scenes and their current Canvas membership."""
+    return _canvas_snapshot_key(_resident_scenes(scenes))
+
+
 def collect_sorted_runtime_canvases(*scenes) -> list:
     """Return one sorted snapshot for the supplied resident UI worlds."""
     global _runtime_canvas_cache, _runtime_canvas_cache_key
     global _runtime_canvas_with_go_cache
     global _runtime_canvas_sort_signature
 
-    scenes = tuple({id(scene): scene for scene in scenes if scene is not None}.values())
-    key = (
-        tuple(scene_canvas_cache_key(scene) for scene in scenes),
-        _canvas_membership_revision,
-    )
+    scenes = _resident_scenes(scenes)
+    key = _canvas_snapshot_key(scenes)
     if key == _runtime_canvas_cache_key:
         sort_signature = tuple(_sort_key(canvas) for canvas in _runtime_canvas_cache)
         if sort_signature != _runtime_canvas_sort_signature:

@@ -38,6 +38,7 @@
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
 #include <function/renderer/particle/ParticleSceneSources.h>
 #include <function/renderer/vk/VkResourceManager.h>
+#include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/EditorCameraController.h>
@@ -233,6 +234,24 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def_readonly("presentation_revision", &GameScreenSample::presentationRevision)
         .def_readonly("base_completed_world_frame", &GameScreenSample::baseCompletedWorldFrame)
         .def_readonly("simulation_epoch", &GameScreenSample::simulationEpoch)
+        .def_property_readonly("active_scene_id", [](const GameScreenSample &sample) {
+            return sample.source->ActiveSceneId();
+        })
+        .def_property_readonly("active_scene_revision", [](const GameScreenSample &sample) {
+            return sample.source->ActiveSceneRevision();
+        })
+        .def_property_readonly("has_screen_view", [](const GameScreenSample &sample) {
+            const auto &publication = sample.admission->publication;
+            return publication && publication->HasScreenViews();
+        })
+        .def_property_readonly("fullscreen_shader_guids", [](const GameScreenSample &sample) {
+            std::vector<std::string> guids;
+            for (const auto &camera : sample.cameraShaderGuids)
+                guids.insert(guids.end(), camera->begin(), camera->end());
+            std::sort(guids.begin(), guids.end());
+            guids.erase(std::unique(guids.begin(), guids.end()), guids.end());
+            return guids;
+        })
         .def_readonly("display_encoded", &GameScreenSample::displayEncoded)
         .def_property_readonly("width", [](const GameScreenSample &s) { return s.image->width; })
         .def_property_readonly("height", [](const GameScreenSample &s) { return s.image->height; });
@@ -388,6 +407,8 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                  value["presented_ns"] = status.presentedNs;
                  value["pending"] = status.pendingSamples;
                  value["accepted_sequence"] = status.accepted ? status.accepted->sequence : 0;
+                 value["accepted_ns"] = status.accepted ? status.accepted->acceptedNs : 0;
+                 value["accepted_epoch"] = status.accepted ? status.accepted->retirementEpoch : 0;
                  value["completed_sequence"] = status.completed ? status.completed->sequence : 0;
                  if (status.retainedPresentation)
                      value["retained_presentation"] = std::const_pointer_cast<GameScreenSample>(status.retainedPresentation);
@@ -424,10 +445,26 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             py::arg("name"), py::arg("texture_guid"))
         .def("begin_prepare_linked_shader_programs", &Infernux::BeginPrepareLinkedShaderPrograms,
              py::arg("material_guids"), py::arg("material_tickets") = std::vector<std::shared_ptr<AssetLoadTicket>>{},
+             py::call_guard<py::gil_scoped_release>(),
              "Compile linked shader programs for loaded or ready unpublished materials on the engine JobSystem")
         .def("try_commit_linked_shader_programs", &Infernux::TryCommitLinkedShaderPrograms, py::arg("ticket"),
+             py::arg("max_programs") = size_t{0}, py::call_guard<py::gil_scoped_release>(),
              "Publish a completed linked-shader preload on the engine owner thread")
         .def_property_readonly("has_renderer", [](const Infernux &self) { return self.GetRenderer() != nullptr; })
+        .def("_prepare_startup_graphics", [](Infernux &self, const std::string &document) {
+            RequireRenderer(self).PrepareStartupGraphics(document);
+        })
+        .def("_poll_startup_graphics", [](Infernux &self) {
+            return RequireRenderer(self).PollStartupGraphics();
+        })
+        .def("_vulkan_pipeline_cache", [](Infernux &self) {
+            auto host = self.AcquireComputeHost();
+            auto &device = static_cast<vk::VulkanRhiDevice &>(host->device);
+            return py::make_tuple(device.PipelineCachePath(), py::cpp_function(
+                [&device](const std::string &path) { device.MergePipelineCache(path); },
+                py::call_guard<py::gil_scoped_release>()),
+                py::cpp_function([&device] { return device.IsPipelineCachePersisted(); }));
+        })
         .def_property_readonly("game_presentation_ready",
                                [](Infernux &self) {
                                    auto *renderer = self.GetRenderer();
@@ -894,6 +931,10 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 timings["prepare"] = encodeStats(snapshot.prepare);
                 timings["input"] = encodeStats(snapshot.input);
                 timings["callbacks"] = encodeStats(snapshot.callbacks);
+                timings["pre_draw_setup"] = encodeStats(snapshot.preDrawSetup);
+                timings["view_schedule"] = encodeStats(snapshot.viewSchedule);
+                timings["post_submit"] = encodeStats(snapshot.postSubmit);
+                timings["post_draw_callback"] = encodeStats(snapshot.postDrawCallback);
                 timings["gpu_wait"] = encodeStats(snapshot.gpuWait);
                 timings["draw"] = encodeStats(snapshot.draw);
                 constexpr const char *inputPhaseNames[] = {
@@ -943,9 +984,11 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     py::dict frame;
                     frame["frame"] = sample.frame;
                     frame["opportunity"] = sample.opportunity;
+                    frame["start_ns"] = sample.startNs;
                     frame["frame_ms"] = sample.frameMs;
                     frame["host_ms"] = sample.hostMs;
                     frame["late_work_ms"] = sample.lateWorkMs;
+                    frame["runtime_continuation_ms"] = sample.runtimeContinuationMs;
                     frame["submitted"] = sample.submitted;
                     frame["presented"] = sample.presented;
                     frame["gpu_slot_unavailable"] = sample.gpuSlotUnavailable;
@@ -962,6 +1005,10 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     frame["input_mouse_motion_count"] = sample.dispatchedMouseMotionCount;
                     frame["input_idle"] = sample.inputIdle;
                     frame["callbacks_ms"] = sample.callbacksMs;
+                    frame["pre_draw_setup_ms"] = sample.preDrawSetupMs;
+                    frame["view_schedule_ms"] = sample.viewScheduleMs;
+                    frame["post_submit_ms"] = sample.postSubmitMs;
+                    frame["post_draw_callback_ms"] = sample.postDrawCallbackMs;
                     frame["gpu_wait_ms"] = sample.gpuWaitMs;
                     frame["draw_ms"] = sample.drawMs;
                     frame["acquire_ms"] = sample.drawPhases[0];
@@ -983,6 +1030,17 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 return result;
             },
             "Read the immutable aggregated native frame performance window")
+        .def("_renderer_host_timeline", [](Infernux &self) {
+            py::list rows;
+            if (const auto *renderer = self.GetRenderer()) {
+                for (const auto &s : renderer->GetFramePerformanceHistory()) {
+                    rows.append(py::make_tuple(s.opportunity, s.startNs, s.frameMs, s.hostMs, s.lateWorkMs,
+                                               s.runtimeContinuationMs, s.viewScheduleMs, s.gpuWaitMs, s.drawMs,
+                                               s.sceneMs, s.guiMs, s.submitted, s.gpuSlotUnavailable));
+                }
+            }
+            return rows;
+        })
         .def_property_readonly("renderer_ui_performance_snapshot",
                                [](Infernux &self) {
                                    auto *renderer = self.GetRenderer();
@@ -1650,6 +1708,22 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 RequireRenderer(self).SetAuthoringScreenMaterials(std::move(materials));
             },
             py::arg("sources"))
+        .def(
+            "_warm_ui_materials",
+            [](Infernux &self, const std::vector<std::pair<std::string, uint64_t>> &screenSources,
+               const std::vector<std::pair<std::string, uint64_t>> &worldSources) {
+                std::vector<UIShaderMaterialBinding> screenMaterials;
+                screenMaterials.reserve(screenSources.size());
+                for (const auto &[guid, generation] : screenSources)
+                    screenMaterials.push_back({guid, generation, guid});
+                std::vector<UIShaderMaterialBinding> worldMaterials;
+                worldMaterials.reserve(worldSources.size());
+                for (const auto &[guid, generation] : worldSources)
+                    worldMaterials.push_back({guid, generation, guid});
+                py::gil_scoped_release release;
+                RequireRenderer(self).WarmUIMaterials(screenMaterials, worldMaterials);
+            },
+            py::arg("screen_sources"), py::arg("world_sources"))
         .def(
             "_prepare_scene_material_textures",
             [](Infernux &self, const std::vector<std::string> &guids, bool wait) {

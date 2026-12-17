@@ -409,6 +409,11 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
     }
     // WGSL artifacts keep graph eligibility but use the separate update and export stages.
     program.supportsFusedUpdateRendering = fusionEligible && shaderTarget == ShaderCodeTarget::SpirV;
+    if (value.contains("export_reads_only_spawn_domain")) {
+        if (!py::isinstance<py::bool_>(value["export_reads_only_spawn_domain"]))
+            throw std::invalid_argument("GPU particle export_reads_only_spawn_domain must be a boolean");
+        program.exportReadsOnlySpawnDomain = py::cast<bool>(value["export_reads_only_spawn_domain"]);
+    }
 
     if (!py::isinstance<py::dict>(value["stages"]))
         throw std::invalid_argument("GPU particle stages must be a dictionary");

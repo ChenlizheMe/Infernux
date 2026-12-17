@@ -88,6 +88,8 @@ void RhiScreenUIRenderer::Initialize(rhi::Device &device, RhiUIMaterialCache::Te
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = {1280.0f, 720.0f};
     io.DeltaTime = 1.0f / 60.0f;
+    if (m_ownsContext)
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
 }
 
 void RhiScreenUIRenderer::Initialize(rhi::Device &device, RhiSceneRenderer &scene)
@@ -156,7 +158,7 @@ bool RhiScreenUIRenderer::UploadFontAtlas()
 
 bool RhiScreenUIRenderer::RefreshFontAtlas()
 {
-    if (!m_fontAtlasDirty)
+    if (!m_fontAtlasDirty && (!m_context || ImGui::GetIO().Fonts->IsBuilt()))
         return true;
     ImGui::SetCurrentContext(m_context);
     if (!UploadFontAtlas())
@@ -394,9 +396,9 @@ void RhiScreenUIRenderer::AddText(int list, float minX, float minY, float maxX, 
     if (!draw || text.empty())
         return;
     ImGui::SetCurrentContext(m_context);
-    const textlayout::TextLayoutResult layout =
-        textlayout::LayoutText({text, fontPath, textlayout::ResolveFontSize(fontSize), wrapWidth, lineHeight,
-                                letterSpacing, fallbackFontPaths});
+    const textlayout::TextLayoutResult &layout =
+        textlayout::LayoutTextCached({text, fontPath, textlayout::ResolveFontSize(fontSize), wrapWidth, lineHeight,
+                                      letterSpacing, fallbackFontPaths});
     if (m_context && !ImGui::GetIO().Fonts->IsBuilt()) {
         m_fontAtlasDirty = true;
         if (!RefreshFontAtlas())
@@ -450,9 +452,9 @@ std::pair<float, float> RhiScreenUIRenderer::MeasureText(const std::string &text
                                                          const std::vector<std::string> &fallbackFontPaths)
 {
     ImGui::SetCurrentContext(m_context);
-    const textlayout::TextLayoutResult layout =
-        textlayout::LayoutText({text, fontPath, textlayout::ResolveFontSize(fontSize), wrapWidth, lineHeight,
-                                letterSpacing, fallbackFontPaths});
+    const textlayout::TextLayoutResult &layout =
+        textlayout::LayoutTextCached({text, fontPath, textlayout::ResolveFontSize(fontSize), wrapWidth, lineHeight,
+                                      letterSpacing, fallbackFontPaths});
     if (m_context && !ImGui::GetIO().Fonts->IsBuilt()) {
         m_fontAtlasDirty = true;
         if (!RefreshFontAtlas())

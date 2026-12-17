@@ -78,6 +78,10 @@ class JoltCpuConstraints final
     [[nodiscard]] glm::vec2 ReadHinge(uint64_t id) const; // Angle and angular speed in radians.
     [[nodiscard]] float ReadSliderPosition(uint64_t id) const;
     [[nodiscard]] float ReadDistance(uint64_t id) const;
+    [[nodiscard]] bool HasJoint(uint64_t id) const noexcept
+    {
+        return m_joints.count(id) != 0;
+    }
     [[nodiscard]] glm::quat ReadOrientation(uint64_t id) const; // SwingTwist or SixDOF.
     [[nodiscard]] glm::vec3 ReadSixDOFPosition(uint64_t id) const;
 
@@ -105,10 +109,6 @@ class JoltCpuConstraints final
     static void ValidateAuthorUpdate(const Settings &from, const Settings &to);
     static bool SupportsPoseDrive(const Settings &) noexcept;
     static void ValidateReactionSettings(const PhysicsJointReactionSettings &);
-    [[nodiscard]] bool HasJoint(uint64_t id) const noexcept
-    {
-        return m_joints.count(id) != 0;
-    }
 
     struct CapturedAnchor
     {

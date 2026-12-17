@@ -52,6 +52,7 @@ class ShaderAuthorObservationValidator
 {
   public:
     explicit ShaderAuthorObservationValidator(const AssetDatabase &database);
+    explicit ShaderAuthorObservationValidator(AssetDatabase::ShaderCatalog catalog);
     bool IsCurrent(const ShaderAuthorObservations &observed);
 
   private:

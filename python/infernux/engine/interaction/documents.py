@@ -728,6 +728,7 @@ class DocumentRegistry:
         stable_id: str = "",
         key: Optional[DocumentKey] = None,
         resource_path: str = "",
+        durable_file_state=None,
         revision: int = 0,
         saved_revision: Optional[int] = None,
         external_revision: int = 0,
@@ -810,7 +811,8 @@ class DocumentRegistry:
             edit_revision=current_revision,
             persisted_revision=clean_revision,
             imported_disk_revision=current_external_revision,
-            durable_file_state=_capture_durable_file_state(resource_path),
+            durable_file_state=(durable_file_state if durable_file_state is not None
+                                else _capture_durable_file_state(resource_path)),
             state=initial_state,
             capabilities=DocumentCapability(capabilities),
             dirty_view_ids=initial_dirty_views,
@@ -1017,6 +1019,7 @@ class DocumentRegistry:
         *,
         stable_id: str = "",
         resource_path: str = "",
+        durable_file_state=None,
         revision: int = 0,
         saved_revision: Optional[int] = None,
         capabilities: DocumentCapability = DocumentCapability.NONE,
@@ -1141,6 +1144,7 @@ class DocumentRegistry:
                 key=key,
                 stable_id=requested_stable_id,
                 resource_path=resource_path,
+                durable_file_state=durable_file_state,
                 revision=revision,
                 saved_revision=saved_revision,
                 capabilities=capabilities,
@@ -2587,6 +2591,11 @@ class DocumentRegistry:
         ticket_id = self._active_save_by_document.get(str(document_id or ""))
         ticket = self._save_tickets.get(ticket_id or "")
         return ticket if ticket is not None and ticket.is_pending else None
+
+    def pending_save_titles(self) -> tuple[str, ...]:
+        """Return the documents with a queued or in-flight save."""
+        pending = self._active_save_by_document.keys() | self._deferred_save_requests.keys()
+        return tuple(self._documents[document_id].title for document_id in sorted(pending))
 
     def get_save_ticket(self, ticket_id: str) -> Optional[SaveTicket]:
         return self._save_tickets.get(str(ticket_id or ""))

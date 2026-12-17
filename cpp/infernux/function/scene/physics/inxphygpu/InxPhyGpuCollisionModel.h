@@ -60,6 +60,15 @@ struct InxPhyGpuTriangleMesh
     std::vector<glm::vec3> vertices;
     std::vector<std::array<uint32_t, 3>> faces;
     std::vector<std::array<uint32_t, 3>> features; // Native triangle ID, active edges and asset face index.
+    struct CachedBvh
+    {
+        std::vector<ModelWords> packedVertices;
+        std::vector<ModelWords> nodeRecords;
+        std::vector<uint32_t> primitiveOrder;
+        std::vector<ModelWords> packedFeatures;
+        float radius = 0.0f;
+    };
+    mutable std::shared_ptr<const CachedBvh> cachedBvh;
 };
 
 struct InxPhyGpuCollisionGeometry

@@ -70,7 +70,7 @@ std::string ProjectCacheDirectory(const std::string &projectRoot)
         const char *root = std::getenv("_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT");
         return root && *root ? FromFsPath(ToFsPath(root) / "Cache") : std::string{};
     }
-    return projectRoot.empty() ? std::string{} : FromFsPath(ToFsPath(projectRoot) / "Cache");
+    return projectRoot.empty() ? std::string{} : FromFsPath(ToFsPath(projectRoot) / "Library" / "Cache");
 }
 
 ShaderCacheInput MakeShaderCacheInput(std::string id, std::string_view originalBytes, std::string path)

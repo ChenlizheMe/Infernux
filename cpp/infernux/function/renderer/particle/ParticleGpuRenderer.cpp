@@ -28,6 +28,7 @@ bool ParticleGpuRenderer::Create(rhi::Device &device, const GpuParticleRendererD
     m_rows = desc.flipbookRows;
     m_uvMode = desc.ribbonUvMode;
     m_uvScale = desc.ribbonUvScale;
+    m_visibilityRadiusScale = desc.visibilityRadiusScale > 1.0f ? desc.visibilityRadiusScale : 1.0f;
     const auto cull = ParticleOutputCull(m_type);
     m_program = desc.programCache
                     ? desc.programCache->Acquire(desc.geometry, desc.surface, desc.semantics.softParticles, cull)
@@ -65,6 +66,7 @@ void ParticleGpuRenderer::Destroy() noexcept
     m_ribbon.reset();
     m_buffers = {};
     m_staticBuffers.clear();
+    m_visibilityRadiusScale = 1.0f;
     m_viewGroups.clear();
 }
 
@@ -91,6 +93,11 @@ bool ParticleGpuRenderer::CanCastShadows() const noexcept
 uint32_t ParticleGpuRenderer::VertexCount() const noexcept
 {
     return m_vertexCount;
+}
+
+float ParticleGpuRenderer::VisibilityRadiusScale() const noexcept
+{
+    return m_visibilityRadiusScale;
 }
 
 rhi::BufferHandle ParticleGpuRenderer::InstanceBuffer() const noexcept

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <nlohmann/json.hpp>
 
 namespace infernux
 {
@@ -96,6 +97,29 @@ std::shared_ptr<const FullscreenProgram> LoadFullscreenProgram(const std::string
     result->schema = asset->authoringSchema;
     // The fullscreen author domain uses the engine's fixed oversized triangle.
     result->coversEverySample = asset->programDomain == ShaderProgramDomain::Fullscreen && CoversEverySample(*target);
+    return result;
+}
+
+std::vector<std::pair<uint32_t, FullscreenPipelineKey>> ReadFullscreenPipelineRecipes(const std::string &document)
+{
+    std::vector<std::pair<uint32_t, FullscreenPipelineKey>> result;
+    for (const auto &recipe : nlohmann::json::parse(document)) {
+        FullscreenPipelineKey key;
+        key.shaderName = recipe.at("shader").get<std::string>();
+        const auto colors = recipe.at("colors").get<std::vector<rhi::PixelFormat>>();
+        if (colors.empty() || colors.size() > key.colorFormats.size())
+            throw std::runtime_error("Invalid startup graphics pipeline: " + key.shaderName);
+        key.colorCount = static_cast<uint32_t>(colors.size());
+        std::copy(colors.begin(), colors.end(), key.colorFormats.begin());
+        key.samples = recipe.at("samples").get<rhi::SampleCount>();
+        key.depthFormat = recipe.at("depth").get<rhi::PixelFormat>();
+        key.depth = {recipe.at("depth_test").get<bool>(), recipe.at("depth_write").get<bool>(),
+                     recipe.at("compare").get<rhi::CompareFunction>()};
+        key.alphaBlend = recipe.at("blend").get<bool>();
+        key.colorWriteMask = recipe.at("write_mask").get<uint8_t>();
+        key.useDynamicRendering = true;
+        result.emplace_back(recipe.at("id").get<uint32_t>(), std::move(key));
+    }
     return result;
 }
 } // namespace infernux

@@ -6,7 +6,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import spec_from_file_location
-from typing import Iterator, Optional, Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Protocol
 from infernux.debug import Debug
 from infernux._source_kinds import is_gpu_source
 from infernux.engine.path_utils import (
@@ -17,6 +18,9 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
+
+if TYPE_CHECKING:
+    from infernux.core.file_read_cache import FileReadCache
 
 class _RuntimeAssetResolver(Protocol):
     def __call__(self, guid: str, /) -> Optional[str]: ...
@@ -48,6 +52,16 @@ class _RuntimeContentImports:
         return spec
 
 
+@dataclass(frozen=True)
+class _PackageRegistryIndex:
+    references: tuple[tuple[str, ...], ...]
+    references_by_parts: Mapping[tuple[str, ...], tuple[str, ...]]
+    disabled: frozenset[str]
+
+
+_EMPTY_PACKAGE_REGISTRY = _PackageRegistryIndex((), MappingProxyType({}), frozenset())
+
+
 @dataclass
 class ProjectContext:
     root: Optional[str] = None
@@ -60,7 +74,9 @@ class ProjectContext:
     content_imports: Optional[_RuntimeContentImports] = None
     guid_manifest: Optional[dict] = None
     guid_manifest_loaded: bool = False
-    package_registry_cache: tuple[str, int, int, frozenset[str]] | None = None
+    package_registry_cache: tuple[str, tuple, _PackageRegistryIndex] | None = None
+    package_registry_reads: Optional["FileReadCache"] = None
+    package_layout_reads: Optional["FileReadCache"] = None
 
 
 # The default is the application session; build/cook scopes own independent state.
@@ -326,9 +342,11 @@ def package_script_role(path: str, project_root: Optional[str] = None) -> str:
 def package_script_reference(path: str, project_root: Optional[str] = None) -> str:
     """Return the project-relative package identity that owns one script."""
 
-    package_root, role, _ = _package_script_layout(path, project_root)
     roots = get_project_script_roots(project_root)
-    if not package_root or not role or len(roots) != 2:
+    if len(roots) != 2:
+        return ""
+    package_root, role, _ = _resolved_package_script_layout(resolved_path(path), roots[1], project_root)
+    if not package_root or not role:
         return ""
     return relative_path(package_root, roots[1], resolve=False).strip("/")
 
@@ -353,56 +371,38 @@ def _resolved_package_script_layout(
     if not is_lexical_path_within(candidate, packages_root, allow_root=False):
         return "", "", ""
 
-    current = os.path.dirname(candidate)
-    while is_lexical_path_within(current, packages_root, allow_root=False):
-        try:
-            with os.scandir(current) as entries:
-                has_manifest = any(
-                    entry.name.casefold() == "inx_package.json"
-                    and entry.is_file()
-                    for entry in entries
-                )
-        except OSError:
-            has_manifest = False
-        if has_manifest:
-            logical = relative_path(candidate, current, resolve=False)
-            first, separator, remainder = logical.partition("/")
-            role = first.casefold()
-            if separator and role in {"runtime", "editor"}:
-                return current, role, remainder
-            return "", "", ""
-        current = os.path.dirname(current)
+    from infernux.engine.platform_player_bootstrap import mounted_project_vfs
+    mounted = mounted_project_vfs(candidate)
+    if mounted is None:
+        current = _nearest_package_manifest(os.path.dirname(candidate), packages_root)
+        if current:
+            return _layout_within_package(candidate, current)
+    registry, packed = _package_registry_index(project_root or _context().root)
+    if mounted is not None and not packed:
+        current = _nearest_package_manifest(os.path.dirname(candidate), packages_root)
+        if current:
+            return _layout_within_package(candidate, current)
     # Player builds intentionally omit package control manifests.  The staged
     # runtime registry is then the authoritative package boundary, especially
     # for namespaced references such as ``vendor/tool``.
-    registry_path = os.path.join(
-        resolved_path(project_root or _context().root),
-        "ProjectSettings",
-        "InxPlugins.json",
-    )
-    from infernux.engine.platform_player_bootstrap import read_project_json
-
-    try:
-        installed = read_project_json(registry_path).get("installed", [])
-    except (OSError, json.JSONDecodeError, AttributeError):
-        installed = []
-    registered_roots: list[tuple[int, str]] = []
-    for package in installed:
-        if not isinstance(package, dict):
-            continue
-        reference = str(package.get("reference", "")).strip("/")
-        parts = reference.split("/")
-        if not reference or any(part in {"", ".", ".."} for part in parts):
-            continue
-        package_root = resolved_path(os.path.join(packages_root, *parts))
-        if is_lexical_path_within(candidate, package_root, allow_root=False):
-            registered_roots.append((len(parts), package_root))
-    for _depth, package_root in sorted(registered_roots, reverse=True):
-        logical = relative_path(candidate, package_root, resolve=False)
-        first, separator, remainder = logical.partition("/")
-        role = first.casefold()
-        if separator and role in {"runtime", "editor"}:
-            return package_root, role, remainder
+    if packed:
+        parts = relative_path(candidate, packages_root, resolve=False).split("/")
+        folded = tuple(os.path.normcase(part) for part in parts)
+        for depth in range(len(parts) - 1, 0, -1):
+            reference = registry.references_by_parts.get(folded[:depth])
+            if reference is not None:
+                layout = _layout_within_package(candidate, os.path.join(packages_root, *reference))
+                if layout[1]:
+                    return layout
+    else:
+        # Loose authoring packages may use filesystem aliases. Resolve their
+        # registered roots at this boundary rather than caching alias targets.
+        for reference in registry.references:
+            package_root = resolved_path(os.path.join(packages_root, *reference))
+            if is_lexical_path_within(candidate, package_root, allow_root=False):
+                layout = _layout_within_package(candidate, package_root)
+                if layout[1]:
+                    return layout
     # A local author may develop a simple package directly as
     # Packages/<name>/{runtime,editor}/... without writing a manifest.  The
     # first directory is then the package identity boundary; namespaced
@@ -414,6 +414,105 @@ def _resolved_package_script_layout(
         package_root = os.path.join(packages_root, parts[0])
         return package_root, role, "/".join(parts[2:])
     return "", "", ""
+
+
+def _layout_within_package(candidate: str, package_root: str) -> tuple[str, str, str]:
+    logical = relative_path(candidate, package_root, resolve=False)
+    first, separator, remainder = logical.partition("/")
+    role = first.casefold()
+    return (package_root, role, remainder) if separator and role in {"runtime", "editor"} else ("", "", "")
+
+
+def _nearest_package_manifest(directory: str, packages_root: str) -> str:
+    context = _context()
+    if context.package_layout_reads is None:
+        from infernux.core.file_read_cache import FileReadCache
+        context.package_layout_reads = FileReadCache()
+
+    def prepare(observed):
+        current = directory
+        while is_lexical_path_within(current, packages_root, allow_root=False):
+            observed.watch(current)
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.name.casefold() == "inx_package.json":
+                            observed.watch(entry.path)
+                            if entry.is_file():
+                                return current
+            except OSError:
+                pass
+            current = os.path.dirname(current)
+        return ""
+
+    return context.package_layout_reads.get((directory, packages_root), prepare)
+
+
+def _package_registry_index(project_root: Optional[str]) -> tuple[_PackageRegistryIndex, bool]:
+    if not project_root:
+        return _EMPTY_PACKAGE_REGISTRY, False
+    context = _context()
+    root = project_root if project_root == context.root else resolved_path(project_root)
+    path = os.path.join(root, "ProjectSettings", "InxPlugins.json")
+    from infernux.engine.platform_player_bootstrap import mounted_project_vfs, read_project_json
+
+    def parse(document):
+        installed = document.get("installed") if isinstance(document, dict) else None
+        if not isinstance(installed, list):
+            raise ValueError(f"Plugin registry has no installed package list: {path}")
+        references = {}
+        disabled = set()
+        for package in installed:
+            if not isinstance(package, dict):
+                continue
+            reference = str(package.get("reference", "")).strip("/")
+            parts = tuple(reference.split("/"))
+            if not reference or any(part in {"", ".", ".."} for part in parts):
+                continue
+            references[tuple(os.path.normcase(part) for part in parts)] = parts
+            if not bool(package.get("enabled", True)):
+                disabled.add(portable_path(reference).casefold())
+        return _PackageRegistryIndex(tuple(sorted(references.values(), key=lambda parts: (len(parts), parts), reverse=True)),
+                                     MappingProxyType(references), frozenset(disabled))
+
+    def read():
+        try:
+            return parse(read_project_json(path))
+        except FileNotFoundError:
+            return _EMPTY_PACKAGE_REGISTRY
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Plugin registry is unreadable: {path}") from exc
+
+    mounted = mounted_project_vfs(path)
+    if mounted is not None:
+        entry = mounted.stat(path)
+        if entry is None:
+            return _EMPTY_PACKAGE_REGISTRY, True
+        if entry.archive_file_offset:
+            if not entry.generation:
+                # Unversioned providers cannot prove that a mount is unchanged.
+                return read(), True
+            identity = (entry.generation, entry.archive_file_offset, entry.raw_bytes)
+            cached = context.package_registry_cache
+            if cached is not None and cached[:2] == (path, identity):
+                return cached[2], True
+            index = read()
+            current = mounted.stat(path)
+            if current is not None and (current.generation, current.archive_file_offset, current.raw_bytes) == identity:
+                context.package_registry_cache = path, identity, index
+            return index, True
+        # A loose VFS mount can change without remounting; its host files remain
+        # mutable, and a virtual path need not identify an observable disk file.
+        return read(), False
+    if context.package_registry_reads is None:
+        from infernux.core.file_read_cache import FileReadCache
+        context.package_registry_reads = FileReadCache(capacity=1)
+
+    def prepare(observed):
+        observed.watch(path)
+        return read()
+
+    return context.package_registry_reads.get(path, prepare), False
 
 
 def _package_role_root(package_root: str, role: str) -> str:
@@ -466,7 +565,11 @@ def release_preload_python_libraries(owner: str) -> None:
 
 def is_preload_python_library(path: str) -> bool:
     """Return whether a library root or source is owned by a live preload."""
-    return any(is_path_within(path, library, allow_root=True)
+    return bool(_preload_python_libraries) and _is_preload_source(resolved_path(path))
+
+
+def _is_preload_source(candidate: str) -> bool:
+    return any(is_lexical_path_within(candidate, library, allow_root=True)
                for libraries in _preload_python_libraries.values() for library in libraries)
 
 
@@ -477,14 +580,19 @@ def is_project_component_script(
     _source_roots: Optional[tuple[str, ...]] = None,
 ) -> bool:
     """Return whether *path* belongs to the project's gameplay script domain."""
-    return not is_preload_python_library(path) and _is_script_in_domain(
-        path, project_root, include_editor=False, source_roots=_source_roots,
+    return _is_script_in_domain(
+        path, project_root, include_editor=False, source_roots=_source_roots, exclude_preloads=True,
     )
 
 
-def is_reloadable_script(path: str, project_root: Optional[str] = None) -> bool:
+def is_reloadable_script(
+    path: str,
+    project_root: Optional[str] = None,
+    *,
+    _source_roots: Optional[tuple[str, ...]] = None,
+) -> bool:
     """Editor/runtime libraries and component sources share one reload domain."""
-    return _is_script_in_domain(path, project_root, include_editor=True)
+    return _is_script_in_domain(path, project_root, include_editor=True, source_roots=_source_roots)
 
 
 def is_project_script(path: str, project_root: Optional[str] = None) -> bool:
@@ -498,6 +606,7 @@ def _is_script_in_domain(
     *,
     include_editor: bool,
     source_roots: Optional[tuple[str, ...]] = None,
+    exclude_preloads: bool = False,
 ) -> bool:
     host_source = not is_gpu_source(path)
     if not host_source and not include_editor:
@@ -506,6 +615,8 @@ def _is_script_in_domain(
     if not roots:
         return False
     candidate = resolved_path(path)
+    if exclude_preloads and _preload_python_libraries and _is_preload_source(candidate):
+        return False
     if host_source and is_lexical_path_within(candidate, roots[0], allow_root=False):
         return True
     package_root, role, _ = _resolved_package_script_layout(candidate, roots[1], project_root)
@@ -518,47 +629,7 @@ def _is_script_in_domain(
 def _disabled_package_references(project_root: str) -> frozenset[str]:
     """Return explicitly disabled installed packages from the durable registry."""
 
-    registry = resolved_path(
-        os.path.join(project_root, "ProjectSettings", "InxPlugins.json")
-    )
-    from infernux.engine.platform_player_bootstrap import (
-        mounted_project_vfs, project_file_exists, read_project_json,
-    )
-
-    mounted = mounted_project_vfs(registry) is not None
-    if mounted:
-        if not project_file_exists(registry):
-            return frozenset()
-    else:
-        try:
-            stat = os.stat(registry)
-        except FileNotFoundError:
-            return frozenset()
-        cache = _context().package_registry_cache
-        if (
-            cache is not None
-            and cache[0] == registry
-            and cache[1] == stat.st_mtime_ns
-            and cache[2] == stat.st_size
-        ):
-            return cache[3]
-    try:
-        document = read_project_json(registry)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Plugin registry is unreadable: {registry}") from exc
-    installed = document.get("installed") if isinstance(document, dict) else None
-    if not isinstance(installed, list):
-        raise ValueError(f"Plugin registry has no installed package list: {registry}")
-    disabled = frozenset(
-        portable_path(str(item.get("reference", ""))).strip("/").casefold()
-        for item in installed
-        if isinstance(item, dict)
-        and not bool(item.get("enabled", True))
-        and str(item.get("reference", "")).strip()
-    )
-    if not mounted:
-        _context().package_registry_cache = (registry, stat.st_mtime_ns, stat.st_size, disabled)
-    return disabled
+    return _package_registry_index(project_root)[0].disabled
 
 
 def _is_valid_module_segment(segment: str) -> bool:
@@ -613,7 +684,7 @@ def get_script_module_name(
     if not roots:
         return None
     assets_root, packages_root = roots
-    resolved_abs = resolved_path(resolved)
+    resolved_abs = resolved
     rel_path = ""
     prefix: list[str] = []
     if is_lexical_path_within(resolved_abs, assets_root):
@@ -658,7 +729,7 @@ def get_script_import_paths(path: Optional[str] = None) -> list[str]:
       ``from scripts.foo import Bar``.
     """
     resolved = resolve_script_path(path) if path else None
-    resolved_abs = resolved_path(resolved) if resolved else ""
+    resolved_abs = resolved or ""
     original_root = get_project_root()
     project_root = _script_project_root(resolved_abs) if resolved_abs else original_root
     assets_root = get_assets_root()
@@ -732,7 +803,7 @@ def resolve_script_path(path: Optional[str]) -> Optional[str]:
     if not os.path.exists(resolved) and resolved.endswith('.py'):
         pyc = resolved + 'c'
         if os.path.exists(pyc):
-            return pyc
+            return resolved_path(pyc)
     return resolved
 
 

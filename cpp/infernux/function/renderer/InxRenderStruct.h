@@ -201,6 +201,7 @@ struct DrawCall
     bool castsShadows = true;     // Whether the source renderer participates in shadow passes
     bool receivesShadows = true;  // Per-renderer light visibility, independent of the shared material
     bool isStatic = false;        // Standard GameObject static contract; skinned renderers remain dynamic
+    bool isLineGeometry = false;  // Camera-facing LineRenderer ribbon stream using LINE_VERTEX_MARKER
     AABB worldBounds;             // World-space bounding box for shadow cascade culling
 
     // Per-object mesh data pointers

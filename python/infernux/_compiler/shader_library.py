@@ -409,6 +409,12 @@ class ShaderEmitter(SlangEmitter):
             for value, kind in zip(node.args, arguments):
                 if self.infer(value) != kind:
                     self.error(value, "shader." + operation + " requires " + kind, code="author.type")
+            if operation == "lighting.particle_pbr" and getattr(self, "particle_coverage_expr", None):
+                return (
+                    f"inx_particle_pbr_masked<{self.lighting_mode}, {self.particle_evaluate_color}>("
+                    + ", ".join(self.visit(value) for value in node.args)
+                    + f", {self.particle_coverage_expr})"
+                )
             specialization = "<" + self.lighting_mode + ">" if operation in {
                 "lighting._shade_ray", "lighting._shade_ray_mobile", "lighting.particle_pbr", "lighting.six_way_smoke"} else ""
             return symbol + specialization + "(" + ", ".join(self.visit(value) for value in node.args) + ")"

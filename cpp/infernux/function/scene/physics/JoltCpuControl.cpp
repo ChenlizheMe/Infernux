@@ -395,7 +395,39 @@ struct JoltCpuControl::State
     void Apply(const std::vector<Entry> &entries, PreparedCreations &creations, const RetiredJoints &retired)
     {
         size_t nextCreation = 0;
-        for (const auto &entry : entries)
+        std::vector<std::pair<uint32_t, float>> gravityBatch;
+        std::vector<uint32_t> retireBatch;
+        const auto flushGravityBatch = [&] {
+            if (!gravityBatch.empty()) {
+                scene.SetBodyGravityFactorsBatch(gravityBatch.data(), gravityBatch.size());
+                gravityBatch.clear();
+            }
+        };
+        const auto flushRetireBatch = [&] {
+            if (!retireBatch.empty()) {
+                scene.DestroyBodiesBatch(retireBatch.data(), retireBatch.size());
+                retireBatch.clear();
+            }
+        };
+        for (const auto &entry : entries) {
+            if (const auto *cmd = std::get_if<Command>(&entry.data)) {
+                if (const auto *gravity = std::get_if<GravityFactor>(cmd)) {
+                    flushRetireBatch();
+                    if (!HasTemporaryStaticDrive(entry.body))
+                        gravityBatch.emplace_back(entry.body, gravity->factor);
+                    continue;
+                }
+            }
+            if (std::holds_alternative<Retire>(entry.data)) {
+                flushGravityBatch();
+                CancelDrive(entry.body, false);
+                RetireBodyConstraints(entry.body, retired);
+                bindings.erase(entry.body);
+                retireBatch.push_back(entry.body);
+                continue;
+            }
+            flushGravityBatch();
+            flushRetireBatch();
             std::visit([&](const auto &value) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Model>) {
                     if (value.create)
@@ -404,6 +436,9 @@ struct JoltCpuControl::State
                 }
                 Apply(entry.body, value, retired);
             }, entry.data);
+        }
+        flushGravityBatch();
+        flushRetireBatch();
     }
 
     void StartDrives()

@@ -429,7 +429,7 @@ PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &worl
             if (!cooking || !replaced.empty())
                 throw std::runtime_error("ObjectGraph physics geometry is not ready for " + owner->GetName());
         } else if (domain.UsesGpu()) {
-            gpuActors.push_back(PrepareInxPhyGpuSceneActor(std::move(*author)).actor);
+            gpuActors.push_back(PrepareInxPhyGpuSceneActor(*author).actor);
         } else {
             const auto handle = store.FindActor(owner);
             if (store.IsValid(handle) && store.GetActor(handle).bodyId != UINT32_MAX)

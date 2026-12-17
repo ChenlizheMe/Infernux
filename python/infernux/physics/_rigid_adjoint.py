@@ -148,14 +148,17 @@ class RecordedConstraintStep:
         """Backpropagate solved-acceleration sensitivity through an accepted substep.
 
         The float32 GPU seed and generalized-force gradient use the solver's
-        DOF order. The reference gradient uses its compact constraint-row order,
-        with zeros in unused rows. Mass, the Jacobian and the recorded contact
-        region (including Coulomb bounds) are held fixed. Outputs are first-order.
+        DOF order. The reference gradient is with respect to an additive acceleration
+        target for each compact constraint row, with zeros in unused rows.
+        Mass, the Jacobian and the recorded contact
+        region (including Coulomb bounds) are held fixed. The implicit derivative
+        solves stationarity and the active constraint laws at the recorded state.
+        Its accuracy against the finite AVBD sweeps depends on their convergence.
 
         The GPU report contains four uint32 words: status (1 converged,
         2 tolerance not met, 3 breakdown), update count, and the float32 bit
-        patterns of squared true residual and squared seed norms. Use the
-        gradients only for converged solves.
+        patterns of the squared KKT residual and squared seed norms. The residual
+        includes both momentum and constraint equations of the adjoint solve.
         """
         host = _require_gpu_tensors("Constraint adjoint", (seed,))
         if seed.shape != (self.dofs,) or seed.dtype_info.name != "float32":

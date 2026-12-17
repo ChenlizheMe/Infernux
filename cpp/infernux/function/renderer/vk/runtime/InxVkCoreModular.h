@@ -1,5 +1,6 @@
 #pragma once
 
+#include "InstanceStreamStorage.h"
 #include <function/renderer/EngineGlobals.h>
 #include <function/renderer/GpuResidency.h>
 #include <function/renderer/InxRenderStruct.h>
@@ -8,12 +9,13 @@
 #include <function/renderer/RenderGraphDescription.h>
 #include <function/renderer/RenderInstanceHistory.h>
 #include <function/renderer/SceneDepthResolver.h>
+#include <function/renderer/SceneHiZPyramid.h>
 #include <function/renderer/SceneShadowMeshDemand.h>
 #include "VkShaderCache.h"
 #include "VkTextureCache.h"
 #include "VulkanFrameSubmission.h"
 #include <function/renderer/rhi/GpuRetirementQueue.h>
-#include <function/renderer/rhi/RhiBackendHost.h>
+#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/vk/GpuTimestampQueries.h>
 #include <function/renderer/vk/ViewGlobalsBinding.h>
@@ -53,6 +55,7 @@ class SceneMeshVisibilityProgram;
 class SceneMeshVisibilityFrame;
 struct FullscreenProgram;
 struct SceneDepthResolveProgram;
+struct SceneHiZProgram;
 namespace raytracing
 {
 class RayWorldGeometry;
@@ -112,6 +115,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     [[nodiscard]] std::shared_ptr<FullscreenPipelineCache> GetFullscreenPipelineCache();
     [[nodiscard]] std::shared_ptr<const FullscreenProgram> AcquireFullscreenProgram(const std::string &name);
     [[nodiscard]] std::shared_ptr<const SceneDepthResolveProgram> TryGetSceneDepthResolveProgram();
+    [[nodiscard]] std::shared_ptr<const SceneHiZProgram> TryGetSceneHiZProgram();
     [[nodiscard]] std::shared_ptr<const lighting::ForwardPlusGridPipeline> TryGetForwardPlusGridProgram();
 
     // Non-copyable, non-movable (like original InxVkCore)
@@ -140,30 +144,20 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     // ========================================================================
 
     /**
-     * @brief Initialize Vulkan core
-     *
-     * @param appMetaData Application metadata
-     * @param rendererMetaData Renderer metadata
-     * @param vkWindowExtCount Number of window extensions
-     * @param vkWindowExts Window extension names
-     */
-    [[nodiscard]] bool Init(InxAppMetadata appMetaData, InxAppMetadata rendererMetaData, uint32_t vkWindowExtCount,
-                            const char **vkWindowExts, const std::string &pipelineCacheDirectory = {});
-
-    /**
-     * @brief Prepare surface for rendering
+     * @brief Prepare renderer resources on the backend-owned device and surface
      */
     [[nodiscard]] bool PrepareSurface();
 
-    /// Rebind presentation to a replacement platform surface while retaining
-    /// the logical device and device-resident game resources.
-    [[nodiscard]] bool
-    RecreatePresentationSurface(const std::function<bool(VkInstance, VkSurfaceKHR *)> &createSurface);
+    /// Rebuild the swapchain and presentation targets on the current backend
+    /// surface. Used after the backend replaced the platform surface.
+    [[nodiscard]] bool CreatePresentationResources();
 
     /// Close the current platform presentation generation after a hard GPU
     /// drain. Android calls this from its SDL-thread pause boundary before the
     /// UI thread is allowed to release the backing ANativeWindow.
     void SuspendPresentationSurface();
+    /// Release host presentation targets without touching the backend surface.
+    void SuspendPresentationResources();
 
     /**
      * @brief Prepare graphics pipeline
@@ -228,8 +222,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     }
     [[nodiscard]] bool EnsureShaderAvailable(const std::string &name, const std::string &type);
     [[nodiscard]] uint64_t GetShaderCodeFingerprint(const std::string &name, const std::string &type) const;
-    bool PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact);
-    bool PublishShaderProgramArtifacts(const std::vector<ShaderProgramArtifact> &artifacts);
+    bool PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact) override;
+    [[nodiscard]] std::shared_ptr<void>
+    PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const override;
+    bool PublishPreparedShaderProgramArtifact(const ShaderProgramArtifact &artifact,
+                                              const std::shared_ptr<void> &prepared) override;
+    bool PublishShaderProgramArtifacts(const std::vector<ShaderProgramArtifact> &artifacts) override;
     [[nodiscard]] bool HasShaderProgramArtifact(const ShaderProgramKey &programKey) const;
     [[nodiscard]] std::shared_ptr<const ShaderProgramArtifact>
     ShareShaderProgramArtifact(const ShaderStagePair &stages) const;
@@ -626,6 +624,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         return m_materialPipelineManagerInitialized ? m_materialPipelineManager.GetResidencySnapshot()
                                                     : MaterialGpuResidencySnapshot{};
     }
+    [[nodiscard]] size_t GetRetiredMaterialDescriptorSetCount() const noexcept override
+    {
+        return m_materialPipelineManagerInitialized
+                   ? m_materialPipelineManager.GetDescriptorManager().GetRetiredDescriptorSetCount()
+                   : 0u;
+    }
     [[nodiscard]] size_t GetRuntimeMeshGpuEntryCount() const;
     [[nodiscard]] uint64_t GetRuntimeMeshGpuResidentBytes() const;
 
@@ -884,13 +888,6 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     // Scene Render Target / Editor Integration
     // ========================================================================
 
-    /// @brief Set scene render target dimensions for aspect ratio calculation
-    void SetSceneRenderTargetSize(uint32_t width, uint32_t height)
-    {
-        m_sceneRenderTargetWidth = width;
-        m_sceneRenderTargetHeight = height;
-    }
-
     /// @brief Set editor gizmos for rendering
     void SetEditorGizmos(EditorGizmos *gizmos)
     {
@@ -903,8 +900,9 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     [[nodiscard]] bool PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial> &material,
                                                const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
                                                GraphMaterialFilter filter);
-    [[nodiscard]] ShaderProgramPublication ResolveMeshPassProgram(const MaterialRenderData &forward,
-                                                                  ShaderCompileTarget target, bool visibleInstances);
+    [[nodiscard]] ShaderProgramPublication ResolveMeshPassProgram(MaterialRenderData &forward,
+                                                                  ShaderCompileTarget target, bool visibleInstances,
+                                                                  bool alphaClipEnabled = true);
     MaterialRenderData *ResolveMeshMaterial(const std::shared_ptr<InxMaterial> &material);
     bool RefreshPreviewMaterialPipeline(std::shared_ptr<InxMaterial> material, bool reportDomainMismatch = true);
 
@@ -949,7 +947,8 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     /// @brief Resolve the shadow pipeline and the published Material set 0.
     /// @return The shared material descriptor, or VK_NULL_HANDLE while unavailable.
     VkDescriptorSet EnsureMaterialShadowPipeline(const std::shared_ptr<InxMaterial> &material, VkFormat depthFormat,
-                                                 const ShaderProgram *&outProgram, VkPipeline &outPipeline);
+                                                 const ShaderProgram *&outProgram, VkPipeline &outPipeline,
+                                                 bool rigidGeometry = false);
 
     /// @brief Initialize material system (default material, pipelines)
     void InitializeMaterialSystem();
@@ -1234,14 +1233,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
   public:
     // These are exposed for InxRenderer compatibility (friend class can access)
-    VkInstance m_instance = VK_NULL_HANDLE;
-    VkSurfaceKHR m_surface = VK_NULL_HANDLE;
+    // Device, surface and queue lifetimes are owned by the RHI backend. The
+    // renderer host only binds them for its own resources.
     bool m_presentationSurfaceLost = false;
 
   private:
     // Scene render target dimensions for aspect ratio calculation
-    uint32_t m_sceneRenderTargetWidth = 0;
-    uint32_t m_sceneRenderTargetHeight = 0;
 
     // Material system state
     bool m_materialSystemInitialized = false;
@@ -1265,6 +1262,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     VkShaderCache m_shaderCache;
     std::shared_ptr<FullscreenPipelineCache> m_fullscreenPipelines;
     SceneDepthResolveCache m_sceneDepthPrograms;
+    SceneHiZPyramidCache m_sceneHiZPrograms;
     std::shared_ptr<lighting::ForwardPlusGridPipeline> m_forwardPlusProgram;
     std::unordered_set<ShaderProgramKey, ShaderProgramKeyHash> m_pendingUIProgramRelease;
     std::unordered_map<ShaderProgramKey, size_t, ShaderProgramKeyHash> m_uiProgramOwners;
@@ -1766,8 +1764,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         rhi::SubmissionTicket vertexUpload{};
         rhi::SubmissionTicket indexUpload{};
         uint32_t sourceDrawIndex = 0;
+        const RendererParameterBlock *parameterBlock = nullptr;
+        bool alphaClip = false;
+        bool rigidGeometry = false;
     };
     std::vector<ShadowDraw> m_shadowDrawScratch;
+    std::vector<rhi::ResourceIndex> m_shadowBindlessIndicesScratch;
     std::vector<uint32_t> m_shadowViewVisible; ///< Per-view visible indices into m_shadowDrawScratch
     std::vector<uint32_t> m_shadowAllVisible;  ///< Stable full sequence for dense static shadow views
     std::vector<uint32_t> m_shadowRunEnd;      ///< Exclusive end of the batch run starting at each scratch caster
@@ -1783,6 +1785,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     bool m_shadowScratchImmutableOrDevicePose = false;
     bool m_shadowScratchUniformBatch = false;
     bool m_shadowScratchHasSkins = false;
+    uint32_t m_shadowStaticCount = 0;
 
     struct ResolvedShadowMaterial
     {
@@ -1790,7 +1793,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
     };
-    std::unordered_map<const InxMaterial *, ResolvedShadowMaterial> m_resolvedShadowMaterialsScratch;
+    std::unordered_map<uintptr_t, ResolvedShadowMaterial> m_resolvedShadowMaterialsScratch;
 
     // ========================================================================
     // Shadow Pipeline (lazy-initialized by DrawShadowCasters)
@@ -1806,6 +1809,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
             bool hasDevicePose = false;
             uint32_t devicePoseElement = 0;
             uint32_t devicePoseFirstModel = 0;
+            uint32_t devicePoseFirstBounds = 0;
             RenderPoseAllocations poseAllocations{};
             glm::mat4 worldMatrix{1.0f};
             AABB worldBounds;
@@ -1822,6 +1826,8 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         struct StaticShadowViewCache
         {
             glm::mat4 viewProjection{1.0f};
+            std::array<glm::vec4, lighting::MaxShadowCullingPlanes> cullingPlanes{};
+            uint32_t cullingPlaneCount = 0;
             uint32_t cullingMask = 0;
             lighting::ShadowViewType type = lighting::ShadowViewType::DirectionalCascade;
             uint64_t generation = 0;
@@ -1892,10 +1898,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         ShaderProgramPublication program;
         VkCullModeFlags cullMode;
         VkFormat depthFormat;
+        bool alphaClipEnabled = true;
 
         bool operator==(const ShadowPipelineKey &other) const noexcept
         {
-            return program == other.program && cullMode == other.cullMode && depthFormat == other.depthFormat;
+            return program == other.program && cullMode == other.cullMode && depthFormat == other.depthFormat &&
+                   alphaClipEnabled == other.alphaClipEnabled;
         }
     };
     struct ShadowPipelineKeyHash
@@ -1903,7 +1911,9 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         size_t operator()(const ShadowPipelineKey &key) const noexcept
         {
             return std::hash<const ShaderProgram *>{}(key.program.get()) ^
-                   std::hash<uint64_t>{}((static_cast<uint64_t>(key.depthFormat) << 32u) | key.cullMode);
+                   std::hash<uint64_t>{}((static_cast<uint64_t>(key.depthFormat) << 32u) |
+                                         (static_cast<uint64_t>(key.cullMode) << 1u) |
+                                         (key.alphaClipEnabled ? 1ull : 0ull));
         }
     };
     struct ShadowPipelineEntry
@@ -1912,9 +1922,12 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         vk::NativeGraphicsPipelinePreparation preparation;
     };
     std::unordered_map<ShadowPipelineKey, ShadowPipelineEntry, ShadowPipelineKeyHash> m_shadowPipelineCache;
-    [[nodiscard]] ShaderProgramPublication ResolveMaterialShadowProgram(MaterialRenderData &forward);
+    [[nodiscard]] ShaderProgramPublication ResolveMaterialShadowProgram(MaterialRenderData &forward,
+                                                                        bool alphaClipEnabled,
+                                                                        bool rigidGeometry = false);
     [[nodiscard]] bool PrepareMaterialShadowPipeline(const ShaderProgramPublication &program,
-                                                     MaterialCullMode cullMode, VkFormat depthFormat);
+                                                     MaterialCullMode cullMode, VkFormat depthFormat,
+                                                     bool alphaClipEnabled);
     static void DiscardShadowPipelinePreparation(ShadowPipelineEntry &entry);
 
     uint64_t m_shaderHotReloadRetirementCount = 0;
@@ -1952,7 +1965,6 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     VkDescriptorSetLayout m_globalsDescSetLayout = VK_NULL_HANDLE;
     rhi::BindingLayoutHandle m_globalsBindingLayout;
     std::vector<vk::DescriptorLease> m_globalsDescriptorLeases;
-    std::vector<VkDescriptorSet> m_globalsDescSets;
 
     EngineGlobalsUBO m_stagedGlobals{};
 
@@ -1964,13 +1976,8 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     // ========================================================================
     // Instance Buffer (set 2, binding 1) — per-frame instanced transforms
     // ========================================================================
-    struct InstanceBufferFrame
-    {
-        std::unique_ptr<vk::VkBufferHandle> buffer;
-        VkDeviceSize capacity = 0; ///< Number of mat4 instances, not bytes
-        void *mapped = nullptr;    ///< Persistently mapped CPU pointer for host-visible SSBO
-    };
-    std::vector<InstanceBufferFrame> m_instanceBuffers; ///< One per frame-in-flight
+    using InstanceStreams = vk::InstanceStreamStorage<vk::VkBufferHandle>;
+    std::vector<InstanceStreams> m_instanceStreams;
     struct PoseGlobalsBinding
     {
         VkDescriptorSet base = VK_NULL_HANDLE;
@@ -1987,15 +1994,6 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     void RetirePoseBindings();
     static constexpr size_t INSTANCE_BUFFER_INITIAL_CAPACITY = 256;
 
-    struct SkinBufferFrame
-    {
-        std::unique_ptr<vk::VkBufferHandle> buffer;
-        VkDeviceSize capacity = 0; ///< Element count, not bytes
-        void *mapped = nullptr;
-    };
-    std::vector<SkinBufferFrame> m_skinInstanceBuffers; ///< GPUSkinInstanceData per draw instance
-    std::vector<SkinBufferFrame> m_skinPaletteBuffers;  ///< mat4 bone palettes per draw instance
-    std::vector<SkinBufferFrame> m_instanceAuxBuffers;  ///< Optional GPUInstanceAuxData per draw instance
     static constexpr size_t SKIN_INSTANCE_BUFFER_INITIAL_CAPACITY = 256;
     static constexpr size_t SKIN_PALETTE_BUFFER_INITIAL_CAPACITY = 1024;
     static constexpr size_t INSTANCE_AUX_BUFFER_INITIAL_CAPACITY = 1;
@@ -2007,21 +2005,9 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     /// @brief Frame counter for detecting new frames and resetting offset.
     uint64_t m_lastInstanceFrame = UINT64_MAX;
 
-    /// @brief Ensure the current frame's instance buffer can hold at least \p instanceCount matrices.
-    /// Preserves existing data when growing.
-    void EnsureInstanceBufferCapacity(uint32_t frameIndex, size_t instanceCount);
-    /// @brief Publish an immutable descriptor revision for all globals bindings.
-    ///
-    /// Vulkan invalidates command buffers when a descriptor set they already
-    /// reference is updated. Buffer growth can happen between passes, so the
-    /// globals set is replaced wholesale and its previous lease is retired by
-    /// submission serial instead of being mutated in place.
-    bool PublishGlobalsDescriptorRevision(uint32_t frameIndex);
-    /// @brief Publish the current frame's instance buffer through a new globals descriptor revision.
-    void UpdateInstanceBufferDescriptor(uint32_t frameIndex);
-    void EnsureSkinBuffersCapacity(uint32_t frameIndex, size_t skinInstanceCount, size_t boneMatrixCount);
-    void EnsureInstanceAuxBufferCapacity(uint32_t frameIndex, size_t instanceCount);
-    void UpdateInstanceAuxBufferDescriptor(uint32_t frameIndex);
+    void RequireInstanceStreams(uint32_t frameIndex, const InstanceStreams::Counts &counts);
+    void PublishGlobalsDescriptorRevision(uint32_t frameIndex, const InstanceStreams::Streams &previous,
+                                          const InstanceStreams::Streams &streams);
     void ResetPerFrameGpuStreamOffsets();
 
   public:
@@ -2029,11 +2015,6 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     /// update their descriptor bindings. Must be called before command-buffer
     /// recording begins.
     void PreallocateInstances(size_t requiredInstances);
-
-    /// @brief Lazily prepare the optional picking/motion stream for one logical frame.
-    void PrepareInstanceAuxiliary(size_t totalInstances);
-    [[nodiscard]] bool WriteInstanceAuxiliary(uint32_t frameIndex, uint32_t instanceIndex,
-                                              const GPUInstanceAuxData &auxiliary);
 
     // ========================================================================
     // rhi::RendererBackendHost overrides
@@ -2067,10 +2048,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     [[nodiscard]] rhi::PixelFormat FindSampledDepthFormat() const override;
     [[nodiscard]] uint32_t GetSupportedSceneTargetSampleCountMask(rhi::PixelFormat colorFormat,
                                                                   rhi::PixelFormat depthFormat) const override;
-    [[nodiscard]] bool InitializeWindowPresentation(InxView &view, const InxAppMetadata &appMetaData,
-                                                    const InxAppMetadata &rendererMetaData,
-                                                    const std::string &pipelineCacheDirectory,
-                                                    const std::function<bool()> &pumpStartup) override;
+    [[nodiscard]] bool InitializeWindowPresentation(const std::function<bool()> &pumpStartup) override;
     [[nodiscard]] bool RecreateWindowPresentationSurface(InxView &view) override;
     void WaitDeviceIdle() override
     {
@@ -2152,3 +2130,4 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 };
 
 } // namespace infernux
+

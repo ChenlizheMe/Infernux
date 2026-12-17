@@ -287,13 +287,22 @@ def test_native_panel_focus_loss_keeps_last_editor_command_context():
     assert [change.record_history for change in changes] == [False, False]
 
 
-def test_project_click_records_focus_then_selection_as_distinct_user_actions():
+def test_project_click_records_focus_then_selection_as_distinct_user_actions(monkeypatch):
     from types import SimpleNamespace
 
     from infernux.engine._bootstrap_selection import BootstrapSelectionMixin
-    from infernux.engine.interaction import EditorContextSnapshot
+    from infernux.engine.interaction import (
+        DocumentKey, DocumentKind, DocumentRegistry, EditorContextSnapshot,
+    )
     from infernux.engine.undo import UndoManager
 
+    monkeypatch.setattr(DocumentRegistry, "_instance", None)
+    documents = DocumentRegistry.instance()
+    document = documents.create(
+        DocumentKind.SCENE, "Project Click Scene",
+        key=DocumentKey.session(DocumentKind.SCENE, "project-click-scene"),
+    )
+    scene = documents.locate(document.document_id)
     focus = FocusService()
     selection = SelectionService()
     SelectionService.install(selection)
@@ -305,7 +314,7 @@ def test_project_click_records_focus_then_selection_as_distinct_user_actions():
     )
     manager = UndoManager()
     manager.set_context_hooks(
-        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot),
+        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot, scene=scene),
         lambda context, _phase: (
             focus.apply_snapshot(context.focus, record_history=False),
             selection.apply_snapshot(context.selection, record_history=False),
@@ -317,6 +326,7 @@ def test_project_click_records_focus_then_selection_as_distinct_user_actions():
         capture_context=lambda **overrides: EditorContextSnapshot(
             overrides.get("focus", focus.snapshot),
             overrides.get("selection", selection.snapshot),
+            scene=scene,
         ),
     )
     bootstrap._present_selection_snapshot = lambda _snapshot, *, preserve_console_selection=False: None
@@ -343,7 +353,9 @@ def test_project_click_records_focus_then_selection_as_distinct_user_actions():
     assert selection.snapshot.primary == SelectionTarget.scene_object(42)
     manager.undo()
     assert focus.snapshot.active_panel_id == "scene_view"
-    assert selection.snapshot.primary == SelectionTarget.scene_object(42)
+    # Global panel focus survives independently of Scene lifetime; its context
+    # does not retain a Scene object selection owned by the preceding action.
+    assert selection.snapshot.primary is None
 
 
 def test_input_context_stack_honors_priority_and_modal_barrier():

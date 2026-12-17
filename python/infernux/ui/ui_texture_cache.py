@@ -15,7 +15,9 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from infernux.core.asset_ref import TextureRef
 from infernux.core.assets import AssetManager
+from infernux.lib import _Infernux
 from infernux.engine.path_utils import resolved_path
 from infernux.engine.platform_player_bootstrap import project_file_exists
 from infernux.engine.texture_task_bridge import texture_stamp, query_or_schedule_texture
@@ -52,8 +54,6 @@ class UITextureCache:
         return self._cache.get(guid, 0), guid in self._pending_keys
 
     def _get_imported(self, engine, guid, *, observe=True):
-        from infernux.lib import _Infernux
-
         if not guid:
             raise ValueError("UI TextureRef requires a non-empty GUID")
         native = engine.get_native_engine() if engine is not None else None
@@ -89,6 +89,18 @@ class UITextureCache:
             if not self._get_imported(engine, guid, observe=False) and guid not in self._pending_keys:
                 self._prefetch_failures.add(guid)
 
+    def release_imported(self, native, guids):
+        """Release unused imported UI bindings, including the renderer's view.
+
+        GUID bindings are shared. Release them after the last UI consumer stops
+        using them. The renderer keeps views alive for frames already submitted.
+        """
+        for guid in guids:
+            name = f"ui_img|{guid}"
+            if native is not None and (guid in self._pending_keys or native.has_imgui_texture(name)):
+                native.remove_imgui_texture(name)
+            self.invalidate(guid)
+
     # ── internal ─────────────────────────────────────────────────────
 
     def _resolve_key(self, tex_path: str) -> str:
@@ -113,10 +125,12 @@ class UITextureCache:
 
     def get(self, engine, tex_path) -> int:
         """Resolve a texture GUID reference, live RenderTexture, or live TensorImageSource."""
+        if isinstance(tex_path, TextureRef):
+            return self._get_imported(engine, str(tex_path.guid or ""))
+
         from infernux.core.render_texture import RenderTexture
-        from infernux.core.asset_ref import TextureRef
-        from infernux.lib import _Infernux
         from infernux.ui.neural_ui import TensorImageSource
+
         if isinstance(tex_path, RenderTexture):
             tex_path = tex_path._native
         if isinstance(tex_path, _Infernux._RenderTexture):
@@ -176,8 +190,6 @@ class UITextureCache:
             return tid
         if not tex_path:
             return 0
-        if isinstance(tex_path, TextureRef):
-            return self._get_imported(engine, str(tex_path.guid or ""))
         key, tex_path = self._resolve_asset(tex_path)
         cached = self._cache.get(key)
         if engine is None:

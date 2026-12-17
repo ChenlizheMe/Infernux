@@ -760,6 +760,7 @@ class VkResourceManager
     uint32_t m_computeQueueFamily = 0;
     uint32_t m_transferQueueFamily = 0;
     std::vector<std::shared_ptr<BufferUploadTicket>> m_pendingBufferUploads;
+    rhi::UploadCostProfile m_bufferUploadCosts;
     std::vector<std::shared_ptr<TextureUploadTicket>> m_pendingTextureUploads;
     VkDeviceSize m_textureUploadProfiledBytes = 0;
     uint64_t m_textureUploadProfiledNanoseconds = 0;

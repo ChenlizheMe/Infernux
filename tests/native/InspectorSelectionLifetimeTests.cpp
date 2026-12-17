@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,57 @@ static void CheckSelectionDuringFieldDraw(bool multi, bool selectAsset)
         assert(panel.GetSelectedFile() == "Assets/Selected.mat");
     else
         assert(enumerations >= (multi ? 4 : 2)); // Invalidated rows rebuild on the next frame.
+    infernux::InxGUIContext::s_monoFont = nullptr;
+    ImGui::DestroyContext();
+}
+
+static void CheckTransformCallbackFailure(bool multi)
+{
+    CreateImGuiTestContext();
+    auto &imgui = *ImGui::GetCurrentContext();
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280, 900);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char *pixels;
+    int width, height;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    int recoveryErrors = 0;
+    imgui.ErrorCallbackUserData = &recoveryErrors;
+    imgui.ErrorCallback = [](ImGuiContext *, void *data, const char *) { ++*static_cast<int *>(data); };
+    io.ConfigErrorRecoveryEnableAssert = false;
+
+    infernux::InxGUIContext context;
+    infernux::InxGUIContext::s_monoFont = io.Fonts->Fonts[0];
+    context.resolveEditorIcon = [](const std::string &) { return uint64_t{0}; };
+    infernux::InspectorPanel panel;
+    bool retireTarget = true;
+    int recoveredReads = 0;
+    panel.getRevisionSnapshot = [] { return infernux::InspectorPanel::RevisionSnapshot{}; };
+    panel.isMultiSelection = [multi] { return multi; };
+    panel.getSelectedIds = [] { return std::vector<uint64_t>{10, 20}; };
+    panel.getObjectInfo = [&](uint64_t) {
+        if (multi && retireTarget)
+            throw std::runtime_error("multi-selection target retired");
+        return infernux::InspectorPanel::ObjectInfo{};
+    };
+    panel.getTransformData = [&](uint64_t) {
+        if (!multi && retireTarget)
+            throw std::runtime_error("transform target retired");
+        if (!retireTarget)
+            ++recoveredReads;
+        return infernux::InspectorPanel::TransformData{};
+    };
+    panel.SetSelectedObjectId(10);
+    for (int frame = 0; frame < 2; ++frame) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(640, 800));
+        panel.OnRender(&context);
+        assert(imgui.GroupStack.empty());
+        ImGui::Render();
+        retireTarget = false;
+    }
+    assert(recoveryErrors == 0 && recoveredReads > 0);
     infernux::InxGUIContext::s_monoFont = nullptr;
     ImGui::DestroyContext();
 }
@@ -237,6 +289,8 @@ int main()
     for (bool multi : {false, true})
         for (bool selectAsset : {false, true})
             CheckSelectionDuringFieldDraw(multi, selectAsset);
+    CheckTransformCallbackFailure(false);
+    CheckTransformCallbackFailure(true);
     CheckDiagnosticInspector();
     CheckObjectHeaderIcons();
     std::cout << "Inspector selection lifetime passed\n";

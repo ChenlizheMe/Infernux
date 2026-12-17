@@ -76,7 +76,6 @@ struct InxPhyGpuSceneSurfaceIdentity
 struct InxPhyGpuSceneCapture
 {
     InxPhyGpuSceneActor actor;
-    PhysicsActorPublication publication;
     std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces;
 };
 
@@ -248,7 +247,7 @@ struct InxPhyGpuSceneModel
     [[nodiscard]] bool MatchesImpl(const InxPhyGpuSceneModel &other, bool perWorldParameters) const;
 };
 
-[[nodiscard]] InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author);
+[[nodiscard]] InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(const PhysicsActorAuthoring &author);
 
 /// Translate one authored topology. Retains immutable cooked leaves for host shape reads.
 [[nodiscard]] InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneActor> &actors,

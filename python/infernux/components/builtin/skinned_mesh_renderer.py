@@ -99,7 +99,7 @@ class SkinnedMeshRenderer(MeshRenderer):
         weights per bone before group_weight applies a fade. Call after animator updates
         when composing their poses with independent locomotion or aiming.
         """
-        self._require_cpp_component().submit_pose_stack(list(layers))
+        self._require_cpp_component().submit_pose_stack(layers)
 
     def get_root_motion_delta(
         self, take_name: str, from_seconds: float, to_seconds: float,

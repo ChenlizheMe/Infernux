@@ -235,7 +235,8 @@ void pack_fixed_motion_readback(uint3 id : SV_DispatchThreadID)
     packBodyMotion(id.x);
     if (id.x == 0)
         motion_readback[motion_params.target.y * motion_params.output.x] =
-            float4(asfloat(motion_fixed_status[0]), asfloat(motion_fixed_status[1]), 0.0, 0.0);
+            float4(asfloat(motion_fixed_status[0]), asfloat(motion_fixed_status[1]),
+                   asfloat(motion_fixed_status[2]), 0.0);
 }
 
 float3 motion_allowed_axes(uint mask)

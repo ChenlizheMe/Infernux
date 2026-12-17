@@ -131,7 +131,9 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
                 screen = engine._game_screen_status(world)
                 assert monotonic() < deadline, screen
                 execution = screen["completed_sequence"]
-                if ticket is None and engine.game_presentation_ready and execution >= changed + 8:
+                # The first completed screen must include its authored sky.
+                # Waiting several frames hid late sky-only pipeline requests.
+                if ticket is None and engine.game_presentation_ready and execution > changed:
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
                     assert not ticket.error, ticket.error

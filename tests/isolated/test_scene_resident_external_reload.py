@@ -7,12 +7,149 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
 if __name__ != "__main__":
     from tests.isolated import engine_python_path
+
+
+def test_single_replacement_owns_active_world_through_publication(tmp_path):
+    child = subprocess.run(
+        [sys.executable, "-X", "faulthandler", __file__, str(tmp_path), "replace"],
+        env=dict(os.environ, PYTHONPATH=engine_python_path()),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+def _check_replacement(project):
+    from infernux import SceneManager as ScriptScenes
+    from infernux.engine.engine import Engine
+    from infernux.engine.scene_manager import SceneFileManager
+    from infernux.lib import LogLevel, RuntimeMode, SceneManager
+
+    assets = project / "Assets"
+    assets.mkdir()
+    (project / "ProjectSettings").mkdir()
+    engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
+    try:
+        engine.init_headless(str(project))
+        native = SceneManager.instance()
+        files = SceneFileManager.instance()
+        database = engine.get_asset_database()
+        paths = {}
+        for name in ("First", "Neighbor", "Next"):
+            source = native.create_scene(name)
+            source.create_game_object(name + " marker")
+            path = assets / (name + ".scene")
+            path.write_text(source.serialize_asset(), encoding="utf-8")
+            native.unload_scene(source)
+            assert database.import_asset(str(path)).succeeded
+            paths[name] = str(path)
+
+        def drain():
+            deadline = time.monotonic() + 15
+            while files.is_loading:
+                assert time.monotonic() < deadline
+                files.poll_deferred_load()
+                time.sleep(0.001)
+            assert files.last_scene_load["status"] == "loaded", files.last_scene_load
+
+        assert files.open_scene(paths["First"], discard_changes=True)
+        drain()
+        owner = native.get_active_scene()
+        assert files.open_scene(paths["First"])
+        assert not files.is_loading
+        assert files.load_scene_additive_immediate(paths["Neighbor"])
+        neighbor = native.get_active_scene()
+        neighbor_id = neighbor.world_id
+        assert files.activate_loaded_scene(owner)
+        retired = []
+        retire = files._retire_scene_history
+
+        def track_retirement(owners):
+            retired.append(tuple(owners))
+            retire(owners)
+
+        files._retire_scene_history = track_retirement
+        departed = set(files._scene_history_owners(files.loaded_scene_document_ids()))
+        from infernux.engine.undo import SetPropertyCommand, UndoManager
+
+        undo = UndoManager.instance()
+        settings = SimpleNamespace(value=0)
+        setting = SetPropertyCommand(settings, "value", 0, 1, "Project setting")
+        setting.marks_dirty = False
+        assert undo.execute(setting)
+        marker = owner.find("First marker")
+        assert undo.execute(SetPropertyCommand(marker, "name", "First marker", "Local edit", "Scene edit"))
+        journal_size = len(undo.action_journal._entries)
+        assert files.open_scene(paths["Next"], discard_changes=True)
+        files.poll_deferred_load()
+        old_request = files._scene_transaction
+        assert files.open_scene(paths["First"])
+        files.poll_deferred_load()
+        assert old_request.status == "cancelled"
+        assert retired == []
+        assert undo.undo_description == "Scene edit"
+        assert not files.is_loading
+        assert native.get_active_scene() is owner and native.get_scene_by_world_id(neighbor_id) is neighbor
+
+        assert files.open_scene(paths["Next"], discard_changes=True)
+        assert files.open_scene(paths["First"])
+        assert files.open_scene(paths["Next"])
+        files.poll_deferred_load()
+        transaction = files._scene_transaction
+        publish_content = transaction._after_publish
+        observations = []
+
+        def while_committing():
+            publish_content()
+            observations.append(files.activate_loaded_scene(neighbor))
+            with pytest.raises(RuntimeError, match="during an editor scene transaction"):
+                ScriptScenes.unload_scene(owner)
+            assert native.get_active_scene() is owner
+
+        transaction._after_publish = while_committing
+        files.set_on_scene_changed(lambda: observations.append(files.open_scene(paths["First"])))
+        drain()
+        assert observations == [False, False]
+        assert len(retired) == 1 and set(retired[0]) == departed
+        assert len(undo.action_journal._entries) == journal_size
+        assert undo.undo_description == "Project setting"
+        undo.undo()
+        assert settings.value == 0
+        undo.redo()
+        assert settings.value == 1
+        assert native.get_active_scene() is owner
+        assert owner.find("Next marker") is not None
+        assert native.get_scene_by_world_id(neighbor_id) is None
+        assert Path(files.current_scene_path) == Path(paths["Next"])
+        files.set_on_scene_changed(None)
+
+        from infernux.lib import _Infernux
+
+        token = _Infernux._SceneCommitToken
+        assert files.open_scene(paths["First"], discard_changes=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(token, "try_prepare_physics", lambda self: False)
+            deadline = time.monotonic() + 10
+            while not files._scene_transaction or files._scene_transaction.status != "gpu_preparing":
+                assert time.monotonic() < deadline
+                files.poll_deferred_load()
+                time.sleep(0.001)
+            committed = files._scene_transaction
+            assert files.open_scene(paths["Next"])
+            files.poll_deferred_load()
+            assert committed.status == "gpu_preparing"
+        drain()
+        assert committed.succeeded
+        assert owner.find("Next marker") is not None
+        assert Path(files.current_scene_path) == Path(paths["Next"])
+    finally:
+        engine.exit()
 
 
 @pytest.mark.parametrize("valid,dirty,target_active", [(True, False, True), (False, True, True), (False, True, False)])
@@ -75,10 +212,10 @@ def _exercise(project: Path, target_active: bool, dirty: bool, valid: bool) -> N
             native.unload_scene(source)
             assert database.import_asset(str(path)).succeeded
             paths[label] = path
-        assert manager.load_scene_additive_immediate(str(paths["A"]), record_history=False)
+        assert manager.load_scene_additive_immediate(str(paths["A"]))
         scene_a = native.get_active_scene()
         doc_a = registry.require(manager.document_id)
-        assert manager.load_scene_additive_immediate(str(paths["B"]), record_history=False)
+        assert manager.load_scene_additive_immediate(str(paths["B"]))
         scene_b = native.get_active_scene()
         doc_b = registry.require(manager.document_id)
         other_object = scene_b.find("OriginalB")
@@ -148,4 +285,7 @@ def _exercise(project: Path, target_active: bool, dirty: bool, valid: bool) -> N
 
 
 if __name__ == "__main__":
-    _exercise(Path(sys.argv[1]), *(bool(int(arg)) for arg in sys.argv[2:]))
+    if sys.argv[2] == "replace":
+        _check_replacement(Path(sys.argv[1]))
+    else:
+        _exercise(Path(sys.argv[1]), *(bool(int(arg)) for arg in sys.argv[2:]))

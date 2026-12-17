@@ -1,12 +1,28 @@
 """Public component queries bind consumers to the returned script's source."""
 
 import importlib
+import sys
 
 import pytest
 
 from infernux.components.missing_script import MissingScript
 from infernux.runtime_services import get_runtime_service
 from test_reload_coordinator import reload_project as reload_project
+
+
+def test_builtin_publication_checks_module_origin(monkeypatch, tmp_path):
+    from infernux.components import registry
+    from infernux.ui.ui_button import UIButton
+
+    checked = []
+    monkeypatch.setattr(registry, "_module_file", lambda cls: checked.append(cls) or "")
+    assert registry.resolve_published_type(UIButton) is UIButton
+    assert not checked
+
+    # A project source with the same module spelling is still provisional.
+    monkeypatch.setattr(sys.modules[UIButton.__module__], "__file__", str(tmp_path / "ui_button.py"))
+    assert registry.resolve_published_type(UIButton) is UIButton
+    assert checked == [UIButton]
 
 
 @pytest.mark.parametrize("query", ("name", "python_type", "all", "typed_all", "children", "parent"))

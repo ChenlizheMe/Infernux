@@ -7,4 +7,6 @@ struct TreeActivity
     Atomic<uint> islandParent;
     Atomic<uint> wakeAge;
     Atomic<uint> quietAge;
+    Atomic<uint> proximityPeer;
+    Atomic<uint> deferredSleeper;
 };

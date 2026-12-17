@@ -55,6 +55,14 @@ def function_source_spans(source: str, *, include_work_items: bool = False):
         def __init__(self) -> None:
             self.scope: list[str] = []
 
+        def generic_visit(self, node: ast.AST) -> None:
+            # Declarations can nest in statement suites, including handlers
+            # and match cases. Expressions, annotations and decorator calls
+            # cannot contain def/class statements and need no source indexing.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                    self.visit(child)
+
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             self.scope.append(node.name)
             self.generic_visit(node)

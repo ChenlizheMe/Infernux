@@ -656,9 +656,16 @@ RenderGraphDescription CaptureRenderGraphDescription(const RenderGraphDescriptio
         for (const auto &slot : binding.recipe->GetSlots())
             binding.externalInputs.push_back(capture(slot.external));
     }
+    std::vector<std::string> shaderGuids;
     for (auto &pass : result.passes)
-        for (auto &command : pass.commands)
+        for (auto &command : pass.commands) {
             resources.Resolve(command).Publish(command);
+            if (command.type == GraphCommandType::FullscreenQuad && command.fullscreenProgram &&
+                !command.fullscreenProgram->assetGuid.empty())
+                shaderGuids.push_back(command.fullscreenProgram->assetGuid);
+        }
+    result.fullscreenShaderGuids =
+        shaderGuids.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(shaderGuids));
     CaptureGraphWorkTextureAccesses(result);
     return result;
 }

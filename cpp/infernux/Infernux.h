@@ -35,6 +35,11 @@
 namespace infernux
 {
 
+namespace rhi
+{
+class Backend;
+}
+
 class AssetLoadTicket;
 struct MeshPreviewPreparation;
 struct TimelineCubePreviewCandidate;
@@ -184,7 +189,8 @@ class Infernux
     BeginPrepareLinkedShaderPrograms(
         const std::vector<std::string> &materialGuids,
         const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
-    bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket);
+    bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket,
+                                       size_t maxPrograms = 0);
 
     // ========================================================================
     // Scene Camera Control API - for Scene View with Unity-style controls
@@ -546,6 +552,7 @@ class Infernux
     [[nodiscard]] MaterialShaderPreparation PrepareMaterialShader(const std::shared_ptr<InxMaterial> &material);
     [[nodiscard]] std::optional<ShaderProgramDomain>
     InspectMaterialShaderDomain(const std::shared_ptr<InxMaterial> &material) const;
+    void DrainShaderPreparations();
 
     std::unordered_map<ShaderStagePair, LinkedShaderProgramCacheEntry, ShaderStagePairHash> m_linkedShaderProgramCache;
     // Concurrent scene loads share the same immutable source identity; a
@@ -741,9 +748,10 @@ class Infernux
     InxAppMetadata m_metadata{"Infernux", 0, 1, 0, "com.infrenderer.Infernux"};
     const std::thread::id m_ownerThread = std::this_thread::get_id();
     RuntimeMode m_runtimeMode = RuntimeMode::Graphical;
+    std::string m_builtinPhysicsArchive;
 
     std::unique_ptr<AssetDatabase> m_assetDatabase;
-    std::unique_ptr<rhi::BackendContext> m_gpuServices;
+    std::unique_ptr<rhi::Backend> m_gpuServices;
     std::unique_ptr<InxRenderer> m_renderer;
 
     LogLevel m_logLevel = LogLevel::LOG_INFO;
@@ -766,7 +774,6 @@ class Infernux
     std::function<bool()> m_observePausedStep;
     FrameWorkOwner m_frameWork;
     uint64_t m_submittedRenderFrames = 0;
-    bool m_lastLateWorkPending = false;
     PresentationReceipt m_lastPresentation;
 
     // Selection tracking for outline updates

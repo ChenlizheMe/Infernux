@@ -256,7 +256,8 @@ struct SceneMeshVisibilityProgram::Impl
 
 struct SceneMeshVisibilityFrame::Impl
 {
-    explicit Impl(std::shared_ptr<const SceneMeshVisibilityProgram> value) : program(std::move(value))
+    Impl(std::shared_ptr<const SceneMeshVisibilityProgram> value, std::shared_ptr<SceneMeshVisibilityCapacity> capacity)
+        : program(std::move(value)), viewCapacity(std::move(capacity))
     {
     }
 
@@ -285,7 +286,8 @@ struct SceneMeshVisibilityFrame::Impl
     void Reserve(visibility::Buffer slot, uint64_t bytes, rhi::BufferUsageFlags usage, rhi::BufferMemory memory)
     {
         auto &buffer = buffers[slot];
-        if (buffer && buffer->GetByteSize() >= bytes)
+        const auto reserved = viewCapacity ? viewCapacity->bytes[slot] : (buffer ? buffer->GetByteSize() : 0);
+        if (buffer && buffer->GetByteSize() >= std::max(bytes, reserved))
             return;
         auto &device = program->m_impl->device;
         const uint64_t limit = device.GetCapabilities().portable.maxStorageBufferBinding;
@@ -294,14 +296,20 @@ struct SceneMeshVisibilityFrame::Impl
                                     std::string(BufferNames[slot]));
         // Keep spare capacity for changing scene populations. The bound
         // buffer size is fixed until the slot actually needs to grow again.
-        const uint64_t capacity =
-            slot == View ? bytes : std::min(limit, std::max(bytes, buffer ? buffer->GetByteSize() * 2 : 256));
+        // A slot catching up with its siblings must not double their capacity again.
+        uint64_t capacity = reserved;
+        if (bytes > reserved || !reserved)
+            capacity = slot == View ? bytes : std::min(limit, std::max(bytes, reserved ? reserved * 2 : 256));
         const auto handle = device.CreateBuffer({capacity, usage, memory});
         if (!handle.IsValid())
             throw std::runtime_error("Could not allocate scene mesh visibility buffer: " +
                                      std::string(BufferNames[slot]));
         ClearGroups();
         buffer = std::make_unique<rhi::BufferResource>(device, handle, capacity);
+        if (viewCapacity && capacity > reserved) {
+            viewCapacity->bytes[slot] = capacity;
+            ++viewCapacity->revision;
+        }
     }
 
     void EnsureEmptyBuffers()
@@ -417,8 +425,13 @@ struct SceneMeshVisibilityFrame::Impl
         uint64_t rangeOffset = 0;
     };
     std::shared_ptr<const SceneMeshVisibilityProgram> program;
+    std::shared_ptr<SceneMeshVisibilityCapacity> viewCapacity;
+    uint64_t capacityRevision = 0;
     uint64_t uploadBytes = 0;
     uint64_t inputRevision = 0;
+    uint64_t topologyRevision = 0;
+    size_t candidateCount = 0;
+    size_t seedCount = 0;
     VisibilityView preparedView{};
     std::array<BufferOwner, BufferCount> buffers;
     std::array<rhi::BindGroupHandle, EntryNames.size()> groups{};
@@ -428,6 +441,7 @@ struct SceneMeshVisibilityFrame::Impl
     std::array<uint32_t, 2> batchGrid{};
     std::array<uint32_t, 2> instanceGrid{};
     bool hasStaticTiles = false;
+    mutable bool instanceInitialized = false;
     std::vector<BatchRecord> batchRecords;
     std::vector<TileRecord> tileRecords;
 };
@@ -447,8 +461,9 @@ bool SceneMeshVisibilityProgram::TryPublish()
     return ready;
 }
 
-SceneMeshVisibilityFrame::SceneMeshVisibilityFrame(std::shared_ptr<const SceneMeshVisibilityProgram> program)
-    : m_impl(std::make_unique<Impl>(std::move(program)))
+SceneMeshVisibilityFrame::SceneMeshVisibilityFrame(std::shared_ptr<const SceneMeshVisibilityProgram> program,
+                                                   std::shared_ptr<SceneMeshVisibilityCapacity> capacity)
+    : m_impl(std::make_unique<Impl>(std::move(program), std::move(capacity)))
 {
 }
 
@@ -459,10 +474,16 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
                                        uint32_t layerMask, uint32_t planeMask,
                                        const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds,
                                        const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision,
-                                       SceneVisibilityPoseOffsets poseOffsets)
+                                       SceneVisibilityPoseOffsets poseOffsets, uint64_t topologyRevision)
 {
     auto &frame = *m_impl;
     frame.uploadBytes = 0;
+    if (frame.viewCapacity && frame.capacityRevision != frame.viewCapacity->revision) {
+        // Another slot grew. Recreate bindings and upload the inputs when
+        // this slot is next safe to write, even for an unchanged publication.
+        frame.inputRevision = 0;
+        frame.topologyRevision = 0;
+    }
     // Each object belongs to one fenced frame slot. Immutable inputs already
     // uploaded to this slot survive until their revision changes; the camera
     // still changes independently and GPU classification runs every execution.
@@ -475,11 +496,39 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
             view.planes[index] = {plane.normal, plane.distance};
         }
         ApplyPoseOffsets(view, poseOffsets);
+        if (view.poseFirstModel != frame.preparedView.poseFirstModel ||
+            view.posePreviousFirstModel != frame.preparedView.posePreviousFirstModel ||
+            view.poseFirstBounds != frame.preparedView.poseFirstBounds) {
+            frame.instanceInitialized = false;
+        }
         frame.Write(View, &view, sizeof(view));
         frame.preparedView = view;
         return;
     }
+    if (topologyRevision != 0 && frame.topologyRevision == topologyRevision && !candidates.empty() &&
+        candidates.size() == frame.candidateCount && seeds.size() == frame.seedCount) {
+        auto view = frame.preparedView;
+        view.layerMask = layerMask;
+        view.planeMask = planeMask;
+        for (int index = 0; index < Frustum::PlaneIndex::Count; ++index) {
+            const auto &plane = frustum.GetPlane(static_cast<Frustum::PlaneIndex>(index));
+            view.planes[index] = {plane.normal, plane.distance};
+        }
+        ApplyPoseOffsets(view, poseOffsets);
+        frame.instanceInitialized = false;
+        if (!seeds.empty())
+            frame.Write(InstanceSeeds, seeds.data(), seeds.size() * sizeof(SceneMeshInstanceSeed));
+        frame.Write(View, &view, sizeof(view));
+        frame.Write(Candidates, candidates.data(), candidates.size() * sizeof(candidates.front()));
+        frame.preparedView = view;
+        frame.inputRevision = inputRevision;
+        return;
+    }
     frame.inputRevision = 0;
+    frame.topologyRevision = 0;
+    frame.candidateCount = 0;
+    frame.seedCount = 0;
+    frame.instanceInitialized = false;
     frame.batchGrid = {};
     frame.instanceGrid = {};
     frame.tileGrid = {};
@@ -573,13 +622,18 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
     frame.tileGrid = tileGrid;
     frame.batchGrid = batchGrid;
     frame.preparedView = view;
+    frame.candidateCount = candidates.size();
+    frame.seedCount = seeds.size();
     frame.inputRevision = inputRevision;
+    frame.topologyRevision = topologyRevision;
+    if (frame.viewCapacity)
+        frame.capacityRevision = frame.viewCapacity->revision;
 }
 
 bool SceneMeshVisibilityFrame::HasWork(SceneVisibilityStage stage) const noexcept
 {
     if (stage == SceneVisibilityStage::InitializeInstances)
-        return m_impl->instanceGrid[0] != 0;
+        return !m_impl->instanceInitialized && m_impl->instanceGrid[0] != 0;
     return (stage == SceneVisibilityStage::PrepareDraws ? m_impl->batchGrid : m_impl->tileGrid)[0] != 0;
 }
 
@@ -621,6 +675,8 @@ void SceneMeshVisibilityFrame::Record(SceneVisibilityStage stage, const rhi::Com
         encoder.BindPipeline(pipeline);
         encoder.BindGroup(pipeline, 0, frame.groups[index]);
         encoder.Dispatch(size[0], size[1], 1);
+        if (stage == SceneVisibilityStage::InitializeInstances)
+            frame.instanceInitialized = true;
     }
     if (stage == SceneVisibilityStage::Classify && !frame.poseBindings.empty()) {
         const auto pose = frame.program->m_impl->pipelines[PosePipeline]->publication->Handle();

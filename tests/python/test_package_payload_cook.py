@@ -112,6 +112,35 @@ def test_package_payload_keeps_guid_identity_in_sealed_content(tmp_path, suffix,
     assert source.read_bytes() == payload
 
 
+def test_package_directory_materializes_descendants_from_its_own_mount(tmp_path, monkeypatch):
+    from infernux.engine import platform_player_bootstrap
+
+    def make_catalog(root, paths):
+        artifacts = [{
+            "runtime_artifact_id": path, "runtime_path": path, "asset_guid": path,
+            "package": "Content.inxpkg", "dependencies": [],
+        } for path in paths]
+        records = [{
+            "guid": path, "primary_runtime_artifact_id": path, "runtime_artifact_ids": [path],
+        } for path in paths]
+        return PlayerRuntimeAssetCatalog.from_documents(str(root), {"artifacts": artifacts}, {"entries": records})
+
+    first, second = tmp_path / "Main", tmp_path / "Additional"
+    base_files = ["Packages/team/gear/module.pyc", "Packages/team/gear/presets/metal.json"]
+    extra_files = ["Packages/team/gearbox/module.pyc"]
+    base = make_catalog(first, base_files)
+    runtime = base.with_additional_content(make_catalog(second, extra_files), set(extra_files))
+    copied = []
+    monkeypatch.setattr(platform_player_bootstrap, "mounted_project_vfs", lambda path: object())
+    monkeypatch.setattr(platform_player_bootstrap, "_materialize_project_files", copied.extend)
+
+    for folder, root, members in (("gear", first, base_files), ("gearbox", second, extra_files)):
+        copied.clear()
+        path = runtime.resolve_package(f"Packages/team/{folder}", allow_directory=True)
+        assert Path(path) == root / "Packages/team" / folder
+        assert {Path(item) for item in copied} == {root / member for member in members}
+
+
 @pytest.mark.parametrize("source_root", ["Assets/Shaders", "Packages/team/content/runtime"])
 def test_relocated_player_compiles_nested_relative_shader_libraries(tmp_path, source_root):
     from infernux.lib import _Infernux as native

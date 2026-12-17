@@ -1,4 +1,5 @@
 #include "PythonNativeLifetime.h"
+#include <core/log/InxLog.h>
 
 namespace py = pybind11;
 
@@ -55,8 +56,12 @@ class PythonNativeObserver final : public NativeLifetimeObserver
         auto *instance = reinterpret_cast<py::detail::instance *>(value);
         auto entry = instance->get_value_and_holder(m_type);
         if (entry.instance_registered()) {
-            if (!py::detail::deregister_instance(instance, entry.value_ptr(), entry.type))
+            if (!py::detail::deregister_instance(instance, entry.value_ptr(), entry.type)) {
+                INXLOG_ERROR("PythonNativeLifetime: deregister_instance failed for type ",
+                             entry.type ? entry.type->cpptype->name() : "<null>");
+                INXLOG_FLUSH_FILE();
                 std::terminate(); // Broken binding ownership, never continue with an aliased cache entry.
+            }
             entry.set_instance_registered(false);
         }
         auto &holder = entry.holder<py::smart_holder>();

@@ -363,6 +363,7 @@ def test_play_command_reveals_game_view_through_window_manager_only():
         def __init__(self):
             self.is_playing = False
             self.is_edit_mode = True
+            self.is_entering = False
             self.calls = []
 
         def enter_play_mode(self):
@@ -390,17 +391,24 @@ def test_play_command_reveals_game_view_through_window_manager_only():
     bootstrap.interaction_core = EditorInteractionCore()
     bootstrap.engine = SimpleNamespace(_play_mode_manager=play_mode)
 
+    scene_files = SimpleNamespace(is_loading=True)
     BootstrapWiringMixin._register_core_editor_commands(
         bootstrap,
         windows,
-        SimpleNamespace(new_scene=lambda: None),
+        scene_files,
     )
 
     registry = bootstrap.interaction_core.commands
+    assert not registry.can_execute("play.toggle")
+    registry.execute("play.toggle")
+    assert play_mode.calls == []
+    assert not window_calls
+    scene_files.is_loading = False
     assert registry.execute("play.toggle").accepted
     assert play_mode.calls == ["enter"]
     assert window_calls == [("game_view", "play_mode_enter")]
 
+    scene_files.is_loading = True
     assert registry.execute("play.toggle").accepted
     assert play_mode.calls == ["enter", "exit"]
     assert window_calls == [("game_view", "play_mode_enter")]

@@ -936,6 +936,42 @@ def test_destroyed_element_packets_do_not_survive_membership_change(ui):
 
 
 @pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
+    from infernux.ui import UIButton
+    from infernux.ui import ui_render_dispatch as dispatch
+    from infernux.ui.ui_render_revision import mark_runtime_ui_dirty
+
+    button = ui.add(UIButton)
+    world = int(ui.scene._runtime_world_id)
+    calls = []
+
+    def draw(element, renderer, **kwargs):
+        calls.append(element)
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, str(len(calls)))
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    original = dispatch.get_ui_renderer("UIButton", "runtime")
+    try:
+        dispatch.register_ui_renderer("UIButton", "runtime", draw, retain_commands=True)
+        first = submit(1)
+        assert submit(2) == first
+        assert calls == [button]
+        mark_runtime_ui_dirty(button)
+        assert submit(3) != first
+        assert calls == [button, button]
+        dispatch.register_ui_renderer("UIButton", "runtime", draw)
+        submit(4)
+        submit(5)
+        assert calls == [button] * 4
+    finally:
+        dispatch.register_ui_renderer("UIButton", "runtime", original)
+
+
 def test_canvas_membership_preserves_peer_packets_pose_and_custom_retry(ui):
     from infernux.lib import Vector3
     from infernux.ui import UICanvas, UIButton
@@ -1552,3 +1588,149 @@ def test_custom_renderer_preserves_order_between_retained_packets(ui, monkeypatc
     commands = ui.matches_fresh()
     assert [args[5] for name, args, _ in commands if name == "add_text"] == ["before", "middle", "after"]
     dispatch._RESOLVED_RENDERERS.clear()
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_bridge_node_and_non_raycast_parent_moves_update_retained_packets_and_raycast(ui):
+    from infernux.lib import Vector3
+    from infernux.ui import UIButton, UIFrame, UIText
+
+    bridge = ui.scene.create_game_object("Bridge Group")
+    bridge.set_parent(ui.root)
+    btn = ui.add(UIButton, parent=bridge)
+    btn.width, btn.height = 120.0, 40.0
+    btn.set_rect(40.0, 50.0, 120.0, 40.0, 1920.0, 1080.0)
+    sibling = ui.add(UIText, parent=bridge)
+    sibling.text = "Bridge Sibling"
+    sibling.set_rect(40.0, 110.0, 200.0, 32.0, 1920.0, 1080.0)
+
+    panel = ui.add(UIFrame)
+    panel.raycast_target = False
+    panel.set_rect(300.0, 200.0, 240.0, 120.0, 1920.0, 1080.0)
+    panel_btn = ui.add(UIButton, parent=panel.game_object)
+    panel_btn.set_rect(320.0, 220.0, 100.0, 40.0, 1920.0, 1080.0)
+
+    rebuilt, _ = ui.frame()
+    assert rebuilt
+    assert ui.canvas.raycast(60.0, 60.0, layout_width=1920.0, layout_height=1080.0) is btn
+    assert ui.canvas.raycast(340.0, 235.0, layout_width=1920.0, layout_height=1080.0) is panel_btn
+
+    # Moving an ordinary bridge GameObject (no UI component) must invalidate all
+    # descendant packets together and move raycast hitboxes in lockstep.
+    bridge.transform.local_position = Vector3(
+        bridge.transform.local_position.x + 200.0,
+        bridge.transform.local_position.y - 80.0,
+        0.0,
+    )
+    ui.matches_fresh()
+    assert ui.canvas.raycast(60.0, 60.0, layout_width=1920.0, layout_height=1080.0) is None
+    assert ui.canvas.raycast(260.0, 140.0, layout_width=1920.0, layout_height=1080.0) is btn
+    # Materializing native RectLayout on one sibling must not shift it away from unbound siblings.
+    _ = btn.rect_transform
+    assert btn.get_rect(1920.0, 1080.0) == pytest.approx((240.0, 130.0, 120.0, 40.0))
+    assert sibling.get_rect(1920.0, 1080.0) == pytest.approx((240.0, 190.0, 200.0, 32.0))
+
+    # Moving a non-raycast_target UIFrame container must also update child hitboxes.
+    panel.game_object.transform.local_position = Vector3(
+        panel.game_object.transform.local_position.x + 150.0,
+        panel.game_object.transform.local_position.y,
+        0.0,
+    )
+    ui.matches_fresh()
+    assert ui.canvas.raycast(340.0, 235.0, layout_width=1920.0, layout_height=1080.0) is None
+    assert ui.canvas.raycast(490.0, 235.0, layout_width=1920.0, layout_height=1080.0) is panel_btn
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_parent_min_size_constraint_reflows_fast_rect_chain_children(ui):
+    from infernux.ui import ScreenAlignH, UIFrame, UIText
+
+    parent = ui.add(UIFrame)
+    parent.width, parent.height = 160.0, 80.0
+    parent.set_rect(100.0, 100.0, 160.0, 80.0, 1920.0, 1080.0)
+    child = ui.add(UIText, parent=parent.game_object)
+    child.align_h = ScreenAlignH.Right
+    child.width, child.height = 60.0, 24.0
+    child.set_rect(200.0, 110.0, 60.0, 24.0, 1920.0, 1080.0)
+    # Materialize native RectLayout chain so _fast_rect_chain_unchanged is active.
+    _ = parent.rect_transform, child.rect_transform
+
+    ui.frame()
+    assert ui.frame() == (False, [])
+    parent.min_width = 460.0
+    commands = ui.matches_fresh()
+    text_cmd = next(args for name, args, _ in commands if name == "add_text")
+    assert text_cmd[1] == pytest.approx(350.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_sealed_presentation_retry_defers_transform_invalidation_to_next_capture(ui):
+    from infernux.lib import Vector3
+
+    bridge = ui.scene.create_game_object("Retry Bridge")
+    bridge.set_parent(ui.root)
+    label = ui.add(parent=bridge)
+    label.text = "Deferred move"
+    label.set_rect(50.0, 60.0, 120.0, 30.0, 1920.0, 1080.0)
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(
+            force=True,
+            world_id=world,
+            target_size=(1920, 1080),
+            capture_key=(world, 1, frame, 0, 10),
+        )
+        return tuple(ui.renderer.commands)
+
+    first = submit(1)
+    # Move parent bridge before retrying sealed frame 1: frame 1 must stay sealed,
+    # while frame 2 must observe the buffered invalidation and re-capture at +300px.
+    bridge.transform.local_position = Vector3(
+        bridge.transform.local_position.x + 300.0,
+        bridge.transform.local_position.y,
+        0.0,
+    )
+    assert submit(1) == first
+    second = submit(2)
+    assert second != first
+    first_x = next(args[1] for name, args, _ in first if name == "add_text")
+    second_x = next(args[1] for name, args, _ in second if name == "add_text")
+    assert second_x - first_x == pytest.approx(300.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_incomplete_glyph_packet_and_zero_measure_retry_until_atlas_ready(ui, monkeypatch):
+    from infernux.ui import TextResizeMode, UIText
+
+    label = ui.add(UIText)
+    label.text = "大.远.征"
+    label.font_size = 176.0
+    label.resize_mode = TextResizeMode.AutoWidth
+
+    ready = [False]
+    real_measure = ui.renderer.measure_text
+
+    def staged_measure(text, size, *rest):
+        if not ready[0]:
+            return 0.0, 0.0
+        return real_measure(text, size, *rest)
+
+    monkeypatch.setattr(ui.renderer, "measure_text", staged_measure)
+    ui.renderer._packet_glyphs_incomplete = True
+
+    rebuilt1, _ = ui.frame()
+    assert rebuilt1
+    # Must not lock _text_layout_key to 1x1 while glyphs are unavailable.
+    assert getattr(label, "_text_layout_key", None) is None
+    assert ui.submission._command_packets.has_pending_glyphs
+
+    ready[0] = True
+    ui.renderer._packet_glyphs_incomplete = False
+    rebuilt2, commands2 = ui.frame()
+    assert rebuilt2
+    assert not ui.submission._command_packets.has_pending_glyphs
+    assert label.get_resolved_size()[0] > 400.0
+    text_cmd = next(args for name, args, _ in commands2 if name == "add_text")
+    assert text_cmd[3] - text_cmd[1] > 400.0

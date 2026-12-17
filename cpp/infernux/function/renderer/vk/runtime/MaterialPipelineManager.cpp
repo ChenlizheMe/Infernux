@@ -323,7 +323,7 @@ MaterialPipelineManager::GetDefaultPassPipelineDescriptorFor(VkSampleCountFlagBi
         pipeline.samples = rhi::SampleCount::One;
         break;
     case ShaderCompileTarget::RaySurface:
-        pipeline.colorFormats = {rhi::PixelFormat::RGBA32UInt};
+        pipeline.colorFormats = {rhi::PixelFormat::RGBA32UInt, rhi::PixelFormat::RG16SFloat};
         pipeline.depthFormat = rhi::PixelFormat::D32SFloat;
         pipeline.samples = rhi::SampleCount::One;
         break;
@@ -365,25 +365,37 @@ bool MaterialPipelineManager::IsMaterialDescriptorSetCompatible(const ShaderProg
         return true;
     };
 
-    if (!hasSameUniformLayout(forward.GetMaterialUBOLayout(), pass.GetMaterialUBOLayout()) ||
-        !hasSameUniformLayout(forward.GetVertexMaterialUBOLayout(), pass.GetVertexMaterialUBOLayout()) ||
-        forward.UsesBindlessTextureABI() != pass.UsesBindlessTextureABI() ||
-        !hasSameUniformLayout(forward.GetBindlessTextureIndexLayout(), pass.GetBindlessTextureIndexLayout()))
+    if ((pass.GetMaterialUBOLayout() &&
+         !hasSameUniformLayout(forward.GetMaterialUBOLayout(), pass.GetMaterialUBOLayout())) ||
+        (pass.GetVertexMaterialUBOLayout() &&
+         !hasSameUniformLayout(forward.GetVertexMaterialUBOLayout(), pass.GetVertexMaterialUBOLayout())) ||
+        (pass.UsesBindlessTextureABI() && !forward.UsesBindlessTextureABI()) ||
+        (pass.GetBindlessTextureIndexLayout() &&
+         !hasSameUniformLayout(forward.GetBindlessTextureIndexLayout(), pass.GetBindlessTextureIndexLayout())))
         return false;
 
-    // Bindings are linked in (set, binding) order. Compare the material prefix
-    // directly so resolving a pass does not allocate temporary descriptor lists.
+    // Bindings are linked in (set, binding) order. A borrowed Forward set-0
+    // descriptor set is ABI-compatible whenever every set-0 binding consumed by
+    // the pass exists in Forward with matching type, count, read-only contract,
+    // and superset stage visibility.
     const auto &forwardBindings = forward.GetDescriptorBindings();
     const auto &passBindings = pass.GetDescriptorBindings();
     const auto materialEnd = [](const auto &bindings) {
         return std::find_if(bindings.begin(), bindings.end(), [](const auto &binding) { return binding.set != 0; });
     };
-    return std::equal(forwardBindings.begin(), materialEnd(forwardBindings), passBindings.begin(),
-                      materialEnd(passBindings), [](const auto &lhs, const auto &rhs) {
-                          return lhs.binding == rhs.binding && lhs.type == rhs.type &&
-                                 lhs.descriptorCount == rhs.descriptorCount && lhs.stageFlags == rhs.stageFlags &&
-                                 lhs.name == rhs.name && lhs.readOnly == rhs.readOnly;
-                      });
+    auto fwdIt = forwardBindings.begin();
+    const auto fwdEnd = materialEnd(forwardBindings);
+    const auto passEnd = materialEnd(passBindings);
+    for (auto passIt = passBindings.begin(); passIt != passEnd; ++passIt) {
+        while (fwdIt != fwdEnd && fwdIt->binding < passIt->binding)
+            ++fwdIt;
+        if (fwdIt == fwdEnd || fwdIt->binding != passIt->binding || fwdIt->type != passIt->type ||
+            fwdIt->descriptorCount != passIt->descriptorCount ||
+            (passIt->stageFlags & ~fwdIt->stageFlags) != 0 ||
+            fwdIt->name != passIt->name || (fwdIt->readOnly && !passIt->readOnly))
+            return false;
+    }
+    return true;
 }
 
 size_t MaterialPipelineManager::FoldPassPipelineHash(size_t baseHash, const MaterialPassPipelineDescriptor &pipeline,
@@ -611,13 +623,23 @@ bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &materi
     if (m_failedScenePipelines.count(hash))
         return true;
     if (m_preparedScenePipelines.find(hash) == m_preparedScenePipelines.end()) {
-        const auto description = DescribeMaterialPipeline(*program, material.GetRenderState(), pass);
+        const auto &renderState = material.GetRenderState();
+        const auto resolvedState = ResolveMaterialPassState(renderState, pass);
+        const bool useEarlyZFragment = (!renderState.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+                                       resolvedState.depthTestEnable && !resolvedState.stencilTestEnable &&
+                                       pass.target != ShaderCompileTarget::Shadow;
+        const auto description = DescribeMaterialPipeline(*program, renderState, pass);
+        const auto fragmentModule =
+            (pass.target == ShaderCompileTarget::Depth && pass.colorFormats.empty() && !renderState.alphaClipEnabled)
+                ? decltype(program->GetFragmentModule()){}
+                : program->GetFragmentModule();
+        auto earlyZSpirv = useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
         auto entry = m_preparedScenePipelines.try_emplace(hash).first;
         m_preparedScenePipelinePrograms[hash] = program;
         try {
             entry->second = m_rhiDevice->PrepareNativeGraphicsPipeline(
-                description, program->GetVertexModule(), program->GetFragmentModule(), program->GetPipelineLayout(),
-                program);
+                description, program->GetVertexModule(), fragmentModule, program->GetPipelineLayout(),
+                program, std::move(earlyZSpirv));
         } catch (...) {
             m_preparedScenePipelines.erase(entry);
             m_preparedScenePipelinePrograms.erase(hash);
@@ -736,11 +758,22 @@ VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgra
         return VK_NULL_HANDLE;
     }
 
+    const auto resolvedState = ResolveMaterialPassState(renderState, pipelineDesc);
+    const bool useEarlyZFragment = (!renderState.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+                                   resolvedState.depthTestEnable && !resolvedState.stencilTestEnable &&
+                                   pipelineDesc.target != ShaderCompileTarget::Shadow;
     const auto description = DescribeMaterialPipeline(*program, renderState, pipelineDesc);
+    const auto fragmentModule =
+        (pipelineDesc.target == ShaderCompileTarget::Depth && pipelineDesc.colorFormats.empty() &&
+         !renderState.alphaClipEnabled)
+            ? decltype(program->GetFragmentModule()){}
+            : program->GetFragmentModule();
+    const auto earlyZSpirv = useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     if (!m_rhiDevice->CreateNativeGraphicsPipeline(description, program->GetVertexModule(),
-                                                   program->GetFragmentModule(), program->GetPipelineLayout(), pipeline)) {
+                                                   fragmentModule, program->GetPipelineLayout(), pipeline,
+                                                   earlyZSpirv.empty() ? nullptr : &earlyZSpirv)) {
         INXLOG_ERROR("Failed to create graphics pipeline with shader program");
         return VK_NULL_HANDLE;
     }

@@ -219,6 +219,7 @@ bool ParticleGpuRuntime::AdoptCompatibleRevision(ParticleGpuRuntime &replacement
     std::swap(m_collisionSceneBuffers, replacement.m_collisionSceneBuffers);
     std::swap(m_reflectedStages, replacement.m_reflectedStages);
     std::swap(m_supportsFusedUpdateRendering, replacement.m_supportsFusedUpdateRendering);
+    std::swap(m_exportReadsOnlySpawnDomain, replacement.m_exportReadsOnlySpawnDomain);
     std::swap(m_continuation, replacement.m_continuation);
     std::swap(m_contacts, replacement.m_contacts);
     // Metadata belongs to the exchanged interfaces, while transforms may have
@@ -254,6 +255,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     m_eventTypeCount = desc.eventTypeCount;
     m_collisionEnabled = desc.collisionEnabled;
     m_supportsFusedUpdateRendering = fusedUpdateRendering;
+    m_exportReadsOnlySpawnDomain = desc.exportReadsOnlySpawnDomain;
     if (residentState) {
         if (residentState->device != &device) {
             Destroy();
@@ -668,6 +670,7 @@ void ParticleGpuRuntime::Destroy() noexcept
     m_eventTypeCount = 0;
     m_collisionEnabled = false;
     m_supportsFusedUpdateRendering = false;
+    m_exportReadsOnlySpawnDomain = false;
     m_contactPrepareRecordCalls = 0;
     m_contactSolveRecordCalls = 0;
     m_contactDispatchRecordCalls = 0;
@@ -1158,8 +1161,7 @@ void ParticleGpuRuntime::RecordContactPrepare(const rhi::ComputeCommandEncoder &
     GpuParticlePushConstants constants;
     constants.capacity = m_capacity;
     const auto telemetry = ContactTelemetry();
-    constants.invocationCount =
-        (std::max)({m_capacity, telemetry.contactHashCapacity, telemetry.continuationJoinCapacity});
+    constants.invocationCount = resetAll ? (std::max)(m_capacity, telemetry.continuationJoinCapacity) : m_capacity;
     constants.simulationStep = simulationStep;
     constants.diagnosticFlags = resetAll ? 4u : 0u;
     Record(encoder, GpuKernelStage::ContactPrepare, constants, constants.invocationCount, graphSpawnGroup);
@@ -1200,12 +1202,13 @@ void ParticleGpuRuntime::RecordContactDispatch(const rhi::ComputeCommandEncoder 
 
 bool ParticleGpuRuntime::RecordRenderReset(const rhi::ComputeCommandEncoder &encoder,
                                            rhi::BindGroupHandle graphSpawnGroup, bool resetCollisionDiagnostics,
-                                           bool prepareAliveWrite) const
+                                           bool prepareAliveWrite, bool resetRenderExport) const
 {
     GpuParticlePushConstants constants;
     constants.capacity = m_capacity;
     constants.invocationCount = 1;
-    constants.diagnosticFlags = (resetCollisionDiagnostics ? 2u : 0u) | (prepareAliveWrite ? 8u : 0u);
+    constants.diagnosticFlags =
+        (resetCollisionDiagnostics ? 2u : 0u) | (prepareAliveWrite ? 8u : 0u) | (!resetRenderExport ? 16u : 0u);
     constants.aliveReadSlot = AliveReadSlot();
     constants.aliveWriteSlot = AliveWriteSlot();
     constants.useAliveList = IsAliveListReady() ? 1u : 0u;
@@ -1228,15 +1231,20 @@ bool ParticleGpuRuntime::RecordRendering(const rhi::ComputeCommandEncoder &encod
                   static_cast<uint64_t>(constants.aliveReadSlot) * 4u * sizeof(uint32_t));
 }
 
-bool ParticleGpuRuntime::RefreshCollisionGeometry(rhi::BufferHandle geometry, rhi::BindGroupHandle &retired)
+bool ParticleGpuRuntime::RefreshCollisionBuffers(rhi::BufferHandle colliders, rhi::BufferHandle gridReferences,
+                                                 rhi::BufferHandle geometry, rhi::BindGroupHandle &retired)
 {
     retired = {};
-    if (!m_collisionEnabled || m_collisionSceneBuffers[4] == geometry)
+    if (!m_collisionEnabled)
         return true;
-    if (!geometry.IsValid())
+    if (!colliders.IsValid() || !gridReferences.IsValid() || !geometry.IsValid())
         return false;
     auto buffers = m_collisionSceneBuffers;
+    buffers[1] = colliders;
+    buffers[3] = gridReferences;
     buffers[4] = geometry;
+    if (buffers == m_collisionSceneBuffers)
+        return true;
     rhi::BindGroupDesc descriptor;
     descriptor.layout = m_collisionSceneLayout;
     for (uint32_t binding = 0; binding < buffers.size(); ++binding)

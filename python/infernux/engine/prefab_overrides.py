@@ -533,7 +533,8 @@ def _prepare_prefab_instance_restore(documents, asset_database=None):
                 if bound is None or bound.stable_id != locator.stable_id:
                     if files is None:
                         raise RuntimeError("Prefab instance editor document owner is unavailable")
-                    scene = files.restore_loaded_scene_locator(locator)
+                    owner = DocumentRegistry.instance().resolve_locator(locator)
+                    scene = files.scene_for_document(owner.document_id) if owner is not None else None
             if scene is None:
                 raise RuntimeError(f"Prefab instance world {world_id} is unavailable")
             obj = scene.find_by_id(int(object_id))

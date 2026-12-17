@@ -282,7 +282,7 @@ class BootstrapSelectionMixin:
         opener = self.interaction_core.document_open
         opener.register(
             DocumentKind.SCENE,
-            lambda locator: self.scene_file_manager.restore_document_locator(locator),
+            self.scene_file_manager.open_document_locator,
             replace=True,
         )
         opener.register(
@@ -1053,7 +1053,10 @@ class BootstrapSelectionMixin:
         SelectionService.instance().apply_snapshot(
             snapshot,
             reason="project_select",
-            record_history=True,
+            # Selecting a Scene is also the first click of opening it. Keep
+            # the asset/Inspector projection without adding a navigation
+            # operation that would discard unrelated Redo before the open.
+            record_history=not (len(targets) == 1 and str(primary_path).casefold().endswith(".scene")),
         )
 
     def _on_scene_view_picked(self, object_id: int, ctrl: bool = False):

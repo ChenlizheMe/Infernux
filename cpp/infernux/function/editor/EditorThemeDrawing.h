@@ -10,6 +10,53 @@
 namespace infernux::theme_drawing
 {
 
+inline void ActivityProgress(float fraction, float height, float dpi, const char *overlay)
+{
+    const double time = ImGui::GetTime();
+    const bool indeterminate = fraction < 0.0f;
+    const float progress = indeterminate ? -1.0f - static_cast<float>(std::fmod(time * 0.8, 1.0))
+                                         : std::clamp(fraction, 0.0f, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, EditorThemeRegistry::Color("ROLE_ACCENT"));
+    ImGui::ProgressBar(progress, ImVec2(-1.0f, height * dpi), overlay);
+    ImGui::PopStyleColor();
+
+    const ImVec2 lo = ImGui::GetItemRectMin();
+    const ImVec2 hi = ImGui::GetItemRectMax();
+    const float width = hi.x - lo.x;
+    const float start = indeterminate ? std::fmod(-progress, 1.0f) * 1.2f - 0.2f : 0.0f;
+    const float end = indeterminate ? start + 0.2f : progress;
+    const float border = ImGui::GetStyle().FrameBorderSize;
+    const float innerWidth = width - 2.0f * border;
+    const float left = lo.x + border + innerWidth * std::clamp(start, 0.0f, 1.0f);
+    const float right = lo.x + border + innerWidth * std::clamp(end, 0.0f, 1.0f);
+    if (right - left <= 0.5f || !ImGui::IsItemVisible())
+        return;
+    ImVec4 stripe = EditorThemeRegistry::Color("ROLE_TEXT");
+    stripe.w = 0.12f;
+    auto *draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(ImVec2(left, lo.y + border), ImVec2(right, hi.y - border), true);
+    const float phase = static_cast<float>(std::fmod(time * 25.0, 16.0)) * dpi;
+    const float span = hi.y - lo.y;
+    const ImU32 color = ImGui::GetColorU32(stripe);
+    for (float x = left - span - 16.0f * dpi + phase; x < right; x += 16.0f * dpi)
+        draw->AddLine(ImVec2(x, hi.y), ImVec2(x + span, lo.y), color, 4.0f * dpi);
+    draw->PopClipRect();
+}
+
+inline void ActivityStatus(const char *status, float dpi)
+{
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float rowHeight = std::max(ImGui::GetFontSize(), 16.0f * dpi);
+    ImGui::Dummy(ImVec2(14.0f * dpi, rowHeight));
+    ImVec4 accent = EditorThemeRegistry::Color("ROLE_ACCENT");
+    const float pulse = std::sin(static_cast<float>(ImGui::GetTime() * 3.0));
+    accent.w = 0.45f + 0.55f * pulse * pulse;
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(origin.x + 4.0f * dpi, origin.y + rowHeight * 0.5f),
+                                                3.0f * dpi, ImGui::GetColorU32(accent));
+    ImGui::SameLine(0.0f, 4.0f * dpi);
+    ImGui::TextWrapped("%s", status);
+}
+
 struct FrameStyle
 {
     ImVec4 top, bottom, frame, inner, highlight, glow;

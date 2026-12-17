@@ -241,6 +241,8 @@ uint64_t FrameWorkOwner::BeginOpportunity()
         resource.admitted = 0;
         resource.frameCalibrations = 0;
     }
+    for (auto &sources : m_calibrationSources)
+        sources.clear();
     m_gpuAvailability = FrameGpuAvailability::Ready;
     return m_opportunity;
 }
@@ -280,6 +282,10 @@ bool FrameWorkOwner::CanAdmitResource(FrameWorkResource resource, uint64_t predi
     const auto remaining = ResourceRemaining(resource);
     if (m_serviceKind == ServiceKind::SynchronousRequired)
         return IsAccepting() && remaining && (!prediction || prediction <= remaining || indivisible);
+    const auto source = m_callbackSources.empty() ? 0 : m_callbackSources.back();
+    const auto &calibrated = m_calibrationSources[static_cast<size_t>(resource)];
+    const bool freshCalibration =
+        prediction || std::find(calibrated.begin(), calibrated.end(), source) == calibrated.end();
     // A required indivisible operation can use the remaining allowance even
     // after a small independent grant. Account for the overrun so that it
     // cannot leave room for another grant on this resource.
@@ -287,7 +293,7 @@ bool FrameWorkOwner::CanAdmitResource(FrameWorkResource resource, uint64_t predi
            (m_serviceKind == ServiceKind::Interactive ||
             (prediction ? (remaining && prediction <= remaining) ||
                               (indivisible && (state.admitted == 0 || IsRequiredService()))
-                        : remaining && state.frameCalibrations == 0));
+                        : remaining && freshCalibration));
 }
 
 uint64_t FrameWorkOwner::AdmitResource(FrameWorkResource resource, uint64_t prediction, bool indivisible)
@@ -307,6 +313,15 @@ uint64_t FrameWorkOwner::RecordAcceptedResource(FrameWorkResource resource, uint
     state.admitted += grant;
     state.calibrations += prediction == 0;
     state.frameCalibrations += prediction == 0;
+    if (!prediction) {
+        // A calibration reserves all remaining credit until its actual receipt
+        // returns unused work. A different source may then use that credit;
+        // the same source cannot retry unknown zero-cost work in this Host.
+        const auto source = m_callbackSources.empty() ? 0 : m_callbackSources.back();
+        auto &calibrated = m_calibrationSources[static_cast<size_t>(resource)];
+        if (std::find(calibrated.begin(), calibrated.end(), source) == calibrated.end())
+            calibrated.push_back(source);
+    }
     if (m_serviceKind == ServiceKind::SynchronousRequired)
         m_quantumAdmissions |= 1u << static_cast<uint8_t>(resource);
     return grant;

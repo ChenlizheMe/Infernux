@@ -365,7 +365,8 @@ int main()
     const auto page = top.Take();
     CheckVisibilityHistory(page);
     CheckVisibilityReceivers(meshPage.placements[0]);
-    assert(page.nodes.size() == 1u && page.instances.size() == 2u);
+    assert(page.nodes.size() == 3u && page.instances.size() == 2u);
+    assert((page.nodes[1].second & ~kBvhLeafBit) == 1u && (page.nodes[2].second & ~kBvhLeafBit) == 1u);
     assert(page.instances[0].root == page.instances[1].root);
     assert(page.instances[1].worldToObjectX[0] == -0.5f && page.instances[1].worldToObjectX[3] == 2.0f);
     assert(page.instances[1].worldToObjectY[1] == 0.25f && page.instances[1].worldToObjectY[3] == -2.0f);
@@ -375,6 +376,54 @@ int main()
     assert((page.instances[1].objectToWorldX == std::array<float, 4>{-2.0f, 0.0f, 0.0f, 4.0f}));
     assert((page.instances[1].objectToWorldY == std::array<float, 4>{0.0f, 4.0f, 0.0f, 8.0f}));
     assert((page.instances[1].objectToWorldZ == std::array<float, 4>{0.0f, 0.0f, 1.0f, 12.0f}));
+
+    {
+        // Multi-sub-AABB placement bounds keep rotated sparse/L-shaped meshes tighter than 1-box AABB rotation.
+        std::vector<Vertex> lVerts;
+        std::vector<uint32_t> lIdx;
+        for (int arm = 0; arm < 2; ++arm) {
+            for (int seg = 0; seg < 12; ++seg) {
+                const uint32_t base = uint32_t(lVerts.size());
+                const float t0 = float(seg) / 12.0f;
+                const float t1 = float(seg + 1) / 12.0f;
+                Vertex a{}, b{}, d{};
+                if (arm == 0) {
+                    a.pos = {t0, 0.0f, 0.0f};
+                    b.pos = {t1, 0.0f, 0.0f};
+                    d.pos = {t1, 0.05f, 0.05f};
+                } else {
+                    a.pos = {0.0f, t0, 0.0f};
+                    b.pos = {0.05f, t1, 0.0f};
+                    d.pos = {0.0f, t1, 0.05f};
+                }
+                lVerts.insert(lVerts.end(), {a, b, d});
+                lIdx.insert(lIdx.end(), {base, base + 1u, base + 2u});
+            }
+        }
+        const auto lMesh = BuildRayMesh(lVerts, lIdx, 0, uint32_t(lIdx.size()), 0);
+        const std::vector<RayMesh> lMeshes{lMesh};
+        RayMeshPageBuild lPack(lMeshes);
+        while (!lPack.Advance(UINT32_MAX)) {
+        }
+        const auto lMeshPage = lPack.Take();
+        assert(lMeshPage.placements[0].subBoundsCount >= 2u);
+        const float c = 0.70710678f;
+        glm::mat4 rot45(1.0f);
+        rot45[0] = {c, c, 0.0f, 0.0f};
+        rot45[1] = {-c, c, 0.0f, 0.0f};
+        const std::vector<RayMeshInstance> lInstances{{lMeshPage.placements[0], rot45, 9u, 1u}};
+        RayInstancePageBuild lTop(lInstances);
+        while (!lTop.Advance(UINT32_MAX)) {
+        }
+        const auto lPage = lTop.Take();
+        assert(lPage.nodes.size() == 1u);
+        for (const auto &v : lVerts) {
+            const glm::vec3 wp = glm::vec3(rot45 * glm::vec4(v.pos, 1.0f));
+            assert(lPage.nodes[0].minimum[0] <= wp.x + 1e-5f && lPage.nodes[0].maximum[0] >= wp.x - 1e-5f);
+            assert(lPage.nodes[0].minimum[1] <= wp.y + 1e-5f && lPage.nodes[0].maximum[1] >= wp.y - 1e-5f);
+        }
+        assert(lPage.nodes[0].maximum[1] < 0.9f); // 1-box rotated AABB would bloat to sqrt(2) ~= 1.414
+    }
 
     const RayPageUpload meshUpload(meshPage);
     const std::vector<RayGeometryWord> shadowStamps{{0u, 17u, 0u, 0u}};
@@ -386,12 +435,12 @@ int main()
     assert(header(meshUpload)[0] == 2u);
     assert(header(meshUpload)[3] + 4 * meshPage.attributes.size() == meshHeaders[1][0]);
     assert(meshHeaders[1][1] + 3u * meshPage.wideTriangles.size() == meshUpload.bytes / sizeof(RayGeometryWord));
-    assert((header(instanceUpload) == RayGeometryWord{0u, 3u, 5u, 1u}));
+    assert((header(instanceUpload) == RayGeometryWord{0u, 3u, 9u, 1u}));
     const auto *instanceHeaders = static_cast<const RayGeometryWord *>(instanceUpload.Section(0).data);
-    assert((instanceHeaders[1] == RayGeometryWord{5u + 2u * kRayInstanceWords, 17u, 0u, 0u}));
-    assert((instanceHeaders[2] == RayGeometryWord{6u + 2u * kRayInstanceWords, 6u + 2u * kRayInstanceWords, 0u, 0u}));
+    assert((instanceHeaders[1] == RayGeometryWord{9u + 2u * kRayInstanceWords, 17u, 0u, 0u}));
+    assert((instanceHeaders[2] == RayGeometryWord{10u + 2u * kRayInstanceWords, 10u + 2u * kRayInstanceWords, 0u, 0u}));
     assert(instanceUpload.Section(3).data == shadowStamps.data());
-    assert(instanceUpload.bytes == 64u + sizeof(BvhNode) + 2 * sizeof(RayInstance));
+    assert(instanceUpload.bytes == 64u + 3u * sizeof(BvhNode) + 2u * sizeof(RayInstance));
 
     auto emissive = page;
     const std::vector<RayEmissiveSource> sources{{2u, 0u, 2u, 4.0f}, {1u, 0u, 2u, 1.0f}};

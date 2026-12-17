@@ -7,6 +7,7 @@
 #include <function/renderer/vk/VkPipelinePreparation.h>
 #include "shader/ShaderProgram.h"
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -40,7 +41,10 @@ struct MaterialRenderData
     VkShaderModule vertModule = VK_NULL_HANDLE;
     VkShaderModule fragModule = VK_NULL_HANDLE;
     ShaderProgramPublication shaderProgram;
-    ShaderProgramPublication shadowShaderProgram;
+    std::array<ShaderProgramPublication, 4> shadowShaderPrograms;
+    // A new committed Forward artifact/layout always owns new render data.
+    // Most materials use only a few of the possible pass/vertex combinations.
+    std::vector<std::pair<uint32_t, ShaderProgramPublication>> meshPassPrograms;
     // Same complete compiled artifact as this committed Forward pipeline and
     // descriptor generation. Optional passes never rediscover it by stages.
     std::shared_ptr<const ShaderProgramArtifact> shaderArtifact;
@@ -224,6 +228,10 @@ class MaterialPipelineManager
      * @brief Get the material descriptor manager
      */
     MaterialDescriptorManager &GetDescriptorManager()
+    {
+        return m_descriptorManager;
+    }
+    const MaterialDescriptorManager &GetDescriptorManager() const
     {
         return m_descriptorManager;
     }

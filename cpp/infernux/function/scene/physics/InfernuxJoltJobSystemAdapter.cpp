@@ -44,7 +44,11 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
 
     void Run()
     {
-        Execute();
+        try {
+            Execute();
+        } catch (...) {
+            m_owner->RecordCaughtException(std::current_exception());
+        }
     }
 
     void AddWrapperRef() noexcept
@@ -208,13 +212,22 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
             }
 
             if (!helped && m_pending.load(std::memory_order_acquire) != 0) {
+                for (int spin = 0; spin < 24 && m_pending.load(std::memory_order_acquire) != 0; ++spin) {
+                    if (group && m_owner->m_jobSystem->RunPendingJobs(*group, 1)) {
+                        helped = true;
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+            if (!helped && m_pending.load(std::memory_order_acquire) != 0) {
                 m_waiters.fetch_add(1, std::memory_order_acq_rel);
-                m_owner->m_barrierWaiters.fetch_add(1, std::memory_order_acq_rel);
+                m_owner->m_barrierWaiters.fetch_add(1, std::memory_order_seq_cst);
                 if (m_pending.load(std::memory_order_acquire) != 0 &&
-                    m_owner->m_progress.load(std::memory_order_acquire) == generation &&
+                    m_owner->m_progress.load(std::memory_order_seq_cst) == generation &&
                     (!group || !m_owner->m_jobSystem->RunPendingJobs(*group, 1))) {
                     std::unique_lock<std::mutex> waitLock(m_waitMutex);
-                    m_waitCv.wait_for(waitLock, std::chrono::microseconds(200), [this, generation] {
+                    m_waitCv.wait_for(waitLock, std::chrono::microseconds(50), [this, generation] {
                         return m_pending.load(std::memory_order_acquire) == 0 ||
                                m_owner->m_progress.load(std::memory_order_acquire) != generation;
                     });
@@ -343,16 +356,9 @@ JPH::JobSystem::JobHandle InfernuxJoltJobSystemAdapter::CreateJob(const char *na
         throw std::invalid_argument("Jolt job requires a callable");
     }
 
-    const JPH::JobSystem::JobFunction guardedFunction = [this, jobFunction] {
-        try {
-            jobFunction();
-        } catch (...) {
-            RecordCaughtException(std::current_exception());
-        }
-    };
     uint32_t index = JPH::FixedSizeFreeList<AdapterJob>::cInvalidObjectIndex;
     try {
-        index = m_jobPool->ConstructObject(name, color, this, guardedFunction, numDependencies);
+        index = m_jobPool->ConstructObject(name, color, this, jobFunction, numDependencies);
     } catch (...) {
         const uint32_t prev = m_liveJobs.fetch_sub(1, std::memory_order_acq_rel);
         if (prev >= m_maxJobs && m_capacityWaiters.load(std::memory_order_acquire) != 0) {
@@ -449,10 +455,77 @@ void InfernuxJoltJobSystemAdapter::QueueJob(JPH::JobSystem::Job *rawJob)
 
 void InfernuxJoltJobSystemAdapter::QueueJobs(JPH::JobSystem::Job **rawJobs, uint32_t count)
 {
+    if (count == 0) {
+        return;
+    }
+    TaskGroup *group = m_activeFrameGroup.load(std::memory_order_acquire);
+    const bool sequential = m_sequentialFrame.load(std::memory_order_acquire);
+    if (!sequential && group != nullptr && count > 1) {
+        struct WrapperTask
+        {
+            JPH::JobSystem::JobHandle ref;
+
+            explicit WrapperTask(const JPH::JobSystem::JobHandle &handle) noexcept : ref(handle)
+            {
+                if (auto *ptr = static_cast<AdapterJob *>(ref.GetPtr()))
+                    ptr->AddWrapperRef();
+            }
+            WrapperTask(const WrapperTask &other) noexcept : ref(other.ref)
+            {
+                if (auto *ptr = static_cast<AdapterJob *>(ref.GetPtr()))
+                    ptr->AddWrapperRef();
+            }
+            WrapperTask(WrapperTask &&other) noexcept : ref(std::move(other.ref))
+            {
+            }
+            WrapperTask &operator=(const WrapperTask &) = delete;
+            WrapperTask &operator=(WrapperTask &&) = delete;
+            ~WrapperTask()
+            {
+                if (auto *ptr = static_cast<AdapterJob *>(ref.GetPtr())) {
+                    if (ptr->ReleaseWrapperRefAndCheckAbandoned())
+                        ptr->Owner()->NotifyProgress();
+                }
+            }
+            void operator()() const
+            {
+                auto *ptr = static_cast<AdapterJob *>(ref.GetPtr());
+                ptr->MarkWrapperExecuted();
+                ptr->Run();
+            }
+        };
+
+        std::vector<JPH::JobSystem::JobHandle> validRefs;
+        validRefs.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (rawJobs[i] != nullptr)
+                validRefs.emplace_back(static_cast<AdapterJob *>(rawJobs[i]));
+        }
+        const uint32_t validCount = static_cast<uint32_t>(validRefs.size());
+        if (validCount > 0) {
+            try {
+                m_jobSystem->ScheduleBatchDetached(
+                    *group, validCount, [&validRefs](uint32_t index) -> infernux::JobSystem::JobFn {
+                        return infernux::JobSystem::JobFn(WrapperTask(validRefs[index]));
+                    });
+                if (m_barrierWaiters.load(std::memory_order_acquire) != 0)
+                    NotifyProgress();
+                return;
+            } catch (...) {
+                for (const auto &reference : validRefs) {
+                    m_jobSystem->RunInDomain(JobDomain::Physics,
+                                             [reference] { static_cast<AdapterJob *>(reference.GetPtr())->Run(); });
+                }
+                return;
+            }
+        }
+        return;
+    }
+
     for (uint32_t index = 0; index < count; ++index) {
         QueueOne(static_cast<AdapterJob *>(rawJobs[index]), false);
     }
-    if (count != 0 && m_barrierWaiters.load(std::memory_order_acquire) != 0) {
+    if (m_barrierWaiters.load(std::memory_order_acquire) != 0) {
         NotifyProgress();
     }
 }
@@ -509,7 +582,7 @@ void InfernuxJoltJobSystemAdapter::QueueOne(AdapterJob *job, bool notifyWaiters)
 
     try {
         if (group != nullptr) {
-            (void)m_jobSystem->Schedule(*group, WrapperTask(reference));
+            m_jobSystem->ScheduleDetached(*group, WrapperTask(reference));
             if (notifyWaiters && m_barrierWaiters.load(std::memory_order_acquire) != 0)
                 NotifyProgress();
         } else {
@@ -560,7 +633,9 @@ void InfernuxJoltJobSystemAdapter::RecordCaughtException(std::exception_ptr exce
 
 void InfernuxJoltJobSystemAdapter::NotifyProgress()
 {
-    m_progress.fetch_add(1, std::memory_order_acq_rel);
+    m_progress.fetch_add(1, std::memory_order_seq_cst);
+    if (m_barrierWaiters.load(std::memory_order_seq_cst) == 0)
+        return;
     std::lock_guard<std::mutex> lock(m_stateMutex);
     for (const auto &barrier : m_barriers)
         barrier->WakeWaiters();

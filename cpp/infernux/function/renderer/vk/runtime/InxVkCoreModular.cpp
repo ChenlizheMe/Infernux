@@ -73,6 +73,13 @@ std::shared_ptr<const SceneDepthResolveProgram> InxVkCoreModular::TryGetSceneDep
     });
 }
 
+std::shared_ptr<const SceneHiZProgram> InxVkCoreModular::TryGetSceneHiZProgram()
+{
+    return m_sceneHiZPrograms.TryAcquire(GetDeviceContext().GetRhiDevice(), [] {
+        return LoadBuiltinSceneProgram(BuiltinSceneProgram::HiZPyramid);
+    });
+}
+
 std::shared_ptr<const lighting::ForwardPlusGridPipeline> InxVkCoreModular::TryGetForwardPlusGridProgram()
 {
     if (!m_forwardPlusProgram) {
@@ -132,6 +139,7 @@ InxVkCoreModular::~InxVkCoreModular()
     // or the canonical per-view/global descriptor layouts owned by this core.
     m_fullscreenPipelines.reset();
     m_sceneDepthPrograms.Reset();
+    m_sceneHiZPrograms.Reset();
     m_forwardPlusProgram.reset();
 
     // Flush all deferred deletions before tearing down subsystems
@@ -229,42 +237,6 @@ InxVkCoreModular::~InxVkCoreModular()
 // Initialization
 // ============================================================================
 
-bool InxVkCoreModular::Init(InxAppMetadata appMetaData, InxAppMetadata rendererMetaData, uint32_t vkWindowExtCount,
-                            const char **vkWindowExts, const std::string &pipelineCacheDirectory)
-{
-    vk::DeviceConfig config;
-    config.pipelineCacheDirectory = pipelineCacheDirectory;
-    config.appName = appMetaData.appName ? appMetaData.appName : "Infernux App";
-    config.engineName = rendererMetaData.appName ? rendererMetaData.appName : "Infernux";
-    if (vkWindowExtCount == 0 || vkWindowExts == nullptr) {
-        INXLOG_ERROR("Vulkan window initialization did not provide instance extensions");
-        return false;
-    }
-    config.windowInstanceExtensions.reserve(vkWindowExtCount);
-    for (uint32_t index = 0; index < vkWindowExtCount; ++index) {
-        if (vkWindowExts[index] == nullptr || vkWindowExts[index][0] == '\0') {
-            INXLOG_ERROR("Vulkan window initialization provided an invalid instance extension at index ", index);
-            return false;
-        }
-        config.windowInstanceExtensions.emplace_back(vkWindowExts[index]);
-    }
-
-#if INFERNUX_VULKAN_VALIDATION_LAYERS
-    config.enableValidationLayers = true;
-#endif
-
-    // Initialize instance only (device will be created in PrepareSurface after surface is available)
-    if (!m_backend.InitializeInstance(config)) {
-        INXLOG_ERROR("Failed to initialize Vulkan instance");
-        return false;
-    }
-
-    // Store instance for InxRenderer access
-    m_instance = m_backend.Device().GetInstance();
-
-    return true;
-}
-
 rhi::ComputeQueue &InxVkCoreModular::PrepareComputeQueue()
 {
     return m_backend.Compute();
@@ -272,15 +244,10 @@ rhi::ComputeQueue &InxVkCoreModular::PrepareComputeQueue()
 
 bool InxVkCoreModular::PrepareSurface()
 {
-    // Surface should be set by InxRenderer before calling this
-    if (m_surface == VK_NULL_HANDLE) {
-        INXLOG_ERROR("Surface not set. Call CreateSurface first.");
-        return false;
-    }
-
-    // Complete device initialization with the surface
-    if (!m_backend.InitializeDevice(m_surface, m_maxFramesInFlight)) {
-        INXLOG_ERROR("Failed to initialize Vulkan device");
+    // The RHI backend owns instance, surface and device creation. The renderer
+    // host only verifies the device it was handed and prepares renderer state.
+    if (!m_backend.Device().IsValid() || m_backend.Device().GetSurface() == VK_NULL_HANDLE) {
+        INXLOG_ERROR("Renderer host requires an initialized backend device and surface");
         return false;
     }
     auto &rhiDevice = m_backend.Device().GetRhiDevice();
@@ -408,20 +375,10 @@ bool InxVkCoreModular::PrepareSurface()
     return true;
 }
 
-bool InxVkCoreModular::RecreatePresentationSurface(const std::function<bool(VkInstance, VkSurfaceKHR *)> &createSurface)
+bool InxVkCoreModular::CreatePresentationResources()
 {
-    if (!createSurface || !m_backend.Device().IsValid() || m_instance == VK_NULL_HANDLE)
+    if (!m_backend.Device().IsValid() || m_backend.Device().GetSurface() == VK_NULL_HANDLE)
         return false;
-
-    SuspendPresentationSurface();
-
-    VkSurfaceKHR replacement = VK_NULL_HANDLE;
-    if (!createSurface(m_instance, &replacement) || replacement == VK_NULL_HANDLE) {
-        INXLOG_WARN("Platform presentation surface is not ready; recreation will be retried");
-        return false;
-    }
-    m_surface = replacement;
-    m_backend.Device().SetExternalSurface(replacement);
 
     const auto support = m_backend.Device().QuerySwapchainSupport();
     uint32_t width = support.capabilities.currentExtent.width;
@@ -432,7 +389,7 @@ bool InxVkCoreModular::RecreatePresentationSurface(const std::function<bool(VkIn
         height = m_windowHeight;
     }
     if (width == 0 || height == 0 || !m_backend.Presentation().Create(m_backend.Device(), width, height)) {
-        INXLOG_WARN("Replacement presentation surface has no usable swapchain yet; recreation will be retried");
+        INXLOG_WARN("Presentation surface has no usable swapchain yet; recreation will be retried");
         return false;
     }
 
@@ -442,13 +399,13 @@ bool InxVkCoreModular::RecreatePresentationSurface(const std::function<bool(VkIn
     m_presentationView.colorFormat = rhi::FromVkFormat(m_backend.Presentation().GetImageFormat());
     ++m_presentationView.revision;
     m_framebufferResized = false;
-    INXLOG_INFO("Platform presentation surface recreated: ", extent.width, "x", extent.height);
+    INXLOG_INFO("Presentation surface ready: ", extent.width, "x", extent.height);
     return true;
 }
 
-void InxVkCoreModular::SuspendPresentationSurface()
+void InxVkCoreModular::SuspendPresentationResources()
 {
-    if (m_surface == VK_NULL_HANDLE)
+    if (!m_backend.Device().IsValid() || m_backend.Device().GetSurface() == VK_NULL_HANDLE)
         return;
     WaitForPresentation();
     m_presentJob = {};
@@ -456,19 +413,23 @@ void InxVkCoreModular::SuspendPresentationSurface()
     // command that can reference a presentation image before releasing any
     // swapchain, framebuffer, or VkSurfaceKHR object. The resume path creates
     // one entirely new generation; no old image or semaphore is retried.
-    if (m_backend.Device().IsValid()) {
-        auto &presentation = m_backend.Presentation();
-        if (presentation.GetSwapchain() != VK_NULL_HANDLE)
-            m_backend.Device().WaitIdle();
-        ReleaseMaterialPassResolutionCache();
-        ReleasePresentationGraphs();
-        presentation.SetSkipWaitIdle(true);
-        presentation.Destroy();
-        presentation.SetSkipWaitIdle(false);
-    }
+    auto &presentation = m_backend.Presentation();
+    if (presentation.GetSwapchain() != VK_NULL_HANDLE)
+        m_backend.Device().WaitIdle();
+    ReleaseMaterialPassResolutionCache();
+    ReleasePresentationGraphs();
+    presentation.SetSkipWaitIdle(true);
+    presentation.Destroy();
+    presentation.SetSkipWaitIdle(false);
     m_backend.Device().SetExternalSurface(VK_NULL_HANDLE);
-    SDL_Vulkan_DestroySurface(m_instance, m_surface, nullptr);
-    m_surface = VK_NULL_HANDLE;
+}
+
+void InxVkCoreModular::SuspendPresentationSurface()
+{
+    if (!m_backend.Device().IsValid() || m_backend.Device().GetSurface() == VK_NULL_HANDLE)
+        return;
+    SuspendPresentationResources();
+    m_backend.ReleaseWindowSurface();
 }
 
 void InxVkCoreModular::PreparePipeline()
@@ -527,7 +488,14 @@ uint64_t InxVkCoreModular::GetShaderCodeFingerprint(const std::string &name, con
 
 bool InxVkCoreModular::PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact)
 {
-    const auto publish = m_shaderCache.PublishProgramArtifact(artifact);
+    return PublishPreparedShaderProgramArtifact(artifact, nullptr);
+}
+
+bool InxVkCoreModular::PublishPreparedShaderProgramArtifact(const ShaderProgramArtifact &artifact,
+                                                            const std::shared_ptr<void> &prepared)
+{
+    const auto publish =
+        m_shaderCache.PublishPreparedProgramArtifact(artifact, std::static_pointer_cast<ShaderProgram>(prepared));
     if (!publish.accepted)
         return false;
     if (!publish.changed)
@@ -546,6 +514,12 @@ bool InxVkCoreModular::PublishShaderProgramArtifact(const ShaderProgramArtifact 
     }
 
     return true;
+}
+
+std::shared_ptr<void>
+InxVkCoreModular::PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const
+{
+    return m_shaderCache.CreatePreparedForwardProgram(artifact);
 }
 
 bool InxVkCoreModular::PublishShaderProgramArtifacts(const std::vector<ShaderProgramArtifact> &artifacts)
@@ -1098,8 +1072,12 @@ void InxVkCoreModular::PollFrameSlot(uint32_t slot, uint64_t timeoutNanoseconds)
 #if INFERNUX_FRAME_PROFILE
         vk::VulkanGraphBindings::AccumulateGpuTimes(*timings);
 #endif
-        if (vk::gpu_pass_timing::Enabled())
+        if (vk::gpu_pass_timing::Enabled()) {
             vk::gpu_pass_timing::Accumulate(*timings);
+            vk::gpu_pass_timing::AccumulateFrameTrace(*timings, m_gpuTimestampQueries.Capabilities(),
+                                                       m_backend.Device().GetDevice(),
+                                                       m_backend.Queues().GetFrameCompletionEpoch(slot));
+        }
     }
 }
 
@@ -1118,11 +1096,10 @@ void InxVkCoreModular::CollectRetiredGpuResources()
     if ((m_ensureFrameCounter & 63u) == 0u) {
         if (m_materialPipelineManagerInitialized) {
             (void)m_materialPipelineManager.GetDescriptorManager().CollectExpiredRendererDescriptorSets();
+            (void)m_materialPipelineManager.CollectUnusedRenderData();
         }
         CollectUnusedMaterialTextureOwners();
     }
-    if (m_materialPipelineManagerInitialized)
-        (void)m_materialPipelineManager.CollectUnusedRenderData();
     (void)m_textureCache.TrimToBudget();
     (void)TrimMeshGpuBudget();
     auto &rhiDevice = m_backend.Device().GetRhiDevice();
@@ -1270,31 +1247,18 @@ uint32_t InxVkCoreModular::GetSupportedSceneTargetSampleCountMask(rhi::PixelForm
     return GetSceneTargetSampleCountMask(colorSamples, resolveSamples, depthSamples);
 }
 
-bool InxVkCoreModular::InitializeWindowPresentation(InxView &view, const InxAppMetadata &appMetaData,
-                                                    const InxAppMetadata &rendererMetaData,
-                                                    const std::string &pipelineCacheDirectory,
-                                                    const std::function<bool()> &pumpStartup)
+bool InxVkCoreModular::InitializeWindowPresentation(const std::function<bool()> &pumpStartup)
 {
     if (pumpStartup && !pumpStartup())
         throw std::runtime_error("Startup cancelled");
 
-    uint32_t extCount = 0;
-    const auto ext = view.GetVkExtensions(&extCount);
-    if (!ext)
-        throw std::runtime_error("Failed to get Vulkan extensions");
-
-    if (!Init(appMetaData, rendererMetaData, extCount, const_cast<const char **>(ext), pipelineCacheDirectory))
-        throw std::runtime_error("Failed to initialize Vulkan instance");
-    if (pumpStartup && !pumpStartup())
-        throw std::runtime_error("Startup cancelled");
-
-    view.CreateSurface(&m_instance, &m_surface);
-    m_backend.Device().SetExternalSurface(m_surface);
-    if (pumpStartup && !pumpStartup())
-        throw std::runtime_error("Startup cancelled");
+    // Instance, surface and device were created by rhi::Backend::Initialize.
+    // This call only builds renderer-side state on top of that device.
+    if (!m_backend.Device().IsValid() || m_backend.Device().GetSurface() == VK_NULL_HANDLE)
+        throw std::runtime_error("Renderer host requires an initialized backend device and surface");
 
     if (!PrepareSurface())
-        throw std::runtime_error("Failed to initialize Vulkan device or swapchain");
+        throw std::runtime_error("Failed to initialize renderer presentation and graphics state");
     if (pumpStartup && !pumpStartup())
         throw std::runtime_error("Startup cancelled");
     return true;
@@ -1302,8 +1266,15 @@ bool InxVkCoreModular::InitializeWindowPresentation(InxView &view, const InxAppM
 
 bool InxVkCoreModular::RecreateWindowPresentationSurface(InxView &view)
 {
-    return RecreatePresentationSurface(
-        [&view](VkInstance instance, VkSurfaceKHR *surface) { return view.TryCreateSurface(instance, surface); });
+    // The swapchain must disappear before the old surface is destroyed. The
+    // backend owns surface replacement; the host owns presentation resources.
+    SuspendPresentationResources();
+    if (!m_backend.RecreateWindowSurface(view.GetNativeWindow())) {
+        INXLOG_WARN("Backend could not replace the window surface; recreation will be retried");
+        return false;
+    }
+    view.RefreshSurfaceExtent();
+    return CreatePresentationResources();
 }
 
 rhi::SampleCount InxVkCoreModular::GetMaterialSampleCount() const noexcept
@@ -1785,15 +1756,5 @@ void InxVkCoreModular::ResetBackendFrameProfileSummary()
     vk::VulkanGraphBindings::ResetExecuteProfileSnapshot();
 #endif
 }
-
-namespace rhi
-{
-
-std::unique_ptr<RendererBackendHost> CreateRendererBackendHost(BackendContext &backend, int maxFramesInFlight)
-{
-    return std::make_unique<InxVkCoreModular>(static_cast<vk::VulkanBackendContext &>(backend), maxFramesInFlight);
-}
-
-} // namespace rhi
 
 } // namespace infernux

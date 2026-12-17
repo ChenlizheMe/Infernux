@@ -9,7 +9,6 @@ static const uint JointSlide = 2;
 static const uint JointHinge = 3;
 static const uint NoIndex = 0xffffffffu;
 static const float PhysicsPi = 3.141592653589793;
-static const uint GravityCompensatedByActuator = 1;
 static const uint SceneJointWords = 10;
 
 struct ModelDimensions
@@ -29,6 +28,7 @@ struct BodyModel
     float4 inertiaMass; // principal inertia xyz, mass
     float4 subtreeMass; // Subtree mass, gravity compensation, maximum COM-to-surface radius, unused.
     uint4 dofs; // first dof, dof count, 1-based static pose row, static poses per world (world row only)
+    float4 sleepExtents; // Half-extents of the local collision bounds.
 };
 
 // Immutable physical parameters may vary by World while hierarchy/layout stay

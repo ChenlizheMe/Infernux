@@ -1256,6 +1256,21 @@ int main()
         externalSlot.reset();
         assert(cache.GetResidentBytes() == 0 && cache.GetRetiredLeaseCount() == 0 && cacheDevice.textureReleases == 4 &&
                cacheDevice.samplerReleases == 2);
+
+        // A submitted draw can still own the previous scene's view after
+        // the cache has dropped its slot. Only one eviction is needed.
+        cache.SetBudgetBytes(200);
+        auto draw = cache.Insert("outgoing", makeTexture(300, 140), 4, false, {}, 0, 0)->Acquire();
+        (void)cache.Insert("incoming", makeTexture(400, 60), 5, false, {}, 0, 0);
+        (void)cache.Insert("background", makeTexture(500, 130), 6, false, {}, 0, 0);
+        assert(cache.GetResidentBytes() == 330 && cache.GetRetiredLeaseBytes() == 140);
+        assert(cache.GetEntryCount() == 2 && cache.TrimToBudget() == 0 && cache.Find("incoming", 7));
+        cache.SetBudgetBytes(190);
+        assert(cache.GetEntryCount() == 2 && cache.Find("background", 8));
+        cache.SetBudgetBytes(130);
+        assert(cache.GetEntryCount() == 1 && !cache.Find("incoming", 9));
+        draw.reset();
+        assert(cache.GetResidentBytes() == 130 && cache.GetRetiredLeaseBytes() == 0);
     }
 
     {
@@ -1729,11 +1744,11 @@ int main()
                !collisionRuntime.SupportsFusedUpdateRendering());
         const auto contactTelemetry = collisionRuntime.ContactTelemetry();
         assert(contactTelemetry.particleCapacity == 32 && contactTelemetry.contactsPerParticle == 8 &&
-               contactTelemetry.contactRecordCapacity == 256 && contactTelemetry.contactHashCapacity == 512 &&
+               contactTelemetry.contactRecordCapacity == 256 && contactTelemetry.contactHashCapacity == 1 &&
                contactTelemetry.workItemCapacity == 512 && contactTelemetry.continuationSnapshotCapacity == 1 &&
                contactTelemetry.continuationJoinCapacity == 2 &&
                contactTelemetry.contactBytes == 2u * 256u * sizeof(particle::GpuParticleContactRecord) &&
-               contactTelemetry.hashBytes == 2u * 512u * sizeof(particle::GpuParticleContactHashSlot) &&
+               contactTelemetry.hashBytes == 2u * sizeof(particle::GpuParticleContactHashSlot) &&
                contactTelemetry.workItemBytes == 512u * sizeof(particle::GpuParticleContactWorkItem) &&
                contactTelemetry.continuationJoinBytes == 2u * sizeof(particle::GpuParticleContactJoinState));
         const std::array collisionLayouts{6u, 7u, 9u};
@@ -1756,14 +1771,14 @@ int main()
         assert(contactTrace.pipelines.size() == 1 && contactTrace.groups.size() == 8 &&
                contactTrace.groupSets == std::vector<uint32_t>({0, 1, 2, 3, 4, 5, 6, 7}) &&
                contactTrace.constants.size() == 1 && contactTrace.constants[0].simulationStep == 17u &&
-               contactTrace.constants[0].invocationCount == 512u &&
-               contactTrace.dispatches == std::vector<uint32_t>({2u}));
+               contactTrace.constants[0].invocationCount == 32u &&
+               contactTrace.dispatches == std::vector<uint32_t>({1u}));
         assert(collisionRuntime.ContactPrepareRecordCalls() == 1u);
         collisionRuntime.RecordContactSolve(contactEncoder, 17u, contactSpawnGroup);
         assert(contactTrace.pipelines.size() == 2 && contactTrace.groups.size() == 16 &&
                contactTrace.constants.size() == 2 && contactTrace.constants[1].simulationStep == 17u &&
                contactTrace.constants[1].invocationCount == 32u &&
-               contactTrace.dispatches == std::vector<uint32_t>({2u, 1u}));
+               contactTrace.dispatches == std::vector<uint32_t>({1u, 1u}));
         assert(collisionRuntime.ContactSolveRecordCalls() == 1u);
         collisionRuntime.RecordContactDispatch(contactEncoder, 19u, 17u, 1.0f / 60.0f, contactSpawnGroup, true);
         assert(contactTrace.pipelines.size() == 3 && contactTrace.groups.size() == 24 &&
@@ -1776,7 +1791,7 @@ int main()
         collisionRuntime.RecordContactPrepare(contactEncoder, 18u, contactSpawnGroup, true);
         assert(contactTrace.constants.size() == 4 && contactTrace.constants[3].simulationStep == 18u &&
                contactTrace.constants[3].diagnosticFlags == 4u &&
-               contactTrace.dispatches == std::vector<uint32_t>({2u, 1u, 2u}));
+               contactTrace.dispatches == std::vector<uint32_t>({1u, 1u, 1u}));
         assert(collisionRuntime.ContactPrepareRecordCalls() == 2u);
 
         particle::ParticleGpuRuntime compatibleCollisionRuntime;

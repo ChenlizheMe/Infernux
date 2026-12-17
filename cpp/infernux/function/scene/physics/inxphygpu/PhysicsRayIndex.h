@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../../../../core/math/Bvh.h"
+#include "InxPhyGpuCollisionModel.h"
 
 namespace infernux::physics::inxphygpu
 {
@@ -38,5 +39,11 @@ struct PhysicsRayIndex
 /// the same immutable vertex array as the convex and ray geometry programs.
 [[nodiscard]] uint32_t AppendPhysicsRayMesh(std::vector<RayIndexWord> &records, const std::vector<glm::vec3> &vertices,
                                             const std::vector<std::array<uint32_t, 3>> &faces, uint32_t vertexBase = 0);
+
+[[nodiscard]] std::shared_ptr<const InxPhyGpuTriangleMesh::CachedBvh>
+EnsurePhysicsRayMeshBvh(const InxPhyGpuTriangleMesh &mesh);
+
+[[nodiscard]] uint32_t AppendPhysicsRayMesh(std::vector<RayIndexWord> &records, const InxPhyGpuTriangleMesh &mesh,
+                                            uint32_t vertexBase = 0);
 
 } // namespace infernux::physics::inxphygpu

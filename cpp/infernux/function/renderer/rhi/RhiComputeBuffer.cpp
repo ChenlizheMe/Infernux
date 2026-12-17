@@ -169,7 +169,7 @@ ComputeBuffer::~ComputeBuffer() = default;
 
 uint64_t ComputeBuffer::GetByteSize() const noexcept
 {
-    return GetAllocation()->GetByteSize();
+    return m_state->m_allocation->GetByteSize();
 }
 
 const ComputeBufferDesc &ComputeBuffer::GetDesc() const noexcept
@@ -179,7 +179,7 @@ const ComputeBufferDesc &ComputeBuffer::GetDesc() const noexcept
 
 BufferHandle ComputeBuffer::GetBuffer() const noexcept
 {
-    return GetAllocation()->GetBuffer();
+    return m_state->m_allocation->GetBuffer();
 }
 
 ComputeHost &ComputeBuffer::GetHost() noexcept
@@ -230,13 +230,13 @@ void ComputeBufferAllocation::RecordUpload(ComputeRecordingContext &context, uin
 
 SubmissionTicket ComputeBuffer::GetLastWriteSubmission() const noexcept
 {
-    return GetAllocation()->GetLastWriteSubmission();
+    return m_state->m_allocation->GetLastWriteSubmission();
 }
 
 bool ComputeBuffer::HasInitializedRange(uint64_t offset, uint64_t byteSize) const
 {
     ValidateRange(offset, byteSize);
-    return GetAllocation()->HasInitializedRange(offset, byteSize);
+    return m_state->m_allocation->HasInitializedRange(offset, byteSize);
 }
 
 bool ComputeBufferAllocation::HasInitializedRange(uint64_t offset, uint64_t byteSize) const
@@ -339,6 +339,15 @@ ComputeReadback::ComputeReadback(ComputeHost &host, std::shared_ptr<ComputeBuffe
 
 std::shared_ptr<BufferResource> ComputeReadback::AllocateStaging(bool managed)
 {
+    if (const auto &services = m_host.GetServices(); services && services->alive) {
+        const uint64_t maxReusableBytes = std::max<uint64_t>(m_byteSize * 2, 4096);
+        for (const auto &entry : services->readbackPool) {
+            if (entry && entry.use_count() == 1 && entry->GetByteSize() >= m_byteSize &&
+                entry->GetByteSize() <= maxReusableBytes) {
+                return entry;
+            }
+        }
+    }
     const BufferDesc desc{
         m_byteSize, BufferUsageFlags::TransferDestination, BufferMemory::Readback, nullptr, 0, kComputeBufferQueues};
     const auto handle = m_host.device.CreatePrivateBuffer(desc, managed);
@@ -352,6 +361,17 @@ std::shared_ptr<BufferResource> ComputeReadback::AllocateStaging(bool managed)
     } catch (...) {
         m_host.device.Release(*handle);
         throw;
+    }
+    if (const auto &services = m_host.GetServices(); services && services->alive && m_byteSize <= 4ull * 1024 * 1024) {
+        constexpr size_t kMaxPooledReadbacks = 48;
+        if (services->readbackPool.size() >= kMaxPooledReadbacks) {
+            auto evict = std::find_if(services->readbackPool.begin(), services->readbackPool.end(),
+                                      [](const auto &item) { return !item || item.use_count() == 1; });
+            if (evict != services->readbackPool.end())
+                *evict = staging;
+        } else {
+            services->readbackPool.push_back(staging);
+        }
     }
     m_host.Queue().RecordStagingAllocation();
     return staging;
@@ -442,15 +462,24 @@ void ComputeReadback::ReadInto(void *destination, uint64_t byteSize)
 {
     if (!destination || byteSize != m_byteSize)
         throw std::invalid_argument("Compute readback destination must match its exact byte size");
+    ReadPrefixInto(destination, byteSize);
+}
+
+void ComputeReadback::ReadPrefixInto(void *destination, uint64_t byteSize)
+{
+    if (byteSize > m_byteSize || (byteSize != 0 && !destination))
+        throw std::invalid_argument("Compute readback prefix exceeds its byte size");
     if (m_cancelled)
         throw std::logic_error("Compute readback was cancelled");
     if (!m_storage)
         throw std::logic_error("Compute readback data has already been consumed");
     m_host.RequireAlive();
     Wait();
-    if (!m_host.device.ReadBuffer(m_storage->staging->GetBuffer(), 0, destination, m_byteSize))
-        throw std::runtime_error("Failed to read completed compute readback storage");
-    m_host.Queue().RecordHostMap();
+    if (byteSize != 0) {
+        if (!m_host.device.ReadBuffer(m_storage->staging->GetBuffer(), 0, destination, byteSize))
+            throw std::runtime_error("Failed to read completed compute readback storage");
+        m_host.Queue().RecordHostMap();
+    }
     m_storage.reset();
 }
 

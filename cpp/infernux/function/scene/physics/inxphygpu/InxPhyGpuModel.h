@@ -82,7 +82,6 @@ struct ModelJointDefinition
     std::array<float, 3> axis{0.0f, 0.0f, 1.0f};
     float reference = 0.0f;
     std::array<float, 6> armature{};
-    bool gravityCompensatedByActuator = false;
 };
 
 struct ModelBodyDefinition
@@ -123,6 +122,7 @@ struct ModelBody
     ModelVector inertiaMass{};
     ModelVector subtreeMass{};
     ModelWords dofs{};
+    ModelVector sleepExtents{};
 };
 
 struct ModelJoint
@@ -191,7 +191,7 @@ struct InxPhyGpuModel
     std::vector<ModelVector> jointSpring;
     std::vector<ModelVector> dofDamping;
     std::vector<float> springReference;
-    std::vector<std::array<ModelWords, 5>> jointConstraints;
+    std::vector<std::array<ModelWords, 3>> jointConstraints;
     bool sceneJointReactions = false;
 
     [[nodiscard]] uint32_t SceneJointParameterStride() const noexcept
@@ -206,8 +206,5 @@ struct InxPhyGpuModel
 /// A free joint occupies a root alone. A kinematic body is a jointless root.
 [[nodiscard]] InxPhyGpuModel BuildInxPhyGpuModel(const std::vector<ModelBodyDefinition> &bodies,
                                                  const std::vector<ModelGeometryDefinition> &geometries);
-
-/// Reference-pose factorization in the packed ancestor layout, including small islands.
-[[nodiscard]] ModelMassFactors BuildInxPhyGpuReferenceMassFactors(const InxPhyGpuModel &model);
 
 } // namespace infernux::physics::inxphygpu

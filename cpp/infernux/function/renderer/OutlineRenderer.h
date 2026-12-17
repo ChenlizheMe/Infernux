@@ -12,7 +12,7 @@
 
 #include "FullscreenRenderer.h"
 #include "InxRenderStruct.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiDescriptors.h"
 #include "rhi/RhiHandles.h"
 #include <cstdint>
@@ -101,3 +101,4 @@ class OutlineRenderer
 };
 
 } // namespace infernux
+

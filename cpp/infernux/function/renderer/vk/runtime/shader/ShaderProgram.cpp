@@ -1,6 +1,7 @@
 #include "ShaderProgram.h"
 #include "DeviceShaderProgram.h"
 #include <algorithm>
+#include <cstring>
 #include <core/log/InxLog.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <platform/filesystem/InxPath.h>
@@ -69,6 +70,69 @@ bool ShaderProgram::IsBindlessTextureEnabled()
 // ShaderProgram Implementation
 // ============================================================================
 
+namespace
+{
+
+std::vector<char> BuildEarlyFragmentTestsSpirv(const std::vector<char> &spirv, std::string_view entryPointName)
+{
+    if (spirv.size() < 20 || (spirv.size() % 4) != 0)
+        return {};
+    const auto *words = reinterpret_cast<const uint32_t *>(spirv.data());
+    const size_t wordCount = spirv.size() / 4;
+    if (words[0] != 0x07230203u)
+        return {};
+
+    uint32_t targetEntryPointId = 0;
+    size_t lastEntryPointEnd = 0;
+    for (size_t offset = 5; offset < wordCount;) {
+        const uint16_t instWords = static_cast<uint16_t>(words[offset] >> 16u);
+        const uint16_t opcode = static_cast<uint16_t>(words[offset] & 0xFFFFu);
+        if (instWords == 0 || offset + instWords > wordCount)
+            return {};
+
+        if (opcode == 15u) { // OpEntryPoint
+            lastEntryPointEnd = offset + instWords;
+            if (instWords >= 4 && words[offset + 1] == 4u) { // ExecutionModel::Fragment == 4
+                const char *nameStart = reinterpret_cast<const char *>(&words[offset + 3]);
+                const size_t maxBytes = (static_cast<size_t>(instWords) - 3u) * 4u;
+                const void *nulPos = std::memchr(nameStart, '\0', maxBytes);
+                if (nulPos) {
+                    const std::string_view foundName(nameStart, static_cast<const char *>(nulPos) - nameStart);
+                    if (foundName == entryPointName)
+                        targetEntryPointId = words[offset + 2];
+                }
+            }
+        } else if (opcode == 16u || opcode == 331u) { // OpExecutionMode / OpExecutionModeId
+            if (instWords >= 3 && targetEntryPointId != 0 && words[offset + 1] == targetEntryPointId) {
+                const uint32_t mode = words[offset + 2];
+                // 9=EarlyFragmentTests, 12=DepthReplacing, 14=DepthGreater, 15=DepthLess,
+                // 16=DepthUnchanged, 4446=PostDepthCoverage, 5027=StencilRefReplacingEXT
+                if (mode == 9u || mode == 12u || mode == 14u || mode == 15u || mode == 16u || mode == 4446u ||
+                    mode == 5027u) {
+                    return {};
+                }
+            }
+        } else if (opcode != 17u && opcode != 10u && opcode != 11u && opcode != 14u) {
+            break;
+        }
+        offset += instWords;
+    }
+
+    if (targetEntryPointId == 0 || lastEntryPointEnd == 0)
+        return {};
+
+    std::vector<char> patched((wordCount + 3u) * 4u);
+    auto *dst = reinterpret_cast<uint32_t *>(patched.data());
+    std::memcpy(dst, words, lastEntryPointEnd * 4u);
+    dst[lastEntryPointEnd + 0] = (3u << 16u) | 16u; // OpExecutionMode
+    dst[lastEntryPointEnd + 1] = targetEntryPointId;
+    dst[lastEntryPointEnd + 2] = 9u; // ExecutionMode::EarlyFragmentTests
+    std::memcpy(dst + lastEntryPointEnd + 3u, words + lastEntryPointEnd, (wordCount - lastEntryPointEnd) * 4u);
+    return patched;
+}
+
+} // namespace
+
 ShaderProgram::~ShaderProgram()
 {
     Destroy();
@@ -76,7 +140,8 @@ ShaderProgram::~ShaderProgram()
 
 ShaderProgram::ShaderProgram(ShaderProgram &&other) noexcept
     : m_device(other.m_device), m_shaderId(std::move(other.m_shaderId)), m_variantKey(std::move(other.m_variantKey)),
-      m_vertModule(other.m_vertModule), m_fragModule(other.m_fragModule),
+      m_vertModule(other.m_vertModule), m_fragModule(other.m_fragModule), m_ownsVertModule(other.m_ownsVertModule),
+      m_fragSpirv(std::move(other.m_fragSpirv)),
       m_vertexEntryPoint(std::move(other.m_vertexEntryPoint)),
       m_fragmentEntryPoint(std::move(other.m_fragmentEntryPoint)), m_domain(other.m_domain),
       m_vertReflection(std::move(other.m_vertReflection)), m_fragReflection(std::move(other.m_fragReflection)),
@@ -94,6 +159,7 @@ ShaderProgram::ShaderProgram(ShaderProgram &&other) noexcept
     other.m_device = VK_NULL_HANDLE;
     other.m_vertModule = VK_NULL_HANDLE;
     other.m_fragModule = VK_NULL_HANDLE;
+    other.m_ownsVertModule = true;
     other.m_pipelineLayout = VK_NULL_HANDLE;
     other.m_borrowedMaterialLayout = VK_NULL_HANDLE;
     other.m_hasMaterialUBO = false;
@@ -113,6 +179,8 @@ ShaderProgram &ShaderProgram::operator=(ShaderProgram &&other) noexcept
         m_variantKey = std::move(other.m_variantKey);
         m_vertModule = other.m_vertModule;
         m_fragModule = other.m_fragModule;
+        m_ownsVertModule = other.m_ownsVertModule;
+        m_fragSpirv = std::move(other.m_fragSpirv);
         m_vertexEntryPoint = std::move(other.m_vertexEntryPoint);
         m_fragmentEntryPoint = std::move(other.m_fragmentEntryPoint);
         m_domain = other.m_domain;
@@ -134,6 +202,7 @@ ShaderProgram &ShaderProgram::operator=(ShaderProgram &&other) noexcept
         other.m_device = VK_NULL_HANDLE;
         other.m_vertModule = VK_NULL_HANDLE;
         other.m_fragModule = VK_NULL_HANDLE;
+        other.m_ownsVertModule = true;
         other.m_pipelineLayout = VK_NULL_HANDLE;
         other.m_borrowedMaterialLayout = VK_NULL_HANDLE;
         other.m_hasMaterialUBO = false;
@@ -174,23 +243,40 @@ bool ShaderProgram::Create(VkDevice device, const std::vector<char> &vertSpirv, 
     }
     MergeBindings(linked.resources);
 
-    // Create shader modules
-    m_vertModule = CreateShaderModule(vertSpirv);
-    if (m_vertModule == VK_NULL_HANDLE) {
-        INXLOG_ERROR("Failed to create vertex shader module for program: ", variantKey.program.stages.ToString());
-        return false;
+    if (m_materialLayoutOwner && !variantKey.visibleInstances &&
+        m_materialLayoutOwner->GetProgramKey() == variantKey.program &&
+        m_materialLayoutOwner->GetVertexEntryPoint() == m_vertexEntryPoint && m_materialLayoutOwner->IsValid()) {
+        m_vertModule = m_materialLayoutOwner->GetVertexModule();
+        m_ownsVertModule = false;
+    } else {
+        m_vertModule = CreateShaderModule(vertSpirv);
+        m_ownsVertModule = true;
+        if (!m_vertModule) {
+            INXLOG_ERROR("Failed to create vertex shader module for program: ", variantKey.program.stages.ToString());
+            return false;
+        }
     }
 
     m_fragModule = CreateShaderModule(fragSpirv);
-    if (m_fragModule == VK_NULL_HANDLE) {
+    if (!m_fragModule) {
         INXLOG_ERROR("Failed to create fragment shader module for program: ", variantKey.program.stages.ToString());
-        vkDestroyShaderModule(m_device, m_vertModule, nullptr);
+        if (m_ownsVertModule)
+            vkDestroyShaderModule(m_device, m_vertModule, nullptr);
         m_vertModule = VK_NULL_HANDLE;
+        m_ownsVertModule = true;
         return false;
     }
 
     m_vertReflection.LoadTargetLayout(metadata.vertexTarget, metadata.vertexEntryPoint);
     m_fragReflection.LoadTargetLayout(metadata.fragmentTarget, metadata.fragmentEntryPoint);
+
+    const bool fragStorageReadOnly =
+        std::all_of(m_fragReflection.GetStorageBuffers().begin(), m_fragReflection.GetStorageBuffers().end(),
+                    [](const auto &buf) { return buf.readOnly; }) &&
+        std::all_of(m_fragReflection.GetStorageImages().begin(), m_fragReflection.GetStorageImages().end(),
+                    [](const auto &img) { return img.readOnly; });
+    if (m_domain == ShaderProgramDomain::Mesh && fragStorageReadOnly)
+        m_fragSpirv = fragSpirv;
 
     const bool hasReflectedBindlessTextureABI =
         std::any_of(m_descriptorBindings.begin(), m_descriptorBindings.end(), [](const auto &binding) {
@@ -250,6 +336,7 @@ void ShaderProgram::Destroy()
     m_descriptorSetLayouts.clear();
     m_materialLayoutOwner.reset();
     m_borrowedMaterialLayout = VK_NULL_HANDLE;
+    std::vector<char>{}.swap(m_fragSpirv);
 
     if (m_fragModule != VK_NULL_HANDLE) {
         vkDestroyShaderModule(m_device, m_fragModule, nullptr);
@@ -257,9 +344,11 @@ void ShaderProgram::Destroy()
     }
 
     if (m_vertModule != VK_NULL_HANDLE) {
-        vkDestroyShaderModule(m_device, m_vertModule, nullptr);
+        if (m_ownsVertModule)
+            vkDestroyShaderModule(m_device, m_vertModule, nullptr);
         m_vertModule = VK_NULL_HANDLE;
     }
+    m_ownsVertModule = true;
 
     m_descriptorBindings.clear();
     m_hasMaterialUBO = false;
@@ -268,6 +357,13 @@ void ShaderProgram::Destroy()
     m_hasBindlessTextureIndexLayout = false;
     m_usesBindlessTextureABI = false;
     m_device = VK_NULL_HANDLE;
+}
+
+std::vector<char> ShaderProgram::BuildEarlyZFragmentSpirv() const
+{
+    if (m_fragSpirv.empty())
+        return {};
+    return BuildEarlyFragmentTestsSpirv(m_fragSpirv, m_fragmentEntryPoint);
 }
 
 VkShaderModule ShaderProgram::CreateShaderModule(const std::vector<char> &code)
@@ -641,6 +737,43 @@ ShaderProgramPublication ShaderProgramCache::GetOrCreateProgram(const ShaderProg
     }
     m_devicePrograms.emplace_back(program);
     ShaderProgramPublication publication = std::move(program);
+    m_programs[cacheKey] = publication;
+    return publication;
+}
+
+std::shared_ptr<ShaderProgram>
+ShaderProgramCache::CreateDetachedProgram(const ShaderProgramVariantKey &variantKey,
+                                          const std::vector<char> &vertSpirv,
+                                          const std::vector<char> &fragSpirv,
+                                          const ShaderProgramMetadata &metadata) const
+{
+    if (m_device == VK_NULL_HANDLE)
+        return nullptr;
+    const ShaderProgramVariantKey canonicalKey = CanonicalKey(variantKey);
+    auto program = std::make_shared<ShaderProgram>();
+    if (!program->Create(m_device, vertSpirv, fragSpirv, canonicalKey, metadata))
+        return nullptr;
+    return program;
+}
+
+ShaderProgramPublication ShaderProgramCache::AdoptPreparedProgram(const ShaderProgramVariantKey &variantKey,
+                                                                  std::shared_ptr<ShaderProgram> prepared)
+{
+    const ShaderProgramVariantKey canonicalKey = CanonicalKey(variantKey);
+    const ProgramCacheKey cacheKey{canonicalKey, prepared ? prepared->GetMaterialLayoutOwner() : ShaderProgramPublication{}};
+    auto it = m_programs.find(cacheKey);
+    if (it != m_programs.end())
+        return it->second;
+    if (!prepared || !prepared->IsValid() || prepared->GetVariantKey() != canonicalKey)
+        return nullptr;
+    m_failedPrograms.erase(cacheKey);
+    if (m_devicePrograms.size() == m_devicePrograms.capacity()) {
+        m_devicePrograms.erase(std::remove_if(m_devicePrograms.begin(), m_devicePrograms.end(),
+                                              [](const auto &weakProgram) { return weakProgram.expired(); }),
+                               m_devicePrograms.end());
+    }
+    m_devicePrograms.emplace_back(prepared);
+    ShaderProgramPublication publication = std::move(prepared);
     m_programs[cacheKey] = publication;
     return publication;
 }

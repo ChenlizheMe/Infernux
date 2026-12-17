@@ -626,11 +626,13 @@ struct ParticleGpuSystemManager::Impl
     [[nodiscard]] bool RecordPendingUploads(VkCommandBuffer commandBuffer)
     {
         if (requiresCollisionScene && collisionScene) {
+            const auto colliders = collisionScene->ColliderBuffer();
+            const auto gridReferences = collisionScene->GridColliderIndexBuffer();
             const auto geometry = collisionScene->MeshVertexBuffer();
             for (const auto &[id, emitter] : emitters) {
                 (void)id;
                 rhi::BindGroupHandle retired;
-                if (!emitter->runtime->RefreshCollisionGeometry(geometry, retired))
+                if (!emitter->runtime->RefreshCollisionBuffers(colliders, gridReferences, geometry, retired))
                     return false;
                 if (retired.IsValid())
                     deletionQueue->Retire([device = &context->GetRhiDevice(), retired] { device->Release(retired); });
@@ -1392,6 +1394,7 @@ struct ParticleGpuSystemManager::Impl
         runtimeDesc.eventTypeCount = program.eventTypeCount;
         runtimeDesc.collisionEnabled = program.collisionEnabled;
         runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering;
+        runtimeDesc.exportReadsOnlySpawnDomain = program.exportReadsOnlySpawnDomain;
         runtimeDesc.shaderTargets = program.shaderTargets.get();
         runtimeDesc.programCache = computePrograms;
         runtimeDesc.continuation.capacity = program.continuationCapacity;
@@ -1589,6 +1592,13 @@ struct ParticleGpuSystemManager::Impl
             desc.meshVertices = {mesh->vertices->GetBuffer(), mesh->vertices->GetByteSize()};
             desc.meshIndices = {mesh->indices->GetBuffer(), mesh->indices->GetByteSize()};
             desc.indexCount = mesh->indexCount;
+            if (output.mesh) {
+                const glm::vec3 maxCorner =
+                    glm::max(glm::abs(output.mesh->GetBoundsMin()), glm::abs(output.mesh->GetBoundsMax()));
+                const float originRadius = glm::length(maxCorner);
+                if (std::isfinite(originRadius) && originRadius > 0.0f)
+                    desc.visibilityRadiusScale = std::max(1.0f, originRadius / 1.41421356f);
+            }
         }
         auto renderer = std::make_shared<ParticleGpuRenderer>();
         return renderer->Create(context->GetRhiDevice(), desc) ? renderer : nullptr;
@@ -2056,28 +2066,70 @@ struct ParticleGpuSystemManager::Impl
                 return lhsEmitter->sourceProgram.graphEmitterIndex < rhsEmitter->sourceProgram.graphEmitterIndex;
             return lhs.first < rhs.first;
         });
-        for (const auto &[id, emitter] : orderedEmitters) {
-            auto scheduler = std::make_unique<ParticleRenderGraph>();
-            const std::string prefix = "GpuParticle/" + std::to_string(id);
-            const auto domain = state->spawnDomains.find(emitter->graphInstanceId);
-            if (domain == state->spawnDomains.end() ||
-                !scheduler->Attach(*state->graph, *emitter->runtime, *emitter->bounds, *domain->second,
-                                   spawnResources.at(emitter->graphInstanceId),
-                                   emitter->sourceProgram.graphEmitterIndex, prefix, emitter->migration.get(),
-                                   emitter->ribbonTopology.get())) {
-                SetError(error, "failed to attach GPU particle emitter to the simulation graph");
-                return {};
-            }
-            if (retainedDomains.count(emitter->graphInstanceId) != 0) {
-                const auto previous = graphState->schedulerById.find(id);
-                if (previous == graphState->schedulerById.end() ||
-                    !scheduler->PreserveSchedulingFrom(*previous->second)) {
-                    SetError(error, "failed to preserve scheduling for an unchanged GPU particle emitter");
+        const bool partitionSimulationAndExport =
+            orderedEmitters.size() > 1u &&
+            std::all_of(orderedEmitters.begin(), orderedEmitters.end(), [](const auto &entry) {
+                return entry.second->runtime && entry.second->runtime->ExportReadsOnlySpawnDomain();
+            });
+        if (partitionSimulationAndExport) {
+            state->schedulers.reserve(orderedEmitters.size());
+            for (const auto &[id, emitter] : orderedEmitters) {
+                auto scheduler = std::make_unique<ParticleRenderGraph>();
+                const std::string prefix = "GpuParticle/" + std::to_string(id);
+                const auto domain = state->spawnDomains.find(emitter->graphInstanceId);
+                if (domain == state->spawnDomains.end() ||
+                    !scheduler->AttachSimulation(*state->graph, *emitter->runtime, *emitter->bounds, *domain->second,
+                                                 spawnResources.at(emitter->graphInstanceId),
+                                                 emitter->sourceProgram.graphEmitterIndex, prefix,
+                                                 emitter->migration.get(), emitter->ribbonTopology.get())) {
+                    SetError(error, "failed to attach GPU particle emitter simulation to the simulation graph");
                     return {};
                 }
+                state->schedulerById.emplace(id, scheduler.get());
+                state->schedulers.push_back(std::move(scheduler));
             }
-            state->schedulerById.emplace(id, scheduler.get());
-            state->schedulers.push_back(std::move(scheduler));
+            for (size_t index = 0; index < orderedEmitters.size(); ++index) {
+                const auto &[id, emitter] = orderedEmitters[index];
+                auto &scheduler = *state->schedulers[index];
+                const std::string prefix = "GpuParticle/" + std::to_string(id);
+                if (!scheduler.AttachRenderExport(*state->graph, spawnResources.at(emitter->graphInstanceId), prefix,
+                                                  index == 0u)) {
+                    SetError(error, "failed to attach GPU particle emitter export to the simulation graph");
+                    return {};
+                }
+                if (retainedDomains.count(emitter->graphInstanceId) != 0) {
+                    const auto previous = graphState->schedulerById.find(id);
+                    if (previous == graphState->schedulerById.end() ||
+                        !scheduler.PreserveSchedulingFrom(*previous->second)) {
+                        SetError(error, "failed to preserve scheduling for an unchanged GPU particle emitter");
+                        return {};
+                    }
+                }
+            }
+        } else {
+            for (const auto &[id, emitter] : orderedEmitters) {
+                auto scheduler = std::make_unique<ParticleRenderGraph>();
+                const std::string prefix = "GpuParticle/" + std::to_string(id);
+                const auto domain = state->spawnDomains.find(emitter->graphInstanceId);
+                if (domain == state->spawnDomains.end() ||
+                    !scheduler->Attach(*state->graph, *emitter->runtime, *emitter->bounds, *domain->second,
+                                       spawnResources.at(emitter->graphInstanceId),
+                                       emitter->sourceProgram.graphEmitterIndex, prefix, emitter->migration.get(),
+                                       emitter->ribbonTopology.get())) {
+                    SetError(error, "failed to attach GPU particle emitter to the simulation graph");
+                    return {};
+                }
+                if (retainedDomains.count(emitter->graphInstanceId) != 0) {
+                    const auto previous = graphState->schedulerById.find(id);
+                    if (previous == graphState->schedulerById.end() ||
+                        !scheduler->PreserveSchedulingFrom(*previous->second)) {
+                        SetError(error, "failed to preserve scheduling for an unchanged GPU particle emitter");
+                        return {};
+                    }
+                }
+                state->schedulerById.emplace(id, scheduler.get());
+                state->schedulers.push_back(std::move(scheduler));
+            }
         }
         // Do not add complete-bipartite RenderExport→SimulationTail edges
         // across graph instances. Spawn-domain versioning already requires an

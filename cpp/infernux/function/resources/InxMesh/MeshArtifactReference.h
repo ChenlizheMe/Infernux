@@ -2,6 +2,7 @@
 
 #include <platform/filesystem/FileRevision.h>
 
+#include <cstdint>
 #include <string>
 
 namespace infernux
@@ -13,6 +14,8 @@ struct MeshArtifactReference
     std::string path;
     std::string sourceHash;
     FileRevision revision;
+    uint32_t mergedVertexCount = 0;
+    uint32_t nodeLocalVertexCount = 0;
 };
 
 } // namespace infernux

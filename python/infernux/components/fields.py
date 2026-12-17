@@ -16,6 +16,7 @@ from typing import Any, Tuple, Optional, Type, Dict, Mapping, Callable, TYPE_CHE
 from dataclasses import dataclass
 import copy
 import os
+import sys
 import weakref
 from types import MappingProxyType
 from infernux.debug import Debug
@@ -1371,13 +1372,12 @@ _PRECISION_ANNOTATION_NAMES: dict[str, tuple[FieldType, str]] = {
 def _extract_precision_token(marker_or_type: Any) -> Optional[str]:
     if isinstance(marker_or_type, Precision):
         return marker_or_type.dtype
-    try:
-        from infernux.nn.dtypes import DType
-
-        if isinstance(marker_or_type, DType) and marker_or_type.name in _PRECISION_ANNOTATION_NAMES:
+    # A dtype instance already owns its defining module. Ordinary component
+    # annotations must not import the neural execution stack to reject it.
+    dtype_type = getattr(sys.modules.get("infernux.nn.dtypes"), "DType", None)
+    if dtype_type is not None and isinstance(marker_or_type, dtype_type):
+        if marker_or_type.name in _PRECISION_ANNOTATION_NAMES:
             return marker_or_type.name
-    except ImportError:
-        pass
     tname = getattr(marker_or_type, "__name__", None)
     if tname in _PRECISION_ANNOTATION_NAMES:
         return _PRECISION_ANNOTATION_NAMES[tname][1]

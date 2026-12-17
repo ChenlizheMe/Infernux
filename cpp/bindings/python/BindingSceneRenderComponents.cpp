@@ -268,30 +268,68 @@ void BindSkinnedMeshRenderer(py::module_ &m)
         .def("clear_animation_blend", &SkinnedMeshRenderer::ClearAnimationBlend, "Clear runtime pose blending state")
         .def(
             "submit_pose_stack",
-            [](SkinnedMeshRenderer &sr, const py::list &layers) {
-                std::vector<PoseStackLayer> stack;
+            [](SkinnedMeshRenderer &sr, const py::sequence &layers) {
+                struct InternedKeys
+                {
+                    PyObject *takeName = PyUnicode_InternFromString("take_name");
+                    PyObject *sourceModelGuid = PyUnicode_InternFromString("source_model_guid");
+                    PyObject *time = PyUnicode_InternFromString("time");
+                    PyObject *weight = PyUnicode_InternFromString("weight");
+                    PyObject *additive = PyUnicode_InternFromString("additive");
+                    PyObject *loop = PyUnicode_InternFromString("loop");
+                    PyObject *boneMask = PyUnicode_InternFromString("bone_mask");
+                    PyObject *blendGroup = PyUnicode_InternFromString("blend_group");
+                    PyObject *groupWeight = PyUnicode_InternFromString("group_weight");
+                };
+                static const InternedKeys keys;
+                const auto readString = [](PyObject *val, std::string &out) {
+                    if (PyUnicode_Check(val)) {
+                        Py_ssize_t sz = 0;
+                        if (const char *utf8 = PyUnicode_AsUTF8AndSize(val, &sz)) {
+                            out.assign(utf8, static_cast<size_t>(sz));
+                            return;
+                        }
+                    }
+                    out = py::reinterpret_borrow<py::object>(val).cast<std::string>();
+                };
+                thread_local std::vector<PoseStackLayer> stack;
+                stack.clear();
                 stack.reserve(py::len(layers));
                 for (const auto &item : layers) {
-                    py::dict d = item.cast<py::dict>();
+                    PyObject *obj = item.ptr();
+                    py::dict fallbackDict;
+                    if (!PyDict_Check(obj)) {
+                        fallbackDict = item.cast<py::dict>();
+                        obj = fallbackDict.ptr();
+                    }
                     PoseStackLayer layer;
-                    if (d.contains("take_name"))
-                        layer.takeName = d["take_name"].cast<std::string>();
-                    if (d.contains("source_model_guid"))
-                        layer.sourceModelGuid = d["source_model_guid"].cast<std::string>();
-                    if (d.contains("time"))
-                        layer.timeSeconds = d["time"].cast<float>();
-                    if (d.contains("weight"))
-                        layer.weight = d["weight"].cast<float>();
-                    if (d.contains("additive"))
-                        layer.additive = d["additive"].cast<bool>();
-                    if (d.contains("loop"))
-                        layer.loop = d["loop"].cast<bool>();
-                    if (d.contains("bone_mask"))
-                        layer.boneMask = d["bone_mask"].cast<std::vector<std::string>>();
-                    if (d.contains("blend_group"))
-                        layer.blendGroup = d["blend_group"].cast<std::string>();
-                    if (d.contains("group_weight"))
-                        layer.groupWeight = d["group_weight"].cast<float>();
+                    if (PyObject *v = PyDict_GetItem(obj, keys.takeName))
+                        readString(v, layer.takeName);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.sourceModelGuid))
+                        readString(v, layer.sourceModelGuid);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.time))
+                        layer.timeSeconds = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyObject *v = PyDict_GetItem(obj, keys.weight))
+                        layer.weight = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyObject *v = PyDict_GetItem(obj, keys.additive))
+                        layer.additive = (v == Py_True) || (v != Py_False && PyObject_IsTrue(v) == 1);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.loop))
+                        layer.loop = (v == Py_True) || (v != Py_False && PyObject_IsTrue(v) == 1);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.boneMask)) {
+                        if (PyList_CheckExact(v) && PyList_GET_SIZE(v) == 0) {
+                            // Empty bone mask fast path
+                        } else if (PyTuple_CheckExact(v) && PyTuple_GET_SIZE(v) == 0) {
+                            // Empty tuple fast path
+                        } else {
+                            layer.boneMask = py::reinterpret_borrow<py::object>(v).cast<std::vector<std::string>>();
+                        }
+                    }
+                    if (PyObject *v = PyDict_GetItem(obj, keys.blendGroup))
+                        readString(v, layer.blendGroup);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.groupWeight))
+                        layer.groupWeight = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyErr_Occurred())
+                        throw py::error_already_set();
                     stack.push_back(std::move(layer));
                 }
                 sr.SubmitPoseStack(stack);

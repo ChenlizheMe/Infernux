@@ -232,9 +232,9 @@ static std::shared_ptr<ShaderAsset> CompileShaderAsset(const std::string &filePa
     return asset;
 }
 
-void ShaderLoader::CookAuthorProgram(const AssetDatabase &database, const std::string &authorGuid,
-                                     const std::string &vertexGuid, ShaderCodeTarget target,
-                                     const std::string &buildCache, const std::string &library)
+std::vector<std::string> ShaderLoader::CookAuthorProgram(const AssetDatabase &database, const std::string &authorGuid,
+                                                         const std::string &vertexGuid, ShaderCodeTarget target,
+                                                         const std::string &buildCache, const std::string &library)
 {
     const auto source = ReadAuthorSource(database, database.GetPathFromGuid(authorGuid),
                                          (vertexGuid.empty() ? "asset_" : "material_") + authorGuid);
@@ -255,6 +255,7 @@ void ShaderLoader::CookAuthorProgram(const AssetDatabase &database, const std::s
     }
     if (!program.Store(library))
         throw std::runtime_error("Could not package shader program for " + authorGuid + " " + vertexGuid);
+    return std::move(program.record.dependencies);
 }
 
 // =============================================================================

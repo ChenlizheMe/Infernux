@@ -162,6 +162,7 @@ struct InxScreenUIRenderer::UIMaterialDescriptor
     ShaderProgramKey program;
     uint64_t generation = 0;
     uint64_t validatedRender = 0;
+    bool retired = false;
 };
 
 struct InxScreenUIRenderer::CommandPacket::Data
@@ -258,6 +259,7 @@ struct InxScreenUIRenderer::CompletedSnapshot::Data
     std::vector<InxScreenUIRenderer::ScreenElementSpan> screens;
     bool selective = false;
     bool enabled = true;
+    bool empty = false;
     bool commandCacheValid = false;
     uint32_t width = 0, height = 0;
     std::array<uint64_t, 3> revisions{1, 1, 1};
@@ -361,6 +363,8 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
         throw std::logic_error("Completed UI capture requires its actual World execution owner");
     if (!m_deletionQueue)
         throw std::logic_error("Completed UI capture requires existing GPU resource owners");
+    if (m_fontTexturePublisher)
+        m_fontTexturePublisher();
     auto snapshot = std::make_shared<CompletedSnapshot>(std::move(world));
     auto &data = *snapshot->m_data;
     data.renderer = this;
@@ -372,7 +376,8 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
     data.bindings = m_commandBindings;
     for (const auto &list : data.bindings)
         for (const auto &binding : list)
-            SceneManager::Instance().ObservePresentationAsset(binding.materialGuid);
+            if (!binding.materialGuid.empty())
+                SceneManager::Instance().ObservePresentationAsset(binding.materialGuid);
     data.textures = m_texturePublications;
     data.hdr = {m_cameraHDRRanges, m_overlayHDRRanges, m_worldHDRRanges};
     data.worlds = m_worldElementSpans;
@@ -407,70 +412,201 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
         span.transform = {};
     }
 
-    m_completedSnapshots.erase(std::remove_if(m_completedSnapshots.begin(), m_completedSnapshots.end(),
-                                              [](const auto &weak) { return weak.expired(); }),
-                               m_completedSnapshots.end());
+    if (m_completedSnapshots.size() >= 16) {
+        m_completedSnapshots.erase(std::remove_if(m_completedSnapshots.begin(), m_completedSnapshots.end(),
+                                                  [](const auto &weak) { return weak.expired(); }),
+                                   m_completedSnapshots.end());
+    }
+    m_completedSnapshots.push_back(snapshot);
+    return snapshot;
+}
+
+InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureEmptyWorldCommands(
+    std::shared_ptr<const RenderWorldFrame> world, uint32_t width, uint32_t height)
+{
+    if (!world || !m_initialized || m_recordingPacket || m_worldElementStart >= 0 || m_selectedSnapshot)
+        throw std::logic_error("Completed UI capture requires a sealed native command submission");
+    if (SceneManager::Instance().CurrentWorld().id != world->WorldId())
+        throw std::logic_error("Completed UI capture requires its actual World execution owner");
+    if (!m_deletionQueue)
+        throw std::logic_error("Completed UI capture requires existing GPU resource owners");
+    auto snapshot = std::make_shared<CompletedSnapshot>(std::move(world));
+    auto &data = *snapshot->m_data;
+    data.renderer = this;
+    data.retire = [this](auto &resources) { RetireCompletedSnapshot(resources); };
+    data.width = width;
+    data.height = height;
+    data.enabled = m_enabled;
+    data.empty = true;
+    for (auto &bindings : data.bindings)
+        bindings.push_back({});
+
+    if (m_completedSnapshots.size() >= 16) {
+        m_completedSnapshots.erase(std::remove_if(m_completedSnapshots.begin(), m_completedSnapshots.end(),
+                                                  [](const auto &weak) { return weak.expired(); }),
+                                   m_completedSnapshots.end());
+    }
     m_completedSnapshots.push_back(snapshot);
     return snapshot;
 }
 
 bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
 {
-    if (!snapshot || static_cast<const CompletedSnapshot &>(*snapshot).m_data->renderer != this)
+    if (!snapshot || static_cast<const CompletedSnapshot &>(*snapshot).m_data->renderer != this || m_selectedSnapshot)
         throw std::logic_error("UI preparation requires its actual retained renderer owner");
-    // Resolve each selected material while source assets still belong to F.
-    // The resulting UBO, sampled views, artifact and descriptor lease remain
-    // private to this publication. Pipeline variants use the existing shared
-    // renderer cache, keyed by immutable shader artifact and actual attachments.
-    {
-        SnapshotScope selected(*this, snapshot);
-        for (size_t index = 0; index < m_commandBindings.size(); ++index) {
-            const auto domain = index == 2 ? ShaderProgramDomain::WorldUI : ShaderProgramDomain::ScreenUI;
-            for (const auto &binding : m_commandBindings[index]) {
-                if (binding.materialGuid.empty())
+    auto &data = *static_cast<const CompletedSnapshot &>(*snapshot).m_data;
+    if (data.empty)
+        return true;
+    ++m_materialRenderSerial;
+    // Resolve each selected material against the renderer's persistent program
+    // and immutable descriptor caches while source assets still belong to F,
+    // then retain independent shared leases inside this snapshot publication.
+    for (size_t index = 0; index < data.bindings.size(); ++index) {
+        const auto domain = index == 2 ? ShaderProgramDomain::WorldUI : ShaderProgramDomain::ScreenUI;
+        const size_t domainIndex = index == 2 ? 1 : 0;
+        for (const auto &binding : data.bindings[index]) {
+            if (binding.materialGuid.empty())
+                continue;
+            const auto snapRejected = data.rejected.find(binding.materialGuid);
+            if (snapRejected != data.rejected.end() &&
+                snapRejected->second[domainIndex].generation == binding.generation)
+                continue;
+            const auto liveRejected = m_rejectedMaterialGenerations.find(binding.materialGuid);
+            if (liveRejected != m_rejectedMaterialGenerations.end()) {
+                const auto &failure = liveRejected->second[domainIndex];
+                if (failure.generation == binding.generation &&
+                    (failure.textureGuid.empty() || !m_materialTextureGenerationResolver ||
+                     m_materialTextureGenerationResolver(failure.textureGuid) == failure.textureGeneration)) {
+                    data.rejected[binding.materialGuid][domainIndex] = failure;
                     continue;
-                const auto rejected = m_rejectedMaterialGenerations.find(binding.materialGuid);
-                if (rejected != m_rejectedMaterialGenerations.end() &&
-                    rejected->second[index == 2 ? 1 : 0].generation == binding.generation)
-                    continue;
-                try {
-                    auto found = m_resolvedMaterialPrograms.find(binding.materialGuid);
-                    if (found == m_resolvedMaterialPrograms.end()) {
-                        auto artifact = m_materialProgramResolver(binding.materialGuid, binding.generation, domain);
-                        if (artifact &&
-                            (!artifact->IsValid() || artifact->domain != domain || artifact->usesBindlessTextureABI))
-                            throw UIShaderMaterialError("Completed UI material has an incompatible shader artifact");
-                        found = m_resolvedMaterialPrograms
-                                    .emplace(binding.materialGuid,
-                                             ResolvedMaterialProgram{binding.generation, m_materialRenderSerial,
-                                                                     std::move(artifact)})
-                                    .first;
-                        if (found->second.artifact &&
-                            m_ownedMaterialPrograms.insert(found->second.artifact->key).second) {
-                            try {
-                                m_materialProgramAcquire(found->second.artifact->key);
-                            } catch (...) {
-                                m_ownedMaterialPrograms.erase(found->second.artifact->key);
-                                throw;
-                            }
-                        }
-                    }
-                    if (found->second.artifact && !found->second.artifact->properties.empty() &&
-                        !GetMaterialDescriptor(binding, *found->second.artifact).IsValid())
-                        return false; // Retain commands while this exact snapshot awaits its texture.
-                    if (found->second.generation != binding.generation ||
-                        (found->second.artifact && found->second.artifact->domain != domain))
+                }
+            }
+            try {
+                const auto alreadySealed = data.programs.find(binding.materialGuid);
+                if (alreadySealed != data.programs.end()) {
+                    if (alreadySealed->second.generation != binding.generation ||
+                        (alreadySealed->second.artifact && alreadySealed->second.artifact->domain != domain))
                         throw UIShaderMaterialError(
                             "Completed UI snapshot contains conflicting material generations or domains");
-                } catch (const UIShaderMaterialError &error) {
-                    m_rejectedMaterialGenerations[binding.materialGuid][index == 2 ? 1 : 0] = {
-                        binding.generation, error.textureGuid, error.textureGeneration};
-                    INXLOG_ERROR(error.what(), ". This completed UI draw is disabled until a new World publication.");
+                    continue;
                 }
+
+                auto found = m_resolvedMaterialPrograms.find(binding.materialGuid);
+                if (found != m_resolvedMaterialPrograms.end() && found->second.generation != binding.generation) {
+                    RetireMaterialDescriptor(binding.materialGuid);
+                    const ShaderProgramKey previousKey =
+                        found->second.artifact ? found->second.artifact->key : ShaderProgramKey{};
+                    m_resolvedMaterialPrograms.erase(found);
+                    const bool stillReferenced = std::any_of(
+                        m_resolvedMaterialPrograms.begin(), m_resolvedMaterialPrograms.end(), [&](const auto &entry) {
+                            return entry.second.artifact && entry.second.artifact->key == previousKey;
+                        });
+                    if (previousKey.IsValid() && !stillReferenced)
+                        RetireMaterialPipelineVariants(previousKey);
+                    found = m_resolvedMaterialPrograms.end();
+                }
+                if (found != m_resolvedMaterialPrograms.end() && m_materialIdentityValidator &&
+                    found->second.validatedRender != m_materialRenderSerial) {
+                    if (!m_materialIdentityValidator(binding.materialGuid, binding.generation)) {
+                        RetireMaterialDescriptor(binding.materialGuid);
+                        const ShaderProgramKey staleKey =
+                            found->second.artifact ? found->second.artifact->key : ShaderProgramKey{};
+                        m_resolvedMaterialPrograms.erase(found);
+                        const bool stillReferenced = std::any_of(
+                            m_resolvedMaterialPrograms.begin(), m_resolvedMaterialPrograms.end(),
+                            [&](const auto &entry) {
+                                return entry.second.artifact && entry.second.artifact->key == staleKey;
+                            });
+                        if (staleKey.IsValid() && !stillReferenced)
+                            RetireMaterialPipelineVariants(staleKey);
+                        throw UIShaderMaterialError("UI material GUID is missing or its retained generation is stale: " +
+                                                    binding.materialGuid);
+                    }
+                    found->second.validatedRender = m_materialRenderSerial;
+                }
+                if (found == m_resolvedMaterialPrograms.end()) {
+                    auto artifact = m_materialProgramResolver(binding.materialGuid, binding.generation, domain);
+                    if (artifact &&
+                        (!artifact->IsValid() || artifact->domain != domain || artifact->usesBindlessTextureABI))
+                        throw UIShaderMaterialError("Completed UI material has an incompatible shader artifact");
+                    found = m_resolvedMaterialPrograms
+                                .emplace(binding.materialGuid,
+                                         ResolvedMaterialProgram{binding.generation, m_materialRenderSerial,
+                                                                 std::move(artifact)})
+                                .first;
+                    if (found->second.artifact &&
+                        m_ownedMaterialPrograms.insert(found->second.artifact->key).second && m_materialProgramAcquire) {
+                        try {
+                            m_materialProgramAcquire(found->second.artifact->key);
+                        } catch (...) {
+                            m_ownedMaterialPrograms.erase(found->second.artifact->key);
+                            throw;
+                        }
+                    }
+                } else if (found->second.artifact &&
+                           (!found->second.artifact->IsValid() || found->second.artifact->domain != domain ||
+                            found->second.artifact->usesBindlessTextureABI)) {
+                    throw UIShaderMaterialError("Completed UI material has an incompatible shader artifact");
+                }
+
+                if (found->second.artifact && !found->second.artifact->properties.empty()) {
+                    if (!GetMaterialDescriptor(binding, *found->second.artifact).IsValid())
+                        return false; // Retain commands while this exact snapshot awaits its texture.
+                    data.descriptors[binding.materialGuid] = m_materialDescriptors.at(binding.materialGuid);
+                }
+                data.programs.emplace(binding.materialGuid, found->second);
+                if (found->second.artifact && data.ownedPrograms.insert(found->second.artifact->key).second &&
+                    m_materialProgramAcquire) {
+                    try {
+                        m_materialProgramAcquire(found->second.artifact->key);
+                    } catch (...) {
+                        data.ownedPrograms.erase(found->second.artifact->key);
+                        throw;
+                    }
+                }
+            } catch (const UIShaderMaterialError &error) {
+                const RejectedMaterial failure{binding.generation, error.textureGuid, error.textureGeneration};
+                m_rejectedMaterialGenerations[binding.materialGuid][domainIndex] = failure;
+                data.rejected[binding.materialGuid][domainIndex] = failure;
+                INXLOG_ERROR(error.what(), ". This completed UI draw is disabled until a new World publication.");
             }
         }
     }
     return true;
+}
+
+void InxScreenUIRenderer::WarmMaterials(const std::vector<UIShaderMaterialBinding> &screenMaterials,
+                                        const std::vector<UIShaderMaterialBinding> &worldMaterials)
+{
+    if (!m_initialized)
+        return;
+    if (m_fontTexturePublisher)
+        m_fontTexturePublisher();
+    ++m_materialRenderSerial;
+    const auto screenTarget = DefaultTarget(false);
+    const auto worldTarget = DefaultTarget(true);
+    const auto warmOne = [&](const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                             const rhi::GraphicsRenderingSignature &target, bool bothDepthModes) {
+        if (binding.materialGuid.empty())
+            return;
+        if (m_materialIdentityValidator && !m_materialIdentityValidator(binding.materialGuid, binding.generation))
+            return;
+        try {
+            (void)GetMaterialPipeline(binding, domain, &target, false, false);
+            if (bothDepthModes)
+                (void)GetMaterialPipeline(binding, domain, &target, true, false);
+            const auto found = m_resolvedMaterialPrograms.find(binding.materialGuid);
+            if (found != m_resolvedMaterialPrograms.end() && found->second.artifact &&
+                !found->second.artifact->properties.empty()) {
+                (void)GetMaterialDescriptor(binding, *found->second.artifact);
+            }
+        } catch (const UIShaderMaterialError &) {
+        }
+    };
+    for (const auto &binding : screenMaterials)
+        warmOne(binding, ShaderProgramDomain::ScreenUI, screenTarget, false);
+    for (const auto &binding : worldMaterials)
+        warmOne(binding, ShaderProgramDomain::WorldUI, worldTarget, true);
 }
 
 void InxScreenUIRenderer::SetAuthoringScreenMaterials(const std::vector<UIShaderMaterialBinding> &materials)
@@ -498,6 +634,8 @@ bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::G
     }
     if (!preparesDraw)
         return true;
+    if (!snapshot && m_fontTexturePublisher)
+        m_fontTexturePublisher();
     SnapshotScope selected(*this, snapshot);
     bool ready = true;
     for (const auto &binding : m_commandBindings[ListIndex(list)])
@@ -643,12 +781,14 @@ void InxScreenUIRenderer::BeginCommandPacket()
 {
     if (!m_initialized || m_recordingPacket || m_worldElementStart >= 0)
         throw std::logic_error("UI packet capture requires an initialized renderer outside another element");
+    m_packetGlyphsIncomplete = false;
     m_recordingPacket = std::make_shared<CommandPacket>();
 }
 
 void InxScreenUIRenderer::AbortCommandPacket()
 {
     m_commandCacheValid = false;
+    m_packetGlyphsIncomplete = false;
     m_recordingPacket.reset();
     m_worldElementStart = -1;
     m_pendingWorldElement = {};
@@ -668,12 +808,13 @@ std::shared_ptr<InxScreenUIRenderer::CommandPacket> InxScreenUIRenderer::EndComm
         output.commands.assign(source.CmdBuffer.begin(), source.CmdBuffer.end());
         while (!output.commands.empty() && !output.commands.back().ElemCount && !output.commands.back().UserCallback)
             output.commands.pop_back();
-        // Publish a referenced atlas before freezing its descriptor. An
-        // existing descriptor can still have new glyph pixels to upload.
+        // Publish a newly created atlas immediately so its descriptor and
+        // allocation lease exist when sealing this packet; incremental pixel
+        // updates to an already-published atlas batch once at frame capture.
         for (auto &command : output.commands) {
             const auto *texture = command.TexRef._TexData;
             if (m_fontTexturePublisher && texture &&
-                (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates))
+                (texture->Status == ImTextureStatus_WantCreate || texture->GetTexID() == 0))
                 m_fontTexturePublisher();
             const auto textureId = command.TexRef.GetTexID();
             if (texture && textureId == 0 && command.ElemCount != 0)
@@ -1264,8 +1405,10 @@ void InxScreenUIRenderer::AddText(ScreenUIList list, float minX, float minY, flo
     if (!dl || text.empty())
         return;
 
-    const textlayout::TextLayoutResult layout = textlayout::LayoutText(
+    const textlayout::TextLayoutResult &layout = textlayout::LayoutTextCached(
         {text, fontPath, ResolveFontSize(fontSize), wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
+    if (m_recordingPacket && layout.font != nullptr && !layout.GlyphsReady())
+        m_packetGlyphsIncomplete = true;
 
     const float hdrScale = ExtractHDRScale(r, g, b);
     ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
@@ -1304,6 +1447,8 @@ void InxScreenUIRenderer::AddTextGeometry(ScreenUIList list, float minX, float m
         *draw, minX, minY, maxX, maxY, {r, g, b, a}, alignX, alignY, scale, rotation, mirrorH, mirrorV, true, clip,
         world ? &m_pendingWorldElement.vertexDepths : nullptr, world ? m_worldElementStart : 0, opacity);
     draw->PopTextureID();
+    if (m_recordingPacket && geometry.GetLayout()->font != nullptr && !geometry.IsReadyForScale(scale))
+        m_packetGlyphsIncomplete = true;
     TrackHDRColorRange(list, firstVertex, draw->VtxBuffer.Size, hdrScale);
 }
 
@@ -1312,7 +1457,7 @@ std::pair<float, float> InxScreenUIRenderer::MeasureText(const std::string &text
                                                          float letterSpacing,
                                                          const std::vector<std::string> &fallbackFontPaths) const
 {
-    const textlayout::TextLayoutResult layout = textlayout::LayoutText(
+    const textlayout::TextLayoutResult &layout = textlayout::LayoutTextCached(
         {text, fontPath, ResolveFontSize(fontSize), wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
     return {layout.totalWidth, layout.totalHeight};
 }
@@ -1338,9 +1483,11 @@ void InxScreenUIRenderer::TrackHDRColorRange(ScreenUIList list, int vertexStart,
         // contract as retained packets. Capture sources when commands are
         // emitted, before a later atlas/source replacement can detach them.
         if (!m_recordingPacket && m_texturePublicationAcquire) {
-            if (m_fontTexturePublisher)
-                m_fontTexturePublisher();
             for (auto &command : GetDrawList(list)->CmdBuffer) {
+                const auto *texture = command.TexRef._TexData;
+                if (m_fontTexturePublisher && texture &&
+                    (texture->Status == ImTextureStatus_WantCreate || texture->GetTexID() == 0))
+                    m_fontTexturePublisher();
                 if (command.ElemCount && !command.UserCallback) {
                     RetainTexturePublication(static_cast<uint64_t>(command.GetTexID()));
                     command.TexRef = ImTextureRef(command.GetTexID());
@@ -1844,6 +1991,9 @@ void InxScreenUIRenderer::RetireMaterialDescriptor(const std::string &guid)
 
 void InxScreenUIRenderer::RetireMaterialResources(std::shared_ptr<UIMaterialDescriptor> resource)
 {
+    if (!resource || resource->retired || resource.use_count() > 1)
+        return;
+    resource->retired = true;
     m_rhiDevice->Release(resource->group);
     ReleaseRetiringBuffer(*m_rhiDevice, resource->uniform, m_deletionQueue);
     m_deletionQueue->Retire([resource = std::move(resource)] {});
@@ -1895,6 +2045,16 @@ void InxScreenUIRenderer::PruneUnusedMaterialPrograms()
         for (const auto &binding : bindings) {
             if (!binding.materialGuid.empty())
                 activeGuids.insert(binding.materialGuid);
+        }
+    }
+    for (const auto &weak : m_completedSnapshots) {
+        if (const auto snapshot = weak.lock()) {
+            for (const auto &bindings : snapshot->m_data->bindings) {
+                for (const auto &binding : bindings) {
+                    if (!binding.materialGuid.empty())
+                        activeGuids.insert(binding.materialGuid);
+                }
+            }
         }
     }
     std::vector<ShaderProgramKey> removedKeys;
@@ -2317,6 +2477,8 @@ bool InxScreenUIRenderer::PrepareWorldPipelines(const rhi::GraphicsRenderingSign
                                          : m_worldElementSpans;
     if (!m_initialized || worldElements.empty())
         return true;
+    if (!snapshot && m_fontTexturePublisher)
+        m_fontTexturePublisher();
     SnapshotScope selected(*this, snapshot);
     if (!m_enabled || !HasCommands(ScreenUIList::World))
         return true;

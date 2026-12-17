@@ -98,6 +98,11 @@ class BootstrapWiringMixin:
             sfm.new_scene()
             return True
 
+        def _open_scene(context):
+            return self.interaction_core.project_asset_interactions.open(
+                "scene", str(context.payload.get("path", "") or ""),
+            )
+
         def _scene_world(context) -> int:
             try:
                 return int(context.payload.get("world_id", 0) or 0)
@@ -554,6 +559,15 @@ class BootstrapWiringMixin:
                 display_name="New Scene",
                 category="File",
                 default_shortcut="Ctrl+N",
+                creates_user_action=False,
+            ),
+            EditorCommand(
+                "file.open_scene",
+                _open_scene,
+                display_name="Open Scene",
+                category="File",
+                can_execute=lambda context: bool(context.payload.get("path")),
+                creates_user_action=False,
             ),
             EditorCommand(
                 "file.save",
@@ -942,6 +956,7 @@ class BootstrapWiringMixin:
                 _open_scene_additive,
                 display_name="Open Scene Additive",
                 category="Scene",
+                creates_user_action=False,
                 can_execute=lambda context: bool(context.payload.get("source_path", "")),
             ),
             _panel_entry(
@@ -1030,7 +1045,9 @@ class BootstrapWiringMixin:
                 _toggle_play,
                 display_name="Play / Stop",
                 category="Play",
-                can_execute=lambda _context: pmm is not None,
+                can_execute=lambda _context: bool(
+                    pmm and (not pmm.is_edit_mode or not sfm.is_loading or pmm.is_entering)
+                ),
             ),
             EditorCommand(
                 "play.pause",
@@ -1442,7 +1459,9 @@ class BootstrapWiringMixin:
         from infernux.engine.i18n import t as _t
 
         # Native GUI builds own presentation work; simulation frames do not.
+        from infernux.engine.interaction import EditorInteractionCore
         from infernux.engine.ui.engine_status import EngineStatus
+        from infernux.engine.ui.viewport_utils import play_view_load_stage
 
         last_status = [None]
         last_hierarchy_header = [None]
@@ -1452,13 +1471,27 @@ class BootstrapWiringMixin:
             bootstrap = bootstrap_ref()
             if bootstrap is None:
                 return
+            sfm = bootstrap.scene_file_manager
+            stage = sfm.editor_load_stage if sfm and not sfm._is_play_mode() else None
+            EngineStatus.update_activity("editor_scene", stage, priority=25)
+            engine = getattr(bootstrap, "engine", None)
+            play = engine.get_play_mode_manager() if engine is not None else None
+            EngineStatus.update_activity("editor_play", play_view_load_stage(play.state) if play else None, priority=25)
+            core = EditorInteractionCore.instance()
+            EngineStatus.update_activity("editor_modal", core.modals.active_progress() if core else None, priority=30)
+            saves = core.documents.pending_save_titles() if core else ()
+            saving = None
+            if len(saves) == 1:
+                saving = (_t("editor.status.saving_document").format(document=saves[0]), None)
+            elif saves:
+                saving = (_t("editor.status.saving_documents").format(count=len(saves)), None)
+            EngineStatus.update_activity("editor_save", saving, priority=5)
             state = EngineStatus.get()
             if state != last_status[0]:
                 last_status[0] = state
                 text, progress, kind = state
                 bootstrap.status_bar.set_engine_status(text, progress, kind)
 
-            sfm = bootstrap.scene_file_manager
             prefab_mode = bool(sfm and sfm.is_prefab_mode)
             scene_name = sfm.get_display_name() if sfm else ""
             prefab_name = (

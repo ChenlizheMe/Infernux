@@ -62,6 +62,77 @@ void castSpheres(float radius, float3 target, float targetRadius, float3 directi
         acceptCast(normal, distance, target + targetRadius * normal, identity, best);
 }
 
+// The distance to the box core is exact even at a rounded edge. A simplex
+// fit to the rounded surface can have a positive witness distance but an
+// overlapping support plane at the very same point in the sweep.
+ConvexDistance castDistance(inout ConvexGeometry a, inout ConvexGeometry b, float tolerance,
+                            StructuredBuffer<uint4> geometryWords, out bool expand, out bool analytic, float overlapLimit = 0.0)
+{
+    const bool sphereFirst = a.shape.type.x == GeomSphere && b.shape.type.x == GeomBox;
+    analytic = sphereFirst || (b.shape.type.x == GeomSphere && a.shape.type.x == GeomBox);
+    if (!analytic)
+        return convexDistancePhase(a, b, tolerance, ConvexFarDistance, 64u, geometryWords, expand, true, overlapLimit);
+
+    expand = false;
+    const CartesianFrame box = sphereFirst ? b.frame : a.frame;
+    const float3 extent = sphereFirst ? b.shape.size.xyz : a.shape.size.xyz;
+    const float3 sphere = sphereFirst ? a.frame.position.xyz : b.frame.position.xyz;
+    const float radius = sphereFirst ? a.shape.size.x + 0.5 * a.margin : b.shape.size.x + 0.5 * b.margin;
+    const float rounding = 0.5 * (sphereFirst ? b.margin : a.margin);
+    const float3 center = inverseRotatePoint(box, sphere - box.position.xyz);
+    const float3 offset = center - clamp(center, -extent, extent);
+    float separation = length(offset);
+    float3 local;
+    if (separation > MinValue)
+        local = offset / separation;
+    else
+    {
+        const float3 depth = extent - abs(center);
+        uint axis = depth.y < depth.x ? 1u : 0u;
+        if (depth.z < depth[axis])
+            axis = 2u;
+        local = float3(0.0);
+        local[axis] = center[axis] > 0.0 ? 1.0 : -1.0;
+        separation = -depth[axis];
+    }
+    const float3 normal = rotatePoint(box, local);
+    ConvexDistance result = {};
+    result.distance = separation - (radius + rounding);
+    result.outward = sphereFirst ? normal : -normal;
+    result.first = sphere - normal * (sphereFirst ? radius : radius + result.distance);
+    result.second = result.first - result.outward * result.distance;
+    return result;
+}
+
+// A short GJK witness can lose enough direction bits to tilt its plane
+// across a flat face. The box axes give independent separating planes even
+// at zero distance. Project the core and apply the rounding radius once.
+void refineBoxCastPlane(ConvexGeometry a, ConvexGeometry b, inout float3 outward, inout float gap)
+{
+    const float3 offset = a.frame.position.xyz - b.frame.position.xyz;
+    for (uint i = 0u; i < 15u; ++i)
+    {
+        float3 axis;
+        if (i < 6u)
+            axis = frameAxis(i < 3u ? a.frame : b.frame, i % 3u);
+        else
+            axis = cross(frameAxis(a.frame, (i - 6u) / 3u), frameAxis(b.frame, i % 3u));
+        const float length2 = dot(axis, axis);
+        if (length2 <= 1.0e-12)
+            continue;
+        axis *= rsqrt(length2);
+        const float projection = dot(axis, offset);
+        const float candidate = abs(projection) - dot(abs(inverseRotatePoint(a.frame, axis)), a.shape.size.xyz) -
+                                dot(abs(inverseRotatePoint(b.frame, axis)), b.shape.size.xyz) -
+                                0.5 * (a.margin + b.margin);
+        if (candidate > gap)
+        {
+            gap = candidate;
+            outward = projection < 0.0 ? -axis : axis;
+        }
+    }
+}
+
 void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 direction, float closingLimit,
                     float3 faceNormal, uint edges, uint4 identity, ConvexPolytope workspace,
                     StructuredBuffer<uint4> geometryWords, RWStructuredBuffer<uint4> scratch,
@@ -81,9 +152,8 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
     for (uint step = 0; step < 64; ++step)
     {
         moving.frame.position.xyz = direction * travel;
-        bool expand;
-        const ConvexDistance seed = convexDistancePhase(moving, target, supportTolerance, ConvexFarDistance,
-                                                        64, geometryWords, expand, true);
+        bool expand, analytic;
+        const ConvexDistance seed = castDistance(moving, target, supportTolerance, geometryWords, expand, analytic);
         ConvexPenetration metric = {seed.first, seed.second, seed.distance, NoIndex, 0};
         float3 candidateOutward = outward;
         if (expand && step == 0)
@@ -106,7 +176,7 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
         {
             // A nearly coincident simplex can lose its separating direction.
             // The preceding support plane supplied the advance to this hit.
-            if (step == 0)
+            if (step == 0 || analytic)
                 outward = candidateOutward;
             witness = metric.second;
             reached = true;
@@ -116,9 +186,15 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
 
         // This support plane bounds distance from below. Its projected travel
         // keeps the cast on the approach side even with an approximate simplex.
-        const ConvexSupportPoint a = convexSupport(moving, -outward, geometryWords);
-        const ConvexSupportPoint b = convexSupport(target, outward, geometryWords);
-        const float gap = dot(outward, a.point - b.point);
+        float gap = metric.distance;
+        if (!analytic)
+        {
+            const ConvexSupportPoint a = convexSupport(moving, -outward, geometryWords);
+            const ConvexSupportPoint b = convexSupport(target, outward, geometryWords);
+            gap = dot(outward, a.point - b.point);
+            if (gap <= supportTolerance && moving.shape.type.x == GeomBox && target.shape.type.x == GeomBox)
+                refineBoxCastPlane(moving, target, outward, gap);
+        }
         const float closing = -dot(outward, direction);
         if (closing <= 0.0)
             return;

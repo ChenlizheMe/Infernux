@@ -204,6 +204,14 @@ struct SceneVisibilityPoseOffsets
     uint32_t firstBounds = 0;
 };
 
+/// One view prepares its fenced slots serially. Only the allocation sizes are
+/// shared so that rotating slots can rebind the same compiled graph imports.
+struct SceneMeshVisibilityCapacity
+{
+    std::array<uint64_t, visibility::BufferCount> bytes{};
+    uint64_t revision = 0;
+};
+
 /// Per-view storage. The live subset of each batch's range is written on GPU;
 /// the shader consumes it as a four-byte instance-rate vertex input.
 class SceneMeshVisibilityFrame final
@@ -211,7 +219,8 @@ class SceneMeshVisibilityFrame final
   public:
     static constexpr uint32_t ArgumentStride = 20;
 
-    explicit SceneMeshVisibilityFrame(std::shared_ptr<const SceneMeshVisibilityProgram> program);
+    explicit SceneMeshVisibilityFrame(std::shared_ptr<const SceneMeshVisibilityProgram> program,
+                                      std::shared_ptr<SceneMeshVisibilityCapacity> capacity = {});
     ~SceneMeshVisibilityFrame();
 
     SceneMeshVisibilityFrame(const SceneMeshVisibilityFrame &) = delete;
@@ -223,7 +232,7 @@ class SceneMeshVisibilityFrame final
                  const std::vector<SceneVisibilityBatch> &batches, const Frustum &frustum, uint32_t layerMask,
                  uint32_t planeMask, const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds = {},
                  const std::vector<SceneMeshInstanceSeed> &seeds = {}, uint64_t inputRevision = 0,
-                 SceneVisibilityPoseOffsets poseOffsets = {});
+                 SceneVisibilityPoseOffsets poseOffsets = {}, uint64_t topologyRevision = 0);
     [[nodiscard]] rhi::BufferHandle GetBuffer(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t GetBufferSize(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t UploadBytes() const noexcept;

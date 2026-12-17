@@ -19,14 +19,36 @@
 #include <core/log/InxLog.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <functional>
 #include <stdexcept>
 #include <unordered_set>
 
 namespace infernux
 {
 
+uint64_t SceneRenderGraph::GetGeometryResidencyIdentity() const noexcept
+{
+    if (m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() && m_appliedPlan->commands.empty() &&
+        m_renderView.kind != rhi::RenderViewKind::Scene && m_objectBindingIdentity != 0 &&
+        !m_appliedPlan->world->HasForcedBufferUpdate() && m_appliedPlan->world->MeshBufferIdentity() != 0) {
+        return m_appliedPlan->world->MeshBufferIdentity() ^
+               (m_appliedPlan->world->StructuralRevision() * 1099511628211ULL) ^
+               (m_appliedPlan->world->WorldId() * 1469598103934665603ULL);
+    }
+    return m_objectBindingIdentity;
+}
+
 void SceneRenderGraph::KeepGeometryResident() const
 {
+    if (m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() && m_appliedPlan->commands.empty() &&
+        m_renderView.kind != rhi::RenderViewKind::Scene) {
+        const auto &worldDraws = m_appliedPlan->world->DrawCalls().drawCalls;
+        const auto &currentDraws = GetCachedDrawCalls();
+        m_backend->vkCore->KeepObjectBuffers(worldDraws);
+        if (&worldDraws != &currentDraws)
+            m_backend->vkCore->KeepObjectBuffers(currentDraws);
+        return;
+    }
     m_backend->vkCore->KeepObjectBuffers(GetCachedDrawCalls());
     const auto &shadows = m_viewLighting.Lights().GetShadowFrame();
     if (!shadows.views.empty()) {
@@ -48,7 +70,7 @@ void SceneRenderGraph::RefreshDeferredFallbackPasses()
     auto &materials = core.GetMaterialPipelineManager();
     const std::array<uint64_t, 8> inputs{
         worldDrawsOnly ? world->WorldId() : 0, worldDrawsOnly ? world->StructuralRevision() : 0,
-        worldDrawsOnly ? world->ContentRevision() : 0, m_pythonGraphSourceRevision,
+        worldDrawsOnly ? world->MeshMaterialRevision() : 0, m_pythonGraphSourceRevision,
         m_particleDrawRegistry ? m_particleDrawRegistry->Revision() : 0,
         materials.GetPublicationGeneration(), InxMaterial::GetRoutingPublicationRevision(),
         core.GetShaderCache().GetRenderMetaRevision()};
@@ -57,6 +79,7 @@ void SceneRenderGraph::RefreshDeferredFallbackPasses()
     m_deferredFallbackInputs = inputs;
 
     std::vector<size_t> emptyPasses;
+    std::vector<size_t> depthPrepassPasses;
     if (worldDrawsOnly) {
         const auto &draws = world->DrawCalls().drawCalls;
         const auto &passes = m_pythonGraphDesc.passes;
@@ -74,12 +97,13 @@ void SceneRenderGraph::RefreshDeferredFallbackPasses()
                 command->materialFilter != GraphMaterialFilter::DeferredUnsupported ||
                 pass.clearColor || pass.clearDepth || pass.sideEffect || !pass.events.empty() ||
                 !pass.resolveColor.empty() || !pass.bufferAccesses.empty() ||
-                pass.writeColors.size() != 1 || !isViewAttachment(pass.writeColors.front().second, false) ||
-                !isViewAttachment(pass.writeDepth, true))
+                pass.writeColors.size() != 1 || pass.writeDepth.empty())
                 continue;
-            if (m_particleDrawRegistry &&
-                !m_particleDrawRegistry->SnapshotShared(command->queueMin, command->queueMax)->empty())
-                continue;
+            const bool viewAttachments = isViewAttachment(pass.writeColors.front().second, false) &&
+                                         isViewAttachment(pass.writeDepth, true);
+            const bool hasParticles =
+                m_particleDrawRegistry &&
+                !m_particleDrawRegistry->SnapshotShared(command->queueMin, command->queueMax)->empty();
             const auto needsFallback = [&](const DrawCall &draw) {
                 if (DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
                     return false;
@@ -96,12 +120,36 @@ void SceneRenderGraph::RefreshDeferredFallbackPasses()
                 return committed &&
                        SceneDrawMatchesMaterial(command->materialFilter, committed->shaderArtifact.get());
             };
-            if (std::none_of(draws.begin(), draws.end(), needsFallback))
+            size_t fallbackCount = 0;
+            bool allHaveDepthVariant = true;
+            for (const auto &draw : draws) {
+                if (!needsFallback(draw))
+                    continue;
+                ++fallbackCount;
+                if (!allHaveDepthVariant)
+                    continue;
+                const auto &material = draw.material;
+                const ShaderProgramArtifact *artifact = nullptr;
+                if (material) {
+                    artifact = material->GetSelectedShaderArtifact().get();
+                    if (!artifact && !material->IsRenderPublication()) {
+                        const auto *committed = materials.GetRenderData(material->GetMaterialKey());
+                        artifact = committed ? committed->shaderArtifact.get() : nullptr;
+                    }
+                }
+                if (!artifact || !artifact->FindVariant(ShaderCompileTarget::Depth))
+                    allHaveDepthVariant = false;
+            }
+            if (fallbackCount == 0 && viewAttachments && !hasParticles)
                 emptyPasses.push_back(index);
+            else if (allHaveDepthVariant && fallbackCount >= 4)
+                depthPrepassPasses.push_back(index);
         }
     }
-    if (emptyPasses != m_emptyDeferredFallbackPasses) {
+    if (emptyPasses != m_emptyDeferredFallbackPasses ||
+        depthPrepassPasses != m_depthPrepassDeferredFallbackPasses) {
         m_emptyDeferredFallbackPasses = std::move(emptyPasses);
+        m_depthPrepassDeferredFallbackPasses = std::move(depthPrepassPasses);
         m_needsRebuild = true;
         m_graphBuilt = false;
     }
@@ -117,13 +165,19 @@ bool SceneRenderGraph::PrepareMeshPipelines()
     auto &core = *m_backend->vkCore;
     const auto *meshes = m_backend->meshVisibility.get();
     const bool useShadows = !m_viewLighting.Lights().GetShadowFrame().views.empty();
-    const uint64_t pipelineSubmissionKey =
-        m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() && m_appliedPlan->commands.empty()
-            ? (m_appliedPlan->world->ContentRevision() ^
+    const bool stableWorldDraws =
+        m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() && m_appliedPlan->commands.empty();
+    uint64_t pipelineSubmissionKey =
+        stableWorldDraws
+            ? (m_appliedPlan->world->MeshMaterialRevision() ^
                (m_appliedPlan->world->StructuralRevision() * 1099511628211ULL) ^ m_objectBindingIdentity ^
-               (m_cachedSubmissionSignature * 1469598103934665603ULL) ^
-               (m_cachedShadowSourceRevision * 0x9e3779b97f4a7c15ULL))
+               (m_appliedPlan->world->WorldId() * 1469598103934665603ULL))
             : m_cachedSubmissionSignature;
+    if (stableWorldDraws) {
+        const auto &lighting = m_appliedPlan->world->Lighting();
+        if (lighting && lighting->skyboxMaterial)
+            pipelineSubmissionKey ^= std::hash<std::string>{}(lighting->skyboxMaterial->GetMaterialKey());
+    }
     const std::array inputs{pipelineSubmissionKey, m_resourceAccessRevision,
                             core.GetMaterialPipelineManager().GetPublicationGeneration(),
                             InxMaterial::GetRoutingPublicationRevision(),
@@ -134,7 +188,8 @@ bool SceneRenderGraph::PrepareMeshPipelines()
 
     bool ready = true;
     const auto &draws = GetCachedDrawCalls();
-    for (const auto &pass : m_pythonGraphDesc.passes) {
+    for (size_t passIndex = 0; passIndex < m_pythonGraphDesc.passes.size(); ++passIndex) {
+        const auto &pass = m_pythonGraphDesc.passes[passIndex];
         const auto *command = pass.PrimaryCommand();
         if (!command)
             continue;
@@ -159,6 +214,18 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         const auto descriptor = m_pythonMaterialPasses.find(pass.name);
         if (descriptor == m_pythonMaterialPasses.end())
             continue;
+        MaterialPassPipelineDescriptor activeDescriptor = descriptor->second;
+        const bool hasDepthPrepass = std::binary_search(m_depthPrepassDeferredFallbackPasses.begin(),
+                                                        m_depthPrepassDeferredFallbackPasses.end(), passIndex);
+        MaterialPassPipelineDescriptor depthPrepassDescriptor;
+        if (hasDepthPrepass) {
+            activeDescriptor.depthReadOnly = true;
+            activeDescriptor.depthPrepassCompleted = true;
+            depthPrepassDescriptor.target = ShaderCompileTarget::Depth;
+            depthPrepassDescriptor.depthFormat = activeDescriptor.depthFormat;
+            depthPrepassDescriptor.samples = activeDescriptor.samples;
+            depthPrepassDescriptor.invertCulling = activeDescriptor.invertCulling;
+        }
 
         const bool sky = command->type == GraphCommandType::DrawSkybox;
         const auto drawSet = sky ? RenderDrawSet::Skybox : RenderDrawSet::Scene;
@@ -176,13 +243,20 @@ bool SceneRenderGraph::PrepareMeshPipelines()
 
         std::array<std::unordered_set<const InxMaterial *>, 2> tracked;
         const auto prepare = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            if (material && tracked[visible].insert(material.get()).second)
-                ready &= core.PrepareMeshPassPipeline(material, descriptor->second, visible, command->materialFilter);
+            if (material && tracked[visible].insert(material.get()).second) {
+                ready &= core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
+                if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
+                    ready &= core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible,
+                                                          command->materialFilter);
+            }
         };
-        for (size_t index = 0; index < draws.size(); ++index) {
-            const auto &draw = draws[index];
-            if (!draw.frustumVisible || DrawSetForDomain(draw.identity.domain) != drawSet ||
-                (instances && instances->ContainsInstance(draws, index, draw.identity)))
+        // Sky draws are appended by the view, outside the World's mesh list.
+        // Their first pipeline must be ready before this view can publish.
+        const auto &passDraws = stableWorldDraws && !sky ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
+        for (size_t index = 0; index < passDraws.size(); ++index) {
+            const auto &draw = passDraws[index];
+            if ((!stableWorldDraws && !draw.frustumVisible) || DrawSetForDomain(draw.identity.domain) != drawSet ||
+                (instances && instances->ContainsInstance(passDraws, index, draw.identity)))
                 continue;
             const auto &source = core.GetDrawMaterial(draw);
             if (!sky && !SceneDrawMatchesSource(source->GetRenderQueue(), source->GetPassTag(), command->queueMin,
@@ -191,7 +265,8 @@ bool SceneRenderGraph::PrepareMeshPipelines()
             const auto binding = ResolveSceneDrawMaterial(draw, source, command->rendererSelection.get(), overrideMaterial);
             if (binding.material) {
                 prepare(*binding.material, false);
-                if (uploadingGeometry && usesUnorderedVisible && !overrideMaterial && !command->rendererSelection)
+                if (usesUnorderedVisible && !overrideMaterial && !command->rendererSelection &&
+                    (!draw.skinBoneMatrices || draw.skinBoneMatrices->empty()))
                     prepare(*binding.material, true);
             }
         }
@@ -204,14 +279,18 @@ bool SceneRenderGraph::PrepareMeshPipelines()
             }
     }
     if (!m_worldUIDepthPipelinePasses.empty()) {
+        const auto &depthDraws = stableWorldDraws ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
+        const auto *instances = !uploadingGeometry && meshes && meshes->active ? meshes : nullptr;
         for (const auto id : m_backend->viewGraph.CompiledPassOrder()) {
             const auto found = m_worldUIDepthPipelinePasses.find(id);
             if (found == m_worldUIDepthPipelinePasses.end())
                 continue;
             const auto &replay = found->second;
-            std::unordered_set<const InxMaterial *> materials;
-            for (const auto &draw : draws) {
-                if (!draw.frustumVisible || draw.objectId == replay.excludedObjectId ||
+            const bool usesVisiblePrepass =
+                replay.excludedObjectId == 0 && UsesUnorderedSceneMeshBatches(replay.draw);
+            std::array<std::unordered_set<const InxMaterial *>, 2> materials;
+            for (const auto &draw : depthDraws) {
+                if ((!stableWorldDraws && !draw.frustumVisible) || draw.objectId == replay.excludedObjectId ||
                     DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
                     continue;
                 const auto &material = core.GetDrawMaterial(draw);
@@ -219,8 +298,12 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                     !SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), replay.draw.queueMin,
                                             replay.draw.queueMax, replay.draw.passTag, false))
                     continue;
-                if (materials.insert(material.get()).second)
+                if (materials[0].insert(material.get()).second)
                     ready &= core.PrepareMeshPassPipeline(material, replay.target, false, replay.draw.materialFilter);
+                if (usesVisiblePrepass && (uploadingGeometry || instances) &&
+                    materials[1].insert(material.get()).second) {
+                    ready &= core.PrepareMeshPassPipeline(material, replay.target, true, replay.draw.materialFilter);
+                }
             }
         }
     }
@@ -241,22 +324,34 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
     const bool hasStableWorldPlan =
         m_hasCachedDrawCalls && m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() &&
         m_appliedPlan->commands.empty() && m_objectBindingIdentity != 0;
+    const auto *skyboxMaterial =
+        hasStableWorldPlan && m_cachedRenderers.ContainsDomain(RenderDomain::Skybox) && m_appliedPlan->world->Lighting()
+            ? m_appliedPlan->world->Lighting()->skyboxMaterial.get() : nullptr;
+    bool reusedCachedResourceDraws = false;
+    std::vector<const DrawCall *> resourceDraws;
     if (hasStableWorldPlan && !m_outlinePassesEnabled && m_cachedMaterialResourceScan.valid &&
         m_cachedMaterialResourceScan.worldId == m_appliedPlan->world->WorldId() &&
         m_cachedMaterialResourceScan.structuralRevision == m_appliedPlan->world->StructuralRevision() &&
-        m_cachedMaterialResourceScan.contentRevision == m_appliedPlan->world->ContentRevision() &&
+        m_cachedMaterialResourceScan.meshMaterialRevision == m_appliedPlan->world->MeshMaterialRevision() &&
         m_cachedMaterialResourceScan.objectBindingIdentity == m_objectBindingIdentity &&
         m_cachedMaterialResourceScan.shadowMeshIdentity == m_cachedShadowMeshIdentity &&
+        m_cachedMaterialResourceScan.cameraMask == m_cachedCameraView.cullingMask &&
+        m_cachedMaterialResourceScan.skyboxMaterial == skyboxMaterial &&
         !m_cachedMaterialResourceScan.hasParameterBuffers) {
         bool anyMaterialResources = false;
-        for (const auto &mat : m_cachedMaterialResourceScan.uniqueMaterials) {
+        // Texture asset publication can change membership before the next
+        // immutable World snapshot adopts the material's new version.
+        bool materialVersionsMatch = m_cachedMaterialResourceScan.uniqueMaterials.size() ==
+                                     m_cachedMaterialResourceScan.uniqueMaterialVersions.size();
+        for (size_t index = 0; index < m_cachedMaterialResourceScan.uniqueMaterials.size(); ++index) {
+            const auto &mat = m_cachedMaterialResourceScan.uniqueMaterials[index];
             m_backend->vkCore->PrepareMaterialTextureAssets(mat);
-            if (!mat->GetRenderTextures().empty() || !mat->GetBuffers().empty()) {
+            materialVersionsMatch &= index < m_cachedMaterialResourceScan.uniqueMaterialVersions.size() &&
+                                     mat->GetVersion() == m_cachedMaterialResourceScan.uniqueMaterialVersions[index];
+            if (!mat->GetRenderTextures().empty() || !mat->GetBuffers().empty())
                 anyMaterialResources = true;
-                break;
-            }
         }
-        if (!anyMaterialResources) {
+        if (materialVersionsMatch && !anyMaterialResources) {
             bool anyOverrideResources = false;
             for (const auto &pass : m_pythonGraphDesc.passes) {
                 const auto *command = pass.PrimaryCommand();
@@ -315,56 +410,98 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
                 }
                 return;
             }
+        } else if (materialVersionsMatch) {
+            const auto &viewDraws = GetCachedDrawCalls();
+            resourceDraws.reserve(m_cachedMaterialResourceScan.viewResourceDrawIndices.size());
+            for (const size_t idx : m_cachedMaterialResourceScan.viewResourceDrawIndices) {
+                if (idx < viewDraws.size() && viewDraws[idx].frustumVisible)
+                    resourceDraws.push_back(&viewDraws[idx]);
+            }
+            reusedCachedResourceDraws = true;
         }
     }
 
-    std::vector<const DrawCall *> resourceDraws;
-    std::unordered_set<const InxMaterial *> seenUniqueMats;
-    std::vector<std::shared_ptr<InxMaterial>> uniqueMats;
-    bool sawParameterBuffers = false;
-    const InxMaterial *lastPreparedMat = nullptr;
-    bool lastMatHasResources = false;
-    for (const auto &draw : GetCachedDrawCalls()) {
-        if (!draw.frustumVisible)
-            continue;
-        const InxMaterial *matPtr = draw.material.get();
-        if (matPtr != lastPreparedMat) {
-            m_backend->vkCore->PrepareMaterialTextureAssets(draw.material);
-            if (matPtr && seenUniqueMats.insert(matPtr).second)
-                uniqueMats.push_back(draw.material);
-            lastPreparedMat = matPtr;
-            lastMatHasResources =
-                matPtr && (!matPtr->GetRenderTextures().empty() || !matPtr->GetBuffers().empty());
-        }
-        const bool hasRendererBuffers = draw.parameterBlock && !draw.parameterBlock->buffers.empty();
-        sawParameterBuffers |= hasRendererBuffers;
-        if (lastMatHasResources || hasRendererBuffers)
-            resourceDraws.push_back(&draw);
-    }
-    if (hasStableWorldPlan) {
-        const InxMaterial *lastShadowMat = nullptr;
-        for (const auto &draw : GetCachedShadowDrawCalls()) {
-            if (!draw.castsShadows)
+    if (!reusedCachedResourceDraws) {
+        std::unordered_set<const InxMaterial *> seenUniqueMats;
+        std::vector<std::shared_ptr<InxMaterial>> uniqueMats;
+        std::vector<size_t> viewResourceIndices;
+        bool sawParameterBuffers = false;
+        bool sawShadowMaterialResources = false;
+        const InxMaterial *lastPreparedMat = nullptr;
+        bool lastMatHasResources = false;
+        // World draw metadata is camera-independent. Only the submitted list
+        // owns this view's layer filtering and its appended skybox draws.
+        const auto &scanDraws = GetCachedDrawCalls();
+        for (size_t drawIdx = 0; drawIdx < scanDraws.size(); ++drawIdx) {
+            const auto &draw = scanDraws[drawIdx];
+            if (!hasStableWorldPlan && !draw.frustumVisible)
                 continue;
-            if (draw.parameterBlock && !draw.parameterBlock->buffers.empty())
-                sawParameterBuffers = true;
             const InxMaterial *matPtr = draw.material.get();
-            if (matPtr && matPtr != lastShadowMat) {
-                lastShadowMat = matPtr;
-                if (seenUniqueMats.insert(matPtr).second)
+            if (matPtr != lastPreparedMat) {
+                m_backend->vkCore->PrepareMaterialTextureAssets(draw.material);
+                if (matPtr && seenUniqueMats.insert(matPtr).second)
                     uniqueMats.push_back(draw.material);
+                lastPreparedMat = matPtr;
+                lastMatHasResources =
+                    matPtr && (!matPtr->GetRenderTextures().empty() || !matPtr->GetBuffers().empty());
             }
+            const bool hasRendererBuffers = draw.parameterBlock && !draw.parameterBlock->buffers.empty();
+            sawParameterBuffers |= hasRendererBuffers;
+            if (hasStableWorldPlan && lastMatHasResources)
+                viewResourceIndices.push_back(drawIdx);
+            if (draw.frustumVisible && (lastMatHasResources || hasRendererBuffers))
+                resourceDraws.push_back(&draw);
         }
-        m_cachedMaterialResourceScan.worldId = m_appliedPlan->world->WorldId();
-        m_cachedMaterialResourceScan.structuralRevision = m_appliedPlan->world->StructuralRevision();
-        m_cachedMaterialResourceScan.contentRevision = m_appliedPlan->world->ContentRevision();
-        m_cachedMaterialResourceScan.objectBindingIdentity = m_objectBindingIdentity;
-        m_cachedMaterialResourceScan.shadowMeshIdentity = m_cachedShadowMeshIdentity;
-        m_cachedMaterialResourceScan.hasParameterBuffers = sawParameterBuffers;
-        m_cachedMaterialResourceScan.uniqueMaterials = std::move(uniqueMats);
-        m_cachedMaterialResourceScan.valid = true;
-    } else {
-        m_cachedMaterialResourceScan = {};
+        if (hasStableWorldPlan) {
+            const InxMaterial *lastShadowMat = nullptr;
+            bool lastShadowHasRes = false;
+            for (const auto &draw : GetCachedShadowDrawCalls()) {
+                if (!draw.castsShadows)
+                    continue;
+                if (draw.parameterBlock && !draw.parameterBlock->buffers.empty())
+                    sawParameterBuffers = true;
+                const InxMaterial *matPtr = draw.material.get();
+                if (matPtr && matPtr != lastShadowMat) {
+                    lastShadowMat = matPtr;
+                    lastShadowHasRes = false;
+                    if (!matPtr->GetRenderTextures().empty() || !matPtr->GetBuffers().empty()) {
+                        const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
+                        const auto program = material ? material->shaderArtifact : nullptr;
+                        if (program) {
+                            const auto readsResource = [&](const auto &resource) {
+                                return SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
+                                                                      ShaderCodeTarget::SpirV, resource.first);
+                            };
+                            lastShadowHasRes = std::any_of(matPtr->GetRenderTextures().begin(),
+                                                           matPtr->GetRenderTextures().end(), readsResource) ||
+                                               std::any_of(matPtr->GetBuffers().begin(), matPtr->GetBuffers().end(),
+                                                           readsResource);
+                        }
+                    }
+                    if (seenUniqueMats.insert(matPtr).second)
+                        uniqueMats.push_back(draw.material);
+                }
+                if (matPtr && lastShadowHasRes)
+                    sawShadowMaterialResources = true;
+            }
+            m_cachedMaterialResourceScan.worldId = m_appliedPlan->world->WorldId();
+            m_cachedMaterialResourceScan.structuralRevision = m_appliedPlan->world->StructuralRevision();
+            m_cachedMaterialResourceScan.meshMaterialRevision = m_appliedPlan->world->MeshMaterialRevision();
+            m_cachedMaterialResourceScan.objectBindingIdentity = m_objectBindingIdentity;
+            m_cachedMaterialResourceScan.shadowMeshIdentity = m_cachedShadowMeshIdentity;
+            m_cachedMaterialResourceScan.cameraMask = m_cachedCameraView.cullingMask;
+            m_cachedMaterialResourceScan.skyboxMaterial = skyboxMaterial;
+            m_cachedMaterialResourceScan.hasParameterBuffers = sawParameterBuffers;
+            m_cachedMaterialResourceScan.hasShadowMaterialResources = sawShadowMaterialResources;
+            m_cachedMaterialResourceScan.uniqueMaterials = std::move(uniqueMats);
+            m_cachedMaterialResourceScan.uniqueMaterialVersions.clear();
+            for (const auto &material : m_cachedMaterialResourceScan.uniqueMaterials)
+                m_cachedMaterialResourceScan.uniqueMaterialVersions.push_back(material->GetVersion());
+            m_cachedMaterialResourceScan.viewResourceDrawIndices = std::move(viewResourceIndices);
+            m_cachedMaterialResourceScan.valid = true;
+        } else {
+            m_cachedMaterialResourceScan = {};
+        }
     }
     const auto readBuffers = [&](const std::string &pass, const DrawCall &draw, bool parameters) {
         if (draw.material)
@@ -383,41 +520,45 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
     for (const auto &pass : m_pythonGraphDesc.passes) {
         const auto *command = pass.PrimaryCommand();
         if (command && command->type == GraphCommandType::DrawShadowCasters) {
+            if (reusedCachedResourceDraws && !m_cachedMaterialResourceScan.hasShadowMaterialResources)
+                continue;
             const auto &shadowViews = m_viewLighting.Lights().GetShadowFrame().views;
             if (shadowViews.empty())
                 continue;
             uint32_t shadowLayers = 0;
             for (const auto &view : shadowViews)
                 shadowLayers |= view.cullingMask;
-            const InxMaterial *lastEmptyShadowMat = nullptr;
+            std::unordered_set<const InxMaterial *> shadowMaterials;
             for (const auto &draw : GetCachedShadowDrawCalls()) {
                 if (draw.castsShadows && (draw.layerMask & shadowLayers) && draw.material) {
-                    if (draw.material.get() == lastEmptyShadowMat)
-                        continue;
+                    const bool hasParameterBuffers = draw.parameterBlock && !draw.parameterBlock->buffers.empty();
                     if (draw.material->GetRenderQueue() < command->queueMin ||
-                        draw.material->GetRenderQueue() > command->queueMax) {
-                        lastEmptyShadowMat = draw.material.get();
+                        draw.material->GetRenderQueue() > command->queueMax ||
+                        (!hasParameterBuffers && !shadowMaterials.insert(draw.material.get()).second))
                         continue;
-                    }
                     const auto &textures = draw.material->GetRenderTextures();
                     const auto &buffers = draw.material->GetBuffers();
-                    if (textures.empty() && buffers.empty()) {
-                        lastEmptyShadowMat = draw.material.get();
+                    if (textures.empty() && buffers.empty() && !hasParameterBuffers) {
                         continue;
                     }
-                    if (!textures.empty()) {
-                        const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
-                        const auto program = material ? material->shaderArtifact : nullptr;
-                        if (program && program->FindVariant(ShaderCompileTarget::Shadow))
-                            for (const auto &binding : program->properties) {
-                                if (!binding.IsTexture())
-                                    continue;
-                                if (const auto texture = textures.find(binding.name); texture != textures.end())
-                                    reads.push_back({pass.name, texture->second,
-                                                     draw.material->GetRenderTextureGeneration(binding.name)});
-                            }
-                    }
-                    readBuffers(pass.name, draw, false);
+                    const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
+                    const auto program = material ? material->shaderArtifact : nullptr;
+                    if (!program)
+                        continue;
+                    for (const auto &[name, texture] : textures)
+                        if (SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
+                                                          ShaderCodeTarget::SpirV, name))
+                            reads.push_back({pass.name, texture, draw.material->GetRenderTextureGeneration(name)});
+                    for (const auto &[name, buffer] : buffers)
+                        if (buffer && (!hasParameterBuffers || !draw.parameterBlock->buffers.count(name)) &&
+                            SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
+                                                           ShaderCodeTarget::SpirV, name))
+                            bufferReads.push_back({pass.name, buffer});
+                    if (hasParameterBuffers)
+                        for (const auto &[name, buffer] : draw.parameterBlock->buffers)
+                            if (buffer && SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
+                                                                        ShaderCodeTarget::SpirV, name))
+                                bufferReads.push_back({pass.name, buffer});
                 }
             }
             continue;
@@ -705,8 +846,12 @@ std::vector<rhi::SubmissionDependency> SceneRenderGraph::GetBufferReadDependenci
                 add(ticket, poseStages);
     }
     const auto rayProducer = raytracing::RayGeometryProducer(m_worldRayPublication);
-    if (rayProducer.IsValid() && m_worldRayBuffers[0])
-        add(rayProducer, accessStages(m_worldRayBuffers[0]->GetBuffer()));
+    if (rayProducer.IsValid() && (m_worldRayBuffers[0] || m_worldRayBuffers[1])) {
+        auto stages = m_worldRayBuffers[0] ? accessStages(m_worldRayBuffers[0]->GetBuffer()) : rhi::PipelineStage::None;
+        if (m_worldRayBuffers[1])
+            stages = stages | accessStages(m_worldRayBuffers[1]->GetBuffer());
+        add(rayProducer, stages);
+    }
     return dependencies;
 }
 

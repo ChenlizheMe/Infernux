@@ -125,6 +125,7 @@ void VulkanBackendContext::BeginShutdown() noexcept
     m_services->alive = false;
     m_services->collect = {};
     m_services->framePressure = {};
+    m_services->readbackPool.clear();
     Device().WaitIdleForShutdown();
     Device().SetShuttingDown(true);
     m_presentation.SetSkipWaitIdle(true);
@@ -137,6 +138,21 @@ void VulkanBackendContext::ReleasePresentation() noexcept
     // slots until normal collection or final compute-queue teardown.
     m_presentation.Destroy();
     Device().DestroySurface();
+}
+
+bool VulkanBackendContext::CreateWindowSurface(SDL_Window *window)
+{
+    return m_devices.Primary().CreateWindowSurface(window);
+}
+
+bool VulkanBackendContext::RecreateWindowSurface(SDL_Window *window)
+{
+    return m_devices.Primary().RecreateWindowSurface(window);
+}
+
+void VulkanBackendContext::ReleaseWindowSurface() noexcept
+{
+    m_devices.Primary().DestroySurface();
 }
 
 void VulkanBackendContext::Destroy() noexcept

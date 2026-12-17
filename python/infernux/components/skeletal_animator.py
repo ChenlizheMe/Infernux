@@ -20,6 +20,7 @@ from infernux.core.anim_state_machine import (
     AnimStateMachine, AnimState, AnimTransition,
 )
 from infernux.core.animation_clip3d import AnimationClip3D
+from infernux.core._timeline_playback import TimelinePlayback
 from infernux.core.asset_ref import AnimStateMachineRef
 from infernux.debug import Debug
 from infernux.graph.types import ValueType
@@ -124,9 +125,8 @@ class SkeletalAnimator(InxComponent):
     _last_native_take_name: str = ""
     _last_native_pose_key = None
     _duration_cache: Dict[tuple[str, str], float] = per_instance(dict)
-    _current_timeline = None
+    _timeline_playback = None
     _timeline_cache: Dict[str, object] = per_instance(dict)
-    _timeline_base = None
 
     _asset_mutation_service = None
     _asset_mutation_listener = None
@@ -139,8 +139,7 @@ class SkeletalAnimator(InxComponent):
         self._clip_cache = {}
         self._duration_cache = {}
         self._timeline_cache = {}
-        self._current_timeline = None
-        self._timeline_base = None
+        self._timeline_playback = None
         self._last_native_take_name = ""
         self._last_native_pose_key = None
         self._current_state = None
@@ -196,7 +195,7 @@ class SkeletalAnimator(InxComponent):
                         and self._last_native_pose_key is None):
                     self._sync_native_runtime_playback()
             return
-        if self._current_timeline is not None:
+        if self._timeline_playback is not None:
             self._update_timeline(delta_time)
             return
         if not self._current_clip:
@@ -343,8 +342,8 @@ class SkeletalAnimator(InxComponent):
 
     @property
     def normalized_time(self) -> float:
-        if self._current_timeline is not None:
-            dur = max(1e-6, float(self._current_timeline.duration))
+        if self._timeline_playback is not None:
+            dur = self._timeline_playback.span
             state = self._get_current_state()
             if state is None or state.loop:
                 return (self._elapsed % dur) / dur
@@ -509,7 +508,7 @@ class SkeletalAnimator(InxComponent):
         phase = self.normalized_time if same_state else 0.0
         old_elapsed = self._elapsed
         old_duration = self._animation_state_duration()
-        had_timeline = self._current_timeline is not None
+        previous_playback = self._timeline_playback if same_state else None
 
         self._clip_cache.clear()
         self._timeline_cache.clear()
@@ -547,7 +546,11 @@ class SkeletalAnimator(InxComponent):
                        for entry, live, authored in zip(previous.clips, self._group_weights, weights)]
         self._fsm = replacement
         self._pending_fsm = None
-        self._current_state, self._current_clip, self._current_timeline = state, clip, timeline
+        self._current_state, self._current_clip = state, clip
+        self._timeline_playback = (
+            TimelinePlayback(timeline, self.game_object.transform, previous=previous_playback)
+            if timeline is not None else None
+        )
         self._group_clips, self._group_weights = group, weights
         new_duration = self._animation_state_duration()
         same_duration = old_duration == new_duration or new_duration <= 0.0
@@ -559,25 +562,21 @@ class SkeletalAnimator(InxComponent):
         self._last_native_pose_key = None
         if not same_state or timeline is not None:
             self._clear_blend_state()
-        if timeline is not None:
-            if not same_state or not had_timeline:
-                self._capture_timeline_base()
-            self._last_timeline_pose = None
-            self._apply_timeline(timeline, self._elapsed)
+        if self._timeline_playback is not None:
+            self._timeline_playback.apply(self.game_object.transform, self._elapsed)
         if not group:
             self._sample_imported_curves(clip, self.normalized_time)
         self._sync_native_runtime_playback()
 
     def _animation_state_duration(self) -> float:
-        timeline = self._current_timeline
+        timeline = self._timeline_playback
         return float(timeline.duration) if timeline is not None else self._state_duration()
 
     def on_after_deserialize(self):
         self._clip_cache = {}
         self._duration_cache = {}
         self._timeline_cache = {}
-        self._current_timeline = None
-        self._timeline_base = None
+        self._timeline_playback = None
         self._last_native_take_name = ""
         self._last_native_pose_key = None
         self._parameters = {}
@@ -590,7 +589,7 @@ class SkeletalAnimator(InxComponent):
         self._pending_fsm = None
         self._current_state = None
         self._current_clip = None
-        self._current_timeline = None
+        self._timeline_playback = None
         self._elapsed = 0.0
         self._parameters = {}
         self._curve_values = {}
@@ -665,63 +664,11 @@ class SkeletalAnimator(InxComponent):
         return timeline
 
     def _update_timeline(self, delta_time: float):
-        """Advance + apply a timeline state, driving the owner GameObject transform."""
-        tl = self._current_timeline
-        if tl is None or not self._playing:
+        if not self._playing:
             return
-        state = self._get_current_state()
-        playback_revision = self._playback_revision
-        # Looping is decided by the owning FSM state, not the timeline asset.
-        loop = bool(state.loop) if state is not None else True
-        if self._playing:
-            speed = self.playback_speed * (state.speed if state else 1.0)
-            self._elapsed += delta_time * speed
-            dur = max(1e-6, float(tl.duration))
-            if self._elapsed >= dur:
-                # Evaluate exit-time transitions at the final pose before wrapping.
-                self._apply_timeline(tl, dur)
-                self._try_auto_transition()
-                if self._playback_revision == playback_revision and self._playing:
-                    if loop:
-                        self._elapsed = self._elapsed % dur
-                    else:
-                        self._elapsed = dur
-                        self._playing = False
-                        self._state_completed = True
-                    self._apply_timeline(tl, self._elapsed)
-                return
-        self._apply_timeline(tl, self._elapsed)
-        self._try_auto_transition()
-
-    def _capture_timeline_base(self):
-        """Snapshot the owner's local transform as the additive base for a timeline."""
-        transform = self.game_object.transform
-        position = transform.local_position
-        rotation = transform.local_euler_angles
-        scale = transform.local_scale
-        self._timeline_base = (
-            [float(position.x), float(position.y), float(position.z)],
-            [float(rotation.x), float(rotation.y), float(rotation.z)],
-            [float(scale.x), float(scale.y), float(scale.z)],
-        )
-
-    def _apply_timeline(self, tl, t: float):
-        """Sample *tl* at time *t* and write the local transform of the owner."""
-        sampled = tl.sample(t)
-        if sampled is None:
-            return
-        pos, rot, scl = sampled
-        if getattr(tl, "apply_mode", "additive") == "additive":
-            bp, br, bs = self._timeline_base or ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-            pos = [bp[0] + pos[0], bp[1] + pos[1], bp[2] + pos[2]]
-            rot = [br[0] + rot[0], br[1] + rot[1], br[2] + rot[2]]
-            scl = [bs[0] * scl[0], bs[1] * scl[1], bs[2] * scl[2]]
-        transform = self.game_object.transform
-        pose = tuple(float(value) for value in (*pos, *rot, *scl))
-        if pose == getattr(self, "_last_timeline_pose", None):
-            return
-        transform.set_local_trs(*pose)
-        self._last_timeline_pose = pose
+        if self._timeline_playback.advance(self, delta_time, self._get_current_state(),
+                                           self.game_object.transform, self._try_auto_transition):
+            self._state_completed = True
 
     def _state_duration(self) -> float:
         if self._current_state is not None and self._current_state.kind == "group":
@@ -802,14 +749,12 @@ class SkeletalAnimator(InxComponent):
             self._current_clip = None
             self._group_clips = []
             self._group_weights = []
-            self._current_timeline = timeline
+            self._timeline_playback = TimelinePlayback(timeline, self.game_object.transform)
             self._elapsed = 0.0
             self._prev_event_norm = 0.0
             self._playing = True
             self._state_completed = False
-            self._capture_timeline_base()  # additive deltas apply on top of this
-            self._last_timeline_pose = None
-            self._apply_timeline(self._current_timeline, 0.0)
+            self._timeline_playback.apply(self.game_object.transform, 0.0)
             self._sync_native_runtime_playback()
             return True
 
@@ -826,7 +771,7 @@ class SkeletalAnimator(InxComponent):
             )
             return False
         self._playback_revision += 1
-        self._current_timeline = None
+        self._timeline_playback = None
         next_elapsed = 0.0
         if preserve_phase and previous_clip is not None:
             previous_duration = self._state_duration()
@@ -1041,8 +986,8 @@ class SkeletalAnimator(InxComponent):
         return self._current_state
 
     def _exit_time_gate_ok(self, state: AnimState) -> bool:
-        if self._current_timeline is not None:
-            dur = max(1e-6, float(self._current_timeline.duration))
+        if self._timeline_playback is not None:
+            dur = self._timeline_playback.span
             thr = max(0.0, min(1.0, float(getattr(state, "exit_time_normalized", 1.0))))
             progress = min(max(self._elapsed / dur, 0.0), 1.0)
             return progress + 1e-7 >= thr
@@ -1077,8 +1022,8 @@ class SkeletalAnimator(InxComponent):
     def _evaluate_condition(self, transition: AnimTransition) -> bool:
         if not transition.conditions:
             state = self._get_current_state()
-            if self._current_timeline is not None:
-                return bool(state and not state.loop and self._elapsed >= self._current_timeline.duration)
+            if self._timeline_playback is not None:
+                return bool(state and not state.loop and self._elapsed >= self._timeline_playback.duration)
             duration = self._state_duration()
             if duration <= 0.0:
                 return False

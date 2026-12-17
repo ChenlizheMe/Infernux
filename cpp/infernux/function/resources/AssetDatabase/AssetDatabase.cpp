@@ -724,9 +724,11 @@ bool AssetDatabase::RestoreCachedCatalog()
         previousPhase = now;
     };
 
+    const auto rootKey = FilesystemPathKey(m_projectRoot);
+    const auto rootKeyPath = ToFsPath(rootKey);
     AssetIndex cached;
     try {
-        if (!cached.Load(m_assetStartupCachePath, FilesystemPathKey(m_projectRoot))) {
+        if (!cached.Load(m_assetStartupCachePath, rootKey)) {
             INXLOG_INFO("AssetDatabase: no committed startup catalog is available");
             return false;
         }
@@ -739,7 +741,11 @@ bool AssetDatabase::RestoreCachedCatalog()
     reportPhase("load_index");
 
     WorkingSet restored;
-    restored.assetIndex = cached;
+    const size_t entryCount = cached.Size();
+    restored.guidToPath.reserve(entryCount);
+    restored.pathToGuid.reserve(entryCount);
+    restored.metas.reserve(entryCount);
+    restored.importResults.reserve(entryCount);
     restored.fileStates.reserve(cached.Size());
     std::unordered_map<std::string, std::vector<std::string>> dependencies;
     dependencies.reserve(cached.Size());
@@ -759,7 +765,7 @@ bool AssetDatabase::RestoreCachedCatalog()
             }
         }
         if (!HasCurrentBuiltinTextureMetadata(entry.metadata, path, entry.readOnly) ||
-            !HasCurrentPluginPageTextureMetadata(entry.metadata, path, m_projectRoot))
+            !HasCurrentIndexedPluginPageTextureMetadata(entry.metadata, normalizedPath, rootKeyPath))
             return false;
         const auto extension = asset_formats::SourceExtension(path);
         if (entry.importSucceeded && (extension == ".scene" || extension == ".prefab") &&
@@ -774,6 +780,7 @@ bool AssetDatabase::RestoreCachedCatalog()
         dependencies.emplace(entry.guid, entry.dependencies);
     }
     reportPhase("rebuild_working_set");
+    restored.assetIndex = std::move(cached);
 
     const uint64_t queryGeneration = m_queryGeneration + 1;
     auto query = BuildQuerySnapshotArtifact(restored.guidToPath, restored.pathToGuid, restored.metas,
@@ -789,7 +796,7 @@ bool AssetDatabase::RestoreCachedCatalog()
     InstallQuerySnapshot(std::move(query));
     reportPhase("publish");
     m_assetIndexDirty = false;
-    INXLOG_INFO("AssetDatabase: restored ", cached.Size(), " cached editor asset identities from ",
+    INXLOG_INFO("AssetDatabase: restored ", entryCount, " cached editor asset identities from ",
                 m_assetStartupCachePath);
     return true;
 }
@@ -1257,6 +1264,23 @@ std::vector<std::string> AssetDatabase::GetAllGuids() const
     result.reserve(snapshot->guidToPath.size());
     for (const auto &pair : snapshot->guidToPath) {
         result.push_back(pair.first);
+    }
+    return result;
+}
+
+std::vector<std::pair<std::string, std::string>> AssetDatabase::GetScriptGuidPaths() const
+{
+    const auto snapshot = LoadQuerySnapshot();
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto &[guid, meta] : snapshot->metas) {
+        const auto path = snapshot->guidToPath.find(guid);
+        if (!meta || path == snapshot->guidToPath.end())
+            continue;
+        // Source typing is published by the importer. Standalone bytecode can
+        // also be a managed file rather than an imported source Script.
+        if (meta->GetResourceType() == ResourceType::Script ||
+            asset_formats::SourceExtension(path->second) == ".pyc")
+            result.emplace_back(guid, path->second);
     }
     return result;
 }
@@ -1805,6 +1829,31 @@ std::string AssetDatabase::ShaderCatalog::FindShaderPathById(const std::string &
 std::shared_ptr<const AssetCatalogSnapshot> AssetDatabase::ShaderCatalog::GetCatalogSnapshot() const
 {
     return m_query->catalog;
+}
+
+uint64_t AssetDatabase::ShaderCatalog::GetGeneration() const noexcept
+{
+    return m_query->generation;
+}
+
+std::vector<ShaderSourceMetadata> AssetDatabase::ShaderCatalog::GetSourceMetadata() const
+{
+    std::vector<ShaderSourceMetadata> result;
+    for (const auto &[guid, meta] : m_query->metas) {
+        const auto path = m_query->guidToPath.find(guid);
+        if (!meta || path == m_query->guidToPath.end() ||
+            !asset_formats::FindShaderSourceKind(path->second) || ShaderPathIndexKey(*meta).empty())
+            continue;
+        const auto id = meta->GetDataAs<std::string>("shader_id");
+        // Incomplete declarations still participate in the native ID conflict
+        // rule, but cannot become choices until their picker metadata publishes.
+        if (!id.empty())
+            result.push_back({guid, path->second, id, meta->GetDataAs<std::string>("type"),
+                              meta->HasKey("shader_domain") ? meta->GetDataAs<std::string>("shader_domain") : "",
+                              !meta->HasKey("shader_hidden") || !meta->HasKey("shader_domain") ||
+                                  meta->GetDataAs<bool>("shader_hidden")});
+    }
+    return result;
 }
 
 std::string AssetDatabase::FindShaderGuidById(const std::string &shaderId, const std::string &shaderType) const

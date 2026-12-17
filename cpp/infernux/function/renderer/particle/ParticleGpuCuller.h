@@ -40,6 +40,7 @@ struct GpuParticleCullerDesc
 {
     uint32_t capacity = 0;
     uint32_t vertexCount = 0;
+    float visibilityRadiusScale = 1.0f;
     rhi::BufferHandle visibility;
     // Ribbon connectivity still needs authored ribbon flags. Ordinary
     // instance culling never dereferences this full render payload.
@@ -99,6 +100,10 @@ class ParticleGpuCuller
     {
         return m_vertexCount;
     }
+    [[nodiscard]] float VisibilityRadiusScale() const noexcept
+    {
+        return m_visibilityRadiusScale;
+    }
     [[nodiscard]] rhi::BufferHandle VisibilityBuffer() const noexcept
     {
         return m_visibility;
@@ -139,16 +144,19 @@ class ParticleGpuCuller
                                                    const std::array<float, PlaneCount * 4> &frustumPlanes,
                                                    bool viewEnabled = true) const;
     INFERNUX_PARTICLE_RUNTIME_API void RecordCull(const rhi::ComputeCommandEncoder &encoder,
-                                                  const std::array<float, PlaneCount * 4> &frustumPlanes) const;
+                                                  const std::array<float, PlaneCount * 4> &frustumPlanes,
+                                                  rhi::BufferHandle sceneHiZ = {}) const;
     INFERNUX_PARTICLE_RUNTIME_API void RecordFinalize(const rhi::ComputeCommandEncoder &encoder) const;
 
   private:
     void Record(const rhi::ComputeCommandEncoder &encoder, const ParticleComputePipeline &pipeline,
                 const GpuParticleCullConstants &constants, uint32_t groups) const;
+    [[nodiscard]] rhi::BindGroupHandle ResolveHiZBindGroup(rhi::BufferHandle sceneHiZ) const;
 
     rhi::Device *m_device = nullptr;
     uint32_t m_capacity = 0;
     uint32_t m_vertexCount = 0;
+    float m_visibilityRadiusScale = 1.0f;
     rhi::BufferHandle m_visibility;
     rhi::BufferHandle m_ribbonInstances;
     rhi::BufferHandle m_sourceIndirectArguments;
@@ -159,6 +167,7 @@ class ParticleGpuCuller
     rhi::BufferHandle m_visibleIndices;
     rhi::BufferHandle m_drawIndirectArguments;
     rhi::BufferHandle m_sortDispatchArguments;
+    mutable std::vector<std::pair<rhi::BufferHandle, rhi::BindGroupHandle>> m_hizGroups;
     std::unique_ptr<ParticleComputePipeline> m_resetPipeline;
     std::unique_ptr<ParticleComputePipeline> m_cullPipeline;
     std::unique_ptr<ParticleComputePipeline> m_finalizePipeline;

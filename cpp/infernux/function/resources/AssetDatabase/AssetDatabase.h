@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -91,6 +92,12 @@ struct RefreshedShaderSource
     std::string previousPath;
 };
 
+struct ShaderSourceMetadata
+{
+    std::string guid, path, shaderId, stage, domain;
+    bool hidden = false;
+};
+
 class AssetCatalogSnapshot final
 {
   public:
@@ -153,6 +160,8 @@ class AssetDatabase : public NativeLifetimeOwner
         [[nodiscard]] std::string GetPathFromGuid(const std::string &guid) const;
         [[nodiscard]] std::string FindShaderPathById(const std::string &id, const std::string &stage) const;
         [[nodiscard]] std::shared_ptr<const AssetCatalogSnapshot> GetCatalogSnapshot() const;
+        [[nodiscard]] uint64_t GetGeneration() const noexcept;
+        [[nodiscard]] std::vector<ShaderSourceMetadata> GetSourceMetadata() const;
 
       private:
         friend class AssetDatabase;
@@ -329,6 +338,9 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Get all GUIDs
     [[nodiscard]] std::vector<std::string> GetAllGuids() const;
 
+    /// Script identities from one published catalog; includes cooked bytecode.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> GetScriptGuidPaths() const;
+
     /// @brief Get all asset paths from one published database generation.
     [[nodiscard]] std::vector<std::string> GetAllAssetPaths() const;
 
@@ -461,6 +473,27 @@ class AssetDatabase : public NativeLifetimeOwner
     {
         return m_lastRefreshImportMilliseconds;
     }
+    struct ImportProfile
+    {
+        std::string path;
+        ResourceType resourceType = ResourceType::DefaultText;
+        size_t wave = 0;
+        uint64_t sourceBytes = 0;
+        uint64_t storageBytes = 0;
+        double admittedMilliseconds = 0.0;
+        double workerStartMilliseconds = 0.0;
+        double sourceMilliseconds = 0.0;
+        double importerMilliseconds = 0.0;
+        double validationMilliseconds = 0.0;
+        double stageSubmitMilliseconds = 0.0;
+        double workerEndMilliseconds = 0.0;
+        double completionObservedMilliseconds = 0.0;
+        bool succeeded = false;
+    };
+    [[nodiscard]] const std::vector<ImportProfile> &GetLastRefreshImportProfile() const noexcept
+    {
+        return m_lastRefreshImportProfile;
+    }
     [[nodiscard]] double GetLastRefreshIndexBuildMilliseconds() const noexcept
     {
         return m_lastRefreshIndexBuildMilliseconds;
@@ -558,6 +591,8 @@ class AssetDatabase : public NativeLifetimeOwner
     {
         std::vector<AssetScanRoot> roots;
         std::string assetIndexPath;
+        std::string transactionJournalPath;
+        std::string projectRoot;
         std::string normalizedProjectRoot;
         uint64_t expectedQueryGeneration = 0;
     };
@@ -570,6 +605,7 @@ class AssetDatabase : public NativeLifetimeOwner
         AssetFileFingerprint source;
         AssetFileFingerprint meta;
         bool readOnly = false;
+        bool reusableIndexEntry = false;
     };
 
     struct AssetScanArtifact
@@ -633,15 +669,19 @@ class AssetDatabase : public NativeLifetimeOwner
 
     struct WorkerImport
     {
+        std::unique_ptr<ImportProfile> profile;
         size_t assetIndex = 0;
         AssetImporter *importer = nullptr;
         ImportRequest request;
         AssetFileFingerprint expectedSource;
         std::optional<ImportArtifact> artifact;
-        std::shared_ptr<FrameCpuStorageClaim> storage;
         std::optional<DocumentTransactionEntry> stagedTexture;
         std::shared_ptr<DocumentWriteTicket> stageWrite;
         std::exception_ptr stageFailure;
+        std::vector<DocumentTransactionEntry> coldModelWrites;
+        size_t coldModelWriteCursor = 0;
+        std::exception_ptr coldModelPreparationFailure;
+        std::exception_ptr coldModelStageFailure;
         std::string error;
         std::thread::id producerThread;
         std::optional<size_t> skeletonDependency;
@@ -885,7 +925,25 @@ class AssetDatabase : public NativeLifetimeOwner
         std::vector<WorkerMetadataOutput> metadataOutputs;
         std::unordered_set<std::string> stagedTextureGuids;
         std::vector<size_t> importWave;
-        uint64_t importStorageWaitBytes = 0;
+        bool coldModelStaging = false;
+        std::vector<size_t> coldModelReady;
+        size_t coldModelReadyCursor = 0;
+        struct ModelStageReceipt
+        {
+            size_t workerIndex = 0;
+            std::shared_ptr<DocumentWriteTicket> ticket;
+        };
+        std::array<ModelStageReceipt, 2> coldModelStages;
+        uint64_t coldModelStageBytes = 0;
+        // Fixed after ImportPrepare. Only the completion mutex publishes worker
+        // results to the synchronous drain; metadata publication stays owner-only.
+        std::mutex importCompletionMutex;
+        std::condition_variable importCompletionChanged;
+        std::vector<uint8_t> importWorkerFinished;
+        uint32_t importCompletedCount = 0;
+        uint32_t importObservedCount = 0;
+        bool profileImports = false;
+        size_t importProfileWave = 0;
         std::exception_ptr metadataWriteFailure;
         std::exception_ptr indexBuildFailure;
         std::optional<AssetIndex> builtAssetIndex;
@@ -986,8 +1044,11 @@ class AssetDatabase : public NativeLifetimeOwner
     [[nodiscard]] bool ContinuePendingMetadataMerge(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] bool ContinuePendingMetadataPublish(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] bool ContinuePendingImportPrepare(const std::shared_ptr<PendingRefreshCommit> &state);
-    [[nodiscard]] bool BeginNextImportWave(const std::shared_ptr<PendingRefreshCommit> &state, bool drain);
+    [[nodiscard]] bool BeginNextImportWave(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] static bool AreImportWaveWritesComplete(const PendingRefreshCommit &state);
+    static void ServiceImportWaveWrites(PendingRefreshCommit &state, bool drain);
+    void StageColdModelTextures(PendingRefreshCommit &state);
+    [[nodiscard]] static bool ObserveColdModelStages(PendingRefreshCommit &state, bool wait);
     [[nodiscard]] static bool FinishImportWave(PendingRefreshCommit &state, bool managed, bool drain);
     [[nodiscard]] bool ContinuePendingImportMerge(const std::shared_ptr<PendingRefreshCommit> &state);
     void QueueRefreshMetadataOutput(const std::shared_ptr<PendingRefreshCommit> &state,
@@ -1153,6 +1214,7 @@ class AssetDatabase : public NativeLifetimeOwner
     double m_lastRefreshJournalApplyMilliseconds = 0.0;
     double m_lastRefreshRestoreMilliseconds = 0.0;
     double m_lastRefreshImportMilliseconds = 0.0;
+    std::vector<ImportProfile> m_lastRefreshImportProfile;
     double m_lastRefreshIndexBuildMilliseconds = 0.0;
     double m_lastRefreshIndexSaveMilliseconds = 0.0;
     bool m_lastRefreshIndexBuildOnWorker = false;
@@ -1176,6 +1238,8 @@ class AssetDatabase : public NativeLifetimeOwner
     std::exception_ptr m_refreshFailure;
     std::vector<ShaderDiagnostic> m_editorStartupShaderDiagnostics;
     bool m_preferApply = false;
+    bool m_isStartupRefresh = false;
+    bool m_startupRescanUsed = false;
 
   public:
     /// @brief Set a meta-creation loader for a resource type.

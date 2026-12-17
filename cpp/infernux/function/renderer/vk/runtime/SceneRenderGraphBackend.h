@@ -2,6 +2,7 @@
 
 #include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/particle/ParticleGpuDrawRegistry.h>
 #include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/ViewGlobalsBinding.h>
 #include <function/renderer/vk/VkDescriptorManager.h>
@@ -64,8 +65,9 @@ struct SceneRenderGraph::BackendState
     GraphWorkReadCache<std::shared_ptr<const RenderGraphWorkStorage::BoundPasses>> workReadCache;
 
     vk::ResourceHandle worldSurfaceHandle;
-    std::array<vk::ResourceHandle, 2> worldRayHandles{};
+    std::array<vk::ResourceHandle, 3> worldRayHandles{};
     std::unique_ptr<VkSceneMeshVisibility> meshVisibility;
+    particle::ParticleGpuDrawRegistry::SnapshotHandle loweredParticleDrawSnapshot;
 
     struct PerViewBufferBindingState
     {

@@ -26,7 +26,7 @@ from infernux.engine.ui import (
 )
 from infernux.engine.ui import panel_state as _panel_state
 
-_TOTAL_STEPS = 14
+_TOTAL_STEPS = 15
 _INITIAL_GAME_WARMUP_TIMEOUT_SECONDS = 12.0
 
 
@@ -164,6 +164,9 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
                 self.plugin_manager.catch_up_preloads()
             self._prewarm_inspector_metadata()
 
+        self._report_progress("Preparing particle artifacts\u2026")
+        self._ensure_particle_artifacts()
+
         self._report_progress("Loading scene\u2026")
         self._load_initial_scene()
         self._warmup_initial_editor_scene()
@@ -217,12 +220,12 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
             Debug.log(message)
 
     def _ensure_particle_artifacts(self) -> None:
-        """Compile missing or stale particle Library products before the first frame."""
+        """Prepare particle Library products before starting interactive rendering."""
         from infernux.particle.artifact import ParticleArtifactRegistry
 
         ParticleArtifactRegistry.ensure_project_compiled(
             self.project_path,
-            raise_on_error=True,
+            prepare_runtime=True,
         )
 
     def _ensure_project_requirements(self):

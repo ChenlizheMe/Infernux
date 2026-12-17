@@ -303,6 +303,27 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
     }
 }
 
+ComputeKernel::ComputeKernel(std::shared_ptr<ComputeKernel> pipeline,
+                             const std::vector<ComputeBufferBinding> &bufferBindings)
+    : m_host(pipeline->m_host),
+      m_sharedPipeline(pipeline->m_sharedPipeline ? pipeline->m_sharedPipeline : std::move(pipeline)),
+      m_entryPoint(m_sharedPipeline->m_entryPoint), m_pushConstantBytes(m_sharedPipeline->m_pushConstantBytes)
+{
+    const auto &owner = *m_sharedPipeline;
+    if (owner.m_graphProgram || bufferBindings.size() != owner.m_bufferBindings.size())
+        throw std::invalid_argument("Shared compute pipeline requires the same buffer layout");
+    for (const auto &binding : bufferBindings) {
+        const auto found = std::find(owner.m_bufferBindings.begin(), owner.m_bufferBindings.end(), binding.slot);
+        if (found == owner.m_bufferBindings.end() ||
+            std::find(m_bufferBindings.begin(), m_bufferBindings.end(), binding.slot) != m_bufferBindings.end())
+            throw std::invalid_argument("Shared compute pipeline requires a permutation of its buffer slots");
+        const auto index = static_cast<size_t>(found - owner.m_bufferBindings.begin());
+        m_bufferBindings.push_back(binding.slot);
+        m_bufferBindingTypes.push_back(owner.m_bufferBindingTypes[index]);
+        m_defaultBufferAccesses.push_back(owner.m_defaultBufferAccesses[index]);
+    }
+}
+
 ComputePipelineDesc ComputeKernel::DescribePipeline(ShaderModuleHandle shader, const std::string &entryPoint) const
 {
     ComputePipelineDesc desc;
@@ -337,6 +358,8 @@ void ComputeKernel::WaitForPipeline()
 
 bool ComputeKernel::PreparePipeline(bool wait)
 {
+    if (m_sharedPipeline)
+        return m_sharedPipeline->PreparePipeline(wait);
     if (!m_deferredPipeline)
         return true;
     const auto &source = *m_deferredPipeline;
@@ -415,7 +438,7 @@ ComputeKernel::PreparedDispatch ComputeKernel::PrepareDispatch(
                                   std::move(bufferSlices));
     if (!result.pipeline.IsValid()) {
         (void)PreparePipeline(true);
-        result.pipeline = m_pipeline;
+        result.pipeline = PipelineHandle();
         BindDispatchStorage(result, std::move(graphReads));
     }
     return result;
@@ -500,8 +523,8 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
                 throw std::invalid_argument("Counted compute bindings alias writable count or payload storage");
         }
     }
-    if (m_pipeline.IsValid()) {
-        result.pipeline = m_pipeline;
+    if (const auto pipeline = PipelineHandle(); pipeline.IsValid()) {
+        result.pipeline = pipeline;
         BindDispatchStorage(result, std::move(graphReads));
     }
     result.bufferAccesses = std::move(bufferAccesses);
@@ -539,7 +562,7 @@ void ComputeKernel::ValidateDispatch(const std::vector<ComputeBufferAccess> &buf
 {
     if (!m_host.IsAlive())
         throw std::runtime_error("Compute kernel device is retired");
-    if (!m_layout.IsValid())
+    if (!LayoutHandle().IsValid())
         throw std::runtime_error("Compute kernel is closed");
     if (bufferAccesses.size() != m_bufferBindings.size())
         throw std::invalid_argument("Compute kernel buffer binding count does not match its compiled layout");
@@ -760,7 +783,7 @@ class ComputeDispatchBlock final
     {
         if (!m_plan.dispatches.empty() &&
             std::equal(m_plan.kernels.begin(), m_plan.kernels.end(), m_pipelines.begin(),
-                       [](const auto &kernel, auto pipeline) { return kernel->m_pipeline == pipeline; }) &&
+                       [](const auto &kernel, auto pipeline) { return kernel->PipelineHandle() == pipeline; }) &&
             std::all_of(m_transfer->bindings.begin(), m_transfer->bindings.end(),
                         [](const auto &binding) { return binding.state->GetAllocation().get() == binding.allocation; }))
             return;
@@ -768,7 +791,7 @@ class ComputeDispatchBlock final
         std::vector<ComputePipelineHandle> pipelines;
         pipelines.reserve(plan.kernels.size());
         for (const auto &kernel : plan.kernels)
-            pipelines.push_back(kernel->m_pipeline);
+            pipelines.push_back(kernel->PipelineHandle());
         auto transfer = ComputeValueTransfer::Compile(plan.dispatches, 0, plan.dispatches.size());
         m_plan = std::move(plan);
         m_pipelines = std::move(pipelines);
@@ -898,15 +921,17 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             barrierBefore = true;
             indirectBarrier = true;
         }
-        for (const auto &[buffer, current] : currentAccesses) {
-            const auto found = pendingAccesses.find(buffer);
-            if (found == pendingAccesses.end())
-                continue;
-            const auto previous = found->second;
-            constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
-            if ((previous & write) != 0 || (current & write) != 0) {
-                barrierBefore = true;
-                break;
+        if (!dispatch.concurrentWithPrevious) {
+            for (const auto &[buffer, current] : currentAccesses) {
+                const auto found = pendingAccesses.find(buffer);
+                if (found == pendingAccesses.end())
+                    continue;
+                const auto previous = found->second;
+                constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
+                if ((previous & write) != 0 || (current & write) != 0) {
+                    barrierBefore = true;
+                    break;
+                }
             }
         }
         if (barrierBefore)
@@ -1281,10 +1306,13 @@ bool ComputeCompletion::Observe(const ComputeHost &host, SubmissionTicket ticket
 void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::vector<uint64_t> &signature)
 {
     // Use the layout identity while a deferred pipeline is still compiling.
+    const auto layout = work.kernel->LayoutHandle();
     signature.insert(signature.end(),
-                     {work.kernel->m_layout.index, work.kernel->m_layout.generation, work.groupCountX, work.groupCountY,
+                     {layout.index, layout.generation, work.groupCountX, work.groupCountY,
                       work.groupCountZ, work.allocations.size(), work.IsIndirect(), work.indirectOffset.value_or(0),
                       work.bufferSlices.size()});
+    const auto &slots = work.kernel->GetBufferBindings();
+    signature.insert(signature.end(), slots.begin(), slots.end());
     for (size_t index = 0; index < work.allocations.size(); ++index) {
         signature.push_back(work.allocations[index]->GetByteSize());
         signature.push_back(static_cast<uint64_t>(work.bufferAccesses[index]));
@@ -1341,6 +1369,15 @@ PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<Comput
 PreparedComputeBatch::~PreparedComputeBatch()
 {
     Cancel();
+}
+
+std::shared_ptr<PreparedComputeBatch> PreparedComputeBatch::CreatePipelinePreparation(
+    ComputeHost &host, const std::vector<std::shared_ptr<ComputeKernel>> &kernels)
+{
+    auto result = std::shared_ptr<PreparedComputeBatch>(new PreparedComputeBatch(
+        host, {}, {}, {}, {}, {}, ComputeBatchSignature::Omit));
+    result->RequirePipelines(kernels);
+    return result;
 }
 
 std::shared_ptr<PreparedComputeBatch> PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
@@ -1475,10 +1512,38 @@ bool PreparedComputeBatch::RequiresPreparation() const
     return false;
 }
 
+bool PreparedComputeBatch::PreparePipelines()
+{
+    m_host.RequireAlive();
+    bool ready = true;
+    if (m_batch)
+        for (const auto &kernel : m_batch->kernels)
+            ready &= kernel->TryPreparePipeline();
+    if (ready)
+        m_pipelinePrerequisitesPending = false;
+    return ready;
+}
+
+bool PreparedComputeBatch::IsPipelinePreparationBlocked() const
+{
+    if (!m_batch)
+        return false;
+    bool pending = false;
+    for (const auto &kernel : m_batch->kernels) {
+        const auto &pipeline = kernel->PipelineOwner();
+        if (!pipeline.m_deferredPipeline)
+            continue;
+        if (!pipeline.m_pendingPipeline || pipeline.m_pendingPipeline->preparation.IsReady())
+            return false;
+        pending = true;
+    }
+    return pending;
+}
+
 void PreparedComputeBatch::RequirePipelines(const std::vector<std::shared_ptr<ComputeKernel>> &kernels)
 {
     for (const auto &kernel : kernels) {
-        if (!kernel || !kernel->m_deferredPipeline)
+        if (!kernel || !kernel->PipelineOwner().m_deferredPipeline)
             continue;
         auto &preparation = m_batch->kernels;
         if (std::find(preparation.begin(), preparation.end(), kernel) == preparation.end())
@@ -1493,12 +1558,13 @@ std::optional<bool> PreparedComputeBatch::WaitForPreparation(uint64_t maxWaitNan
     if (!m_batch)
         return std::nullopt;
     for (const auto &kernel : m_batch->kernels) {
-        if (!kernel->m_pendingPipeline)
+        const auto &pending = kernel->PipelineOwner().m_pendingPipeline;
+        if (!pending)
             continue;
-        if (kernel->m_pendingPipeline->preparation.wait)
+        if (pending->preparation.wait)
             return kernel->PreparePipeline(true);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(maxWaitNanoseconds);
-        const auto &completion = kernel->m_pendingPipeline->preparation.completion;
+        const auto &completion = pending->preparation.completion;
         if (!completion.WaitUntil(deadline))
             return false;
         return kernel->TryPreparePipeline();
@@ -1557,7 +1623,11 @@ uint64_t PreparedComputeBatch::GetPreparationBytes() const
     uint64_t bytes = 0;
     for (const auto &state : WriterStates()) {
         const auto current = state->GetAllocation();
-        if (current->m_readers && !state->m_disjointRingReuse &&
+        const bool hasReusableSpare =
+            state->m_reuseOverwrites && OverwritesBeforeRead(*state) &&
+            std::any_of(state->m_overwriteSpares.begin(), state->m_overwriteSpares.end(),
+                        [](const auto &spare) { return spare && spare.use_count() == 1; });
+        if (current->m_readers && !state->m_disjointRingReuse && !hasReusableSpare &&
             std::none_of(m_writeVersions.begin(), m_writeVersions.end(),
                          [&](const auto &version) { return version.target == state; }))
             bytes += current->GetByteSize();
@@ -1593,9 +1663,10 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
             std::shared_ptr<ComputeBufferAllocation> allocation;
             // Any queued consumer or frozen view still owns its physical allocation.
             auto &spares = state->m_overwriteSpares;
-            const auto reusable = overwrites ? std::find_if(spares.begin(), spares.end(),
-                                                            [](const auto &spare) { return spare.use_count() == 1; })
-                                             : spares.end();
+            const auto reusable = (overwrites && state->m_reuseOverwrites)
+                                      ? std::find_if(spares.begin(), spares.end(),
+                                                     [](const auto &spare) { return spare && spare.use_count() == 1; })
+                                      : spares.end();
             if (reusable != spares.end()) {
                 allocation = std::move(*reusable);
                 allocation->m_initialized.clear();
@@ -1676,11 +1747,11 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
             if (static_cast<uint8_t>(work.bufferAccesses[index]) & static_cast<uint8_t>(ComputeBufferAccess::Write))
                 include(m_batch->writtenBuffers, allocation);
         }
-        if (!rebound && work.pipeline == work.kernel->m_pipeline && work.group.IsValid())
+        if (!rebound && work.pipeline == work.kernel->PipelineHandle() && work.group.IsValid())
             return false;
         if (!rebound)
             rebound = std::make_shared<ComputeKernel::PreparedDispatch>(ComputeKernel::PreparedDispatch(work));
-        rebound->pipeline = work.kernel->m_pipeline;
+        rebound->pipeline = work.kernel->PipelineHandle();
         work.kernel->BindDispatchStorage(*rebound);
         entry = std::move(rebound);
         return true;
@@ -2184,7 +2255,7 @@ BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_pt
     }
 
     BindGroupDesc groupDesc;
-    groupDesc.layout = m_layout;
+    groupDesc.layout = LayoutHandle();
     SetBufferBindings(groupDesc, buffers, {});
     const auto group = m_host.device.CreateBindGroup(groupDesc);
     if (!group.IsValid())
@@ -2203,7 +2274,7 @@ ComputeKernel::ResolveRetainedBindGroup(const std::vector<std::shared_ptr<Comput
                                         const std::vector<ComputeBufferSlice> &slices)
 {
     BindGroupDesc description;
-    description.layout = m_layout;
+    description.layout = LayoutHandle();
     SetBufferBindings(description, buffers, slices);
     for (const auto &resource : m_graphReadBindings) {
         const auto &binding = resource.binding;
@@ -2474,14 +2545,15 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
         if (range.offset > capacity || range.byteSize > capacity - range.offset)
             throw std::out_of_range("Compute work binding range exceeds its allocation");
     };
-    const auto requireRead = [&](const ComputeWorkRange &range) {
+    const auto requireRead = [&](const ComputeWorkRange &range, const ComputeKernel &reader) {
         if (const auto &external = m_slots[range.slot].external; external) {
             if (!external->HasInitializedRange(range.offset, range.byteSize))
                 throw std::invalid_argument("Compute work external input lacks an initialized logical range");
             intervals::Add(initialized[range.slot], range.offset, range.offset + range.byteSize);
         }
         if (!intervals::Contains(initialized[range.slot], range.offset, range.offset + range.byteSize))
-            throw std::invalid_argument("Compute work reads storage without a prior complete writer or input port");
+            throw std::invalid_argument("Compute work reads storage without a prior complete writer or input port: " +
+                                        reader.GetEntryPoint() + ", slot " + std::to_string(range.slot));
     };
     m_portIndices.reserve(m_ports.size());
     for (size_t index = 0; index < m_ports.size(); ++index) {
@@ -2530,7 +2602,7 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
             if (arguments.byteSize != ComputeIndirectArguments::ByteSize)
                 throw std::invalid_argument("Compute work indirect input must contain exactly three uint32 values");
             ValidateIndirectRange(m_slots[arguments.slot].allocation, arguments.offset);
-            requireRead(arguments);
+            requireRead(arguments, *dispatch.kernel);
         }
         std::optional<PrefixValue<uint32_t>> produced;
         if (dispatch.prefix) {
@@ -2562,7 +2634,7 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
             if (dispatch.kernel->m_bufferBindingTypes[index] == BindingType::UniformBuffer && Writes(binding.access))
                 throw std::invalid_argument("Compute work uniform bindings must be read-only");
             if (Reads(binding.access) && !ReadsPrefix(dispatch.prefix, index))
-                requireRead(binding.range);
+                requireRead(binding.range, *dispatch.kernel);
         }
         ValidateWorkAliases(dispatch, identities);
         for (const auto &fact : dispatch.completeWrites) {
@@ -2798,6 +2870,7 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
         dispatch.groupCountY = operation.groupCountY;
         dispatch.groupCountZ = operation.groupCountZ;
         dispatch.bufferSlices = WorkBufferSlices(operation.bindings);
+        dispatch.concurrentWithPrevious = operation.concurrentWithPrevious;
         dispatch.proof.emplace();
         dispatch.proof->writes = operation.completeWrites;
         dispatch.proof->prefix = operation.prefix;

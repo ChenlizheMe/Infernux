@@ -224,9 +224,8 @@ def run_player(project_path: str, engine_log_level=LogLevel.Info, *, _prepare_ru
 
     Opens the first scene declared by BuildManifest.json, applies its display
     mode (fullscreen borderless or windowed with a custom resolution), and
-    reveals the window after runtime startup.
-    A project-configured splash remains optional and Play starts after it has
-    finished; the engine does not impose a default loading window.
+    reveals the window for the startup splash or a black background while
+    the initial scene and GPU pipelines finish preparing.
     """
     from infernux.application import Application
     from .player_bootstrap import PlayerBootstrap
@@ -287,14 +286,13 @@ def run_player(project_path: str, engine_log_level=LogLevel.Info, *, _prepare_ru
             window_icon=window_icon,
             window_resizable=window_resizable,
             render_output=manifest["render_output"],
+            gpu_physics=manifest.get("gpu_physics"),
         )
         bootstrap.run(prepare_runtime_modules=_prepare_runtime_modules)
         bootstrap.engine._set_process_owned_exit()
 
         if not bootstrap.engine.get_native_engine().exit_requested:
             bootstrap.engine.set_window_title(title)
-            if display_mode == "fullscreen_borderless":
-                bootstrap.engine.set_fullscreen(True)
             bootstrap.engine.set_window_icon(window_icon)
 
             _signal_engine_loaded()

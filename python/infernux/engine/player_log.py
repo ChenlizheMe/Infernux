@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 
 from infernux.debug import Debug
 from infernux.engine.path_utils import resolved_path
+
+
+def profile_scene_request(kind: str, requested_ns: int, service, *, target=None, mode=None, accepted: bool) -> None:
+    """Trace the real caller boundary using the startup profiler's opt-in clock."""
+    if os.environ.get("INFERNUX_PROFILE_STARTUP", "").strip() != "1":
+        return
+    write_player_log("[SceneRequest] " + json.dumps({
+        "kind": kind,
+        "requested_ns": requested_ns,
+        "returned_ns": time.perf_counter_ns(),
+        "generation": getattr(service, "_request_generation", None),
+        "target": target if target is not None else getattr(service, "_transaction_path", None),
+        "mode": mode if mode is not None else getattr(service, "_transaction_mode", None),
+        "accepted": accepted,
+    }, separators=(",", ":")))
 
 
 def write_player_log(message: object) -> None:

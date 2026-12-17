@@ -13,6 +13,7 @@ from .editor_modal import (
     EditorModalAction,
     begin_editor_modal,
     end_editor_modal,
+    editor_modal_body,
     render_editor_modal_actions,
 )
 
@@ -111,14 +112,14 @@ class EditorRestartCoordinator:
             height=225.0,
         ):
             return False
-        ctx.text_wrapped(self._reason or t("plugins.restart.message"))
-        if self._items:
-            ctx.spacing()
-            display_items = [os.path.basename(item) or item for item in self._items[:6]]
-            if len(self._items) > 6:
-                display_items.append(f"+{len(self._items) - 6}")
-            ctx.text_wrapped(", ".join(display_items))
-        ctx.spacing()
+        with editor_modal_body(ctx):
+            ctx.text_wrapped(self._reason or t("plugins.restart.message"))
+            if self._items:
+                ctx.spacing()
+                display_items = [os.path.basename(item) or item for item in self._items[:6]]
+                if len(self._items) > 6:
+                    display_items.append(f"+{len(self._items) - 6}")
+                ctx.text_wrapped(", ".join(display_items))
         render_editor_modal_actions(
             ctx,
             (

@@ -37,6 +37,10 @@ def test_view_gesture_retirement(tmp_path, kind, action):
     run_case(tmp_path, 'view', kind, action)
 
 
+def test_ui_overlap_and_group_drag(tmp_path):
+    run_case(tmp_path, 'group', 'drag', 'finish')
+
+
 def exercise(project, group, kind, action, world='active'):
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
@@ -141,6 +145,74 @@ def exercise(project, group, kind, action, world='active'):
             assert panel._capture_view_state() == after
             panel.on_disable()
             assert len(manager.action_journal.applied_entries()) == old_entries + 1
+            return
+
+        if group == 'group':
+            from types import SimpleNamespace
+            from infernux.engine.interaction import SelectionDomain
+
+            core.navigation.register(
+                SelectionDomain.SCENE_OBJECT,
+                lambda target, _request: scene.find_by_id(target.scene_object_id()) is not None,
+            )
+            cv = canvas.get_component(ui.UICanvas)
+            bottom = owner.add_component(ui.UIText)
+            bottom.raycast_target = False
+            front_go = scene.create_game_object('Front')
+            front_go.set_parent(canvas)
+            front = front_go.add_component(ui.UIImage)
+            width, height = cv.reference_width, cv.reference_height
+            x, y, w, h = bottom.get_visual_rect(width, height)
+            mx, my = x + w / 2, y + h / 2
+            hits = panel._editor_hits(cv, mx, my, 0, width, height)
+            assert hits == [front, bottom], hits
+            assert cv.raycast_all(mx, my) == [front]
+            assert core.selection.select_scene_object(front_go.id, owner_id='ui_editor', record_history=False)
+            ctx = SimpleNamespace(get_dpi_scale=lambda: 1.0)
+            pointer = SimpleNamespace(ctx=ctx, mouse_x=mx, mouse_y=my, lmb_double_clicked=False,
+                                      lmb_down=True, ctrl_down=False)
+            panel._begin_pick_drag(pointer, cv, hits, width, height)
+            panel._process_ongoing_interactions(pointer, width, height, cv)
+            pointer.lmb_down = False
+            panel._process_ongoing_interactions(pointer, width, height, cv)
+            assert core.selection.primary_scene_object_id() == front_go.id
+            pointer.lmb_down = True
+            panel._begin_pick_drag(pointer, cv, hits, width, height)
+            assert panel._pending_pick is bottom, (panel._pending_pick, panel._last_pick, panel._dragging)
+            pointer.lmb_down = False
+            panel._process_ongoing_interactions(pointer, width, height, cv)
+            assert core.selection.primary_scene_object_id() == owner.id, core.selection.snapshot
+
+            assert core.selection.toggle_scene_object(front_go.id, owner_id='ui_editor', record_history=False)
+            assert set(core.selection.scene_object_ids()) == {owner.id, front_go.id}
+            all_components = (bottom, front)
+            initial = [element.get_visual_rect(width, height)[:2] for element in all_components]
+            manager = UndoManager.instance()
+            edits = len(manager.action_journal.applied_entries())
+            pointer.lmb_down = True
+            panel._begin_pick_drag(pointer, cv, hits, width, height)
+            pointer.mouse_x += 80
+            pointer.mouse_y += 40
+            panel._process_ongoing_interactions(pointer, width, height, cv)
+            pointer.lmb_down = False
+            panel._process_ongoing_interactions(pointer, width, height, cv)
+            target = [(px + 80, py + 40) for px, py in initial]
+            assert [element.get_visual_rect(width, height)[:2] for element in all_components] == target
+            assert len(manager.action_journal.applied_entries()) == edits + 1
+            manager.undo()
+            assert [element.get_visual_rect(width, height)[:2] for element in all_components] == initial
+            manager.redo()
+            assert [element.get_visual_rect(width, height)[:2] for element in all_components] == target
+
+            # Box-select both controls in the same canvas, without touching runtime hit targets.
+            panel._zoom = 1.0
+            panel._canvas_panel_positions[canvas.id] = [0.0, 0.0]
+            panel._pan_x = panel._pan_y = 0.0
+            tx, ty = target[0]
+            panel._marquee = (canvas.id, tx - 20, ty - 20, False, None)
+            pointer.mouse_x, pointer.mouse_y = tx + 300, ty + 300
+            panel._finish_marquee(pointer, [(canvas, cv)], 0.0, 0.0)
+            assert set(core.selection.scene_object_ids()) == {owner.id, front_go.id}
             return
 
         component = owner.add_component(ui.UIImage)

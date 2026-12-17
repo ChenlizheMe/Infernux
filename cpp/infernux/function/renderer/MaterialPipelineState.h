@@ -17,10 +17,20 @@ inline RenderState ResolveMaterialPassState(const RenderState &authored, const M
     if (pass.target != ShaderCompileTarget::Forward && !IsForwardPlusMaterialPass(pass.target)) {
         state.blendEnable = false;
         state.depthTestEnable = pass.depthFormat != rhi::PixelFormat::Undefined;
-        state.depthWriteEnable = state.depthTestEnable;
+        state.depthWriteEnable = pass.target == ShaderCompileTarget::Depth
+                                     ? (authored.depthWriteEnable && state.depthTestEnable)
+                                     : state.depthTestEnable;
     }
-    if (pass.depthReadOnly)
+    if (pass.depthReadOnly) {
         state.depthWriteEnable = false;
+        if (pass.depthPrepassCompleted && authored.depthWriteEnable &&
+            (state.depthCompareOp == MaterialCompareOp::Less ||
+             state.depthCompareOp == MaterialCompareOp::LessOrEqual)) {
+            state.depthCompareOp = MaterialCompareOp::Equal;
+        } else if (state.depthCompareOp == MaterialCompareOp::Less) {
+            state.depthCompareOp = MaterialCompareOp::LessOrEqual;
+        }
+    }
     if (pass.target == ShaderCompileTarget::Motion || pass.target == ShaderCompileTarget::Normal ||
         pass.target == ShaderCompileTarget::BaseColor)
         state.depthCompareOp = MaterialCompareOp::LessOrEqual;

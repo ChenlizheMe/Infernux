@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from enum import Enum
 
+from infernux.components.fields import (
+    FieldType, get_raw_field_value, get_serialized_fields, normalize_runtime_field_value,
+)
+from infernux.lib import _Infernux
+
 
 _runtime_ui_revision = 1
 _shared_visual_revision = 1
@@ -21,14 +26,31 @@ def _get_hit_policy_revision() -> int:
     return _hit_policy_revision
 
 
+_RECT_VEC2_PROPERTIES = frozenset({
+    "anchored_position", "size_delta", "anchor_min", "anchor_max", "offset_min", "offset_max",
+})
+
+
 def is_unchanged_ui_value(instance, name: str, value) -> bool:
     """Compare scalar and declared color/vector values before publishing UI edits."""
     if name.startswith("_"):
         return False
-    from infernux.components.fields import (
-        FieldType, get_raw_field_value, get_serialized_fields, normalize_runtime_field_value,
-    )
-
+    layout = instance.__dict__.get("_native_rect_layout")
+    if layout is not None:
+        if name in _RECT_VEC2_PROPERTIES:
+            current = getattr(layout, name)
+            if hasattr(value, "x") and hasattr(value, "y"):
+                return current.x == value.x and current.y == value.y
+            if isinstance(value, (tuple, list)) and len(value) == 2:
+                return current.x == float(value[0]) and current.y == float(value[1])
+            return False
+        if name == "anchored_position3d":
+            current = layout.anchored_position3d
+            if hasattr(value, "x") and hasattr(value, "y") and hasattr(value, "z"):
+                return current.x == value.x and current.y == value.y and current.z == value.z
+            if isinstance(value, (tuple, list)) and len(value) == 3:
+                return current.x == float(value[0]) and current.y == float(value[1]) and current.z == float(value[2])
+            return False
     try:
         previous = get_raw_field_value(instance, name)
     except (AttributeError, KeyError):
@@ -62,7 +84,6 @@ def mark_runtime_ui_dirty(element=None, *, binding: bool = False, subtree: bool 
     """
     global _runtime_ui_revision, _shared_visual_revision, _resource_binding_revision
     _runtime_ui_revision += 1
-    from infernux.lib import _Infernux
     if element is None:
         _Infernux._notify_presentation_author_edit(None)
     else:

@@ -31,6 +31,22 @@ public float3 inx_particle_pbr<let tiled_lighting : bool>(InxSurfaceData surface
     return inx_shade_pbr<tiled_lighting>(surface, context);
 }
 
+[__NoSideEffect]
+public float3 inx_particle_pbr_masked<let tiled_lighting : bool, let evaluate_color : bool>(
+    InxSurfaceData surface, InxParticleInput input, bool covered)
+{
+    if (!evaluate_color)
+        return float3(0.0);
+    if (inx_particle_draw().lighting_control.w < 0.5)
+        return covered ? (surface.albedo + surface.emission) : float3(0.0);
+    float normal_variance = inx_normal_variance(surface.normal_ws);
+    if (!covered)
+        return float3(0.0);
+    InxShadingContext context = particle_shading_context(input);
+    context.normal_variance = normal_variance;
+    return inx_shade_pbr<tiled_lighting>(surface, context);
+}
+
 float3 six_way_transmission(float transmission, float range, float3 density_scale)
 {
     return pow(saturate(float3(transmission / max(range, 1e-5))), density_scale) * range;

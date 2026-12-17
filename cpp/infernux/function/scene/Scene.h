@@ -193,6 +193,12 @@ class Scene : public NativeLifetimeOwner
     /// @brief Return sorted unique model asset GUIDs referenced by compound model instances in this scene.
     [[nodiscard]] std::vector<std::string> GetModelInstanceGuids() const;
 
+    /// @brief Return model container root GameObjects matching a persisted model source GUID.
+    [[nodiscard]] std::vector<GameObject *> GetModelInstanceRoots(const std::string &guid) const;
+
+    /// @brief Return whether any active, enabled Light in this scene casts shadows.
+    [[nodiscard]] bool HasActiveShadowCastingLights() const;
+
     // ========================================================================
     // Finding objects
     // ========================================================================
@@ -356,6 +362,16 @@ class Scene : public NativeLifetimeOwner
         ++m_structureVersion;
     }
 
+    [[nodiscard]] uint64_t GetComponentLifetimeVersion() const noexcept
+    {
+        return m_componentLifetimeVersion;
+    }
+
+    void BumpComponentLifetimeVersion() noexcept
+    {
+        ++m_componentLifetimeVersion;
+    }
+
     /// Object-name changes invalidate editor search without rebuilding runtime
     /// object/component or lifecycle lists. This revision is not serialized.
     [[nodiscard]] uint64_t GetObjectNameRevision() const
@@ -503,15 +519,9 @@ class Scene : public NativeLifetimeOwner
     void QueueStartObject(GameObject *obj);
     void StartObject(GameObject *obj);
 
-    /// @brief Shared recursive traversal for all update variants.
-    /// @param updateMethod Pointer-to-member on GameObject (e.g. &GameObject::Update).
-    void TraverseActiveObjects(GameObject *obj, float dt, void (GameObject::*updateMethod)(float));
     void RebuildRuntimeLifecycleObjectCaches();
     void CollectRuntimeLifecycleObjects(GameObject *obj);
 
-    void UpdateObject(GameObject *obj, float deltaTime);
-    void FixedUpdateObject(GameObject *obj, float fixedDeltaTime);
-    void LateUpdateObject(GameObject *obj, float deltaTime);
     void EditorUpdateObject(GameObject *obj, float deltaTime);
     void DispatchInitialLifecycle(GameObject *object, bool start);
     class Component *FindComponentByID(uint64_t componentId) const;
@@ -581,6 +591,11 @@ class Scene : public NativeLifetimeOwner
     Camera *m_mainCamera = nullptr;
     mutable std::vector<Camera *> m_cameraCandidates;
     mutable uint64_t m_cameraCandidatesVersion = UINT64_MAX;
+    mutable std::unordered_map<std::string, GameObject *> m_firstObjectByName;
+    mutable uint64_t m_firstObjectByNameStructureVersion = UINT64_MAX;
+    mutable uint64_t m_firstObjectByNameRevision = UINT64_MAX;
+    mutable const GameObject *m_firstObjectByNameRootAnchor = nullptr;
+    mutable size_t m_firstObjectByNameRootCount = SIZE_MAX;
 
     // State flags
     bool m_isLoaded = false;
@@ -595,6 +610,7 @@ class Scene : public NativeLifetimeOwner
 
     // Structure version counter (bumped on add/remove/reparent)
     uint64_t m_structureVersion = 0;
+    uint64_t m_componentLifetimeVersion = 0;
     uint64_t m_objectNameRevision = 0;
 
     // Runtime lifecycle dispatch is sparse in ordinary scenes: most objects
@@ -603,7 +619,7 @@ class Scene : public NativeLifetimeOwner
     // hierarchy for every Update, FixedUpdate and LateUpdate phase.
     uint64_t m_lifecycleObjectCacheVersion = UINT64_MAX;
     std::vector<ObjectHandle> m_updateObjects;
-    std::vector<ObjectHandle> m_editorUpdateObjects;
+    bool m_hasEditorUpdateReceivers = false;
     std::vector<ObjectHandle> m_fixedUpdateObjects;
     std::vector<ObjectHandle> m_contactCallbackObjects;
     std::pair<uint64_t, uint64_t> m_fixedDispatchStep{};

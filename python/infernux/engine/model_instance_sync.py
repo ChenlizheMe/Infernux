@@ -767,6 +767,9 @@ def _retire_source_geometry(obj: Any) -> None:
 
 def _model_instance_roots(scene: Any, guid: str) -> tuple[Any, ...]:
     """Find current model containers from persisted GUID source identities."""
+    fast_roots = getattr(scene, "_get_model_instance_roots", None)
+    if callable(fast_roots):
+        return tuple(fast_roots(guid) or ())
     return tuple(
         obj
         for obj in tuple(scene.get_all_objects() or ())

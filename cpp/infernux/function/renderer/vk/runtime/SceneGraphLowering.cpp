@@ -456,7 +456,8 @@ struct SceneRenderGraph::BackendState::LoweringSession
     bool ResetAndPrepareGraphState(bool buffersPrepared);
     particle::ParticleGpuDrawRegistry::SnapshotHandle ReconcileParticleViewExecutors();
     bool ImportFrameAndComputeBuffers();
-    void InjectParticleComputePasses(const particle::ParticleGpuDrawRegistry::SnapshotEntries &entries);
+    void InjectParticleComputePasses(const particle::ParticleGpuDrawRegistry::SnapshotEntries &entries,
+                                     GraphRes sceneHiZResource = {}, rhi::BufferHandle sceneHiZBuffer = {});
     void InjectForwardPlusPasses();
     void LowerCopyPass(size_t passIndex, const GraphPassDesc &passDesc, const GraphCommandDesc &command,
                        bool writesPersistent);
@@ -503,6 +504,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::ResetAndPrepareGraphState(
 
     owner.RetireImportedTextureAssets();
     owner.m_sceneDepthResolver.RetireBindings(vkCore->GetRetirementQueue());
+    owner.m_sceneHiZPyramid.RetireBindings(vkCore->GetRetirementQueue());
+    owner.m_sceneHiZRequired = false;
     backend.graphBindings->Reset();
     owner.m_pendingFullscreenPipelines.clear();
     owner.m_particlePipelinePasses.clear();
@@ -578,6 +581,7 @@ SceneRenderGraph::BackendState::LoweringSession::ReconcileParticleViewExecutors(
         if (existing != owner.m_particleCullers.end() && existing->second &&
             existing->second->Capacity() == entry.capacity &&
             existing->second->VertexCount() == entry.renderer->VertexCount() &&
+            existing->second->VisibilityRadiusScale() == entry.renderer->VisibilityRadiusScale() &&
             existing->second->VisibilityBuffer() == entry.visibility &&
             existing->second->SourceIndirectBuffer() == entry.indirectArguments &&
             existing->second->SourceIndexBuffer() == entry.renderIndices &&
@@ -591,6 +595,7 @@ SceneRenderGraph::BackendState::LoweringSession::ReconcileParticleViewExecutors(
         particle::GpuParticleCullerDesc desc;
         desc.capacity = entry.capacity;
         desc.vertexCount = entry.renderer->VertexCount();
+        desc.visibilityRadiusScale = entry.renderer->VisibilityRadiusScale();
         desc.visibility = entry.visibility;
         desc.ribbonInstances = entry.instances;
         desc.sourceIndirectArguments = entry.indirectArguments;
@@ -741,6 +746,7 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
         } else if (description.frameBuffer == GraphFrameBuffer::WorldRayLitMaterials) {
             const auto &table = owner.m_worldRayMaterial->materials;
             importFrameBuffer(binding, 0, description.name, table->GetBuffer(), table->GetByteSize());
+            backend.worldRayHandles[2] = binding.handles[0];
         } else {
             if (!owner.m_worldSurfaceRecords)
                 throw std::runtime_error("Surface records require an acquired RenderWorld");
@@ -809,7 +815,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
 }
 
 void SceneRenderGraph::BackendState::LoweringSession::InjectParticleComputePasses(
-    const particle::ParticleGpuDrawRegistry::SnapshotEntries &particleEntries)
+    const particle::ParticleGpuDrawRegistry::SnapshotEntries &particleEntries, GraphRes sceneHiZResource,
+    rhi::BufferHandle sceneHiZBuffer)
 {
     using Slot = particle::ParticleViewBuffer;
     using Stage = particle::ParticleViewStage;
@@ -834,15 +841,21 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectParticleComputePasse
                                            binding.initialStage, binding.initialQueue);
                 return resource;
             },
-            [&](const std::string &name) { return rg.AddComputePass(name, {}).id; },
+            [&](const std::string &name) {
+                return rg.AddComputePass(name, [](auto &builder) {
+                    builder.SetQueueRole(rhi::QueueRole::Graphics);
+                    return vk::PassExecuteCallback{};
+                }).id;
+            },
             [graph](const void *) { return graph->m_cachedCameraView.cullingMask; },
-            [graph](const void *, Stage::Operation operation) {
+            [graph, sceneHiZBuffer](const void *, Stage::Operation operation) {
                 particle::ParticleViewFrame frame{graph->m_particleFrustumPlanes, {},
-                                                  graph->m_cachedCameraView.cullingMask};
+                                                  graph->m_cachedCameraView.cullingMask, sceneHiZBuffer};
                 if (operation == Stage::Operation::Small || operation == Stage::Operation::Generate)
                     std::memcpy(frame.view.data(), &graph->m_cachedView[0][0], sizeof(graph->m_cachedView));
                 return frame;
-            });
+            },
+            sceneHiZResource);
         const auto version = [&](Slot buffer) { return versions[static_cast<size_t>(buffer)]; };
         const auto indices = work->RenderIndices(true);
         particleGraphResources.emplace(entry.id, ParticleGraphResources{
@@ -876,10 +889,9 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectForwardPlusPasses()
             }
         }
         const auto pass = rg.AddComputePass(prefix + "/Build", [&](auto &builder) {
-            // The geometry grid is consumed by this view's raster passes. Keep its
-            // storage and fragment reads in the same queue submission sequence.
-            if (!particles)
-                builder.SetQueueRole(rhi::QueueRole::Graphics);
+            // View-local ForwardPlus grids feed this view's raster passes directly;
+            // keep them in the same Graphics queue submission sequence.
+            builder.SetQueueRole(rhi::QueueRole::Graphics);
             return vk::PassExecuteCallback{};
         });
         lighting::DeclareForwardPlusBuild(program, pass.id, frames,
@@ -951,6 +963,10 @@ void SceneRenderGraph::BackendState::LoweringSession::BindWorkPass(size_t passIn
         },
         [graph]() -> const RenderGraphWorkStorage & { return graph->m_graphWork; },
         [&](uint32_t pass) {
+            // View-internal compute passes sit on the serial dependency chain between
+            // raster passes of the same camera view; keep them on Graphics to eliminate
+            // per-view cross-queue submissions and leave Compute free for simulation.
+            program.Declarations()[pass].queue = static_cast<uint8_t>(rhi::QueueRole::Graphics);
             const auto &slots = frameBufferBindings[static_cast<size_t>(GraphFrameBuffer::ViewLights)].handles;
             if (!slots.front().IsValid())
                 return;
@@ -1186,6 +1202,9 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
     {
         GraphRes handle;
         std::array<GraphRes, EngineConfig::kFrameSlotCapacity> frameHandles{};
+        std::optional<GraphFullscreenBufferSource> bufferSource;
+        std::decay_t<decltype(fullscreenBindings.inputs[0].bufferLayout)> bufferLayout{};
+        GraphFrameBuffer frameBuffer = GraphFrameBuffer::Count;
         rhi::PixelFormat format = rhi::PixelFormat::Undefined;
         bool depthRead = false;
         bool storageBuffer = false;
@@ -1202,13 +1221,18 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
     const uint32_t viewSampleCount = static_cast<uint32_t>(msaaSamplesRhi);
     for (const auto &reflected : declaredInputs) {
         if (const auto *description = reflected.buffer) {
-            const auto &frameBinding = frameBufferBindings[static_cast<size_t>(description->frameBuffer)];
-            const uint64_t inputByteSize =
-                description->HasFrameBuffer() ? frameBinding.byteSize : description->byteSize;
+            const auto *frameBinding = description->HasFrameBuffer()
+                                           ? &frameBufferBindings[static_cast<size_t>(description->frameBuffer)]
+                                           : nullptr;
+            const uint64_t inputByteSize = frameBinding ? frameBinding->byteSize : description->byteSize;
             const auto &capabilities = vkCore->GetDeviceContext().GetRhiDevice().GetCapabilities();
             const auto range = reflected.bufferLayout.BindRange(*description, inputByteSize, capabilities);
             FullscreenReadResource input{};
             input.handle = ResolveBufferHandle(description->name);
+            input.bufferSource = GraphFullscreenBufferSource{
+                static_cast<uint32_t>(description - owner.m_pythonGraphDesc.buffers.data())};
+            input.bufferLayout = reflected.bufferLayout;
+            input.frameBuffer = description->frameBuffer;
             input.format = rhi::PixelFormat::Undefined;
             input.storageBuffer = true;
             input.byteOffset = range.offset;
@@ -1216,7 +1240,7 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
             input.dataByteOffset = range.dataOffset;
             input.frameLocal = description->frameBuffer == GraphFrameBuffer::ViewLights;
             if (input.frameLocal)
-                input.frameHandles = frameBinding.handles;
+                input.frameHandles = frameBinding->handles;
             fsReadInputs.push_back(input);
             continue;
         }
@@ -1277,7 +1301,6 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
     FullscreenRenderer *fsRenderer = &owner.m_fullscreenRenderer;
     std::string shaderName = command.shaderName;
     std::string parameterBlock = command.parameterBlock;
-    const bool fsDepthTest = command.depthTest;
     const auto fsDepthTarget = rt.attachments.depth.readOnly ? GraphRes{} : rt.declaredDepth;
     const auto fsReadOnlyDepth = rt.attachments.depth.readOnly ? rt.declaredDepth : GraphRes{};
     GraphRes fsWrittenDepthVersion;
@@ -1402,7 +1425,6 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
             builder.ReadDepth(fsReadOnlyDepth);
         else if (continuedDepth.IsValid())
             builder.ReadDepth(continuedDepth);
-        builder.SetDepthTest(fsDepthTest);
         switch (color.load) {
         case rhi::AttachmentLoad::Load:
             break;
@@ -1436,6 +1458,23 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
                             graph->m_backend->vkCore->GetCurrentFrameSlot() % EngineConfig::kFrameSlotCapacity;
                         resource = input.frameHandles[slot];
                         byteSize = graph->m_cameraCanonicalLights.Frame(slot).capacityBytes;
+                    } else if (input.bufferSource && input.frameBuffer != GraphFrameBuffer::Count) {
+                        uint64_t liveByteSize = 0;
+                        if (input.frameBuffer == GraphFrameBuffer::WorldRayGeometry && graph->m_worldRayBuffers[0])
+                            liveByteSize = graph->m_worldRayBuffers[0]->GetByteSize();
+                        else if (input.frameBuffer == GraphFrameBuffer::WorldRayMeshes && graph->m_worldRayBuffers[1])
+                            liveByteSize = graph->m_worldRayBuffers[1]->GetByteSize();
+                        else if (input.frameBuffer == GraphFrameBuffer::WorldRayLitMaterials &&
+                                 graph->m_worldRayMaterial && graph->m_worldRayMaterial->materials)
+                            liveByteSize = graph->m_worldRayMaterial->materials->GetByteSize();
+                        else if (input.frameBuffer == GraphFrameBuffer::WorldSurfaces && graph->m_worldSurfaceBuffer)
+                            liveByteSize = graph->m_worldSurfaceBuffer->GetByteSize();
+                        if (liveByteSize > 0) {
+                            const auto &capabilities =
+                                graph->m_backend->vkCore->GetDeviceContext().GetRhiDevice().GetCapabilities();
+                            byteSize = input.bufferLayout.BindRange(
+                                input.bufferSource->Resolve(graph->m_pythonGraphDesc), liveByteSize, capabilities).size;
+                        }
                     }
                     inputs[i].buffer = ctx.GetBufferHandle(resource);
                     inputs[i].byteOffset = input.byteOffset;
@@ -1616,12 +1655,13 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
             builder.SetRenderArea(w, h);
             return [graph, localVkCore, uiMaterialPass, worldUILayerMask, run, w, h](auto &ctx) {
                 graph->m_screenUIRenderer->RenderWorld(
-                    rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h, graph->m_cachedProj * graph->m_drawView,
+                    rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h,
+                    graph->m_cachedUnjitteredProj * graph->m_drawView,
                     uiMaterialPass.RenderingSignature(), localVkCore->GetCurrentFrameSlot(),
                     worldUILayerMask & graph->m_cachedCameraView.cullingMask,
                     {graph->GetPerViewBindGroup(),
                      localVkCore->ResolveViewGlobalsBinding(graph->m_backend->GetViewGlobalsBinding())},
-                    graph->m_drawView, graph->m_cachedProj,
+                    graph->m_drawView, graph->m_cachedUnjitteredProj,
                     graph->m_hasBillboardView ? graph->m_billboardView : graph->m_drawView, run.firstOrdinal,
                     run.endOrdinal, graph->m_worldUISnapshot);
             };
@@ -1685,6 +1725,65 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
     const auto particleSceneDepth = rt.particleSceneDepth;
     const bool particleSceneDepthIsDepth = rt.particleSceneDepthIsDepth;
     auto *rg = backend.graphBindings.get();
+
+    const bool useFallbackDepthPrepass =
+        command && command->type == GraphCommandType::DrawRenderers &&
+        std::binary_search(owner.m_depthPrepassDeferredFallbackPasses.begin(),
+                           owner.m_depthPrepassDeferredFallbackPasses.end(), passIndex) &&
+        rt.writesDepth && rt.attachments.depth.load != rhi::AttachmentLoad::Clear &&
+        (rt.declaredDepth.IsValid() || rt.depthForThisPass.IsValid()) &&
+        owner.m_pythonMaterialPasses.count(passDesc.name) != 0;
+    MaterialPassPipelineDescriptor fallbackColorPipeline;
+    GraphCommandDesc fallbackCommandCopy;
+    if (useFallbackDepthPrepass) {
+        fallbackCommandCopy = *command;
+        fallbackColorPipeline = owner.m_pythonMaterialPasses.at(passDesc.name);
+        fallbackColorPipeline.depthReadOnly = true;
+        fallbackColorPipeline.depthPrepassCompleted = true;
+        auto depthPipeline = owner.m_pythonMaterialPasses.at(passDesc.name);
+        depthPipeline.target = ShaderCompileTarget::Depth;
+        depthPipeline.colorFormats.clear();
+        depthPipeline.depthReadOnly = false;
+        const GraphRes prepassInputDepth = rt.declaredDepth.IsValid() ? rt.declaredDepth : rt.depthForThisPass;
+        GraphRes prepassWrittenDepth;
+        const auto prepass = rg->AddPass(passDesc.name + "/DepthPrepass", [&](auto &builder) {
+            if (rendererListHandle.IsValid()) {
+                builder.ReadRendererList(rendererListHandle);
+                builder.SkipCallbackWhenRendererListsEmpty(!usesMeshVisibility);
+            }
+            backend.DeclareMaterialBufferReads(builder, passDesc.name);
+            for (const auto handle : rt.drawTextureReads)
+                builder.Read(handle, rhi::RenderTextureSampleStages);
+            prepassWrittenDepth = builder.WriteDepth(prepassInputDepth);
+            builder.SetRenderArea(passWidth, passHeight);
+            return [graph, localVkCore, rendererListHandle, fallbackCommandCopy, depthPipeline, usesMeshVisibility,
+                    passWidth, passHeight](auto &ctx) {
+                if (rendererListHandle.IsValid()) {
+                    const RendererList *rendererList = ctx.GetRendererList(rendererListHandle);
+                    const auto *drawCalls = rendererList ? &rendererList->DrawCalls() : nullptr;
+                    if (!localVkCore->UsesDrawCalls(drawCalls))
+                        localVkCore->SetDrawCalls(drawCalls);
+                }
+                localVkCore->DrawSceneFiltered(
+                    ctx.GetCommandBuffer(), passWidth, passHeight, graph->GetPerViewBindGroup(),
+                    graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView, RenderDrawSet::Scene,
+                    fallbackCommandCopy.queueMin, fallbackCommandCopy.queueMax, fallbackCommandCopy.sortMode,
+                    fallbackCommandCopy.overrideMaterial, fallbackCommandCopy.passTag, &depthPipeline,
+                    fallbackCommandCopy.materialFilter, fallbackCommandCopy.rendererSelection.get(), 0, true, nullptr,
+                    fallbackCommandCopy.overrideMaterialValue,
+                    usesMeshVisibility && graph->m_backend->meshVisibility && graph->m_backend->meshVisibility->active
+                        ? graph->m_backend->meshVisibility.get()
+                        : nullptr);
+            };
+        });
+        if (usesMeshVisibility) {
+            auto &prepassNode = backend.viewGraph.PreparedProgram().Declarations()[prepass.id];
+            visibility::DeclareDrawReads(prepassNode, backend.meshVisibility->drawResources);
+        }
+        owner.m_worldUIDepthPipelinePasses.emplace(
+            prepass.id, WorldUIDepthPipelinePass{depthPipeline, fallbackCommandCopy, 0});
+        writtenDepthVersion = prepassWrittenDepth;
+    }
 
     const auto pass = rg->AddPass(passDesc.name, [&](auto &builder) {
         builder.SetSideEffect(passDesc.sideEffect || writesPersistent);
@@ -1764,7 +1863,14 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
             builder.SetExecutionGate([graph] { return graph->m_shadowAtlasUpdateRequired; });
 
         GraphRes depth;
-        if (rt.writesDepth && rt.declaredDepth.IsValid()) {
+        if (useFallbackDepthPrepass) {
+            if (particlePackets.empty()) {
+                builder.ReadDepth(writtenDepthVersion);
+            } else {
+                writtenDepthVersion = builder.WriteDepth(writtenDepthVersion);
+            }
+            depth = writtenDepthVersion;
+        } else if (rt.writesDepth && rt.declaredDepth.IsValid()) {
             writtenDepthVersion = builder.WriteDepth(rt.declaredDepth);
             depth = writtenDepthVersion;
         }
@@ -1809,7 +1915,8 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
 
         return [graph, callback, passWidth, passHeight, isShadowPass, rendererListHandle, usesShadowRendererList,
                 shadowDepthFormat, localVkCore, particlePackets, particlePass, particleSceneDepth,
-                particleSceneDepthIsDepth, sunMaskInput, shadowQueueMin, shadowQueueMax, shadowLightIndex](auto &ctx) {
+                particleSceneDepthIsDepth, sunMaskInput, shadowQueueMin, shadowQueueMax, shadowLightIndex,
+                useFallbackDepthPrepass, fallbackColorPipeline, fallbackCommandCopy, usesMeshVisibility](auto &ctx) {
             if (rendererListHandle.IsValid()) {
                 const RendererList *rendererList = ctx.GetRendererList(rendererListHandle);
                 if (usesShadowRendererList) {
@@ -1821,33 +1928,53 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
                 }
             }
             if (isShadowPass) {
-                auto &encoder = ctx.GetGraphicsCommandEncoder();
-                localVkCore->DrawShadowCasters(
-                    ctx.GetCommandBuffer(), passWidth, passHeight, shadowQueueMin, shadowQueueMax,
-                    graph->m_shadowCameraResourceId, graph->m_backend->GetViewGlobalsBinding().buffer,
-                    graph->m_viewLighting.Lights().GetShadowFrame(), shadowLightIndex, shadowDepthFormat,
-                    [&](uint32_t, const lighting::ShadowView &activeShadowView,
-                        const ShaderViewBindings &shadowBindings) {
-                        particle::GpuParticleViewConstants shadowView;
-                        shadowView.cameraRight = {activeShadowView.viewRight.x, activeShadowView.viewRight.y,
-                                                  activeShadowView.viewRight.z, 0.0f};
-                        shadowView.cameraUp = {activeShadowView.viewUp.x, activeShadowView.viewUp.y,
-                                               activeShadowView.viewUp.z, 0.0f};
-                        for (const auto &packet : particlePackets) {
-                            shadowView.objectData[2] = packet.ownerLayerMask;
-                            if (packet.renderer->RecordDraw(encoder, particlePass,
-                                                            ctx.GetBufferHandle(packet.indirectArguments), shadowView,
-                                                            shadowBindings, packet.drawRenderIndices))
-                                ctx.RecordParticleDraw(true);
-                        }
-                    });
+                if (particlePackets.empty()) {
+                    localVkCore->DrawShadowCasters(
+                        ctx.GetCommandBuffer(), passWidth, passHeight, shadowQueueMin, shadowQueueMax,
+                        graph->m_shadowCameraResourceId, graph->m_backend->GetViewGlobalsBinding().buffer,
+                        graph->m_viewLighting.Lights().GetShadowFrame(), shadowLightIndex, shadowDepthFormat);
+                } else {
+                    auto &encoder = ctx.GetGraphicsCommandEncoder();
+                    localVkCore->DrawShadowCasters(
+                        ctx.GetCommandBuffer(), passWidth, passHeight, shadowQueueMin, shadowQueueMax,
+                        graph->m_shadowCameraResourceId, graph->m_backend->GetViewGlobalsBinding().buffer,
+                        graph->m_viewLighting.Lights().GetShadowFrame(), shadowLightIndex, shadowDepthFormat,
+                        [&](uint32_t, const lighting::ShadowView &activeShadowView,
+                            const ShaderViewBindings &shadowBindings) {
+                            particle::GpuParticleViewConstants shadowView;
+                            shadowView.cameraRight = {activeShadowView.viewRight.x, activeShadowView.viewRight.y,
+                                                      activeShadowView.viewRight.z, 0.0f};
+                            shadowView.cameraUp = {activeShadowView.viewUp.x, activeShadowView.viewUp.y,
+                                                   activeShadowView.viewUp.z, 0.0f};
+                            for (const auto &packet : particlePackets) {
+                                shadowView.objectData[2] = packet.ownerLayerMask;
+                                if (packet.renderer->RecordDraw(encoder, particlePass,
+                                                                ctx.GetBufferHandle(packet.indirectArguments), shadowView,
+                                                                shadowBindings, packet.drawRenderIndices))
+                                    ctx.RecordParticleDraw(true);
+                            }
+                        });
+                }
                 graph->RecordShadowAtlasUpdate();
                 return;
             }
             const auto sunMask =
                 sunMaskInput.IsValid() ? ctx.GetTextureView(sunMaskInput) : rhi::TextureViewHandle{};
-            if (callback)
+            if (useFallbackDepthPrepass) {
+                localVkCore->DrawSceneFiltered(
+                    ctx.GetCommandBuffer(), passWidth, passHeight, graph->GetSunMaskViewGroup(sunMask, false),
+                    graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView, RenderDrawSet::Scene,
+                    fallbackCommandCopy.queueMin, fallbackCommandCopy.queueMax, fallbackCommandCopy.sortMode,
+                    fallbackCommandCopy.overrideMaterial, fallbackCommandCopy.passTag, &fallbackColorPipeline,
+                    fallbackCommandCopy.materialFilter, fallbackCommandCopy.rendererSelection.get(), 0, false,
+                    UsesInstanceMotion(fallbackColorPipeline.target) ? &graph->m_motionHistory : nullptr,
+                    fallbackCommandCopy.overrideMaterialValue,
+                    usesMeshVisibility && graph->m_backend->meshVisibility && graph->m_backend->meshVisibility->active
+                        ? graph->m_backend->meshVisibility.get()
+                        : nullptr);
+            } else if (callback) {
                 callback(ctx, passWidth, passHeight, graph->GetSunMaskViewGroup(sunMask, false));
+            }
             if (!particlePackets.empty()) {
                 particle::GpuParticleViewConstants view;
                 const glm::mat4 inverseView = glm::inverse(graph->m_cachedView);
@@ -2055,7 +2182,6 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     if (!m_pythonGraphDesc.passes.empty()) {
         if (!s.ImportFrameAndComputeBuffers())
             return;
-        s.InjectParticleComputePasses(allParticleEntries);
         s.InjectForwardPlusPasses();
 
         s.cameraClearOverride = ResolveCameraClearOverride();
@@ -2068,6 +2194,42 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         s.trackMaterialTextures = !m_materialTextureReads.empty();
 
         const auto &sortedPasses = m_pythonGraphDesc.passes;
+        size_t firstViewDepthWriter = sortedPasses.size();
+        size_t firstParticleConsumer = sortedPasses.size();
+        if (!allParticleEntries.empty() && s.msaaSamplesRhi == rhi::SampleCount::One && s.width > 0 && s.height > 0) {
+            for (size_t idx = 0; idx < sortedPasses.size(); ++idx) {
+                const auto &p = sortedPasses[idx];
+                if (s.sunShadowElision && (idx == s.sunShadowElision->momentsPass ||
+                                           idx == s.sunShadowElision->temporalPass))
+                    continue;
+                if (m_backend->pythonCallbacks.find(p.name) == m_backend->pythonCallbacks.end())
+                    continue;
+                const GraphCommandDesc *cmd = p.PrimaryCommand();
+                if (!cmd || s.CanOmitSkybox(idx, p, cmd) || s.CanOmitEmptyCameraContent(idx, p, cmd))
+                    continue;
+                if (firstViewDepthWriter == sortedPasses.size() && p.type == GraphPassType::Raster &&
+                    cmd->type == GraphCommandType::DrawRenderers && !p.writeDepth.empty()) {
+                    const auto depthIt = s.texDescMap.find(p.writeDepth);
+                    if (depthIt != s.texDescMap.end() && depthIt->second->IsViewDepth())
+                        firstViewDepthWriter = idx;
+                }
+                const bool drawsSurfaceParticles =
+                    m_particleDrawRegistry && !cmd->rendererSelection && cmd->type == GraphCommandType::DrawRenderers &&
+                    (cmd->shaderTarget == ShaderCompileTarget::Forward ||
+                     IsForwardPlusMaterialPass(cmd->shaderTarget) ||
+                     cmd->shaderTarget == ShaderCompileTarget::Motion) &&
+                    m_pythonMaterialPasses.find(p.name) != m_pythonMaterialPasses.end() &&
+                    !m_particleDrawRegistry->SnapshotShared(cmd->queueMin, cmd->queueMax)->empty();
+                if (firstParticleConsumer == sortedPasses.size() && drawsSurfaceParticles)
+                    firstParticleConsumer = idx;
+            }
+        }
+        bool deferParticlesForHiZ =
+            firstViewDepthWriter < firstParticleConsumer && firstParticleConsumer < sortedPasses.size() &&
+            m_sceneHiZPyramid.EnsureBuffer(m_backend->vkCore->GetDeviceContext().GetRhiDevice(),
+                                           m_backend->vkCore->GetRetirementQueue(), s.width, s.height);
+        if (!deferParticlesForHiZ)
+            s.InjectParticleComputePasses(allParticleEntries);
         if (m_renderView.kind != rhi::RenderViewKind::Scene && !m_viewportGeneration && m_sceneTarget->IsMsaaEnabled() &&
             m_backend->importedColorTarget.IsValid() && m_backend->importedResolveTarget.IsValid()) {
             for (size_t i = 0; i < sortedPasses.size(); ++i) {
@@ -2184,6 +2346,51 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
             if (!s.LowerRasterPass(passIndex, passDesc, command, writesPersistent, callback, passParticleEntries,
                                    particlePass, particleShadowPass))
                 return;
+            if (deferParticlesForHiZ && passIndex == firstViewDepthWriter) {
+                deferParticlesForHiZ = false;
+                if (s.sharedDepth.IsValid()) {
+                    const auto hizBuffer = m_sceneHiZPyramid.Buffer();
+                    const auto hizBytes = m_sceneHiZPyramid.BufferByteSize();
+                    auto hizHandle = m_backend->graphBindings->ImportBuffer("SceneHiZ", hizBuffer, hizBytes, true);
+                    m_backend->graphBindings->SetResourceInitialState(
+                        hizHandle, rhi::TextureLayout::Undefined, rhi::Access::ShaderRead,
+                        rhi::PipelineStage::ComputeShader, rhi::QueueRole::Graphics);
+                    const auto depthForHiZ = s.CurrentVersion(s.sharedDepth);
+                    SceneRenderGraph *graphPtr = this;
+                    const uint32_t hizW = s.width;
+                    const uint32_t hizH = s.height;
+                    m_backend->graphBindings->AddComputePass("_SceneHiZ/BuildBase", [&](auto &builder) {
+                        builder.SetQueueRole(rhi::QueueRole::Graphics);
+                        builder.ReadSampledDepth(depthForHiZ, rhi::PipelineStage::ComputeShader);
+                        hizHandle = builder.WriteStorageBuffer(hizHandle);
+                        return [graphPtr, depthForHiZ, hizW, hizH](vk::RenderContext &ctx) {
+                            std::array<float, 16> vp{};
+                            const glm::mat4 viewProj = graphPtr->m_cachedProj * graphPtr->m_cachedView;
+                            std::memcpy(vp.data(), &viewProj[0][0], sizeof(vp));
+                            graphPtr->m_sceneHiZPyramid.RecordBase(ctx.GetComputeCommandEncoder(),
+                                                                   ctx.GetTextureView(depthForHiZ), hizW, hizH, vp);
+                        };
+                    });
+                    if (SceneHiZPyramid::ComputeLevelCount(hizW, hizH) > 5u) {
+                        m_backend->graphBindings->AddComputePass("_SceneHiZ/BuildTail", [&](auto &builder) {
+                            builder.SetQueueRole(rhi::QueueRole::Graphics);
+                            builder.ReadSampledDepth(depthForHiZ, rhi::PipelineStage::ComputeShader);
+                            hizHandle = builder.ReadWrite(hizHandle, rhi::PipelineStage::ComputeShader);
+                            return [graphPtr, depthForHiZ, hizW, hizH](vk::RenderContext &ctx) {
+                                std::array<float, 16> vp{};
+                                const glm::mat4 viewProj = graphPtr->m_cachedProj * graphPtr->m_cachedView;
+                                std::memcpy(vp.data(), &viewProj[0][0], sizeof(vp));
+                                graphPtr->m_sceneHiZPyramid.RecordTail(ctx.GetComputeCommandEncoder(),
+                                                                       ctx.GetTextureView(depthForHiZ), hizW, hizH, vp);
+                            };
+                        });
+                    }
+                    m_sceneHiZRequired = true;
+                    s.InjectParticleComputePasses(allParticleEntries, hizHandle, hizBuffer);
+                } else {
+                    s.InjectParticleComputePasses(allParticleEntries);
+                }
+            }
         }
         m_backbufferDirtySinceResolve =
             s.backbufferDirtySinceResolve || m_renderView.kind == rhi::RenderViewKind::Scene;
@@ -2193,6 +2400,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     m_backend->FinalizeGraphOutput(s.customRTHandles);
     ++m_graphBuildRevision;
     m_particleDrawRegistryRevision = m_particleDrawRegistry ? m_particleDrawRegistry->Revision() : 0;
+    m_backend->loweredParticleDrawSnapshot = particleSnapshot;
     m_graphBuilt = true;
 }
 

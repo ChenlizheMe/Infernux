@@ -3,6 +3,7 @@
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 #include <function/editor/EditorThemeRegistry.h>
+#include <function/editor/EditorThemeDrawing.h>
 #include <imgui.h>
 #include <platform/window/EditorDisplayScale.h>
 
@@ -158,30 +159,13 @@ int main(int argc, char **argv)
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings |
                              ImGuiWindowFlags_NoInputs);
-            ImGui::TextWrapped("%s", label.c_str());
+            infernux::theme_drawing::ActivityStatus(label.c_str(), dpi);
             ImGui::Spacing();
-            ImGui::ProgressBar(value, ImVec2(-1.0f, 22.0f * dpi), "");
-            const ImVec2 progressLo = ImGui::GetItemRectMin();
-            const ImVec2 progressHi = ImGui::GetItemRectMax();
-            auto *draw = ImGui::GetWindowDrawList();
-            ImVec4 stripe = infernux::EditorThemeRegistry::Color("ROLE_TEXT");
-            stripe.w = 0.12f;
-            draw->PushClipRect(progressLo, ImVec2(progressLo.x + (progressHi.x - progressLo.x) * value, progressHi.y),
-                               true);
-            const float phase = std::fmod(static_cast<float>(elapsed) * 0.025f, 16.0f) * dpi;
-            for (float x = progressLo.x - 22.0f * dpi + phase; x < progressHi.x; x += 16.0f * dpi)
-                draw->AddLine(ImVec2(x, progressHi.y), ImVec2(x + 22.0f * dpi, progressLo.y),
-                              ImGui::GetColorU32(stripe), 4.0f * dpi);
-            draw->PopClipRect();
+            infernux::theme_drawing::ActivityProgress(value, 22.0f, dpi, "");
             ImGui::Spacing();
             ImGui::TextWrapped("%s", resumeHint);
 
-            const float activityY = io.DisplaySize.y - 18.0f * dpi;
-            ImVec4 accent = infernux::EditorThemeRegistry::Color("ROLE_ACCENT");
-            accent.w = 0.45f + 0.55f * std::pow(std::sin(static_cast<float>(elapsed) * 0.003f), 2.0f);
-            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(14.0f * dpi, activityY), 3.0f * dpi,
-                                                        ImGui::ColorConvertFloat4ToU32(accent));
-            ImGui::SetCursorPos(ImVec2(26.0f * dpi, activityY - ImGui::GetFontSize() * 0.5f));
+            ImGui::Spacing();
             ImGui::TextDisabled("%s", footerStatus);
             ImGui::End();
             ImGui::PopStyleColor();

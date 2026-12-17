@@ -778,6 +778,17 @@ bool VkDeviceContext::CreateSurface(SDL_Window *window)
     return true;
 }
 
+bool VkDeviceContext::CreateWindowSurface(SDL_Window *window)
+{
+    return CreateSurface(window);
+}
+
+bool VkDeviceContext::RecreateWindowSurface(SDL_Window *window)
+{
+    DestroySurface();
+    return CreateSurface(window);
+}
+
 bool VkDeviceContext::PickPhysicalDevice(const DeviceConfig &config)
 {
     uint32_t deviceCount = 0;
@@ -861,7 +872,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     capabilityRequest.descriptorIndexing =
         capabilitySnapshot.supported.bindless.IsSupported() && !forceBoundedDescriptors;
     capabilityRequest.timelineSemaphore = capabilitySnapshot.supported.timelineSemaphore.supported;
-    capabilityRequest.dynamicRendering = config.presentation;
+    const bool graphicsFeatures = config.presentation || config.compileGraphicsPipelines;
+    capabilityRequest.dynamicRendering = graphicsFeatures;
     capabilityRequest.synchronization2 = true;
     capabilityRequest.submit2 = capabilitySnapshot.supported.submit2.supported;
     // Enable optional arithmetic once on the engine-owned device. Compute
@@ -885,7 +897,7 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     const VkPhysicalDeviceFeatures &supportedFeatures = capabilityProbe.coreFeatures;
 
     VkPhysicalDeviceFeatures deviceFeatures = featureChain.GetFeatures2().features;
-    deviceFeatures.samplerAnisotropy = config.presentation ? VK_TRUE : VK_FALSE;
+    deviceFeatures.samplerAnisotropy = graphicsFeatures ? VK_TRUE : VK_FALSE;
     deviceFeatures.fillModeNonSolid = supportedFeatures.fillModeNonSolid; // Optional wireframe support
     deviceFeatures.depthBiasClamp = supportedFeatures.depthBiasClamp;     // Optional shadow bias clamping
     deviceFeatures.wideLines = supportedFeatures.wideLines;               // For debug lines (when available)
@@ -908,6 +920,19 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
         if (std::find(deviceExtensions.begin(), deviceExtensions.end(), extension) == deviceExtensions.end())
             deviceExtensions.push_back(extension);
     };
+#ifdef _WIN32
+    if (config.presentation && CheckDeviceExtensionSupport(m_physicalDevice, {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})) {
+        const auto queryDomains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT>(
+            vkGetInstanceProcAddr(GetInstance(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+        uint32_t domainCount = 0;
+        if (queryDomains && queryDomains(m_physicalDevice, &domainCount, nullptr) == VK_SUCCESS && domainCount) {
+            std::vector<VkTimeDomainEXT> domains(domainCount);
+            if (queryDomains(m_physicalDevice, &domainCount, domains.data()) == VK_SUCCESS &&
+                std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) != domains.end())
+                appendExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        }
+    }
+#endif
     if (capabilityProbe.apiVersion < VK_API_VERSION_1_3) {
         if (capabilityRequest.dynamicRendering)
             appendExtension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);

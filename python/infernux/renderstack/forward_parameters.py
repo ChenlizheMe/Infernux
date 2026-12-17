@@ -4,7 +4,7 @@ from __future__ import annotations
 from enum import IntEnum
 
 from infernux.components.fields import serialized_field
-from infernux.renderstack._serialized_field_mixin import SerializedFieldCollectorMixin
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 
 
 class MSAASamples(IntEnum):
@@ -22,7 +22,7 @@ class AntiAliasing(IntEnum):
     TAA = 2
 
 
-class DefaultForwardParameters(SerializedFieldCollectorMixin):
+class DefaultForwardParameters(IndirectLightingParameters):
     """Typed parameters; no desktop render callbacks or graph allocation."""
     _reserved_attrs_ = frozenset({"name"})
     _render_stack = None

@@ -59,6 +59,13 @@ class _FakeGuiContext:
         self.calls.append(("begin_popup_modal", label, flags))
         return True
 
+    def begin_child(self, label, width=0.0, height=0.0, border=False):
+        self.calls.append(("begin_child", label, width, height, border))
+        return True
+
+    def end_child(self):
+        self.calls.append(("end_child",))
+
     def record_semantic_window(self, kind: str, title: str, semantic_id: str) -> None:
         self.calls.append(("semantic_window", kind, title, semantic_id))
 
@@ -367,16 +374,19 @@ def test_parent_progress_deactivation_promotes_child_restart_modal_to_root(
                 complete=lambda ok, msg: completed_events.append((ok, msg)),
             )
             ctx = _FakeGuiContext()
-            assert import_service.render(ctx)  # opening
-            import_service.post_present_tick()  # -> importing
-            assert import_service.render(ctx)  # importing presented
-            import_service.post_present_tick()  # runs work() -> activates restart child -> publishing -> complete
+            core.modals.advance_presented_work()
+            assert import_service._transaction.phase == "opening"
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
             assert [entry.modal_id for entry in core.modals.active_stack] == [
                 AssetImportProgressService.MODAL_ID,
                 EditorRestartCoordinator.MODAL_ID,
             ]
-            # Render top-most modal (child restart dialog) and then finish parent progress transaction:
-            import_service._finish(True, "")
+            assert core.modals.active_progress()[1] == 1.0
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
             assert completed_events == [(True, "")]
             # Child restart modal must be promoted to root (parent_id == ""), not deleted
             assert restart_coord.is_active
@@ -405,21 +415,16 @@ def test_parent_progress_deactivation_promotes_child_restart_modal_to_root(
                 references=("studio/native-tool",),
                 complete=lambda ok, _states, msg: completed_events.append((ok, msg)),
             )
-            reload_tx = reload_service._transaction
-            assert reload_tx is not None
-            reload_tx.presented_phase = "opening"
-            reload_tx.phase_started_at -= 1.0
-            reload_service.post_present_tick()  # -> reloading
-            reload_tx.presented_phase = "reloading"
-            reload_tx.last_step_at -= 1.0
-            reload_service.post_present_tick()  # -> reloads & activates child restart -> complete
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
             assert [entry.modal_id for entry in core.modals.active_stack] == [
                 PluginReloadProgressService.MODAL_ID,
                 EditorRestartCoordinator.MODAL_ID,
             ]
-            reload_tx.presented_phase = "complete"
-            reload_tx.phase_started_at -= 1.0
-            reload_service.post_present_tick()  # -> _finish deactivates parent, promoting child
+            core.modals.render(ctx)
+            core.modals.advance_presented_work()
 
             assert not reload_service.is_active
             assert restart_coord.is_active

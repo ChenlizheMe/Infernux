@@ -477,6 +477,7 @@ class FrameWorkOwner
     std::array<FrameWorkAllowance, static_cast<size_t>(FrameWorkResource::Count)> m_resources = {
         FrameWorkAllowance{}, FrameWorkAllowance{}, FrameWorkAllowance{},
         FrameWorkAllowance{DefaultTransferBytesPerHost}};
+    std::array<std::vector<SourceId>, static_cast<size_t>(FrameWorkResource::Count)> m_calibrationSources;
     std::shared_ptr<std::atomic<uint64_t>> m_cpuStorage = std::make_shared<std::atomic<uint64_t>>(0);
     uint64_t m_cpuStorageLimit = 512ULL * 1024 * 1024;
     std::weak_ptr<FrameCpuResidencySource> m_cpuResidency;

@@ -14,6 +14,8 @@ namespace raytracing
 {
 
 inline constexpr uint32_t kInvalidRayIndex = UINT32_MAX;
+// Wide traversal packs the 6-bit tree depth (0..63) into bits 26..31 of childBase.
+inline constexpr uint32_t kMaxWideNodeIndex = 0x03ffffffu;
 using RayGeometryWord = std::array<uint32_t, 4>;
 
 struct alignas(16) RayPosition
@@ -78,6 +80,8 @@ struct RayMeshPlacement
     // Index of the immutable local bounds (or the binary topology used for GPU refit).
     uint32_t root = kInvalidRayIndex;
     uint32_t wideRoot = 0;
+    uint32_t subBoundsCount = 0;
+    std::array<spatial::Bounds, 8> subBounds{};
 };
 
 struct RayMeshInstance
@@ -119,6 +123,8 @@ struct RayMeshPage
     std::vector<RayTriangle> triangles;
     std::vector<RayVertexAttributes> attributes;
     std::vector<RayMeshPlacement> placements;
+    std::vector<std::shared_ptr<const std::vector<RayMeshPlacement>>> level1SubPlacements;
+    std::vector<std::shared_ptr<const std::vector<RayMeshPlacement>>> level2SubPlacements;
     // Static traversal uses a wide root stored directly in each instance.
     std::vector<RayWideNode> wideNodes;
     std::vector<RayWideTriangle> wideTriangles;
@@ -132,7 +138,10 @@ struct RayInstancePage
     std::vector<spatial::Bounds> sourceBounds;
     std::vector<RayGeometryWord> emissiveRanges;
     std::vector<RayGeometryWord> emissiveTriangles;
+    std::vector<RayGeometryWord> emissiveBounds;
 };
+
+[[nodiscard]] spatial::Bounds TransformRayBounds(const spatial::Bounds &root, const glm::mat4 &matrix);
 
 /// The draw's streams remain alive and unchanged until the last continuation.
 class RayMeshBuild

@@ -817,7 +817,7 @@ void SceneManager::PlayCurrentWorld()
         StartActiveSceneForPlay();
 }
 
-void SceneManager::StartActiveSceneForPlay()
+void SceneManager::StartActiveSceneForPlay(bool presentBeforeUpdate)
 {
     const WorldExecutionScope worldScope(&CurrentWorld());
     auto &world = CurrentWorld();
@@ -877,6 +877,8 @@ void SceneManager::StartActiveSceneForPlay()
     FlushPendingBroadphase();
 
     world.simulation.startupPending = false;
+    if (presentBeforeUpdate && m_runtimeFramePublication && m_runtimeFramePresentation)
+        world.simulation.scenePresentation = RuntimeWorld::ScenePresentation::Capture;
 }
 
 void SceneManager::StartSceneForPlay(Scene *scene)
@@ -943,6 +945,7 @@ void SceneManager::StopCurrentWorld()
     const bool wasPlaying = world.simulation.isPlaying;
     world.simulation.isPlaying = false;
     world.simulation.isPaused = false;
+    world.simulation.scenePresentation = RuntimeWorld::ScenePresentation::Inactive;
     if (wasPlaying) {
         ++world.simulation.simulationEpoch;
         world.simulation.fixedStepIndex = 0;

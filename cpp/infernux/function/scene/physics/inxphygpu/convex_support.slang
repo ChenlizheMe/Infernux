@@ -76,6 +76,23 @@ ConvexSupportPoint hullSupport(uint4 shape, int cachedVertex, float3 direction,
     return {convexVertex(model, uint(first + vertex)), current, vertex};
 }
 
+ConvexSupportPoint triangleSupport(ConvexGeometry geometry, float3 direction)
+{
+    const float margin = 0.5 * geometry.margin;
+    uint vertex = 0;
+    float best = dot(triangleVertex(geometry.frame, 0), direction);
+    for (uint i = 1; i < 3; ++i)
+    {
+        const float projection = dot(triangleVertex(geometry.frame, i), direction);
+        if (projection > best)
+        {
+            vertex = i;
+            best = projection;
+        }
+    }
+    return {triangleVertex(geometry.frame, vertex) + margin * direction, -1, int(vertex)};
+}
+
 ConvexSupportPoint convexSupport(ConvexGeometry geometry, float3 direction, StructuredBuffer<uint4> model)
 {
     const uint kind = geometry.shape.type.x;
@@ -86,20 +103,7 @@ ConvexSupportPoint convexSupport(ConvexGeometry geometry, float3 direction, Stru
         return {center + (size.x + margin) * direction, -1, -1};
 
     if (kind == GeomTriangle)
-    {
-        uint vertex = 0;
-        float best = dot(triangleVertex(geometry.frame, 0), direction);
-        for (uint i = 1; i < 3; ++i)
-        {
-            const float projection = dot(triangleVertex(geometry.frame, i), direction);
-            if (projection > best)
-            {
-                vertex = i;
-                best = projection;
-            }
-        }
-        return {triangleVertex(geometry.frame, vertex) + margin * direction, -1, int(vertex)};
-    }
+        return triangleSupport(geometry, direction);
 
     if (kind == GeomHeightfield)
     {
@@ -160,4 +164,12 @@ ConvexGeometry queryConvexGeometry(CartesianFrame frame, CollisionShape shape)
     const float radius = shape.type.x == GeomBox ? shape.size.w : 0.0;
     shape.size.xyz = max(float3(0.0), shape.size.xyz - radius);
     return {frame, shape, 2.0 * radius, -1};
+}
+
+ConvexSupportPoint firstConvexSupport<let TriangleFirst : bool>(
+    ConvexGeometry geometry, float3 direction, StructuredBuffer<uint4> model)
+{
+    if (TriangleFirst)
+        return triangleSupport(geometry, direction);
+    return convexSupport(geometry, direction, model);
 }

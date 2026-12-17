@@ -10,23 +10,15 @@
 namespace infernux
 {
 
-inline bool IsPluginPageTexture(const InxResourceMeta &metadata, const std::string &sourcePath,
-                                const std::string &projectRoot)
+inline bool IsPluginPageTextureRelativePath(const std::filesystem::path &relative)
 {
-    if (projectRoot.empty() || metadata.GetResourceType() != ResourceType::Texture)
-        return false;
-    const auto path = ToFsPath(FilesystemPathKey(sourcePath));
-    std::string relativePath;
-    if (!TryMakeRelativeFilesystemPath(sourcePath, projectRoot, relativePath))
-        return false;
-    const auto relative = ToFsPath(relativePath);
     const auto lower = [](const std::filesystem::path &part) {
         auto value = FromFsPath(part);
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
         return value;
     };
     // Volume data is not a document image, even when stored next to a page.
-    const auto extension = lower(path.extension());
+    const auto extension = lower(relative.extension());
     if (extension == ".inxvfield" || extension == ".inxsdf")
         return false;
     auto part = relative.begin();
@@ -37,6 +29,15 @@ inline bool IsPluginPageTexture(const InxResourceMeta &metadata, const std::stri
         if (lower(directory) == "plugin_pages")
             return true;
     return false;
+}
+
+inline bool IsPluginPageTexture(const InxResourceMeta &metadata, const std::string &sourcePath,
+                                const std::string &projectRoot)
+{
+    std::string relative;
+    return metadata.GetResourceType() == ResourceType::Texture && !projectRoot.empty() &&
+           TryMakeRelativeFilesystemPath(sourcePath, projectRoot, relative) &&
+           IsPluginPageTextureRelativePath(ToFsPath(relative));
 }
 
 inline void ApplyPluginPageTextureMetadata(InxResourceMeta &metadata, const std::string &sourcePath,
@@ -55,11 +56,8 @@ inline void ApplyPluginPageTextureMetadata(InxResourceMeta &metadata, const std:
     metadata.AddMetadata("wrap_mode", std::string("clamp"));
 }
 
-inline bool HasCurrentPluginPageTextureMetadata(const InxResourceMeta &metadata, const std::string &sourcePath,
-                                                const std::string &projectRoot)
+inline bool HasPluginPageTextureSettings(const InxResourceMeta &metadata)
 {
-    if (!IsPluginPageTexture(metadata, sourcePath, projectRoot))
-        return true;
     return metadata.HasKey("texture_type") && metadata.GetDataAs<std::string>("texture_type") == "ui" &&
            metadata.HasKey("texture_compression") && metadata.GetDataAs<std::string>("texture_compression") == "none" &&
            metadata.HasKey("texture_format") && metadata.GetDataAs<std::string>("texture_format") == "auto" &&
@@ -67,6 +65,21 @@ inline bool HasCurrentPluginPageTextureMetadata(const InxResourceMeta &metadata,
            metadata.HasKey("generate_mipmaps") && !metadata.GetDataAs<bool>("generate_mipmaps") &&
            metadata.HasKey("srgb") && metadata.GetDataAs<bool>("srgb") && metadata.HasKey("wrap_mode") &&
            metadata.GetDataAs<std::string>("wrap_mode") == "clamp";
+}
+
+inline bool HasCurrentPluginPageTextureMetadata(const InxResourceMeta &metadata, const std::string &sourcePath,
+                                               const std::string &projectRoot)
+{
+    return !IsPluginPageTexture(metadata, sourcePath, projectRoot) || HasPluginPageTextureSettings(metadata);
+}
+
+inline bool HasCurrentIndexedPluginPageTextureMetadata(const InxResourceMeta &metadata, const std::string &fileKey,
+                                                       const std::filesystem::path &rootKey)
+{
+    // A catalog key already identifies the resolved file, including the target of any symlinks.
+    return metadata.GetResourceType() != ResourceType::Texture ||
+           !IsPluginPageTextureRelativePath(ToFsPath(fileKey).lexically_relative(rootKey)) ||
+           HasPluginPageTextureSettings(metadata);
 }
 
 } // namespace infernux

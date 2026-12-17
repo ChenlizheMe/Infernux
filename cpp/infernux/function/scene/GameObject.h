@@ -240,6 +240,9 @@ class GameObject : public NativeLifetimeOwner
         if constexpr (std::is_same_v<Transform, T>) {
             return const_cast<Transform *>(&m_transform);
         }
+        if (m_components.empty()) {
+            return nullptr;
+        }
 
         const std::type_index key(typeid(T));
         for (const auto &entry : m_exactComponentCache) {

@@ -56,7 +56,7 @@ class PhysicsPublicationGpuFixture
 
     void InitializePhysics()
     {
-        m_engine = std::make_unique<infernux::Infernux>("", infernux::RuntimeMode::Headless);
+        m_engine = std::make_unique<infernux::Infernux>(INFERNUX_TEST_PHYSICS_ARCHIVE_DIR, infernux::RuntimeMode::Headless);
         m_engine->InitHeadless(infernux::FromFsPath(m_projectPath), "", {}, true);
     }
 
@@ -295,9 +295,15 @@ int main() try
     assert(firstPublication > 0 && updateCount == initialUpdates + 1 && lateUpdateCount == initialLates + 1);
     assert(manager.GetFrameDeltaTime() == 0.0f);
     recordInput = true;
+    std::vector<KeyState> uiButtons;
+    manager.SetRuntimeInputCallback([&] {
+        const auto mouse = input.GetGameMouseFrameState(0);
+        uiButtons.push_back({std::get<4>(mouse), std::get<5>(mouse), std::get<6>(mouse)});
+    });
     for (unsigned i = 0; i < 8; ++i) {
         input.BeginFrame();
         if (i == 0 || i == 4) {
+            input.ProcessPointerButtonEvent(0, i == 0);
             SDL_Event key{};
             key.type = i == 0 ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             key.key.scancode = SDL_SCANCODE_K;
@@ -314,21 +320,62 @@ int main() try
            lateUpdateCount == initialLates + 2 && fixedUpdateCount == initialFixed + 2);
     assert((fixedInputs == std::vector<KeyState>{{false, false, false}, {true, true, false}}));
     assert((updateInputs == std::vector<KeyState>{{false, true, true}}));
+    assert(uiButtons == updateInputs);
     manager.FinishRuntimeRenderOpportunity();
     input.BeginFrame();
     poll(1.0f / 64.0f, true);
     assert(publishedFrame == firstPublication + 2 && fixedInputs.size() == 3 && updateInputs.size() == 2);
     assert((fixedInputs.back() == KeyState{false, false, true}));
     assert((updateInputs.back() == KeyState{false, false, false}));
+    assert(uiButtons == updateInputs);
+    // A paused results page still accepts a stationary click followed by
+    // a quiet Host sample. Neither edge may replay on the following frame.
+    manager.SetTimeScale(0.f);
+    for (bool down : {true, false}) {
+        input.BeginFrame();
+        input.ProcessPointerButtonEvent(0, down);
+        poll(1.f / 256.f, true);
+    }
+    manager.FinishRuntimeRenderOpportunity();
+    input.BeginFrame();
+    poll(1.f / 256.f, true);
+    assert((uiButtons.size() == 3 && uiButtons.back() == KeyState{false, true, true}));
+    manager.FinishRuntimeRenderOpportunity();
+    input.BeginFrame();
+    poll(1.f / 256.f, true);
+    assert((uiButtons.size() == 4 && uiButtons.back() == KeyState{false, false, false}));
+    manager.SetRuntimeInputCallback({});
+    manager.SetTimeScale(1.f);
     recordInput = false;
     // A wait across several Host samples has one game's catch-up ceiling.
-    for (unsigned i = 0; i < 4; ++i)
+    poll(0.125f, true);
+    assert(manager.GetQueuedSimulationSeconds() == 0.125);
+    for (unsigned i = 1; i < 4; ++i)
         poll(0.125f, true);
-    assert(publishedFrame == firstPublication + 2);
+    assert(publishedFrame == firstPublication + 4);
     assert(manager.GetQueuedSimulationSeconds() == static_cast<double>(manager.GetMaxFixedDeltaTime()));
     manager.Stop();
     const bool retiredAfterRender = manager.CollectRetiredRuntimeWorlds();
     assert(retiredAfterRender);
+    playRuntimeScene();
+    manager.PrepareActiveSceneReplacement();
+    bool firstPixelsReady = false;
+    manager.SetRuntimeFramePresentationCallback([&](infernux::RuntimeWorld &) { return firstPixelsReady; });
+    manager.StartActiveSceneForPlay(true);
+    const auto updatesBeforeReveal = updateCount;
+    const auto fixedTimeBeforeReveal = manager.GetFixedTime();
+    const auto frameBeforeReveal = manager.CurrentWorld().simulation.frameTime.frameCount;
+    poll(0.25f, true);
+    assert(publishedFrame == frameBeforeReveal);
+    poll(0.25f, true);
+    assert(updateCount == updatesBeforeReveal && manager.GetFixedTime() == fixedTimeBeforeReveal &&
+           manager.GetQueuedSimulationSeconds() == 0.0);
+    firstPixelsReady = true;
+    poll(0.25f, true);
+    assert(updateCount == updatesBeforeReveal + 1 && manager.GetFrameDeltaTime() == 0.0f);
+    manager.Stop();
+    assert(manager.CollectRetiredRuntimeWorlds());
+    manager.SetRuntimeFramePresentationCallback({});
     manager.SetFixedTimeStep(0.02f);
     manager.SetRuntimeFramePublicationCallbacks({}, {});
     observed.clear();

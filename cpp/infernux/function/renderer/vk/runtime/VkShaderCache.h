@@ -87,7 +87,25 @@ class VkShaderCache
     /// Stable content fingerprint of one resident SPIR-V stage (0 when absent).
     [[nodiscard]] uint64_t GetCodeFingerprint(const std::string &name, const std::string &type) const;
 
-    [[nodiscard]] ShaderProgramArtifactPublishResult PublishProgramArtifact(const ShaderProgramArtifact &artifact);
+    [[nodiscard]] ShaderProgramArtifactPublishResult PublishProgramArtifact(const ShaderProgramArtifact &artifact)
+    {
+        return PublishPreparedProgramArtifact(artifact, nullptr);
+    }
+    [[nodiscard]] ShaderProgramArtifactPublishResult
+    PublishPreparedProgramArtifact(const ShaderProgramArtifact &artifact, std::shared_ptr<ShaderProgram> prepared);
+    [[nodiscard]] std::shared_ptr<ShaderProgram>
+    CreatePreparedForwardProgram(const ShaderProgramArtifact &artifact) const
+    {
+        if (!artifact.IsValid() || artifact.domain == ShaderProgramDomain::ParticleSprite)
+            return nullptr;
+        const auto *forward = artifact.FindPassCode(ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV);
+        if (!forward || !forward->vertex || !forward->fragment || !forward->module)
+            return nullptr;
+        const ShaderProgramVariantKey forwardKey{artifact.key, ShaderCompileTarget::Forward};
+        return m_programCache.CreateDetachedProgram(
+            forwardKey, forward->vertex->code, forward->fragment->code,
+            {artifact.domain, forward->vertex->name, forward->fragment->name, *forward->module, *forward->module});
+    }
     /// Materialize the mandatory program without changing the active artifact.
     [[nodiscard]] bool PrepareProgramArtifact(const ShaderProgramArtifact &artifact);
     void DiscardPreparedProgramArtifact(const ShaderProgramKey &key);
@@ -102,7 +120,8 @@ class VkShaderCache
     /// no active-stage lookup or recursive latest-Forward materialization occurs.
     [[nodiscard]] ShaderProgramPublication
     MaterializeProgramVariant(const std::shared_ptr<const ShaderProgramArtifact> &artifact, ShaderCompileTarget target,
-                              ShaderProgramPublication forwardLayoutOwner, bool visibleInstances = false);
+                              ShaderProgramPublication forwardLayoutOwner, bool visibleInstances = false,
+                              bool alphaClipEnabled = true, bool rigidGeometry = false);
 
     // ShaderProgramCache Access
 

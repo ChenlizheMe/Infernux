@@ -15,11 +15,11 @@ from infernux.ui import UICanvas, UIFrame
 from infernux.ui.enums import RenderMode, UILayoutDirection
 from infernux.ui.ui_canvas import _canvas_metrics
 from infernux.ui._layout_driver import rebuild_world
-from infernux.engine.ui.runtime_canvas_snapshot import (
-    collect_sorted_runtime_canvas_snapshot,
+from infernux.ui.ui_canvas_utils import (
+    runtime_ui_scenes,
+    collect_sorted_runtime_canvases,
     runtime_canvas_snapshot_token,
 )
-from infernux.ui.ui_canvas_utils import runtime_ui_scenes
 from infernux.ui.inx_ui_screen_component import (
     WORLD_UI_PIXELS_PER_UNIT,
     InxUIScreenComponent,
@@ -71,10 +71,8 @@ def _prepare_authoring_screen_materials(scene, native_engine) -> None:
     get_py_objects = getattr(scene, "_get_py_component_objects", None)
     candidates = get_py_objects() if callable(get_py_objects) else scene.get_all_objects()
     for owner in candidates:
-        if not owner.is_active_in_hierarchy():
-            continue
         for element in owner.get_py_components():
-            if not is_ui_screen_component(element) or not element.enabled or element.get_canvas() is None:
+            if not is_ui_screen_component(element) or element.get_canvas() is None:
                 continue
             for slot in ("material", "text_material"):
                 material = getattr(element, slot, None)
@@ -82,6 +80,161 @@ def _prepare_authoring_screen_materials(scene, native_engine) -> None:
                 if native is not None and native.guid:
                     materials.add((str(native.guid), int(native.get_version())))
     native_engine._prepare_authoring_screen_materials(sorted(materials))
+
+
+
+
+def prepare_world_ui_assets(engine, world_id: int) -> None:
+    """Pre-warm UI textures, materials, and font faces for a runtime World before Play starts."""
+    if engine is None:
+        return
+    native = engine.get_native_engine()
+    if native is None or not getattr(native, "has_renderer", False):
+        return
+    from infernux.core.asset_ref import TextureRef
+    from infernux.lib import _Infernux
+    from infernux.ui import ui_font_asset
+    from infernux.ui.ui_button import UIButton
+    from infernux.ui.ui_image import UIImage
+
+    renderer = engine.get_screen_ui_renderer()
+    submission = getattr(engine, "_screen_ui_submission", None)
+    target_w = int(getattr(submission, "_target_width", 0) or 1920)
+    target_h = int(getattr(submission, "_target_height", 0) or 1080)
+    candidate_sizes: list[tuple[int, int]] = [(target_w, target_h)]
+    if (1920, 1080) not in candidate_sizes:
+        candidate_sizes.append((1920, 1080))
+    for probe_world in (int(world_id), 0, 1):
+        try:
+            gs_status = dict(native._game_screen_status(probe_world) or {})
+            gs_w = int(gs_status.get("width", 0) or 0)
+            gs_h = int(gs_status.get("height", 0) or 0)
+            if gs_w > 0 and gs_h > 0 and (gs_w, gs_h) not in candidate_sizes:
+                candidate_sizes.append((gs_w, gs_h))
+            retained = gs_status.get("retained_presentation")
+            if retained is not None:
+                rw = int(getattr(retained, "width", 0) or 0)
+                rh = int(getattr(retained, "height", 0) or 0)
+                if rw > 0 and rh > 0 and (rw, rh) not in candidate_sizes:
+                    candidate_sizes.append((rw, rh))
+        except Exception:
+            pass
+    texture_guids: set[str] = set()
+    screen_materials: set[tuple[str, int]] = set()
+    world_materials: set[tuple[str, int]] = set()
+    scaled_labels: dict[tuple[float, str, tuple[str, ...]], dict[str, None]] = {}
+    raw_labels: dict[tuple[float, str, tuple[str, ...]], dict[str, None]] = {}
+    canvas_scales: dict[tuple[int, int, int], float] = {}
+    with _Infernux._RuntimeWorldScope(int(world_id)):
+        scene_manager = SceneManager.instance()
+        scenes = runtime_ui_scenes(scene_manager)
+        for scene in scenes:
+            if scene is None:
+                continue
+            get_py_objects = getattr(scene, "_get_py_component_objects", None)
+            candidates = get_py_objects() if callable(get_py_objects) else scene.get_all_objects()
+            for owner in candidates:
+                for element in owner.get_py_components():
+                    if not is_ui_screen_component(element):
+                        continue
+                    canvas = element.get_canvas()
+                    in_canvas = canvas is not None
+                    text_scales: list[float] = [1.0]
+                    if in_canvas:
+                        cid = id(canvas)
+                        text_scales = []
+                        for cw, ch in candidate_sizes:
+                            skey = (cid, cw, ch)
+                            cached_scale = canvas_scales.get(skey)
+                            if cached_scale is None:
+                                try:
+                                    cached_scale = float(_canvas_metrics(canvas, cw, ch)[2])
+                                except Exception:
+                                    cached_scale = 1.0
+                                canvas_scales[skey] = cached_scale
+                            if cached_scale not in text_scales:
+                                text_scales.append(cached_scale)
+                    text_scale = text_scales[0]
+                    for slot in ("material", "text_material"):
+                        field = getattr(type(element), slot, None)
+                        ref = field.get_raw(element) if field is not None else getattr(element, slot, None)
+                        mat = getattr(element, slot, None) if ref is not None else None
+                        nat_mat = getattr(mat, "native", mat)
+                        if nat_mat is not None:
+                            if getattr(nat_mat, "_texture_assets_pending", False):
+                                native._prepare_material_texture_assets(nat_mat)
+                            if getattr(nat_mat, "guid", ""):
+                                pair = (str(nat_mat.guid), int(nat_mat.get_version()))
+                                if in_canvas:
+                                    screen_materials.add(pair)
+                                else:
+                                    world_materials.add(pair)
+                            if hasattr(nat_mat, "has_property") and nat_mat.has_property("albedo_map"):
+                                mat_tex = str(nat_mat.get_texture("albedo_map") or "")
+                                if mat_tex:
+                                    texture_guids.add(mat_tex)
+                    tex_field = (
+                        type(element).texture
+                        if isinstance(element, UIImage)
+                        else type(element).background_texture
+                        if isinstance(element, UIButton)
+                        else None
+                    )
+                    if tex_field is not None:
+                        tex_ref = tex_field.get_raw(element)
+                        if isinstance(tex_ref, TextureRef) and tex_ref.guid:
+                            texture_guids.add(str(tex_ref.guid))
+                    if renderer is not None and callable(getattr(element, "resolve_text_layout", None)):
+                        _resolve_text_layout(element, renderer.measure_text, text_scale)
+                        raw_text = getattr(element, "text", None)
+                        if not isinstance(raw_text, str) or not raw_text or getattr(element, "rich_text", False):
+                            continue
+                        font_path, fallbacks = ui_font_asset.ui_font_paths(element)
+                        fallbacks = tuple(fallbacks)
+                        font_path = str(font_path or "")
+                        font_size = max(1.0, float(element.font_size))
+                        raw_key = font_size, font_path, fallbacks
+                        raw_labels.setdefault(raw_key, {})[raw_text] = None
+                        scaled_labels.setdefault(raw_key, {})[raw_text] = None
+                        for scale in text_scales:
+                            key = max(1.0, font_size * scale), font_path, fallbacks
+                            scaled_labels.setdefault(key, {})[raw_text] = None
+        if renderer is not None and scaled_labels:
+            # Reserve atlas space for the text each face and size actually draws.
+            # Text produced later by scripts loads through normal UI submission.
+            requests = tuple((size, path, fallback, "\n".join(labels))
+                             for (size, path, fallback), labels in sorted(scaled_labels.items()))
+            if submission is not None:
+                submission.register_world_font_prewarm(int(world_id), (
+                    (size, path, fallback, "\n".join(labels))
+                    for (size, path, fallback), labels in sorted(raw_labels.items())
+                ))
+                submission.prewarm_world_fonts(int(world_id), renderer, requests)
+            else:
+                for size, path, fallback, text in requests:
+                    renderer.measure_text(text, size, 0.0, path, 1.0, 0.0, list(fallback))
+            # Publish the current atlas before returning to Play.
+            size, path, fallback, text = requests[0]
+            renderer.begin_command_packet()
+            try:
+                renderer.add_text(
+                    ScreenUIList.Overlay, 0.0, 0.0, 64.0, 64.0, text[:1],
+                    1.0, 1.0, 1.0, 1.0, 0.0, 0.0, size, 0.0,
+                    0.0, False, False, path, 1.0, 0.0, False,
+                    *([list(fallback)] if fallback else []),
+                )
+                renderer.end_command_packet()
+            except BaseException:
+                renderer.abort_command_packet()
+                raise
+        if screen_materials:
+            native._prepare_authoring_screen_materials(sorted(screen_materials))
+        if texture_guids:
+            ordered_guids = sorted(texture_guids)
+            native._prepare_scene_material_textures(ordered_guids, True)
+            _get_tex_cache().prepare_imported(engine, ordered_guids)
+        if hasattr(native, "_warm_ui_materials"):
+            native._warm_ui_materials(sorted(screen_materials), sorted(world_materials))
 
 
 class WorldUIElementTarget:
@@ -282,7 +435,7 @@ def collect_runtime_ui_input_surfaces(*scenes):
     elements = _collect_world_ui_elements(*scenes)
     canvas_token = runtime_canvas_snapshot_token(*scenes)
     if canvas_token != _input_canvas_token:
-        canvases = tuple(collect_sorted_runtime_canvas_snapshot(*scenes))
+        canvases = tuple(collect_sorted_runtime_canvases(*scenes))
     else:
         canvases = _input_canvases or ()
     if (
@@ -700,53 +853,104 @@ def _collect_world_ui_elements(*scenes):
     if key == _world_elements_key:
         return _world_elements
 
-    screen = {element for canvas in collect_sorted_runtime_canvas_snapshot(*scenes)
+    unique_scenes = []
+    scene_order = {}
+    for scene in scenes:
+        if scene is not None and id(scene) not in scene_order:
+            scene_order[id(scene)] = len(unique_scenes)
+            unique_scenes.append(scene)
+    if not unique_scenes:
+        _world_elements_key, _world_elements = key, ()
+        return _world_elements
+
+    screen = {element for canvas in collect_sorted_runtime_canvases(*unique_scenes)
               for element in canvas_elements(canvas)}
     kinds = {}
-    has_world_ui = False
+    scene_set = set(unique_scenes)
+    candidates = []
+    seen_candidates = set()
     for components in InxComponent._active_instances.values():
         for component in components:
-            if component in screen:
+            if component in screen or id(component) in seen_candidates:
                 continue
             kind = type(component)
             if kind not in kinds:
                 kinds[kind] = is_ui_screen_component(component)
-            if kinds[kind] and component._native_scene in scenes:
-                has_world_ui = True
-                break
-        if has_world_ui:
-            break
-    if not has_world_ui:
+            if kinds[kind] and component._native_scene in scene_set:
+                seen_candidates.add(id(component))
+                candidates.append(component)
+    if not candidates:
         _world_elements_key, _world_elements = key, ()
         return _world_elements
 
-    result = []
+    root_indices_by_scene = {}
+    child_indices_by_parent = {}
+    ordered = []
+    seen_objects = set()
 
-    def walk(game_object) -> None:
-        if not game_object:
-            return
-        components = tuple(game_object.get_py_components())
-        if any(isinstance(component, UICanvas) for component in components):
-            return
-        ui_component = next(
-            (component for component in components if is_ui_screen_component(component)),
-            None,
-        )
-        if ui_component is not None:
-            result.append(ui_component)
-        for child in game_object.get_children():
-            if child:
-                walk(child)
-
-    seen = set()
-    for scene in scenes:
-        if scene is None or id(scene) in seen:
+    for component in candidates:
+        go = component._try_get_game_object()
+        if not go:
             continue
-        seen.add(id(scene))
-        for root_object in scene.get_root_objects():
-            walk(root_object)
+        go_id = int(go.id)
+        if go_id in seen_objects:
+            continue
+        owner_scene = go.scene
+        if owner_scene is None or id(owner_scene) not in scene_order:
+            continue
+        py_comps = tuple(go.get_py_components())
+        if any(isinstance(c, UICanvas) for c in py_comps):
+            continue
+        first_ui = next((c for c in py_comps if is_ui_screen_component(c)), None)
+        if first_ui is None:
+            continue
+
+        path_rev = []
+        cur = go
+        blocked_by_canvas = False
+        valid_chain = True
+        while True:
+            parent = cur.get_parent()
+            if parent is None:
+                sid = id(owner_scene)
+                root_map = root_indices_by_scene.get(sid)
+                if root_map is None:
+                    root_map = {
+                        int(r.id): idx for idx, r in enumerate(owner_scene.get_root_objects()) if r
+                    }
+                    root_indices_by_scene[sid] = root_map
+                root_idx = root_map.get(int(cur.id))
+                if root_idx is None:
+                    valid_chain = False
+                else:
+                    path_rev.append(root_idx)
+                break
+            if any(isinstance(c, UICanvas) for c in parent.get_py_components()):
+                blocked_by_canvas = True
+                break
+            pid = int(parent.id)
+            child_map = child_indices_by_parent.get(pid)
+            if child_map is None:
+                child_map = {
+                    int(ch.id): idx for idx, ch in enumerate(parent.get_children()) if ch
+                }
+                child_indices_by_parent[pid] = child_map
+            child_idx = child_map.get(int(cur.id))
+            if child_idx is None:
+                valid_chain = False
+                break
+            path_rev.append(child_idx)
+            cur = parent
+
+        if blocked_by_canvas or not valid_chain:
+            continue
+        seen_objects.add(go_id)
+        path_rev.reverse()
+        ordered.append((scene_order[id(owner_scene)], tuple(path_rev), first_ui))
+
+    ordered.sort(key=lambda item: (item[0], item[1]))
     _world_elements_key = key
-    _world_elements = tuple(result)
+    _world_elements = tuple(item[2] for item in ordered)
     return _world_elements
 
 
@@ -755,6 +959,8 @@ class RuntimeScreenUISubmission:
 
     DEFAULT_CAPTURE_WIDTH = 1920
     DEFAULT_CAPTURE_HEIGHT = 1080
+    _pose_objects_cache_key = None
+    _pose_objects_cache = ([], [])
 
     def __init__(self, engine) -> None:
         self._engine_ref = weakref.ref(engine)
@@ -767,6 +973,60 @@ class RuntimeScreenUISubmission:
         self._completed_view_packets = UIFrameViewCache(lambda: UICommandPackets(_get_tex_cache()))
         self._presentation_packets = {}
         self._submitted_packets = None
+        self._submitted_empty_size = None
+        self._world_font_prewarm: dict[int, tuple[tuple[float, str, tuple[str, ...], str], ...]] = {}
+        self._warmed_world_scales: set[tuple[int, float]] = set()
+        self._warmed_world_fonts: dict[int, set[tuple]] = {}
+        self._font_prewarm_renderer = None
+        self._font_prewarm_epoch = None
+
+    def register_world_font_prewarm(self, world_id, requests) -> None:
+        wid = int(world_id)
+        declaration = tuple((size, path, tuple(fallbacks), text) for size, path, fallbacks, text in requests)
+        if self._world_font_prewarm.get(wid) != declaration:
+            self._warmed_world_fonts.pop(wid, None)
+            self._warmed_world_scales = {item for item in self._warmed_world_scales if item[0] != wid}
+        self._world_font_prewarm[wid] = declaration
+
+    def _sync_font_prewarm_epoch(self, renderer):
+        read_epoch = getattr(renderer, "command_packet_epoch", None)
+        epoch = read_epoch() if callable(read_epoch) else None
+        if isinstance(epoch, (tuple, list)):
+            # Atlas growth retains its exact publication leases. Font content,
+            # default face and renderer replacement invalidate glyph preparation.
+            epoch = (epoch[0], epoch[2]) if len(epoch) >= 3 else tuple(epoch)
+        if renderer is not self._font_prewarm_renderer or epoch != self._font_prewarm_epoch:
+            self._warmed_world_fonts.clear()
+            self._warmed_world_scales.clear()
+            self._font_prewarm_renderer = renderer
+            self._font_prewarm_epoch = epoch
+        return epoch
+
+    def prewarm_world_fonts(self, world_id, renderer, requests):
+        """Reuse successful exact glyph/config requests across startup and layout."""
+        epoch = self._sync_font_prewarm_epoch(renderer)
+        world_id = int(world_id)
+        prepared = []
+        succeeded = True
+        for size, path, fallbacks, text in requests:
+            key = (size, path, tuple(fallbacks), text)
+            prepared.append(key)
+            if epoch is not None and key in self._warmed_world_fonts.get(world_id, ()):
+                continue
+            try:
+                renderer.measure_text(text, size, 0.0, path, 1.0, 0.0, list(fallbacks))
+            except Exception:
+                succeeded = False
+                continue
+            # The measurement may install a face or select its renderer context.
+            epoch = self._sync_font_prewarm_epoch(renderer)
+            if epoch is not None:
+                self._warmed_world_fonts.setdefault(world_id, set()).add(key)
+        # A face installed during measurement may invalidate earlier requests.
+        # Do not suppress the next scale preparation until its full set is warm.
+        return succeeded and (epoch is None or all(
+            key in self._warmed_world_fonts.get(world_id, ()) for key in prepared
+        ))
 
     @property
     def target_size(self) -> tuple[int, int]:
@@ -785,6 +1045,12 @@ class RuntimeScreenUISubmission:
         self._completed_view_packets.retire_world(world)
         self._presentation_packets = {key: value for key, value in self._presentation_packets.items()
                                       if key[0] != world}
+        self._world_font_prewarm.pop(world, None)
+        self._warmed_world_fonts.pop(world, None)
+        self._warmed_world_scales = {item for item in self._warmed_world_scales if item[0] != world}
+        if not self._world_font_prewarm:
+            self._font_prewarm_renderer = None
+            self._font_prewarm_epoch = None
 
     def _packets_for_completed_view(self, world, view):
         return self._completed_view_packets.get(world, view.simulation_epoch, view.world_frame, view.camera_id)
@@ -794,19 +1060,40 @@ class RuntimeScreenUISubmission:
         """Collect this World's actual UI consumers before any layout or draw reads."""
         from infernux.lib import SceneManager
         scenes = runtime_ui_scenes(SceneManager.instance())
-        canvases = collect_sorted_runtime_canvas_snapshot(*scenes)
+        canvases = collect_sorted_runtime_canvases(*scenes)
+        world_elements = _collect_world_ui_elements(*scenes)
+        canvas_elem_lists = tuple((canvas, canvas_elements(canvas)) for canvas in canvases)
+        cache_key = (
+            tuple(
+                (id(s), int(getattr(s, "world_id", 0)), int(getattr(s, "temporal_discontinuity_revision", 0)))
+                for s in scenes if s is not None
+            ),
+            tuple((id(c), c._cached_elements_version) for c, _ in canvas_elem_lists),
+            world_elements,
+            tuple(int(getattr(s, "structure_version", 0)) for s in scenes if s is not None)
+            if world_elements else (),
+        )
+        if cache_key == RuntimeScreenUISubmission._pose_objects_cache_key:
+            cached_world, cached_local = RuntimeScreenUISubmission._pose_objects_cache
+            return list(cached_world), list(cached_local)
         objects = {element.game_object.id: element.game_object
-                   for element in _collect_world_ui_elements(*scenes)
+                   for element in world_elements
                    if element.enabled and element.game_object.active_in_hierarchy}
         local = {}
-        for canvas in canvases:
+        for canvas, elems in canvas_elem_lists:
             if not canvas.enabled or not canvas.game_object.active_in_hierarchy:
                 continue
             local[canvas.game_object.id] = canvas.game_object
-            for element in canvas_elements(canvas):
+            for element in elems:
                 if element.enabled and element.game_object.active_in_hierarchy:
                     local[element.game_object.id] = element.game_object
-        return list(objects.values()), list(local.values())
+                    for ancestor in element._layout_ancestors():
+                        local.setdefault(ancestor.id, ancestor)
+        world_tuple = tuple(objects.values())
+        local_tuple = tuple(local.values())
+        RuntimeScreenUISubmission._pose_objects_cache_key = cache_key
+        RuntimeScreenUISubmission._pose_objects_cache = (world_tuple, local_tuple)
+        return list(world_tuple), list(local_tuple)
 
     def submit(self, *, force=False, world_id=None, target_size=None, camera_size=None, prepared_pose_reads=False,
                capture_key=None, completed_view=None, world_only=False, include_world=True) -> bool:
@@ -838,7 +1125,7 @@ class RuntimeScreenUISubmission:
         if not world_only:
             canvas_token = runtime_canvas_snapshot_token(*scenes)
             if canvas_token != self._canvas_snapshot_token:
-                self._canvas_snapshot = tuple(collect_sorted_runtime_canvas_snapshot(*scenes))
+                self._canvas_snapshot = tuple(collect_sorted_runtime_canvases(*scenes))
                 self._canvas_snapshot_token = canvas_token
             canvases = self._canvas_snapshot
         world_elements = _collect_world_ui_elements(*scenes) if include_world else ()
@@ -853,14 +1140,19 @@ class RuntimeScreenUISubmission:
             if capture_key is not None:
                 self._presentation_packets.pop((capture_key[0], capture_key[-1]), None)
             if force:
-                renderer.begin_frame(width, height)
+                self._submitted_empty_size = (width, height)
                 return True
+            self._submitted_empty_size = None
             self._last_submission_frame = frame_token
             return not renderer.begin_frame_cached(width, height, 0)
 
+        self._submitted_empty_size = None
+
         canvas_revision = _get_shared_visual_revision()
         output_size = width, height
-        prepared_canvases = self._prepare_native_layouts(canvases, world_elements, renderer, output_size, camera_size)
+        prepared_canvases = self._prepare_native_layouts(
+            canvases, world_elements, renderer, output_size, camera_size, source_world
+        )
 
         if capture_key is not None:
             view_key = capture_key[0], capture_key[-1]
@@ -893,7 +1185,8 @@ class RuntimeScreenUISubmission:
                         texture_engine=engine if force else None,
                         prepared_pose_reads=prepared_pose_reads)
         self._submitted_packets = packets
-        if force or packets.has_pending_textures:
+        if (capture_key is not None or (force and completed_view is None)
+                or packets.has_pending_textures or packets.has_pending_glyphs):
             renderer.begin_frame(width, height)
         else:
             if renderer.begin_frame_cached(width, height, revision):
@@ -944,8 +1237,15 @@ class RuntimeScreenUISubmission:
         if engine is not None:
             renderer = engine.get_screen_ui_renderer()
             if renderer is not None:
+                empty_size = self._submitted_empty_size
+                self._submitted_empty_size = None
                 previous = renderer._set_prepared_pose_reads(bool(context._ui_author_revision))
                 try:
+                    if empty_size is not None and not context._has_screen_ui_snapshot:
+                        capture_empty = getattr(context, "capture_empty_screen_ui", None)
+                        if capture_empty is not None:
+                            return capture_empty(renderer, empty_size[0], empty_size[1])
+                        renderer.begin_frame(empty_size[0], empty_size[1])
                     return context.capture_screen_ui(renderer)
                 finally:
                     renderer._set_prepared_pose_reads(previous)
@@ -955,12 +1255,24 @@ class RuntimeScreenUISubmission:
     def _canvas_size(canvas, output_size, camera_size):
         return camera_size if canvas.render_mode == RenderMode.CameraOverlay else output_size
 
-    def _prepare_native_layouts(self, canvases, world_elements, renderer, output_size, camera_size):
+    def _prepare_native_layouts(self, canvases, world_elements, renderer, output_size, camera_size, source_world=0):
         """Publish layout before geometry dependencies and command keys are read."""
+        prewarm = self._world_font_prewarm.get(int(source_world)) if source_world else None
+        if prewarm is not None:
+            self._sync_font_prewarm_epoch(renderer)
         projections = []
         for canvas in canvases:
             size = self._canvas_size(canvas, output_size, camera_size)
             metrics = _canvas_metrics(canvas, *size)
+            scale = float(metrics[2])
+            if prewarm is not None:
+                scale_key = (int(source_world), round(scale, 4))
+                if scale_key not in self._warmed_world_scales:
+                    if self.prewarm_world_fonts(source_world, renderer, (
+                        (max(1.0, raw_size * scale), font_path, fallbacks, text)
+                        for raw_size, font_path, fallbacks, text in prewarm
+                    )):
+                        self._warmed_world_scales.add(scale_key)
             prepare = getattr(canvas, '_prepare_native_layout', None)
             if prepare is not None:
                 _, _, scale, cw, ch = metrics

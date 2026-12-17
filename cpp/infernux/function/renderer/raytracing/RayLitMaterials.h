@@ -61,6 +61,8 @@ class RayLitMaterialLayout final
     ~RayLitMaterialLayout();
     [[nodiscard]] std::optional<RayLitMaterialInput> Capture(const DrawCallResult &world,
                                                              const ResolveRayLitTexture &resolve) const;
+    [[nodiscard]] bool SameParameters(const InxMaterial &material, const RendererParameterBlock *a,
+                                      const RendererParameterBlock *b) const;
 
   private:
     struct State;

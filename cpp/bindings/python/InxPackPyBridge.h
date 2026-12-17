@@ -224,7 +224,14 @@ inline void BindPackFunctions(py::module_ &m)
             .def("unmount", &vfs::VfsRegistry::Unmount, py::arg("mount_id"))
             .def("clear", &vfs::VfsRegistry::Clear)
             .def("exists", &vfs::VfsRegistry::Exists, py::arg("virtual_path"))
-            .def("stat", [](const vfs::VfsRegistry &reg, const std::string &vp) { return VfsStatToPython(reg.Stat(vp)); },
+            .def("stat", [](const vfs::VfsRegistry &reg, const std::string &vp) -> py::object {
+                const auto opened = reg.Open(vp);
+                if (!opened)
+                    return py::none();
+                auto result = py::cast<py::dict>(VfsStatToPython(opened->stat));
+                result["generation"] = opened->generation;
+                return result;
+            },
                  py::arg("virtual_path"))
             .def("list_entries", &vfs::VfsRegistry::ListEntries, py::arg("prefix") = "")
             .def(

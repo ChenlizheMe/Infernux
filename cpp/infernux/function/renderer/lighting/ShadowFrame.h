@@ -18,6 +18,7 @@ namespace infernux::lighting
 {
 
 constexpr uint32_t MaxShadowViews = 64;
+constexpr uint32_t MaxShadowCullingPlanes = 12;
 constexpr uint32_t DirectionalCascadeCount = 4;
 // Must cover the transition sampled by directional_view_moments.
 constexpr float DirectionalCascadeBlendFraction = 0.1f;
@@ -196,6 +197,12 @@ struct ShadowView
     // (particle billboards) reuse it to face the light in the caster pass.
     glm::vec3 viewRight{1.0f, 0.0f, 0.0f};
     glm::vec3 viewUp{0.0f, 1.0f, 0.0f};
+    // Optional tight world-space bounding sphere (xyz = center, w = radius^2; w <= 0 disables).
+    glm::vec4 cullingSphere{0.0f};
+    // Optional inward half-space planes (xyz = unit inward normal, w = offset: dot(n, p) + w >= 0)
+    // enclosing the camera frustum slice extruded upstream toward -rayDirection.
+    std::array<glm::vec4, MaxShadowCullingPlanes> cullingPlanes{};
+    uint32_t cullingPlaneCount = 0;
     uint32_t cullingMask = 0xffffffffu;
 
     [[nodiscard]] ShadowPassParameters PassParameters() const noexcept
@@ -367,8 +374,12 @@ constexpr float MinShadowCascadeNear = 1.0f;
     }
     center /= static_cast<float>(corners.size());
     float depthRadius = 0.0f;
-    for (const glm::vec3 &corner : corners)
-        depthRadius = std::max(depthRadius, glm::length(corner - center));
+    float maxAlongRay = 0.0f;
+    for (const glm::vec3 &corner : corners) {
+        const glm::vec3 offset = corner - center;
+        depthRadius = std::max(depthRadius, glm::length(offset));
+        maxAlongRay = std::max(maxAlongRay, glm::dot(offset, rayDirection));
+    }
     const glm::vec2 halfExtent = 0.5f * (lightMax - lightMin);
     // The texel-snapped center moves by up to half a texel; one texel of margin keeps the
     // slice inside the tile after snapping.
@@ -379,6 +390,9 @@ constexpr float MinShadowCascadeNear = 1.0f;
     const float casterMargin = std::max(depthRadius, 20.0f);
     const float eyeDistance = depthRadius + casterMargin;
     const glm::vec2 texelWorldSize = radius * (2.0f / innerTexels);
+    const float receiverBiasMargin = std::max(1.0f, 16.0f * std::max(texelWorldSize.x, texelWorldSize.y));
+    const float downstreamExtent =
+        glm::exp2(glm::ceil(glm::log2(std::max(maxAlongRay + receiverBiasMargin, 0.5f)) * 8.0f) / 8.0f);
 
     // Quantize in an origin-anchored light coordinate system. A look-at view
     // centered on the cascade always transforms its own center to (0, 0), so
@@ -391,7 +405,7 @@ constexpr float MinShadowCascadeNear = 1.0f;
     const glm::mat4 view = glm::lookAtRH(snappedWorldCenter - rayDirection * eyeDistance, snappedWorldCenter, up);
 
     const float nearPlane = 0.1f;
-    const float farPlane = eyeDistance + depthRadius + casterMargin;
+    const float farPlane = eyeDistance + downstreamExtent;
     const glm::mat4 projection = glm::orthoRH_ZO(-radius.x, radius.x, -radius.y, radius.y, farPlane, nearPlane);
     ShadowView result{};
     result.lightId = lightId;
@@ -407,6 +421,76 @@ constexpr float MinShadowCascadeNear = 1.0f;
     result.lightVector = -rayDirection;
     result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
     result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+
+    // Build exact convex hull planes of the camera frustum slice extruded upstream along
+    // -rayDirection, inflated by maximum PCSS search footprint + procedural vertex sway margin.
+    constexpr std::array<std::array<uint8_t, 4>, 6> kFaces = {{
+        {0, 1, 2, 3}, // near
+        {4, 7, 6, 5}, // far
+        {0, 4, 5, 1}, // bottom
+        {2, 6, 7, 3}, // top
+        {0, 3, 7, 4}, // left
+        {1, 5, 6, 2}, // right
+    }};
+    struct EdgeAdjacency
+    {
+        uint8_t v0, v1, faceA, faceB;
+    };
+    constexpr std::array<EdgeAdjacency, 12> kEdges = {{
+        {0, 1, 0, 2}, {1, 2, 0, 5}, {2, 3, 0, 3}, {3, 0, 0, 4},
+        {4, 5, 1, 2}, {5, 6, 1, 5}, {6, 7, 1, 3}, {7, 4, 1, 4},
+        {0, 4, 2, 4}, {1, 5, 2, 5}, {2, 6, 3, 5}, {3, 7, 3, 4},
+    }};
+
+    const float guardWorld = 26.0f * result.worldUnitsPerTexel + 0.5f;
+    std::array<glm::vec3, 6> faceNormals{};
+    std::array<float, 6> faceOffsets{};
+    std::array<bool, 6> faceOpenedUpstream{};
+    bool validSlicePolyhedron = true;
+    for (size_t f = 0; f < kFaces.size(); ++f) {
+        const glm::vec3 &p0 = corners[kFaces[f][0]];
+        const glm::vec3 &p1 = corners[kFaces[f][1]];
+        const glm::vec3 &p2 = corners[kFaces[f][2]];
+        glm::vec3 n = glm::cross(p1 - p0, p2 - p0);
+        const float lenSq = glm::dot(n, n);
+        if (!(lenSq > 1.0e-12f)) {
+            validSlicePolyhedron = false;
+            break;
+        }
+        n *= 1.0f / std::sqrt(lenSq);
+        if (glm::dot(n, center - p0) < 0.0f)
+            n = -n;
+        if (glm::dot(n, center - p0) <= 1.0e-4f) {
+            validSlicePolyhedron = false;
+            break;
+        }
+        faceNormals[f] = n;
+        faceOffsets[f] = -glm::dot(n, p0) + guardWorld;
+        faceOpenedUpstream[f] = glm::dot(n, rayDirection) > 1.0e-6f;
+    }
+    if (validSlicePolyhedron) {
+        for (size_t f = 0; f < kFaces.size(); ++f) {
+            if (!faceOpenedUpstream[f] && result.cullingPlaneCount < MaxShadowCullingPlanes) {
+                result.cullingPlanes[result.cullingPlaneCount++] = glm::vec4(faceNormals[f], faceOffsets[f]);
+            }
+        }
+        for (const auto &edge : kEdges) {
+            if (faceOpenedUpstream[edge.faceA] == faceOpenedUpstream[edge.faceB])
+                continue;
+            const glm::vec3 &v0 = corners[edge.v0];
+            const glm::vec3 e = corners[edge.v1] - v0;
+            glm::vec3 n = glm::cross(e, rayDirection);
+            const float lenSq = glm::dot(n, n);
+            if (!(lenSq > 1.0e-12f))
+                continue;
+            n *= 1.0f / std::sqrt(lenSq);
+            if (glm::dot(n, center - v0) < 0.0f)
+                n = -n;
+            if (result.cullingPlaneCount < MaxShadowCullingPlanes) {
+                result.cullingPlanes[result.cullingPlaneCount++] = glm::vec4(n, -glm::dot(n, v0) + guardWorld);
+            }
+        }
+    }
     return result;
 }
 
@@ -446,6 +530,21 @@ constexpr float MinShadowCascadeNear = 1.0f;
     result.lightVectorIsPosition = true;
     result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
     result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+    const float tanHalfFov = std::tan(fov * 0.5f);
+    const float cosAlpha = 1.0f / std::sqrt(1.0f + 2.0f * tanHalfFov * tanHalfFov);
+    constexpr float kInvSqrt2 = 0.7071067811865475f;
+    glm::vec3 sphereCenter = position;
+    float sphereRadius = farPlane;
+    if (cosAlpha >= kInvSqrt2) {
+        const float offset = farPlane / (2.0f * cosAlpha);
+        sphereCenter = position + rayDirection * offset;
+        sphereRadius = offset;
+    } else if (cosAlpha > 0.0f) {
+        const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
+        sphereCenter = position + rayDirection * (farPlane * cosAlpha);
+        sphereRadius = farPlane * sinAlpha;
+    }
+    result.cullingSphere = glm::vec4(sphereCenter, sphereRadius * sphereRadius * 1.0001f);
     return result;
 }
 
@@ -477,6 +576,7 @@ constexpr float MinShadowCascadeNear = 1.0f;
         result.lightVectorIsPosition = true;
         result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
         result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+        result.cullingSphere = glm::vec4(position, farPlane * farPlane * 1.0001f);
     }
     return views;
 }

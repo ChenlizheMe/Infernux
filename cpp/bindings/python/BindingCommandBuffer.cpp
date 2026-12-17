@@ -1,6 +1,6 @@
 /**
  * @file BindingCommandBuffer.cpp
- * @brief pybind11 bindings for CommandBuffer + RenderTargetHandle + enhanced SRC.
+ * @brief pybind11 bindings for explicit drawing and its parameters.
  *
  * Part of the deferred command-buffer binding surface.
  *
@@ -129,21 +129,6 @@ void RegisterCommandBufferBindings(py::module_ &m)
         .def_property_readonly("size", &RendererSelection::Size)
         .def_property_readonly("revision", &RendererSelection::Revision);
 
-    // ---- RenderTargetHandle ----
-    py::class_<RenderTargetHandle>(m, "RenderTargetHandle", "Opaque handle to a temporary or persistent render target")
-        .def(py::init<>())
-        .def_readonly("id", &RenderTargetHandle::id, "Internal handle ID")
-        .def("is_valid", &RenderTargetHandle::IsValid, "Check if this handle refers to a valid render target")
-        .def("__repr__",
-             [](const RenderTargetHandle &h) {
-                 return "<RenderTargetHandle id=" + std::to_string(h.id) + (h.IsValid() ? " valid" : " invalid") + ">";
-             })
-        .def("__eq__", &RenderTargetHandle::operator==)
-        .def("__ne__", &RenderTargetHandle::operator!=);
-
-    // Expose the CAMERA_TARGET_HANDLE sentinel
-    m.attr("CAMERA_TARGET") = CAMERA_TARGET_HANDLE;
-
     // ---- CommandBuffer ----
     py::class_<CommandBuffer>(m, "CommandBuffer",
                               "Deferred-recording command buffer for the Scriptable Render Pipeline.\n"
@@ -152,8 +137,7 @@ void RegisterCommandBufferBindings(py::module_ &m)
                               "context.execute_command_buffer(cmd) to schedule execution,\n"
                               "then context.submit() to finalize the frame.\n"
                               "Use RenderGraph pass write_color/write_depth and set_clear for\n"
-                              "attachments and clears. CommandBuffer target setters and clears\n"
-                              "are unsupported and raise RuntimeError before recording.\n"
+                              "attachments and clears.\n"
                               "\n"
                               "Example::\n"
                               "\n"
@@ -163,26 +147,6 @@ void RegisterCommandBufferBindings(py::module_ &m)
         .def(py::init<const std::string &>(), py::arg("name") = "",
              "Create a CommandBuffer with an optional debug name")
 
-        // ---- Render Target Management ----
-        .def("get_temporary_rt", &CommandBuffer::GetTemporaryRT, py::arg("width"), py::arg("height"),
-             py::arg("format") = rhi::PixelFormat::RGBA8UNorm, py::arg("samples") = rhi::SampleCount::One,
-             "Allocate a temporary render target (lazily created at execution time)")
-        .def("release_temporary_rt", &CommandBuffer::ReleaseTemporaryRT, py::arg("handle"),
-             "Mark a temporary render target for release (returned to pool at frame end)")
-        .def(
-            "set_render_target", [](CommandBuffer &self, RenderTargetHandle color) { self.SetRenderTarget(color); },
-            py::arg("color"),
-            "Unsupported: raises RuntimeError. Declare RenderGraph pass attachments with write_color.")
-        .def(
-            "set_render_target_with_depth",
-            [](CommandBuffer &self, RenderTargetHandle color, RenderTargetHandle depth) {
-                self.SetRenderTarget(color, depth);
-            },
-            py::arg("color"), py::arg("depth"),
-            "Unsupported: raises RuntimeError. Declare RenderGraph pass attachments with write_color/write_depth.")
-        .def("clear_render_target", &CommandBuffer::ClearRenderTarget, py::arg("clear_color"), py::arg("clear_depth"),
-             py::arg("r"), py::arg("g"), py::arg("b"), py::arg("a"), py::arg("depth") = 0.0f,
-             "Unsupported: raises RuntimeError. Declare RenderGraph pass clear values with set_clear.")
         .def(
             "draw_mesh",
             [](CommandBuffer &self, const std::shared_ptr<InxMesh> &mesh, py::handle matrix,

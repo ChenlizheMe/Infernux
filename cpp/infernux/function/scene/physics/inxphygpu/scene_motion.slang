@@ -11,8 +11,18 @@ struct SceneBodyActivity
 {
     uint marker; // Quiet seconds for dynamic bodies, next fixed index for edited supports.
     uint group;  // Sleeping island root, or NoIndex when awake.
-    uint supports;
+    uint supports; // Number of touching geometry pairs.
     uint jointEdited;
+};
+
+// A single pose seeds an observation but has no elapsed time. Zero invalidates it.
+static const uint SceneSleepObservationSeed = 0x80000000u;
+
+struct SceneSleepSpheres
+{
+    float4 centerOfMass;
+    float4 surfaceA;
+    float4 surfaceB;
 };
 
 [Differentiable]
@@ -52,6 +62,50 @@ struct SceneRigidState : IDifferentiable
     float3 originVelocity;
     float3 localSpin;
 };
+
+// The independent solver moves the body origin and a local rotation vector.
+// Express the existing free COM trajectory in those same finite coordinates.
+float3 sceneInertialOriginDisplacement(float4 rotation, float3 initialSpin, float3 targetLinear,
+                                       float3 targetSpin, float3 center, float dt)
+{
+    if (all(center == 0.0))
+        return targetLinear;
+    const float3 offset = rotateVector(center, rotation);
+    const float4 next = integrateQuat(rotation, targetSpin, 1.0);
+    const float3 angularTravel = cross(rotateVector(targetSpin, rotation), offset) +
+        dt * dt * centerTransport(rotateVector(initialSpin, rotation), offset);
+    return targetLinear + angularTravel - (rotateVector(center, next) - offset);
+}
+
+// Commit the solved origin displacement. World velocity limits and frozen
+// axes apply to the COM. qvel stores its equivalent instantaneous origin twist.
+SceneRigidState commitSceneDisplacement(SceneRigidState initial, float3 translation, float3 rotationStep,
+                                        float3 center, float2 velocityLimit, uint frozenAxes, float dt)
+{
+    const float4 rotation = initial.orientation;
+    const float3 trialSpin = rotationStep / dt;
+    const float3 spin = clampSceneSpeed(projectSceneSpin(trialSpin, rotation, frozenAxes >> 3u), velocityLimit.y);
+    const float4 next = integrateQuat(rotation, spin, dt);
+    const float3 offset = rotateVector(center, rotation);
+    const float3 nextOffset = rotateVector(center, next);
+    const float3 trialOffset = all(spin == trialSpin) || all(center == 0.0) ? nextOffset :
+        rotateVector(center, integrateQuat(rotation, rotationStep, 1.0));
+    const float3 trialVelocity = (translation + (trialOffset - offset)) / dt;
+    const float3 centerVelocity = clampSceneSpeed(projectSceneAxes(trialVelocity, frozenAxes), velocityLimit.x);
+    const float3 originStep = translation + dt * (centerVelocity - trialVelocity) + (trialOffset - nextOffset);
+    return {initial.position + originStep, next,
+            centerVelocity - cross(rotateVector(spin, next), nextOffset), spin};
+}
+
+// Position stabilization preserves the COM velocity and world spin of the solved motion.
+void rebaseSceneMotion(inout SceneRigidState state, float4 orientation, float3 center)
+{
+    const float3 worldSpin = rotateVector(state.localSpin, state.orientation);
+    const float3 offsetChange = rotateVector(center, state.orientation) - rotateVector(center, orientation);
+    state.originVelocity += cross(worldSpin, offsetChange);
+    state.localSpin = rotateVector(worldSpin, float4(orientation.x, -orientation.yzw));
+    state.orientation = orientation;
+}
 
 // Shared by the standalone and fused Euler advances. Accelerations include
 // whatever damping and contact impulses the caller's production solve chose.

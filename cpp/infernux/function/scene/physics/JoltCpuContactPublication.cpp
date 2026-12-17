@@ -192,7 +192,7 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
         m_observeAllSolid = m_policy.events || m_policy.impulses;
         m_anySolidObserved = m_observeAllSolid;
         m_bodySolidMask.clear();
-        if (!m_observeAllSolid && !m_policy.receivers.empty()) {
+        if (!m_observeAllSolid && m_policy.HasReceivers()) {
             const auto &records = scene.m_nativeRecords;
             m_bodySolidMask.assign(records.size(), 0u);
             for (size_t idx = 0; idx < records.size(); ++idx) {
@@ -219,10 +219,13 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
             shard.samples.clear();
             shard.points.clear();
         }
-        m_previous = sameEpoch ? m_history : decltype(m_history){};
-        for (auto &[key, retained] : m_previous) {
-            const auto [a, b] = FindBodies(key);
-            retained.wasActive = a && b && (a->IsActive() || b->IsActive());
+        if (sameEpoch)
+            m_previous = m_history;
+        else
+            m_previous.clear();
+        for (auto &entry : m_previous) {
+            const auto [a, b] = FindBodies(entry.key);
+            entry.contact.wasActive = a && b && (a->IsActive() || b->IsActive());
         }
     }
 
@@ -363,7 +366,7 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
 
     void AcceptHistory() noexcept
     {
-        m_history = std::move(m_previous);
+        std::swap(m_history, m_previous);
         m_frames.clear();
     }
 
@@ -630,7 +633,8 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
         Reports::Frame frame;
         frame.manifolds.reserve(m_samples.size() + m_previous.size());
         frame.points.reserve(m_points.size() + m_previous.size());
-        std::map<NativePair, RetainedContact> next;
+        m_activeScratch.clear();
+        m_activeScratch.reserve(m_samples.size());
         for (auto sample = m_samples.begin(); sample != m_samples.end();) {
             const auto key = sample->key;
             const auto [a, b] = FindBodies(key);
@@ -648,29 +652,70 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
                 ++sample;
             } while (sample != m_samples.end() && sample->key == key);
             frame.manifolds.push_back(manifold);
-            next.emplace(key, RetainedContact{manifold, frame.points[manifold.pointOffset],
-                                              a->IsActive() || b->IsActive(), std::nullopt});
+            m_activeScratch.push_back({key, RetainedContact{manifold, frame.points[manifold.pointOffset],
+                                                            a->IsActive() || b->IsActive(), std::nullopt}});
         }
-        for (auto &[oldKey, retained] : m_previous) {
-            auto key = oldKey;
-            if (next.count(key) || !Retain(key, retained) || next.count(key))
+
+        const auto entryKeyLess = [](const RetainedEntry &lhs, const NativePair &rhs) { return lhs.key < rhs; };
+        const auto entryLess = [](const RetainedEntry &lhs, const RetainedEntry &rhs) { return lhs.key < rhs.key; };
+        m_retainedScratch.clear();
+        m_retainedScratch.reserve(m_previous.size());
+        size_t activeCursor = 0;
+        bool retainedReordered = false;
+        for (auto &oldEntry : m_previous) {
+            const auto oldKey = oldEntry.key;
+            while (activeCursor < m_activeScratch.size() && m_activeScratch[activeCursor].key < oldKey)
+                ++activeCursor;
+            if (activeCursor < m_activeScratch.size() && m_activeScratch[activeCursor].key == oldKey)
                 continue;
-            retained.manifold.pointOffset = frame.points.size();
-            retained.manifold.pointCount = 1;
-            frame.manifolds.push_back(retained.manifold);
-            frame.points.push_back(retained.point);
-            next.emplace(key, std::move(retained));
+            auto key = oldKey;
+            if (!Retain(key, oldEntry.contact))
+                continue;
+            if (key != oldKey) {
+                const auto foundIt =
+                    std::lower_bound(m_activeScratch.begin(), m_activeScratch.end(), key, entryKeyLess);
+                if (foundIt != m_activeScratch.end() && foundIt->key == key)
+                    continue;
+            }
+            if (!m_retainedScratch.empty() && !(m_retainedScratch.back().key < key))
+                retainedReordered = true;
+            oldEntry.contact.manifold.pointOffset = frame.points.size();
+            oldEntry.contact.manifold.pointCount = 1;
+            m_retainedScratch.push_back({key, std::move(oldEntry.contact)});
         }
-        m_previous = std::move(next);
+        if (retainedReordered) {
+            std::stable_sort(m_retainedScratch.begin(), m_retainedScratch.end(), entryLess);
+            m_retainedScratch.erase(
+                std::unique(m_retainedScratch.begin(), m_retainedScratch.end(),
+                            [](const RetainedEntry &lhs, const RetainedEntry &rhs) { return lhs.key == rhs.key; }),
+                m_retainedScratch.end());
+        }
+        for (auto &ret : m_retainedScratch) {
+            ret.contact.manifold.pointOffset = frame.points.size();
+            ret.contact.manifold.pointCount = 1;
+            frame.manifolds.push_back(ret.contact.manifold);
+            frame.points.push_back(ret.contact.point);
+        }
+        m_nextScratch.clear();
+        m_nextScratch.reserve(m_activeScratch.size() + m_retainedScratch.size());
+        std::merge(m_activeScratch.begin(), m_activeScratch.end(), m_retainedScratch.begin(), m_retainedScratch.end(),
+                   std::back_inserter(m_nextScratch), entryLess);
+        std::swap(m_previous, m_nextScratch);
         m_samples.clear();
         m_points.clear();
         return frame;
     }
 
+    struct RetainedEntry
+    {
+        NativePair key;
+        RetainedContact contact;
+    };
+
     JoltCpuScene *m_scene = nullptr;
     JPH::ContactListener *m_material = nullptr;
     Reports::Policy m_policy;
-    std::map<NativePair, RetainedContact> m_history, m_previous;
+    std::vector<RetainedEntry> m_history, m_previous, m_activeScratch, m_retainedScratch, m_nextScratch;
     std::vector<Reports::Frame> m_frames;
     struct alignas(64) SampleShard
     {

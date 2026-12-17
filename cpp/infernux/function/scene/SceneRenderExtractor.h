@@ -55,7 +55,9 @@ class SceneRenderExtractor final
         const RenderPoseBuffer *cachedPoseSource = nullptr;
         uint32_t cachedPoseElement = 0;
         uint64_t cachedPoseContinuity = 0;
+        uint64_t cachedParameterRevision = 0;
         bool cachedIsStatic = false;
+        bool cachedPlainMeshRenderer = false;
         std::shared_ptr<const void> inlineMeshOwner;
         const std::vector<Vertex> *inlineVertices = nullptr;
         const std::vector<uint32_t> *inlineIndices = nullptr;
@@ -86,6 +88,7 @@ class SceneRenderExtractor final
     size_t m_visibleCount = 0;
     bool m_allRenderersStatic = false;
     bool m_hasDynamicGeometryRenderers = false;
+    bool m_hasPrivateInlineMeshes = false;
     bool m_hasSkinnedRenderers = false;
     bool m_hasDeviceVertexStreams = false;
     bool m_uniformPoseContinuity = false;
@@ -103,8 +106,11 @@ class SceneRenderExtractor final
     uint64_t m_structurePublicationRevision = 0;
     uint64_t m_sourceContentRevision = 0;
     uint64_t m_contentPublicationRevision = 0;
+    uint64_t m_sourceMeshMaterialRevision = 0;
+    uint64_t m_meshMaterialPublicationRevision = 0;
     uint64_t m_lightingGeneration = 0;
     bool m_materialPublicationsChanged = false;
+    bool m_materialAssetPublicationsChanged = false;
     std::unordered_map<const InxMaterial *, std::weak_ptr<InxMaterial>> m_lastMaterialPublications;
     struct ParameterPublication
     {

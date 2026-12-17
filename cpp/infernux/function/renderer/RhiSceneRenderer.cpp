@@ -318,7 +318,15 @@ RhiSceneRenderer::CollectMaterialTextureReads(const RenderViewPlan &plan, const 
         const auto visitMaterial = [&](const std::shared_ptr<InxMaterial> &material) {
             if (!material)
                 return;
+            const bool shadow = command->type == GraphCommandType::DrawShadowCasters;
             for (const auto &[name, texture] : material->GetRenderTextures()) {
+                if (shadow) {
+                    const auto &program = material->GetSelectedShaderArtifact();
+                    const auto target = m_impl->device->GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV
+                                            ? ShaderCodeTarget::SpirV : ShaderCodeTarget::Wgsl;
+                    if (!program || !SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow, target, name))
+                        continue;
+                }
                 auto generation = material->GetRenderTextureGeneration(name);
                 if (generation && std::none_of(reads.begin(), reads.end(), [&](const auto &item) {
                         return item.passName == pass.name && item.generation == generation;
@@ -439,7 +447,8 @@ bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
         if (!draw.material)
             continue;
         const bool gpuVisibility =
-            useVisibility && !draw.skinBoneMatrices && IsSceneMeshVisibilityMaterial(*draw.material);
+            useVisibility && !draw.skinBoneMatrices && !draw.isLineGeometry &&
+            IsSceneMeshVisibilityMaterial(*draw.material);
         const bool cameraVisible =
             directWorldVisibleList ? draw.frustumVisible : (visibleDraws.find(draw.identity) != visibleDraws.end());
         const auto shadowMask = shadowFrame.views.empty() ? uint64_t{0} : resources.shadowWorldMasks[index];
@@ -452,6 +461,67 @@ bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
         auto sky = MakeSceneSkyboxDraw(s.frame->Lighting()->skyboxMaterial);
         sky.castsShadows = false;
         s.AddDraw(sky, true, true, false, 0);
+    }
+    const bool preserveDrawOrder =
+        std::any_of(graph.ExecutionOrder().begin(), graph.ExecutionOrder().end(), [&](const auto index) {
+            const auto *command = graph.Description().passes[index].PrimaryCommand();
+            return command && command->sortMode == "preserve";
+        });
+    if (!preserveDrawOrder && resources.draws.size() > 1) {
+        const auto drawTier = [](const Impl::Draw &draw) noexcept -> uint32_t {
+            if (draw.sky)
+                return 2u;
+            const auto &mat = *draw.source.material;
+            const auto &state = mat.GetRenderState();
+            if (state.blendEnable || mat.GetRenderQueue() >= 2500)
+                return 1u;
+            return 0u;
+        };
+        std::sort(resources.draws.begin(), resources.draws.end(),
+                  [&](const Impl::Draw &a, const Impl::Draw &b) noexcept {
+                      const uint32_t tierA = drawTier(a);
+                      const uint32_t tierB = drawTier(b);
+                      if (tierA != tierB)
+                          return tierA < tierB;
+                      if (tierA != 0u) {
+                          const int queueA = a.source.material->GetRenderQueue();
+                          const int queueB = b.source.material->GetRenderQueue();
+                          if (queueA != queueB)
+                              return queueA < queueB;
+                          return a.instance < b.instance;
+                      }
+                      const auto &matA = *a.source.material;
+                      const auto &matB = *b.source.material;
+                      const auto &stateA = matA.GetRenderState();
+                      const auto &stateB = matB.GetRenderState();
+                      const auto poseA = PoseAllocations(a.source.devicePose, {a.previousPose});
+                      const auto poseB = PoseAllocations(b.source.devicePose, {b.previousPose});
+                      const auto keyA = std::make_tuple(
+                          matA.GetRenderQueue(), stateA.alphaClipEnabled, !a.gpuVisibility,
+                          matA.GetSelectedShaderArtifact().get(), static_cast<uint32_t>(stateA.cullMode),
+                          stateA.depthWriteEnable, stateA.depthTestEnable,
+                          static_cast<uint32_t>(stateA.depthCompareOp), a.source.material.get(),
+                          a.source.parameterBlock.get(), SceneMeshBufferKey(poseA.models),
+                          SceneMeshBufferKey(poseA.previousModels), SceneMeshBufferKey(poseA.bounds),
+                          SceneMeshBufferKey(a.vertexBuffer),
+                          a.indices ? SceneMeshBufferKey(a.indices->GetBuffer()) : uint64_t{0},
+                          static_cast<uint32_t>(a.indexFormat), a.source.indexCount, a.source.indexStart,
+                          a.source.vertexStart, ~a.shadowMask, a.instance);
+                      const auto keyB = std::make_tuple(
+                          matB.GetRenderQueue(), stateB.alphaClipEnabled, !b.gpuVisibility,
+                          matB.GetSelectedShaderArtifact().get(), static_cast<uint32_t>(stateB.cullMode),
+                          stateB.depthWriteEnable, stateB.depthTestEnable,
+                          static_cast<uint32_t>(stateB.depthCompareOp), b.source.material.get(),
+                          b.source.parameterBlock.get(), SceneMeshBufferKey(poseB.models),
+                          SceneMeshBufferKey(poseB.previousModels), SceneMeshBufferKey(poseB.bounds),
+                          SceneMeshBufferKey(b.vertexBuffer),
+                          b.indices ? SceneMeshBufferKey(b.indices->GetBuffer()) : uint64_t{0},
+                          static_cast<uint32_t>(b.indexFormat), b.source.indexCount, b.source.indexStart,
+                          b.source.vertexStart, ~b.shadowMask, b.instance);
+                      return keyA < keyB;
+                  });
+        for (uint32_t i = 0; i < resources.draws.size(); ++i)
+            resources.draws[i].instance = i;
     }
     bool ready = s.PrepareVisibility(view);
     resources.usesGrid = GraphUsesForwardPlus(graph.Description());

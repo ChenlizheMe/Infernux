@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "box_contacts.slang"
+
 // Include after convex_sweep.slang. A trajectory rotates around its local
 // pivot while its world pivot moves linearly. For a free body the pivot is
 // its COM. For a pinned hinge the pivot is its anchor and linear is zero.
@@ -61,12 +63,89 @@ float ccdAngularGapBound(ConvexGeometry first, ConvexGeometry second,
            0.5 * (accelA + accelB + accelPivots) * time * time;
 }
 
+float3 ccdBoxEdge(CartesianFrame frame, float3 normal)
+{
+    const float3 projection = abs(inverseRotatePoint(frame, normal));
+    const uint axis = projection.x <= min(projection.y, projection.z) ? 0u :
+                      (projection.y <= projection.z ? 1u : 2u);
+    return frameAxis(frame, axis);
+}
+
+// When a hull slides on an edge, its active support feature is in the
+// distance simplex. A vertex-only witness supplies no candidate axis.
+float3 ccdHullEdge(ConvexDistance metric, bool first)
+{
+    float3 edge = float3(0.0);
+    if (metric.count > 1u)
+    {
+        const float3 start = first ? metric.simplex[0].first : metric.simplex[0].second;
+        for (uint i = 1u; i < metric.count; ++i)
+        {
+            const float3 arm = (first ? metric.simplex[i].first : metric.simplex[i].second) - start;
+            if (dot(arm, arm) > dot(edge, edge))
+                edge = arm;
+        }
+    }
+    const float length2 = dot(edge, edge);
+    return length2 > 1.0e-12 ? edge * rsqrt(length2) : float3(0.0);
+}
+
+// A pair of sliding edges has a common normal that rotates with neither
+// body. Estimate its spin from n = edgeA x edgeB. This only proposes a
+// support plane. ccdAngularGapBound still certifies the entire advance.
+float3 ccdEdgePlaneSpin(float3 a, float3 b, float3 angularA, float3 angularB)
+{
+    const float3 axis = cross(a, b);
+    const float length2 = dot(axis, axis);
+    if (length2 <= 1.0e-8)
+        return float3(0.0);
+    const float3 derivative = cross(cross(angularA, a), b) + cross(a, cross(angularB, b));
+    return cross(axis, derivative) / length2;
+}
+
+// At a sliding edge the witnesses can be accurate while the normal tilts
+// through the neighbouring face. Estimate its plane from the unrounded
+// simplex, then certify it with both complete (rounded) support functions.
+void refineCcdCastPlane(ConvexGeometry a, ConvexGeometry b, ConvexDistance metric,
+                        StructuredBuffer<uint4> geometryWords, inout float3 outward, inout float gap)
+{
+    if (metric.count != 2u && metric.count != 3u)
+        return;
+    const float3 origin = metric.simplex[0].first - metric.simplex[0].second;
+    const float3 edge = metric.simplex[1].first - metric.simplex[1].second - origin;
+    float3 third;
+    if (metric.count == 3u)
+        third = metric.simplex[2].first - metric.simplex[2].second;
+    else
+    {
+        ConvexGeometry coreA = a, coreB = b;
+        shrinkConvexGeometry(coreA, true);
+        shrinkConvexGeometry(coreB, true);
+        third = convexSupport(coreA, -outward, geometryWords).point -
+                convexSupport(coreB, outward, geometryWords).point;
+    }
+    float3 axis = cross(edge, third - origin);
+    if (dot(axis, outward) < 0.0)
+        axis = -axis;
+    if (dot(axis, axis) <= MinValue * MinValue)
+        return;
+    axis = normalize(axis);
+    const float3 pointA = convexSupport(a, -axis, geometryWords).point;
+    const float3 pointB = convexSupport(b, axis, geometryWords).point;
+    const float candidate = dot(axis, pointA - pointB);
+    if (candidate > gap)
+    {
+        outward = axis;
+        gap = candidate;
+    }
+}
+
 // The world witness and outward normal follow castSweptShape's convention.
 // normalDistance.w measures seconds. A nonzero point.w reports an unresolved
 // sweep and preserves the caller's step rejection/rollback behavior.
 void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, CollisionShape firstShape,
                         CcdAngularTrajectory second, GeomModel secondGeometry, CollisionShape secondShape,
-                        float duration, bool initialInterval, uint4 identity, StructuredBuffer<uint4> geometryWords,
+                        float duration, uint4 identity, StructuredBuffer<uint4> geometryWords,
                         inout ShapeCastHit best)
 {
     if (best.point.w != 0.0)
@@ -81,11 +160,21 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
     if (limit < 0.0 || ((angularBound == 0.0 || commonRotation) && all(linearDifference == 0.0)))
         return;
 
+    // Rebase before integrating. Adding a tiny advance to both world
+    // positions first can quantize away the motion near a grazing contact.
+    const float3 worldOrigin = first.center;
+    second.center -= worldOrigin;
+    first.center = float3(0.0);
     float time = 0.0;
     float3 previousOutward = float3(0.0);
+    // A previously solved contact may already be just inside the skin.
+    // Bound further closure from that pose, not from an ideal zero gap.
+    float contactFloor = -CastContactTolerance;
     bool separatedBeforeContact = false;
     const float distanceTolerance = CastContactTolerance * 0.1;
-    for (uint step = 0u; step < 64u; ++step)
+    // Two rotating edges can stay within micrometres for most of a step.
+    // Each advance still requires a supporting-plane certificate below.
+    for (uint step = 0u; step < 256u; ++step)
     {
         CartesianFrame frameA = ccdAngularFrame(first, firstGeometry, time);
         CartesianFrame frameB = ccdAngularFrame(second, secondGeometry, time);
@@ -94,12 +183,13 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
         frameB.position.xyz -= origin;
         ConvexGeometry a = queryConvexGeometry(frameA, firstShape);
         ConvexGeometry b = queryConvexGeometry(frameB, secondShape);
-        bool needsPenetration;
-        const ConvexDistance distance = convexDistancePhase(a, b, distanceTolerance, ConvexFarDistance,
-                                                           64u, geometryWords, needsPenetration, true);
-        // Discrete contacts already own overlaps at the start of the substep.
-        if (initialInterval && step == 0u &&
-            (distance.distance < -CastContactTolerance || (needsPenetration && distance.count == 4u)))
+        bool needsPenetration, analytic;
+        const ConvexDistance distance = castDistance(a, b, distanceTolerance, geometryWords,
+                                                     needsPenetration, analytic, step == 0u ? CastContactTolerance : 0.0);
+        // An existing penetration belongs to the discrete solver, including
+        // when the interval starts after an impact with a different body.
+        if (step == 0u && (distance.distance < -CastContactTolerance ||
+                           (needsPenetration && distance.count == 4u)))
             return;
         float3 outward = any(distance.outward != 0.0) ? distance.outward : previousOutward;
         if (!any(outward != 0.0))
@@ -111,74 +201,124 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
             outward = normalize(separation);
         }
 
-        const float3 supportA = convexSupport(a, -outward, geometryWords).point;
-        const float3 supportB = convexSupport(b, outward, geometryWords).point;
-        const float gap = dot(outward, supportA - supportB);
-        if (distance.distance <= CastContactTolerance)
+        float gap = distance.distance;
+        if (!analytic)
         {
-            const float3 pivotA = first.center + first.linear * time - origin;
-            const float3 pivotB = second.center + second.linear * time - origin;
-            const float3 point = distance.second;
+            const float3 supportA = convexSupport(a, -outward, geometryWords).point;
+            const float3 supportB = convexSupport(b, outward, geometryWords).point;
+            gap = dot(outward, supportA - supportB);
+            // A tiny angle error in the witness normal can keep underestimating
+            // a sliding face gap for the entire sweep, even outside the skin.
+            if ((step >= 3u || gap < min(distance.distance, CastContactTolerance) - distanceTolerance) &&
+                firstShape.type.x == GeomBox && secondShape.type.x == GeomBox)
+                refineBoxCastPlane(a, b, outward, gap);
+            else if (gap <= distanceTolerance && gap < distance.distance - distanceTolerance)
+                refineCcdCastPlane(a, b, distance, geometryWords, outward, gap);
+        }
+        const float3 pivotA = first.center + first.linear * time - origin;
+        const float3 pivotB = second.center + second.linear * time - origin;
+        const float remaining = limit - time;
+        const bool touching = distance.distance <= CastContactTolerance;
+        float advance = 0.0;
+        if (touching)
+        {
+            if (step == 0u)
+                contactFloor += min(0.0, distance.distance);
+            float3 point = distance.second;
             const float3 relative = ccdAngularPointVelocity(first, pivotA, point) -
                                     ccdAngularPointVelocity(second, pivotB, point);
-            const float closing = -dot(outward, relative);
-            const float remaining = limit - time;
-            if (gap >= -CastContactTolerance && closing > 0.0 &&
-                (separatedBeforeContact || (time == 0.0 && (duration == 0.0 ||
-                    closing * duration > CastContactTolerance))))
+            float closing = -dot(outward, relative);
+            // A flush face may pivot onto one edge while the simplex witness
+            // moves away. Check the contact polygon of both rounded supports.
+            if (step == 0u && firstShape.type.x == GeomBox && secondShape.type.x == GeomBox &&
+                closing * duration <= CastContactTolerance)
             {
-                const ShapeCastHit hit = {float4(outward, time), identity, float4(origin + point, 0.0)};
+                CartesianFrame fa = frameA, fb = frameB;
+                fa.position.xyz -= outward * (0.5 * a.margin);
+                fb.position.xyz += outward * (0.5 * b.margin);
+                const BoxManifold patch = boxBoxContact(fa, a.shape.size.xyz, fb, b.shape.size.xyz,
+                                                        CastContactTolerance);
+                for (uint i = 0u; i < patch.count; ++i)
+                {
+                    const float3 vertex = patch.points[i].xyz;
+                    const float3 velocity = ccdAngularPointVelocity(first, pivotA, vertex) -
+                                            ccdAngularPointVelocity(second, pivotB, vertex);
+                    const float approach = -dot(outward, velocity);
+                    if (approach > closing)
+                    {
+                        closing = approach;
+                        point = vertex;
+                    }
+                }
+            }
+            // Rotation can change a separating touch into an approaching
+            // one without first opening a gap wider than the tolerance.
+            if (gap >= contactFloor - distanceTolerance && closing > 0.0 &&
+                (separatedBeforeContact || duration == 0.0 || closing * duration > CastContactTolerance))
+            {
+                const ShapeCastHit hit = {float4(outward, time), identity, float4(worldOrigin + (origin + point), 0.0)};
                 if (castPrecedes(hit, best))
                     best = hit;
                 return;
             }
-            if (gap < -CastContactTolerance)
+            if (gap < contactFloor - distanceTolerance)
                 break;
             if (remaining <= 0.0 || angularBound == 0.0)
                 return;
+        }
+        else
+        {
+            if (remaining <= 0.0)
+                return;
+            if (!(gap > distanceTolerance))
+                break;
+            separatedBeforeContact |= gap > CastContactTolerance;
+            const float closingBound = angularBound - dot(outward, linearDifference);
+            if (closingBound <= 0.0)
+                return;
+            advance = (gap - distanceTolerance) / closingBound;
+        }
 
-            // A separating touch can meet again later. A plane fixed in one
-            // body frame can certify clearance when the world plane turns
-            // across the far side of a flat support feature.
-            bool advanced = false;
+        // The radius bound stalls near grazing contacts and cannot advance
+        // a separating touch. Certify a longer step on a moving support
+        // plane, including angular acceleration.
+        if (touching || (step >= 3u && advance < 0.125 * remaining))
+        {
+            const float clearance = touching ? contactFloor : distanceTolerance;
+            float3 edgeSpin = float3(0.0);
+            const uint firstKind = firstShape.type.x, secondKind = secondShape.type.x;
+            const bool boxes = firstKind == GeomBox && secondKind == GeomBox;
+            const bool hull = firstKind == GeomMesh || secondKind == GeomMesh;
+            const uint other = firstKind == GeomMesh ? secondKind : firstKind;
+            if (boxes || (hull && (other == GeomBox || other == GeomMesh || other == GeomCapsule)))
+            {
+                const float3 edgeA = firstKind == GeomBox ? ccdBoxEdge(frameA, outward) : ccdHullEdge(distance, true);
+                const float3 edgeB = secondKind == GeomBox ? ccdBoxEdge(frameB, outward) : ccdHullEdge(distance, false);
+                edgeSpin = ccdEdgePlaneSpin(edgeA, edgeB, first.angular, second.angular);
+            }
             float skip = remaining;
-            for (uint attempt = 0u; attempt < 16u; ++attempt)
+            for (uint attempt = 0u; attempt < 16u && skip > advance; ++attempt)
             {
                 float endGap = -ConvexFarDistance;
-                for (uint frame = 0u; frame < 3u; ++frame)
+                for (uint frame = 0u; frame < 4u; ++frame)
                 {
-                    const float3 frameSpin = frame == 0u ? float3(0.0) : (frame == 1u ? first.angular : second.angular);
+                    const float3 frameSpin = frame == 0u ? float3(0.0) : frame == 1u ? first.angular :
+                                             frame == 2u ? second.angular : edgeSpin;
                     if (frame == 0u || any(frameSpin != 0.0))
                         endGap = max(endGap, ccdAngularGapBound(a, b, first, second, pivotA, pivotB, linearDifference,
                                                                frameSpin, outward, skip, geometryWords));
                 }
-                if (endGap >= -CastContactTolerance && time + skip > time)
+                if (endGap >= clearance)
                 {
                     if (attempt == 0u)
                         return;
-                    time += skip;
-                    advanced = true;
+                    advance = skip;
                     break;
                 }
                 skip *= 0.5;
             }
-            if (!advanced)
-                break;
-            previousOutward = outward;
-            continue;
         }
-
-        if (time >= limit)
-            return;
-        if (!(gap > distanceTolerance))
-            break;
-        separatedBeforeContact |= gap > CastContactTolerance;
-        const float closingBound = angularBound - dot(outward, linearDifference);
-        if (closingBound <= 0.0)
-            return;
-        // Use a support-plane lower bound rather than the approximate closest
-        // witness distance. The margin retains a sample on the approach side.
-        const float next = time + (gap - distanceTolerance) / closingBound;
+        const float next = time + advance;
         if (next > limit)
             return;
         if (!(next > time))

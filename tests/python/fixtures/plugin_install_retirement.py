@@ -44,7 +44,6 @@ def finish(service, transaction):
     transaction.presented_phase = "running"
     service.post_present_tick()
     transaction.presented_phase = "complete"
-    transaction.completed_at -= 1
     service.post_present_tick()
 
 
@@ -126,7 +125,6 @@ def test_escape_keeps_install_and_exit_barrier_until_owner_completion(owners, ph
             finish(service, transaction)
         else:
             transaction.presented_phase = "complete"
-            transaction.completed_at -= 1
             service.post_present_tick()
         assert completed == [(True, True, "")]
         assert not core.modals.active_modal_id

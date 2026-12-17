@@ -40,11 +40,6 @@ struct SparseMassRow
 [[vk::binding(15, 0)]] StructuredBuffer<uint> symmetricAdjacency;
 [[vk::binding(16, 0)]] StructuredBuffer<float> massVectorInput;
 [[vk::binding(17, 0)]] RWStructuredBuffer<float> massVectorOutput;
-[[vk::binding(18, 0)]] RWStructuredBuffer<float> selectedInverse;
-[[vk::binding(19, 0)]] RWStructuredBuffer<uint4> referenceContactTopology;
-[[vk::binding(20, 0)]] StructuredBuffer<SpatialMotion> referenceDofs;
-[[vk::binding(21, 0)]] StructuredBuffer<CartesianFrame> referenceInertiaFrames;
-[[vk::binding(22, 0)]] StructuredBuffer<float4> referenceSubtreeCom;
 [[vk::binding(23, 0)]] StructuredBuffer<BodyModel> sceneBodies;
 [[vk::binding(24, 0)]] StructuredBuffer<Pose> scenePoses;
 [[vk::binding(25, 0)]] StructuredBuffer<float> sceneVelocity;
@@ -490,70 +485,6 @@ void solve_sparse_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
 }
 
-uint ancestorEntry(uint a, uint b)
-{
-    return dofs[max(a, b)].indices.z + dofs[min(a, b)].indices.w - 1;
-}
-
-// M = L^T D L for the reverse sparse factorization. Conditioned on the
-// ancestors, a coordinate has variance 1/D; the off-diagonal covariance
-// depends only on these same ancestors. Fill no entries between siblings.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void reference_mass_inverse(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    const SparseMassBlock block = sparseBlock(group.x);
-    const uint levels = massUniformCount(lane, block.levelCount);
-    for (uint level = 0; level < levels; ++level)
-    {
-        const uint2 range = sparseLevel(block.firstLevel + level);
-        for (uint i = lane; i < range.y; i += TileWidth)
-        {
-            const uint rowIndex = sparseRow(range.x + i).dof;
-            const uint4 row = dofs[rowIndex].indices;
-            float diagonal = inverseDiagonal[rowIndex];
-            for (uint j = row.y; j != NoIndex; j = dofs[j].indices.y)
-            {
-                float value = 0.0;
-                for (uint k = row.y; k != NoIndex; k = dofs[k].indices.y)
-                    value -= factors[ancestorEntry(rowIndex, k)] * selectedInverse[ancestorEntry(k, j)];
-                selectedInverse[ancestorEntry(rowIndex, j)] = value;
-                diagonal -= factors[ancestorEntry(rowIndex, j)] * value;
-            }
-            selectedInverse[row.z + row.w - 1] = diagonal;
-        }
-        syncMassStorage();
-    }
-}
-
-float3 referenceTranslation(uint dof, float3 offset)
-{
-    const SpatialMotion motion = referenceDofs[dof];
-    return motion.linear.xyz + cross(motion.angular.xyz, offset);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void reference_contact_weights(uint3 id : SV_DispatchThreadID)
-{
-    const ModelDimensions size = model[0];
-    if (id.x >= size.state.z)
-        return;
-    const uint slot = size.layout.x + id.x;
-    uint4 body = referenceContactTopology[slot];
-    const float3 offset = referenceInertiaFrames[id.x].position.xyz - referenceSubtreeCom[body.y].xyz;
-    float trace = 0.0;
-    for (uint a = body.x; a != NoIndex; a = dofs[a].indices.y)
-    {
-        const float3 jacobian = referenceTranslation(a, offset);
-        trace += selectedInverse[ancestorEntry(a, a)] * dot(jacobian, jacobian);
-        for (uint b = dofs[a].indices.y; b != NoIndex; b = dofs[b].indices.y)
-            trace += 2.0 * selectedInverse[ancestorEntry(a, b)] * dot(jacobian, referenceTranslation(b, offset));
-    }
-    body.z = asuint(max(trace, 0.0) / 3.0);
-    referenceContactTopology[slot] = body;
-}
-
 SpatialMotion fusedSpatialBiasForce(SpatialInertia inertia, SpatialMotion velocity, SpatialMotion acceleration)
 {
     SpatialMotion f = inertiaTimesMotion(inertia, acceleration);
@@ -632,8 +563,8 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
 
     const uint firstDofIdx = body.dofs.x;
     const uint first = world * size.state.y + firstDofIdx;
-    const uint massBase = world * size.layout.w;
-    const uint firstMatrixOffset = dofs[firstDofIdx].indices.z;
+    // Each root free joint owns six consecutive rows in the packed matrix.
+    const uint massBase = world * size.layout.w + dofs[firstDofIdx].indices.z;
 
     float mLocal[21];
     [ForceUnroll]
@@ -641,23 +572,21 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
     {
         const SpatialMotion coordinate = coordinates[axis];
         fusedCenteredDof[first + axis] = coordinate;
-        const DofModel dof = dofs[firstDofIdx + axis];
-        const uint rowStart = massBase + dof.indices.z;
-        const uint localRowBase = axis * (axis + 1u) / 2u;
-        const SpatialMotion response = inertiaTimesMotion(inertia, coordinate);
-        const float diagVal = dof.armature + spatialDot(coordinate, response);
-        uint column = dof.indices.w - 1u;
-        fusedMassMatrix[rowStart + column] = diagVal;
-        mLocal[localRowBase + axis] = diagVal;
-        uint parent = dof.indices.y;
-        while (column != 0u && parent != NoIndex)
+        const uint rowStart = tileEntry(0u, axis);
+        // The first three coordinates are orthogonal world translations.
+        // Their principal block is mass times identity, even for an offset COM.
+        const bool translation = axis < 3u;
+        const SpatialMotion response = translation ? zeroMotion : inertiaTimesMotion(inertia, coordinate);
+        const float diagonal = dofs[firstDofIdx + axis].armature +
+            (translation ? inertia.firstMomentMass.w : spatialDot(coordinate, response));
+        fusedMassMatrix[massBase + rowStart + axis] = diagonal;
+        mLocal[rowStart + axis] = diagonal;
+        [ForceUnroll]
+        for (uint column = 0u; column < axis; ++column)
         {
-            --column;
-            const uint pLocal = parent - firstDofIdx;
-            const float offVal = spatialDot(coordinates[pLocal], response);
-            fusedMassMatrix[rowStart + column] = offVal;
-            mLocal[localRowBase + pLocal] = offVal;
-            parent = dofs[parent].indices.y;
+            const float value = translation ? 0.0 : spatialDot(coordinates[column], response);
+            fusedMassMatrix[massBase + rowStart + column] = value;
+            mLocal[rowStart + column] = value;
         }
     }
 
@@ -695,32 +624,37 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
     const uint factor = world * layout.x + fusedBodyFactorOffsets[bodyIdx];
     float upper[21];
     float solved[6];
+    float inverseRoot[6];
     [ForceUnroll]
     for (uint i = 0u; i < 6u; ++i)
     {
         const uint diagonalIndex = tileEntry(i, i);
         float diagonal = mLocal[diagonalIndex];
-        for (uint k = 0u; k < i; ++k)
+        [ForceUnroll]
+        for (uint k = 0u; k < i && i >= 3u; ++k)
         {
             const float v = upper[tileEntry(k, i)];
             diagonal -= v * v;
         }
         const float root = sqrt(diagonal);
-        upper[diagonalIndex] = root;
         factors[factor + i * 6u + i] = root;
         const float reciprocal = 1.0 / root;
+        inverseRoot[i] = reciprocal;
+        [ForceUnroll]
         for (uint j = i + 1u; j < 6u; ++j)
         {
             const uint entry = tileEntry(i, j);
             float v = mLocal[entry];
-            for (uint k = 0u; k < i; ++k)
+            [ForceUnroll]
+            for (uint k = 0u; k < i && i >= 3u; ++k)
                 v -= upper[tileEntry(k, i)] * upper[tileEntry(k, j)];
             const float scaled = v * reciprocal;
             upper[entry] = scaled;
             factors[factor + i * 6u + j] = scaled;
         }
         float r = fLocal[i];
-        for (uint k = 0u; k < i; ++k)
+        [ForceUnroll]
+        for (uint k = 0u; k < i && i >= 3u; ++k)
             r -= upper[tileEntry(k, i)] * solved[k];
         solved[i] = r * reciprocal;
     }
@@ -729,9 +663,11 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
     {
         const uint column = i - 1u;
         float v = solved[column];
-        for (uint k = i; k < 6u; ++k)
-            v -= upper[tileEntry(column, k)] * solved[k];
-        solved[column] = v / upper[tileEntry(column, column)];
+        [ForceUnroll]
+        for (uint k = 3u; k < 6u; ++k)
+            if (k >= i)
+                v -= upper[tileEntry(column, k)] * solved[k];
+        solved[column] = v * inverseRoot[column];
     }
 
     if (WriteInvDiag)
@@ -741,13 +677,13 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
         for (uint d = 0u; d < 6u; ++d)
         {
             float unitVec[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            unitVec[d] = 1.0 / upper[tileEntry(d, d)];
+            unitVec[d] = inverseRoot[d];
             for (uint i = d + 1u; i < 6u; ++i)
             {
                 float s = 0.0;
                 for (uint k = d; k < i; ++k)
                     s -= upper[tileEntry(k, i)] * unitVec[k];
-                unitVec[i] = s / upper[tileEntry(i, i)];
+                unitVec[i] = s * inverseRoot[i];
             }
             float invD = 0.0;
             for (uint i = d; i < 6u; ++i)

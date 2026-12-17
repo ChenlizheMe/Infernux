@@ -238,8 +238,10 @@ void storeConvexFace(ConvexGeometry geometry, uint face, uint2 mesh, uint count,
 {
     if (geometry.shape.type.x == GeomTriangle)
     {
-        for (uint i = 0; i < 3; ++i)
-            storeConvexClipPoint(scratch, base + i, triangleVertex(geometry.frame, i));
+        // Reference polygons wind clockwise around the outward normal for clipConvexPolygon.
+        storeConvexClipPoint(scratch, base, geometry.frame.row0.xyz);
+        storeConvexClipPoint(scratch, base + 1, geometry.frame.row2.xyz);
+        storeConvexClipPoint(scratch, base + 2, geometry.frame.row1.xyz);
     }
     else if (geometry.shape.type.x == GeomBox)
     {

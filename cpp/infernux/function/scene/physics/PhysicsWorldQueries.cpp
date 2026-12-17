@@ -287,16 +287,12 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
         // settle edits and choose the resulting publication once.
         if (!group.gpu || !domain.nativeFixedPublication || domain.nativeNeedsLayout ||
             domain.nativeLayoutEpoch != group.simulationEpoch || (domain.stepPending && !domain.stepCompleted) ||
-            HasDomainControl(domain))
+            HasDomainControl(domain, ReadsOnlyPose(selection.fields)))
             return std::nullopt;
         const auto &publication = InxPhyGpuQueryPublication(domain);
         const auto observed = publication.ObservedMotion(group.id);
         if (!observed || (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
             return std::nullopt;
-        if (domain.stickyFixedMotion && domain.stickyFixedMotionEpoch == group.simulationEpoch &&
-            domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
-            domain.stickyFixedMotionSteps = 2;
-        }
         groups.push_back(*observed);
     }
     // Resolve every row before exposing any of them to the array writer.
@@ -445,11 +441,6 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                     ? publication.ObservedMotion(domain.owner.id)
                     : std::nullopt;
             if (observed) {
-                if (domain.stickyFixedMotion &&
-                    domain.stickyFixedMotionEpoch == domain.owner.simulation.simulationEpoch &&
-                    domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
-                    domain.stickyFixedMotionSteps = 2;
-                }
                 const auto [begin, end] = *observed;
                 const auto span = static_cast<size_t>(end - begin);
                 auto &motion = group.motion.bodies;
@@ -472,22 +463,27 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                     }
                 }
                 motion.resize(missing.size());
-                if (motion.empty())
+                if (motion.empty()) {
                     MaterializeStateBatch(domain, rows, group.gpuBoxes, fields, false);
+                    if (domain.stickyFixedMotion && domain.stickyFixedMotion->bodies == ids)
+                        domain.stickyFixedMotionSteps = 2;
+                }
                 if (missing.size() == rows.states.size())
                     missing.clear();
-            } else {
-                if (!sealed && exports.empty() && !includeBoxes && required != 0 && !ids.empty()) {
-                    auto sortedIds = ids;
-                    if (!std::is_sorted(sortedIds.begin(), sortedIds.end()))
-                        std::sort(sortedIds.begin(), sortedIds.end());
-                    sortedIds.erase(std::unique(sortedIds.begin(), sortedIds.end()), sortedIds.end());
-                    domain.stickyFixedMotion =
-                        std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{std::move(sortedIds), requested});
-                    domain.stickyFixedMotionEpoch = domain.owner.simulation.simulationEpoch;
-                    domain.stickyFixedMotionRevision = domain.bodyIdentityRevision;
-                    domain.stickyFixedMotionSteps = 2;
-                }
+            }
+            if (!group.motion.bodies.empty() && !sealed && exports.empty() && !includeBoxes && required != 0 &&
+                !ids.empty()) {
+                auto sortedIds = ids;
+                if (!std::is_sorted(sortedIds.begin(), sortedIds.end()))
+                    std::sort(sortedIds.begin(), sortedIds.end());
+                sortedIds.erase(std::unique(sortedIds.begin(), sortedIds.end()), sortedIds.end());
+                domain.stickyFixedMotion =
+                    std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{std::move(sortedIds), requested});
+                domain.stickyFixedMotionEpoch = domain.owner.simulation.simulationEpoch;
+                domain.stickyFixedMotionRevision = domain.bodyIdentityRevision;
+                domain.stickyFixedMotionSteps = 2;
+            }
+            if (!observed) {
                 for (const auto &body : group.motion.bodies)
                     rows.states.push_back({body.pose.id, body.shapeRevision});
             }
@@ -739,15 +735,8 @@ const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain 
     }
     if (!base)
         return nullptr;
-    if (domain.UsesGpu()) {
-        if (cachedFields) {
-            EnrollHotTrackedBody(domain, id);
-        } else if (domain.stickyFixedMotion &&
-                   domain.stickyFixedMotionEpoch == domain.owner.simulation.simulationEpoch &&
-                   domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
-            domain.stickyFixedMotionSteps = domain.stickyFixedMotion->bodies.size() <= 512 ? 300u : 32u;
-        }
-    }
+    if (domain.UsesGpu())
+        EnrollHotTrackedBody(domain, id);
     return base;
 }
 
@@ -1611,6 +1600,72 @@ std::shared_ptr<particle::GpuParticleCollisionDevicePayload> PhysicsWorld::Prepa
     using namespace physics::inxphygpu;
     (void)ReadInxPhyGpuQueryPublication(domain);
     const auto publication = domain.nativeFixedPublication;
+    const auto *priorSource = static_cast<const InxPhyGpuFixedPublication *>(
+        previous ? previous->sourcePublication.get() : nullptr);
+    const bool matchesQuiescentSource =
+        publication && priorSource &&
+        (priorSource == publication.get() ||
+         (publication->IsQuiescentSkipped() && publication->SharesBodyStates(*priorSource)));
+    if (previous && previous->sourcePublicationStationary && matchesQuiescentSource) {
+        domain.stickyParticleConsumer = consumer;
+        domain.stickyParticleScene = &scene;
+        domain.stickyParticleEpoch = domain.owner.simulation.simulationEpoch;
+        domain.stickyParticleSteps = 512;
+        domain.stickyParticleNextRevision = std::max(domain.stickyParticleNextRevision, revision);
+        return std::const_pointer_cast<particle::GpuParticleCollisionDevicePayload>(previous);
+    }
+    const bool stationary = !previous || matchesQuiescentSource;
+    domain.stickyParticleConsumer = consumer;
+    domain.stickyParticleScene = &scene;
+    domain.stickyParticleEpoch = domain.owner.simulation.simulationEpoch;
+    domain.stickyParticleSteps = 512;
+    domain.stickyParticleNextRevision = std::max(domain.stickyParticleNextRevision, revision + 1);
+    const auto recordStickyReturn = [&](const std::shared_ptr<particle::GpuParticleCollisionDevicePayload> &returned) {
+        if (previous && previous.get() != returned.get())
+            domain.stickyParticlePreviousAlt = previous;
+        else if (domain.stickyParticlePrevious && domain.stickyParticlePrevious.get() != returned.get())
+            domain.stickyParticlePreviousAlt = domain.stickyParticlePrevious;
+        domain.stickyParticlePrevious = returned;
+        domain.stickyParticleNextRevision = std::max(domain.stickyParticleNextRevision, returned->revision + 1);
+    };
+    if (publication && publication->precomputedParticles && publication->precomputedParticles->scene == &scene) {
+        const auto &pre = *publication->precomputedParticles;
+        if (stationary && pre.stationary && pre.stationary->revision >= revision) {
+            auto result = pre.stationary;
+            result->sourcePublication = publication;
+            result->sourcePublicationStationary = true;
+            recordStickyReturn(result);
+            return result;
+        }
+        if (!stationary && previous) {
+            if (pre.movingFromPriorPub && pre.movingFromPriorPub->revision >= revision &&
+                previous->sourcePublication.get() == pre.priorPublication &&
+                previous->rows.size() == pre.movingFromPriorPub->rows.size() &&
+                previous->topologyRevision == pre.movingFromPriorPub->topologyRevision) {
+                auto result = pre.movingFromPriorPub;
+                result->sourcePublication = publication;
+                result->sourcePublicationStationary = false;
+                recordStickyReturn(result);
+                return result;
+            }
+            if (pre.movingFromSticky && pre.movingFromSticky->revision >= revision &&
+                previous.get() == pre.stickyBase) {
+                auto result = pre.movingFromSticky;
+                result->sourcePublication = publication;
+                result->sourcePublicationStationary = false;
+                recordStickyReturn(result);
+                return result;
+            }
+            if (pre.movingFromStickyAlt && pre.movingFromStickyAlt->revision >= revision &&
+                previous.get() == pre.stickyBaseAlt) {
+                auto result = pre.movingFromStickyAlt;
+                result->sourcePublication = publication;
+                result->sourcePublicationStationary = false;
+                recordStickyReturn(result);
+                return result;
+            }
+        }
+    }
     std::shared_ptr<particle::GpuParticleCollisionDevicePayload> result;
     InxPhyGpuSceneRuntime::PublicationWork work;
     {
@@ -1627,6 +1682,13 @@ std::shared_ptr<particle::GpuParticleCollisionDevicePayload> PhysicsWorld::Prepa
         if (!work.continueAfterReceipt)
             break;
         work = work.continueAfterReceipt(*publication);
+        if (!work.packet && !work.seal && !work.continueAfterReceipt)
+            break;
+    }
+    if (result) {
+        result->sourcePublication = publication;
+        result->sourcePublicationStationary = stationary;
+        recordStickyReturn(result);
     }
     return result;
 }

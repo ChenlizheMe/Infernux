@@ -510,6 +510,11 @@ class MeshRenderer : public Component
         return IsVertexBufferWorldSpace();
     }
 
+    [[nodiscard]] virtual bool IsLineGeometry() const noexcept
+    {
+        return false;
+    }
+
     /// @brief Recompute local bounds from inline vertex positions.
     void ComputeLocalBoundsFromInlineVertices();
 
@@ -591,7 +596,7 @@ class MeshRenderer : public Component
     uint64_t m_parameterRevision = 0;
 
     void EnsureParameterSlot(uint32_t slot);
-    void PublishParameterSlot(uint32_t slot);
+    void PublishParameterSlot(uint32_t slot, bool refreshTextures = true);
     void RefreshParameterTextureDependencies();
 
     // Mesh asset reference (for model-file meshes managed by AssetRegistry)

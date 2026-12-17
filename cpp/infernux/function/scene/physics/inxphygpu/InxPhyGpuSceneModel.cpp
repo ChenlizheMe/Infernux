@@ -4,6 +4,7 @@
 #include "InxPhyGpuSceneModel.h"
 
 #include "../PhysicsShapeLeaves.h"
+#include "PhysicsRayIndex.h"
 
 #include <Jolt/Physics/Collision/ActiveEdges.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
@@ -16,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -195,8 +198,8 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
         descriptors.push_back({id, a.body, b.body, static_cast<uint32_t>(support.size()) - first});
         const uint32_t equalityRows = (distance || six) ? 0u : (swing ? 3u : (hinge || slider ? 5u : 6u));
         descriptors.push_back({a.body, b.body, first, equalityRows});
-        descriptors.push_back(Bits({0.984f, 0.995f, 0.001f, 0.5f}));
-        descriptors.push_back(Bits({0.004f, 1.0f, 2.0f, 0.0f}));
+        descriptors.push_back({});
+        descriptors.push_back({});
         descriptors.push_back(Bits({a.anchor.x, a.anchor.y, a.anchor.z, 1.0f}));
         descriptors.push_back(Bits(Point(b.anchor)));
         descriptors.push_back(Bits(Pose({}, a.orientation).rotation));
@@ -281,6 +284,28 @@ std::shared_ptr<const InxPhyGpuConvexHull> CookHull(const JPH::ConvexHullShape &
     return hull;
 }
 
+struct VertexBitsHash
+{
+    size_t operator()(const std::array<uint32_t, 3> &k) const noexcept
+    {
+        size_t h = k[0];
+        h ^= size_t{k[1]} * 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= size_t{k[2]} * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+std::array<uint32_t, 3> CanonicalVertexBits(const glm::vec3 &p) noexcept
+{
+    const auto bits = [](float v) {
+        const float clean = v == 0.0f ? 0.0f : v;
+        uint32_t out;
+        std::memcpy(&out, &clean, sizeof(out));
+        return out;
+    };
+    return {bits(p.x), bits(p.y), bits(p.z)};
+}
+
 std::shared_ptr<const InxPhyGpuTriangleMesh> CookTriangleMesh(const JPH::MeshShape &shape)
 {
     JPH::Array<JPH::MeshShape::TriangleData> triangles;
@@ -288,14 +313,16 @@ std::shared_ptr<const InxPhyGpuTriangleMesh> CookTriangleMesh(const JPH::MeshSha
     auto mesh = std::make_shared<InxPhyGpuTriangleMesh>();
     mesh->faces.reserve(triangles.size());
     mesh->features.reserve(triangles.size());
-    std::map<std::array<float, 3>, uint32_t> vertexIndices;
+    mesh->vertices.reserve(triangles.size() / 2u + 4u);
+    std::unordered_map<std::array<uint32_t, 3>, uint32_t, VertexBitsHash> vertexIndices;
+    vertexIndices.reserve(triangles.size() + 4u);
     for (const auto &triangle : triangles) {
         auto &face = mesh->faces.emplace_back();
         const std::array points{triangle.mV0, triangle.mV1, triangle.mV2};
         for (size_t corner = 0; corner < points.size(); ++corner) {
             const auto point = Vector(JPH::RVec3(points[corner]));
-            const auto [index, fresh] = vertexIndices.try_emplace(std::array{point.x, point.y, point.z},
-                                                                  static_cast<uint32_t>(mesh->vertices.size()));
+            const auto [index, fresh] = vertexIndices.try_emplace(
+                CanonicalVertexBits(point), static_cast<uint32_t>(mesh->vertices.size()));
             if (fresh)
                 mesh->vertices.push_back(point);
             face[corner] = index->second;
@@ -303,6 +330,8 @@ std::shared_ptr<const InxPhyGpuTriangleMesh> CookTriangleMesh(const JPH::MeshSha
         mesh->features.push_back(
             {triangle.mSubShapeID.GetValue(), triangle.mActiveEdges, shape.GetTriangleUserData(triangle.mSubShapeID)});
     }
+    if (!mesh->faces.empty())
+        (void)EnsurePhysicsRayMeshBvh(*mesh);
     return mesh;
 }
 
@@ -371,6 +400,48 @@ std::shared_ptr<const InxPhyGpuTriangleMesh> CookHeightfieldSurface(const JPH::H
     return mesh;
 }
 
+template <typename T>
+struct BoundedCookedShapeCache
+{
+    static constexpr size_t kMaxEntries = 256;
+    std::mutex mutex;
+    std::unordered_map<const JPH::Shape *, std::pair<JPH::RefConst<JPH::Shape>, std::shared_ptr<const T>>> entries;
+    std::deque<const JPH::Shape *> order;
+
+    std::shared_ptr<const T> Find(const JPH::Shape *shape)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = entries.find(shape);
+        return found == entries.end() ? nullptr : found->second.second;
+    }
+
+    std::shared_ptr<const T> Insert(const JPH::Shape *shape, std::shared_ptr<const T> value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto [it, inserted] = entries.try_emplace(shape, JPH::RefConst<JPH::Shape>(shape), std::move(value));
+        if (inserted) {
+            order.push_back(shape);
+            while (order.size() > kMaxEntries) {
+                entries.erase(order.front());
+                order.pop_front();
+            }
+        }
+        return it->second.second;
+    }
+};
+
+BoundedCookedShapeCache<InxPhyGpuConvexHull> &GlobalHullCache()
+{
+    static BoundedCookedShapeCache<InxPhyGpuConvexHull> s_cache;
+    return s_cache;
+}
+
+BoundedCookedShapeCache<InxPhyGpuTriangleMesh> &GlobalMeshCache()
+{
+    static BoundedCookedShapeCache<InxPhyGpuTriangleMesh> s_cache;
+    return s_cache;
+}
+
 struct GeometryCache
 {
     std::unordered_map<const JPH::Shape *, std::shared_ptr<const InxPhyGpuConvexHull>> hulls;
@@ -415,8 +486,11 @@ InxPhyGpuGeometryType CookGeometry(const JPH::TransformedShape &leaf, InxPhyGpuC
     }
     case JPH::EShapeSubType::ConvexHull: {
         auto &hull = cache.hulls[&shape];
-        if (!hull)
-            hull = CookHull(static_cast<const JPH::ConvexHullShape &>(shape));
+        if (!hull) {
+            hull = GlobalHullCache().Find(&shape);
+            if (!hull)
+                hull = GlobalHullCache().Insert(&shape, CookHull(static_cast<const JPH::ConvexHullShape &>(shape)));
+        }
         geometry.hull = hull;
         return Hull;
     }
@@ -426,8 +500,11 @@ InxPhyGpuGeometryType CookGeometry(const JPH::TransformedShape &leaf, InxPhyGpuC
         if (mesh.GetSubShapeIDBitsRecursive() + pathBits > JPH::SubShapeID::MaxBits)
             throw std::invalid_argument("Collider mesh subshape path exceeds the native ID size");
         auto &cooked = cache.meshes[&shape];
-        if (!cooked)
-            cooked = CookTriangleMesh(mesh);
+        if (!cooked) {
+            cooked = GlobalMeshCache().Find(&shape);
+            if (!cooked)
+                cooked = GlobalMeshCache().Insert(&shape, CookTriangleMesh(mesh));
+        }
         geometry.mesh = cooked;
         geometry.meshPath = leaf.mSubShapeIDCreator.GetID().GetValue();
         geometry.meshPathBits = pathBits;
@@ -439,8 +516,15 @@ InxPhyGpuGeometryType CookGeometry(const JPH::TransformedShape &leaf, InxPhyGpuC
         if (field.GetSubShapeIDBitsRecursive() + pathBits > JPH::SubShapeID::MaxBits)
             throw std::invalid_argument("Heightfield subshape path exceeds the native ID size");
         auto &cooked = cache.meshes[&shape];
-        if (!cooked)
-            cooked = CookHeightfieldSurface(field);
+        if (!cooked) {
+            cooked = GlobalMeshCache().Find(&shape);
+            if (!cooked) {
+                auto built = CookHeightfieldSurface(field);
+                if (!built->faces.empty())
+                    (void)EnsurePhysicsRayMeshBvh(*built);
+                cooked = GlobalMeshCache().Insert(&shape, std::move(built));
+            }
+        }
         geometry.mesh = cooked;
         geometry.meshPath = leaf.mSubShapeIDCreator.GetID().GetValue();
         geometry.meshPathBits = pathBits;
@@ -558,13 +642,12 @@ InxPhyGpuSwingTwistParameters::InxPhyGpuSwingTwistParameters(const SwingTwistJoi
 {
 }
 
-InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author)
+InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(const PhysicsActorAuthoring &author)
 {
     InxPhyGpuSceneCapture result{};
-    result.publication = std::move(author.publication);
     auto &source = result.actor;
     source.objectId = author.objectId;
-    source.shape = std::move(author.shape);
+    source.shape = author.shape;
     source.position = author.position;
     source.rotation = author.rotation;
     source.scale = author.scale;
@@ -576,8 +659,8 @@ InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author)
         source.motion = {body->drag, body->angularDrag, body->maxLinearVelocity, body->maxAngularVelocity};
         if (!source.kinematic)
             source.mass = body->mass;
-        source.linearVelocity = result.publication.linearVelocity.value_or(glm::vec3(0.0f));
-        source.angularVelocity = result.publication.angularVelocity.value_or(glm::vec3(0.0f));
+        source.linearVelocity = author.publication.linearVelocity.value_or(glm::vec3(0.0f));
+        source.angularVelocity = author.publication.angularVelocity.value_or(glm::vec3(0.0f));
         if (body->articulation) {
             const auto &art = *body->articulation;
             source.articulation = InxPhyGpuArticulationLink{
@@ -696,8 +779,8 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
             auto &shape = collision.emplace_back();
             const auto kind = CookGeometry(leaf, shape, cache);
             shape.material.parameters[1] = surface.trigger ? 0.0f : 0.5f * contactDistance;
-            shape.material.reference[0] = 0.004f;
-            shape.material.impedance = {0.93f, 0.97f, 0.001f, 0.5f};
+            shape.material.reference = {};
+            shape.material.impedance = {};
             shape.material.friction[0] = surface.friction;
             shape.material.extra[2] = surface.bounciness;
             shape.material.dimensions[2] = 1 + static_cast<int32_t>(surface.frictionCombine);
@@ -823,7 +906,9 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         body.subtree[3] = actor.frozenAxes;
         if (actor.mass) {
             const auto bounds = actor.shape->GetLocalBounds();
-            body.subtreeMass[2] = (bounds.GetCenter().Abs() + bounds.GetExtent()).Length();
+            const auto extent = bounds.GetExtent();
+            body.subtreeMass[2] = (bounds.GetCenter().Abs() + extent).Length();
+            body.sleepExtents = {extent.GetX(), extent.GetY(), extent.GetZ(), 0.0f};
         }
         const uint32_t qpos = firstJoint == NoModelIndex ? NoModelIndex : result.model.joints[firstJoint].indices[1];
         const uint32_t qvel = body.dofs[0];
@@ -845,8 +930,6 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                                              : 1.0f;
                 const uint32_t srcId = static_cast<uint32_t>(result.model.jointConstraints.size());
                 result.model.jointConstraints.push_back({ModelWords{2u, firstJoint, NoModelIndex, srcId},
-                                                         Bits({0.984f, 0.995f, 0.001f, 0.5f}),
-                                                         Bits({0.004f, 1.0f, 2.0f, 0.0f}),
                                                          Bits({lo, hi, 0.0f, 0.0f}),
                                                          Bits({0.0f, 1.0f / effInertia, 0.0f, 0.0f})});
             }
@@ -942,7 +1025,7 @@ bool InxPhyGpuSceneModel::MatchesImpl(const InxPhyGpuSceneModel &other, bool per
     const bool sameJointConstraints = std::equal(a.jointConstraints.begin(), a.jointConstraints.end(),
         b.jointConstraints.begin(), b.jointConstraints.end(), [perWorldParameters](auto x, auto y) {
             if (perWorldParameters)
-                x[4][1] = y[4][1] = 0u;
+                x[2][1] = y[2][1] = 0u;
             return x == y;
         });
     if (a.sceneJoints.size() != b.sceneJoints.size())

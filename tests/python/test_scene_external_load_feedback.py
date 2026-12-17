@@ -59,7 +59,7 @@ def test_scene_completion_failure_retains_authored_world_and_dirty_documents(eng
     monkeypatch.setattr(manager, "sync_all_prefab_instances", invalid_prefab)
     try:
         with using_project_root(database.project_root):
-            assert not manager._do_open_scene(str(source), record_navigation=False)
+            assert not manager._do_open_scene(str(source))
         assert manager.last_scene_load["status"] == "failed"
         assert "prefab dependency failed" in manager.last_scene_load["error"]
         assert manager.document_id == document.document_id
@@ -76,7 +76,7 @@ def test_scene_completion_failure_retains_authored_world_and_dirty_documents(eng
         monkeypatch.setattr(manager, "_remember_last_scene", lambda _path: None)
         assert database.reimport_asset(str(source))
         with using_project_root(database.project_root):
-            assert manager._do_open_scene(str(source), record_navigation=False)
+            assert manager._do_open_scene(str(source))
         assert manager.last_scene_load["status"] == "loaded"
         assert scene.find("New disk owner") is not None
         assert source.read_bytes() == before_source
@@ -108,7 +108,7 @@ def test_clean_external_scene_reloads_automatically_and_dirty_scene_keeps_draft(
     registry = DocumentRegistry.instance()
     try:
         with using_project_root(database.project_root):
-            assert manager._do_open_scene(str(source), record_navigation=False)
+            assert manager._do_open_scene(str(source))
             document = registry.require(manager.document_id)
             assert not document.is_dirty
             disk["objects"][0]["name"] = "Automatically reloaded owner"
@@ -162,11 +162,14 @@ def test_scene_entry_points_reject_invalid_disk_fields_and_publish_reason(
     }
     invalid["objects"][0]["components"].append(record)
     path = tmp_path / "TankBattle.scene"
-    path.write_text(json.dumps(invalid), encoding="utf-8")
+    path.write_text(json.dumps(encode_scene_document(original)), encoding="utf-8")
     database = engine.get_asset_database()
     imported = database.import_asset(str(path))
     assert imported, imported.error
     request.addfinalizer(lambda: database.delete_asset(str(path)))
+    # The load entry point receives an existing asset edited outside the editor.
+    # Import itself now validates the schema and rejects an initially bad file.
+    path.write_text(json.dumps(invalid), encoding="utf-8")
 
     monkeypatch.setattr(SceneFileManager, "_instance", None)
     manager = SceneFileManager()
@@ -471,11 +474,11 @@ def test_clean_scene_watcher_recovers_invalid_guid_without_confirmation(persiste
     path.write_text(json.dumps(bad), encoding="utf-8")
     handler.on_modified(event)
     handler.process_pending_reloads(force=True)
+    errors.poll()
 
     assert scene.find("LocalTank") is owner
     assert not document.is_dirty
     assert "objects[0].transform.component_id" in errors.error(str(path))
-    errors.poll()
     conflicts.poll()
     assert conflicts.active is None
 
@@ -494,12 +497,61 @@ def test_clean_scene_watcher_recovers_invalid_guid_without_confirmation(persiste
     assert not errors.error(str(path))
 
 
+def test_inspector_browses_scene_metadata_then_preserves_the_scene_on_save(
+    persisted_scene, scene, engine, monkeypatch, request,
+):
+    from infernux.core import document_store
+    from infernux.engine import scene_authoring
+    from infernux.engine.interaction import documents
+    from infernux.engine.ui.scene_asset_inspector import _read_backend, inspect_scene_asset, load_scene_asset, set_scene_backend
+    from infernux.engine.undo import UndoManager
+
+    manager, registry, active_path, owner = persisted_scene
+    path = active_path.with_name("InspectAndEdit.scene")
+    authored = scene.serialize_asset_document()
+    authored.pop("physics_backend", None)
+    path.write_text(json.dumps(authored), encoding="utf-8-sig")
+    database = engine.get_asset_database()
+    assert database.import_asset(str(path)).succeeded
+    request.addfinalizer(lambda: database.delete_asset(str(path)))
+    with monkeypatch.context() as patch:
+        patch.setattr(document_store, "read_document_text_snapshot", lambda _: pytest.fail("read scene while browsing"))
+        key, _ = inspect_scene_asset(str(path))
+        assert database.get_meta_by_guid(key.identity).get_string("scene_physics_backend") == "cpu"
+        assert registry.get_by_key(key) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(scene_authoring, "decode_scene_document", lambda _: pytest.fail("decoded published scene"))
+        patch.setattr(documents, "_capture_durable_file_state", lambda _: pytest.fail("read the scene twice"))
+        document_id, _ = load_scene_asset(str(path))
+    document = registry.require(document_id)
+    assert manager.scene_for_document(document_id) is None and _read_backend(document) == "cpu"
+    monkeypatch.setattr(UndoManager, "_instance", None)
+    history = UndoManager()
+    assert set_scene_backend(document_id, "gpu")
+    history.undo()
+    assert _read_backend(document) == "cpu"
+    history.redo()
+    assert _read_backend(document) == "gpu"
+    assert registry.request_save(document_id).accepted
+    document_store.DocumentStore.flush(str(path))
+    document.controller.poll_pending_writes()
+    assert not document.is_dirty and not registry.is_save_pending(document_id)
+    assert json.loads(path.read_text(encoding="utf-8")) == {**authored, "physics_backend": "gpu"}
+    assert database.get_meta_by_guid(key.identity).get_string("scene_physics_backend") == "gpu"
+    sidecar = json.loads(Path(str(path) + ".meta").read_text(encoding="utf-8-sig"))
+    assert sidecar["metadata"]["scene_physics_backend"]["value"] == "gpu"
+    path.write_text(json.dumps({**authored, "physics_backend": "cpu"}), encoding="utf-8")
+    assert database.reimport_asset(str(path)).succeeded
+    assert database.get_meta_by_guid(key.identity).get_string("scene_physics_backend") == "cpu"
+    assert scene.find("LocalTank") is owner
+
+
 def test_scene_inspector_reload_keeps_the_baseline_for_the_bytes_it_read(
     persisted_scene, scene, engine, monkeypatch, request,
 ):
-    from infernux.engine import scene_authoring
+    from infernux.core import document_store
     from infernux.engine.resources_manager import ResourceChangeHandler
-    from infernux.engine.ui.scene_asset_inspector import load_scene_asset
+    from infernux.engine.ui.scene_asset_inspector import _read_backend, load_scene_asset
 
     manager, registry, active_path, owner = persisted_scene
     path = active_path.with_name("InspectorOnly.scene")
@@ -516,18 +568,19 @@ def test_scene_inspector_reload_keeps_the_baseline_for_the_bytes_it_read(
     event = SimpleNamespace(is_directory=False, src_path=str(path))
     disk["physics_backend"] = "gpu"
     path.write_text(json.dumps(disk), encoding="utf-8-sig")
-    decode = scene_authoring.decode_scene_document
+    read = document_store.read_document_text_snapshot
 
-    def replace_while_loading(data):
+    def replace_while_loading(target):
+        snapshot = read(target)
         path.write_text(json.dumps({**disk, "physics_backend": "cpu"}), encoding="utf-8-sig")
-        return decode(data)
+        return snapshot
 
     with monkeypatch.context() as patch:
-        patch.setattr(scene_authoring, "decode_scene_document", replace_while_loading)
+        patch.setattr(document_store, "read_document_text_snapshot", replace_while_loading)
         handler.on_modified(event)
         handler.process_pending_reloads(force=True)
 
-    assert document.controller.view.data["physics_backend"] == "gpu"
+    assert _read_backend(document) == "gpu"
     assert registry.durable_resource_content_changed(str(path)) is True
     conflicts = ExternalDocumentConflictService(registry)
     conflicts.poll()
@@ -535,7 +588,7 @@ def test_scene_inspector_reload_keeps_the_baseline_for_the_bytes_it_read(
 
     handler.on_modified(event)
     handler.process_pending_reloads(force=True)
-    assert document.controller.view.data["physics_backend"] == "cpu"
+    assert _read_backend(document) == "cpu"
     assert document.state is DocumentState.READY and not document.is_dirty
     assert scene.find("LocalTank") is owner
 

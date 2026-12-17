@@ -4,8 +4,8 @@ from time import perf_counter
 from infernux.engine.i18n import t
 from infernux.engine.play_mode import PlayModeState
 from .dpi import editor_dpi_scale
-from .editor_modal import render_editor_activity_progress, render_editor_activity_status
-from .theme import Theme, ImGuiCol, ImGuiStyleVar, ImGuiWindowFlags
+from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .viewport_utils import ViewActivityDelay
 
 
 def _format_view_rate(name, frames, elapsed):
@@ -24,6 +24,7 @@ class WorldViewState:
         self.mode = None
         self.layout = 0
         self.input_mode = 0
+        self.load_activity = ViewActivityDelay()
         self.reset_scene_render_sample()
 
     def reset_scene_render_sample(self):
@@ -139,7 +140,7 @@ class SceneViewWorldsMixin:
 
     def _should_show_scene_render_progress(self, scene_interactive):
         view = self._world_view
-        if not self._engine or not self._scene_viewport_presented or not view.world_id:
+        if view.mode is not PlayModeState.EDIT or not self._engine or not self._scene_viewport_presented or not view.world_id:
             view.reset_scene_render_sample()
             return False
         native = self._native_scene_engine()
@@ -148,38 +149,14 @@ class SceneViewWorldsMixin:
             return False
         get_graph = getattr(native, 'get_scene_render_graph', None)
         graph = get_graph() if callable(get_graph) else None
-        stalled = view.sample_scene_render(graph.execution_count if graph is not None else 0, perf_counter())
-        if not stalled or (view.mode is PlayModeState.PAUSED and scene_interactive):
+        view.sample_scene_render(graph.execution_count if graph is not None else 0, perf_counter())
+        if scene_interactive:
             return False
         from infernux.engine.scene_manager import SceneFileManager
 
         scene_files = SceneFileManager.instance()
         load_failed = scene_files is not None and scene_files.last_scene_load['status'] == 'failed'
         return not load_failed and not self._query_scene_view_error()
-
-    def _draw_scene_render_progress(self, ctx, x, y, width, height):
-        dpi = editor_dpi_scale(ctx)
-        card_width = min(360.0 * dpi, width - 24.0 * dpi)
-        card_height = 68.0 * dpi
-        if card_width < 140.0 * dpi or height < card_height:
-            return
-        old_x, old_y = ctx.get_cursor_pos_x(), ctx.get_cursor_pos_y()
-        ctx.set_cursor_pos_x(x + (width - card_width) * 0.5)
-        ctx.set_cursor_pos_y(y + (height - card_height) * 0.5)
-        ctx.push_style_color(ImGuiCol.ChildBg, *Theme.POPUP_BG)
-        visible = ctx.begin_child('##SceneRenderProgress', card_width, card_height, True,
-                                  ImGuiWindowFlags.NoInputs | ImGuiWindowFlags.NoScrollbar, True)
-        try:
-            if visible:
-                title = t('scene_view.preparing_render')
-                render_editor_activity_status(ctx, title)
-                render_editor_activity_progress(ctx, None, height=18.0)
-                ctx.record_semantic_item('progress', title, False, 'scene_view.render_progress')
-        finally:
-            ctx.end_child()
-            ctx.pop_style_color(1)
-            ctx.set_cursor_pos_x(old_x)
-            ctx.set_cursor_pos_y(old_y)
 
     def _draw_world_controls(self, ctx, vp, cursor_x, cursor_y, scene_height):
         dpi = editor_dpi_scale(ctx)

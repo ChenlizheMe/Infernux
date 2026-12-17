@@ -15,6 +15,8 @@ from infernux._source_kinds import SHADER_SOURCE_KINDS, source_extension
 _shader_property_generation = 0
 _shader_catalog_cache = {}
 _shader_visibility_cache = {}
+_published_catalog_revision = None
+_published_shader_rows = None
 
 
 def _matches_stage(filepath: str, ext: str) -> bool:
@@ -50,16 +52,63 @@ def _read_source_shader_metadata_revision(filepath: str, _mtime_ns: int, _size: 
 
 
 def bump_shader_property_generation():
-    global _shader_property_generation
+    global _shader_property_generation, _published_shader_rows
     _shader_property_generation += 1
     _shader_catalog_cache.clear()
     _shader_visibility_cache.clear()
     _read_source_shader_metadata_revision.cache_clear()
     _canonical_shader_roots.cache_clear()
+    _published_shader_rows = None
 
 
 def get_shader_property_generation() -> int:
+    _sync_published_catalog()
     return _shader_property_generation
+
+
+def _sync_published_catalog():
+    """Follow accepted imports, including publications outside the Python facade."""
+    from infernux.lib import AssetRegistry
+    global _published_catalog_revision
+    database = AssetRegistry.instance().get_asset_database()
+    revision = (database, int(database.query_generation)) if database is not None else None
+    if revision != _published_catalog_revision:
+        bump_shader_property_generation()
+        _published_catalog_revision = revision
+    return database
+
+
+def _published_catalog(database, ext):
+    global _published_shader_rows, _published_catalog_revision
+    if _published_shader_rows is None:
+        generation, rows = database._get_shader_source_catalog()
+        revision = database, int(generation)
+        if revision != _published_catalog_revision:
+            bump_shader_property_generation()
+            _published_catalog_revision = revision
+        _published_shader_rows = rows
+    cache_key = ("published", ext)
+    catalog = _shader_catalog_cache.get(cache_key)
+    if catalog is not None:
+        return catalog
+    paths, metadata = {}, {}
+    for row in _published_shader_rows:
+        path = row["path"]
+        if not _matches_stage(path, ext):
+            continue
+        shader_id = row["shader_id"].strip()
+        if not shader_id:
+            continue
+        paths[shader_id] = path if shader_id not in paths or paths[shader_id] == path else None
+        metadata[path] = row
+    items = [(shader_id, shader_id) for shader_id, path in paths.items()
+             if path is not None and not metadata[path]["hidden"]
+             and (ext != ".frag" or metadata[path]["domain"] == "mesh")]
+    # Neither filesystem enumeration nor native unordered-map iteration owns UI order.
+    items.sort(key=lambda item: (item[0].casefold(), item[0]))
+    catalog = {"items": items or [("(No shaders found)", "")], "paths": paths, "metadata": metadata}
+    _shader_catalog_cache[cache_key] = catalog
+    return catalog
 
 
 @lru_cache(maxsize=32)
@@ -140,11 +189,15 @@ def _scan_shader_catalog(ext: str, search_roots: list[str] | None = None) -> dic
                     paths[shader_id] = path if shader_id not in paths or paths[shader_id] == path else None
     items = [(shader_id, shader_id) for shader_id, path in paths.items()
              if path is not None and shader_picker_name(path, material_fragment=ext == ".frag") is not None]
+    items.sort(key=lambda item: (item[0].casefold(), item[0]))
     return {"items": items or [("(No shaders found)", "")], "paths": paths}
 
 
 def _get_shader_catalog(ext: str) -> dict[str, object]:
     """Return cached shader catalog for the requested extension."""
+    database = _sync_published_catalog()
+    if database is not None:
+        return _published_catalog(database, ext)
     search_roots = _get_shader_search_roots()
     root_signature = _canonical_shader_roots(tuple(root for root in search_roots if root))
     cache_key = (ext, root_signature)
@@ -198,23 +251,32 @@ def is_shader_hidden(filepath: str) -> bool:
     return hidden
 
 def get_shader_candidates(ext: str, cache: dict = None, *, domain: str | None = None):
-    """Collect shader files from project and built-in shader folders.
-    Only typed sources with valid declared IDs are listed.
-    Each unique shader_id appears only once in the list.
+    """List accepted source metadata, or static source roots without a database.
+    Hidden and ambiguous IDs are excluded, with deterministic logical-ID order.
 
     A typed consumer can request its domain from the same source index.
     The default fragment menu remains the mesh-material menu.
     """
     cache_key = ext if domain is None else (ext, domain)
-    if cache is not None and cache.get(cache_key) is not None:
+    generation = get_shader_property_generation()
+    revision_key = ("shader_catalog_generation", cache_key)
+    if cache is not None and cache.get(revision_key) == generation and cache.get(cache_key) is not None:
         return cache[cache_key]
 
     catalog = _get_shader_catalog(ext)
-    items = catalog["items"] if domain is None else [
-        (shader_id, shader_id) for shader_id, path in catalog["paths"].items()
-        if path is not None and _read_source_shader_metadata(path).get("domain") == domain and shader_picker_name(path) is not None
-    ]
+    if domain is None:
+        items = catalog["items"]
+    elif "metadata" in catalog:
+        metadata = catalog["metadata"]
+        items = [(shader_id, shader_id) for shader_id, path in catalog["paths"].items()
+                 if path is not None and metadata[path]["domain"] == domain and not metadata[path]["hidden"]]
+    else:
+        items = [(shader_id, shader_id) for shader_id, path in catalog["paths"].items()
+                 if path is not None and _read_source_shader_metadata(path).get("domain") == domain and shader_picker_name(path) is not None]
+    if domain is not None:
+        items.sort(key=lambda item: (item[0].casefold(), item[0]))
 
     if cache is not None:
         cache[cache_key] = items
+        cache[revision_key] = _shader_property_generation
     return items

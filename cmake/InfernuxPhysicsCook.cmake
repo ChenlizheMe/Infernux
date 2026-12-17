@@ -66,10 +66,22 @@ function(infernux_cook_program_archive target format group filename)
 endfunction()
 
 function(infernux_cook_inxphygpu_programs target format)
-    set(_inxphygpu "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/scene/physics/inxphygpu")
+    get_filename_component(_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    set(_inxphygpu "${_root}/cpp/infernux/function/scene/physics/inxphygpu")
     file(GLOB _shader_sources CONFIGURE_DEPENDS "${_inxphygpu}/*.slang")
-    infernux_cook_program_archive(${target} ${format} inxphygpu InxPhyGpuArchive.c ${_shader_sources}
-        "${_inxphygpu}/InxPhyGpuProgramSources.h")
+    infernux_get_shader_cooker(_cooker _cooker_target)
+    set(_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/inxphygpu/${format}/$<CONFIG>")
+    set(_archive "${_directory}/InxPhyGpu.bin")
+    add_custom_command(OUTPUT "${_archive}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_directory}"
+        COMMAND "${_cooker}" inxphygpu "${_root}" "${format}" "${_archive}.tmp"
+        COMMAND "${CMAKE_COMMAND}" -E rename "${_archive}.tmp" "${_archive}"
+        DEPENDS ${_cooker_target} "${_cooker}" ${_shader_sources} "${_inxphygpu}/InxPhyGpuProgramSources.h"
+        COMMENT "Cook InxPhyGPU shader archive to ${format}"
+        VERBATIM)
+    add_custom_target(${target}PhysicsPrograms DEPENDS "${_archive}")
+    add_dependencies(${target} ${target}PhysicsPrograms)
+    set(INFERNUX_PHYSICS_PROGRAM_ARCHIVE "${_archive}" PARENT_SCOPE)
 endfunction()
 
 function(infernux_cook_ui_programs target format)
@@ -84,6 +96,7 @@ function(infernux_cook_scene_programs target format)
         "${_shaders}/scene_depth_resolve.slang" "${_shaders}/forward_plus_grid.slang"
         "${_shaders}/scene_mesh_visibility.slang" "${_shaders}/texture_region.slang"
         "${_shaders}/ray_texture_page.slang" "${_shaders}/fullscreen_triangle.slang"
+        "${_shaders}/scene_hiz_pyramid.slang"
         "${_shaders}/../raytracing/shaders/ray_deformation.slang")
 endfunction()
 

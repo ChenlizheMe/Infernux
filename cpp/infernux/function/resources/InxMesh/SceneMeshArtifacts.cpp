@@ -117,11 +117,11 @@ std::string SceneMeshArtifacts::RelativePath(const std::string &key)
     return "Library/Artifacts/Mesh/Inline/" + key + ".inxmesh";
 }
 
-void SceneMeshArtifacts::Cook(const nlohmann::json &document, ImportArtifact &artifact)
+void SceneMeshArtifacts::CookAndApply(nlohmann::json &document, ImportArtifact &artifact)
 {
     nlohmann::json components = nlohmann::json::object();
     std::unordered_set<std::string> cooked;
-    VisitMeshes(document, [&](const auto &component, const auto &data) {
+    VisitMeshes(document, [&](const auto &, auto &data) {
         const auto key = MeshKey(data);
         components[key] = key;
         if (cooked.insert(key).second) {
@@ -129,11 +129,14 @@ void SceneMeshArtifacts::Cook(const nlohmann::json &document, ImportArtifact &ar
             artifact.runtimeCpuArtifacts.push_back({ImportArtifact::RuntimeArtifactKind::Primary, ResourceType::Mesh,
                                                     MeshArtifact::Serialize(*mesh, key), key});
         }
+        data["inlineMeshArtifact"] = key;
+        data.erase("inlineVertices");
+        data.erase("inlineIndices");
     });
     artifact.metadata.AddMetadata("inline_mesh_artifacts", components.dump());
 }
 
-SceneMeshArtifacts::ComponentMap SceneMeshArtifacts::Capture(const std::string &sourcePath)
+std::string SceneMeshArtifacts::CaptureSerialized(const std::string &sourcePath)
 {
     auto *database = AssetRegistry::Instance().GetAssetDatabase();
     if (!database)
@@ -141,7 +144,34 @@ SceneMeshArtifacts::ComponentMap SceneMeshArtifacts::Capture(const std::string &
     const auto metadata = database->GetMetaByPath(sourcePath);
     if (!metadata || !metadata->HasKey("inline_mesh_artifacts"))
         return {};
-    return nlohmann::json::parse(metadata->GetDataAs<std::string>("inline_mesh_artifacts")).get<ComponentMap>();
+    return metadata->GetDataAs<std::string>("inline_mesh_artifacts");
+}
+
+SceneMeshArtifacts::ComponentMap SceneMeshArtifacts::ParseSerialized(const std::string &serialized)
+{
+    if (serialized.empty())
+        return {};
+    return nlohmann::json::parse(serialized).get<ComponentMap>();
+}
+
+SceneMeshArtifacts::ComponentMap SceneMeshArtifacts::Capture(const std::string &sourcePath)
+{
+    return ParseSerialized(CaptureSerialized(sourcePath));
+}
+
+SceneMeshArtifacts::PreloadPlan SceneMeshArtifacts::InspectForPreload(const nlohmann::json &document)
+{
+    PreloadPlan plan;
+    std::unordered_set<std::string> seen;
+    VisitMeshes(document, [&](const auto &, const auto &data) {
+        plan.hasUnpreparedInlineGeometry |= data.contains("inlineVertices") || data.contains("inlineIndices");
+        if (const auto reference = data.find("inlineMeshArtifact"); reference != data.end()) {
+            auto key = reference->template get<std::string>();
+            if (seen.insert(key).second)
+                plan.artifactKeys.push_back(std::move(key));
+        }
+    });
+    return plan;
 }
 
 void SceneMeshArtifacts::Apply(nlohmann::json &document, const ComponentMap &components)
@@ -181,21 +211,21 @@ std::shared_ptr<InxMesh> SceneMeshArtifacts::Load(const std::string &key)
 
 std::vector<std::shared_ptr<InxMesh>> SceneMeshArtifacts::Preload(const nlohmann::json &document)
 {
+    return PreloadKeys(InspectForPreload(document).artifactKeys);
+}
+
+std::vector<std::shared_ptr<InxMesh>> SceneMeshArtifacts::PreloadKeys(const std::vector<std::string> &artifactKeys)
+{
     std::vector<std::shared_ptr<InxMesh>> owners;
-    std::unordered_set<std::string> loaded;
-    VisitMeshes(document, [&](const auto &, const auto &data) {
-        if (const auto reference = data.find("inlineMeshArtifact"); reference != data.end()) {
-            const auto key = reference->template get<std::string>();
-            if (loaded.insert(key).second)
-                owners.push_back(Load(key));
-        }
-    });
+    owners.reserve(artifactKeys.size());
+    for (const auto &key : artifactKeys)
+        owners.push_back(Load(key));
     return owners;
 }
 
-SceneMeshArtifacts::SnapshotScope::SnapshotScope() : m_previous(snapshotDocument)
+SceneMeshArtifacts::SnapshotScope::SnapshotScope(bool snapshot) : m_previous(snapshotDocument)
 {
-    snapshotDocument = true;
+    snapshotDocument = snapshot;
 }
 SceneMeshArtifacts::SnapshotScope::~SnapshotScope()
 {

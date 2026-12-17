@@ -17,6 +17,7 @@ struct VkSceneMeshVisibility
     {
         size_t firstInstance;
         uint32_t batch;
+        bool stationaryCameraMotion = false;
     };
 
     SceneMeshVisibilityPlan plan;
@@ -48,6 +49,9 @@ struct VkSceneMeshVisibility
     uint64_t renderMetaRevision = 0;
     uint64_t materialRoutingRevision = 0;
     uint64_t inputRevision = 0;
+    uint64_t topologyRevision = 0;
+    uint64_t stationaryMotionInputRevision = 0;
+    uint64_t stationaryMotionPublicationGeneration = 0;
     bool uniformDevicePoseOffsets = false;
     rhi::BufferHandle sharedPoseModelsBuffer{};
     rhi::BufferHandle sharedPoseBoundsBuffer{};
@@ -58,6 +62,8 @@ struct VkSceneMeshVisibility
     uint64_t historyRehashGeneration = 0;
     std::vector<size_t> historyTableSlots;
     std::vector<size_t> excludedDrawIndices;
+    std::vector<RenderDrawIdentity> excludedSlots;
+    std::vector<uint8_t> excludedSlotUsed;
     std::vector<size_t> nonPoseInstanceIndices;
 
     void ClearInstances(const std::vector<DrawCall> &draws)
@@ -69,6 +75,8 @@ struct VkSceneMeshVisibility
             sourceIdentities[i] = draws[i].identity;
         includedBySourceIndex.assign(draws.size(), 0u);
         excludedDrawIndices.clear();
+        excludedSlots.clear();
+        excludedSlotUsed.clear();
         nonPoseInstanceIndices.clear();
         allSourcesSynchronized = false;
         size_t cap = 256;
@@ -84,6 +92,27 @@ struct VkSceneMeshVisibility
         for (size_t i = 0; i < includedBySourceIndex.size(); ++i) {
             if (includedBySourceIndex[i] == 0u)
                 excludedDrawIndices.push_back(i);
+        }
+        excludedSlots.clear();
+        excludedSlotUsed.clear();
+        if (!excludedDrawIndices.empty() && excludedDrawIndices.size() * 2 < sourceIdentities.size()) {
+            size_t cap = 16;
+            while (cap < excludedDrawIndices.size() * 2)
+                cap <<= 1;
+            excludedSlots.resize(cap);
+            excludedSlotUsed.assign(cap, 0u);
+            const size_t mask = cap - 1;
+            for (const size_t idx : excludedDrawIndices) {
+                const auto &id = sourceIdentities[idx];
+                size_t slot = RenderDrawIdentityHash{}(id) & mask;
+                while (excludedSlotUsed[slot] != 0u) {
+                    if (excludedSlots[slot] == id)
+                        break;
+                    slot = (slot + 1) & mask;
+                }
+                excludedSlots[slot] = id;
+                excludedSlotUsed[slot] = 1u;
+            }
         }
     }
 
@@ -108,6 +137,16 @@ struct VkSceneMeshVisibility
             return index < includedBySourceIndex.size() && includedBySourceIndex[index] != 0u;
         if (index < sourceIdentities.size() && sourceIdentities[index] == identity)
             return includedBySourceIndex[index] != 0u;
+        if (!excludedSlots.empty()) {
+            const size_t mask = excludedSlots.size() - 1;
+            size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+            while (excludedSlotUsed[slot] != 0u) {
+                if (excludedSlots[slot] == identity)
+                    return false;
+                slot = (slot + 1) & mask;
+            }
+            return true;
+        }
         if (instanceSlots.empty())
             return false;
         const size_t mask = instanceSlots.size() - 1;
@@ -119,6 +158,7 @@ struct VkSceneMeshVisibility
         }
         return false;
     }
+    std::shared_ptr<SceneMeshVisibilityCapacity> capacity = std::make_shared<SceneMeshVisibilityCapacity>();
     std::array<std::unique_ptr<SceneMeshVisibilityFrame>, EngineConfig::kFrameSlotCapacity> frames;
     std::array<vk::ResourceHandle, visibility::BufferCount> imports;
     std::array<rhi::BufferHandle, visibility::BufferCount> bindings;

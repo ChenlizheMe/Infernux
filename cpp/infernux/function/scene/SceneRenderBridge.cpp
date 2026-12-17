@@ -269,6 +269,15 @@ std::shared_ptr<const RenderWorldPublication> SceneRenderBridge::AcquireLatestRu
                : std::atomic_load_explicit(&found->second->completed, std::memory_order_acquire);
 }
 
+void SceneRenderBridge::DiscardPendingRuntimeFrame(uint64_t worldId)
+{
+    const auto found = m_runtimePublications.find(worldId);
+    if (found != m_runtimePublications.end()) {
+        found->second->pending.reset();
+        found->second->pausedPending.reset();
+    }
+}
+
 void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
 {
     m_runtimePublicationsDirty = true;
@@ -303,10 +312,15 @@ void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
     }
     auto &caches = m_sceneRenderer.m_cameraCullCaches;
     for (auto it = caches.begin(); it != caches.end();) {
-        if (it->second->worldId == worldId)
+        if (!it->second.latest || it->second.latest->worldId == worldId) {
             it = caches.erase(it);
-        else
+        } else {
+            for (auto &slot : it->second.pool) {
+                if (slot && slot != it->second.latest && slot->worldId == worldId)
+                    slot.reset();
+            }
             ++it;
+        }
     }
     if (m_sceneRenderer.m_buildOwner && m_sceneRenderer.m_buildOwner->WorldId() == worldId)
         m_sceneRenderer.m_buildOwner.reset();
@@ -374,6 +388,7 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
             frame->m_pausedAuthor = world->PausedAuthor();
             frame->m_simulationEpoch = world->SimulationEpoch();
             frame->m_activeSceneId = world->ActiveSceneId();
+            frame->m_activeSceneRevision = world->ActiveSceneRevision();
             frame->m_structuralRevision = world->StructuralRevision();
             frame->m_transformRevision = world->TransformRevision();
             frame->m_contentRevision = world->ContentRevision();
@@ -411,13 +426,23 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
     };
     auto &caches = m_sceneRenderer.m_cameraCullCaches;
     for (auto it = caches.begin(); it != caches.end();) {
-        const auto owner = m_preparedRuntimeByWorld.find(it->second->worldId);
-        const bool runtimeRetains =
-            owner != m_preparedRuntimeByWorld.end() && retainedBy(owner->second->world, it->first, *it->second);
-        if (!retainedBy(authoringFrame ? authoringFrame : m_preparedEditor, it->first, *it->second) && !runtimeRetains)
+        if (!it->second.latest) {
             it = caches.erase(it);
-        else
+            continue;
+        }
+        const auto &latest = *it->second.latest;
+        const auto owner = m_preparedRuntimeByWorld.find(latest.worldId);
+        const bool runtimeRetains =
+            owner != m_preparedRuntimeByWorld.end() && retainedBy(owner->second->world, it->first, latest);
+        if (!retainedBy(authoringFrame ? authoringFrame : m_preparedEditor, it->first, latest) && !runtimeRetains) {
+            it = caches.erase(it);
+        } else {
+            for (auto &slot : it->second.pool) {
+                if (slot && slot != it->second.latest && slot.use_count() == 1)
+                    slot->worldOwner.reset();
+            }
             ++it;
+        }
     }
     m_sceneRenderer.m_buildOwner.reset();
     const auto selected = m_preparedEditor;

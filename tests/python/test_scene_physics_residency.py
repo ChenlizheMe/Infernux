@@ -38,6 +38,43 @@ def _queue_change(owner, operation, x):
             owner.transform.position = Vector3(x + 4, 0, 0)
 
 
+def test_first_gpu_body_after_empty_fixed_steps(scene, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        manager = SceneManager.instance()
+        dt = manager.get_fixed_time_step()
+        _physics_play.frames(8, dt)
+        boundary = manager.published_fixed_step_index
+        assert boundary >= 8
+        obj = runtime.create_game_object("Late GPU body")
+        obj.add_component("SphereCollider")
+        body = obj.add_component("Rigidbody")
+        body.use_gravity = False
+        body.drag = 0.0
+        body.velocity = Vector3(2, 0, 0)
+        _physics_play.frames(1, dt)
+        assert manager.published_fixed_step_index == boundary + 1
+        assert body.position.x == pytest.approx(2 * dt, abs=1e-5)
+
+
+def test_gpu_support_spanning_two_broadphase_tiles(scene, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    scene.create_game_object("Ground").add_component("BoxCollider").size = Vector3(20, 1, 20)
+    for index in range(64):
+        obj = scene.create_game_object(f"Box{index}")
+        obj.transform.position = Vector3((index % 8 - 3.5) * 2, 1, (index // 8 - 3.5) * 2)
+        obj.add_component("BoxCollider")
+        obj.add_component("Rigidbody")
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        _physics_play.frames(8, SceneManager.instance().get_fixed_time_step())
+        for index in range(64):
+            body = runtime.find(f"Box{index}").get_component("Rigidbody")
+            assert body.position.y == pytest.approx(1.0, abs=0.005)
+
+
 def test_live_gpu_scene_finalize_failure_restores_graph_and_resident_motion(scene, _physics_play, monkeypatch):
     scene._set_authoring_physics_backend(PhysicsBackend.GPU)
     box = scene.create_game_object("OldGpuBox")

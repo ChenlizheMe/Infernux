@@ -218,6 +218,7 @@ class NuitkaBuilder(NuitkaRuntimePackMixin):
             "engine/game_builder.py",
             "engine/player_package_audit.py",
             "engine/prebuilt_runtime.py",
+            "lib/InxPhyGpu.bin",
         }
     )
     # Source-less Runtime.inxrt carries the GPU compiler, but not build-time
@@ -312,7 +313,6 @@ class NuitkaBuilder(NuitkaRuntimePackMixin):
     _PLAYER_RUNTIME_UI_MODULES = frozenset({
         "infernux.engine.ui",
         "infernux.engine.ui.engine_status",
-        "infernux.engine.ui.runtime_canvas_snapshot",
         "infernux.engine.ui.theme",
         "infernux.engine.ui.viewport_utils",
     })

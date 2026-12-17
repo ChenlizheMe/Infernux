@@ -6,7 +6,7 @@
 #include "gui/InxGUI.h"
 #include "gui/InxScreenUIRenderer.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiRenderTexture.h"
 #include <algorithm>
 #include <core/types/ShaderTypes.h>
@@ -17,6 +17,7 @@
 #include <function/scene/Scene.h>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
+#include <iterator>
 #include <platform/window/InxView.h>
 #include <stdexcept>
 #include <unordered_set>
@@ -199,7 +200,7 @@ bool InxRenderer::CaptureRuntimeViewPlans(RenderWorldPublication &publication, c
         // The capture constructor selects the retained view's actual World
         // and assigns both scene and gizmo scene before invoking its delegate.
         ScriptableRenderContext context(m_vkCore.get(), graph, m_viewRequestSerial, {}, frame, view, true);
-        if (!graph || !graph->HasExecutedCurrentGraph())
+        if (!graph)
             context.SetInitialFullscreenPreparation(
                 [this, worldId = view.worldId, cameraId = view.cameraId](const auto &description) {
                     return PrepareInitialFullscreenShaders(worldId, cameraId, description);
@@ -288,10 +289,12 @@ bool InxRenderer::IsStepScreenComplete(RuntimeWorld &world)
     if (!publication->HasScreenViews())
         return true; // This exact completed Step has no participating screen view.
     auto &sample = m_stepScreenSamples[world.id];
-    const auto matches = [&world](const auto &value) {
+    const bool sceneStartup = world.simulation.scenePresentation == RuntimeWorld::ScenePresentation::AwaitPixels;
+    const auto matches = [&world, &publication, sceneStartup](const auto &value) {
         return value && value->source && !value->source->IsPausedAuthorPresentation() && value->worldId == world.id &&
                value->simulationEpoch == world.simulation.simulationEpoch &&
-               value->completedWorldFrame == world.simulation.frameTime.frameCount;
+               value->completedWorldFrame == world.simulation.frameTime.frameCount &&
+               (!sceneStartup || value->source == publication->world);
     };
     if (sample && !matches(sample))
         sample.reset();
@@ -574,7 +577,9 @@ void InxRenderer::SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewD
 
 bool InxRenderer::HasAcceptedGameFrame(const RuntimeWorld &world) const
 {
-    if (!m_gameCameraEnabled || !m_gameScreenOutputs || world.simulation.isPaused)
+    // The editor's Game panel subscribes independently of the Player's
+    // built-in screen. In both cases the actual output owns the render turn.
+    if (!m_gameScreenOutputs || world.simulation.isPaused)
         return true;
     const auto output = m_gameScreenOutputs->Find(world.id);
     if (!output || !output->HasPresentationConsumer() || !output->error.empty())
@@ -640,25 +645,23 @@ InxRenderer::CollectRequestedViews(bool sceneActive, bool gameActive,
     std::vector<SceneRenderGraph *> retainedScreenViews;
     if (sceneActive && !add(m_sceneRenderGraph.get(), true) && m_sceneRenderGraph && m_consumedSceneFrame.submitted)
         retainedScreenViews.push_back(m_sceneRenderGraph.get());
-    if (sceneActive || gameActive) {
-        for (const auto *camera : m_cachedGameCameras) {
-            const auto view = m_gameRenderGraphs.find(camera->cameraId);
-            if (view == m_gameRenderGraphs.end())
-                continue;
-            auto *graph = view->second.get();
-            if (gameActive && add(graph, false))
-                continue;
-            if (camera->renderToTexture || !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(camera->worldId) ||
-                (!graph->HasCachedDrawCalls() && !graph->HasCachedShadowDrawCalls()))
-                continue;
-            const auto publication = m_gamePublications.find(camera->worldId);
-            if ((publication != m_gamePublications.end() && !publication->second->Participates(camera->cameraId)) ||
-                std::find(skippedAuthorGameCameras.begin(), skippedAuthorGameCameras.end(), camera->cameraId) !=
-                    skippedAuthorGameCameras.end())
-                continue;
-            // A leased output or unchanged source can leave the live screen out of this submission.
-            retainedScreenViews.push_back(graph);
-        }
+    for (const auto *camera : m_cachedGameCameras) {
+        const auto view = m_gameRenderGraphs.find(camera->cameraId);
+        if (view == m_gameRenderGraphs.end())
+            continue;
+        auto *graph = view->second.get();
+        if (gameActive && add(graph, false))
+            continue;
+        if (camera->renderToTexture || !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(camera->worldId) ||
+            (!graph->HasCachedDrawCalls() && !graph->HasCachedShadowDrawCalls()))
+            continue;
+        const auto publication = m_gamePublications.find(camera->worldId);
+        if ((publication != m_gamePublications.end() && !publication->second->Participates(camera->cameraId)) ||
+            std::find(skippedAuthorGameCameras.begin(), skippedAuthorGameCameras.end(), camera->cameraId) !=
+                skippedAuthorGameCameras.end())
+            continue;
+        // A desktop-only opportunity between Game samples still owns this screen's geometry bindings.
+        retainedScreenViews.push_back(graph);
     }
     add(m_sceneCameraPreviewGraph.get(), false);
     return retainedScreenViews;
@@ -836,6 +839,14 @@ const std::vector<const RenderViewData *> &InxRenderer::FindGameCamerasCached()
         }
     }
     std::vector<uint64_t> removed;
+    if (!runtimeManaged) {
+        auto waiting = m_initialFullscreenShaderLoads.find(SceneManager::Instance().AuthoringWorld().id);
+        if (waiting != m_initialFullscreenShaderLoads.end()) {
+            auto &cameras = waiting->second;
+            for (auto it = cameras.begin(); it != cameras.end();)
+                it = retained.count(it->first) ? std::next(it) : cameras.erase(it);
+        }
+    }
     for (const auto &[camera, graph] : m_gameRenderGraphs)
         if (!retained.count(camera))
             removed.push_back(camera);
@@ -855,3 +866,4 @@ const RenderViewData *InxRenderer::FindGameCameraCached()
 }
 
 } // namespace infernux
+

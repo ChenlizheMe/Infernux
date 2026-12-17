@@ -1,5 +1,6 @@
 #include "ConcreteImporters.h"
 #include "PluginPageTextureMetadata.h"
+#include "SceneDocumentArtifact.h"
 #include <function/resources/InxMesh/InxMesh.h>
 
 #include <core/log/InxLog.h>
@@ -15,7 +16,10 @@
 #include <function/resources/InxTexture/TextureDecoder.h>
 #include <function/resources/RenderTexture/RenderTextureArtifact.h>
 #include <function/scene/SerializedResourceReferences.h>
+#include <function/scene/SceneAuthoringIdentity.h>
 #include <platform/filesystem/AssetDocument.h>
+#include <platform/filesystem/AtomicFile.h>
+#include <platform/filesystem/FileFingerprint.h>
 #include <platform/filesystem/InxPath.h>
 
 #include <algorithm>
@@ -316,19 +320,58 @@ std::string ModelNodeTopologyKey(const InxMesh &mesh, size_t nodeIndex)
 
 ImportArtifact SceneImporter::Import(const ImportRequest &request) const
 {
-    const auto document = ReadAssetDocument(request.sourcePath);
+    // Reuse a supplied source, or capture once for both parsing and the
+    // existing atomic-file fingerprint consumed by scene reads.
+    std::string ownedBytes;
+    uint64_t sourceFingerprint;
+    if (!request.source) {
+        auto snapshot = ReadTextFileSnapshot(request.sourcePath);
+        sourceFingerprint = snapshot.state.contentHash;
+        ownedBytes = std::move(snapshot.content);
+    } else {
+        sourceFingerprint = detail::FileFingerprint::Of(request.source->Bytes());
+    }
+    const auto bytes = request.source ? request.source->Bytes() : std::string_view(ownedBytes);
+    auto document = ParseAssetDocument(request.sourcePath, bytes);
     ImportArtifact artifact(request.metadata);
-    SceneMeshArtifacts::Cook(document, artifact);
+    SceneMeshArtifacts::CookAndApply(document, artifact);
+    // Keep GUIDs in the disk projection. Each additive load owns its runtime identities.
+    artifact.runtimeCpuArtifacts.push_back({ImportArtifact::RuntimeArtifactKind::SceneDocument,
+                                            ResourceType::DefaultText,
+                                            scene_document_artifact::Encode(document, sourceFingerprint), {}});
+    SceneAuthoringIdentity identities;
+    document = document.value("identity_format", nlohmann::json{}) == "runtime-v1"
+                   ? DecodeSceneRuntimeArtifactForRuntime(std::move(document), identities)
+                   : DecodeSceneAuthoringDocumentForRuntime(std::move(document), identities);
+    std::string physicsBackend = "cpu";
+    if (const auto backend = document.find("physics_backend"); backend != document.end()) {
+        if (!backend->is_string())
+            throw std::invalid_argument("Scene physics_backend must be 'cpu' or 'gpu'");
+        physicsBackend = backend->get<std::string>();
+        if (physicsBackend != "cpu" && physicsBackend != "gpu")
+            throw std::invalid_argument("Scene physics_backend must be 'cpu' or 'gpu'");
+    }
+    artifact.metadata.AddMetadata("scene_physics_backend", physicsBackend);
+    const auto references = CollectDirectSceneResourceReferences(document);
+    artifact.metadata.AddMetadata("scene_resource_references", SerializeSceneResourceReferenceIndex(
+        references, sourceFingerprint));
+    std::unordered_set<std::string> dependencies;
+    for (const auto &reference : references)
+        if (!reference.guid.empty())
+            dependencies.insert(reference.guid);
+    artifact.dependencies.assign(dependencies.begin(), dependencies.end());
+    std::sort(artifact.dependencies.begin(), artifact.dependencies.end());
+    artifact.dependenciesAuthoritative = true;
     return artifact;
 }
 
 ImportArtifact PrefabImporter::Import(const ImportRequest &request) const
 {
-    const auto document = ReadAssetDocument(request.sourcePath);
+    auto document = ReadAssetDocument(request.sourcePath);
     if (!document.is_object() || !document.contains("root_object") || !document["root_object"].is_object())
         throw std::runtime_error("Prefab source requires a root_object: " + request.sourcePath);
     ImportArtifact artifact(request.metadata);
-    SceneMeshArtifacts::Cook(document, artifact);
+    SceneMeshArtifacts::CookAndApply(document, artifact);
     artifact.dependenciesAuthoritative = true;
     const auto variant = document.find("variant");
     if (variant != document.end()) {

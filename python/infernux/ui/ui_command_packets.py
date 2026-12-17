@@ -39,15 +39,123 @@ class UIFrameViewCache:
         self._worlds.pop(world, None)
 
 
+def _element_layout_key(element, args):
+    canvas, _ui_list, logical_width, logical_height, scale_x, scale_y, text_scale = args[:7]
+    element_object = getattr(element, "game_object", None)
+    if element_object is not None and not element_object.active_in_hierarchy:
+        return False
+    if not getattr(element, "enabled", True):
+        return False
+    element._resolved_rect_geometry(logical_width, logical_height)
+    return (
+        element.__dict__.get("_screen_rect_geometry_key"),
+        element.get_effective_clip_rect(logical_width, logical_height),
+        bool(getattr(canvas, "pixel_perfect", False)),
+        logical_width,
+        logical_height,
+        scale_x,
+        scale_y,
+        text_scale,
+    )
+
+
+def _build_fast_rect_chain(element):
+    """Return (native RectLayouts, UIFrames, UI elements) along element..Canvas if flow-free, else None."""
+    from .enums import UILayoutDirection
+    from .inx_ui_screen_component import InxUIScreenComponent
+    from .ui_frame import UIFrame
+
+    if (
+        getattr(element.get_rect, "__func__", None) is not InxUIScreenComponent.get_rect
+        or getattr(element._resolved_rect_geometry, "__func__", None) is not InxUIScreenComponent._resolved_rect_geometry
+        or getattr(element.get_effective_clip_rect, "__func__", None) is not InxUIScreenComponent.get_effective_clip_rect
+    ):
+        return None
+    layout = element.__dict__.get("_native_rect_layout")
+    if layout is None:
+        return None
+    chain = [layout]
+    frames = []
+    ui_chain = [element]
+    cur = element
+    while cur is not None:
+        parent, bridges = cur._screen_parent_path()
+        for bridge in bridges:
+            tr = bridge.transform
+            if not tr._has_rect_layout:
+                return None
+            chain.append(tr._rect_layout)
+        if parent is None:
+            break
+        owner = parent._try_get_game_object()
+        if owner is None:
+            return None
+        for comp in owner.get_py_components():
+            if isinstance(comp, UIFrame):
+                if (
+                    type(comp) is not UIFrame
+                    or (comp.enabled and comp.layout_direction != UILayoutDirection.None_)
+                ):
+                    return None
+                frames.append(comp)
+                continue
+            if callable(getattr(comp, "_layout_rect_for_child", None)):
+                return None
+        parent_layout = parent.__dict__.get("_native_rect_layout")
+        if parent_layout is None:
+            return None
+        chain.append(parent_layout)
+        ui_chain.append(parent)
+        cur = parent
+    return tuple(chain), tuple(frames), tuple(ui_chain)
+
+
+def _fast_rect_stamp(chain_info):
+    from .enums import UILayoutSizing
+
+    chain, frames, ui_chain = chain_info
+    Hug = UILayoutSizing.Hug
+    layout_revs = tuple(l.revision for l in chain)
+    ancestor_poses = (
+        tuple((float(l.anchored_position.x), float(l.anchored_position.y)) for l in chain[1:])
+        if len(chain) > 1
+        else ()
+    )
+    clip_flags = tuple(bool(f.clip_content and f.enabled) for f in frames)
+    sizing = tuple(
+        (
+            float(c.min_width),
+            float(c.max_width),
+            float(c.min_height),
+            float(c.max_height),
+            c.width_sizing,
+            c.height_sizing,
+            c._layout_desired_size() if (c.width_sizing == Hug or c.height_sizing == Hug) else None,
+        )
+        for c in ui_chain
+    )
+    return layout_revs, ancestor_poses, clip_flags, sizing
+
+
 class _CommandGroup:
-    def __init__(self, elements, texture_cache, topology_revision):
+    def __init__(self, elements, texture_cache, topology_revision=0):
         self.elements = tuple(elements)
         self.topology_revision = topology_revision
         self.indices = {element: index for index, element in enumerate(self.elements)}
         self.geometry = [None] * len(self.elements)
+        self.layout_keys = [None] * len(self.elements)
         self.custom = {index for index, element in enumerate(self.elements)
                        if not _can_retain_runtime_commands(element)}
+        self.auto_height_methods = tuple(
+            (index, fn)
+            for index, element in enumerate(self.elements)
+            if index not in self.custom and callable(fn := getattr(element, "is_auto_height", None))
+        )
+        self.fast_rect_chains = [None] * len(self.elements)
+        self.fast_rect_revs = [None] * len(self.elements)
+        self.last_args_stamp = None
         self.dirty = set(range(len(self.elements)))
+        self.incomplete_glyphs = set()
         self.opacities = [1.0] * len(self.elements)
         self.hidden = set()
         self.opacity_dirty = self.dirty - self.custom
@@ -85,14 +193,17 @@ class _CommandGroup:
                     self.dirty.add(index)
         self.opacity_dirty.clear()
 
-    def capture(self, index, renderer, draw, args):
+    def capture(self, index, renderer, draw, args, *, track_layout_key=False):
         # Consume this edit before drawing: edits made by the draw itself must
         # still reach the next publication, not be erased on its return.
         self.dirty.discard(index)
+        self.incomplete_glyphs.discard(index)
         if index in self.hidden:
             # Native playback emits no commands for this opacity. Leave the
             # latest geometry to be captured when the element becomes visible.
             self.geometry[index] = None
+            self.layout_keys[index] = None
+            self.fast_rect_revs[index] = None
             self.textures.pop(index, None)
             return
         renderer.begin_command_packet()
@@ -100,9 +211,28 @@ class _CommandGroup:
         try:
             if index in self.custom:
                 draw(self.elements[index], renderer, *args)
+                self.layout_keys[index] = None
+                self.fast_rect_revs[index] = None
             else:
-                draw(self.elements[index], renderer, *args, retained_packet=True)
+                elem = self.elements[index]
+                draw(elem, renderer, *args, retained_packet=True)
+                if track_layout_key:
+                    self.layout_keys[index] = _element_layout_key(elem, args)
+                    chain = self.fast_rect_chains[index]
+                    if chain is None:
+                        chain = _build_fast_rect_chain(elem)
+                        self.fast_rect_chains[index] = chain or False
+                    self.fast_rect_revs[index] = _fast_rect_stamp(chain) if chain else None
+                else:
+                    self.layout_keys[index] = None
+                    self.fast_rect_revs[index] = None
+            incomplete = bool(getattr(renderer, "_packet_glyphs_incomplete", False))
             self.geometry[index] = renderer.end_command_packet()
+            if incomplete:
+                self.incomplete_glyphs.add(index)
+                self.dirty.add(index)
+                self.layout_keys[index] = None
+                self.fast_rect_revs[index] = None
         except BaseException:
             renderer.abort_command_packet()
             raise
@@ -112,6 +242,52 @@ class _CommandGroup:
                 self.textures[index] = bindings
             else:
                 self.textures.pop(index, None)
+
+    def _fast_rect_chain_unchanged(self, index, none_dir):
+        chain_info = self.fast_rect_chains[index]
+        revs = self.fast_rect_revs[index]
+        if not chain_info or revs is None:
+            return False
+        _, frames, _ = chain_info
+        for f in frames:
+            if f.enabled and f.layout_direction != none_dir:
+                self.fast_rect_chains[index] = False
+                self.fast_rect_revs[index] = None
+                return False
+        return _fast_rect_stamp(chain_info) == revs
+
+    def check_layout_reflow(self, packets, renderer, scale, args, freeze_custom):
+        self.update_opacities()
+        canvas = args[0]
+        args_stamp = (
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            args[6],
+            scale,
+            bool(getattr(canvas, "pixel_perfect", False)),
+        )
+        same_args = args_stamp == self.last_args_stamp
+        self.last_args_stamp = args_stamp
+        from .enums import UILayoutDirection
+        NoneDir = UILayoutDirection.None_
+        for auto_index, is_auto_height in self.auto_height_methods:
+            if auto_index in self.hidden:
+                continue
+            if same_args and auto_index not in self.dirty and self._fast_rect_chain_unchanged(auto_index, NoneDir):
+                continue
+            if is_auto_height():
+                packets.measure(self.elements[auto_index], renderer, scale)
+        if not freeze_custom and self.custom:
+            self.dirty.update(self.custom)
+        for index, elem in enumerate(self.elements):
+            if index in self.custom or index in self.dirty or index in self.hidden:
+                continue
+            if same_args and self._fast_rect_chain_unchanged(index, NoneDir):
+                continue
+            if self.layout_keys[index] != _element_layout_key(elem, args):
+                self.dirty.add(index)
 
 
 class _ScopedCommandDependencies:
@@ -155,7 +331,7 @@ class _ScopedCommandDependencies:
             if members != self._members:
                 self._members = members
                 current = {}
-                for canvas, _elements, _topology in members:
+                for canvas in canvases:
                     identity = id(canvas)
                     dependencies = self._canvases.get(identity)
                     if dependencies is None:
@@ -163,10 +339,12 @@ class _ScopedCommandDependencies:
                     current[identity] = dependencies
                 self._canvases = current
                 self.scopes = {None, *current}
+            # Canvas activation edits invalidate their own branch. Only topology
+            # changes require rebuilding every Transform dependency in that Canvas.
             self._entries = tuple(
                 (id(canvas), (canvas,), self._canvases[id(canvas)],
-                 (scene_canvas_cache_key(canvas.game_object.scene), elements, topology))
-                for canvas, elements, topology in members
+                 (scene_canvas_cache_key(canvas.game_object.scene), canvas._cached_elements_revision))
+                for canvas in canvases
             )
             self._world_key = key[0], world_elements
         snapshots = []
@@ -199,6 +377,10 @@ class UICommandPackets:
         self._texture_engine = None
         self._capture_pending = False
         self._retained_scopes = None
+
+    @property
+    def has_pending_glyphs(self) -> bool:
+        return any(bool(group.incomplete_glyphs) for group in self.groups.values())
 
     def begin_capture(self):
         """Advance a retained view to a new source; retries keep its sealed draws."""
@@ -288,20 +470,24 @@ class UICommandPackets:
                             current = polled[guid] = self.texture_cache.binding_state(guid)
                         if (current[1] and not self.freeze_custom) or current != previous:
                             group.dirty.add(index)
+            track_layout_key = scope is not None and len(args) >= 7
             for index in sorted(group.dirty | group.custom):
                 self.measure(group.elements[index], renderer, scale)
             layout_revision = (_get_canvas_layout_revision(layout_canvas) if layout_canvas is not None
                                else _get_layout_revision())
             if group.layout_revision != layout_revision:
                 if not self.freeze_custom or self._capture_pending:
-                    group.dirty.update(index for index in range(len(group.elements))
-                                       if not self.freeze_custom or index not in group.custom)
+                    if track_layout_key:
+                        group.check_layout_reflow(self, renderer, scale, args, self.freeze_custom)
+                    else:
+                        group.dirty.update(index for index in range(len(group.elements))
+                                           if not self.freeze_custom or index not in group.custom)
                 group.layout_revision = layout_revision
 
             if not group.custom:
                 group.update_opacities()
                 for index in sorted(group.dirty):
-                    group.capture(index, renderer, draw, args)
+                    group.capture(index, renderer, draw, args, track_layout_key=track_layout_key)
                 if group.hidden:
                     if len(group.hidden) == len(group.geometry):
                         return
@@ -325,7 +511,7 @@ class UICommandPackets:
                     # Native object/transform bindings require a command
                     # packet even for authored draws. Record and enqueue it
                     # here every submission; do not retain it as a clean draw.
-                    group.capture(index, renderer, draw, args)
+                    group.capture(index, renderer, draw, args, track_layout_key=track_layout_key)
                     self._queue_packet(group, index)
                     # A custom draw may change any text's intrinsic size.
                     # Publish those sizes before the next sibling consumes
@@ -340,13 +526,16 @@ class UICommandPackets:
                         if not self.freeze_custom or self._capture_pending:
                             # New-source reflow updates builtins. A custom draw
                             # already run for this source must remain sealed.
-                            group.dirty.update(index for index in range(len(group.elements))
-                                               if not self.freeze_custom or index not in group.custom)
+                            if track_layout_key:
+                                group.check_layout_reflow(self, renderer, scale, args, self.freeze_custom)
+                            else:
+                                group.dirty.update(index for index in range(len(group.elements))
+                                                   if not self.freeze_custom or index not in group.custom)
                         group.layout_revision = layout_revision
                 else:
                     group.update_opacities()
                     if index in group.dirty:
-                        group.capture(index, renderer, draw, args)
+                        group.capture(index, renderer, draw, args, track_layout_key=track_layout_key)
                     self._queue_packet(group, index)
         except BaseException:
             # Discard an incomplete publication; do not keep stale packets as

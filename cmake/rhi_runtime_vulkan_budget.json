@@ -1,4 +1,5 @@
 {
+  "vk/runtime/EngineVulkanBackend.cpp": {"headers": 3, "symbols": 9},
   "vk/runtime/InxVkCoreModular.cpp": {"headers": 5, "calls": 13, "symbols": 239},
   "vk/runtime/InxVkCoreModular.h": {"headers": 6, "symbols": 246},
   "vk/runtime/MaterialDescriptor.cpp": {"calls": 2, "symbols": 111},
@@ -29,6 +30,10 @@
   "vk/runtime/VkTextureCache.h": {"headers": 1, "symbols": 12},
   "vk/runtime/VulkanFrameSubmission.cpp": {"headers": 2, "symbols": 4},
   "vk/runtime/VulkanFrameSubmission.h": {"headers": 2, "symbols": 3},
+  "vk/runtime/VulkanGraphicsQueue.cpp": {"headers": 4, "calls": 13, "symbols": 41},
+  "vk/runtime/VulkanGraphicsQueue.h": {"headers": 1, "symbols": 5},
+  "vk/runtime/VulkanPresentation.cpp": {"calls": 15, "symbols": 78},
+  "vk/runtime/VulkanPresentation.h": {"symbols": 5},
   "vk/runtime/gui/GPUMaterialPreview.cpp": {"headers": 9, "calls": 17, "symbols": 120},
   "vk/runtime/gui/GPUMaterialPreview.h": {"headers": 3, "symbols": 46},
   "vk/runtime/gui/GPUMeshPreview.cpp": {"headers": 7, "calls": 36, "symbols": 237},

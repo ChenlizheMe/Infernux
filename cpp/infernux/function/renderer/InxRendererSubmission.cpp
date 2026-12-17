@@ -9,7 +9,7 @@
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuCollisionScene.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeKernel.h"
 
 #include <algorithm>
@@ -200,6 +200,7 @@ void InxRenderer::ConfigureFrameSubmission()
             uint32_t finalView = 0;
             uint32_t preserveWork = 0;
             std::vector<uint32_t> earlierCameras;
+            std::vector<std::shared_ptr<const std::vector<std::string>>> cameraShaderGuids;
             std::shared_ptr<GameScreenStatisticsCapture> statistics;
         };
         std::vector<uint32_t> viewFinals(m_scheduledViews.size());
@@ -244,9 +245,13 @@ void InxRenderer::ConfigureFrameSubmission()
                             viewFinals[index], stack ? stack->statistics : nullptr))
                 return false;
             if (stack && viewFinals[index]) {
+                if (const auto &plan = view.graph->GetAppliedPlan();
+                    plan && plan->graph && plan->graph->fullscreenShaderGuids)
+                    stack->cameraShaderGuids.push_back(plan->graph->fullscreenShaderGuids);
                 if (completesScreen)
                     GameScreens().PublishOnCompletion(submission, camera.worldId, m_gameSources.at(camera.worldId),
-                                                      viewFinals[index], stack->statistics);
+                                                      viewFinals[index], stack->statistics,
+                                                      std::move(stack->cameraShaderGuids));
                 else
                     stack->earlierCameras.push_back(viewFinals[index]);
             }
@@ -260,3 +265,4 @@ void InxRenderer::ConfigureFrameSubmission()
 }
 
 } // namespace infernux
+

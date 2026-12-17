@@ -7,6 +7,7 @@ from infernux.components.builtin import MeshRenderer
 from infernux.lib import AssetRegistry
 from infernux.core.assets import AssetManager
 from infernux.core.asset_types import read_mesh_import_settings
+from tests.python.test_play_enter_recovery import authoring_project, playing_clone
 
 
 def _enable_mesh_read_write(database, source):
@@ -198,25 +199,14 @@ def test_public_mesh_range_validation_is_atomic(engine):
         np.testing.assert_array_equal(mesh.vertex_buffer[name], values)
 
 
-def test_runtime_mesh_survives_play_mode_scene_rebuild(engine, scene):
-    from infernux.engine.play_mode import PlayModeManager
-
+def test_runtime_mesh_survives_play_and_stop(authoring_project):
+    scene = authoring_project.scene
     positions, indices, _, _ = _quad()
     mesh = inx.Mesh.from_data(positions, indices, name="Play Runtime Quad")
     owner = scene.create_game_object("Play Runtime Mesh")
     owner.add_component("MeshRenderer").set_mesh_asset_guid(mesh.guid)
-    snapshot = scene._capture_play_mode_snapshot()
-
-    previous_manager = PlayModeManager.instance()
-    manager = PlayModeManager()
-    manager.set_asset_database(AssetRegistry.instance().get_asset_database())
-    try:
-        assert manager._rebuild_active_scene(snapshot, for_play=True)
-        runtime_owner = scene.find("Play Runtime Mesh")
+    with playing_clone(authoring_project) as runtime_scene:
+        runtime_owner = runtime_scene.find("Play Runtime Mesh")
         assert runtime_owner.get_component("MeshRenderer").get_mesh_asset() is mesh
-
-        assert manager._rebuild_active_scene(snapshot, for_play=False)
-        restored_owner = scene.find("Play Runtime Mesh")
-        assert restored_owner.get_component("MeshRenderer").get_mesh_asset() is mesh
-    finally:
-        PlayModeManager._instance = previous_manager
+    assert scene.find("Play Runtime Mesh") is owner
+    assert owner.get_component("MeshRenderer").get_mesh_asset() is mesh

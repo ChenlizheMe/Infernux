@@ -72,6 +72,7 @@ struct ImportArtifact
     {
         Primary,
         SkinnedMesh,
+        SceneDocument,
     };
 
     struct RuntimeCpuArtifact

@@ -5,6 +5,9 @@ from infernux.engine.interaction import (
     ContextRestoreStatus,
     EditorActionJournal,
     EditorContextSnapshot,
+    DocumentKey,
+    DocumentKind,
+    DocumentLocator,
     FocusSnapshot,
     SelectionSnapshot,
     SelectionTarget,
@@ -289,12 +292,16 @@ def test_user_action_groups_multiple_commands_into_one_global_step():
 
 def test_context_only_user_action_is_one_replayable_history_entry():
     manager = UndoManager()
+    # Scene selections carry the same stable owner as a real editor snapshot.
+    # Owner-less snapshots cannot retain scene selection as global history.
+    scene = DocumentLocator("selection-scene", DocumentKey.session(DocumentKind.SCENE, "selection-scene"))
     before = EditorContextSnapshot(
         FocusSnapshot(active_panel_id="scene_view"),
         SelectionSnapshot.create(
             (SelectionTarget.scene_object(7),),
             owner_id="scene_view",
         ),
+        scene=scene,
     )
     after = EditorContextSnapshot(
         FocusSnapshot(active_panel_id="project"),
@@ -302,6 +309,7 @@ def test_context_only_user_action_is_one_replayable_history_entry():
             (SelectionTarget.asset("Assets/Test.mat"),),
             owner_id="project",
         ),
+        scene=scene,
     )
     current = {"context": before}
 

@@ -690,33 +690,6 @@ class CrossSceneHierarchyMoveCommand(UndoCommand):
         self._move_to_destination()
 
 
-class AdditiveSceneResidencyCommand(UndoCommand):
-    """Undo/redo one additive Scene residency change through its owner-safe queue."""
-
-    marks_dirty = False
-    separates_history = True
-    preserves_explicit_context = True
-
-    def __init__(self, scene_files, asset_guid: str, description: str) -> None:
-        super().__init__(description)
-        self._scene_files = scene_files
-        self._asset_guid = str(asset_guid or "").strip().casefold()
-        if not self._asset_guid:
-            raise ValueError("additive Scene history requires an asset GUID")
-
-    def execute(self) -> None:
-        if not self._scene_files.open_scene_additive_guid(
-            self._asset_guid,
-            record_history=False,
-        ):
-            raise RuntimeError("additive Scene could not be restored")
-
-    def undo(self) -> None:
-        if not self._scene_files.request_unload_scene_guid(self._asset_guid):
-            raise RuntimeError("additive Scene could not be unloaded")
-
-
-
 class GlobalSelectionCommand(UndoCommand):
     """Record a typed selection transition without replay side effects."""
 

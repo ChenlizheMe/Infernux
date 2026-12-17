@@ -9,10 +9,11 @@
 #include "function/scene/SceneManager.h"
 #include "function/scene/SceneRenderBridge.h"
 #include "gui/InxGUI.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiRenderTexture.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <core/log/InxLog.h>
 #include <map>
 #include <optional>
@@ -618,7 +619,8 @@ class GameScreenOutputs final
 
     void PublishOnCompletion(rhi::FrameSubmissionHost &submission, uint64_t worldId,
                              const std::shared_ptr<const RenderWorldFrame> &source, uint32_t completionWork,
-                             const std::shared_ptr<GameScreenStatisticsCapture> &statistics)
+                             const std::shared_ptr<GameScreenStatisticsCapture> &statistics,
+                             std::vector<std::shared_ptr<const std::vector<std::string>>> cameraShaderGuids)
     {
         const auto output = Find(worldId);
         const auto admission = output ? output->admission : nullptr;
@@ -628,6 +630,7 @@ class GameScreenOutputs final
             throw std::logic_error("Screen work source changed after admission");
         output->pending.reserve(output->pending.size() + 1);
         auto sample = std::make_shared<GameScreenSample>();
+        sample->cameraShaderGuids = std::move(cameraShaderGuids);
         sample->worldId = worldId;
         sample->generation = admission->generation;
         sample->sequence = output->nextSequence++;
@@ -649,6 +652,8 @@ class GameScreenOutputs final
         submission.OnWorkAccepted(completionWork, [this, output, sample, source, admission, workOwner,
                                                    statistics](rhi::SubmissionTicket ticket) {
             sample->completion = ticket;
+            sample->acceptedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
             m_core.WatchWorkCompletion(ticket, sample->receipt);
             sample->retirementEpoch = m_core.GetLastSubmittedCompletionEpoch();
             if (!output->retired) {
@@ -826,3 +831,4 @@ class GameScreenOutputs final
     std::vector<std::weak_ptr<const rhi::TextureResource>> m_images;
 };
 } // namespace infernux
+

@@ -17,8 +17,8 @@
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
 #include <SDL3/SDL.h>
 #endif
+#include <function/renderer/rhi/RhiBackend.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
-#include <function/renderer/vk/VulkanBackendContext.h>
 #include <function/resources/AssetImporter/PluginPageTextureMetadata.h>
 #include <function/resources/InxTexture/TextureDecoder.h>
 // Explicit includes for types now only forward-declared in InxRenderer.h
@@ -47,7 +47,6 @@
 #include <function/renderer/gui/InxResourcePreviewer.h>
 #include <function/renderer/gui/InxScreenUIRenderer.h>
 #include <function/renderer/gui/MeshPreviewPreparation.h>
-#include <function/renderer/vk/VkResourceManager.h>
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetFormatRegistry.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -71,8 +70,10 @@
 #include <function/scene/ComponentFactory.h>
 #include <function/scene/MeshRenderer.h>
 #include <function/scene/PrimitiveMeshes.h>
+#include <function/scene/SceneDocumentReadCache.h>
 #include <function/scene/SceneRenderBridge.h>
 #include <function/scene/physics/PhysicsWorld.h>
+#include <function/scene/physics/inxphygpu/InxPhyGpuProgramSources.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <imgui.h>
@@ -312,6 +313,18 @@ void Infernux::AcquireRuntimeServices()
 void Infernux::StartRuntimeServices()
 {
     INXLOG_SET_LEVEL(m_logLevel);
+#ifdef INX_PLATFORM_WINDOWS
+    // Keep interactive frame pacing on hybrid CPUs (P+E cores) when external tools
+    // or unfocused desktop windows would otherwise apply EcoQoS / timer coalescing.
+    PROCESS_POWER_THROTTLING_STATE throttling{};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    throttling.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+    throttling.StateMask = 0;
+    (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling));
+#endif
     // Standalone native hosts can provide the worker pool. Borrowing it does
     // not grant this runtime permission to shut it down.
     if (!JobSystem::IsAvailable()) {
@@ -478,10 +491,11 @@ void Infernux::RegisterAssetLoaders()
     PumpPreviewTasks();
 }
 
-Infernux::Infernux(std::string dllPath, RuntimeMode mode) : m_runtimeMode(mode), m_isCleanedUp(false)
+Infernux::Infernux(std::string dllPath, RuntimeMode mode)
+    : m_runtimeMode(mode), m_builtinPhysicsArchive(JoinPath({dllPath, physics::inxphygpu::InxPhyGpuArchiveFilename})),
+      m_isCleanedUp(false)
 {
     ComponentFactory::PublishSemanticTypes();
-    (void)dllPath;
     INXLOG_DEBUG("Create Infernux.");
     m_assetDatabase = std::make_unique<AssetDatabase>();
 }
@@ -489,7 +503,9 @@ Infernux::Infernux(std::string dllPath, RuntimeMode mode) : m_runtimeMode(mode),
 void Infernux::CreateRenderer()
 {
     INXLOG_DEBUG("Create Infernux Renderer.");
-    m_gpuServices = std::make_unique<vk::VulkanBackendContext>();
+    m_gpuServices = rhi::CreateBackend();
+    if (!m_gpuServices)
+        throw std::runtime_error("No graphics backend was linked into this engine build");
     m_renderer = std::make_unique<InxRenderer>(*m_gpuServices);
     m_renderer->SetMaterialShaderDomainInspector(
         [this](const std::shared_ptr<InxMaterial> &material) { return InspectMaterialShaderDomain(material); });
@@ -686,21 +702,27 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     const auto lateStart = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
     auto &sceneManager = SceneManager::Instance();
     Clock::time_point pacingDeadline;
-    const bool canWaitWithoutGraphics = !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps());
-    if (m_renderer && m_runLoopActive.load(std::memory_order_relaxed) && foregroundReady && !canWaitWithoutGraphics &&
+    // An earlier Game submission can finish while this Host has no graphics slot.
+    const bool interactiveRun = m_renderer && m_runLoopActive.load(std::memory_order_relaxed) && foregroundReady;
+    const bool canWaitWithoutGraphics = !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps() &&
+                                                       !(interactiveRun && m_renderer->HasPendingGameScreenCompletion()));
+    if (interactiveRun && !canWaitWithoutGraphics &&
         sceneManager.HasPendingRuntimeContinuation() && (sceneManager.IsRuntimeFramePaced() || !result.submitted)) {
         // Give a submitted Fixed packet a short wait after input and drawing.
         // The next Host can poll it again independently of the game deadline.
         pacingDeadline = Clock::now() + std::chrono::microseconds(500);
     }
     sceneManager.ContinueRuntimeFrames(m_frameWork, pacingDeadline, canWaitWithoutGraphics);
+    const auto continuationEnd = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });
-    m_lastLateWorkPending = pending;
     if (pending && m_renderer)
         m_renderer->RequestFullSpeedFrame();
     const double lateWorkMs =
         samplePerformanceFrame ? std::chrono::duration<double, std::milli>(Clock::now() - lateStart).count() : 0.0;
+    // A Game receipt can settle during late work, after this Host's first observation.
+    if (m_renderer)
+        m_renderer->PollGameScreenCompletions();
     if (sceneManager.NeedsPausedStepObservation()) {
         // Late compute may already have published the logical Step. Settle
         // it in this opportunity if its requested presentation is ready.
@@ -714,7 +736,8 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     m_frameWork.EndOpportunity();
     // Callbacks can reset the measurement window. Start that window on the next DrawFrame.
     if (samplePerformanceFrame && m_renderer->HasFramePerformanceSample())
-        m_renderer->RecordFramePerformanceSample(result, drawEnd, lateWorkMs);
+        m_renderer->RecordFramePerformanceSample(
+            result, drawEnd, lateWorkMs, std::chrono::duration<double, std::milli>(continuationEnd - lateStart).count());
 }
 
 void Infernux::SetPreSceneUpdateCallback(std::function<void(float)> callback)
@@ -735,6 +758,7 @@ void Infernux::BeginRuntimeFrame(float deltaTime)
     m_frameWork.BeginOpportunity();
     SceneManager::Instance().BindRuntimeFrameWork(m_frameWork);
     PollGpuCompletions();
+    PhysicsWorld::Instance().PollStartupGpuPrograms();
     // Last opportunity's actual view inputs precede background discovery and
     // graphics-slot acquisition. Cold geometry must not starve behind its own
     // waiting view; uploads still use the same Host/GPU/transfer allowances.
@@ -961,6 +985,7 @@ void Infernux::Cleanup()
     // CPU asset preparation holds loader pointers and must finish before the
     // renderer or headless path stops the engine-wide JobSystem.
     AssetRegistry::Instance().DrainPendingLoads();
+    DrainShaderPreparations();
 
     if (m_renderer)
         m_renderer->WaitForPresentation();
@@ -985,6 +1010,7 @@ void Infernux::Cleanup()
         JobSystem::Shutdown();
         m_ownsJobSystem = false;
     }
+    SceneDocumentReadCache::Clear();
 
     m_gpuServices.reset();
 
@@ -1054,7 +1080,8 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
 #endif
 
     auto phaseBegin = StartupClock::now();
-    m_renderer->Init(width, height, m_metadata, ProjectCacheDirectory(projectPath));
+    m_renderer->Init(width, height, m_metadata, ProjectCacheDirectory(projectPath),
+                    [this](const char *name, double milliseconds) { m_startupPhaseTimingsMs[name] = milliseconds; });
     m_textureWorkSource = m_renderer->RegisterFrameWork(m_frameWork);
     startupPhase("renderer_init", phaseBegin);
     if (!m_renderer->PumpStartupEvents())
@@ -1162,9 +1189,13 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
     LoadImGuiLayout();
     startupPhase("layout", phaseBegin);
 
-    // Initialize physics world (Jolt)
     phaseBegin = StartupClock::now();
     InitializePhysics();
+    if (!playerMode) {
+        auto &physics = PhysicsWorld::Instance();
+        physics.LoadGpuProgramArchive(m_builtinPhysicsArchive);
+        physics.PrepareStartupGpuPrograms();
+    }
     startupPhase("physics", phaseBegin);
 
     // Initialize audio engine (SDL3 audio)
@@ -1173,6 +1204,15 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
         INXLOG_WARN("Audio engine failed to initialize. Audio features will be unavailable.");
     }
     startupPhase("audio", phaseBegin);
+    if (!playerMode) {
+        phaseBegin = StartupClock::now();
+        while (!PhysicsWorld::Instance().PollStartupGpuPrograms()) {
+            if (!m_renderer->PumpStartupEvents())
+                throw std::runtime_error("Startup cancelled");
+            SDL_Delay(1);
+        }
+        startupPhase("physics_pipelines", phaseBegin);
+    }
     startupPhase("total", startupBegin);
     m_frameWork.Reopen();
     m_isInitialized = true;
@@ -1210,18 +1250,15 @@ void Infernux::InitHeadless(const std::string &projectPath, const std::string &b
     StartRuntimeServices();
 
     // Explicit cold preparation, before any runtime budget or first scene tick.
-    // CPU-only startup never creates a Vulkan instance, device or queue.
+    // CPU-only startup never creates a GPU device or queue.
     if (gpu) {
-        vk::DeviceConfig config;
-        config.presentation = false;
-        config.pipelineCacheDirectory = ProjectCacheDirectory(projectPath);
-#if INFERNUX_VULKAN_VALIDATION_LAYERS
-        config.enableValidationLayers = true;
-#endif
-        auto gpuServices = std::make_unique<vk::VulkanBackendContext>();
-        if (!gpuServices->InitializeInstance(config) || !gpuServices->InitializeDevice(VK_NULL_HANDLE, 0))
-            throw std::runtime_error("Failed to initialize headless Vulkan compute services");
-        m_gpuServices = std::move(gpuServices);
+        m_gpuServices = rhi::CreateBackend();
+        if (!m_gpuServices)
+            throw std::runtime_error("No graphics backend was linked into this engine build");
+        rhi::ComputeBackendInit init;
+        init.pipelineCacheDirectory = ProjectCacheDirectory(projectPath);
+        if (!m_gpuServices->InitializeCompute(init))
+            throw std::runtime_error("Failed to initialize headless graphics compute services");
     }
 
 #if INFERNUX_FILE_LOGGING
@@ -1267,6 +1304,8 @@ void Infernux::InitHeadless(const std::string &projectPath, const std::string &b
     RegisterAssetCallbacks();
 
     InitializePhysics();
+    if (gpu)
+        PhysicsWorld::Instance().LoadGpuProgramArchive(m_builtinPhysicsArchive);
     if (SceneManager::Instance().GetActiveScene() == nullptr) {
         SceneManager::Instance().CreateScene("Headless Scene");
     }

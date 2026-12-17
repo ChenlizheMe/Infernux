@@ -98,6 +98,30 @@ def playing_author(engine, scene, tmp_path, monkeypatch, play_host):
         project_context.set_project_root(previous_root)
 
 
+def test_stop_records_request_and_actual_world_retirement_separately(playing_author):
+    state = playing_author
+    entered = state.manager.last_transition_timings_ms
+    assert entered["transition"] == "enter" and entered["completed"]
+    assert entered["total"] >= entered["phases"]["scripts"]
+    assert {"project_warmup", "component_start", "component_warmup", "render_assets"} <= entered["phases"].keys()
+
+    assert state.manager.exit_play_mode()
+    state.runner.tick()
+    restored = state.manager.last_transition_timings_ms
+    assert restored["transition"] == "exit" and restored["completed"]
+    assert restored["total"] >= restored["phases"]["synchronous_stop"]
+    assert restored["retirement"]["pending_worlds"] == 1
+    assert not restored["retirement"]["completed"]
+    assert state.native.get_scene_by_world_id(state.scene.world_id) is state.scene
+    finish_play_preparation(state.host, state.runner)
+    state.host.tick(0.0)
+    retired = state.manager.last_transition_timings_ms["retirement"]
+    assert retired["completed"] and retired["pending_worlds"] == 0
+    assert retired["total"] >= restored["total"]
+    assert state.native.get_scene_by_world_id(state.scene.world_id) is state.scene
+    assert not state.manager._stop_retirement_observations
+
+
 def test_renderstack_effect_undo_replays_in_its_play_world(playing_author):
     from infernux.core.asset_ref import RenderEffectRef
     from infernux.engine.interaction import ContextRestoreStatus

@@ -66,12 +66,6 @@ class RenderPipelineAsset:
         raise NotImplementedError("Subclass must implement create_pipeline()")
 
 
-# Reserved attribute names that should never be treated as serialized fields.
-_RESERVED_ATTRS = frozenset({
-    "name",
-})
-
-
 class RenderPipeline(SerializedFieldCollectorMixin):
     """
     Base class for scriptable render pipelines.
@@ -221,6 +215,11 @@ class RenderPipeline(SerializedFieldCollectorMixin):
     def _provide_builtin_motion(self, context: GeometryBufferProviderContext):
         from infernux.renderstack._pipeline_common import add_motion_vector_pass
 
+        initial_motion = (
+            context.sample("ray_surface_seeded_motion")
+            if context.has("ray_surface_seeded_motion")
+            else None
+        )
         return add_motion_vector_pass(
             context.graph,
             source=context.source,
@@ -229,6 +228,7 @@ class RenderPipeline(SerializedFieldCollectorMixin):
             clear=context.clear,
             sort_mode=context.sort_mode,
             msaa_samples=context.msaa_samples,
+            initial_motion=initial_motion,
         )
 
     @geometry_buffer("ray_surface_motion")
@@ -414,8 +414,6 @@ class RenderPipeline(SerializedFieldCollectorMixin):
             del self._standalone_rejected_textures[samples]
         self._standalone_desc = self._standalone_graphs.get(samples)
         if self._standalone_desc is None or not self._standalone_desc._render_texture_layouts_current():
-            if prepare_screen_ui is not None and not prepare_screen_ui(context, view):
-                return
             g = RenderGraph(self.name, output_samples=samples)
             self._defining_graph = g
             try:
@@ -432,7 +430,7 @@ class RenderPipeline(SerializedFieldCollectorMixin):
                 return
             finally:
                 self._defining_graph = None
-        elif prepare_screen_ui is not None:
+        if prepare_screen_ui is not None:
             # The native plan can also retain a previous graph during a shader transition.
             if self._apply_standalone_graph(context) and (
                 context._try_omit_screen_ui() or prepare_screen_ui(context, view)

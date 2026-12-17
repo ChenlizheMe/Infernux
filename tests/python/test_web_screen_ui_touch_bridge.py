@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import infernux.engine.runtime_screen_ui as runtime_screen_ui
-import infernux.engine.ui.runtime_canvas_snapshot as canvas_snapshot
+import infernux.ui.ui_canvas_utils as canvas_utils
 import infernux.input as input_module
 from infernux.input import TouchPhase
 from infernux.ui.enums import RenderMode
@@ -67,8 +67,8 @@ def test_web_screen_ui_forwards_same_frame_touch_and_mouse_buttons(monkeypatch):
     )
     bootstrap["_input_scene_token"] = None
     monkeypatch.setattr(
-        canvas_snapshot,
-        "collect_sorted_runtime_canvas_snapshot",
+        canvas_utils,
+        "collect_sorted_runtime_canvases",
         lambda *scenes: (canvas,),
     )
     monkeypatch.setattr(

@@ -378,6 +378,12 @@ class _ConflictModalContext:
     def begin_popup_modal(self, _popup_id, _flags=0):
         return self.begin_results.pop(0)
 
+    def begin_child(self, _label, _width=0.0, _height=0.0, _border=False):
+        return True
+
+    def end_child(self):
+        return None
+
     def record_semantic_window(self, *args):
         self.semantic_windows.append(args)
 

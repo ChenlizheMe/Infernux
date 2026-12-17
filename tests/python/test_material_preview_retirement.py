@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -13,6 +14,7 @@ from PIL import Image
 from infernux.core.assets import AssetManager
 from infernux.lib import AssetRegistry, ConsolePanel, InxMaterial, ResourceType
 from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
+from infernux.ui.ui_texture_cache import UITextureCache
 
 
 def pump_until(engine, check):
@@ -98,6 +100,42 @@ def test_imported_texture_staging_has_a_terminal_result_without_repeated_resolve
         assert console.get_error_count() == errors_before + 1
     finally:
         engine.remove_imgui_texture(key)
+        engine.reload_texture(str(path))
+        database.delete_asset(str(path))
+
+
+def test_release_imported_ui_texture_retires_its_binding_and_allows_reuse(engine, scene):
+    database = engine.get_asset_database()
+    path = Path(database.assets_root) / "StreamedUIPage.png"
+    Image.new("RGBA", (32, 32), "white").save(path)
+    result = database.import_asset(str(path))
+    assert result, result.error
+    guid = result.guid
+    key = f"ui_img|{guid}"
+    host = SimpleNamespace(get_native_engine=lambda: engine)
+    cache = UITextureCache()
+
+    def ready(_frame):
+        cache.prepare_imported(host, (guid,))
+        return cache.binding_state(guid)[0] != 0
+
+    try:
+        pump_until(engine, ready)
+        generation = cache.generation
+        assert engine.has_imgui_texture(key)
+
+        cache.release_imported(engine, (guid,))
+        assert cache.binding_state(guid) == (0, False)
+        assert cache.generation > generation
+        assert not engine.has_imgui_texture(key)
+
+        # Reopening can request the same asset while its old view is still retiring.
+        cache.prepare_imported(host, (guid,))
+        pump_until(engine, ready)
+        assert engine.has_imgui_texture(key)
+        assert engine.get_imgui_texture_id(key) == cache.binding_state(guid)[0]
+    finally:
+        cache.release_imported(engine, (guid,))
         engine.reload_texture(str(path))
         database.delete_asset(str(path))
 

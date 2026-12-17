@@ -49,11 +49,14 @@ PhysicsTargetReference::PhysicsTargetReference(const Component *component)
         target = &scope->m_retained;
     if (ownerIsComponent)
         component = target;
-    m_registry = component->GetRegistry();
+    const auto &registry = component->GetRegistry();
+    m_registry = registry;
     m_componentId = ownerIsComponent ? scope->m_retainedId : component->GetComponentID();
     m_componentGeneration = component->GetLifetimeGeneration();
-    if (target) {
-        m_ownerRegistry = target->GetRegistry();
+    if (target && target->GetRegistry()) {
+        const auto &ownerRegistry = target->GetRegistry();
+        if (ownerRegistry != registry)
+            m_ownerRegistry = ownerRegistry;
         m_ownerTransformId = retainedOwner ? scope->m_retainedId : target->GetComponentID();
         m_ownerTransformGeneration = target->GetLifetimeGeneration();
     }
@@ -71,7 +74,11 @@ Collider *PhysicsTargetReference::GetCollider() const
 
 GameObject *PhysicsTargetReference::GetGameObject() const
 {
-    Component *transform = ResolveFromRegistry(m_ownerRegistry, m_ownerTransformId, m_ownerTransformGeneration);
+    // An expired distinct registry still carries its weak owner identity.
+    const std::weak_ptr<const ComponentRegistry> empty;
+    const bool distinctOwner = m_ownerRegistry.owner_before(empty) || empty.owner_before(m_ownerRegistry);
+    const auto &registry = distinctOwner ? m_ownerRegistry : m_registry;
+    Component *transform = ResolveFromRegistry(registry, m_ownerTransformId, m_ownerTransformGeneration);
     return transform ? transform->GetGameObject() : nullptr;
 }
 } // namespace infernux

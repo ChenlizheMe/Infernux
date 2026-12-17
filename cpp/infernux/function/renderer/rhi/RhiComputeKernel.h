@@ -141,6 +141,8 @@ struct ComputeDispatchDesc
     /// groupCountXYZ are finite algorithmic upper bounds for indirect work.
     std::optional<ComputeIndirectArguments> indirectArguments;
     std::vector<ComputeBufferSlice> bufferSlices;
+    /// True when the caller guarantees disjoint buffer element accesses from immediately preceding dispatches.
+    bool concurrentWithPrevious = false;
 };
 
 struct ComputeDispatchBlockUse
@@ -228,6 +230,9 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
                                            std::vector<ComputeBufferBinding> bufferBindings, uint32_t pushConstantBytes,
                                            PipelineCreation creation = PipelineCreation::Immediate,
                                            std::shared_ptr<const ShaderTargetCode> graphProgram = {});
+    /// A different positional buffer order for the same shader and native layout.
+    INFERNUX_RENDER_CORE_API ComputeKernel(std::shared_ptr<ComputeKernel> pipeline,
+                                           const std::vector<ComputeBufferBinding> &bufferBindings);
     INFERNUX_RENDER_CORE_API ~ComputeKernel();
 
     ComputeKernel(const ComputeKernel &) = delete;
@@ -442,6 +447,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     void Attach(SubmissionTicket ticket);
     void CollectBindingGroups();
     void Destroy() noexcept;
+    ComputeKernel &PipelineOwner() noexcept { return m_sharedPipeline ? *m_sharedPipeline : *this; }
+    const ComputeKernel &PipelineOwner() const noexcept { return m_sharedPipeline ? *m_sharedPipeline : *this; }
+    [[nodiscard]] ComputePipelineHandle PipelineHandle() const noexcept { return PipelineOwner().m_pipeline; }
+    [[nodiscard]] BindingLayoutHandle LayoutHandle() const noexcept { return PipelineOwner().m_layout; }
 
     friend class PreparedComputeBatch;
     friend class ComputeDispatchBlock;
@@ -449,6 +458,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     friend class ComputeWorkRecipe;
 
     ComputeHost m_host;
+    std::shared_ptr<ComputeKernel> m_sharedPipeline;
     BindingLayoutHandle m_layout;
     struct DeferredPipeline
     {
@@ -534,6 +544,8 @@ struct ComputeWorkDispatch
     std::optional<ComputePrefixAccess> prefix;
     /// Reflected graph texture whose current extent drives the dispatch.
     std::string textureDomain;
+    /// True when the caller guarantees disjoint buffer element accesses from immediately preceding dispatches.
+    bool concurrentWithPrevious = false;
 };
 
 struct ComputeWorkInput
@@ -709,6 +721,9 @@ class PreparedComputeBatch final
 {
   public:
     INFERNUX_RENDER_CORE_API ~PreparedComputeBatch();
+    /// A cancellable program-only preparation; owns no simulation storage or submission.
+    [[nodiscard]] static INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
+    CreatePipelinePreparation(ComputeHost &host, const std::vector<std::shared_ptr<ComputeKernel>> &kernels);
     PreparedComputeBatch(const PreparedComputeBatch &) = delete;
     PreparedComputeBatch &operator=(const PreparedComputeBatch &) = delete;
 
@@ -747,6 +762,11 @@ class PreparedComputeBatch final
     /// Host preparation resolves the latest logical endpoints. A caller may
     /// include preservation in the writer when the complete packet fits.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool RequiresPreparation() const;
+    /// True only when every unresolved pipeline is already scheduled and none
+    /// can be published yet. Unscheduled or completed jobs need an owner visit.
+    [[nodiscard]] INFERNUX_RENDER_CORE_API bool IsPipelinePreparationBlocked() const;
+    /// Schedule or publish this batch's programs without touching its storage.
+    [[nodiscard]] INFERNUX_RENDER_CORE_API bool PreparePipelines();
     /// Prepare these pipelines with the packet without recording extra dispatches.
     INFERNUX_RENDER_CORE_API void RequirePipelines(const std::vector<std::shared_ptr<ComputeKernel>> &kernels);
     /// Synchronous consumers may wait for this batch's actual pipeline job.

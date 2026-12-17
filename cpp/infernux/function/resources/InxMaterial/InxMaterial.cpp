@@ -1221,8 +1221,11 @@ size_t InxMaterial::GetPipelineHash() const
     auto hashCombine = [&hash](size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
 
     // Path hints are recovery metadata and do not create distinct pipelines.
-    hashCombine(std::hash<std::string>{}(m_vertexShader.StableKey()));
-    hashCombine(std::hash<std::string>{}(m_fragmentShader.StableKey()));
+    const auto hashShader = [](const ShaderAssetReference &shader) {
+        return std::hash<std::string>{}(shader.guid.empty() ? shader.shaderId : shader.guid);
+    };
+    hashCombine(hashShader(m_vertexShader));
+    hashCombine(hashShader(m_fragmentShader));
 
     // Hash render state
     hashCombine(m_renderState.Hash());

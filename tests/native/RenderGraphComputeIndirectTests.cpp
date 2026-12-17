@@ -1,6 +1,7 @@
 #include "PreparedVulkanGraphFixture.h"
 #include "ParticleGraphicsFixtures.h"
 #include "SlangShaderFixture.h"
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <function/renderer/RendererList.h>
 #include <function/renderer/lighting/ForwardPlusLightGrid.h>
@@ -788,7 +789,7 @@ void main() {
 #include "RhiBufferUpdateTests.h"
 
 bool Run(const std::filesystem::path &computePath, const std::filesystem::path &reflectionPath,
-         const std::filesystem::path &particleComputePath)
+         const std::filesystem::path &particleComputePath, infernux::rhi::ComputePipelinePreparation &unpublished)
 {
     using BufferUsage = infernux::rhi::BufferUsageFlags;
     TestResources resources;
@@ -1880,6 +1881,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     resources.computeHandle = rhi.CreateComputePipeline(computeDesc);
     if (!Require(resources.computeHandle.IsValid(), "RHI compute pipeline creation failed"))
         return false;
+    unpublished = deviceApi.PrepareComputePipeline(computeDesc);
+    if (unpublished.completion.IsValid())
+        infernux::JobSystem::Get().WaitPassiveCompletion(unpublished.completion);
+    if (!Require(unpublished.publish && unpublished.IsReady(), "Compute pipeline preparation did not finish"))
+        return false;
 
     infernux::rhi::BindGroupDesc groupDesc;
     groupDesc.layout = resources.computeBindingLayout;
@@ -2520,14 +2526,12 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     outlineGraph.AddPass("__EditorOutlineMask", [&](PassBuilder &builder) {
         writtenMask = builder.WriteColor(outlineMask);
         builder.SetClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(32, 32);
         return [](RenderContext &) {};
     });
     outlineGraph.AddPass("__EditorOutlineComposite", [&](PassBuilder &builder) {
         builder.Read(writtenMask, infernux::rhi::PipelineStage::FragmentShader);
         outlinedScene = builder.WriteColor(outlineScene);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(32, 32);
         return [](RenderContext &) {};
     });
@@ -2821,7 +2825,10 @@ int main(int argc, char **argv)
         return 2;
     }
     try {
-        return Run(argv[1], argv[2], argv[3]) ? 0 : 1;
+        infernux::rhi::ComputePipelinePreparation unpublished;
+        if (!Run(argv[1], argv[2], argv[3], unpublished))
+            return 1;
+        return Require(!unpublished.publish().IsValid(), "Retired device published a prepared pipeline") ? 0 : 1;
     } catch (const std::exception &error) {
         std::cerr << "RenderGraph GPU test failed: " << error.what() << '\n';
         return 1;

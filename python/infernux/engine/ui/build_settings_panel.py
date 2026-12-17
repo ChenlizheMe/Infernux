@@ -145,8 +145,6 @@ class BuildSettingsPanel(EditorPanel):
 
         # Build state
         self._building: bool = False
-        self._build_progress: float = 0.0
-        self._build_message: str = ""
         self._build_cancelled: bool = False
         self._build_error: Optional[str] = None
         self._build_output_dir: Optional[str] = None
@@ -1192,7 +1190,10 @@ class BuildSettingsPanel(EditorPanel):
                 "build_settings.status",
                 string_value="building",
             )
-            progress_message = self._build_message or t("build.building")
+            from .engine_status import EngineStatus
+
+            progress_message, progress, _ = EngineStatus.get(source="build")
+            progress_message = progress_message or t("build.building")
             ctx.record_semantic_item(
                 "status",
                 "Build progress message",
@@ -1208,10 +1209,10 @@ class BuildSettingsPanel(EditorPanel):
                     "Build progress",
                     False,
                     "build_settings.progress",
-                    numeric_value=float(self._build_progress),
+                    numeric_value=max(0.0, progress),
                 )
-                self._render_wrapped_message(ctx, progress_message)
-                ctx.progress_bar(self._build_progress, -1.0, _metric(ctx, 20.0), "")
+                from .editor_modal import render_editor_activity_card
+                render_editor_activity_card(ctx, progress_message, progress if progress >= 0.0 else None)
             else:
                 self._render_wrapped_message(ctx, progress_message)
             cancel_label = t("build.cancel")
@@ -1449,23 +1450,6 @@ class BuildSettingsPanel(EditorPanel):
         message = self._format_output_directory_error(exc)
         self._build_error = message
 
-    def _on_build_progress(self, message: str, fraction: float):
-        self._build_message = message
-        self._build_progress = fraction
-        from infernux.engine.ui.engine_status import EngineStatus
-        # The Build Settings window owns the only determinate slider.
-        # The status bar keeps a text pulse so the editor is not frozen-looking
-        # when the utility window is behind another panel.
-        EngineStatus.set(
-            message or "Building player...",
-            -1.0,
-            kind="activity",
-            source="build",
-            priority=20,
-        )
-        if self._cancel_event.is_set():
-            raise BuildCancelled()
-
     def _make_build_request(self, catalog, target_id: str) -> BuildRequest:
         cancellation = BuildCancellationToken()
         self._build_cancellation = cancellation
@@ -1498,17 +1482,12 @@ class BuildSettingsPanel(EditorPanel):
         )
 
     def _on_platform_build_progress(self, progress) -> None:
-        self._build_message = progress.message or "Building player..."
-        self._build_progress = max(
-            self._build_progress,
-            build_progress_fraction(progress),
-        )
-        from infernux.engine.ui.engine_status import EngineStatus
+        from .engine_status import EngineStatus
 
+        _, previous, _ = EngineStatus.get(source="build")
         EngineStatus.set(
-            self._build_message,
-            -1.0,
-            kind="activity",
+            progress.message or t("build.building"),
+            max(previous, build_progress_fraction(progress)),
             source="build",
             priority=20,
         )
@@ -1554,8 +1533,6 @@ class BuildSettingsPanel(EditorPanel):
             self._build_error = "Build And Run is available only for the current desktop target"
             return False
         self._building = True
-        self._build_progress = 0.0
-        self._build_message = "Starting build..."
         self._build_cancelled = False
         self._build_error = None
         self._build_output_dir = None
@@ -1564,7 +1541,7 @@ class BuildSettingsPanel(EditorPanel):
         self._active_build_target = target_id
         from infernux.engine.ui.engine_status import EngineStatus
         EngineStatus.set(
-            self._build_message,
+            t("build.preflight.title"),
             -1.0,
             kind="activity",
             source="build",
@@ -1679,6 +1656,11 @@ class BuildSettingsPanel(EditorPanel):
                 self._build_cancelled = message == "Build preparation cancelled"
                 if not self._build_cancelled:
                     self._build_error = message or "Build preparation failed"
+                EngineStatus.flash(
+                    t("build.cancelled") if self._build_cancelled else self._build_error,
+                    duration=2.5, kind="warning" if self._build_cancelled else "error",
+                    source="build", priority=20,
+                )
                 return
             if result in (None, "", {}):
                 _fail_preflight(RuntimeError("The asset catalog was not published"))
@@ -1691,7 +1673,7 @@ class BuildSettingsPanel(EditorPanel):
             self._building = False
             self._active_build_target = ""
             self._build_error = "Another editor transaction is already running"
-            EngineStatus.flash(self._build_error, 0.0, duration=2.5, kind="warning")
+            EngineStatus.flash(self._build_error, 0.0, duration=2.5, kind="warning", source="build", priority=20)
             return False
         return True
 

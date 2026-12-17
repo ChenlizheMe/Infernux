@@ -98,6 +98,8 @@ class UIText(InxUIScreenComponent):
             super().__setattr__(name, value)
             return
         previous = get_raw_field_value(self, name)
+        if type(value) is str and type(previous) is str and value == previous:
+            return
         super().__setattr__(name, value)
         if previous != get_raw_field_value(self, name):
             object.__setattr__(self, "_text_layout_key", None)
@@ -245,11 +247,14 @@ class UIText(InxUIScreenComponent):
 
         if self.rich_text:
             layout = self.get_text_layout()
+            if not getattr(layout, "glyphs_ready", True):
+                return False
             measured_width, measured_height = layout.width * scale, layout.height * scale
         else:
             font_path, fallback_paths = ui_font_asset.ui_font_paths(self)
+            raw_text = str(self.text)
             arguments = (
-                str(self.text),
+                raw_text,
                 max(1.0, float(self.font_size) * scale),
                 0.0 if wrap_width <= 0.0 else wrap_width * scale,
                 font_path,
@@ -261,10 +266,16 @@ class UIText(InxUIScreenComponent):
                 if fallback_paths
                 else measure_text(*arguments)
             )
+            if raw_text and float(measured_width) <= 0.0 and float(measured_height) <= 0.0:
+                return False
         resolved = (
             max(1.0, float(measured_width) / scale),
             max(1.0, float(measured_height) / scale),
         )
+        if not self.is_auto_width() and not self.is_auto_height():
+            object.__setattr__(self, "_text_intrinsic_size", resolved)
+            object.__setattr__(self, "_text_layout_key", key)
+            return False
         previous_size = self.get_resolved_size()
         object.__setattr__(self, "_text_intrinsic_size", resolved)
         object.__setattr__(self, "_text_layout_key", key)

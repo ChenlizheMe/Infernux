@@ -8,6 +8,8 @@ after Python registries have been rebuilt.
 
 from __future__ import annotations
 
+import time
+
 from .runtime_scene_transaction import (
     SceneDocumentTransaction as _RuntimeSceneDocumentTransaction,
     SceneDocumentTransactionError,
@@ -22,6 +24,9 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
         self.content_reconciliation_count = 0
         self._publish_disk_scripts = publish_disk_scripts
         self._pending_catalog_guids: set[str] | None = None
+        self._disk_script_preflight = None
+        if not publish_disk_scripts:
+            kwargs.setdefault("prefer_loaded_types", True)
 
         def finish_content():
             if after_publish is not None:
@@ -30,6 +35,41 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
                 self.content_reconciliation_count = int(bool(prepare_content()))
 
         super().__init__(scene, after_publish=finish_content, **kwargs)
+
+    def _poll_disk_script_preflight(self, resources, *, bounded):
+        if self._disk_script_preflight is None:
+            self._disk_script_preflight = resources.iter_prepare_disk_scene_scripts(self._scene, self._document)
+        started = time.perf_counter()
+        try:
+            while True:
+                try:
+                    pending = next(self._disk_script_preflight)
+                except StopIteration as completed:
+                    self._disk_script_preflight = None
+                    return True, completed.value
+                if pending is not None:
+                    if bounded:
+                        return False, None
+                    pending.result()
+                if bounded and time.perf_counter() - started >= self._preflight_slice:
+                    return False, None
+        finally:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            timings = self._phase_timings_ms
+            timings["disk_script_preflight"] = timings.get("disk_script_preflight", 0.0) + elapsed
+            timings["disk_script_preflight_max_poll"] = max(
+                timings.get("disk_script_preflight_max_poll", 0.0), elapsed)
+
+    def _close_disk_script_preflight(self):
+        iterator, self._disk_script_preflight = self._disk_script_preflight, None
+        if iterator is not None:
+            iterator.close()
+
+    def cancel(self) -> bool:
+        cancelled = super().cancel()
+        if cancelled:
+            self._close_disk_script_preflight()
+        return cancelled
 
     def _waiting_for_scene_catalog(self) -> bool:
         database = self._asset_database
@@ -82,22 +122,28 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
         if resources is None:
             return super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
         try:
-            scripts = resources.prepare_disk_scene_scripts(self._scene, self._document)
+            ready, scripts = self._poll_disk_script_preflight(
+                resources, bounded=not admit_assets and bool(getattr(self._native_engine, "has_renderer", False)))
         except Exception as exc:
+            self._close_disk_script_preflight()
             self._fail(exc)
             self._error = f"script preflight: {self._error}"
             return True
+        if not ready:
+            return False
         if scripts is None:
             return super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
 
         # Keep the temporarily published schema and the world swap in the
         # same editor safe point. A failed scene restores the old script state.
+        self._atomic_script_preflight = True
         try:
             complete = super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
             if self.state is SceneDocumentTransactionState.READY_TO_COMMIT:
                 complete = super().poll(admit_assets=admit_assets, wait_for_physics=True)
             return complete
         finally:
+            self._atomic_script_preflight = False
             resources.finish_disk_scene_scripts(scripts, published=self.succeeded)
 
     def _rebuild_python_registries(self) -> None:

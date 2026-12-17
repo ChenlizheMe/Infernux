@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import weakref
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple, Optional
@@ -79,6 +79,32 @@ def _missing_runtime_phase(*_args):
     return None
 
 
+class _NativePhaseDispatch(NamedTuple):
+    frame: RuntimeExecutionFrame
+    cursor: list
+    delta: float
+
+    def complete(self, phase: str) -> bool:
+        return (self.cursor[0] == len(self.frame.dispatch_plan[phase])
+                and self.cursor[2] == len(self.frame.update_callbacks.get(phase, ())))
+
+
+@dataclass(slots=True)
+class _NativePhaseClock:
+    fixed: bool
+    key: tuple[int, int] | None = None
+    phases: dict[str, _NativePhaseDispatch] = field(default_factory=dict)
+
+    def current_key(self):
+        manager = _get_scene_manager()
+        index = manager.fixed_step_index if self.fixed else manager._frame_time.frame_count
+        return int(manager.simulation_epoch), int(index)
+
+    def reset(self, key=None):
+        self.key = key
+        self.phases.clear()
+
+
 class RuntimeExecutionScheduler:
     """Shared on-demand runtime plan/cache used by Editor and Player.
 
@@ -141,6 +167,8 @@ class RuntimeExecutionScheduler:
         self._dispatch_types_dirty = True
         self._counters = defaultdict(int)
         self._native_frame: RuntimeExecutionFrame | None = None
+        self._fixed_phase_clock = _NativePhaseClock(fixed=True)
+        self._frame_phase_clock = _NativePhaseClock(fixed=False)
         self._execution_snapshot: _RuntimeExecutionSnapshot | None = None
         # Native work availability is maintained incrementally: registration is
         # O(1) and only a false<->true transition crosses to the SceneManager.
@@ -1121,32 +1149,24 @@ class RuntimeExecutionScheduler:
         self._native_frame = self.begin_frame()
         self._counters["native_frame_begins"] += 1
 
+    def _native_phase_clock(self, phase: str) -> _NativePhaseClock:
+        if phase in ("fixed_update", "physics_pre_step", "physics_post_step"):
+            return self._fixed_phase_clock
+        return self._frame_phase_clock
+
     def execute_native_phase(self, phase: str, delta_time: float) -> None:
         if self._native_frame is None:
             raise RuntimeError("native lifecycle phase requires SceneManager.begin_native_frame")
-        if phase in ("fixed_update", "physics_pre_step", "physics_post_step"):
-            from infernux.lib import SceneManager
-            manager = SceneManager.instance()
-            key = int(manager.simulation_epoch), int(manager.fixed_step_index)
-            if getattr(self, '_fixed_dispatch_key', None) != key:
-                self._fixed_dispatch_key = key
-                self._fixed_dispatch = {}
-            record = self._fixed_dispatch.setdefault(phase, (self._native_frame, [0, 0, 0, None], float(delta_time)))
-            source, cursor, delta = record
-            with step_execution():
-                self._native_frame.execute_phase(phase, delta, cursor=cursor, dispatch_frame=source)
-        else:
-            from infernux.lib import SceneManager
-            manager = SceneManager.instance()
-            key = int(manager.simulation_epoch), int(manager._frame_time.frame_count)
-            if getattr(self, '_logical_dispatch_key', None) != key:
-                self._logical_dispatch_key = key
-                self._logical_dispatch = {}
-            record = self._logical_dispatch.setdefault(phase, (self._native_frame, [0, 0, 0, None], float(delta_time)))
-            source, cursor, delta = record
-            with step_execution():
-                self._native_frame.execute_phase(phase, delta, cursor=cursor, dispatch_frame=source)
-        self._last_native_phase = (phase, float(delta_time))
+        clock = self._native_phase_clock(phase)
+        key = clock.current_key()
+        if clock.key != key:
+            clock.reset(key)
+        record = clock.phases.get(phase)
+        if record is None:
+            record = _NativePhaseDispatch(self._native_frame, [0, 0, 0, None], float(delta_time))
+            clock.phases[phase] = record
+        with step_execution():
+            self._native_frame.execute_phase(phase, record.delta, cursor=record.cursor, dispatch_frame=record.frame)
         if phase == "fixed_update":
             self._counters["native_fixed_callbacks"] += 1
             self._counters["native_fixed_delta_sum"] += float(delta_time)
@@ -1157,25 +1177,17 @@ class RuntimeExecutionScheduler:
         return phase is None or self._resume_native_phase(phase)
 
     def _resume_native_phase(self, phase):
-        fixed = phase in ('fixed_update', 'physics_pre_step', 'physics_post_step')
-        records = getattr(self, '_fixed_dispatch' if fixed else '_logical_dispatch', {})
-        record = records.get(phase)
-        if record is None:
-            return True
-        source, cursor, delta = record
-        if cursor[0] == len(source.dispatch_plan[phase]) and cursor[2] == len(source.update_callbacks.get(phase, ())):
+        clock = self._native_phase_clock(phase)
+        record = clock.phases.get(phase)
+        if record is None or record.complete(phase):
             return True
         # Only an unfinished cursor needs native epoch/time validation. An
         # empty or completed phase has no continuation to resume.
-        from infernux.lib import SceneManager
-        manager = SceneManager.instance()
-        key = int(manager.simulation_epoch), int(manager.fixed_step_index if fixed else manager._frame_time.frame_count)
-        key_name = '_fixed_dispatch_key' if fixed else '_logical_dispatch_key'
-        if getattr(self, key_name, None) != key:
+        if clock.key != clock.current_key():
             return True
         with step_execution():
-            self._native_frame.execute_phase(phase, delta, cursor=cursor, dispatch_frame=source)
-        return cursor[0] == len(source.dispatch_plan[phase]) and cursor[2] == len(source.update_callbacks.get(phase, ()))
+            self._native_frame.execute_phase(phase, record.delta, cursor=record.cursor, dispatch_frame=record.frame)
+        return record.complete(phase)
 
     def execute_native_editor_update(self, delta_time: float) -> None:
         if self._native_frame is None:
@@ -1234,10 +1246,8 @@ class RuntimeExecutionScheduler:
         self.end_native_frame()
         for frame in tuple(getattr(self, "_active_frames", ())):
             frame.close()
-        self._fixed_dispatch = {}
-        self._fixed_dispatch_key = None
-        self._logical_dispatch = {}
-        self._logical_dispatch_key = None
+        self._fixed_phase_clock.reset()
+        self._frame_phase_clock.reset()
         self._components.clear()
         self._component_tokens.clear()
         self._sync_native_work_availability(force=True)
@@ -1361,15 +1371,6 @@ class RuntimeExecutionFrame:
         active_frames = getattr(self._scheduler, "_active_frames", None)
         if active_frames is not None:
             active_frames.discard(self)
-
-
-def _runtime_phase_invokers(component, *, epoch=None):
-    """Return phase invokers from the selected published epoch."""
-    if epoch is None:
-        from infernux.engine.runtime_dispatch import current_runtime_epoch
-
-        epoch = current_runtime_epoch()
-    return epoch.require_descriptor(type(component)).phase_invokers
 
 
 def resolve_runtime_method(component: Any, name: str, *, epoch: Any = None) -> Any:
@@ -1510,6 +1511,7 @@ class ComponentLifecycleMixin:
     # component and test double, instead of a per-phase ``getattr(..., default)``.
     # Instances that need another value assign the instance attribute as before.
     _is_destroyed = False
+    _is_builtin_component_wrapper = False
     _enabled = True
     _runtime_active_in_hierarchy = True
     _physics_preparing = False
@@ -1582,9 +1584,9 @@ class ComponentLifecycleMixin:
         failures = self.__dict__.get("_failed_lifecycle_callbacks")
         if not failures:
             return
-        from infernux.engine.play_mode import PlayModeManager
-
-        play_mode = PlayModeManager.instance()
+        # Player builds omit the editor's Play mode manager.
+        module = sys.modules.get("infernux.engine.play_mode")
+        play_mode = module.PlayModeManager.instance() if module is not None else None
         keep_history = play_mode is not None and play_mode.is_restoring
         for method_name in tuple(failures):
             self._resolve_lifecycle_exception(method_name, keep_history=keep_history)
@@ -1631,53 +1633,6 @@ class ComponentLifecycleMixin:
         self._has_started = True
         self._has_started = self._safe_lifecycle_call("start")
         return self._has_started
-
-    def _call_update(self, delta_time: float):
-        """Internal: Trigger update lifecycle."""
-        # The native proxy already checked its authoritative enabled bit before
-        # entering Python.  Reading ``self.enabled`` here performed another
-        # scene/handle lookup for every component and every frame.  The mirror
-        # is updated by bind/enable/disable transitions, so this is sufficient
-        # for direct Python callers as well.
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[0](self, delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc, "update")
-        # Tick coroutines after user update (matching Unity order).  Keep the
-        # scheduler local so the phase does not perform another attribute
-        # lookup or call a second wrapper method.
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_update(delta_time)
-
-    def _call_fixed_update(self, fixed_delta_time: float):
-        """Internal: Trigger fixed_update lifecycle."""
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[1](self, fixed_delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc, "fixed_update")
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_fixed_update(fixed_delta_time)
-
-    def _call_late_update(self, delta_time: float):
-        """Internal: Trigger late_update lifecycle."""
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[2](self, delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc, "late_update")
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_late_update(delta_time)
 
     def _call_on_destroy(self):
         """Internal: Trigger on_destroy lifecycle."""

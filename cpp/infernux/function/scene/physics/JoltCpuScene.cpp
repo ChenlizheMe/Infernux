@@ -375,9 +375,15 @@ void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
     }
 
     const auto count = static_cast<int>(nativeIds.size());
+    if (m_unreclaimedBroadphaseRemovals > 0 || m_unoptimizedBroadphaseAdds >= 64) {
+        m_system.OptimizeBroadPhase();
+        m_unreclaimedBroadphaseRemovals = 0;
+        m_unoptimizedBroadphaseAdds = 0;
+    }
     const auto addState = bodies.AddBodiesPrepare(nativeIds.data(), count);
     // A standard Add explicitly wakes even a body that was sleeping during suspension.
     bodies.AddBodiesFinalize(nativeIds.data(), count, addState, JPH::EActivation::Activate);
+    ++m_unoptimizedBroadphaseAdds;
     const auto &noLock = m_system.GetBodyLockInterfaceNoLock();
     for (const auto native : nativeIds) {
         const auto *body = noLock.TryGetBody(native);
@@ -422,6 +428,7 @@ void JoltCpuScene::RemoveBodyFromBroadphase(uint32_t bodyId, bool preserveVeloci
             --m_broadphaseDynamicCount;
         // Both suspension modes retain native continuous force and torque.
         m_system.GetBodyInterface().RemoveBody(native, preserveVelocity);
+        ++m_unreclaimedBroadphaseRemovals;
         m_constraints.OnBodyResidenceChanged(bodyId);
         if (m_broadphaseDynamicCount > 0)
             WakeBodiesInBounds(*bounds);
@@ -452,6 +459,7 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
         if (wasDynamic && m_broadphaseDynamicCount > 0)
             --m_broadphaseDynamicCount;
         bodies.RemoveBody(native);
+        ++m_unreclaimedBroadphaseRemovals;
     }
     bodies.DestroyBody(native);
     m_nativeRecords[native.GetIndex()] = nullptr;
@@ -465,6 +473,84 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
     m_bodies.erase(bodyId);
     if (added && m_broadphaseDynamicCount > 0)
         WakeBodiesInBounds(oldBounds);
+    if (m_bodies.empty() && m_unreclaimedBroadphaseRemovals > 0) {
+        m_system.OptimizeBroadPhase();
+        m_unreclaimedBroadphaseRemovals = 0;
+        m_unoptimizedBroadphaseAdds = 0;
+    }
+}
+
+void JoltCpuScene::DestroyBodiesBatch(const uint32_t *bodyIds, size_t count)
+{
+    if (count == 0)
+        return;
+    if (count == 1) {
+        DestroyBody(bodyIds[0]);
+        return;
+    }
+
+    auto &bodies = m_system.GetBodyInterface();
+    std::vector<JPH::BodyID> addedNatives;
+    std::vector<JPH::BodyID> allNatives;
+    addedNatives.reserve(count);
+    allNatives.reserve(count);
+    uint32_t removedDynamic = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t bodyId = bodyIds[i];
+        if (m_constraints.HasBodyConstraints(bodyId))
+            throw std::logic_error("Retire the CPU body's constraints before destroying it");
+        const auto &record = m_bodies.at(bodyId);
+        allNatives.push_back(record.native);
+        if (bodies.IsAdded(record.native)) {
+            addedNatives.push_back(record.native);
+            if (record.authoredDynamic)
+                ++removedDynamic;
+        }
+    }
+
+    const bool wakeSurvivors = !addedNatives.empty() && m_broadphaseDynamicCount > removedDynamic;
+    std::vector<JPH::AABox> oldBounds;
+    if (wakeSurvivors) {
+        oldBounds.reserve(addedNatives.size());
+        const auto &lockInterface = m_system.GetBodyLockInterface();
+        for (const auto native : addedNatives) {
+            JPH::BodyLockRead lock(lockInterface, native);
+            oldBounds.push_back(lock.GetBody().GetWorldSpaceBounds());
+        }
+    }
+
+    if (!addedNatives.empty()) {
+        m_broadphaseDynamicCount =
+            m_broadphaseDynamicCount > removedDynamic ? (m_broadphaseDynamicCount - removedDynamic) : 0u;
+        bodies.RemoveBodies(addedNatives.data(), static_cast<int>(addedNatives.size()));
+        m_unreclaimedBroadphaseRemovals += static_cast<uint32_t>(addedNatives.size());
+    }
+    bodies.DestroyBodies(allNatives.data(), static_cast<int>(allNatives.size()));
+
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t bodyId = bodyIds[i];
+        const auto &record = m_bodies.at(bodyId);
+        const auto native = record.native;
+        m_nativeRecords[native.GetIndex()] = nullptr;
+        m_fastBodies[native.GetIndex()] = {};
+        if (record.poseUpdateIndex != UINT32_MAX) {
+            const auto tail = m_poseUpdates.back();
+            m_poseUpdates[record.poseUpdateIndex] = tail;
+            tail.record->poseUpdateIndex = record.poseUpdateIndex;
+            m_poseUpdates.pop_back();
+        }
+        m_bodies.erase(bodyId);
+    }
+
+    if (wakeSurvivors) {
+        for (const auto &box : oldBounds)
+            WakeBodiesInBounds(box);
+    }
+    if (m_bodies.empty() && m_unreclaimedBroadphaseRemovals > 0) {
+        m_system.OptimizeBroadPhase();
+        m_unreclaimedBroadphaseRemovals = 0;
+        m_unoptimizedBroadphaseAdds = 0;
+    }
 }
 
 void JoltCpuScene::WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude)
@@ -717,6 +803,45 @@ void JoltCpuScene::SetBodyGravityFactor(uint32_t bodyId, float factor)
         if (factor != 0.0f && !AcceptedAwake(record, body))
             WakeBody(record, body);
     }
+}
+
+void JoltCpuScene::SetBodyGravityFactorsBatch(const std::pair<uint32_t, float> *items, size_t count)
+{
+    if (count == 0)
+        return;
+    if (count == 1) {
+        SetBodyGravityFactor(items[0].first, items[0].second);
+        return;
+    }
+    std::vector<JPH::BodyID> toActivate;
+    toActivate.reserve(count);
+    auto &lockInterface = m_system.GetBodyLockInterface();
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t bodyId = items[i].first;
+        const float factor = items[i].second;
+        auto &record = m_bodies.at(bodyId);
+        if (!record.authoredDynamic)
+            continue;
+        JPH::BodyLockWrite lock(lockInterface, record.native);
+        auto &body = lock.GetBody();
+        if (body.IsStatic())
+            continue;
+        auto *motion = body.GetMotionProperties();
+        if (!motion || motion->GetGravityFactor() == factor)
+            continue;
+        motion->SetGravityFactor(factor);
+        if (factor != 0.0f && !AcceptedAwake(record, body)) {
+            if (body.IsInBroadPhase()) {
+                toActivate.push_back(record.native);
+                MarkPoseUpdate(bodyId, record);
+            } else {
+                record.awakeWhenDetached = true;
+                body.ResetSleepTimer();
+            }
+        }
+    }
+    if (!toActivate.empty())
+        m_system.GetBodyInterface().ActivateBodies(toActivate.data(), static_cast<int>(toActivate.size()));
 }
 
 JPH::BodyID JoltCpuScene::ClearBodyMotion(uint32_t bodyId, bool wakeDetached)

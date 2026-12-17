@@ -3,30 +3,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 static const uint EllipticCone = 1;
-static const uint UnclampedReference = 2;
-static const uint DisableWarmstart = 4;
-static const uint DiscreteConstraints = 8;
-static const uint ImplicitContactStabilization = 16;
 // Contact friction rows are bounded by mu times the contact's own normal force (decoupled
 // Coulomb friction) instead of sharing the soft elliptic cone with the normal row. The soft
 // cone converts tangential slip into normal force, which launches sliding bodies at large
 // timesteps; the decoupled bound keeps sliding contacts on the surface and sticking contacts
 // exactly still.
 static const uint CoulombFriction = 32;
+static const uint UncoupledProximitySleep = 256;
 
 static const uint ContactRow = 0;
 static const uint EqualityRow = 1;
 static const uint LimitRow = 2;
 static const uint FrictionRow = 3;
-static const uint TendonLimitRow = 4;
-static const uint TendonFrictionRow = 5;
 // Tangential or torsional row of a Coulomb contact. Its frictionLoss holds the friction
 // coefficient; the force bound is that coefficient times the normal row's current force.
 static const uint ContactFrictionRow = 6;
 
 bool isFrictionConstraint(uint kind)
 {
-    return kind == FrictionRow || kind == TendonFrictionRow;
+    return kind == FrictionRow;
 }
 
 static const uint SatisfiedConstraint = 0;
@@ -41,8 +36,9 @@ struct ConstraintRow
     uint4 layout; // first column, nonzero count, source index, ordinal within source block
     float4 state; // distance, include margin, J*qvel, reference acceleration
     float diagonal; // inverse regularization
-    float frictionLoss;
+    float frictionLoss; // Friction bound or coefficient.
     uint kind;
+    uint contactDim;
 };
 
 struct ConstraintColumn
@@ -67,11 +63,11 @@ struct ConstraintEvaluation : IDifferentiable
 struct ConstraintSolveState
 {
     float residual;
-    float ray;
+    float slipAcceleration; // Accepted sliding displacement error divided by h squared.
     float force;
     uint state;
-    float bound;  // Force bound of a Coulomb friction row, fixed for one line search.
-    float weight; // Effective SPD curvature weight for block-Hessian preconditioning.
+    float bound;  // Accepted force bound of a Coulomb friction row.
+    float weight; // Accepted force/acceleration slope or acceleration-unit AVBD penalty.
 };
 
 static const ConstraintEvaluation SatisfiedRow = {0.0, 0.0, SatisfiedConstraint};

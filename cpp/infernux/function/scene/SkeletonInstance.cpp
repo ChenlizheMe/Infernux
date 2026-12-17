@@ -289,14 +289,58 @@ void SkeletonInstance::RebuildHierarchy()
     SetSourceModelGuid(m_sourceModelGuid);
 }
 
+bool SkeletonInstance::IsBoundHierarchyCurrent(const GameObject &root, const Scene &scene) const
+{
+    if (!m_model || m_nodes.empty() || !m_bindingError.empty() || m_registeredBones.size() != m_nodes.size() ||
+        m_nodes.size() != m_model->skeleton.nodes.size() || m_nodes.front().worldId != scene.GetWorldId())
+        return false;
+    for (size_t index = 0; index < m_registeredBones.size(); ++index) {
+        Transform *bone = m_registeredBones[index];
+        const GameObject *owner = bone ? bone->GetGameObject() : nullptr;
+        if (!owner || owner->IsDestroying() || scene.IsPendingDestroy(owner) || bone->GetHandle() != m_nodes[index])
+            return false;
+        const int parent = m_model->skeleton.nodes[index].parent;
+        const GameObject *expected =
+            parent < 0 ? &root : m_registeredBones[static_cast<size_t>(parent)]->GetGameObject();
+        if (owner->GetParent() != expected || owner->GetModelSourceGuid() != m_sourceModelGuid ||
+            owner->GetModelSourcePath().empty() ||
+            (owner->GetAllComponents().size() > 1 && owner->GetComponent<SkeletonInstance>() != nullptr))
+            return false;
+    }
+    size_t matchingCount = 0;
+    const auto countMatching = [&](const auto &self, const GameObject &object) -> bool {
+        if (object.IsDestroying() || scene.IsPendingDestroy(&object))
+            return true;
+        if (&object != &root) {
+            if (object.GetAllComponents().size() > 1 && object.GetComponent<SkeletonInstance>())
+                return true;
+            if (object.GetModelSourceGuid() == m_sourceModelGuid && !object.GetModelSourcePath().empty()) {
+                ++matchingCount;
+                if (matchingCount > m_registeredBones.size())
+                    return false;
+            }
+        }
+        for (const auto &child : object.GetChildren()) {
+            if (!self(self, *child))
+                return false;
+        }
+        return true;
+    };
+    return countMatching(countMatching, root) && matchingCount == m_registeredBones.size();
+}
+
 void SkeletonInstance::RefreshBindings() const
 {
     const auto *root = GetGameObject();
     const auto *scene = root ? root->GetScene() : nullptr;
     if (m_model && scene &&
         (m_nodes.empty() || m_nodes.front().worldId != scene->GetWorldId() ||
-         m_boundStructureVersion != scene->GetStructureVersion()))
-        const_cast<SkeletonInstance *>(this)->BindHierarchy(false);
+         m_boundStructureVersion != scene->GetStructureVersion())) {
+        if (IsBoundHierarchyCurrent(*root, *scene))
+            m_boundStructureVersion = scene->GetStructureVersion();
+        else
+            const_cast<SkeletonInstance *>(this)->BindHierarchy(false);
+    }
 }
 
 void SkeletonInstance::EnsureBindings() const
@@ -420,15 +464,20 @@ void SkeletonInstance::PublishRenderPoses()
 {
     if (!m_poseDirty)
         return;
-    const auto *scene = GetGameObject()->GetScene();
-    if (scene && scene->IsPendingDestroy(GetGameObject())) {
+    const auto *root = GetGameObject();
+    const auto *scene = root ? root->GetScene() : nullptr;
+    if (scene && scene->IsPendingDestroy(root)) {
         m_poseDirty = false;
         return;
     }
     if (m_model && scene &&
         (m_nodes.empty() || m_nodes.front().worldId != scene->GetWorldId() ||
-         m_boundStructureVersion != scene->GetStructureVersion()))
-        BindHierarchy(false);
+         m_boundStructureVersion != scene->GetStructureVersion())) {
+        if (IsBoundHierarchyCurrent(*root, *scene))
+            m_boundStructureVersion = scene->GetStructureVersion();
+        else
+            BindHierarchy(false);
+    }
     if (!m_bindingError.empty()) {
         for (auto *renderer : m_renderers)
             renderer->InvalidateSkeletonPose();
@@ -439,10 +488,17 @@ void SkeletonInstance::PublishRenderPoses()
         m_poseDirty = false;
         return;
     }
-    SkeletonPhysicsPoseRead reading(m_registeredBones, SkeletonPhysicsPoseRead::Space::Local);
-    const auto matrices = GetRootSpaceMatrices();
+    std::optional<SkeletonPhysicsPoseRead> reading;
+    if (HasPhysicsPoseDependency())
+        reading.emplace(m_registeredBones, SkeletonPhysicsPoseRead::Space::Local);
+    m_rootSpaceMatricesScratch.resize(m_nodes.size());
+    for (size_t index = 0; index < m_nodes.size(); ++index) {
+        const auto local = ResolveBoundBone(index)->GetLocalMatrix();
+        const auto parent = m_model->skeleton.nodes[index].parent;
+        m_rootSpaceMatricesScratch[index] = parent >= 0 ? m_rootSpaceMatricesScratch[parent] * local : local;
+    }
     for (auto *renderer : m_renderers)
-        renderer->PublishSkeletonPalette(matrices);
+        renderer->PublishSkeletonPalette(m_rootSpaceMatricesScratch);
     m_poseDirty = false;
 }
 

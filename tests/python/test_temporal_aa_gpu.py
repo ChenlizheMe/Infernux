@@ -5,9 +5,12 @@ from time import monotonic
 import numpy as np
 import pytest
 
-from infernux.lib import CameraClearFlags, CameraProjection, InxMaterial, RenderPipelineCallback, SceneManager, Vector3, vec4f
+from infernux.lib import (
+    CameraClearFlags, CameraProjection, InxMaterial, LightShadows, RenderPipelineCallback, SceneManager, Vector3, vec4f,
+)
 from infernux.renderstack import DefaultDeferredPipeline, DefaultForwardPipeline, DefaultForwardPlusPipeline, RenderStack
 from infernux.renderstack.forward_parameters import AntiAliasing, MSAASamples
+from tests.gpu.additive_shadow_case import AdditiveShadowCase
 
 
 class _StackHost(RenderPipelineCallback):
@@ -204,6 +207,43 @@ def test_taa_reprojects_clear_depth_sky_during_camera_pitch(engine, scene, recor
         engine.set_game_camera_enabled(False)
         for obj, active in other_roots:
             obj.active = active
+
+
+def test_taa_stabilizes_a_stationary_soft_shadow(engine, scene, record_property):
+    case = AdditiveShadowCase(scene, "deferred")
+    case.pipeline.temporal_aa = True
+    case.light.shadow_softness = 6.0
+    case.light.shadows = LightShadows.Soft
+    world = SceneManager.instance()._authoring_runtime_world_id
+    engine.resize_game_render_target(256, 192)
+    engine.set_game_camera_enabled(True)
+    engine.set_render_pipeline(case.pipeline)
+
+    def tick():
+        engine.request_full_speed_frame()
+        engine.tick(1 / 60)
+
+    def luminance():
+        image, _ = _read_new_game_frame(engine, world, tick)
+        return image[30:-30, 25:-25, :3].mean(axis=2).astype(np.float32)
+
+    try:
+        _warm_completed_frames(engine, world, tick, 64, case.camera.component_id)
+        shadowed = np.array([luminance() for _ in range(32)])
+        case.light.shadows = LightShadows.NoShadows
+        _warm_completed_frames(engine, world, tick, 64, case.camera.component_id)
+        darkening = luminance() - shadowed.mean(axis=0)
+        assert float(darkening.max()) > 0.10
+        penumbra = (darkening > 0.02) & (darkening < darkening.max() * 0.95)
+        assert penumbra.sum() >= 20
+        variation = np.ptp(shadowed, axis=0)[penumbra]
+        p95 = float(np.percentile(variation, 95))
+        record_property("soft_shadow_p95_luminance_range", p95)
+        assert p95 < 0.015, p95
+    finally:
+        engine.set_render_pipeline(None)
+        engine.set_game_camera_enabled(False)
+        case.close()
 
 
 @pytest.mark.parametrize("pipeline_type,samples", [

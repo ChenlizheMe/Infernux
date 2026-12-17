@@ -48,6 +48,7 @@ struct GpuTimestampSample
 {
     std::array<char, kGpuTimestampNameCapacity> name{};
     double milliseconds = 0.0;
+    uint64_t beginTick = 0;
 
     void SetName(std::string_view value) noexcept
     {

@@ -261,9 +261,10 @@ class Engine(RuntimeWorldHost):
 
     def _prepare_world_render_assets(self, identity):
         if self._engine.has_renderer:
-            # Editor Play can keep presenting while the renderer services the
-            # upload budget and admits views whose geometry is complete.
-            self._engine._prepare_scene_render_assets(identity, wait_for_mesh_uploads=self._player_runtime is not None)
+            from infernux.engine.runtime_screen_ui import prepare_world_ui_assets
+
+            self._engine._prepare_scene_render_assets(identity, wait_for_mesh_uploads=True)
+            prepare_world_ui_assets(self, int(identity))
 
     def _initialize_headless_authoring(self, project_path) -> None:
         """Create the non-visual editor services required for authoring.
@@ -297,7 +298,7 @@ class Engine(RuntimeWorldHost):
             scene_files.set_engine(self.get_native_engine())
             core.document_open.register(
                 DocumentKind.SCENE,
-                lambda locator: scene_files.restore_document_locator(locator),
+                scene_files.open_document_locator,
                 replace=True,
             )
             HierarchyCreationService.instance().configure(
@@ -561,28 +562,9 @@ class Engine(RuntimeWorldHost):
         # between frames, sandwiched by SDL_PumpEvents() in C++.  This prevents
         # Windows from flagging the application as "Not Responding" during long
         # scene loads that previously ran inside BuildFrame().
-        _asset_import_progress = None
-        _build_preflight_progress = None
-        _plugin_install_progress = None
-        _plugin_reload_progress = None
         if not _PLAYER_MODE:
             from infernux.engine.interaction import DocumentRegistry as _DocumentRegistry
-            from infernux.engine.ui.asset_import_progress import (
-                AssetImportProgressService,
-            )
-            from infernux.engine.ui.build_preflight_progress import (
-                BuildPreflightProgressService,
-            )
-            from infernux.engine.ui.plugin_reload_progress import (
-                PluginReloadProgressService,
-            )
-            from infernux.engine.ui.plugin_install_progress import (
-                PluginInstallProgressService,
-            )
-            _asset_import_progress = AssetImportProgressService.instance()
-            _build_preflight_progress = BuildPreflightProgressService.instance()
-            _plugin_install_progress = PluginInstallProgressService.instance()
-            _plugin_reload_progress = PluginReloadProgressService.instance()
+            from infernux.engine.interaction import EditorInteractionCore
 
         from infernux.engine.runtime_event_queue import drain as _drain_runtime_events
         from infernux.core.assets import AssetManager as _AssetManager
@@ -596,14 +578,10 @@ class Engine(RuntimeWorldHost):
             # Drain them only after native GUI drawing and present have
             # released the current renderable traversal.
             _drain_runtime_events()
-            if _plugin_install_progress is not None:
-                _plugin_install_progress.post_present_tick()
-            if _plugin_reload_progress is not None:
-                _plugin_reload_progress.post_present_tick()
-            if _build_preflight_progress is not None:
-                _build_preflight_progress.post_present_tick()
-            if _asset_import_progress is not None:
-                _asset_import_progress.post_present_tick()
+            if not _PLAYER_MODE:
+                core = EditorInteractionCore.instance()
+                if core is not None:
+                    core.modals.advance_presented_work()
             _AssetManager.flush_pending_gpu_texture_reloads()
             if not _PLAYER_MODE and not playing:
                 # Asset persistence is an editor service, not a panel
@@ -654,11 +632,8 @@ class Engine(RuntimeWorldHost):
         gc_was_enabled = gc.isenabled()
         previous_threshold = gc.get_threshold()
         if gc_was_enabled:
-            # Startup objects never change again; freezing them keeps the
-            # per-frame collector focused on live scene/editor garbage. The
-            # larger gen0 budget removes the ~700-allocation default cadence.
-            gc.collect()
-            gc.freeze()
+            # Startup includes the first editable Scene. Its cycles must
+            # remain collectible when another Scene replaces it.
             gc.set_threshold(50_000, 20, 20)
         try:
             self._engine.run()
@@ -968,6 +943,14 @@ class Engine(RuntimeWorldHost):
         if self._initial_game_warmup is not None:
             warmup, self._initial_game_warmup = self._initial_game_warmup, None
             warmup.close()
+
+        if not _PLAYER_MODE:
+            from infernux.engine.scene_manager import SceneFileManager
+            files = SceneFileManager.instance()
+            if files is not None:
+                files._scene_program_preparation.cancel_all()
+                if files._scene_shader_hints is not None:
+                    files._scene_shader_hints.close()
 
         if not _PLAYER_MODE:
             from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService

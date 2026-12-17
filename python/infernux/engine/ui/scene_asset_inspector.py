@@ -1,14 +1,13 @@
 """Scene physics settings in the existing Project asset Inspector."""
 from __future__ import annotations
 
-import copy
 import json
 import os
 
 from infernux.engine.interaction import (
     AuthoringAssetSnapshot, AuthoringDocumentController, AuthoringMutationService,
     DocumentActionResult, DocumentActionStatus, DocumentCapability, DocumentKey,
-    DocumentKind, DocumentRegistry, document_content_token,
+    DocumentKind, DocumentRegistry,
 )
 from infernux.engine.undo import UndoCommand
 from infernux.engine.i18n import t
@@ -40,16 +39,24 @@ def _backend_name(value):
 
 
 def _read_scene_asset(path):
+    from infernux.core.assets import AssetManager
     from infernux.core.document_store import read_document_text_snapshot
-    from infernux.engine.scene_authoring import decode_scene_document
 
     source, file_state = read_document_text_snapshot(path)
     if source is None:
         raise FileNotFoundError(path)
+    metadata = AssetManager.require_asset_database().get_meta_by_path(path)
+    if (metadata is not None and metadata.has_key("scene_physics_backend")
+            and metadata.has_key("scene_resource_references")):
+        index = json.loads(metadata.get_string("scene_resource_references"))
+        if index["source_fingerprint"] == file_state.content_hash:
+            return source, _backend_name(metadata.get_string("scene_physics_backend")), file_state
+
+    # A watcher can deliver the edit before its new import has been published.
+    from infernux.engine.scene_authoring import decode_scene_document
     data = json.loads(source.removeprefix("\ufeff"))
     decode_scene_document(data)
-    _backend_name(data.get("physics_backend", "cpu"))
-    return data, file_state
+    return source, _backend_name(data.get("physics_backend", "cpu")), file_state
 
 
 def _can_edit(document_id):
@@ -64,51 +71,61 @@ def _can_edit(document_id):
 class _SceneAssetDraft:
     """A world-free document model; persistence uses the shared controller."""
 
-    def __init__(self, path, data):
+    def __init__(self, path, source, backend, file_state):
         self.path = path
-        self.data = copy.deepcopy(data)
-        self.saved = copy.deepcopy(data)
         self.document_id = ""
+        self._set_source(source, backend, file_state)
+
+    def _set_source(self, source, backend, file_state):
+        self._source = source
+        self._source_hash = file_state.content_hash
+        self.backend = self.saved_backend = backend
 
     def capture_authoring_snapshot(self):
-        return copy.deepcopy(self.data)
+        return self.backend
 
     def restore_authoring_snapshot(self, snapshot):
-        _backend_name(snapshot.get("physics_backend", "cpu"))
-        self.data = copy.deepcopy(snapshot)
+        self.backend = _backend_name(snapshot)
 
     def current_authoring_content_token(self):
-        return document_content_token(self.data)
+        return f"{self._source_hash:x}/{self.backend}"
 
     def capture_authoring_save_snapshot(self, target):
-        snapshot = self.capture_authoring_snapshot()
+        scene = json.loads(self._source.removeprefix("\ufeff"))
+        scene["physics_backend"] = self.backend
         return AuthoringAssetSnapshot(
-            target, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
-            document_content_token(snapshot), os.path.splitext(os.path.basename(target))[0], snapshot,
+            target, json.dumps(scene, ensure_ascii=False, indent=2) + "\n",
+            self.current_authoring_content_token(), os.path.splitext(os.path.basename(target))[0], self.backend,
         )
 
     def publish_authoring_save_snapshot(self, snapshot):
+        from infernux.core.assets import AssetManager
+
+        database = AssetManager.require_asset_database()
+        publish = AssetManager.reimport_asset if database.contains_path(snapshot.target_path) else AssetManager.import_asset
+        result = publish(snapshot.target_path, database=database)
+        if not result:
+            return result.error or "Scene asset publication was rejected"
         self.path = snapshot.target_path
-        self.saved = copy.deepcopy(snapshot.payload)
+        self.saved_backend = snapshot.payload
         return ""
 
     def discard(self, *, document_id):
         if document_id != self.document_id:
             return False
-        self.data = copy.deepcopy(self.saved)
+        self.backend = self.saved_backend
         return True
 
     def open_document_resource_immediate(self, path):
         from infernux.core.asset_load_reporting import clear_asset_load_error, report_asset_load_error
 
         try:
-            data, file_state = _read_scene_asset(path)
+            source, backend, file_state = _read_scene_asset(path)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
             report_asset_load_error(path, str(error))
             return DocumentActionResult(DocumentActionStatus.FAILED, str(error))
         self.path = path
-        self.data = data
-        self.saved = copy.deepcopy(data)
+        self._set_source(source, backend, file_state)
         clear_asset_load_error(path)
         return DocumentActionResult(DocumentActionStatus.APPLIED, durable_file_state=file_state)
 
@@ -117,10 +134,10 @@ class _SceneAssetDraft:
             self.path = destination_path
 
     def capture_document_restore_state(self, document_id):
-        return self.path, self.capture_authoring_snapshot(), copy.deepcopy(self.saved)
+        return self.path, self._source, self._source_hash, self.backend, self.saved_backend
 
     def restore_document_restore_state(self, state):
-        self.path, self.data, self.saved = copy.deepcopy(state)
+        self.path, self._source, self._source_hash, self.backend, self.saved_backend = state
 
 
 def _draft(document):
@@ -135,9 +152,7 @@ def _draft(document):
 
 def _read_backend(document):
     scene = _loaded_scene(document.document_id)
-    return _backend_name(scene.physics_backend) if scene is not None else _backend_name(
-        _draft(document).data.get("physics_backend", "cpu")
-    )
+    return _backend_name(scene.physics_backend) if scene is not None else _draft(document).backend
 
 
 class _SetSceneBackend(UndoCommand):
@@ -162,7 +177,7 @@ class _SetSceneBackend(UndoCommand):
             from infernux.physics import PhysicsBackend
             scene._set_authoring_physics_backend(PhysicsBackend.CPU if value == "cpu" else PhysicsBackend.GPU)
         else:
-            _draft(document).data["physics_backend"] = value
+            _draft(document).backend = value
 
     def execute(self):
         self._apply(self._new)
@@ -185,51 +200,60 @@ def set_scene_backend(document_id, value):
     )
 
 
-def load_scene_asset(path):
+def inspect_scene_asset(path):
     if path.startswith("scene-document:"):
         document_id = path.removeprefix("scene-document:")
-        DocumentRegistry.instance().require(document_id)
-        return document_id, {}
+        return DocumentRegistry.instance().require(document_id).key, {}
     from infernux.core.assets import AssetManager
     database = AssetManager.require_asset_database()
     guid = str(database.get_guid_from_path(path) or "")
     if not guid:
         raise ValueError("Scene Inspector requires a registered Scene asset")
+    return DocumentKey.asset(DocumentKind.SCENE, guid), {}
+
+
+def load_scene_asset(path):
+    """Open an authoring document on the first edit to an unloaded Scene."""
+    key, _ = inspect_scene_asset(path)
     registry = DocumentRegistry.instance()
-    key = DocumentKey.asset(DocumentKind.SCENE, guid)
     document = registry.get_by_key(key)
     if document is None:
-        data, file_state = _read_scene_asset(path)
-        model = _SceneAssetDraft(path, data)
+        source, backend, file_state = _read_scene_asset(path)
+        model = _SceneAssetDraft(path, source, backend, file_state)
         controller = AuthoringDocumentController(model)
-        document, created = registry.open_or_create(
+        document, _ = registry.open_or_create(
             key, os.path.splitext(os.path.basename(path))[0], resource_path=path,
             capabilities=DocumentCapability.SAVE | DocumentCapability.DISCARD,
-            controller=controller,
+            controller=controller, durable_file_state=file_state,
         )
         controller.bind_resource_document(document.document_id)
-        if created and not document.is_dirty:
-            document.durable_file_state = file_state
     return document.document_id, {}
 
 
 def render_scene_asset(ctx, panel, state):
     from .inspector_utils import field_label, max_label_w, render_compact_section_header
+    from infernux.core.assets import AssetManager
+
     registry = DocumentRegistry.instance()
-    document = registry.get(state.settings)
-    if document is None:
-        ctx.label(t("asset.scene_unavailable"))
-        return
-    state.document_id = document.document_id
-    registry.attach_view(document.document_id, "inspector")
-    ctx.label(f"{t('asset.display_scene')}: {document.title}")
-    if document.resource_path:
-        ctx.label(t("asset.path_label").format(path=document.resource_path))
+    document = registry.get(state.document_id)
+    path = document.resource_path if document else state.file_path
+    title = document.title if document else os.path.splitext(os.path.basename(path))[0]
+    ctx.label(f"{t('asset.display_scene')}: {title}")
+    if path:
+        ctx.label(t("asset.path_label").format(path=path))
     ctx.separator()
     if not render_compact_section_header(ctx, t("asset.scene_physics"), level="primary"):
         return
-    editable = _can_edit(document.document_id)
-    value = _read_backend(document)
+    if document is None:
+        metadata = AssetManager.require_asset_database().get_meta_by_guid(state.settings.identity)
+        if metadata is None or not metadata.has_key("scene_physics_backend"):
+            ctx.label(t("asset.scene_unavailable"))
+            return
+        value = _backend_name(metadata.get_string("scene_physics_backend"))
+        editable = True
+    else:
+        value = _read_backend(document)
+        editable = _can_edit(document.document_id)
     label = t("asset.scene_physics_backend")
     field_label(ctx, label, max_label_w(ctx, [label]))
     ctx.begin_disabled(not editable)
@@ -239,16 +263,28 @@ def render_scene_asset(ctx, panel, state):
         if editable and chosen in (0, 1):
             desired = "cpu" if chosen == 0 else "gpu"
             if desired != value:
+                if document is None:
+                    try:
+                        document_id, _ = load_scene_asset(path)
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+                        from infernux.core.asset_load_reporting import report_asset_load_error
+                        report_asset_load_error(path, str(error))
+                        return
+                    document = registry.require(document_id)
+                    state.document_id = document_id
+                    registry.attach_view(document_id, "inspector")
                 set_scene_backend(document.document_id, desired)
     finally:
         ctx.end_disabled()
     ctx.text_wrapped(t("asset.scene_backend_scope"))
     if not editable:
         ctx.text_wrapped(t("asset.scene_backend_stop_play"))
-    ctx.begin_disabled(not document.is_dirty or registry.is_save_pending(document.document_id) or not editable)
+    can_save = (document is not None and document.is_dirty and editable
+                and not registry.is_save_pending(document.document_id))
+    ctx.begin_disabled(not can_save)
     try:
-        if ctx.button(t("asset.scene_save")) and editable:
+        if ctx.button(t("asset.scene_save")) and can_save:
             registry.request_save(document.document_id)
-        ctx.record_semantic_item("button", t("asset.scene_save"), editable and document.is_dirty, "asset.scene.save")
+        ctx.record_semantic_item("button", t("asset.scene_save"), can_save, "asset.scene.save")
     finally:
         ctx.end_disabled()

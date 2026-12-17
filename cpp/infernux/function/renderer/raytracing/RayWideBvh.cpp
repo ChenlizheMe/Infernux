@@ -16,6 +16,7 @@ using spatial::kBvhLeafBit;
 
 constexpr uint32_t WideArity = 8;
 constexpr uint32_t SlotTriangles = 3;
+static_assert(spatial::kBvhLeafCapacity <= WideArity / 2);
 static_assert(spatial::kBvhLeafCapacity <= SlotTriangles * (WideArity / 2));
 
 struct Unit
@@ -37,9 +38,11 @@ uint32_t LeafCount(const BvhNode &node) noexcept
     return node.second & ~kBvhLeafBit;
 }
 
-uint32_t SlotsOf(const BvhNode &node) noexcept
+uint32_t SlotsOf(const BvhNode &node, bool splitLeaves) noexcept
 {
-    return IsLeaf(node) ? (LeafCount(node) + SlotTriangles - 1) / SlotTriangles : 1u;
+    if (!IsLeaf(node))
+        return 1u;
+    return splitLeaves ? (LeafCount(node) + SlotTriangles - 1u) / SlotTriangles : 1u;
 }
 
 Bounds NodeBounds(const BvhNode &node) noexcept
@@ -69,7 +72,7 @@ Bounds TriangleBounds(const RayMesh &mesh, uint32_t first, uint32_t count)
 /// Greedily open the largest inner child until eight slots are in use.
 template <typename LeafBoundsFn>
 size_t CollapseHierarchy(const std::vector<BvhNode> &nodes, uint32_t index, std::array<Unit, WideArity> &units,
-                         LeafBoundsFn &&leafBounds)
+                         bool splitLeaves, LeafBoundsFn &&leafBounds)
 {
     std::array<uint32_t, WideArity> children;
     size_t childCount = 1;
@@ -83,15 +86,15 @@ size_t CollapseHierarchy(const std::vector<BvhNode> &nodes, uint32_t index, std:
         for (;;) {
             uint32_t slots = 0;
             for (size_t i = 0; i < childCount; ++i)
-                slots += SlotsOf(nodes[children[i]]);
+                slots += SlotsOf(nodes[children[i]], splitLeaves);
             int best = -1;
             double bestArea = -1.0;
             for (size_t i = 0; i < childCount; ++i) {
                 const auto &candidate = nodes[children[i]];
                 if (IsLeaf(candidate))
                     continue;
-                const auto opened =
-                    slots - 1 + SlotsOf(nodes[candidate.first]) + SlotsOf(nodes[candidate.second]);
+                const auto opened = slots - 1 + SlotsOf(nodes[candidate.first], splitLeaves) +
+                                    SlotsOf(nodes[candidate.second], splitLeaves);
                 const auto area = NodeBounds(candidate).Area();
                 if (opened <= WideArity && area > bestArea) {
                     best = static_cast<int>(i);
@@ -114,8 +117,13 @@ size_t CollapseHierarchy(const std::vector<BvhNode> &nodes, uint32_t index, std:
             units[unitCount++] = {true, child, 0, 0, NodeBounds(entry)};
             continue;
         }
-        for (uint32_t first = entry.first; first < entry.first + LeafCount(entry); first += SlotTriangles) {
-            const auto count = std::min(SlotTriangles, entry.first + LeafCount(entry) - first);
+        const uint32_t leafTotal = LeafCount(entry);
+        if (!splitLeaves) {
+            units[unitCount++] = {false, child, entry.first, leafTotal, NodeBounds(entry)};
+            continue;
+        }
+        for (uint32_t first = entry.first; first < entry.first + leafTotal; first += SlotTriangles) {
+            const auto count = std::min(SlotTriangles, entry.first + leafTotal - first);
             units[unitCount++] = {false, child, first, count, leafBounds(first, count)};
         }
     }
@@ -124,7 +132,7 @@ size_t CollapseHierarchy(const std::vector<BvhNode> &nodes, uint32_t index, std:
 
 size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity> &units)
 {
-    return CollapseHierarchy(mesh.nodes, index, units,
+    return CollapseHierarchy(mesh.nodes, index, units, true,
                              [&](uint32_t first, uint32_t count) { return TriangleBounds(mesh, first, count); });
 }
 
@@ -179,7 +187,7 @@ RayWideBvhBuild::RayWideBvhBuild(const RayMesh &mesh, uint32_t triangleBase, Ray
     : m_mesh(mesh), m_page(page), m_triangleBase(triangleBase), m_root(static_cast<uint32_t>(page.wideNodes.size()))
 {
     // A collapse cannot produce more wide nodes than the original binary tree.
-    if (mesh.nodes.size() > kBvhLeafBit - page.wideNodes.size())
+    if (mesh.nodes.size() > kMaxWideNodeIndex - page.wideNodes.size())
         throw std::length_error("Wide ray geometry exceeds its instance index range");
     page.wideNodes.emplace_back();
     m_pending.emplace_back(0u, m_root);

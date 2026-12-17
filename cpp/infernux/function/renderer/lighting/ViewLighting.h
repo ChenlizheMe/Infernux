@@ -20,7 +20,8 @@ class ViewLighting
 
     /// Returns true when light uniforms, shadow views and their bindings need to be republished.
     bool Prepare(const std::shared_ptr<const RenderLightingSource> &source, const RenderViewData &camera,
-                 uint32_t shadowResolution, std::initializer_list<ReceiverList> receivers);
+                 uint32_t shadowResolution, std::initializer_list<ReceiverList> receivers,
+                 uint64_t receiverSignature = 0);
 
     const SceneLightCollector &Lights() const noexcept
     {
@@ -40,6 +41,7 @@ class ViewLighting
         m_lights.Clear();
         m_valid = false;
         m_shadowResolution = 0;
+        m_receiverSignature = 0;
         m_visibleDepth = {};
         ++m_revision;
     }
@@ -50,6 +52,7 @@ class ViewLighting
     glm::vec3 m_position{0.0f};
     ShadowDepthRange m_visibleDepth{};
     uint32_t m_shadowResolution = 0;
+    uint64_t m_receiverSignature = 0;
     bool m_valid = false;
     uint64_t m_revision = 1;
     SceneLightCollector m_lights;

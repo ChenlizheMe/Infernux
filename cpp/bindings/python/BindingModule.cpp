@@ -6,6 +6,7 @@
 #if !defined(INFERNUX_PYBIND_WEB_PLAYER)
 #include <function/renderer/vk/GpuPassTiming.h>
 #endif
+#include <function/scene/physics/inxphygpu/InxPhyGpuContactReadback.h>
 
 PYBIND11_MODULE(_Infernux, module)
 {
@@ -161,6 +162,18 @@ PYBIND11_MODULE(_Infernux, module)
             return result;
         },
         pybind11::arg("reset") = false, "GPU totals per timed region since the last reset.");
+    module.def("_set_gpu_frame_trace", &infernux::vk::gpu_pass_timing::SetFrameTraceEnabled, pybind11::arg("enabled"));
+    module.def("_take_gpu_frame_trace", [] {
+        pybind11::list frames;
+        for (const auto &frame : infernux::vk::gpu_pass_timing::TakeFrameTrace()) {
+            pybind11::list regions;
+            for (const auto &region : frame.regions)
+                regions.append(pybind11::make_tuple(region.name, region.beginNs, region.endNs));
+            frames.append(pybind11::make_tuple(frame.completionEpoch, frame.fenceObservedNs,
+                                               frame.calibrationDeviationNs, std::move(regions), frame.computeSerial));
+        }
+        return frames;
+    });
     module.def(
         "set_gpu_compute_kernel_timing",
         [](bool enabled) { infernux::vk::gpu_pass_timing::SetComputeKernelsEnabled(enabled); },
@@ -181,6 +194,31 @@ PYBIND11_MODULE(_Infernux, module)
         pybind11::arg("reset") = false, "Per-entry GPU totals of background compute dispatches since the last reset.");
 #endif
     infernux::RegisterRenderPipelineBindings(module);
+    module.def(
+        "gpu_physics_readback_stats",
+        [](bool reset) {
+            pybind11::list result;
+            for (const auto &entry : infernux::physics::inxphygpu::SnapshotInxPhyGpuReadbackStats(reset)) {
+                pybind11::dict item;
+                item["purpose"] = entry.purpose;
+                item["packets"] = entry.packets;
+                item["standalone_packets"] = entry.standalonePackets;
+                item["transfer_bytes"] = entry.transferBytes;
+                item["payload_bytes"] = entry.payloadBytes;
+                item["host_wait_ns"] = entry.hostWaitNs;
+                item["packet_wall_ns"] = entry.packetWallNs;
+                item["host_read_ns"] = entry.hostReadNs;
+                item["host_decode_ns"] = entry.hostDecodeNs;
+                item["host_wait_ms"] = static_cast<double>(entry.hostWaitNs) * 1e-6;
+                item["packet_wall_ms"] = static_cast<double>(entry.packetWallNs) * 1e-6;
+                item["host_read_ms"] = static_cast<double>(entry.hostReadNs) * 1e-6;
+                item["host_decode_ms"] = static_cast<double>(entry.hostDecodeNs) * 1e-6;
+                result.append(std::move(item));
+            }
+            return result;
+        },
+        pybind11::arg("reset") = false,
+        "Per-purpose GPU physics readback packet counts, byte volumes, and host wait/read/decode times.");
     infernux::RegisterCommandBufferBindings(module);
     infernux::RegisterCpuComputeBindings(module);
     infernux::RegisterRandomBindings(module);

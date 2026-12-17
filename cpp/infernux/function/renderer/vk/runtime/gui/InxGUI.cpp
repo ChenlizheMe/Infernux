@@ -137,12 +137,23 @@ struct InxGUI::PendingTextureUpload
     }
 };
 
+struct ManagedAtlasTexture
+{
+    ImTextureData *owner = nullptr;
+    std::shared_ptr<rhi::TextureResource> resource;
+    uint64_t descriptorId = 0;
+    std::shared_ptr<ImGuiTextureAllocationLease> allocation;
+};
+
 struct InxGUI::BackendState
 {
     InxVkCoreModular *vkCore = nullptr;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     rhi::RenderTextureInitializations renderTextureInitializations;
     std::vector<PendingTextureUpload> pendingUploads;
+    std::vector<std::unique_ptr<ManagedAtlasTexture>> atlasTextures;
+    std::unordered_map<uint64_t, std::weak_ptr<ImGuiTextureAllocationLease>> atlasAllocations;
+    std::vector<unsigned char> atlasUploadScratch;
 };
 
 struct InxGUIBackendAccess
@@ -151,6 +162,7 @@ struct InxGUIBackendAccess
     {
         return std::exchange(gui.m_backend->renderTextureInitializations, {});
     }
+    static void UpdateAtlasTexture(InxGUI &gui, ImTextureData *tex);
 };
 
 rhi::RenderTextureInitializations TakeGuiRenderTextureInitializations(InxGUI &gui)
@@ -499,7 +511,13 @@ bool InxGUI::ReloadGUIFont()
     InxGUIContext::s_monoFont = nullptr;
     m_uiFont = nullptr;
     m_retiredFonts.reset();
-    io.Fonts->Clear();
+    io.Fonts->ClearFonts();
+    io.Fonts->TexMinWidth = 2048;
+    io.Fonts->TexMinHeight = 2048;
+    // Captured draw lists can still upload dirty rectangles from the old
+    // atlas until ImGui retires that texture on a subsequent frame.
+    if (io.Fonts->TexData)
+        ImFontAtlasTextureAdd(io.Fonts, io.Fonts->TexMinWidth, io.Fonts->TexMinHeight);
 
     float scaledSize = dpiState.fontSize * m_dpiScale;
     INXLOG_DEBUG("Loading fonts at ", scaledSize, "px (base ", dpiState.fontSize, " x scale ", m_dpiScale, ")");
@@ -1067,7 +1085,7 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
     if (drawData && drawData->Textures)
         for (ImTextureData *texture : *drawData->Textures)
             if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates)
-                ImGui_ImplVulkan_UpdateTexture(texture);
+                InxGUIBackendAccess::UpdateAtlasTexture(*this, texture);
     IndexDrawDataTextures();
     InvalidatePresentation();
 
@@ -1176,7 +1194,7 @@ void InxGUI::PrepareRuntimeFontTextures()
     for (ImFontAtlas *atlas : ImGui::GetCurrentContext()->FontAtlases) {
         for (ImTextureData *texture : atlas->TexList) {
             if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates)
-                ImGui_ImplVulkan_UpdateTexture(texture);
+                InxGUIBackendAccess::UpdateAtlasTexture(*this, texture);
         }
     }
 }
@@ -1206,7 +1224,7 @@ void InxGUI::RecordCommand(rhi::CommandRecordingHandle command)
                     continue;
             }
             if (texture->Status == ImTextureStatus_WantDestroy)
-                ImGui_ImplVulkan_UpdateTexture(texture);
+                InxGUIBackendAccess::UpdateAtlasTexture(*this, texture);
             if (texture->Status != ImTextureStatus_WantDestroy && !m_atlasRetirementEpochs.empty())
                 m_atlasRetirementEpochs.erase(texture);
         }
@@ -1320,6 +1338,20 @@ void InxGUI::Shutdown()
     }
     m_textures_umap.clear();
     m_textureNamesByDescriptor.clear();
+
+    if (m_backend) {
+        for (const auto &entry : m_backend->atlasTextures) {
+            ImGui_ImplVulkan_SetTextureLinearColor(ToVkDescriptorSet(entry->descriptorId), false);
+            if (m_imguiContext_ptr != nullptr && entry->owner != nullptr) {
+                entry->owner->SetTexID(ImTextureID_Invalid);
+                entry->owner->BackendUserData = nullptr;
+                entry->owner->SetStatus(ImTextureStatus_Destroyed);
+            }
+        }
+        m_backend->atlasTextures.clear();
+        m_backend->atlasAllocations.clear();
+        m_backend->atlasUploadScratch.clear();
+    }
 
     for (const auto &weak : m_textureAllocationLeases)
         if (const auto lease = weak.lock())
@@ -1553,6 +1585,173 @@ void RecordBufferToGuiImageCopy(VkCommandBuffer cmd, VkBuffer srcBuffer, VkDevic
                          nullptr, 1, &toSampled);
 }
 } // namespace
+
+void InxGUIBackendAccess::UpdateAtlasTexture(InxGUI &gui, ImTextureData *tex)
+{
+    if (!tex || tex->Status == ImTextureStatus_OK || tex->Status == ImTextureStatus_Destroyed)
+        return;
+
+    auto &backend = *gui.m_backend;
+    auto *core = backend.vkCore;
+    if (!core)
+        return;
+
+    if (tex->Status == ImTextureStatus_WantDestroy) {
+        if (tex->UnusedFrames < static_cast<int>(core->GetSwapchainImageCount()))
+            return;
+        auto it = std::find_if(backend.atlasTextures.begin(), backend.atlasTextures.end(),
+                               [tex](const auto &item) { return item->owner == tex; });
+        if (it != backend.atlasTextures.end()) {
+            ImGui_ImplVulkan_SetTextureLinearColor(ToVkDescriptorSet((*it)->descriptorId), false);
+            backend.atlasTextures.erase(it);
+            tex->SetTexID(ImTextureID_Invalid);
+            tex->BackendUserData = nullptr;
+            tex->SetStatus(ImTextureStatus_Destroyed);
+            return;
+        }
+        ImGui_ImplVulkan_UpdateTexture(tex);
+        return;
+    }
+
+    if (tex->Status != ImTextureStatus_WantCreate && tex->Status != ImTextureStatus_WantUpdates)
+        return;
+
+    const bool create = (tex->Status == ImTextureStatus_WantCreate);
+    if (tex->Format != ImTextureFormat_RGBA32 || tex->BytesPerPixel != 4 || tex->Width <= 0 || tex->Height <= 0) {
+        ImGui_ImplVulkan_UpdateTexture(tex);
+        return;
+    }
+
+    ManagedAtlasTexture *entry = nullptr;
+    if (!create) {
+        auto it = std::find_if(backend.atlasTextures.begin(), backend.atlasTextures.end(),
+                               [tex](const auto &item) { return item->owner == tex; });
+        if (it == backend.atlasTextures.end()) {
+            ImGui_ImplVulkan_UpdateTexture(tex);
+            return;
+        }
+        entry = it->get();
+    }
+
+    auto *owner = core->GetFrameWorkOwner();
+    if (core->IsShuttingDown() || (owner && !owner->IsAccepting()))
+        throw std::runtime_error("Font atlas upload owner stopped before submission");
+
+    auto &rhiDevice = core->GetDeviceContext().GetRhiDevice();
+    auto &resMgr = core->GetResourceManager();
+
+    std::unique_ptr<ManagedAtlasTexture> createdEntry;
+    if (create) {
+        IM_ASSERT(tex->TexID == ImTextureID_Invalid && tex->BackendUserData == nullptr);
+        const uint64_t fullBytes = static_cast<uint64_t>(tex->Width) * static_cast<uint64_t>(tex->Height) * 4u;
+        auto texResource =
+            CreateImmediateGuiTextureResource(rhiDevice, tex->Width, tex->Height, fullBytes, rhi::FilterMode::Linear);
+        const auto descriptor = ImGui_ImplVulkan_AddTexture(
+            rhiDevice.Resolve(texResource->GetSampler()), rhiDevice.Resolve(texResource->GetView()),
+            vkrender::kShaderReadOnlyLayout);
+        const uint64_t descriptorId = FromVkDescriptorSet(descriptor);
+        if (descriptorId == 0)
+            throw std::runtime_error("ImGui atlas descriptor allocation failed");
+
+        auto retire = [core](std::function<void()> destroy) {
+            core->GetRetirementQueue().Retire(std::move(destroy));
+        };
+        auto destroy = [descriptorId, texResource, &descriptors = rhiDevice.GetDescriptorManager()] {
+            descriptors.SetExternalUploadSource(ToVkDescriptorSet(descriptorId), {});
+            ImGui_ImplVulkan_RemoveTexture(ToVkDescriptorSet(descriptorId));
+        };
+        auto allocation = std::make_shared<ImGuiTextureAllocationLease>(std::move(retire), std::move(destroy));
+        createdEntry = std::make_unique<ManagedAtlasTexture>();
+        createdEntry->owner = tex;
+        createdEntry->resource = std::move(texResource);
+        createdEntry->descriptorId = descriptorId;
+        createdEntry->allocation = std::move(allocation);
+        entry = createdEntry.get();
+    }
+
+    std::vector<vkrender::AtlasCopyRegion> regions;
+    uint64_t totalBytes = 0;
+    const void *uploadSource = nullptr;
+
+    if (create) {
+        totalBytes = static_cast<uint64_t>(tex->Width) * static_cast<uint64_t>(tex->Height) * 4u;
+        uploadSource = tex->GetPixels();
+        regions.push_back(
+            {0u, 0, 0, static_cast<uint32_t>(tex->Width), static_cast<uint32_t>(tex->Height)});
+    } else {
+        const ImTextureRect *rectPtr = nullptr;
+        size_t rectCount = 0;
+        ImTextureRect fallbackRect = tex->UpdateRect;
+        if (!tex->Updates.empty()) {
+            rectPtr = tex->Updates.Data;
+            rectCount = static_cast<size_t>(tex->Updates.Size);
+        } else if (fallbackRect.w > 0 && fallbackRect.h > 0) {
+            rectPtr = &fallbackRect;
+            rectCount = 1;
+        }
+        regions.reserve(rectCount);
+        for (size_t i = 0; i < rectCount; ++i) {
+            const auto &r = rectPtr[i];
+            if (r.w == 0 || r.h == 0)
+                continue;
+            totalBytes = (totalBytes + 15u) & ~uint64_t{15u};
+            totalBytes += static_cast<uint64_t>(r.w) * static_cast<uint64_t>(r.h) * 4u;
+        }
+        if (totalBytes == 0) {
+            tex->Updates.resize(0);
+            tex->UpdateRect = {static_cast<unsigned short>(~0u), static_cast<unsigned short>(~0u), 0, 0};
+            tex->SetStatus(ImTextureStatus_OK);
+            return;
+        }
+        auto &scratch = backend.atlasUploadScratch;
+        if (scratch.size() < totalBytes)
+            scratch.resize(static_cast<size_t>(totalBytes));
+        uint64_t writeOffset = 0;
+        for (size_t i = 0; i < rectCount; ++i) {
+            const auto &r = rectPtr[i];
+            if (r.w == 0 || r.h == 0)
+                continue;
+            writeOffset = (writeOffset + 15u) & ~uint64_t{15u};
+            const size_t rowBytes = static_cast<size_t>(r.w) * 4u;
+            unsigned char *dst = scratch.data() + writeOffset;
+            for (int y = 0; y < static_cast<int>(r.h); ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
+                            tex->GetPixelsAt(static_cast<int>(r.x), static_cast<int>(r.y) + y), rowBytes);
+            }
+            regions.push_back({writeOffset, static_cast<int32_t>(r.x), static_cast<int32_t>(r.y),
+                               static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h)});
+            writeOffset += static_cast<uint64_t>(r.h) * rowBytes;
+        }
+        uploadSource = scratch.data();
+    }
+
+    vkrender::SubmitManagedAtlasUpload(rhiDevice, resMgr, *entry->resource, entry->descriptorId, create, regions.data(),
+                                       regions.size(), uploadSource, totalBytes, entry->allocation);
+    if (owner)
+        (void)owner->RecordAcceptedResource(FrameWorkResource::Transfer, totalBytes);
+
+    if (create) {
+        for (auto it = backend.atlasAllocations.begin(); it != backend.atlasAllocations.end();) {
+            if (it->second.expired())
+                it = backend.atlasAllocations.erase(it);
+            else
+                ++it;
+        }
+        gui.m_textureAllocationLeases.erase(
+            std::remove_if(gui.m_textureAllocationLeases.begin(), gui.m_textureAllocationLeases.end(),
+                           [](const auto &weak) { return weak.expired(); }),
+            gui.m_textureAllocationLeases.end());
+        backend.atlasAllocations[entry->descriptorId] = entry->allocation;
+        gui.m_textureAllocationLeases.push_back(entry->allocation);
+        tex->SetTexID(static_cast<ImTextureID>(entry->descriptorId));
+        tex->BackendUserData = entry;
+        backend.atlasTextures.push_back(std::move(createdEntry));
+    }
+
+    tex->Updates.resize(0);
+    tex->UpdateRect = {static_cast<unsigned short>(~0u), static_cast<unsigned short>(~0u), 0, 0};
+    tex->SetStatus(ImTextureStatus_OK);
+}
 
 uint64_t InxGUI::PublishImmediateRgba8TextureForImGui(const std::string &name, const unsigned char *pixels,
                                                       size_t byteCount, int width, int height, rhi::FilterMode filter,
@@ -1896,6 +2095,17 @@ std::shared_ptr<const ScreenUITexturePublication> InxGUI::AcquireScreenUITexture
         resource.pixelPublication = publication;
         return publication;
     }
+    if (m_backend) {
+        const auto managed = m_backend->atlasAllocations.find(textureId);
+        if (managed != m_backend->atlasAllocations.end()) {
+            if (auto allocation = managed->second.lock()) {
+                auto publication = std::make_shared<ScreenUITexturePublication>();
+                publication->textureId = textureId;
+                publication->allocation = std::move(allocation);
+                return publication;
+            }
+        }
+    }
     if (auto allocation = ImGui_ImplVulkan_AcquireAtlasAllocation(ToVkDescriptorSet(textureId))) {
         auto publication = std::make_shared<ScreenUITexturePublication>();
         publication->textureId = textureId;
@@ -2060,39 +2270,6 @@ uint64_t InxGUI::GetScheduledTextureReleaseBytes() const noexcept
     uint64_t bytes = m_textureResidency->retiringBytes;
     for (const auto &release : m_deferredTextureReleases)
         bytes += release.resource.residentBytes;
-    return bytes;
-}
-
-GpuEvictionCandidate InxGUI::PeekOldestImGuiTextureEvictable() const noexcept
-{
-    auto candidate = m_textures_umap.end();
-    for (auto entry = m_textures_umap.begin(); entry != m_textures_umap.end(); ++entry) {
-        if (entry->second.pinned || entry->second.lastUsedFrame >= m_guiFrameCounter)
-            continue;
-        if (candidate == m_textures_umap.end() || entry->second.lastUsedFrame < candidate->second.lastUsedFrame)
-            candidate = entry;
-    }
-    if (candidate == m_textures_umap.end())
-        return {};
-    return {candidate->second.lastUsedFrame, candidate->second.residentBytes, true};
-}
-
-uint64_t InxGUI::EvictOldestImGuiTexture()
-{
-    auto candidate = m_textures_umap.end();
-    for (auto entry = m_textures_umap.begin(); entry != m_textures_umap.end(); ++entry) {
-        if (entry->second.pinned || entry->second.lastUsedFrame >= m_guiFrameCounter)
-            continue;
-        if (candidate == m_textures_umap.end() || entry->second.lastUsedFrame < candidate->second.lastUsedFrame)
-            candidate = entry;
-    }
-    if (candidate == m_textures_umap.end())
-        return 0;
-    const uint64_t bytes = candidate->second.residentBytes;
-    m_textureNamesByDescriptor.erase(candidate->second.descriptorId);
-    DeferTextureRelease(std::move(candidate->second));
-    m_textures_umap.erase(candidate);
-    ++m_textureEvictionCount;
     return bytes;
 }
 

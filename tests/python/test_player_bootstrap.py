@@ -131,7 +131,8 @@ def test_plugin_preload_resolves_cooked_assets_before_scene_startup(monkeypatch,
     session = PlayerRuntimeSession(
         asset_database=object(),
         scheduler=types.SimpleNamespace(),
-        scene_service=types.SimpleNamespace(bind_runtime_catalog=lambda _catalog: None),
+        scene_service=types.SimpleNamespace(bind_runtime_catalog=lambda _catalog: None,
+                                            configure_compilation=lambda _compilation: None),
     )
 
     class PreloadObserved(Exception):
@@ -182,6 +183,7 @@ def test_plugin_preload_resolves_cooked_assets_before_scene_startup(monkeypatch,
             library = tmp_path / "Library"
             library.mkdir(exist_ok=True)
             (library / "RuntimeTypeRegistry.json").write_text('{"types": []}', encoding="utf-8")
+            (library / "SceneCompilation.json").write_text('[]', encoding="utf-8")
             template = Path(__file__).resolve().parents[2] / ("external/plugins/infernux_web/native/bootstrap.py")
             tree = ast.parse(template.read_text(encoding="utf-8"))
             function = next(
@@ -269,9 +271,7 @@ def test_player_activates_initial_scene_without_editor_deferred_tasks(monkeypatc
         activate_play=bootstrap._activate_initial_scene_for_play,
     )
 
-    bootstrap._enter_play_mode()
-    assert activated == [True]
-    # The first visible frame reaches the same gate after no-splash startup.
+    assert bootstrap._player_gui.begin_play_when_ready()
     assert bootstrap._player_gui.begin_play_when_ready()
     assert activated == [True]
     assert bootstrap._player_gui._play_started
@@ -299,7 +299,7 @@ def test_player_runtime_session_does_not_construct_editor_managers(tmp_path):
     assert getattr(bootstrap, "scene_file_manager", None) is None
 
 
-def test_player_run_prewarms_before_revealing_a_no_splash_scene(monkeypatch, tmp_path):
+def test_player_run_queues_startup_scene_before_the_first_frame():
     from infernux.engine.player_bootstrap import PlayerBootstrap
     from infernux.engine import startup_warmup
 
@@ -324,7 +324,6 @@ def test_player_run_prewarms_before_revealing_a_no_splash_scene(monkeypatch, tmp
     bootstrap._setup_game_camera = lambda: calls.append("camera")
     bootstrap._register_player_gui = lambda: calls.append("gui")
     bootstrap._load_initial_scene = lambda: calls.append("scene")
-    bootstrap._enter_play_mode = lambda: calls.append("play")
     bootstrap._pump_startup_events = lambda: calls.append("pump")
     bootstrap.runtime_session = object()
     bootstrap.splash_items = []
@@ -346,9 +345,6 @@ def test_player_run_prewarms_before_revealing_a_no_splash_scene(monkeypatch, tmp
         "gui",
         "pump",
         "scene",
-        "prepare",
-        "pump",
-        "play",
         "pump",
     ]
     assert startup_warmup.PlayerStartupWarmup((), scope="test").pump()
@@ -433,7 +429,7 @@ def test_player_supervisor_scene_override_resolves_cooked_catalog_artifact(monke
 
     class RuntimeSession:
         @staticmethod
-        def load_scene(path):
+        def queue_initial_scene(path):
             loaded.append(path)
             return True
 

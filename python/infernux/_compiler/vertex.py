@@ -32,6 +32,8 @@ class VertexDefinition:
             emitter.types = self.author.types.copy()
             emitter.functions = self.author.functions
             emitter.stage = "vertex" if method.name in {"deform", "project"} else None
+            if method.name in {"deform", "project"}:
+                code.append("[ForceInline]")
             code.extend(emitter.emit_function(method, emitter.functions["self." + method.name], method=True))
             ranges.extend(emitter.source_ranges)
             modules.update(emitter.required_modules)

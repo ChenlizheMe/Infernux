@@ -14,6 +14,8 @@ static const float HeightfieldContactSpacing = 1.0e-3;
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint4> convexScratch;
 [[vk::binding(10, 0)]] RWStructuredBuffer<uint> convexHorizon;
 [[vk::binding(11, 0)]] RWStructuredBuffer<Atomic<uint>> convexStatus;
+[[vk::binding(12, 0)]] StructuredBuffer<uint> advancedPairCount;
+[[vk::binding(13, 0)]] StructuredBuffer<uint> advancedPairs;
 
 ConvexGeometry heightfieldPrism(float3 a, float3 b, float3 c, float baseDepth)
 {
@@ -95,17 +97,18 @@ float4 loadHeightfieldPoint(uint base, uint index)
 }
 
 void publishHeightfieldPoint(uint world, uint4 pair, uint ordinal, uint base, uint index,
-                             ContactMaterial material, uint capacity)
+                             ContactMaterial material, uint capacity, inout bool emittedSupport)
 {
     const float4 point = loadHeightfieldPoint(base, index);
     const float3 normal = asfloat(convexScratch[base + 2u * index + 1u].xyz);
-    writeContact(world, pair, ordinal, point.w, point.xyz, makeBasis(normal), material, capacity);
+    writeContact(world, pair, ordinal, point.w, point.xyz, makeBasis(normal), material, capacity, emittedSupport);
 }
 
 void publishHeightfieldManifold(uint world, uint4 pair, uint count, uint deepest, uint base,
                                 ContactMaterial material, uint capacity)
 {
-    publishHeightfieldPoint(world, pair, 0, base, deepest, material, capacity);
+    bool emittedSupport = false;
+    publishHeightfieldPoint(world, pair, 0, base, deepest, material, capacity, emittedSupport);
     uint selected[4] = {deepest, NoIndex, NoIndex, NoIndex};
     const float3 start = loadHeightfieldPoint(base, deepest).xyz;
     const float3 normal = asfloat(convexScratch[base + 2u * deepest + 1u].xyz);
@@ -144,7 +147,7 @@ void publishHeightfieldManifold(uint world, uint4 pair, uint count, uint deepest
             end = chosen;
         else if (point == 2)
             third = chosen;
-        publishHeightfieldPoint(world, pair, point, base, best, material, capacity);
+        publishHeightfieldPoint(world, pair, point, base, best, material, capacity, emittedSupport);
     }
 }
 
@@ -230,9 +233,16 @@ void collideHeightfieldPair(uint world, uint4 pair, CollisionShape terrain, Coll
 void collide_heightfield(uint3 id : SV_DispatchThreadID)
 {
     const uint4 settings = contactSettings[0];
-    const uint pairCount = collisionWorkCount();
-    const uint worker = linearWorkIndex<ConvexCollisionThreads>(id);
-    if (worker >= min(pairCount, settings.w))
+    const uint pairCount = advancedPairCount[0];
+    const uint activeWorkers = min(pairCount, settings.w);
+    if (activeWorkers == 0u)
+        return;
+    const uint stride = clamp(8192u / activeWorkers, 1u, 8u);
+    const uint rawThread = linearWorkIndex<ConvexCollisionThreads>(id);
+    if ((rawThread % stride) != 0u)
+        return;
+    const uint worker = rawThread / stride;
+    if (worker >= activeWorkers)
         return;
     const uint4 layout = convexModel[0];
     const uint4 options = convexModel[1];
@@ -240,8 +250,9 @@ void collide_heightfield(uint3 id : SV_DispatchThreadID)
     const uint base = worker * (2u * layout.y + layout.z + 2u * candidateCapacity);
     const ConvexPolytope workspace = {base, base + 2u * layout.y, worker * layout.w, layout.y, layout.z, layout.w,
                                      0, 0, float3(0.0)};
-    for (uint item = worker; item < pairCount; item += settings.w)
+    for (uint advIdx = worker; advIdx < pairCount; advIdx += settings.w)
     {
+        const uint item = advancedPairs[advIdx];
         const CollisionCandidate candidate = collisionCandidate(item, settings.y);
         const uint4 pair = candidate.pair();
         const CollisionShape terrain = shapes[pair.x];

@@ -26,6 +26,7 @@ class VfsStat:
     alignment: int
     compressed: bool
     memory_mapped: bool
+    generation: int = 0
 
 
 class VfsRegistry:
@@ -95,6 +96,7 @@ class VfsRegistry:
             alignment=int(raw["alignment"]),
             compressed=bool(raw["compressed"]),
             memory_mapped=bool(raw["memory_mapped"]),
+            generation=int(raw.get("generation", 0)),
         )
 
     def list_entries(self, prefix: str = "") -> list[str]:

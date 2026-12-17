@@ -555,7 +555,9 @@ class EditorHandleRegistry:
             return
         import numpy as np
         matrix = np.asarray(camera.projection_matrix) @ np.asarray(camera.view_matrix)
-        ctx.push_clip_rect(viewport.image_min_x, viewport.image_min_y, viewport.image_max_x, viewport.image_max_y, True)
+        ctx.push_draw_list_clip_rect(
+            viewport.image_min_x, viewport.image_min_y, viewport.image_max_x, viewport.image_max_y
+        )
         try:
             for label in self._labels:
                 clip = matrix @ (*label.position, 1.0)
@@ -565,7 +567,7 @@ class EditorHandleRegistry:
                 y = viewport.image_min_y + (clip[1] / clip[3] + 1) * .5 * viewport.height + label.offset[1]
                 ctx.draw_text(float(x), float(y), label.text, *label.color, label.font_size)
         finally:
-            ctx.pop_clip_rect()
+            ctx.pop_draw_list_clip_rect()
 
     def retire_frame(self) -> None:
         """Cancel live capture and release all frame-scoped callback references."""

@@ -1,10 +1,12 @@
 #include "RayGeometry.h"
 #include "RayWideBvh.h"
 
+#include <core/threading/JobSystem.h>
 #include <function/renderer/InxRenderStruct.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -19,7 +21,7 @@ using spatial::Bounds;
 using spatial::BvhBuild;
 using spatial::BvhNode;
 using spatial::kBvhLeafBit;
-constexpr double RebuildCostRatio = 1.5;
+constexpr double RebuildCostRatio = 1.25;
 
 bool IsFinite(const glm::vec3 &value) noexcept
 {
@@ -51,6 +53,72 @@ Bounds TransformBounds(const Bounds &root, const glm::mat4 &matrix)
         result.maximum[row] = std::nextafter(static_cast<float>(high), std::numeric_limits<float>::infinity());
     }
     return result;
+}
+
+float UintAsFloat(uint32_t bits) noexcept
+{
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+RayMeshPlacement DecodeWideNodePlacement(const RayWideNode &node, uint32_t root, uint32_t wideIndex) noexcept
+{
+    const glm::vec3 origin(UintAsFloat(node.words[0][0]), UintAsFloat(node.words[0][1]), UintAsFloat(node.words[0][2]));
+    const uint32_t packedExp = node.words[0][3];
+    const glm::vec3 scale(UintAsFloat(((packedExp >> 0u) & 0xffu) << 23u),
+                          UintAsFloat(((packedExp >> 8u) & 0xffu) << 23u),
+                          UintAsFloat(((packedExp >> 16u) & 0xffu) << 23u));
+    RayMeshPlacement result;
+    result.root = root;
+    result.wideRoot = wideIndex;
+    uint32_t subCount = 0;
+    for (uint32_t slot = 0; slot < 8u; ++slot) {
+        const uint32_t half = slot >> 2u;
+        const uint32_t shift = 8u * (slot & 3u);
+        const uint32_t meta = (node.words[1][2u + half] >> shift) & 0xffu;
+        if (meta == 0u)
+            continue;
+        const uint32_t qloX = (node.words[2][0u + half] >> shift) & 0xffu;
+        const uint32_t qloY = (node.words[2][2u + half] >> shift) & 0xffu;
+        const uint32_t qloZ = (node.words[3][0u + half] >> shift) & 0xffu;
+        const uint32_t qhiX = (node.words[3][2u + half] >> shift) & 0xffu;
+        const uint32_t qhiY = (node.words[4][0u + half] >> shift) & 0xffu;
+        const uint32_t qhiZ = (node.words[4][2u + half] >> shift) & 0xffu;
+        const Bounds slotBounds{origin + glm::vec3(float(qloX), float(qloY), float(qloZ)) * scale,
+                                origin + glm::vec3(float(qhiX), float(qhiY), float(qhiZ)) * scale};
+        result.bounds.Include(slotBounds);
+        result.subBounds[subCount++] = slotBounds;
+    }
+    result.subBoundsCount = subCount > 1u ? subCount : 0u;
+    return result;
+}
+
+bool ExtractWideSubPlacements(const std::vector<RayWideNode> &wideNodes, uint32_t root, uint32_t wideRoot,
+                              std::vector<RayMeshPlacement> &out)
+{
+    if (wideRoot >= wideNodes.size())
+        return false;
+    const RayWideNode &node = wideNodes[wideRoot];
+    const uint32_t innerMask = (node.words[0][3] >> 24u) & 0xffu;
+    const uint32_t childBase = node.words[1][0];
+    uint32_t innerCount = 0;
+    for (uint32_t slot = 0; slot < 8u; ++slot) {
+        const uint32_t half = slot >> 2u;
+        const uint32_t shift = 8u * (slot & 3u);
+        const uint32_t meta = (node.words[1][2u + half] >> shift) & 0xffu;
+        if (meta == 0u)
+            continue;
+        if (((innerMask >> slot) & 1u) == 0u)
+            return false;
+        ++innerCount;
+    }
+    if (innerCount < 2u || uint64_t{childBase} + innerCount > wideNodes.size())
+        return false;
+    out.reserve(out.size() + innerCount);
+    for (uint32_t rank = 0; rank < innerCount; ++rank)
+        out.push_back(DecodeWideNodePlacement(wideNodes[childBase + rank], root, childBase + rank));
+    return true;
 }
 
 RayInstance EncodeInstance(const RayMeshInstance &instance)
@@ -396,6 +464,8 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
         const auto &mesh = s.meshes[s.meshIndex];
         if (mesh.nodes.empty()) {
             s.page.placements.emplace_back();
+            s.page.level1SubPlacements.emplace_back();
+            s.page.level2SubPlacements.emplace_back();
             --budget;
             continue;
         }
@@ -436,7 +506,7 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
             if (s.wideParts) {
                 auto &part = (*s.wideParts)[s.meshIndex];
                 wideRoot = PageOffset(s.page.wideNodes.size(), part.wideNodes.size());
-                if (uint64_t{wideRoot} + part.wideNodes.size() > spatial::kBvhLeafBit)
+                if (uint64_t{wideRoot} + part.wideNodes.size() > kMaxWideNodeIndex)
                     throw std::length_error("Wide ray geometry exceeds its instance index range");
                 const auto wideTriangleBase = PageOffset(s.page.wideTriangles.size(), part.wideTriangles.size());
                 // Worker output uses slice-local addresses. Relocate in the final page's stable draw order.
@@ -463,10 +533,67 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
             --budget;
         }
         const auto &bounds = mesh.nodes.front();
-        s.page.placements.push_back({{{bounds.minimum[0], bounds.minimum[1], bounds.minimum[2]},
-                                      {bounds.maximum[0], bounds.maximum[1], bounds.maximum[2]}},
-                                     s.root,
-                                     wideRoot});
+        RayMeshPlacement placement{{{bounds.minimum[0], bounds.minimum[1], bounds.minimum[2]},
+                                    {bounds.maximum[0], bounds.maximum[1], bounds.maximum[2]}},
+                                   s.root,
+                                   wideRoot};
+        if (!mesh.gpuRefit && !mesh.nodes.empty()) {
+            std::array<uint32_t, 8> frontier{0u};
+            uint32_t count = 1u;
+            for (uint32_t depth = 0; depth < 3; ++depth) {
+                std::array<uint32_t, 8> next{};
+                uint32_t nextCount = 0;
+                bool splitAny = false;
+                for (uint32_t idx = 0; idx < count; ++idx) {
+                    const auto &n = mesh.nodes[frontier[idx]];
+                    const bool isLeaf = (n.second & spatial::kBvhLeafBit) != 0u;
+                    if (!isLeaf && nextCount + (count - idx) < 8u && n.first < mesh.nodes.size() &&
+                        n.second < mesh.nodes.size()) {
+                        next[nextCount++] = n.first;
+                        next[nextCount++] = n.second;
+                        splitAny = true;
+                    } else {
+                        next[nextCount++] = frontier[idx];
+                    }
+                }
+                frontier = next;
+                count = nextCount;
+                if (!splitAny)
+                    break;
+            }
+            if (count > 1u) {
+                placement.subBoundsCount = count;
+                for (uint32_t idx = 0; idx < count; ++idx) {
+                    const auto &n = mesh.nodes[frontier[idx]];
+                    placement.subBounds[idx] = {{n.minimum[0], n.minimum[1], n.minimum[2]},
+                                                {n.maximum[0], n.maximum[1], n.maximum[2]}};
+                }
+            }
+        }
+        std::shared_ptr<const std::vector<RayMeshPlacement>> level1Sub;
+        std::shared_ptr<const std::vector<RayMeshPlacement>> level2Sub;
+        if (!mesh.gpuRefit && mesh.triangles.size() >= 1024u) {
+            std::vector<RayMeshPlacement> l1;
+            if (ExtractWideSubPlacements(s.page.wideNodes, s.root, wideRoot, l1)) {
+                if (mesh.triangles.size() >= 16384u) {
+                    std::vector<RayMeshPlacement> l2;
+                    l2.reserve(l1.size() * 8u);
+                    for (const auto &sub : l1) {
+                        std::vector<RayMeshPlacement> children;
+                        if (ExtractWideSubPlacements(s.page.wideNodes, s.root, sub.wideRoot, children))
+                            l2.insert(l2.end(), children.begin(), children.end());
+                        else
+                            l2.push_back(sub);
+                    }
+                    if (l2.size() > l1.size())
+                        level2Sub = std::make_shared<const std::vector<RayMeshPlacement>>(std::move(l2));
+                }
+                level1Sub = std::make_shared<const std::vector<RayMeshPlacement>>(std::move(l1));
+            }
+        }
+        s.page.placements.push_back(placement);
+        s.page.level1SubPlacements.push_back(std::move(level1Sub));
+        s.page.level2SubPlacements.push_back(std::move(level2Sub));
         s.cursor = 0;
     }
     return s.meshIndex == s.meshes.size();
@@ -508,7 +635,7 @@ struct RayInstancePageBuild::State
 
     void StartBuild()
     {
-        builder.emplace(bounds);
+        builder.emplace(bounds, 1u);
         phase = Phase::Build;
     }
 
@@ -535,13 +662,61 @@ bool RayInstancePageBuild::Advance(uint32_t budget)
     using Phase = State::Phase;
     switch (s.phase) {
     case Phase::Gather:
-        VisitWindow(s.cursor, s.instances.size(), budget, [&](size_t index) {
-            const auto &instance = s.instances[index];
-            s.bounds.push_back(TransformBounds(instance.mesh.bounds, instance.objectToWorld));
-            s.packed.push_back(EncodeInstance(instance));
-        });
+        if (s.cursor == 0 && budget >= s.instances.size() && s.instances.size() >= 512 &&
+            !JobSystem::Get().IsInline() && JobSystem::Get().GetWorkerCount() > 1) {
+            const size_t total = s.instances.size();
+            s.bounds.resize(total);
+            s.packed.resize(total);
+            std::exception_ptr gatherError;
+            std::mutex errorMutex;
+            const uint32_t workers = std::min<uint32_t>(JobSystem::Get().GetWorkerCount(),
+                                                        static_cast<uint32_t>((total + 255) / 256));
+            JobSystem::Get().ParallelFor(
+                workers,
+                [&](uint32_t workerIndex) {
+                    const size_t chunk = (total + workers - 1) / workers;
+                    const size_t begin = workerIndex * chunk;
+                    const size_t end = std::min(total, begin + chunk);
+                    try {
+                        for (size_t index = begin; index < end; ++index) {
+                            const auto &instance = s.instances[index];
+                            if (instance.mesh.subBoundsCount > 1u) {
+                                Bounds tight;
+                                for (uint32_t sub = 0; sub < instance.mesh.subBoundsCount; ++sub)
+                                    tight.Include(TransformBounds(instance.mesh.subBounds[sub], instance.objectToWorld));
+                                s.bounds[index] = tight;
+                            } else {
+                                s.bounds[index] = TransformBounds(instance.mesh.bounds, instance.objectToWorld);
+                            }
+                            s.packed[index] = EncodeInstance(instance);
+                        }
+                    } catch (...) {
+                        std::lock_guard lock(errorMutex);
+                        if (!gatherError)
+                            gatherError = std::current_exception();
+                    }
+                },
+                JobDomain::Render, JobPriority::Normal);
+            if (gatherError)
+                std::rethrow_exception(gatherError);
+            s.cursor = total;
+            budget -= static_cast<uint32_t>(total);
+        } else {
+            VisitWindow(s.cursor, s.instances.size(), budget, [&](size_t index) {
+                const auto &instance = s.instances[index];
+                if (instance.mesh.subBoundsCount > 1u) {
+                    Bounds tight;
+                    for (uint32_t sub = 0; sub < instance.mesh.subBoundsCount; ++sub)
+                        tight.Include(TransformBounds(instance.mesh.subBounds[sub], instance.objectToWorld));
+                    s.bounds.push_back(tight);
+                } else {
+                    s.bounds.push_back(TransformBounds(instance.mesh.bounds, instance.objectToWorld));
+                }
+                s.packed.push_back(EncodeInstance(instance));
+            });
+        }
         if (s.cursor == s.instances.size()) {
-            if (s.previous) {
+            if (s.previous && s.previous->primitiveOrder.size() == s.bounds.size()) {
                 s.refit.emplace(*s.previous, s.bounds);
                 s.phase = Phase::Refit;
             } else {
@@ -640,7 +815,7 @@ RayPageUpload::RayPageUpload(const RayMeshPage &page)
     // Word 0: BVH2 nodes, positions, triangles, attributes. Word 1: wide nodes,
     // wide leaf triangles.
     bytes = m_headerBytes;
-    for (size_t index = 0; index < 6; ++index) {
+    for (size_t index = 0; index < m_sections.size(); ++index) {
         m_header[index / 4][index % 4] = PageWordOffset(bytes);
         bytes += m_sections[index].bytes;
     }
@@ -650,9 +825,9 @@ RayPageUpload::RayPageUpload(const RayMeshPage &page)
 RayPageUpload::RayPageUpload(const RayInstancePage &page, RayGeometryStatus status, uint32_t visibilitySerial,
                              const std::vector<RayGeometryWord> &visibility)
     : m_headerBytes(sizeof(m_header)),
-      m_sections{MeshSection(page.nodes),     MeshSection(page.instances),
-                 MeshSection(visibility),     MeshSection(page.emissiveRanges),
-                 MeshSection(page.emissiveTriangles)}
+      m_sections{MeshSection(page.nodes),             MeshSection(page.instances),
+                 MeshSection(visibility),             MeshSection(page.emissiveRanges),
+                 MeshSection(page.emissiveTriangles), MeshSection(page.emissiveBounds)}
 {
     const auto instances = m_headerBytes + m_sections[0].bytes;
     const auto shadowHistory = instances + m_sections[1].bytes;
@@ -664,13 +839,18 @@ RayPageUpload::RayPageUpload(const RayInstancePage &page, RayGeometryStatus stat
     m_header[2] = {PageWordOffset(emissiveRanges), PageWordOffset(emissiveTriangles),
                    static_cast<uint32_t>(page.emissiveTriangles.size()),
                    static_cast<uint32_t>(page.emissiveRanges.size())};
-    bytes = emissiveTriangles + m_sections[4].bytes;
+    bytes = emissiveTriangles + m_sections[4].bytes + m_sections[5].bytes;
     (void)PageWordOffset(bytes);
 }
 
 RayGeometryBytes RayPageUpload::Section(size_t index) const noexcept
 {
     return index ? m_sections[index - 1] : RayGeometryBytes{m_header.data(), m_headerBytes};
+}
+
+spatial::Bounds TransformRayBounds(const spatial::Bounds &root, const glm::mat4 &matrix)
+{
+    return TransformBounds(root, matrix);
 }
 
 } // namespace infernux::raytracing

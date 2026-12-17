@@ -53,6 +53,7 @@ void ScriptableRenderContext::BeginViewCapture(std::shared_ptr<const RenderWorld
     m_recordedPlan = std::make_shared<RenderViewPlan>();
     m_recordedPlan->world = m_renderWorldOwner;
     m_recordedPlan->view = m_cachedCameraView;
+    m_checkedGraphRevision.reset();
     m_captureCompletedWorld = completedWorld;
 }
 
@@ -75,6 +76,7 @@ void ScriptableRenderContext::SetupCameraProperties()
 
 bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
 {
+    m_checkedGraphRevision.reset();
     m_graphRejection.clear();
     try {
         if (!m_recordedPlan)
@@ -171,11 +173,15 @@ bool ScriptableRenderContext::IsGraphRevisionCurrent(uint64_t revision) const
         return m_recordedPlan->graph->sourceRevision == revision;
     if (m_prepareInitialFullscreen)
         return false;
-    if (m_execution && !m_execution->isCurrent(*this, revision))
-        return false;
-    return m_retainedPlan && m_retainedPlan->graph &&
-           IsRenderGraphPublicationCurrent(*m_retainedPlan->graph, revision, m_captureServices.prepareMaterial,
-                                           m_captureServices.acquireProgram);
+    if (m_checkedGraphRevision && m_checkedGraphRevision->first == revision)
+        return m_checkedGraphRevision->second;
+    const bool current = (!m_execution || m_execution->isCurrent(*this, revision)) && m_retainedPlan &&
+                         m_retainedPlan->graph &&
+                         IsRenderGraphPublicationCurrent(*m_retainedPlan->graph, revision,
+                                                         m_captureServices.prepareMaterial,
+                                                         m_captureServices.acquireProgram);
+    m_checkedGraphRevision = std::pair{revision, current};
+    return current;
 }
 
 int ScriptableRenderContext::GetOutputSamples() const noexcept
@@ -344,74 +350,38 @@ void ScriptableRenderContext::ExecuteCommandBuffer(CommandBuffer &cmd)
 RenderDomainMask ScriptableRenderContext::ProcessPendingCommandBuffers()
 {
     RenderDomainMask appendedDomains = 0;
-    for (const auto &command : m_pendingCommands) {
-        switch (command.type) {
-        case RenderCommandType::DrawMesh: {
-            const auto &params = std::get<DrawMeshParams>(command.data);
-            if (!params.geometry || !params.material)
-                break;
-            DrawCall draw;
-            if (params.geometry->subMeshes.empty()) {
-                draw.indexStart = 0;
-                draw.indexCount = static_cast<uint32_t>(params.geometry->indices.size());
-                draw.vertexStart = 0;
-            } else {
-                const auto &submesh = params.geometry->subMeshes.at(static_cast<size_t>(params.submeshIndex));
-                draw.indexStart = submesh.indexStart;
-                draw.indexCount = submesh.indexCount;
-            }
-            draw.worldMatrix = params.worldMatrix;
-            draw.material = params.material;
-            draw.parameterBlock = params.parameterBlock;
-            draw.objectId = params.objectId;
-            draw.layerMask = 1u;
-            draw.frustumVisible = true;
-            draw.castsShadows = false;
-            draw.worldBounds = params.worldBounds;
-            draw.meshVertices = params.vertices;
-            draw.meshIndices = params.indices;
-            draw.meshIndexFormat = params.meshIndexFormat;
-            draw.meshDataOwner = params.geometry;
-            draw.meshAssetGuid = params.meshGuid;
-            draw.meshRuntimeVersion = params.meshGeneration;
-            draw.meshUsesDetachedStorage = params.meshGuid.empty();
-            m_orderedDrawCalls.push_back(std::move(draw));
-            appendedDomains |= RenderDomainBit(RenderDomain::SceneGeometry);
-            break;
+    for (const auto &params : m_pendingCommands) {
+        if (!params.geometry || !params.material)
+            continue;
+        DrawCall draw;
+        if (params.geometry->subMeshes.empty()) {
+            draw.indexStart = 0;
+            draw.indexCount = static_cast<uint32_t>(params.geometry->indices.size());
+            draw.vertexStart = 0;
+        } else {
+            const auto &submesh = params.geometry->subMeshes.at(static_cast<size_t>(params.submeshIndex));
+            draw.indexStart = submesh.indexStart;
+            draw.indexCount = submesh.indexCount;
         }
-
-        // Public recording rejects these commands. Treat their presence in
-        // a stream as a contract violation, never as successful execution.
-        case RenderCommandType::ClearRenderTarget:
-        case RenderCommandType::SetRenderTarget:
-        case RenderCommandType::GetTemporaryRT:
-        case RenderCommandType::ReleaseTemporaryRT:
-            throw std::logic_error("Unsupported CommandBuffer target command reached execution; "
-                                   "use RenderGraph pass write_color/write_depth and set_clear");
-        }
+        draw.worldMatrix = params.worldMatrix;
+        draw.material = params.material;
+        draw.parameterBlock = params.parameterBlock;
+        draw.objectId = params.objectId;
+        draw.layerMask = 1u;
+        draw.frustumVisible = true;
+        draw.castsShadows = false;
+        draw.worldBounds = params.worldBounds;
+        draw.meshVertices = params.vertices;
+        draw.meshIndices = params.indices;
+        draw.meshIndexFormat = params.meshIndexFormat;
+        draw.meshDataOwner = params.geometry;
+        draw.meshAssetGuid = params.meshGuid;
+        draw.meshRuntimeVersion = params.meshGeneration;
+        draw.meshUsesDetachedStorage = params.meshGuid.empty();
+        m_orderedDrawCalls.push_back(std::move(draw));
+        appendedDomains |= RenderDomainBit(RenderDomain::SceneGeometry);
     }
     m_pendingCommands.clear();
     return appendedDomains;
-}
-
-bool ScriptableRenderContext::IsCommandImplemented(RenderCommandType type) noexcept
-{
-    switch (type) {
-    case RenderCommandType::DrawMesh:
-        return true;
-    case RenderCommandType::GetTemporaryRT:
-    case RenderCommandType::ReleaseTemporaryRT:
-    case RenderCommandType::ClearRenderTarget:
-    case RenderCommandType::SetRenderTarget:
-        return false;
-    }
-    return false;
-}
-
-RenderTargetHandle ScriptableRenderContext::GetCameraTarget() const
-{
-    // Returns the sentinel CAMERA_TARGET_HANDLE.
-    // At execution time, this resolves to the scene render target's resolved color image.
-    return CAMERA_TARGET_HANDLE;
 }
 } // namespace infernux

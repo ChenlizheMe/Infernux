@@ -42,11 +42,18 @@ template <typename Callback> class InspectorScopeExit final
     InspectorScopeExit &operator=(const InspectorScopeExit &) = delete;
     ~InspectorScopeExit()
     {
-        m_callback();
+        Finish();
+    }
+
+    void Finish()
+    {
+        if (std::exchange(m_active, false))
+            m_callback();
     }
 
   private:
     Callback m_callback;
+    bool m_active = true;
 };
 
 template <typename Callback> InspectorScopeExit<Callback> MakeInspectorScopeExit(Callback callback)
@@ -500,27 +507,34 @@ void InspectorPanel::RenderPropertiesModule(InxGUIContext *ctx, float height)
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(fieldSpacing.x * dpi, fieldSpacing.y * dpi));
             auto styleGuard = MakeInspectorScopeExit([] { ImGui::PopStyleVar(2); });
 
-            bool multi = isMultiSelection && isMultiSelection();
-            if (multi) {
-                auto ids = getSelectedIds ? getSelectedIds() : std::vector<uint64_t>{};
-                if (ids.size() > 1) {
-                    RenderMultiEdit(ctx, ids);
-                } else {
-                    const ImVec2 avail = ImGui::GetContentRegionAvail();
-                    const char *hint = Tr("inspector.no_objects_selected").c_str();
-                    const ImVec2 textSize = ImGui::CalcTextSize(hint);
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, (avail.x - textSize.x) * 0.5f));
-                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (std::max)(0.0f, (avail.y - textSize.y) * 0.35f));
-                    ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Color("TEXT_DISABLED"));
-                    ImGui::TextUnformatted(hint);
-                    ImGui::PopStyleColor();
-                }
-            } else {
-                if (m_selectedObjectId != 0) {
+            try {
+                bool multi = isMultiSelection && isMultiSelection();
+                if (multi) {
+                    auto ids = getSelectedIds ? getSelectedIds() : std::vector<uint64_t>{};
+                    if (ids.size() > 1) {
+                        RenderMultiEdit(ctx, ids);
+                    } else {
+                        const ImVec2 avail = ImGui::GetContentRegionAvail();
+                        const char *hint = Tr("inspector.no_objects_selected").c_str();
+                        const ImVec2 textSize = ImGui::CalcTextSize(hint);
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, (avail.x - textSize.x) * 0.5f));
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (std::max)(0.0f, (avail.y - textSize.y) * 0.35f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Color("TEXT_DISABLED"));
+                        ImGui::TextUnformatted(hint);
+                        ImGui::PopStyleColor();
+                    }
+                } else if (m_selectedObjectId != 0) {
                     RenderSingleObject(ctx, m_selectedObjectId);
                 } else {
                     ctx->EmptyState("##inspector_empty", "glyphs/picker", Tr("inspector.no_object_selected"),
                                     Tr("inspector.empty_hint"));
+                }
+                m_propertiesDrawErrorReported = false;
+            } catch (const std::exception &error) {
+                InvalidateObjectCaches();
+                if (!m_propertiesDrawErrorReported) {
+                    INXLOG_ERROR("Inspector properties draw failed: ", error.what());
+                    m_propertiesDrawErrorReported = true;
                 }
             }
         }
@@ -694,6 +708,7 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
     const float cardLeft = ImGui::GetCursorScreenPos().x;
     const float cardRight = cardLeft + ImGui::GetContentRegionAvail().x;
     ctx->BeginFramedGroup(12.0f, 10.0f, 0.0f, {cardColor.x, cardColor.y, cardColor.z, cardColor.w}, {0, 0, 0, 0});
+    auto cardGuard = MakeInspectorScopeExit([ctx] { ctx->EndFramedGroup(); });
     RenderObjectHeader(ctx, objId, info);
 
     // Tag & Layer
@@ -733,7 +748,7 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
     m_subTransform += std::chrono::duration<double, std::milli>(t3 - t2).count();
 #endif
 
-    ctx->EndFramedGroup();
+    cardGuard.Finish();
     const float cardTop = ImGui::GetItemRectMin().y;
     theme_drawing::CutTopRightCorner(ImGui::GetWindowDrawList(), ImVec2(cardLeft, cardTop),
                                      ImVec2(cardRight, ImGui::GetItemRectMax().y),
@@ -795,13 +810,13 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
         {
             const char *ctxPopupId = comp.isScript ? "py_comp_ctx" : "comp_ctx";
             if (ctx->BeginPopup(ctxPopupId)) {
+                auto popupGuard = MakeInspectorScopeExit([ctx] { ctx->EndPopup(); });
                 if (renderComponentContextMenu) {
                     componentRemoved =
                         renderComponentContextMenu(ctx, objId, comp.typeName, comp.componentId, comp.isNative);
                     if (compIndex + 1 < components.size())
                         verifyLiveComponents = true;
                 }
-                ctx->EndPopup();
             }
         }
 
@@ -1008,12 +1023,14 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
     const float dpi = ctx->GetDpiScale();
     int n = static_cast<int>(ids.size());
     ImGui::PushID("multi_edit");
+    auto multiIdGuard = MakeInspectorScopeExit([] { ImGui::PopID(); });
 
     if (!ids.empty()) {
         const auto &transformSnapshot = GetMultiTransformSnapshot(ids);
         const auto &transformComponentIds = transformSnapshot.componentIds;
         const auto color = EditorThemeRegistry::Color("ROLE_BG_SURFACE");
         ctx->BeginFramedGroup(12, 10, 0, {color.x, color.y, color.z, color.w}, {0, 0, 0, 0});
+        auto cardGuard = MakeInspectorScopeExit([ctx] { ctx->EndFramedGroup(); });
         const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         ctx->PushUIFont(EditorThemeRegistry::Float("EDITOR_TITLE_FONT_SIZE"));
         ImGui::AlignTextToFramePadding();
@@ -1028,9 +1045,9 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
         ImGui::EndDisabled();
 
         if (ctx->BeginPopup("multi_transform_ctx")) {
+            auto popupGuard = MakeInspectorScopeExit([ctx] { ctx->EndPopup(); });
             if (renderComponentContextMenu && transformComponentIds.size() == ids.size())
                 renderComponentContextMenu(ctx, ids.front(), "Transform", transformComponentIds.front(), true);
-            ctx->EndPopup();
         }
 
 #if INFERNUX_FRAME_PROFILE
@@ -1050,7 +1067,7 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
         }
         ImGui::Separator();
         RenderMultiTransform(ctx, ids, hideTransformScale, drivenTransformProperties);
-        ctx->EndFramedGroup();
+        cardGuard.Finish();
         ctx->RecordSemanticItem("object_header", Tr("inspector.multiple_selection"), true, "inspector.multi.header");
         ImGui::Dummy(ImVec2(0.0f, EditorThemeRegistry::Float("INSPECTOR_SECTION_GAP") * dpi));
 #if INFERNUX_FRAME_PROFILE
@@ -1089,6 +1106,7 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
             }
             InspectorComponentCard card(ctx, comp.typeName);
             ImGui::PushID(static_cast<int>(comp.componentId));
+            auto componentIdGuard = MakeInspectorScopeExit([] { ImGui::PopID(); });
 
             const uint64_t iconId = getComponentIconId ? getComponentIconId(comp.typeName, comp.isScript) : comp.iconId;
 
@@ -1106,13 +1124,13 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
             bool componentRemoved = false;
             const char *contextPopupId = comp.isScript ? "multi_py_comp_ctx" : "multi_comp_ctx";
             if (ctx->BeginPopup(contextPopupId)) {
+                auto popupGuard = MakeInspectorScopeExit([ctx] { ctx->EndPopup(); });
                 if (renderComponentContextMenu) {
                     componentRemoved = renderComponentContextMenu(ctx, ids.front(), comp.typeName,
                                                                   entry.componentIds.front(), comp.isNative);
                     if (compIndex + 1 < commonComponents.size())
                         verifyLiveMultiComponents = true;
                 }
-                ctx->EndPopup();
             }
 
             if (!componentRemoved && componentHeader.enabled != comp.enabled) {
@@ -1146,7 +1164,6 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
             }
             ImGui::Dummy(ImVec2(0.0f, EditorThemeRegistry::Float("INSPECTOR_SECTION_GAP") * dpi));
 
-            ImGui::PopID();
         }
 #if INFERNUX_FRAME_PROFILE
         auto componentBodiesEnd = clock::now();
@@ -1162,7 +1179,6 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
         RenderAddComponentPopup(ctx);
     }
 
-    ImGui::PopID();
 }
 
 // ============================================================================
@@ -1173,6 +1189,7 @@ void InspectorPanel::RenderObjectHeader(InxGUIContext *ctx, uint64_t objId, cons
 {
     const bool captureSemantics = InxGUISemantics::IsCaptureEnabled();
     ImGui::BeginGroup();
+    auto groupGuard = MakeInspectorScopeExit([] { ImGui::EndGroup(); });
     const float dpi = ctx->GetDpiScale();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + (26.0f * dpi - ImGui::GetTextLineHeight()) * 0.5f));
@@ -1230,12 +1247,11 @@ void InspectorPanel::RenderObjectHeader(InxGUIContext *ctx, uint64_t objId, cons
             ctx->RecordSemanticItem("button", Tr("inspector.transform_options"), true,
                                     "inspector.object." + std::to_string(objId) + ".transform_options");
         if (ctx->BeginPopup("transform_ctx")) {
+            auto popupGuard = MakeInspectorScopeExit([ctx] { ctx->EndPopup(); });
             if (renderComponentContextMenu)
                 renderComponentContextMenu(ctx, objId, "Transform", info.transformComponentId, true);
-            ctx->EndPopup();
         }
     }
-    ImGui::EndGroup();
 }
 
 // ============================================================================
@@ -1283,6 +1299,7 @@ void InspectorPanel::RenderTagLayerRow(InxGUIContext *ctx, uint64_t objId, const
     // --- Tag (left column) ---
     ImGui::SetCursorPosX(rowStartX + outerInset);
     ImGui::BeginGroup();
+    auto tagGuard = MakeInspectorScopeExit([] { ImGui::EndGroup(); });
     ctx->PushMonoFont();
     ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Color("TEXT_DISABLED"));
     ImGui::TextUnformatted(Tr("inspector.tag_kicker").c_str());
@@ -1315,10 +1332,11 @@ void InspectorPanel::RenderTagLayerRow(InxGUIContext *ctx, uint64_t objId, const
         }
     }
 
-    ImGui::EndGroup();
+    tagGuard.Finish();
     // --- Layer (right column) ---
     ImGui::SameLine(0.0f, columnGap);
     ImGui::BeginGroup();
+    auto layerGuard = MakeInspectorScopeExit([] { ImGui::EndGroup(); });
     ctx->PushMonoFont();
     ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Color("TEXT_DISABLED"));
     ImGui::TextUnformatted(Tr("inspector.layer_kicker").c_str());
@@ -1340,7 +1358,6 @@ void InspectorPanel::RenderTagLayerRow(InxGUIContext *ctx, uint64_t objId, const
             m_cachedObjInfo.layer = newLayer;
         }
     }
-    ImGui::EndGroup();
 }
 
 // ============================================================================

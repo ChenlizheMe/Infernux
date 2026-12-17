@@ -9,6 +9,14 @@
 #include "contact_row_dispatch.slang"
 #include "world_prefix.slang"
 
+ContactBasis planeCapsuleContactBasis(ContactBasis basis, float3 capsuleAxis)
+{
+    const float3 projected = capsuleAxis - basis.normal * dot(basis.normal, capsuleAxis);
+    const float projectedLength = length(projected);
+    const float3 tangent = projectedLength < 0.5 ? basis.tangent : projected / projectedLength;
+    return {basis.normal, tangent, cross(basis.normal, tangent)};
+}
+
 struct PrimitivePoint
 {
     float3 point;
@@ -156,17 +164,22 @@ void writePlaneCylinderContacts(uint world, uint4 pair, float3 plane, ContactBas
     const float farDistance = centerDistance - capOffset + radialDistance;
     const float sideDistance = centerDistance + capOffset - 0.5 * radialDistance;
     const float3 sidePoint = nearCap - 0.5 * radial - normal * (0.5 * sideDistance);
+    bool emittedSupport = false;
     writeContact(world, pair, 0, nearDistance, nearCap + radial - normal * (0.5 * nearDistance), basis, material,
-                 capacity);
+                 capacity, emittedSupport);
     writeContact(world, pair, 1, farDistance,
-                 cylinder.position.xyz - endOffset + radial - normal * (0.5 * farDistance), basis, material, capacity);
-    writeContact(world, pair, 2, sideDistance, sidePoint + lateral, basis, material, capacity);
-    writeContact(world, pair, 3, sideDistance, sidePoint - lateral, basis, material, capacity);
+                 cylinder.position.xyz - endOffset + radial - normal * (0.5 * farDistance), basis, material, capacity,
+                 emittedSupport);
+    writeContact(world, pair, 2, sideDistance, sidePoint + lateral, basis, material, capacity, emittedSupport);
+    writeContact(world, pair, 3, sideDistance, sidePoint - lateral, basis, material, capacity, emittedSupport);
 }
 
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint4> narrowphaseDispatches;
 [[vk::binding(9, 0)]] StructuredBuffer<uint> candidateCounts;
 [[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> narrowphaseStatus;
+[[vk::binding(12, 0)]] RWStructuredBuffer<Atomic<uint>> advancedPairCount;
+[[vk::binding(13, 0)]] RWStructuredBuffer<uint> advancedPairs;
+[[vk::binding(14, 0)]] RWStructuredBuffer<Atomic<uint>> meshFallbackWork;
 
 uint resetNarrowphaseWorld(uint world, uint capacity)
 {
@@ -178,13 +191,30 @@ uint resetNarrowphaseWorld(uint world, uint capacity)
 void publishNarrowphaseGrids(uint pairs)
 {
     candidateOffsets[0] = 0;
+    advancedPairCount[0].store(0);
     contactRowTileCount[0].store(0);
     contactRowGrid[0].store(0);
     contactRowGrid[1].store(1);
     contactRowGrid[2].store(1);
     contactRowGrid[3].store(0);
     narrowphaseDispatches[0] = linearDispatch<PrimitiveCollisionThreads>(pairs);
-    narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, contactSettings[0].w));
+    narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(0);
+    narrowphaseDispatches[2] = linearDispatch<ConvexCollisionThreads>(0);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_advanced_narrowphase()
+{
+    const uint advCount = advancedPairCount[0].load();
+    const uint activeWorkers = min(advCount, contactSettings[0].w);
+    const uint stride = activeWorkers > 0u ? clamp(8192u / activeWorkers, 1u, 8u) : 1u;
+    narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(activeWorkers * stride);
+    narrowphaseDispatches[2] = linearDispatch<ConvexCollisionThreads>(advCount);
+    meshFallbackWork[0].store(0u);
+    meshFallbackWork[1].store(0u);
+    meshFallbackWork[2].store(1u);
+    meshFallbackWork[3].store(1u);
 }
 
 [shader("compute")]
@@ -219,7 +249,7 @@ void prepare_narrowphase(uint lane : SV_GroupIndex)
         publishNarrowphaseGrids(total);
 }
 
-void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
+bool collidePrimitivePair(uint4 pair, uint world, uint4 settings)
 {
     const uint geometryBase = world * settings.x;
     const CollisionShape a = shapes[pair.x];
@@ -233,13 +263,14 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
     const bool boxPair = typeA == GeomBox && typeB == GeomBox &&
                          (contactSettings[1].x & UseConvexBoxes) == 0;
     if (!planePair && !spherePair && !capsulePair && !boxPair)
-        return;
+        return false;
 
     const CartesianFrame frameA = geometryFrames[geometryBase + pair.x];
     const CartesianFrame frameB = geometryFrames[geometryBase + pair.y];
     const float3 centerA = frameA.position.xyz;
     const float3 centerB = frameB.position.xyz;
     const ContactMaterial material = resolveMaterial(world, pair, settings.x, contactSettings[1].w);
+    bool emittedSupport = false;
     if (boxPair)
     {
         const float margin = material.parameters.x + material.parameters.y;
@@ -250,10 +281,10 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
             for (uint i = 0; i < manifold.count; ++i)
             {
                 const float4 point = manifold.points[i];
-                writeContact(world, pair, i, point.w, point.xyz, basis, material, settings.z);
+                writeContact(world, pair, i, point.w, point.xyz, basis, material, settings.z, emittedSupport);
             }
         }
-        return;
+        return true;
     }
     if (spherePair)
     {
@@ -273,8 +304,9 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
             }
             result = sphereContact(centerA, a.size.x, closest, b.size.x);
         }
-        writeContact(world, pair, 0, result.distance, result.point, makeBasis(result.normal), material, settings.z);
-        return;
+        writeContact(world, pair, 0, result.distance, result.point, makeBasis(result.normal), material, settings.z,
+                     emittedSupport);
+        return true;
     }
     if (capsulePair)
     {
@@ -286,9 +318,9 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
             {
                 const PrimitivePoint result = i == 0 ? first : second;
                 writeContact(world, pair, i, result.distance, result.point, makeBasis(result.normal), material,
-                             settings.z);
+                             settings.z, emittedSupport);
             }
-            return;
+            return true;
         }
         const float3 halfA = frameAxis(frameA, 2) * a.size.y;
         const float3 halfB = frameAxis(frameB, 2) * b.size.y;
@@ -303,9 +335,10 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
             const float2 weights = i == 0 ? first : second;
             const PrimitivePoint result = sphereContact(startA + spanA * weights.x, a.size.x,
                                                         startB + spanB * weights.y, b.size.x);
-            writeContact(world, pair, i, result.distance, result.point, makeBasis(result.normal), material, settings.z);
+            writeContact(world, pair, i, result.distance, result.point, makeBasis(result.normal), material, settings.z,
+                         emittedSupport);
         }
-        return;
+        return true;
     }
 
     const float3 normal = frameAxis(frameA, 2);
@@ -313,16 +346,13 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
     if (typeB == GeomCylinder)
     {
         writePlaneCylinderContacts(world, pair, centerA, basis, frameB, b.size.xy, material, settings.z);
-        return;
+        return true;
     }
     const float3 capsuleAxis = frameAxis(frameB, 2);
     uint pointCount = 1;
     if (typeB == GeomCapsule)
     {
-        const float3 projected = capsuleAxis - normal * dot(normal, capsuleAxis);
-        const float projectedLength = length(projected);
-        const float3 tangent = projectedLength < 0.5 ? basisReference(normal) : projected / projectedLength;
-        basis = {normal, tangent, cross(normal, tangent)};
+        basis = planeCapsuleContactBasis(basis, capsuleAxis);
         pointCount = 2;
     }
     else if (typeB == GeomBox)
@@ -351,8 +381,9 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
         }
         const float distance = dot(closest - centerA, normal);
         const float3 point = closest - 0.5 * distance * normal;
-        writeContact(world, pair, pointId, distance, point, basis, material, settings.z);
+        writeContact(world, pair, pointId, distance, point, basis, material, settings.z, emittedSupport);
     }
+    return true;
 }
 
 [shader("compute")]
@@ -365,5 +396,40 @@ void collide_primitives(uint3 id : SV_DispatchThreadID)
         return;
 
     const CollisionCandidate candidate = collisionCandidate(index, settings.y);
-    collidePrimitivePair(candidate.pair(), candidate.world, settings);
+    (void)collidePrimitivePair(candidate.pair(), candidate.world, settings);
+}
+
+groupshared Atomic<uint> sharedAdvCount;
+groupshared uint sharedAdvBase;
+
+[shader("compute")]
+[numthreads(PrimitiveCollisionThreads, 1, 1)]
+void collide_primitives_with_advanced(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    if (lane == 0u)
+        sharedAdvCount.store(0u);
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint index = linearWorkIndex<PrimitiveCollisionThreads>(id);
+    const uint4 settings = contactSettings[0];
+    bool isAdvanced = false;
+    uint localSlot = 0u;
+    if (index < collisionWorkCount())
+    {
+        const CollisionCandidate candidate = collisionCandidate(index, settings.y);
+        if (!collidePrimitivePair(candidate.pair(), candidate.world, settings))
+        {
+            isAdvanced = true;
+            localSlot = sharedAdvCount.add(1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        const uint count = sharedAdvCount.load();
+        sharedAdvBase = count > 0u ? advancedPairCount[0].add(count) : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (isAdvanced)
+        advancedPairs[sharedAdvBase + localSlot] = index;
 }

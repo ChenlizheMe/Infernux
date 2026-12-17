@@ -393,12 +393,6 @@ class PassBuilder
     /// command pool.
     INFERNUX_VULKAN_BACKEND_API void SetQueueRole(rhi::QueueRole queue);
 
-    /// @brief Enable/disable depth test
-    void SetDepthTest(bool enable)
-    {
-        m_depthTestEnabled = enable;
-    }
-
     /// @brief Set clear values
     INFERNUX_VULKAN_BACKEND_API void SetClearColor(float r, float g, float b, float a = 1.0f);
     INFERNUX_VULKAN_BACKEND_API void DiscardPreviousColor();
@@ -412,7 +406,6 @@ class PassBuilder
     void PreservePreviousVersion(ResourceHandle handle);
     VulkanGraphBindings *m_graph;
     uint32_t m_passId;
-    bool m_depthTestEnabled = true;
 
     friend class VulkanGraphBindings;
 };

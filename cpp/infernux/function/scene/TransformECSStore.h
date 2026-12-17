@@ -350,6 +350,8 @@ class TransformECSStore
     /// @param count       Number of transforms.
     void GatherLocalPositions(Transform *const *transforms, float *out, size_t count) const;
     void ScatterLocalPositions(Transform *const *transforms, const float *in, size_t count);
+    void ApplySkeletonLocalPoses(Transform *const *bones, const glm::vec3 *positions, const glm::quat *rotations,
+                                 const glm::vec3 *scales, size_t count);
 
     void GatherLocalScales(Transform *const *transforms, float *out, size_t count) const;
     void ScatterLocalScales(Transform *const *transforms, const float *in, size_t count);

@@ -1,5 +1,7 @@
 #include "PhysicsGpuRenderPoses.h"
 #include "PhysicsGpuRenderBindings.h"
+#include "inxphygpu/InxPhyGpuKernelCache.h"
+#include "inxphygpu/InxPhyGpuProgramSources.h"
 
 #include <algorithm>
 #include <array>
@@ -115,20 +117,21 @@ void ValidateLayout(uint8_t port, const ShaderResourceLayout &resource)
 
 } // namespace
 
-PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const ShaderTargetCode &target) : m_host(host)
+PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, ShaderCodeTarget target) : m_host(host)
 {
+    const auto &program = physics::inxphygpu::LoadInxPhyGpuProgram("render_poses", target);
     const auto build = [&](const char *name, uint32_t required) {
-        const auto code = std::find_if(target.entries.begin(), target.entries.end(),
+        const auto code = std::find_if(program.entries.begin(), program.entries.end(),
                                        [&](const auto &entry) { return entry.name == name; });
-        if (code == target.entries.end() || code->stage != rhi::ShaderStage::Compute ||
+        if (code == program.entries.end() || code->stage != rhi::ShaderStage::Compute ||
             code->workgroupSize != std::array<uint32_t, 3>{64, 1, 1} ||
-            std::count_if(target.entries.begin(), target.entries.end(),
+            std::count_if(program.entries.begin(), program.entries.end(),
                           [&](const auto &entry) { return entry.name == name; }) != 1)
             throw std::invalid_argument("GPU render-pose target is missing its unique compute entry");
         Entry entry;
         uint32_t actual = 0;
         std::vector<rhi::ComputeBufferBinding> bindings;
-        for (const auto &resource : target.resources) {
+        for (const auto &resource : program.resources) {
             const std::array<uint32_t, 2> key{resource.set, resource.binding.binding};
             if (std::find(code->bindings.begin(), code->bindings.end(), key) == code->bindings.end())
                 continue;
@@ -146,11 +149,7 @@ PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const Shade
         }
         if (actual != required || code->bindings.size() != entry.ports.size())
             throw std::invalid_argument("GPU render-pose entry has an unexpected resource set");
-        const rhi::ShaderModuleDesc module{target.target == ShaderCodeTarget::SpirV ? rhi::ShaderSourceLanguage::SpirV
-                                                                                    : rhi::ShaderSourceLanguage::Wgsl,
-                                           code->code.data(), code->code.size()};
-        entry.kernel = std::make_shared<rhi::ComputeKernel>(m_host, module, code->name, std::move(bindings), 0,
-                                                            rhi::ComputeKernel::PipelineCreation::Immediate);
+        entry.kernel = physics::inxphygpu::InxPhyGpuKernelCache::Acquire(m_host, target, *code, std::move(bindings));
         return entry;
     };
     m_nodes = build("export_body_pose_nodes", (1u << Parameters) | (1u << Nodes) | (1u << States) | (1u << NodeModels));

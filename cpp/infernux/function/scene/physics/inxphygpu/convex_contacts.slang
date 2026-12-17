@@ -11,6 +11,8 @@
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint4> convexScratch;
 [[vk::binding(10, 0)]] RWStructuredBuffer<uint> convexHorizon;
 [[vk::binding(11, 0)]] RWStructuredBuffer<Atomic<uint>> convexStatus;
+[[vk::binding(12, 0)]] StructuredBuffer<uint> advancedPairCount;
+[[vk::binding(13, 0)]] StructuredBuffer<uint> advancedPairs;
 
 bool convexPair(uint a, uint b, uint flags)
 {
@@ -45,7 +47,8 @@ void collidePlaneHull(uint world, uint4 pair, CartesianFrame plane, ConvexGeomet
     const ConvexSupportPoint support = hullSupport(hull.shape.type, -1, -local, convexModel);
     const float3 first = hull.frame.position.xyz + rotatePoint(hull.frame, support.point);
     const float distance = dot(normal, first - plane.position.xyz);
-    writeContact(world, pair, 0, distance, first - 0.5 * distance * normal, basis, material, capacity);
+    bool emittedSupport = false;
+    writeContact(world, pair, 0, distance, first - 0.5 * distance * normal, basis, material, capacity, emittedSupport);
 
     const uint2 mesh = convexTopology(convexModel, pair.y).xy;
     if (mesh.x == NoIndex || distance > material.parameters.x + material.parameters.y)
@@ -100,7 +103,8 @@ void collidePlaneHull(uint world, uint4 pair, CartesianFrame plane, ConvexGeomet
         if (dot(normal, point - hull.frame.position.xyz) > 0.0)
             continue;
         const float separation = dot(normal, point - plane.position.xyz);
-        writeContact(world, pair, ordinal++, separation, point - 0.5 * separation * normal, basis, material, capacity);
+        writeContact(world, pair, ordinal++, separation, point - 0.5 * separation * normal, basis, material, capacity,
+                     emittedSupport);
     }
 }
 
@@ -109,9 +113,16 @@ void collidePlaneHull(uint world, uint4 pair, CartesianFrame plane, ConvexGeomet
 void collide_convex(uint3 id : SV_DispatchThreadID)
 {
     const uint4 settings = contactSettings[0];
-    const uint pairCount = collisionWorkCount();
-    const uint worker = linearWorkIndex<ConvexCollisionThreads>(id);
-    if (worker >= min(pairCount, settings.w))
+    const uint pairCount = advancedPairCount[0];
+    const uint activeWorkers = min(pairCount, settings.w);
+    if (activeWorkers == 0u)
+        return;
+    const uint stride = clamp(8192u / activeWorkers, 1u, 8u);
+    const uint rawThread = linearWorkIndex<ConvexCollisionThreads>(id);
+    if ((rawThread % stride) != 0u)
+        return;
+    const uint worker = rawThread / stride;
+    if (worker >= activeWorkers)
         return;
     const uint4 layout = convexModel[0]; // EPA vertex, face and horizon capacities in yzw
     const uint flags = contactSettings[1].x;
@@ -121,8 +132,9 @@ void collide_convex(uint3 id : SV_DispatchThreadID)
     const ConvexPolytope workspace = {base, base + 2 * layout.y, worker * layout.w, layout.y, layout.z, layout.w,
                                       0, 0, float3(0.0)};
     const uint clipBase = workspace.faceBase + layout.z;
-    for (uint item = worker; item < pairCount; item += settings.w)
+    for (uint advIdx = worker; advIdx < pairCount; advIdx += settings.w)
     {
+        const uint item = advancedPairs[advIdx];
         const CollisionCandidate candidate = collisionCandidate(item, settings.y);
         const uint4 pair = candidate.pair();
         const CollisionShape shapeA = shapes[pair.x];
@@ -203,11 +215,13 @@ void collide_convex(uint3 id : SV_DispatchThreadID)
                 normal = float3(1.0, 0.0, 0.0);
         }
         const ContactBasis basis = makeBasis(normal);
+        bool emittedSupport = false;
         for (uint i = 0; i < manifold.count; ++i)
         {
             const float4 point = manifold.points[i];
             const float separation = manifold.count > 1 ? point.w + margin : distance;
-            writeContact(candidate.world, pair, i, separation, origin + point.xyz, basis, material, settings.z);
+            writeContact(candidate.world, pair, i, separation, origin + point.xyz, basis, material, settings.z,
+                         emittedSupport);
         }
     }
 }

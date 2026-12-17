@@ -381,6 +381,14 @@ class AssetRegistry
     // Keep accepted work alive through its receipt, even if every consumer drops
     // the ticket. The worker never accesses the frame owner.
     std::shared_ptr<AssetLoadTicket> m_activeLoad;
+    struct CpuPreparation
+    {
+        std::shared_ptr<AssetLoadTicket> ticket;
+        uint64_t frame = 0;
+        uint64_t grant = 0;
+    };
+    std::vector<CpuPreparation> m_activeCpuLoads;
+    std::unordered_map<ResourceType, uint64_t> m_cpuPreparationNanoseconds;
     FrameWorkOwner *m_frameWork = nullptr;
     std::shared_ptr<FrameCpuResidencySource> m_cpuResidency;
     uint64_t m_loadFrame = 0, m_loadGrant = 0;
@@ -396,6 +404,8 @@ class AssetRegistry
                          bool publishReplacement);
     static void RejectSupersededLoad(AssetLoadTicket &ticket);
     void ObserveAssetLoad();
+    void FinishPreparedAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket);
+    [[nodiscard]] bool HasCpuPreparationSlot() const;
     uint64_t m_nextLoadToken = 1;
     std::vector<std::shared_ptr<TextureReadTask>> m_textureReads;
     std::shared_ptr<TextureReadProfile> m_textureReadProfile;

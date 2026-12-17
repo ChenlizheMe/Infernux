@@ -123,9 +123,9 @@ struct InxPhyGpuFixedWorld
     }
     [[nodiscard]] bool HasGrowableCapacityRejection() const noexcept
     {
-        // Scene candidate, contact and constraint row buffers can grow. Bit 16
-        // represents fixed narrowphase work limits, not these allocations.
-        constexpr uint32_t growable = 1u | 2u | 4u;
+        // A rejected sweep and a full impact stream have different remedies.
+        // Only the latter can reuse the accepted state with a larger layout.
+        constexpr uint32_t growable = 1u | 2u | 4u | SceneCcdImpactCapacityExceeded;
         return !projectStateInvalidated && status != 0 && (status & ~growable) == 0;
     }
 };
@@ -148,7 +148,20 @@ struct InxPhyGpuFixedPublication
     std::vector<InxPhyGpuBodyState> hostBodies;
     PhysicsStateFields observedFields = PhysicsStateFields::None;
     std::vector<std::vector<InxPhyGpuContactReport>> contacts; // Substep-major, then enrolled world.
+    std::vector<std::vector<uint32_t>> stationaryReportBodies; // Per world when stationary contact elision ran.
     std::shared_ptr<const InxPhyGpuConstraintTape> constraintTape;
+    struct PrecomputedParticleCollisions
+    {
+        const Scene *scene = nullptr;
+        const InxPhyGpuFixedPublication *priorPublication = nullptr;
+        const particle::GpuParticleCollisionDevicePayload *stickyBase = nullptr;
+        const particle::GpuParticleCollisionDevicePayload *stickyBaseAlt = nullptr;
+        std::shared_ptr<particle::GpuParticleCollisionDevicePayload> movingFromPriorPub;
+        std::shared_ptr<particle::GpuParticleCollisionDevicePayload> movingFromSticky;
+        std::shared_ptr<particle::GpuParticleCollisionDevicePayload> movingFromStickyAlt;
+        std::shared_ptr<particle::GpuParticleCollisionDevicePayload> stationary;
+    };
+    std::shared_ptr<PrecomputedParticleCollisions> precomputedParticles;
     uint32_t bodiesPerWorld = 0;
     uint32_t substeps = 1;
 
@@ -159,6 +172,15 @@ struct InxPhyGpuFixedPublication
     [[nodiscard]] bool HasUnadvancedWorlds() const noexcept
     {
         return m_unadvancedWorlds;
+    }
+    [[nodiscard]] bool IsQuiescentSkipped() const noexcept
+    {
+        return m_quiescentSkipped;
+    }
+    [[nodiscard]] bool SharesBodyStates(const InxPhyGpuFixedPublication &other) const noexcept
+    {
+        return bodyStates && bodyStates == other.bodyStates && m_layout == other.m_layout &&
+               worlds.size() == other.worlds.size();
     }
     [[nodiscard]] std::optional<uint32_t> FindAcceptedWorld(ContactStreamIdentity identity) const;
     [[nodiscard]] uint32_t WorldRow(uint64_t worldId) const;
@@ -221,6 +243,7 @@ struct InxPhyGpuFixedPublication
     std::vector<std::pair<size_t, size_t>> m_observedJointRanges;
     bool m_integrated = false;
     bool m_unadvancedWorlds = false;
+    bool m_quiescentSkipped = false;
 };
 
 struct InxPhyGpuHostBody
@@ -339,6 +362,7 @@ class InxPhyGpuSceneRuntime final
         {
             return collision.candidatesPerWorld == other.collision.candidatesPerWorld &&
                    collision.contactsPerWorld == other.collision.contactsPerWorld &&
+                   collision.ccdImpactScale == other.collision.ccdImpactScale &&
                    constraintRows == other.constraintRows && constraintColumns == other.constraintColumns &&
                    substeps == other.substeps;
         }
@@ -447,6 +471,7 @@ class InxPhyGpuSceneRuntime final
     using PublicationConsumer = std::function<PublicationWork(const InxPhyGpuFixedPublication &completed)>;
     using ParticleConsumer = std::function<void(std::shared_ptr<particle::GpuParticleCollisionDevicePayload>)>;
 
+    struct FixedParticlePlan;
     struct FixedOutput
     {
         std::vector<rhi::ComputeBufferUpdate> uploads;
@@ -455,6 +480,7 @@ class InxPhyGpuSceneRuntime final
         std::vector<rhi::ComputeBufferRead> reads;
         std::shared_ptr<const FixedMotionPlan> motion;
         std::shared_ptr<const FixedJointPlan> joints;
+        std::shared_ptr<FixedParticlePlan> particles;
     };
     using FixedOutputPreparation = std::function<FixedOutput(const InxPhyGpuBodyPoseRows &)>;
 
@@ -475,10 +501,22 @@ class InxPhyGpuSceneRuntime final
             return worldId == other.worldId && jointIds == other.jointIds;
         }
     };
+    struct FixedParticleRequest
+    {
+        uint32_t worldRow = 0;
+        ContactStreamIdentity identity{};
+        const Scene *scene = nullptr;
+        const InxPhyGpuFixedPublication *priorPublication = nullptr;
+        std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> priorPubPayload;
+        std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> stickyPrevious;
+        std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> stickyPreviousAlt;
+        uint64_t revision = 0;
+    };
     void AppendFixedMotion(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
                            std::vector<FixedMotionRequest> requests, const PhysicsGpuRenderPoses &program);
     void AppendFixedJoints(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
                            std::vector<FixedJointRequest> requests);
+    void AppendFixedParticles(FixedOutput &output, const FixedParticleRequest &request);
 
     /// Own the fixed identity until its publication is consumed. The device
     /// profile reports status only, while the host profile includes motion.
@@ -603,10 +641,16 @@ class InxPhyGpuSceneRuntime final
         size_t jointReactionReadIndex = SIZE_MAX;
         std::shared_ptr<const FixedMotionPlan> fixedMotion{};
         std::shared_ptr<const FixedJointPlan> fixedJoints{};
+        std::shared_ptr<FixedParticlePlan> fixedParticles{};
         std::vector<std::array<float, 4>> fixedMotionWords{};
+        uint64_t fixedMotionReadNs = 0;
+        uint64_t fixedMotionTransferBytes = 0;
         bool recordConstraints = false;
+        bool requiresContactStep = false;
+        bool canPrimeStationaryReports = false;
         std::shared_ptr<InxPhyGpuConstraintTape> constraintTape{};
         std::vector<std::pair<uint32_t, std::vector<uint32_t>>> reportFilterUpdates{};
+        std::vector<bool> activeStationarySkip{};
     };
     struct Receipt
     {
@@ -614,6 +658,7 @@ class InxPhyGpuSceneRuntime final
         Packet kind;
         uint64_t opportunity, gpuGrant, transferGrant, transferBytes;
         uint32_t fixedTicks;
+        uint64_t submitWallNs = 0;
         bool ready = false;
     };
     [[nodiscard]] FrameWorkFacts Describe() const;
@@ -635,8 +680,14 @@ class InxPhyGpuSceneRuntime final
     void RetainWrenches(InxPhyGpuFixedPublication &publication, std::vector<std::pair<uint32_t, uint32_t>> rows) const;
     void FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet);
     void FinishFixedStatusDetails(const rhi::PreparedComputeBatch &packet);
+    struct FixedRejection
+    {
+        uint32_t status;
+        uint32_t completedTicks;
+    };
     void FinishAcceptedFixed(InxPhyGpuFixedPublication result, const uint8_t *headers,
-                             const rhi::PreparedComputeBatch *packet, bool quiescentHeader = false);
+                             const rhi::PreparedComputeBatch *packet, bool quiescentHeader = false,
+                             std::optional<FixedRejection> singleWorldRejection = std::nullopt);
     void AppendQuiescentClockSync(std::vector<rhi::ComputeBufferUpdate> &updates) const;
     void AcceptQuiescentClockSync() noexcept;
     void FinishReports(const rhi::PreparedComputeBatch &packet);
@@ -651,6 +702,7 @@ class InxPhyGpuSceneRuntime final
     std::unique_ptr<InxPhyGpuStep> m_step;
     std::vector<rhi::ComputeBufferCopy> m_capacityHandoffCopies;
     std::unique_ptr<InxPhyGpuParticleExport> m_particles;
+    std::vector<std::optional<std::vector<InxPhyGpuParticleSurface>>> m_particleSurfaces;
     std::shared_ptr<const FixedMotionPlan> m_fixedMotionPlan;
     std::shared_ptr<const FixedJointPlan> m_fixedJointPlan;
     std::vector<PhysicsBodyMotionState> m_latestObservedMotion;
@@ -686,6 +738,7 @@ class InxPhyGpuSceneRuntime final
     std::function<PublicationWork(const InxPhyGpuFixedPublication &)> m_continueConsumer;
     uint64_t m_generation = 1;
     uint64_t m_fixedGpuNanoseconds = 0;
+    uint64_t m_fixedWallNanoseconds = 0;
     uint64_t m_lastFixedSubmitNs = 0;
     uint64_t m_lastFixedCompleteNs = 0;
     uint64_t m_lastFixedDeviceNs = 0;
@@ -696,6 +749,7 @@ class InxPhyGpuSceneRuntime final
     bool m_quiescentClockCatchup = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
     std::vector<std::vector<uint32_t>> m_activeReportFilters;
+    std::vector<bool> m_stationaryReportPrimed;
     std::vector<uint32_t> m_enabledWorlds;
     size_t m_enabledWorldCount = 0;
     std::vector<bool> m_enrolledWorlds;

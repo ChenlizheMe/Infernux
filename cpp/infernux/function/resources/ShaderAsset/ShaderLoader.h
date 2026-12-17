@@ -36,9 +36,9 @@ class ShaderLoader final : public IAssetLoader
     LinkAuthorMaterial(const ShaderAsset &fragment, const ShaderAsset *vertex, const ShaderStagePair &stages,
                        const ShaderAuthorProgramRecord *linked = nullptr);
     static void ValidateFullscreenProgram(const ShaderCompilation &program, const std::string &path);
-    static void CookAuthorProgram(const AssetDatabase &database, const std::string &authorGuid,
-                                  const std::string &vertexGuid, ShaderCodeTarget target, const std::string &buildCache,
-                                  const std::string &library);
+    static std::vector<std::string> CookAuthorProgram(const AssetDatabase &database, const std::string &authorGuid,
+                                                      const std::string &vertexGuid, ShaderCodeTarget target,
+                                                      const std::string &buildCache, const std::string &library);
     [[nodiscard]] static std::shared_ptr<const ShaderMaterialPreparation>
     CompileMaterialProgram(const std::shared_ptr<ShaderAsset> &fragment, const std::shared_ptr<ShaderAsset> &vertex,
                            const ShaderStagePair &stages, AssetDatabase *database);
@@ -53,6 +53,10 @@ class ShaderLoader final : public IAssetLoader
     void OnRelocated(const RuntimeAssetPayload &payload, const std::string &filePath) override;
     void OnPublished(const RuntimeAssetPayload &payload, const std::string &guid, AssetDatabase *adb) override;
     [[nodiscard]] bool SupportsWorkerLoad() const noexcept override
+    {
+        return true;
+    }
+    [[nodiscard]] bool IsWorkerCpuPreparation() const noexcept override
     {
         return true;
     }

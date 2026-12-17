@@ -471,6 +471,106 @@ int main()
     ImGui::EndFrame();
     {
         using namespace infernux::textlayout;
+        TextLayoutParams title{"大.远.征", cjkFont, 176.0f};
+        title.letterSpacing = 18.0f;
+        const auto punctuation = LayoutText({".", cjkFont, 176.0f});
+        assert(punctuation.GlyphsReady());
+
+        // Restrict the current bake to the resident punctuation. A layout
+        // made while source glyphs are unavailable must not survive recovery.
+        io.Fonts->Locked = true;
+        const auto unavailable = LayoutText(title);
+        io.Fonts->Locked = false;
+        const auto recovered = LayoutText(title);
+        assert(!unavailable.GlyphsReady() && unavailable.lines.empty());
+        assert(recovered.GlyphsReady() && recovered.lines.size() == 1);
+        assert(recovered.glyphs.size() == 5);
+        for (size_t index : {0u, 2u, 4u})
+            assert(recovered.glyphs[index].visible && recovered.glyphs[index].advance > 100.0f);
+        assert(recovered.glyphs[2].originX > 200.0f && recovered.glyphs[4].originX > 400.0f);
+
+        ImDrawList draw(ImGui::GetDrawListSharedData());
+        draw._ResetForNewFrame();
+        draw.PushClipRectFullScreen();
+        draw.PushTextureID(io.Fonts->TexRef);
+        RenderTextBox(&draw, 0, 0, 1100, 280, unavailable, IM_COL32_WHITE, 0.5f, 0.5f);
+        assert(draw.VtxBuffer.empty());
+        RenderTextBox(&draw, 0, 0, 1100, 280, recovered, IM_COL32_WHITE, 0.5f, 0.5f);
+        assert(draw.VtxBuffer.Size == 20);
+        std::cout << "TEXT_ATLAS_MISS_RECOVERY glyphs=5 width=" << recovered.totalWidth << "\n";
+
+        // A locked atlas must not substitute a smaller resident bake (e.g. 31px)
+        // and cache its scaled metrics for a cold larger request (e.g. 192px).
+        TextLayoutParams smallTitle{"大.远.征", cjkFont, 31.0f};
+        assert(LayoutText(smallTitle).GlyphsReady());
+        TextLayoutParams unbakedLarge{"大.远.征", cjkFont, 192.0f};
+        unbakedLarge.letterSpacing = 18.0f;
+        io.Fonts->Locked = true;
+        const auto &lockedSubstitute = LayoutTextCached(unbakedLarge);
+        assert(!lockedSubstitute.GlyphsReady() && lockedSubstitute.lines.empty());
+        io.Fonts->Locked = false;
+        const auto &exactLarge = LayoutTextCached(unbakedLarge);
+        assert(exactLarge.GlyphsReady() && exactLarge.lines.size() == 1);
+        assert(exactLarge.glyphs[2].originX > 220.0f && exactLarge.glyphs[4].originX > 440.0f);
+
+        // If a transient pack failure previously stamped NOT_FOUND into an
+        // existing bake for a valid font glyph, subsequent layout must clear
+        // that stamp and recover real metrics once the atlas is unlocked.
+        TextLayoutParams poisonedParams{"门多萨家族", cjkFont, 148.0f};
+        ImFont *resolvedCjk = ResolveFont(cjkFont);
+        assert(resolvedCjk != nullptr);
+        ImFontBaked *poisonedBake = resolvedCjk->GetFontBaked(148.0f * ResolveEmRasterScale(resolvedCjk));
+        assert(poisonedBake != nullptr);
+        io.Fonts->Builder->LockDisableResize = true;
+        io.Fonts->Locked = true;
+        (void)poisonedBake->FindGlyph(static_cast<ImWchar>(0x591Au)); // '多'
+        io.Fonts->Locked = false;
+        io.Fonts->Builder->LockDisableResize = false;
+        // Force NOT_FOUND sentinel as produced by a failed pack inside FindGlyph.
+        if (static_cast<size_t>(0x591Au) < static_cast<size_t>(poisonedBake->IndexLookup.Size)) {
+            poisonedBake->IndexLookup.Data[0x591Au] = static_cast<ImU16>(-2);
+            poisonedBake->IndexAdvanceX.Data[0x591Au] = poisonedBake->FallbackAdvanceX;
+        }
+        const auto unpoisoned = LayoutText(poisonedParams);
+        assert(unpoisoned.GlyphsReady() && unpoisoned.glyphs.size() == 5);
+        for (const auto &g : unpoisoned.glyphs)
+            assert(g.visible && g.advance > 90.0f);
+    }
+    {
+        using namespace infernux::textlayout;
+        TextLayoutParams params{"\xEF\xA3\xBF\xEF\xA3\xBF" "A", latinFont, 168.f};
+        const auto cold = LayoutText(params);
+        const auto warm = LayoutText(params);
+        if (cold.glyphs.size() != 3 || cold.glyphs[0].advance <= 0.0f ||
+            cold.glyphs[0].advance != cold.glyphs[1].advance ||
+            cold.glyphs[2].originX != warm.glyphs[2].originX)
+            throw std::runtime_error("A cold missing glyph must reserve the same space as its rendered fallback");
+        std::cout << "TEXT_COLD_FALLBACK advance=" << cold.glyphs[0].advance << "\n";
+    }
+    {
+        using namespace infernux::textlayout;
+        const auto layout = LayoutText({"Atlas", latinFont, 27.f});
+        ImDrawList draw(ImGui::GetDrawListSharedData());
+        draw._ResetForNewFrame();
+        draw.PushClipRectFullScreen();
+        auto &atlas = *io.Fonts;
+        const auto original = atlas.TexRef;
+        draw.PushTextureID(original);
+        draw.AddRectFilled({0, 0}, {10, 10}, IM_COL32_WHITE);
+        // Game UI can record outside the ImGui frame. Atlas replacement then
+        // leaves the previously recorded draw list on its original texture.
+        ImFontAtlasTextureRepack(&atlas, atlas.TexData->Width * 2, atlas.TexData->Height);
+        if (atlas.TexRef == original)
+            throw std::runtime_error("The atlas fixture did not replace the texture");
+        RenderTextBox(&draw, 20, 0, 300, 100, layout, IM_COL32_WHITE, 0, 0);
+        if (draw.CmdBuffer.Size < 2 || draw.CmdBuffer[0].TexRef != original ||
+            draw.CmdBuffer[0].ElemCount != 6 ||
+            draw.CmdBuffer[1].TexRef != atlas.TexRef || draw.CmdBuffer[1].ElemCount != 30)
+            throw std::runtime_error("Text must use the atlas that owns its current glyph UVs");
+        std::cout << "TEXT_ATLAS_REPLACEMENT retained_original=1 current_glyphs=5\n";
+    }
+    {
+        using namespace infernux::textlayout;
         const auto folder =
             std::filesystem::temp_directory_path() /
             ("inx-font-reload-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));

@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace infernux
 {
@@ -106,6 +107,7 @@ struct GameScreenAdmission
 /// using its image; owning only copied native handles is not a pixel lease.
 struct GameScreenSample
 {
+    std::vector<std::shared_ptr<const std::vector<std::string>>> cameraShaderGuids;
     uint64_t worldId = 0, generation = 0, sequence = 0;
     rhi::RenderViewId outputId = rhi::InvalidRenderViewId;
     uint64_t completedWorldFrame = 0, simulationEpoch = 0;
@@ -113,6 +115,7 @@ struct GameScreenSample
     uint64_t presentationRevision = 0, baseCompletedWorldFrame = 0;
     bool displayEncoded = false;
     rhi::SubmissionTicket completion; // Internal dependency identity; never a user timeline API.
+    uint64_t acceptedNs = 0;
     std::shared_ptr<rhi::WorkCompletionReceipt> receipt = std::make_shared<rhi::WorkCompletionReceipt>();
     rhi::SubmissionSerial retirementEpoch = rhi::InvalidSubmissionSerial;
     std::shared_ptr<const RenderWorldFrame> source;

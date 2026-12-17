@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <core/config/EngineConfig.h>
 #include <cstring>
@@ -29,6 +30,135 @@
 
 namespace infernux::physics::inxphygpu
 {
+
+namespace
+{
+
+struct AtomicReadbackBucket
+{
+    std::atomic<uint64_t> packets{0};
+    std::atomic<uint64_t> standalonePackets{0};
+    std::atomic<uint64_t> transferBytes{0};
+    std::atomic<uint64_t> payloadBytes{0};
+    std::atomic<uint64_t> hostWaitNs{0};
+    std::atomic<uint64_t> packetWallNs{0};
+    std::atomic<uint64_t> hostReadNs{0};
+    std::atomic<uint64_t> hostDecodeNs{0};
+};
+
+constexpr size_t kReadbackPurposeCount = static_cast<size_t>(InxPhyGpuReadbackPurpose::Count);
+std::array<AtomicReadbackBucket, kReadbackPurposeCount> g_readbackBuckets{};
+
+const char *ReadbackPurposeName(InxPhyGpuReadbackPurpose purpose) noexcept
+{
+    switch (purpose) {
+    case InxPhyGpuReadbackPurpose::FixedSummary:
+        return "fixed_summary";
+    case InxPhyGpuReadbackPurpose::FixedStatusDetails:
+        return "fixed_status_details";
+    case InxPhyGpuReadbackPurpose::JointStateReactions:
+        return "joint_state_reactions";
+    case InxPhyGpuReadbackPurpose::ObservedMotion:
+        return "observed_motion";
+    case InxPhyGpuReadbackPurpose::ObservedJoints:
+        return "observed_joints";
+    case InxPhyGpuReadbackPurpose::ParticleInline:
+        return "particle_inline";
+    case InxPhyGpuReadbackPurpose::ContactReportsInline:
+        return "contact_reports_inline";
+    case InxPhyGpuReadbackPurpose::ContactReportsOverflow:
+        return "contact_reports_overflow";
+    case InxPhyGpuReadbackPurpose::ConsumerContinuation:
+        return "consumer_continuation";
+    case InxPhyGpuReadbackPurpose::StagingPreserve:
+        return "staging_preserve";
+    case InxPhyGpuReadbackPurpose::HostBodiesInline:
+        return "host_bodies_inline";
+    case InxPhyGpuReadbackPurpose::ExplicitQueries:
+        return "explicit_queries";
+    case InxPhyGpuReadbackPurpose::Count:
+        break;
+    }
+    return "unknown";
+}
+
+uint64_t SteadyClockNs() noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+void RecordReadbackStats(InxPhyGpuReadbackPurpose purpose, uint64_t packets, uint64_t standalonePackets,
+                         uint64_t transferBytes, uint64_t payloadBytes, uint64_t hostWaitNs, uint64_t packetWallNs,
+                         uint64_t hostReadNs, uint64_t hostDecodeNs = 0) noexcept
+{
+    auto &b = g_readbackBuckets[static_cast<size_t>(purpose)];
+    if (packets)
+        b.packets.fetch_add(packets, std::memory_order_relaxed);
+    if (standalonePackets)
+        b.standalonePackets.fetch_add(standalonePackets, std::memory_order_relaxed);
+    if (transferBytes)
+        b.transferBytes.fetch_add(transferBytes, std::memory_order_relaxed);
+    if (payloadBytes)
+        b.payloadBytes.fetch_add(payloadBytes, std::memory_order_relaxed);
+    if (hostWaitNs)
+        b.hostWaitNs.fetch_add(hostWaitNs, std::memory_order_relaxed);
+    if (packetWallNs)
+        b.packetWallNs.fetch_add(packetWallNs, std::memory_order_relaxed);
+    if (hostReadNs)
+        b.hostReadNs.fetch_add(hostReadNs, std::memory_order_relaxed);
+    if (hostDecodeNs)
+        b.hostDecodeNs.fetch_add(hostDecodeNs, std::memory_order_relaxed);
+}
+
+} // namespace
+
+void ResetInxPhyGpuReadbackStats() noexcept
+{
+    for (auto &b : g_readbackBuckets) {
+        b.packets.store(0, std::memory_order_relaxed);
+        b.standalonePackets.store(0, std::memory_order_relaxed);
+        b.transferBytes.store(0, std::memory_order_relaxed);
+        b.payloadBytes.store(0, std::memory_order_relaxed);
+        b.hostWaitNs.store(0, std::memory_order_relaxed);
+        b.packetWallNs.store(0, std::memory_order_relaxed);
+        b.hostReadNs.store(0, std::memory_order_relaxed);
+        b.hostDecodeNs.store(0, std::memory_order_relaxed);
+    }
+}
+
+std::vector<InxPhyGpuReadbackStatsEntry> SnapshotInxPhyGpuReadbackStats(bool reset)
+{
+    std::vector<InxPhyGpuReadbackStatsEntry> out;
+    out.reserve(kReadbackPurposeCount);
+    for (size_t i = 0; i < kReadbackPurposeCount; ++i) {
+        auto &b = g_readbackBuckets[i];
+        InxPhyGpuReadbackStatsEntry entry;
+        entry.purpose = ReadbackPurposeName(static_cast<InxPhyGpuReadbackPurpose>(i));
+        if (reset) {
+            entry.packets = b.packets.exchange(0, std::memory_order_relaxed);
+            entry.standalonePackets = b.standalonePackets.exchange(0, std::memory_order_relaxed);
+            entry.transferBytes = b.transferBytes.exchange(0, std::memory_order_relaxed);
+            entry.payloadBytes = b.payloadBytes.exchange(0, std::memory_order_relaxed);
+            entry.hostWaitNs = b.hostWaitNs.exchange(0, std::memory_order_relaxed);
+            entry.packetWallNs = b.packetWallNs.exchange(0, std::memory_order_relaxed);
+            entry.hostReadNs = b.hostReadNs.exchange(0, std::memory_order_relaxed);
+            entry.hostDecodeNs = b.hostDecodeNs.exchange(0, std::memory_order_relaxed);
+        } else {
+            entry.packets = b.packets.load(std::memory_order_relaxed);
+            entry.standalonePackets = b.standalonePackets.load(std::memory_order_relaxed);
+            entry.transferBytes = b.transferBytes.load(std::memory_order_relaxed);
+            entry.payloadBytes = b.payloadBytes.load(std::memory_order_relaxed);
+            entry.hostWaitNs = b.hostWaitNs.load(std::memory_order_relaxed);
+            entry.packetWallNs = b.packetWallNs.load(std::memory_order_relaxed);
+            entry.hostReadNs = b.hostReadNs.load(std::memory_order_relaxed);
+            entry.hostDecodeNs = b.hostDecodeNs.load(std::memory_order_relaxed);
+        }
+        out.push_back(entry);
+    }
+    return out;
+}
 
 InxPhyGpuSceneSetup BuildInxPhyGpuSceneSetup(
     ContactStreamIdentity identity, std::vector<InxPhyGpuRegisteredBody> bodies,
@@ -523,24 +653,108 @@ void InxPhyGpuFixedPublication::PublishContacts(uint32_t world, PhysicsContactPu
         destination.PublishEmpty(fixed.identity);
         return;
     }
+    if (m_quiescentSkipped) {
+        destination.PublishUnchanged(fixed.identity, policy);
+        return;
+    }
     if (contacts.size() != size_t{substeps} * worlds.size())
         throw std::logic_error("Accepted inxphygpu step does not carry the requested contact reports");
-    const auto &layout = m_layout->worlds[world];
-    const std::function<PhysicsContactPublication::Endpoint(uint32_t)> resolve = [&](uint32_t geometry) {
-        const auto &shape = m_layout->geometries.at(geometry);
-        const auto &body = layout.bodies[shape.body];
-        const auto &surface = body.surfaces.at(shape.surface);
-        return PhysicsContactPublication::Endpoint{body.bodyId,        shape.subshape, surface.colliderId,
-                                                   surface.generation, surface.target, body.bodyTarget};
+    struct ResolveCtx
+    {
+        const std::remove_reference_t<decltype(m_layout->worlds[world])> *layout;
+        const std::remove_reference_t<decltype(m_layout->geometries)> *geometries;
+    } resolveCtx{&m_layout->worlds[world], &m_layout->geometries};
+    const auto resolveSurface = [](const void *raw, uint32_t geometry) -> PhysicsContactPublication::Surface {
+        const auto &ctx = *static_cast<const ResolveCtx *>(raw);
+        const auto &shape = (*ctx.geometries)[geometry];
+        const auto &surface = ctx.layout->bodies[shape.body].surfaces[shape.surface];
+        return {surface.colliderId, surface.generation};
     };
-    destination.Publish(fixed.identity, policy, substeps, [&](uint32_t substep) {
-        auto &reports = contacts[size_t{substep} * worlds.size() + world];
-        return DecodeInxPhyGpuContactFrame(std::move(reports), resolve, policy);
-    });
+    const auto resolveEndpoint = [](const void *raw, uint32_t geometry) -> PhysicsContactPublication::Endpoint {
+        const auto &ctx = *static_cast<const ResolveCtx *>(raw);
+        const auto &shape = (*ctx.geometries)[geometry];
+        const auto &body = ctx.layout->bodies[shape.body];
+        const auto &surface = body.surfaces[shape.surface];
+        return PhysicsContactPublication::Endpoint{body.bodyId, shape.subshape, surface.colliderId,
+                                                    surface.generation, surface.target, body.bodyTarget};
+    };
+    struct StationaryCtx
+    {
+        const std::remove_reference_t<decltype(m_layout->worlds[world])> *layout = nullptr;
+        const uint32_t *modelBits = nullptr;
+        uint32_t modelWordCount = 0;
+        const uint32_t *denseBodyIdBits = nullptr;
+        uint32_t denseBodyIdLimit = 0;
+
+        [[nodiscard]] bool IsBodyStationary(uint32_t bodyId) const noexcept
+        {
+            if (bodyId < denseBodyIdLimit)
+                return (denseBodyIdBits[bodyId >> 5u] & (1u << (bodyId & 31u))) != 0u;
+            if (bodyId == UINT32_MAX)
+                return modelWordCount != 0u && (modelBits[0] & 1u) != 0u;
+            const auto row = layout->BodyRow(bodyId);
+            if (!row || (*row >> 5u) >= modelWordCount)
+                return false;
+            return (modelBits[*row >> 5u] & (1u << (*row & 31u))) != 0u;
+        }
+    };
+    static thread_local std::vector<uint32_t> denseStationaryByBodyId;
+    StationaryCtx statCtx{};
+    PhysicsContactPublication::StationaryPairPredicate stationaryPairFn = nullptr;
+    const uint64_t decodeStartNs = SteadyClockNs();
+    if (world < stationaryReportBodies.size() && !stationaryReportBodies[world].empty()) {
+        const auto &modelBits = stationaryReportBodies[world];
+        const auto &worldLayout = m_layout->worlds[world];
+        constexpr uint32_t kMaxDenseBodyId = 131072u;
+        uint32_t maxDenseId = 0u;
+        bool hasDenseIds = false;
+        const uint32_t bodyLimit = std::min<uint32_t>(bodiesPerWorld, static_cast<uint32_t>(modelBits.size() * 32u));
+        for (uint32_t row = 1u; row < bodyLimit; ++row) {
+            if ((modelBits[row >> 5u] & (1u << (row & 31u))) == 0u)
+                continue;
+            const uint32_t bid = worldLayout.bodies[row].bodyId;
+            if (bid < kMaxDenseBodyId) {
+                maxDenseId = std::max(maxDenseId, bid);
+                hasDenseIds = true;
+            }
+        }
+        const uint32_t denseWords = hasDenseIds ? ((maxDenseId >> 5u) + 1u) : 0u;
+        denseStationaryByBodyId.assign(denseWords, 0u);
+        if (denseWords != 0u) {
+            for (uint32_t row = 1u; row < bodyLimit; ++row) {
+                if ((modelBits[row >> 5u] & (1u << (row & 31u))) == 0u)
+                    continue;
+                const uint32_t bid = worldLayout.bodies[row].bodyId;
+                if (bid < kMaxDenseBodyId)
+                    denseStationaryByBodyId[bid >> 5u] |= (1u << (bid & 31u));
+            }
+        }
+        statCtx.layout = &worldLayout;
+        statCtx.modelBits = modelBits.data();
+        statCtx.modelWordCount = static_cast<uint32_t>(modelBits.size());
+        statCtx.denseBodyIdBits = denseWords != 0u ? denseStationaryByBodyId.data() : nullptr;
+        statCtx.denseBodyIdLimit = denseWords * 32u;
+        stationaryPairFn = [](const void *raw, uint32_t bodyA, uint32_t bodyB) -> bool {
+            const auto &c = *static_cast<const StationaryCtx *>(raw);
+            return c.IsBodyStationary(bodyA) && c.IsBodyStationary(bodyB);
+        };
+    }
+    destination.Publish(
+        fixed.identity, policy, substeps,
+        [&](uint32_t substep) {
+            const auto &reports = contacts[size_t{substep} * worlds.size() + world];
+            return DecodeInxPhyGpuContactFrameFast(reports, resolveCtx.geometries->size(), &resolveCtx, resolveSurface,
+                                                   resolveEndpoint, policy);
+        },
+        stationaryPairFn, stationaryPairFn ? &statCtx : nullptr);
+    const uint64_t decodeEndNs = SteadyClockNs();
+    RecordReadbackStats(InxPhyGpuReadbackPurpose::ContactReportsInline, 0, 0, 0, 0, 0, 0, 0,
+                        decodeEndNs >= decodeStartNs ? decodeEndNs - decodeStartNs : 0);
 }
 
 std::vector<InxPhyGpuHostBody> InxPhyGpuSceneBodyRead::ReadHostBodies() const
 {
+    const uint64_t readStartNs = SteadyClockNs();
     std::vector<bool> sleeping;
     const auto samples = m_motion.Read(&sleeping);
     std::vector<InxPhyGpuHostBody> bodies;
@@ -554,6 +768,11 @@ std::vector<InxPhyGpuHostBody> InxPhyGpuSceneBodyRead::ReadHostBodies() const
                           body.angularVelocity,
                           sleeping[index]});
     }
+    const uint64_t readEndNs = SteadyClockNs();
+    const uint64_t transferBytes = packet ? packet->GetTransferBytes() : 0;
+    RecordReadbackStats(InxPhyGpuReadbackPurpose::ExplicitQueries, packet ? 1 : 0, packet ? 1 : 0, transferBytes,
+                        bodies.size() * sizeof(InxPhyGpuHostBody), 0, 0,
+                        readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
     return bodies;
 }
 
@@ -855,18 +1074,18 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             handoffSource.jointState = previous->m_jointState;
             handoffSource.jointReaction = previous->m_jointReaction;
             auto &addresses = handoffSource.addresses;
-            addresses.push_back(static_cast<uint32_t>(next));
+            using Handoff = InxPhyGpuStateHandoff::Source;
+            addresses.push_back({static_cast<uint32_t>(next), prior.solverStep});
             const auto first = addresses.size();
-            addresses.resize(first + m_bodyCount, NoModelIndex);
+            addresses.resize(first + m_bodyCount, {NoModelIndex, Handoff::ShapeEdited});
             const uint64_t header = 5 * uint64_t{previous->bodiesPerWorld} * previous->worlds.size();
             accepted = prior;
             accepted.status = 0;
             accepted.attemptedFixedStepIndex = 0;
             if (prior.quiescentHeader) {
-                addresses[first] = NoModelIndex;
                 handoff.worldClocks.push_back({static_cast<uint32_t>(next), prior.clockSeconds, prior.solverStep});
             } else {
-                addresses[first] = static_cast<uint32_t>(header + old->second);
+                addresses[first][0] = static_cast<uint32_t>(header + old->second);
             }
             const auto &oldWorld = previous->m_layout->worlds[old->second];
             auto &anchorCopies = handoffSource.worldAnchorCopies;
@@ -951,10 +1170,21 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 const auto &body = layout->worlds[next].bodies[row];
                 const auto oldRow = oldWorld.BodyRow(id);
                 if (!oldRow || !body.actor.IsValid() || body.actor != oldWorld.bodies[*oldRow].actor ||
-                    body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent() ||
-                    layout->drive[row] != previous->m_layout->drive[*oldRow])
+                    body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent())
                     continue;
-                addresses[first + row] = 5 * (old->second * previous->bodiesPerWorld + *oldRow);
+                const auto oldDrive = previous->m_layout->drive[*oldRow];
+                const auto newDrive = layout->drive[row];
+                const bool changedDrive = oldDrive != newDrive;
+                using Drive = InxPhyGpuSceneLayout::Drive;
+                if (changedDrive && (newDrive == Drive::Static || oldDrive == Drive::Static ||
+                                     dynamic_cast<const ArticulationBody *>(body.bodyTarget.GetComponent())))
+                    continue;
+                const bool edited = changedDrive || body.shapeRevision != oldWorld.bodies[*oldRow].shapeRevision;
+                addresses[first + row] = {5 * (old->second * previous->bodiesPerWorld + *oldRow),
+                                          (edited ? Handoff::ShapeEdited : 0u) |
+                                              (changedDrive ? Handoff::MotionTypeChanged : 0u)};
+                if (changedDrive)
+                    continue;
                 if (hasGeneralizedState && body.bodyTarget.GetComponent())
                     appendGeneralized(row, *oldRow);
                 if (layout->motion[row].inverseMass != 0.0f &&
@@ -1048,7 +1278,10 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         m_latestJointReactions = std::move(initialReactions.m_jointReactions);
     }
     m_packet = std::move(prepared.initialize);
-    m_step->RequireSceneFixedPipelines(*m_packet);
+    // Queue the smaller pose initialization first. Solver compilation may take
+    // seconds on the driver and is not a dependency of the initial publication.
+    (void)m_packet->PreparePipelines();
+    m_step->PrepareSceneFixedPipelines();
     const auto observe = [this] { Observe(); };
     m_source = m_work.AddSource({observe, observe, [this] { return Describe(); },
                                  [this](bool gpu, uint64_t token) {
@@ -1192,7 +1425,7 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
                 throw std::invalid_argument("inxphygpu capacity replacement cannot change its accepted joint layout");
         }
         const auto &from = capacityState;
-        const auto to = replacement->m_step->SnapshotRanges(0, true);
+        const auto to = replacement->m_step->SnapshotRanges(0, true, m_step.get());
         if (from.size() != to.size())
             throw std::invalid_argument("inxphygpu capacity replacement changed persistent solver state");
         replacement->m_capacityHandoffCopies.reserve(from.size());
@@ -1220,7 +1453,10 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
 
 uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested, float fixedDuration) const noexcept
 {
-    if (requested == 1 || !m_fixedGpuNanoseconds)
+    // Device timings size a queue grant. A resident window also has to fit
+    // queue delay and the host's observation of that submission.
+    const auto tickCost = (std::max)(m_fixedGpuNanoseconds, m_fixedWallNanoseconds);
+    if (requested <= 1 || !tickCost)
         return 1;
     constexpr auto gpu = FrameWorkResource::Gpu;
     auto window = m_work.ResourceRemaining(gpu);
@@ -1230,7 +1466,7 @@ uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested, float
         const auto interval = static_cast<uint64_t>(static_cast<double>(fixedDuration) * 1'000'000'000.0);
         window = (std::max)(window, interval);
     }
-    return static_cast<uint32_t>(std::clamp<uint64_t>(window / m_fixedGpuNanoseconds, 1, requested));
+    return static_cast<uint32_t>(std::clamp<uint64_t>(window / tickCost, 1, requested));
 }
 
 bool InxPhyGpuSceneRuntime::CanSkipQuiescentFixed(ContactStreamIdentity identity,
@@ -1278,9 +1514,6 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
                         true,
                         {}};
     bool selectionChanged = members.size() != m_enabledWorldCount;
-    const uint32_t filterWords = captureContacts ? m_step->ContactReportFilterWordsPerWorld() : 0u;
-    if (filterWords != 0 && m_activeReportFilters.size() != worlds.size())
-        m_activeReportFilters.assign(worlds.size(), std::vector<uint32_t>(filterWords, 0xFFFFFFFFu));
     for (const auto &member : members) {
         const auto row = member.row;
         const auto &accepted = m_acceptedWorlds.at(row).identity;
@@ -1297,34 +1530,7 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
         const bool gravity = previous.gravity != member.input.gravity;
         if (duration || gravity)
             operation.fixedInputs.push_back({row, member.input, duration, gravity});
-        if (filterWords != 0) {
-            constexpr uint8_t collisionBits =
-                CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
-            constexpr uint8_t triggerBits = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
-            const auto &policy = member.contacts;
-            const uint32_t basePairBits =
-                ((policy.events || policy.impulses) ? 1u : 0u) | ((policy.events && policy.triggers) ? 2u : 0u);
-            std::vector<uint32_t> words(filterWords, basePairBits * 0x55555555u);
-            if (basePairBits != 3u && !policy.receivers.empty()) {
-                const auto &surfMap = worlds[row].surfaceRanges;
-                for (const auto &[surfaceKey, receivers] : policy.receivers) {
-                    const auto found = surfMap.find(surfaceKey.first);
-                    if (found == surfMap.end() || found->second.generation != surfaceKey.second)
-                        continue;
-                    uint8_t mask = 0;
-                    for (const auto &receiver : receivers)
-                        mask |= receiver.mask;
-                    const uint32_t bits =
-                        ((mask & collisionBits) != 0 ? 1u : 0u) | ((mask & triggerBits) != 0 ? 2u : 0u);
-                    if ((bits & ~basePairBits) == 0u)
-                        continue;
-                    for (uint32_t g = found->second.first; g < found->second.second; ++g)
-                        words[g >> 4u] |= bits << ((g & 15u) * 2u);
-                }
-            }
-            if (m_activeReportFilters[row] != words)
-                operation.reportFilterUpdates.emplace_back(row, std::move(words));
-        }
+        operation.requiresContactStep |= member.contacts.RequiresEveryFixedTick();
     }
     if (selectionChanged) {
         operation.enabledWorldUpdate.resize(worlds.size());
@@ -1359,6 +1565,70 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
     operation.poseTargets = std::move(poses);
     m_layout->AppendQueuedImpulses(deviceImpulses, operation.projectStages);
     EncodeFixedParticipants(operation, participants);
+
+    const uint32_t filterWords = captureContacts ? m_step->ContactReportFilterWordsPerWorld() : 0u;
+    if (!captureContacts) {
+        m_stationaryReportPrimed.assign(worlds.size(), false);
+    } else if (filterWords != 0u) {
+        if (m_activeReportFilters.size() != worlds.size()) {
+            std::vector<uint32_t> defaultFilter(filterWords, 0xFFFFFFFFu);
+            defaultFilter[0] = 0u;
+            m_activeReportFilters.assign(worlds.size(), defaultFilter);
+        }
+        if (m_stationaryReportPrimed.size() != worlds.size())
+            m_stationaryReportPrimed.assign(worlds.size(), false);
+        operation.activeStationarySkip.assign(worlds.size(), false);
+        operation.canPrimeStationaryReports =
+            m_step->ContactReportStationaryWordsPerWorld() != 0u && operation.commands.empty() &&
+            operation.jointUpdates.empty() && operation.projectStages.empty() && !m_kinematicTargets &&
+            !operation.kinematicTargets;
+        const bool allowSkipNow = operation.canPrimeStationaryReports && fixedTicks == 1u;
+        constexpr uint8_t collisionBits =
+            CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
+        constexpr uint8_t triggerBits = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
+        for (const auto &member : members) {
+            const auto row = member.row;
+            const auto &policy = member.contacts;
+            const uint32_t basePairBits =
+                ((policy.events || policy.impulses) ? 1u : 0u) | ((policy.events && policy.triggers) ? 2u : 0u);
+            std::vector<uint32_t> words(filterWords, basePairBits * 0x55555555u);
+            words[0] = (!policy.events && !policy.impulses) ? ContactReportFilterWitnessOnly : 0u;
+            if (basePairBits != 3u && policy.HasReceivers()) {
+                const auto &surfMap = worlds[row].surfaceRanges;
+                for (const auto &entry : policy.surfaces) {
+                    const auto found = surfMap.find(entry.surface.first);
+                    if (found == surfMap.end() || found->second.generation != entry.surface.second)
+                        continue;
+                    const uint8_t mask = entry.combinedMask;
+                    const uint32_t bits =
+                        ((mask & collisionBits) != 0 ? 1u : 0u) | ((mask & triggerBits) != 0 ? 2u : 0u);
+                    if ((bits & ~basePairBits) == 0u)
+                        continue;
+                    for (uint32_t g = found->second.first; g < found->second.second; ++g)
+                        words[1u + (g >> 4u)] |= bits << ((g & 15u) * 2u);
+                }
+            }
+            const auto &activeFilter = m_activeReportFilters[row];
+            bool receiverFilterChanged = activeFilter.size() != words.size() ||
+                                         (activeFilter[0] & ~ContactReportFilterSkipStationary) != words[0];
+            if (!receiverFilterChanged) {
+                for (size_t w = 1; w < words.size(); ++w) {
+                    if (activeFilter[w] != words[w]) {
+                        receiverFilterChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (receiverFilterChanged)
+                m_stationaryReportPrimed[row] = false;
+            if (allowSkipNow && !policy.RequiresEveryFixedTick() && m_stationaryReportPrimed[row]) {
+                words[0] |= ContactReportFilterSkipStationary;
+                operation.activeStationarySkip[row] = true;
+            }
+            if (m_activeReportFilters[row] != words)
+                operation.reportFilterUpdates.emplace_back(row, std::move(words));
+        }
+    }
     BeginOperation(std::move(operation));
 }
 
@@ -1542,6 +1812,7 @@ void InxPhyGpuSceneRuntime::BeginEdits(const std::vector<PhysicsSceneBodyCommand
 {
     if (commands.empty() && jointUpdates.empty() && deviceImpulses.empty() && !consumer)
         throw std::invalid_argument("inxphygpu scene edit requires commands or a publication consumer");
+    m_stationaryReportPrimed.assign(m_layout->worlds.size(), false);
     Operation operation{{}, {}, {}, false, false, std::move(consumer), false, {}};
     EncodeSceneBodyCommands(commands, operation);
     using Kind = InxPhyGpuBodyCommandKind;
@@ -2081,6 +2352,103 @@ std::vector<uint32_t> InxPhyGpuSceneBodyBoundsRead::ReadHostBodyIds() const
     return ids;
 }
 
+struct InxPhyGpuSceneRuntime::FixedParticlePlan
+{
+    uint32_t worldRow = 0;
+    const Scene *scene = nullptr;
+    const InxPhyGpuFixedPublication *priorPublication = nullptr;
+    const particle::GpuParticleCollisionDevicePayload *stickyBase = nullptr;
+    const particle::GpuParticleCollisionDevicePayload *stickyBaseAlt = nullptr;
+    bool hasPriorMoving = false;
+    bool hasStickyMoving = false;
+    bool hasStickyMovingAlt = false;
+    InxPhyGpuParticleExport::Work priorMovingWork;
+    InxPhyGpuParticleExport::Work stickyMovingWork;
+    InxPhyGpuParticleExport::Work stickyMovingAltWork;
+    InxPhyGpuParticleExport::Work stationaryWork;
+    uint64_t inlineTransferBytes = 0;
+};
+
+void InxPhyGpuSceneRuntime::AppendFixedParticles(FixedOutput &output, const FixedParticleRequest &request)
+{
+    if (!request.scene || request.worldRow >= m_layout->worlds.size())
+        return;
+    if (m_particleSurfaces.size() < m_layout->worlds.size())
+        m_particleSurfaces.resize(m_layout->worlds.size());
+    if (!m_particleSurfaces[request.worldRow]) {
+        const auto &bodies = m_layout->worlds.at(request.worldRow).bodies;
+        std::vector<InxPhyGpuParticleSurface> built;
+        built.reserve(m_layout->geometries.size());
+        for (uint32_t row = 0; row < m_layout->geometries.size(); ++row) {
+            const auto &geometry = m_layout->geometries[row];
+            const auto &body = bodies[geometry.body];
+            if (geometry.surface >= body.surfaces.size())
+                continue;
+            const auto &surface = body.surfaces[geometry.surface];
+            built.push_back(
+                {{surface.colliderId, surface.generation, geometry.subshape, 0,
+                  static_cast<uintptr_t>(body.shapeRevision + 1)},
+                 {{row, NoModelIndex, static_cast<uint32_t>(surface.generation),
+                   static_cast<uint32_t>(surface.generation >> 32u)},
+                  {static_cast<uint32_t>(surface.colliderId), static_cast<uint32_t>(surface.colliderId >> 32u),
+                   static_cast<uint32_t>(surface.gameObjectId), static_cast<uint32_t>(surface.gameObjectId >> 32u)},
+                  {geometry.layers, (geometry.flags >> 1u) & 1u, 0u, 0u},
+                  geometry.halfBounds,
+                  geometry.boundsCenter,
+                  m_layout->Material(request.worldRow, row)},
+                 surface.target,
+                 (geometry.flags & 1u) != 0u});
+        }
+        m_particleSurfaces[request.worldRow].emplace(std::move(built));
+    }
+    if (!m_particles)
+        m_particles = std::make_unique<InxPhyGpuParticleExport>(m_host, m_target);
+    const PhysicsGpuPoseSource poseSource{m_step->BodyStates(), request.worldRow * m_bodyCount, m_bodyCount};
+    const InxPhyGpuParticleExport::Source source{m_step->PublishedParticleGeometry(), poseSource,
+                                                 *m_particleSurfaces[request.worldRow], request.identity, m_layout};
+    auto plan = std::make_shared<FixedParticlePlan>();
+    plan->worldRow = request.worldRow;
+    plan->scene = request.scene;
+    const uint32_t estRefs = request.priorPubPayload   ? request.priorPubPayload->gridRefCount
+                           : request.stickyPrevious    ? request.stickyPrevious->gridRefCount
+                           : request.stickyPreviousAlt ? request.stickyPreviousAlt->gridRefCount
+                                                       : 0u;
+    const size_t particleReadsStart = output.reads.size();
+    uint64_t nextRev = request.revision;
+    if (request.priorPubPayload) {
+        plan->hasPriorMoving = true;
+        plan->priorPublication = request.priorPublication;
+        plan->priorMovingWork =
+            m_particles->PrepareInline(m_host, source, request.scene, request.priorPubPayload, nextRev++, estRefs,
+                                       output.uploads, output.dispatches, output.reads, 192u, 24u);
+    }
+    if (request.stickyPrevious &&
+        (!request.priorPublication || request.stickyPrevious->sourcePublication.get() != request.priorPublication)) {
+        plan->hasStickyMoving = true;
+        plan->stickyBase = request.stickyPrevious.get();
+        plan->stickyMovingWork =
+            m_particles->PrepareInline(m_host, source, request.scene, request.stickyPrevious, nextRev++, estRefs,
+                                       output.uploads, output.dispatches, output.reads, 192u, 24u);
+    }
+    if (request.stickyPreviousAlt && request.stickyPreviousAlt != request.stickyPrevious &&
+        (!request.priorPublication || request.stickyPreviousAlt->sourcePublication.get() != request.priorPublication)) {
+        plan->hasStickyMovingAlt = true;
+        plan->stickyBaseAlt = request.stickyPreviousAlt.get();
+        plan->stickyMovingAltWork =
+            m_particles->PrepareInline(m_host, source, request.scene, request.stickyPreviousAlt, nextRev++, estRefs,
+                                       output.uploads, output.dispatches, output.reads, 192u, 24u);
+    }
+    const std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> stationaryBase =
+        plan->hasPriorMoving    ? plan->priorMovingWork.Payload()
+        : plan->hasStickyMoving ? plan->stickyMovingWork.Payload()
+                                : nullptr;
+    plan->stationaryWork = m_particles->PrepareInline(m_host, source, request.scene, stationaryBase, nextRev++, estRefs,
+                                                      output.uploads, output.dispatches, output.reads, 192u, 24u);
+    for (size_t i = particleReadsStart; i < output.reads.size(); ++i)
+        plan->inlineTransferBytes += output.reads[i].byteSize;
+    output.particles = std::move(plan);
+}
+
 InxPhyGpuSceneRuntime::PublicationWork InxPhyGpuSceneRuntime::PrepareParticleCollision(
     const InxPhyGpuFixedPublication &publication, uint32_t world, const Scene *scene,
     const std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> &previous, uint64_t revision,
@@ -2088,29 +2456,35 @@ InxPhyGpuSceneRuntime::PublicationWork InxPhyGpuSceneRuntime::PrepareParticleCol
 {
     if (publication.m_layout != m_layout)
         throw std::invalid_argument("inxphygpu particle source does not match the scene publication");
-    const auto &bodies = m_layout->worlds.at(world).bodies;
-    std::vector<InxPhyGpuParticleSurface> surfaces;
-    surfaces.reserve(m_layout->geometries.size());
-    for (uint32_t row = 0; row < m_layout->geometries.size(); ++row) {
-        const auto &geometry = m_layout->geometries[row];
-        const auto &body = bodies[geometry.body];
-        if (geometry.surface >= body.surfaces.size())
-            continue;
-        const auto &surface = body.surfaces[geometry.surface];
-        surfaces.push_back(
-            {{surface.colliderId, surface.generation, geometry.subshape, 0,
-              static_cast<uintptr_t>(body.shapeRevision + 1)},
-             {{row, NoModelIndex, static_cast<uint32_t>(surface.generation),
-               static_cast<uint32_t>(surface.generation >> 32u)},
-              {static_cast<uint32_t>(surface.colliderId), static_cast<uint32_t>(surface.colliderId >> 32u),
-               static_cast<uint32_t>(surface.gameObjectId), static_cast<uint32_t>(surface.gameObjectId >> 32u)},
-              {geometry.layers, (geometry.flags >> 1u) & 1u, 0u, 0u},
-              geometry.halfBounds,
-              geometry.boundsCenter,
-              m_layout->Material(world, row)},
-             surface.target,
-             (geometry.flags & 1u) != 0u});
+    if (m_particleSurfaces.size() < m_layout->worlds.size())
+        m_particleSurfaces.resize(m_layout->worlds.size());
+    if (!m_particleSurfaces[world]) {
+        const auto &bodies = m_layout->worlds.at(world).bodies;
+        std::vector<InxPhyGpuParticleSurface> built;
+        built.reserve(m_layout->geometries.size());
+        for (uint32_t row = 0; row < m_layout->geometries.size(); ++row) {
+            const auto &geometry = m_layout->geometries[row];
+            const auto &body = bodies[geometry.body];
+            if (geometry.surface >= body.surfaces.size())
+                continue;
+            const auto &surface = body.surfaces[geometry.surface];
+            built.push_back(
+                {{surface.colliderId, surface.generation, geometry.subshape, 0,
+                  static_cast<uintptr_t>(body.shapeRevision + 1)},
+                 {{row, NoModelIndex, static_cast<uint32_t>(surface.generation),
+                   static_cast<uint32_t>(surface.generation >> 32u)},
+                  {static_cast<uint32_t>(surface.colliderId), static_cast<uint32_t>(surface.colliderId >> 32u),
+                   static_cast<uint32_t>(surface.gameObjectId), static_cast<uint32_t>(surface.gameObjectId >> 32u)},
+                  {geometry.layers, (geometry.flags >> 1u) & 1u, 0u, 0u},
+                  geometry.halfBounds,
+                  geometry.boundsCenter,
+                  m_layout->Material(world, row)},
+                 surface.target,
+                 (geometry.flags & 1u) != 0u});
+        }
+        m_particleSurfaces[world].emplace(std::move(built));
     }
+    const auto &surfaces = *m_particleSurfaces[world];
     if (!m_particles)
         m_particles = std::make_unique<InxPhyGpuParticleExport>(m_host, m_target);
     const InxPhyGpuParticleExport::Source source{m_step->PublishedParticleGeometry(), publication.PoseSource(world),
@@ -2119,6 +2493,10 @@ InxPhyGpuSceneRuntime::PublicationWork InxPhyGpuSceneRuntime::PrepareParticleCol
         m_particles->Prepare(m_host, source, scene, previous, revision));
     return {work->packet, {}, [this, work, publish = std::move(publish)](const auto &) mutable -> PublicationWork {
                 auto packet = work->PrepareGrid(m_host);
+                if (!packet) {
+                    publish(work->Finish());
+                    return {};
+                }
                 return {std::move(packet), [work, publish = std::move(publish)] { publish(work->Finish()); }};
             }};
 }
@@ -2133,6 +2511,9 @@ FrameWorkFacts InxPhyGpuSceneRuntime::Describe() const
         facts.host = {m_generation, 0, m_receipt->ready, false};
     } else if (m_packet && (m_preservation || !(m_packet->RequiresPreparation() || m_packet->HasPreservationWork()))) {
         facts.gpu = {m_generation, 0, true, static_cast<bool>(m_operation)};
+    } else if (m_packet && m_packet->IsPipelinePreparationBlocked()) {
+        facts.workerBusy = true;
+        facts.observe = true;
     } else if (facts.pending) {
         facts.host = {m_generation, 0, true, false};
     }
@@ -2150,12 +2531,9 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
             return false;
         Finish();
     } else if (m_packet) {
+        const bool urgent = m_packetKind == Packet::Fixed || m_work.IsRequiredService();
         const auto bytes =
-            m_packetKind == Packet::Fixed
-                ? UINT64_MAX
-                : std::max(m_work.IsRequiredService() ? m_work.ResourceState(FrameWorkResource::Transfer).limit
-                                                      : uint64_t{4},
-                           m_work.ResourceRemaining(FrameWorkResource::Transfer));
+            urgent ? UINT64_MAX : std::max(uint64_t{4}, m_work.ResourceRemaining(FrameWorkResource::Transfer));
         auto prepared = m_packet->PreparePreservation(bytes, true, true);
 #if defined(__ANDROID__)
         if (!prepared.ready) {
@@ -2175,7 +2553,8 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
             needsWorldClock = enabled[world] && m_acceptedWorlds[world].clockOnDevice;
         if (m_quiescentStreak >= 2 && !needsWorldClock && m_step->SupportsQuiescentFixedSkip() && !m_poseTargets &&
             !m_kinematicTargets &&
-            m_pendingWrenchRows.empty() && !m_operation->host && !m_operation->captureContacts &&
+            m_pendingWrenchRows.empty() && !m_operation->host &&
+            !m_operation->requiresContactStep && m_operation->reportFilterUpdates.empty() &&
             m_operation->commands.empty() && m_operation->jointUpdates.empty() && m_operation->fixedInputs.empty() &&
             m_operation->projectStages.empty() && m_operation->enabledWorldUpdate.empty() &&
             !m_operation->prepareFixedOutput && !m_operation->recordConstraints) {
@@ -2212,7 +2591,13 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         }
         m_operation->fixedOutputReadCount = outputWork.reads.size();
         m_operation->fixedMotion = std::move(outputWork.motion);
+        m_operation->fixedMotionTransferBytes = 0;
+        if (m_operation->fixedMotion) {
+            for (const auto &r : m_operation->fixedMotion->reads)
+                m_operation->fixedMotionTransferBytes += r.byteSize;
+        }
         m_operation->fixedJoints = std::move(outputWork.joints);
+        m_operation->fixedParticles = std::move(outputWork.particles);
         const bool packedStatus = m_operation->fixedMotion && m_operation->fixedMotion->motion.PacksFixedStatus();
         INX_CCD_DIAG("controlled_prepare_begin reads=%zu", outputWork.reads.size());
         m_packet = m_step->PrepareControlled(
@@ -2284,6 +2669,7 @@ bool InxPhyGpuSceneRuntime::Submit()
 #endif
         return false;
     }
+    const uint64_t submitNs = SteadyClockNs();
     const auto makeReceipt = [&] {
         return Receipt{packet->GetCompletion(),
                        kind,
@@ -2291,14 +2677,12 @@ bool InxPhyGpuSceneRuntime::Submit()
                        m_work.RecordAcceptedResource(FrameWorkResource::Gpu, prediction),
                        bytes == 0 ? 0 : m_work.RecordAcceptedResource(FrameWorkResource::Transfer, bytes),
                        bytes,
-                       fixedTicks};
+                       fixedTicks,
+                       submitNs};
     };
     try {
         if (fixedTicks) {
-            m_lastFixedSubmitNs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count());
+            m_lastFixedSubmitNs = submitNs;
         }
         if (!packet->TrySubmit()) {
 #if defined(__ANDROID__)
@@ -2347,10 +2731,14 @@ void InxPhyGpuSceneRuntime::Observe()
 void InxPhyGpuSceneRuntime::Finish()
 {
     const auto kind = m_receipt->kind;
+    const uint64_t finishWallNs = SteadyClockNs();
+    const uint64_t packetWallNs =
+        finishWallNs >= m_receipt->submitWallNs ? (finishWallNs - m_receipt->submitWallNs) : 0;
+    const uint64_t receiptTransferBytes = m_receipt->transferBytes;
     if (m_receipt->fixedTicks) {
-        m_lastFixedCompleteNs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-                .count());
+        m_lastFixedCompleteNs = finishWallNs;
+        m_fixedWallNanoseconds =
+            (std::max)(uint64_t{1}, (m_lastFixedCompleteNs - m_lastFixedSubmitNs) / m_receipt->fixedTicks);
         m_lastFixedDeviceNs = 0;
     }
     if (const auto measured = m_receipt->completion.GetDeviceElapsedNanoseconds()) {
@@ -2366,6 +2754,8 @@ void InxPhyGpuSceneRuntime::Finish()
                                m_receipt->transferGrant);
     m_receipt.reset();
     if (kind == Packet::Preserve) {
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::StagingPreserve, 1, 1, receiptTransferBytes,
+                            receiptTransferBytes, 0, packetWallNs, 0);
         m_preservation.reset();
         return;
     }
@@ -2390,19 +2780,27 @@ void InxPhyGpuSceneRuntime::Finish()
             m_initialPublication.emplace(std::move(result));
         }
     } else if (kind == Packet::Fixed) {
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedSummary, 0, 0, 0, 0, 0, packetWallNs, 0);
         FinishFixed(packet);
     } else if (kind == Packet::FixedStatusDetails) {
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedStatusDetails, 0, 0, 0, 0, 0, packetWallNs, 0);
         FinishFixedStatusDetails(*packet);
     } else if (kind == Packet::Edit) {
         auto result = CapturePublication(packet->GetSubmission());
         result.worlds = m_acceptedWorlds;
         PrepareConsumer(std::move(result));
     } else if (kind == Packet::Reports) {
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::ContactReportsOverflow, 0, 0, 0, 0, 0, packetWallNs, 0);
         FinishReports(*packet);
     } else {
+        const uint64_t sealStartNs = SteadyClockNs();
         if (auto seal = std::exchange(m_sealConsumer, {}))
             seal();
         auto next = std::exchange(m_continueConsumer, {});
+        const uint64_t sealEndNs = SteadyClockNs();
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::ConsumerContinuation, 1, 1, receiptTransferBytes,
+                            receiptTransferBytes, 0, packetWallNs,
+                            sealEndNs >= sealStartNs ? sealEndNs - sealStartNs : 0);
         ContinueConsumer(next ? next(*m_pendingPublication) : PublicationWork{});
     }
 }
@@ -2448,27 +2846,36 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
     }
     if (m_operation->host) {
         m_quiescentStreak = 0;
+        const uint64_t readStartNs = SteadyClockNs();
         const auto readback = packet->Readback(m_operation->fixedOutputReadCount);
-        (void)readback->IsComplete();
         const auto data = readback->GetData();
         result.hostBodies.resize(uint64_t{m_bodyCount} * m_layout->worlds.size());
         const auto bytes = result.hostBodies.size() * sizeof(InxPhyGpuBodyState);
         std::memcpy(result.hostBodies.data(), data.data(), bytes);
+        const uint64_t readEndNs = SteadyClockNs();
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::HostBodiesInline, 1, 0, readback->GetByteSize(), data.size(), 0,
+                            0, readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
         FinishAcceptedFixed(std::move(result), data.data() + bytes, packet.get());
         return;
     }
-    std::array<uint32_t, 2> summary{0u, 1u};
+    std::array<uint32_t, 3> summary{};
     const auto &motion = m_operation->fixedMotion;
     if (motion && motion->motion.PacksFixedStatus()) {
+        const uint64_t readStartNs = SteadyClockNs();
         auto &words = m_operation->fixedMotionWords;
         words.swap(motion->readbackScratch);
         motion->motion.ReadWords(packet.get(), words);
-        std::memcpy(&summary[0], &words.back()[0], sizeof(uint32_t));
-        std::memcpy(&summary[1], &words.back()[1], sizeof(uint32_t));
+        const uint64_t readEndNs = SteadyClockNs();
+        m_operation->fixedMotionReadNs = readEndNs >= readStartNs ? readEndNs - readStartNs : 0;
+        std::memcpy(summary.data(), words.back().data(), sizeof(summary));
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedSummary, 1, 0, sizeof(summary), sizeof(summary), 0, 0, 0);
     } else {
+        const uint64_t readStartNs = SteadyClockNs();
         const auto readback = packet->Readback(m_operation->fixedOutputReadCount);
-        (void)readback->IsComplete();
         readback->ReadInto(summary.data(), sizeof(summary));
+        const uint64_t readEndNs = SteadyClockNs();
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedSummary, 1, 0, readback->GetByteSize(), sizeof(summary), 0,
+                            0, readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
     }
     INX_CCD_DIAG("fixed_summary status=%u awake=%u", summary[0], summary[1]);
     if (summary[0] == 0) {
@@ -2481,6 +2888,10 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
         return;
     }
     m_quiescentStreak = 0;
+    if (m_acceptedWorlds.size() == 1 && !m_acceptedWorlds.front().clockOnDevice) {
+        FinishAcceptedFixed(std::move(result), nullptr, packet.get(), false, FixedRejection{summary[0], summary[2]});
+        return;
+    }
     m_failedFixedPacket = packet;
     m_pendingPublication.emplace(std::move(result));
     m_packet = m_step->PrepareFixedStatusDetails();
@@ -2489,9 +2900,12 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
 
 void InxPhyGpuSceneRuntime::FinishFixedStatusDetails(const rhi::PreparedComputeBatch &packet)
 {
+    const uint64_t readStartNs = SteadyClockNs();
     auto readback = packet.Readback(0);
-    (void)readback->IsComplete();
     const auto details = readback->GetData();
+    const uint64_t readEndNs = SteadyClockNs();
+    RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedStatusDetails, 1, 1, readback->GetByteSize(), details.size(), 0,
+                        0, readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
     auto result = std::exchange(m_pendingPublication, std::nullopt);
     const auto fixed = std::exchange(m_failedFixedPacket, {});
     FinishAcceptedFixed(std::move(*result), details.data(), fixed.get());
@@ -2559,8 +2973,10 @@ void InxPhyGpuSceneRuntime::RememberRestoredJointState(const InxPhyGpuFixedPubli
 }
 
 void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result, const uint8_t *headers,
-                                                const rhi::PreparedComputeBatch *packet, bool quiescentHeader)
+                                                const rhi::PreparedComputeBatch *packet, bool quiescentHeader,
+                                                std::optional<FixedRejection> singleWorldRejection)
 {
+    result.m_quiescentSkipped = quiescentHeader;
     const auto worldCount = m_layout->worlds.size();
     const auto &enabled = FixedEnabledWorlds();
     for (size_t world = 0; world < worldCount; ++world) {
@@ -2584,6 +3000,9 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                 ticks = header[3];
             INX_CCD_DIAG("fixed_detail world=%zu header=%u,%u,%u,%u requested=%u",
                          world, header[0], header[1], header[2], header[3], unsigned(m_operation->fixedTicks));
+        } else if (singleWorldRejection) {
+            status = singleWorldRejection->status;
+            ticks = singleWorldRejection->completedTicks;
         }
         // On rejection the device carries the state and ordinal of the last accepted tick.
         if (ticks != 0) {
@@ -2616,7 +3035,8 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                            [](const auto &row) { return row.status == 0 && row.HasAcceptedOutput(); })) {
         for (auto &substep : tape->substeps)
             for (auto &buffer : substep)
-                buffer = buffer->Freeze();
+                if (buffer)
+                    buffer = buffer->Freeze();
         result.constraintTape = std::move(tape);
     }
     for (const auto world : m_operation->projectWorlds) {
@@ -2627,17 +3047,34 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
         }
     }
     if (m_step->JointState()) {
-        if (packet && m_operation->jointReactionReadIndex != SIZE_MAX) {
+        uint64_t jointReadNs = 0;
+        uint64_t jointTransferBytes = 0;
+        const bool hadInlineJointRead = packet && m_operation->jointReactionReadIndex != SIZE_MAX;
+        if (hadInlineJointRead) {
+            const uint64_t readStartNs = SteadyClockNs();
             const auto count = uint64_t{m_step->ReactionJointCount()} * worldCount;
             m_latestJointStates.resize(count);
             m_latestJointValues.resize(2 * count);
-            packet->Readback(m_operation->jointReactionReadIndex)->ReadInto(
-                m_latestJointStates.data(), count * sizeof(ModelWords));
-            packet->Readback(m_operation->jointReactionReadIndex + 1)->ReadInto(
-                m_latestJointValues.data(), 2 * count * sizeof(ModelVector));
+            auto r0 = packet->Readback(m_operation->jointReactionReadIndex);
+            auto r1 = packet->Readback(m_operation->jointReactionReadIndex + 1);
+            jointTransferBytes = r0->GetByteSize() + r1->GetByteSize();
+            r0->ReadInto(m_latestJointStates.data(), count * sizeof(ModelWords));
+            r1->ReadInto(m_latestJointValues.data(), 2 * count * sizeof(ModelVector));
+            const uint64_t readEndNs = SteadyClockNs();
+            jointReadNs = readEndNs >= readStartNs ? readEndNs - readStartNs : 0;
         }
+        const uint64_t decodeStartNs = SteadyClockNs();
         result.DecodeJointReactions(m_latestJointStates, m_latestJointValues, result.IsFixed() ? &enabled : nullptr);
         m_latestJointReactions = result.m_jointReactions;
+        const uint64_t decodeEndNs = SteadyClockNs();
+        if (hadInlineJointRead) {
+            uint64_t activeReactions = 0;
+            for (const auto &vec : result.m_jointReactions)
+                activeReactions += vec.size();
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::JointStateReactions, 1, 0, jointTransferBytes,
+                                activeReactions * sizeof(PhysicsJointReaction), 0, 0, jointReadNs,
+                                decodeEndNs >= decodeStartNs ? decodeEndNs - decodeStartNs : 0);
+        }
     }
     for (uint32_t world = 0; world < worldCount; ++world) {
         const auto &state = result.worlds[world];
@@ -2659,10 +3096,15 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     const auto &motion = m_operation->fixedMotion;
     if (motion && packet) {
         auto &words = m_operation->fixedMotionWords;
+        uint64_t motionReadNs = m_operation->fixedMotionReadNs;
         if (words.empty()) {
+            const uint64_t readStartNs = SteadyClockNs();
             words.swap(motion->readbackScratch);
             motion->motion.ReadWords(packet, words);
+            const uint64_t readEndNs = SteadyClockNs();
+            motionReadNs = readEndNs >= readStartNs ? readEndNs - readStartNs : 0;
         }
+        const uint64_t decodeStartNs = SteadyClockNs();
         result.observedFields = motion->fields;
         result.m_observedMotion = motion->motion.Decode(words);
         words.swap(motion->readbackScratch);
@@ -2673,6 +3115,14 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
         m_latestObservedFields = result.observedFields;
         m_latestObservedMotion = result.m_observedMotion;
         m_latestObservedRanges = result.m_observedMotionRanges;
+        const uint64_t decodeEndNs = SteadyClockNs();
+        const uint64_t summaryDeduct = motion->motion.PacksFixedStatus() ? 12u : 0u;
+        const uint64_t motionTransfer = m_operation->fixedMotionTransferBytes >= summaryDeduct
+                                            ? m_operation->fixedMotionTransferBytes - summaryDeduct
+                                            : 0u;
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::ObservedMotion, 1, 0, motionTransfer,
+                            result.m_observedMotion.size() * sizeof(PhysicsBodyMotionState), 0, 0, motionReadNs,
+                            decodeEndNs >= decodeStartNs ? decodeEndNs - decodeStartNs : 0);
     } else if (quiescentHeader && m_latestObservedRanges.size() == result.worlds.size()) {
         result.observedFields = m_latestObservedFields;
         result.m_observedMotion = m_latestObservedMotion;
@@ -2683,10 +3133,12 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     }
     const auto &jplan = m_operation->fixedJoints;
     if (jplan && !jplan->rows.empty() && packet) {
+        const uint64_t readStartNs = SteadyClockNs();
         const auto readback = packet->Readback(jplan->readbackIndex);
-        (void)readback->IsComplete();
         std::vector<PhysicsGpuJointMotion> rawJoints(jplan->rows.size());
-        readback->ReadInto(rawJoints.data(), rawJoints.size() * sizeof(PhysicsGpuJointMotion));
+        const uint64_t rawBytes = rawJoints.size() * sizeof(PhysicsGpuJointMotion);
+        readback->ReadInto(rawJoints.data(), rawBytes);
+        const uint64_t readEndNs = SteadyClockNs();
         result.m_observedJoints.resize(jplan->rows.size());
         for (size_t i = 0; i < jplan->rows.size(); ++i)
             result.m_observedJoints[i] = {jplan->jointIds[i], rawJoints[i]};
@@ -2696,6 +3148,10 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                 result.m_observedJointRanges[range.world] = {range.first, range.count};
         m_latestObservedJoints = result.m_observedJoints;
         m_latestObservedJointRanges = result.m_observedJointRanges;
+        const uint64_t decodeEndNs = SteadyClockNs();
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::ObservedJoints, 1, 0, readback->GetByteSize(), rawBytes, 0, 0,
+                            readEndNs >= readStartNs ? readEndNs - readStartNs : 0,
+                            decodeEndNs >= readEndNs ? decodeEndNs - readEndNs : 0);
     } else if (quiescentHeader && m_latestObservedJointRanges.size() == result.worlds.size()) {
         result.m_observedJoints = m_latestObservedJoints;
         result.m_observedJointRanges = m_latestObservedJointRanges;
@@ -2703,14 +3159,46 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
         m_latestObservedJoints.clear();
         m_latestObservedJointRanges.clear();
     }
-    if (m_operation->captureContacts) {
+    if (auto pplan = std::exchange(m_operation->fixedParticles, {});
+        pplan && packet && pplan->worldRow < result.worlds.size() &&
+        result.worlds[pplan->worldRow].HasAcceptedOutput()) {
+        const uint64_t readStartNs = SteadyClockNs();
+        auto stationary = pplan->stationaryWork.TryFinishInline(*packet);
+        auto movingPrior = pplan->hasPriorMoving ? pplan->priorMovingWork.TryFinishInline(*packet) : nullptr;
+        auto movingSticky = pplan->hasStickyMoving ? pplan->stickyMovingWork.TryFinishInline(*packet) : nullptr;
+        auto movingStickyAlt =
+            pplan->hasStickyMovingAlt ? pplan->stickyMovingAltWork.TryFinishInline(*packet) : nullptr;
+        const uint64_t readEndNs = SteadyClockNs();
+        const uint64_t acceptedCount = uint64_t(stationary != nullptr) + uint64_t(movingPrior != nullptr) +
+                                       uint64_t(movingSticky != nullptr) + uint64_t(movingStickyAlt != nullptr);
+        const uint64_t plannedCount = 1u + uint64_t(pplan->hasPriorMoving) + uint64_t(pplan->hasStickyMoving) +
+                                      uint64_t(pplan->hasStickyMovingAlt);
+        const uint64_t payloadEst = plannedCount ? (pplan->inlineTransferBytes * acceptedCount) / plannedCount : 0u;
+        RecordReadbackStats(InxPhyGpuReadbackPurpose::ParticleInline, 1, 0, pplan->inlineTransferBytes, payloadEst, 0,
+                            0, readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
+        if (stationary || movingPrior || movingSticky || movingStickyAlt) {
+            auto pre = std::make_shared<InxPhyGpuFixedPublication::PrecomputedParticleCollisions>();
+            pre->scene = pplan->scene;
+            pre->priorPublication = pplan->priorPublication;
+            pre->stickyBase = pplan->stickyBase;
+            pre->stickyBaseAlt = pplan->stickyBaseAlt;
+            pre->movingFromPriorPub = std::move(movingPrior);
+            pre->movingFromSticky = std::move(movingSticky);
+            pre->movingFromStickyAlt = std::move(movingStickyAlt);
+            pre->stationary = std::move(stationary);
+            result.precomputedParticles = std::move(pre);
+        }
+    }
+    if (m_operation->captureContacts && !quiescentHeader) {
         result.contacts.resize(worldCount * result.substeps);
         if (m_step->HasContactReports() && packet) {
+            const uint64_t readStartNs = SteadyClockNs();
             const bool packedStatus = motion && motion->motion.PacksFixedStatus();
             const auto statusReads = m_operation->host || (m_step->FixedStatus() && !packedStatus) ? 1u : 0u;
             const auto countReadIndex = m_operation->fixedOutputReadCount + statusReads;
             auto receipt = packet->Readback(countReadIndex);
-            (void)receipt->IsComplete();
+            auto inlineReceipt = packet->Readback(countReadIndex + 1);
+            const uint64_t inlineTransferBytes = receipt->GetByteSize() + inlineReceipt->GetByteSize();
             const auto counts = receipt->GetData();
             std::vector<uint32_t> acceptedCounts(result.contacts.size());
             uint64_t acceptedTotal = 0;
@@ -2720,33 +3208,70 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                     acceptedTotal += acceptedCounts[row];
                 }
             }
-            if (acceptedTotal != 0) {
+            std::shared_ptr<rhi::PreparedComputeBatch> next;
+            uint64_t inlinePayloadRecords = 0;
+            uint64_t stationaryPayloadBytes = 0;
+            const uint32_t stationaryWords = m_step->ContactReportStationaryWordsPerWorld();
+            if (stationaryWords != 0u && !m_operation->activeStationarySkip.empty()) {
+                const size_t stationaryByteOffset = (acceptedCounts.size() + 1u) * sizeof(uint32_t);
+                const size_t stationaryBytesPerWorld = size_t{stationaryWords} * sizeof(uint32_t);
+                if (counts.size() >= stationaryByteOffset + worldCount * stationaryBytesPerWorld) {
+                    result.stationaryReportBodies.resize(worldCount);
+                    for (size_t w = 0; w < worldCount; ++w) {
+                        if (w < m_operation->activeStationarySkip.size() && m_operation->activeStationarySkip[w] &&
+                            result.worlds[w].status == 0) {
+                            result.stationaryReportBodies[w].resize(stationaryWords);
+                            std::memcpy(result.stationaryReportBodies[w].data(),
+                                        counts.data() + stationaryByteOffset + w * stationaryBytesPerWorld,
+                                        stationaryBytesPerWorld);
+                            stationaryPayloadBytes += stationaryBytesPerWorld;
+                        }
+                    }
+                }
+            }
+            if (acceptedTotal != 0 && acceptedCounts.size() == 1) {
+                next = m_step->ReadSingleSliceContactReports(acceptedCounts.front(), *inlineReceipt,
+                                                             result.contacts.front());
+                inlinePayloadRecords = result.contacts.front().size();
+            } else if (acceptedTotal == 0 && acceptedCounts.size() == 1) {
+                (void)m_step->ReadSingleSliceContactReports(0u, *inlineReceipt, result.contacts.front());
+            } else if (acceptedTotal != 0) {
                 uint32_t inlineTotal = UINT32_MAX;
                 if (counts.size() >= (acceptedCounts.size() + 1u) * sizeof(uint32_t))
                     std::memcpy(&inlineTotal, counts.data() + acceptedCounts.size() * sizeof(uint32_t),
                                 sizeof(uint32_t));
-                if (inlineTotal <= InlineContactReportCapacity) {
-                    auto inlineReadback = packet->Readback(countReadIndex + 1u);
-                    (void)inlineReadback->IsComplete();
-                    const auto inlineData = inlineReadback->GetData();
+                if (ContactReportReadbackPrefix::Fits(inlineTotal, inlineReceipt->GetByteSize(),
+                                                       sizeof(InxPhyGpuContactReport))) {
+                    std::vector<InxPhyGpuContactReport> inlineRecords(inlineTotal);
+                    inlineReceipt->ReadPrefixInto(inlineRecords.empty() ? nullptr : inlineRecords.data(),
+                                                  uint64_t{inlineTotal} * sizeof(InxPhyGpuContactReport));
                     for (size_t row = 0; row < acceptedCounts.size(); ++row)
                         result.contacts[row].reserve(acceptedCounts[row]);
                     for (uint32_t i = 0; i < inlineTotal; ++i) {
-                        InxPhyGpuContactReport rec;
-                        std::memcpy(&rec, inlineData.data() + size_t{i} * sizeof(rec), sizeof(rec));
+                        InxPhyGpuContactReport rec = inlineRecords[i];
                         const uint32_t slice = rec.identity[3] >> 16u;
                         rec.identity[3] &= 0xFFFFu;
-                        if (slice < result.contacts.size() && result.worlds[slice % worldCount].status == 0)
+                        if (slice < result.contacts.size() && result.worlds[slice % worldCount].status == 0) {
                             result.contacts[slice].push_back(rec);
+                            ++inlinePayloadRecords;
+                        }
                     }
-                } else if (auto next = m_step->PrepareContactReports(acceptedCounts)) {
+                } else {
+                    next = m_step->PrepareContactReports(acceptedCounts, inlineTotal);
                     for (size_t row = 0; row < acceptedCounts.size(); ++row)
                         result.contacts[row].resize(acceptedCounts[row]);
-                    m_pendingPublication.emplace(std::move(result));
-                    m_packet = std::move(next);
-                    m_packetKind = Packet::Reports;
-                    return;
                 }
+            }
+            const uint64_t readEndNs = SteadyClockNs();
+            const uint64_t countMetaBytes = acceptedCounts.size() * sizeof(uint32_t) + stationaryPayloadBytes;
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::ContactReportsInline, 1, 0, inlineTransferBytes,
+                                countMetaBytes + inlinePayloadRecords * sizeof(InxPhyGpuContactReport), 0, 0,
+                                readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
+            if (next) {
+                m_pendingPublication.emplace(std::move(result));
+                m_packet = std::move(next);
+                m_packetKind = Packet::Reports;
+                return;
             }
         }
     }
@@ -2755,18 +3280,32 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
 
 void InxPhyGpuSceneRuntime::FinishReports(const rhi::PreparedComputeBatch &packet)
 {
+    const uint64_t readStartNs = SteadyClockNs();
     auto result = std::exchange(m_pendingPublication, std::nullopt);
     auto readback = packet.Readback(0);
-    (void)readback->IsComplete();
-    const auto data = readback->GetData();
-    size_t offset = 0;
-    for (auto &reports : result->contacts) {
-        if (reports.empty())
-            continue;
-        const auto bytes = reports.size() * sizeof(InxPhyGpuContactReport);
-        std::memcpy(reports.data(), data.data() + offset, bytes);
-        offset += bytes;
+    uint64_t payloadBytes = 0;
+    if (result->contacts.size() == 1) {
+        auto &reports = result->contacts.front();
+        const auto prefix = reports.size();
+        const auto tail = static_cast<size_t>(readback->GetByteSize() / sizeof(InxPhyGpuContactReport));
+        reports.resize(prefix + tail);
+        payloadBytes = tail * sizeof(InxPhyGpuContactReport);
+        readback->ReadInto(reports.data() + prefix, payloadBytes);
+    } else {
+        const auto data = readback->GetData();
+        size_t offset = 0;
+        for (auto &reports : result->contacts) {
+            if (reports.empty())
+                continue;
+            const auto bytes = reports.size() * sizeof(InxPhyGpuContactReport);
+            std::memcpy(reports.data(), data.data() + offset, bytes);
+            offset += bytes;
+        }
+        payloadBytes = offset;
     }
+    const uint64_t readEndNs = SteadyClockNs();
+    RecordReadbackStats(InxPhyGpuReadbackPurpose::ContactReportsOverflow, 1, 1, readback->GetByteSize(), payloadBytes,
+                        0, 0, readEndNs >= readStartNs ? readEndNs - readStartNs : 0);
     PrepareConsumer(std::move(*result));
 }
 
@@ -2833,9 +3372,20 @@ void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publicati
                     CompleteAuthoredTarget(target.targets[channel], static_cast<uint8_t>(1u << channel));
     if (m_operation->integrate) {
         const auto &enabled = FixedEnabledWorlds();
-        for (size_t i = 0; i < publication.worlds.size(); ++i)
-            if (enabled[i] && publication.worlds[i].HasAcceptedOutput())
+        if (m_stationaryReportPrimed.size() != publication.worlds.size())
+            m_stationaryReportPrimed.assign(publication.worlds.size(), false);
+        for (size_t i = 0; i < publication.worlds.size(); ++i) {
+            if (enabled[i] && publication.worlds[i].HasAcceptedOutput()) {
                 m_acceptedWorlds[i] = publication.worlds[i];
+                if (!m_operation->captureContacts)
+                    m_stationaryReportPrimed[i] = false;
+                else if (!publication.IsQuiescentSkipped())
+                    m_stationaryReportPrimed[i] =
+                        publication.worlds[i].status == 0 && m_operation->canPrimeStationaryReports;
+            } else if (enabled[i]) {
+                m_stationaryReportPrimed[i] = false;
+            }
+        }
         if (!m_operation->enabledWorldUpdate.empty()) {
             m_enabledWorlds = std::move(m_operation->enabledWorldUpdate);
             m_enabledWorldCount = m_operation->activeWorlds;
@@ -2856,8 +3406,32 @@ FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForSubmittedReceipt(uint64_t nano
         return FrameWorkWaitResult::Blocked;
     if (m_receipt->ready)
         return FrameWorkWaitResult::Progress;
-    return m_host.Queue().WaitFor(m_receipt->completion.GetSubmission(), nanoseconds) ? FrameWorkWaitResult::Progress
-                                                                                      : FrameWorkWaitResult::Waiting;
+    const uint64_t waitStartNs = SteadyClockNs();
+    const bool done = m_host.Queue().WaitFor(m_receipt->completion.GetSubmission(), nanoseconds);
+    const uint64_t waitEndNs = SteadyClockNs();
+    const uint64_t waitNs = waitEndNs >= waitStartNs ? waitEndNs - waitStartNs : 0;
+    if (waitNs != 0) {
+        switch (m_receipt->kind) {
+        case Packet::Fixed:
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedSummary, 0, 0, 0, 0, waitNs, 0, 0);
+            break;
+        case Packet::FixedStatusDetails:
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::FixedStatusDetails, 0, 0, 0, 0, waitNs, 0, 0);
+            break;
+        case Packet::Reports:
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::ContactReportsOverflow, 0, 0, 0, 0, waitNs, 0, 0);
+            break;
+        case Packet::Consumer:
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::ConsumerContinuation, 0, 0, 0, 0, waitNs, 0, 0);
+            break;
+        case Packet::Preserve:
+            RecordReadbackStats(InxPhyGpuReadbackPurpose::StagingPreserve, 0, 0, 0, 0, waitNs, 0, 0);
+            break;
+        default:
+            break;
+        }
+    }
+    return done ? FrameWorkWaitResult::Progress : FrameWorkWaitResult::Waiting;
 }
 
 FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForProgress(uint64_t nanoseconds)
@@ -3001,6 +3575,8 @@ InxPhyGpuSceneRuntime::RestoreWorldSnapshotsBatch(const std::vector<WorldSnapsho
         accepted.clockOnDevice = false;
         accepted.status = 0;
         accepted.completedTicks = 0;
+        if (world < m_stationaryReportPrimed.size())
+            m_stationaryReportPrimed[world] = false;
         m_activeFixedInputs[world] = snapshot.fixedInput;
 
         auto targets = std::make_shared<InxPhyGpuScenePoseTargets::World>();
@@ -3082,6 +3658,8 @@ InxPhyGpuSceneRuntime::RestoreWorldSnapshotsDeviceMask(const std::shared_ptr<rhi
         accepted.clockOnDevice = true;
         accepted.status = 0;
         accepted.completedTicks = 0;
+        if (entry.world < m_stationaryReportPrimed.size())
+            m_stationaryReportPrimed[entry.world] = false;
     }
     m_quiescentStreak = 0;
     m_latestObservedMotion.clear();

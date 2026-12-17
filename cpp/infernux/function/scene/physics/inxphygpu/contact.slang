@@ -6,13 +6,14 @@
 static const uint ContactConstraint = 1;
 static const uint ContactSensor = 2;
 static const uint ContactProximity = 4;
+static const uint ContactManifoldSupport = 8; // First touching constraint emitted for the geometry pair.
 
 struct Contact
 {
     float4 positionDistance;
     float4 normalMargin;
     float4 tangentAdhesion;
-    float4 bitangent;
+    float4 bitangent; // Contact-plane axis and the touching skin used by the narrow phase (metres).
     float4 reference;
     float4 impedance;
     float4 friction;
@@ -30,4 +31,20 @@ uint contactConstraintRows(Contact contact, bool elliptic)
 {
     const uint dimension = contact.geometry.z;
     return elliptic || dimension == 1 ? dimension : 2 * (dimension - 1);
+}
+
+// The shared geometry prefix points into the per-world welded-body records.
+uint4 contactBodyTopology(StructuredBuffer<uint4> topology, uint world, uint geometry, uint ng, uint nb)
+{
+    uint rows, elementBytes;
+    topology.GetDimensions(rows, elementBytes);
+    const uint count = ng + nb;
+    const uint base = rows == count ? 0u : world * count;
+    return topology[base + ng + topology[geometry].x];
+}
+
+uint nextContactDof(uint first, uint second)
+{
+    const uint end = 0xffffffffu;
+    return first == end ? second : (second == end ? first : max(first, second));
 }

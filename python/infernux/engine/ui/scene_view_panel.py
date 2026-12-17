@@ -10,7 +10,7 @@ from .editor_panel import EditorPanel
 from .closable_panel import ClosablePanel
 from .panel_registry import editor_panel
 from .theme import Theme
-from .viewport_utils import capture_viewport_info
+from .viewport_utils import capture_viewport_info, draw_view_load_progress, play_view_load_stage
 from . import imgui_keys as _keys
 
 # Gizmo handle IDs — must match C++ EditorTools constants
@@ -135,6 +135,7 @@ class SceneViewPanel(
         # Mouse button state tracking for detecting press/release
         self._was_left_down = False
         self._scene_viewport_presented = False
+        self._waiting_for_play_presentation = False
 
         # Unity-style camera capture: lock the cursor during scene-camera drag
         # and restore it to the press position on release.
@@ -413,7 +414,27 @@ class SceneViewPanel(
         
         # Get and display scene texture
         scene_texture_id, _pixel_world, scene_interactive, _ready_world = self._query_scene_presentation()
-        show_render_progress = self._should_show_scene_render_progress(scene_interactive)
+        from infernux.engine.scene_manager import SceneFileManager
+        scene_files = SceneFileManager.instance()
+        from infernux.engine.play_mode import PlayModeState
+        mode = self._world_view.mode
+        play_stage = play_view_load_stage(
+            mode,
+            waiting_for_first_frame=(self._waiting_for_play_presentation and not scene_interactive
+                                     and not self._query_scene_view_error()),
+        )
+        load_stage = play_stage
+        if load_stage is None and scene_files and mode is PlayModeState.EDIT:
+            load_stage = scene_files.editor_load_stage
+        if not load_stage and self._should_show_scene_render_progress(scene_interactive):
+            load_stage = (t('scene_view.preparing_render'), None)
+        load_key = (self._world_view.world_id, self._world_view.mode,
+                    scene_files.last_scene_load.get('path', '') if scene_files and scene_files.is_loading else '')
+        show_scene_activity = self._world_view.load_activity.visible(
+            (load_key,) if load_stage and not play_stage else (), time.perf_counter()
+        )
+        if not play_stage and not show_scene_activity:
+            load_stage = None
         
         if scene_texture_id != 0:
             ctx.image(scene_texture_id, float(scene_width), float(scene_height), 0.0, 0.0, 1.0, 1.0)
@@ -429,8 +450,8 @@ class SceneViewPanel(
                 overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
                 self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
                 ctx.dummy(0.0, 0.0)  # Finish layout after the overlay restores the cursor.
-                if show_render_progress:
-                    self._draw_scene_render_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height)
+                if load_stage:
+                    draw_view_load_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height, load_stage)
                 return
 
             # Give the rendered image a real interaction item. This keeps
@@ -485,8 +506,8 @@ class SceneViewPanel(
             self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
             ctx.dummy(0.0, 0.0)
 
-        if show_render_progress:
-            self._draw_scene_render_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height)
+        if load_stage:
+            draw_view_load_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height, load_stage)
 
     # ------------------------------------------------------------------
     # Orientation Gizmo  (Unity-style axis widget)
@@ -593,123 +614,4 @@ class SceneViewPanel(
         # Transform-only objects still have a concrete point to frame.
         pos = game_object.transform.position
         return (pos.x, pos.y, pos.z), 1.0
-
-    @staticmethod
-    def _vector3_to_tuple(vec) -> tuple[float, float, float]:
-        return (float(vec.x), float(vec.y), float(vec.z))
-
-    @staticmethod
-    def _normalize3(vec):
-        x, y, z = vec
-        length = math.sqrt(x * x + y * y + z * z)
-        if length < 1e-6:
-            return None
-        return (x / length, y / length, z / length)
-
-    @classmethod
-    def _planar_visible_side(cls, obj, mr):
-        """Return a preferred world-space viewing side for flat one-sided meshes."""
-        positions = mr.get_positions()
-        indices = mr.get_indices()
-
-        if not positions or len(indices) < 3:
-            return None
-
-        sum_x = 0.0
-        sum_y = 0.0
-        sum_z = 0.0
-        total_area2 = 0.0
-        tri_count = len(indices) // 3
-        for tri in range(tri_count):
-            i0 = indices[tri * 3]
-            i1 = indices[tri * 3 + 1]
-            i2 = indices[tri * 3 + 2]
-            if i0 >= len(positions) or i1 >= len(positions) or i2 >= len(positions):
-                continue
-            p0 = positions[i0]
-            p1 = positions[i1]
-            p2 = positions[i2]
-            ax = p1[0] - p0[0]
-            ay = p1[1] - p0[1]
-            az = p1[2] - p0[2]
-            bx = p2[0] - p0[0]
-            by = p2[1] - p0[1]
-            bz = p2[2] - p0[2]
-            nx = ay * bz - az * by
-            ny = az * bx - ax * bz
-            nz = ax * by - ay * bx
-            area2 = math.sqrt(nx * nx + ny * ny + nz * nz)
-            if area2 < 1e-8:
-                continue
-            sum_x += nx
-            sum_y += ny
-            sum_z += nz
-            total_area2 += area2
-
-        if total_area2 < 1e-6:
-            return None
-
-        normal = cls._normalize3((sum_x, sum_y, sum_z))
-        if normal is None:
-            return None
-
-        coherence = math.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z) / total_area2
-        if coherence < 0.98:
-            return None
-
-        material = mr.get_effective_material(0)
-        render_state = material.get_render_state() if material is not None else None
-
-        if render_state is None:
-            return None
-
-        cull_mode = int(getattr(render_state, 'cull_mode', 0))
-        if cull_mode == 0:
-            return None
-
-        front_face = int(render_state.front_face)
-        front_sign = -1.0 if front_face == 1 else 1.0
-        visible_sign = front_sign if cull_mode == 2 else -front_sign
-        local_side = (
-            normal[0] * visible_sign,
-            normal[1] * visible_sign,
-            normal[2] * visible_sign,
-        )
-
-        from infernux.math import Vector3
-        world_side_vec = obj.transform.transform_direction(Vector3(*local_side))
-        world_side = cls._vector3_to_tuple(world_side_vec)
-
-        return cls._normalize3(world_side)
-
-    @classmethod
-    def _preferred_focus_angles(cls, game_object):
-        """Return yaw/pitch override for flat one-sided meshes when possible."""
-        world_sides = []
-
-        def _collect(obj):
-            mr = obj.get_cpp_component("MeshRenderer")
-            if mr is not None:
-                side = cls._planar_visible_side(obj, mr)
-                if side is not None:
-                    world_sides.append(side)
-            for child in obj.get_children():
-                _collect(child)
-
-        _collect(game_object)
-        if not world_sides:
-            return None
-
-        sx = sum(side[0] for side in world_sides)
-        sy = sum(side[1] for side in world_sides)
-        sz = sum(side[2] for side in world_sides)
-        visible_side = cls._normalize3((sx, sy, sz))
-        if visible_side is None:
-            return None
-
-        forward = (-visible_side[0], -visible_side[1], -visible_side[2])
-        yaw = math.degrees(math.atan2(forward[0], forward[2]))
-        # C++ convention: forward.y = -sin(pitch), so pitch = asin(-forward.y)
-        pitch = math.degrees(math.asin(max(-1.0, min(1.0, -forward[1]))))
-        return yaw, pitch
 

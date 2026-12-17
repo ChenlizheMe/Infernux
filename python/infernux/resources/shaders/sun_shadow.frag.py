@@ -42,10 +42,10 @@ class SunShadow(shader.fullscreen):
                    if self.mobile_fast else
                    shader.lighting._sun_shadow(surface.position_ws, shadow_plane, surface.view_depth,
                                                ctx.position.xy)))
-        moments = shadow.xy
-        if self.contact_shadows and shadow.w > 0.0 and moments.x > 0.05:
+        contact = 0.0
+        if self.contact_shadows and shadow.w > 0.0 and shadow.x > 0.05:
             sun = shader.lighting.sun()
             if sun.w >= 0.0:
-                lit = 1.0 - contact_occlusion(self.depth_tex, surface.position_ws, normal, sun.xyz, ctx.position.xy)
-                moments = moments * shader.vec2(lit, lit * lit)
-        return shader.vec4(moments, surface.view_depth, shadow.z)
+                contact = contact_occlusion(self.depth_tex, surface.position_ws, normal, sun.xyz, ctx.position.xy)
+        # w is zero without history, otherwise 1 plus the current contact occlusion.
+        return shader.vec4(shadow.xy, surface.view_depth, shadow.z + contact)

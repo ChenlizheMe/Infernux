@@ -653,6 +653,7 @@ void SceneRenderGraph::InvalidateParticleViews()
     m_particleSorters.clear();
     m_pendingParticleViewDiagnostics.clear();
     m_particleDrawRegistryRevision = 0;
+    m_backend->loweredParticleDrawSnapshot.reset();
     m_needsRebuild = true;
     m_graphBuilt = false;
 }
@@ -783,10 +784,11 @@ bool SceneRenderGraph::PrepareLiveGraphWorkReads()
     return true;
 }
 
-void SceneRenderGraph::RetireWorkReadSnapshots()
+void SceneRenderGraph::RetireWorkReadSnapshots(bool resetLayout)
 {
     auto &cache = m_backend->workReadCache;
-    cache.layout.reset();
+    if (resetLayout)
+        cache.layout.reset();
     auto retired = cache.ClearSnapshots();
     if (m_graphBuffersPublished && m_backend->vkCore &&
         std::any_of(retired.begin(), retired.end(), [](const auto &snapshot) { return bool(snapshot); }))
@@ -897,6 +899,7 @@ void SceneRenderGraph::ReleaseViewGpuResources() noexcept
     m_viewGpuResourcesReady = false;
     m_fullscreenRenderer.Destroy();
     m_sceneDepthResolver.Destroy();
+    m_sceneHiZPyramid.Destroy();
     m_forwardPlusGeometryGrid.Shutdown();
     m_forwardPlusParticleGrid.Shutdown();
     if (m_backend->vkCore) {
@@ -1304,7 +1307,7 @@ void SceneRenderGraph::StageCameraLighting(const std::shared_ptr<const RenderLig
                                            const RenderViewData &view)
 {
     const uint32_t shadowResolution = m_renderView.kind == rhi::RenderViewKind::Preview ? 0 : GetShadowMapResolution();
-    m_viewLighting.Prepare(source, view, shadowResolution, {m_cachedRenderers.DrawCalls()});
+    m_viewLighting.Prepare(source, view, shadowResolution, {m_cachedRenderers.DrawCalls()}, m_cachedSubmissionSignature);
 }
 
 bool SceneRenderGraph::UploadCameraLighting()
@@ -1468,7 +1471,13 @@ void SceneRenderGraph::SetWorldRayGeometry(const std::shared_ptr<const RenderWor
     // Keep the already selected Game World admission pending until its own
     // geometry settles. Accepting a placeholder would consume the source.
     m_worldRayPending = binding.pending;
-    if (m_worldRayLitProgram) {
+    bool materialTableRebind = false;
+    auto nextRayMaterial = m_worldRayMaterial;
+    bool nextRayMaterialChanged = false;
+    const bool geometryUnavailable =
+        !binding.pending && m_worldRayPublication && !raytracing::IsRayGeometryReady(m_worldRayPublication);
+    if (m_worldRayLitProgram &&
+        !(geometryUnavailable && m_worldRayMaterial && m_worldRayMaterialError.empty() && m_worldRayMaterialRequest)) {
         const auto *assets = AssetRegistry::Instance().GetAssetDatabase();
         auto materials = m_backend->vkCore->GetWorldRayMaterials().Acquire(
             world, m_worldRayLitProgram, assets ? assets->GetQueryGeneration() : 0, m_worldRayMaterialRequest);
@@ -1478,34 +1487,72 @@ void SceneRenderGraph::SetWorldRayGeometry(const std::shared_ptr<const RenderWor
             if (materials.pending) {
                 m_graphBuilt = false;
                 RetireImportedTextureAssets();
+                m_needsRebuild = true;
+                if (m_worldRayMaterial && m_backend->vkCore) {
+                    auto retiredRayMaterial = std::move(m_worldRayMaterial);
+                    m_backend->vkCore->GetRetirementQueue().Retire(
+                        [retiredRayMaterial = std::move(retiredRayMaterial)]() mutable { retiredRayMaterial.reset(); });
+                } else {
+                    m_worldRayMaterial.reset();
+                }
+            } else {
+                nextRayMaterial = std::move(materials.value);
+                nextRayMaterialChanged = true;
             }
-            m_worldRayMaterial = std::move(materials.value);
-            m_needsRebuild = true;
         }
     }
-    if (binding.pending)
+    if (binding.pending || m_worldRayPending)
         return;
-    if (m_worldRayMaterial && !m_worldRayPending) {
+    if (nextRayMaterialChanged) {
+        if (!m_worldRayMaterial || !nextRayMaterial || m_worldRayMaterial->pages != nextRayMaterial->pages) {
+            m_needsRebuild = true;
+        } else {
+            materialTableRebind = true;
+        }
+        if (m_worldRayMaterial && m_backend->vkCore) {
+            auto retiredRayMaterial = std::move(m_worldRayMaterial);
+            m_backend->vkCore->GetRetirementQueue().Retire(
+                [retiredRayMaterial = std::move(retiredRayMaterial)]() mutable { retiredRayMaterial.reset(); });
+        }
+        m_worldRayMaterial = std::move(nextRayMaterial);
+    }
+    if (m_worldRayMaterial) {
         const auto change = m_rayHistoryWorld.Update(*world, binding, m_worldRayMaterial);
         raytracing::InvalidateRayHistories(m_backend->viewGraph.TemporalHistories().Entries(), change);
     }
     auto next = std::array{std::move(binding.buffer), std::move(binding.meshes)};
-    if (next == m_worldRayBuffers)
+    if (next == m_worldRayBuffers && !materialTableRebind)
         return;
     bool rebound = false;
-    if (m_graphBuilt && !m_needsRebuild) {
+    if (m_graphBuilt && !m_needsRebuild && (!materialTableRebind || m_backend->worldRayHandles[2].IsValid())) {
         std::vector<vk::VulkanGraphBindings::ImportedBufferBinding> replacements;
         for (size_t i = 0; i < next.size(); ++i)
             if (next[i] != m_worldRayBuffers[i] && m_backend->worldRayHandles[i].IsValid())
                 replacements.push_back({m_backend->worldRayHandles[i], next[i]->GetBuffer(), rhi::QueueRole::Count, false});
+        if (materialTableRebind) {
+            replacements.push_back({m_backend->worldRayHandles[2], m_worldRayMaterial->materials->GetBuffer(),
+                                    rhi::QueueRole::Count, false});
+        }
         rebound = replacements.empty() || m_backend->graphBindings->RebindImportedBuffers(replacements);
+    }
+    if (m_backend->vkCore) {
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (m_worldRayBuffers[i] && m_worldRayBuffers[i] != next[i]) {
+                auto retired = std::move(m_worldRayBuffers[i]);
+                m_backend->vkCore->GetRetirementQueue().Retire(
+                    [retired = std::move(retired)]() mutable { retired.reset(); });
+            }
+        }
     }
     m_worldRayBuffers = std::move(next);
     if (rebound && m_graphWork.passInstances) {
-        RetireWorkReadSnapshots();
+        RetireWorkReadSnapshots(false);
         rebound = PrepareLiveGraphWorkReads();
     }
-    m_needsRebuild |= !rebound;
+    if (!rebound) {
+        m_graphBuilt = false;
+        m_needsRebuild = true;
+    }
 }
 
 void SceneRenderGraph::SetRayLitProgram(std::shared_ptr<const ShaderTargetCode> program)
@@ -1547,7 +1594,7 @@ bool SceneRenderGraph::PrepareUIPipelines(bool authoring)
         }
     }
     const bool willDraw = m_screenUIOutput && m_renderView.kind == rhi::RenderViewKind::Game;
-    const bool warm = authoring && m_screenUIRenderer->HasAuthoringScreenMaterials();
+    const bool warm = m_screenUIRenderer->HasAuthoringScreenMaterials();
     if (!willDraw && !warm)
         return ready;
     for (const auto &pass : m_pythonGraphDesc.passes) {
@@ -1694,6 +1741,8 @@ void SceneRenderGraph::EnsureGraphBuilt()
         // A full-world visible submission already prepared and owns every
         // possible shadow input. Its current ready revision proves residency
         // even when poses or light frusta changed; no broader pinning is needed.
+        const bool fullWorldOwned = m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() &&
+                                    m_appliedPlan->commands.empty() && m_renderView.kind != rhi::RenderViewKind::Scene;
         const bool preparedByVisible =
             m_shadowSourcePreparedByVisible && HasReadyObjectBindings(m_backend->vkCore->GetObjectBufferRevision());
         const bool resident =
@@ -1702,25 +1751,34 @@ void SceneRenderGraph::EnsureGraphBuilt()
              m_preparedShadowMeshIdentity == m_cachedShadowMeshIdentity &&
              m_preparedShadowSourceRevision == m_cachedShadowSourceRevision &&
              m_preparedShadowBufferRevision == m_backend->vkCore->GetObjectBufferRevision() &&
-             m_preparedShadowViews.size() == shadowFrame.views.size() &&
-             std::equal(m_preparedShadowViews.begin(), m_preparedShadowViews.end(), shadowFrame.views.begin(),
-                        [](const auto &prepared, const auto &view) {
-                            return prepared.cullingMask == view.cullingMask &&
-                                   prepared.directional ==
-                                       (view.type == lighting::ShadowViewType::DirectionalCascade) &&
-                                   std::memcmp(&prepared.viewProjection, &view.viewProjection, sizeof(glm::mat4)) == 0;
-                        }));
+             ((fullWorldOwned && m_preparedShadowAllViews) ||
+              (m_preparedShadowViews.size() == shadowFrame.views.size() &&
+               std::equal(m_preparedShadowViews.begin(), m_preparedShadowViews.end(), shadowFrame.views.begin(),
+                          [](const auto &prepared, const auto &view) {
+                              return prepared.cullingMask == view.cullingMask &&
+                                     prepared.directional ==
+                                         (view.type == lighting::ShadowViewType::DirectionalCascade) &&
+                                     std::memcmp(&prepared.viewProjection, &view.viewProjection, sizeof(glm::mat4)) == 0;
+                          }))));
         if (!resident) {
             bool ready = true;
-            const SceneShadowMeshDemand demand(shadowFrame);
-            for (const auto &draw : GetCachedShadowDrawCalls())
-                if (draw.meshVertices && draw.meshIndices && demand.Includes(draw))
-                    ready &= m_backend->vkCore->PrepareObjectBuffers(draw);
+            if (fullWorldOwned) {
+                for (const auto &draw : GetCachedShadowDrawCalls())
+                    if (draw.meshVertices && draw.meshIndices)
+                        ready &= m_backend->vkCore->PrepareObjectBuffers(draw);
+            } else {
+                const SceneShadowMeshDemand demand(shadowFrame);
+                for (const auto &draw : GetCachedShadowDrawCalls())
+                    if (draw.meshVertices && draw.meshIndices && demand.Includes(draw))
+                        ready &= m_backend->vkCore->PrepareObjectBuffers(draw);
+            }
             m_preparedShadowMeshIdentity = ready ? m_cachedShadowMeshIdentity : 0;
             m_preparedShadowSourceRevision = ready ? m_cachedShadowSourceRevision : 0;
             m_preparedShadowBufferRevision = m_backend->vkCore->GetObjectBufferRevision();
+            m_preparedShadowAllViews = ready && fullWorldOwned && m_preparedShadowMeshIdentity != 0 &&
+                                       m_preparedShadowSourceRevision != 0;
             m_preparedShadowViews.clear();
-            if (ready && m_preparedShadowMeshIdentity != 0 && m_preparedShadowSourceRevision != 0)
+            if (ready && !fullWorldOwned && m_preparedShadowMeshIdentity != 0 && m_preparedShadowSourceRevision != 0)
                 for (const auto &view : shadowFrame.views)
                     m_preparedShadowViews.push_back({view.viewProjection, view.cullingMask,
                                                      view.type == lighting::ShadowViewType::DirectionalCascade});
@@ -1777,9 +1835,13 @@ void SceneRenderGraph::EnsureGraphBuilt()
                 const bool usesVisible = UsesUnorderedSceneMeshBatches(*command);
                 auto overrideMaterial = command->rendererSelection ? command->rendererSelection->Material()
                                                                    : command->overrideMaterialValue;
+                const bool stableWorldDraws = m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() &&
+                                              m_appliedPlan->commands.empty();
+                const auto &warmDraws = stableWorldDraws && !sky ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
                 std::unordered_set<const InxMaterial *> warmed;
-                for (const auto &draw : draws) {
-                    if (!draw.frustumVisible || DrawSetForDomain(draw.identity.domain) != drawSet)
+                for (const auto &draw : warmDraws) {
+                    if ((!stableWorldDraws && !draw.frustumVisible) ||
+                        DrawSetForDomain(draw.identity.domain) != drawSet)
                         continue;
                     const auto &source = core.GetDrawMaterial(draw);
                     if (!source)
@@ -1796,6 +1858,26 @@ void SceneRenderGraph::EnsureGraphBuilt()
                         if (usesVisible && !overrideMaterial && !command->rendererSelection)
                             (void)core.PrepareMeshPassPipeline(*binding.material, descriptor->second, true,
                                                                command->materialFilter);
+                        if (!sky && command->materialFilter == GraphMaterialFilter::DeferredUnsupported &&
+                            (*binding.material)->GetRenderState().depthWriteEnable) {
+                            auto readOnlyDesc = descriptor->second;
+                            readOnlyDesc.depthReadOnly = true;
+                            MaterialPassPipelineDescriptor depthDesc;
+                            depthDesc.target = ShaderCompileTarget::Depth;
+                            depthDesc.depthFormat = descriptor->second.depthFormat;
+                            depthDesc.samples = descriptor->second.samples;
+                            depthDesc.invertCulling = descriptor->second.invertCulling;
+                            (void)core.PrepareMeshPassPipeline(*binding.material, readOnlyDesc, false,
+                                                               command->materialFilter);
+                            (void)core.PrepareMeshPassPipeline(*binding.material, depthDesc, false,
+                                                               command->materialFilter);
+                            if (usesVisible && !overrideMaterial && !command->rendererSelection) {
+                                (void)core.PrepareMeshPassPipeline(*binding.material, readOnlyDesc, true,
+                                                                   command->materialFilter);
+                                (void)core.PrepareMeshPassPipeline(*binding.material, depthDesc, true,
+                                                                   command->materialFilter);
+                            }
+                        }
                     }
                 }
             }
@@ -1921,8 +2003,42 @@ void SceneRenderGraph::EnsureGraphBuilt()
 
     if (m_particleDrawRegistry) {
         const uint64_t revision = m_particleDrawRegistry->Revision();
-        if (revision != m_particleDrawRegistryRevision)
-            m_needsRebuild = true;
+        if (revision != m_particleDrawRegistryRevision) {
+            const auto sameEntry = [](const particle::GpuParticleDrawEntry &a,
+                                      const particle::GpuParticleDrawEntry &b) {
+                if (a.id != b.id || a.emitterId != b.emitterId || a.graphInstanceId != b.graphInstanceId ||
+                    a.emitterIndex != b.emitterIndex || a.outputStableId != b.outputStableId ||
+                    a.ownerObjectId != b.ownerObjectId || a.ownerLayerMask != b.ownerLayerMask ||
+                    a.capacity != b.capacity || a.instances != b.instances || a.visibility != b.visibility ||
+                    a.renderIndices != b.renderIndices || a.indirectArguments != b.indirectArguments ||
+                    a.bounds != b.bounds || a.simulationControl != b.simulationControl || a.renderer != b.renderer ||
+                    a.cullProgram != b.cullProgram || a.sortProgram != b.sortProgram ||
+                    a.computePrograms != b.computePrograms || a.cullMode != b.cullMode ||
+                    a.semantics.receiveSceneLighting != b.semantics.receiveSceneLighting ||
+                    a.semantics.receiveShadows != b.semantics.receiveShadows ||
+                    a.semantics.castShadows != b.semantics.castShadows ||
+                    a.semantics.softParticles != b.semantics.softParticles ||
+                    a.semantics.softDistance != b.semantics.softDistance ||
+                    a.semantics.sortMode != b.semantics.sortMode ||
+                    a.semantics.spriteAlignment != b.semantics.spriteAlignment ||
+                    a.semantics.alignmentAxis != b.semantics.alignmentAxis) {
+                    return false;
+                }
+                return !a.renderer || (a.renderer->RenderQueue() == b.renderer->RenderQueue() &&
+                                       a.renderer->RequiresSceneDepth() == b.renderer->RequiresSceneDepth() &&
+                                       a.renderer->VertexCount() == b.renderer->VertexCount());
+            };
+            const auto currentSnapshot = m_particleDrawRegistry->SnapshotShared(
+                std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max());
+            const auto &lowered = m_backend->loweredParticleDrawSnapshot;
+            if (m_graphBuilt && lowered && currentSnapshot && lowered->size() == currentSnapshot->size() &&
+                std::equal(lowered->begin(), lowered->end(), currentSnapshot->begin(), sameEntry)) {
+                m_particleDrawRegistryRevision = revision;
+                m_backend->loweredParticleDrawSnapshot = currentSnapshot;
+            } else {
+                m_needsRebuild = true;
+            }
+        }
     }
 
     // Update dimensions if changed
@@ -1960,17 +2076,11 @@ void SceneRenderGraph::EnsureGraphBuilt()
         }
         return allResolved;
     };
-    const bool rebuildBeforeLighting = m_needsRebuild;
-    if (rebuildBeforeLighting) {
-        if (!resolveAssetTextures())
-            return;
-        if (persistentImportsChanged && !ValidateRenderGraphDescription(m_pythonGraphDesc, m_renderView)) {
-            m_graphBuilt = false;
-            return;
-        }
+    if (m_needsRebuild)
         RefreshForwardPlusParticleRequirement();
-    }
 
+    // A retained graph can draw while its successor waits for texture uploads.
+    // Publish this slot's lighting bindings before any early return for imports.
     if (usesForwardPlus && !PrepareForwardPlusFrame()) {
         INXLOG_ERROR("SceneRenderGraph: Forward+ resources are unavailable for the current view");
         m_graphBuilt = false;
@@ -1978,8 +2088,9 @@ void SceneRenderGraph::EnsureGraphBuilt()
     }
 
     if (m_needsRebuild) {
-        if (!rebuildBeforeLighting && !resolveAssetTextures()) {
-            // Forward+ replaced a buffer used by the previous graph.
+        if (!resolveAssetTextures())
+            return;
+        if (persistentImportsChanged && !ValidateRenderGraphDescription(m_pythonGraphDesc, m_renderView)) {
             m_graphBuilt = false;
             return;
         }
@@ -2054,6 +2165,13 @@ void SceneRenderGraph::EnsureGraphBuilt()
                 else
                     m_builtinComputePipelinesPending = true;
             }
+            if (m_sceneHiZRequired && !m_sceneHiZPyramid.IsValid()) {
+                auto program = m_backend->vkCore->TryGetSceneHiZProgram();
+                if (program)
+                    m_sceneHiZPyramid.Initialize(std::move(program));
+                else
+                    m_builtinComputePipelinesPending = true;
+            }
             m_particlePipelinesPending = !PrepareParticlePipelines();
             m_meshPipelinesPending = !PrepareMeshPipelines();
             const auto pending =
@@ -2087,9 +2205,6 @@ void SceneRenderGraph::EnsureGraphBuilt()
         // executable and retry pipeline publication on a later frame instead
         // of blacking out the Scene view after a transient creation failure.
     }
-
-    if (m_graphBuilt)
-        RefreshPerViewShadowDescriptor();
 }
 
 bool SceneRenderGraph::UsesForwardPlus() const
@@ -2158,8 +2273,10 @@ bool SceneRenderGraph::PrepareForwardPlusFrame()
         return false;
     }
     const auto &frame = m_forwardPlusGeometryGrid.Frame(frameIndex);
-    if (frame.headers != previousHeaders || frame.lightMasks != previousMasks)
+    if (frame.headers != previousHeaders || frame.lightMasks != previousMasks) {
         m_needsRebuild = true;
+        m_graphBuilt = false;
+    }
 
     if (m_forwardPlusParticlesRequired) {
         const auto previousParticleHeaders = m_forwardPlusParticleGrid.Frame(frameIndex).headers;
@@ -2171,6 +2288,7 @@ bool SceneRenderGraph::PrepareForwardPlusFrame()
         const auto &particleFrame = m_forwardPlusParticleGrid.Frame(frameIndex);
         if (particleFrame.headers != previousParticleHeaders || particleFrame.lightMasks != previousParticleMasks) {
             m_needsRebuild = true;
+            m_graphBuilt = false;
         }
     }
 
@@ -2269,6 +2387,9 @@ bool SceneRenderGraph::PrepareSubmissionExecution()
     if (!IsGraphBuilt() || !m_sceneTarget || !m_sceneTarget->IsReady() || !m_backend->graphBindings) {
         return false;
     }
+    // A compatible compiled graph can submit while preparation of its successor
+    // is pending. Publish bindings for the slot that actually records this graph.
+    RefreshPerViewShadowDescriptor();
     m_shadowAtlasWriteRecorded = false;
     if (!m_graphBuffersPublished)
         PublishGraphBuffers();
@@ -2315,7 +2436,6 @@ bool SceneRenderGraph::PrepareSubmissionExecution()
 
     m_prevClearStateValid = true;
     m_prevCameraClearFlags = m_cameraClearFlags;
-    m_prevCameraBgColor = m_cameraBgColor;
 
     m_fullscreenRenderer.ResetPool();
     auto &sunMaskGroups = m_backend->perViewFrames[m_backend->vkCore->GetCurrentFrameSlot()].sunMaskGroups;
@@ -2587,6 +2707,11 @@ std::string SceneRenderGraph::GetDebugString() const
                   std::string(raytracing::IsRayGeometryReady(m_worldRayPublication) ? "Ready" : "Unavailable") + "\n";
         if (const auto progress = raytracing::RayGeometryProgress(m_worldRayPublication); !progress.empty())
             result += "World Ray Work: " + progress + "\n";
+        if (m_backend->vkCore) {
+            const auto progress = m_backend->vkCore->GetWorldRayGeometry().DescribePreparation(m_worldRayPublication);
+            if (!progress.empty())
+                result += "World Ray Admission: " + progress + "\n";
+        }
         result += "World Ray Materials: " + std::string(m_worldRayMaterial ? "Ready" : "Unavailable") + "\n";
         if (m_worldRayMaterialRequest && m_backend->vkCore) {
             const auto progress = m_backend->vkCore->GetWorldRayMaterials().DescribePreparation(m_worldRayMaterialRequest);
@@ -2987,6 +3112,7 @@ void SceneRenderGraph::InvalidateForSceneBoundary()
             m_backend->vkCore->GetRetirementQueue().Retire(
                 [retiredRayMaterial = std::move(retiredRayMaterial)]() mutable { retiredRayMaterial.reset(); });
         }
+        m_backend->worldRayHandles[2] = {};
         m_needsRebuild = true;
         m_graphBuilt = false;
     }
@@ -2996,11 +3122,9 @@ void SceneRenderGraph::InvalidateForSceneBoundary()
             m_backend->vkCore->GetRetirementQueue().Retire(
                 [retiredRayBuffers = std::move(retiredRayBuffers)]() mutable { retiredRayBuffers = {}; });
         }
-        if (m_backend->worldRayHandles[0].IsValid() || m_backend->worldRayHandles[1].IsValid()) {
-            m_backend->worldRayHandles = {};
-            m_needsRebuild = true;
-            m_graphBuilt = false;
-        }
+        m_backend->worldRayHandles = {};
+        m_needsRebuild = true;
+        m_graphBuilt = false;
     }
 
     if (!m_graphWork.instances.empty() || !m_graphWork.buffers.empty() || !m_computeBufferReads.empty()) {

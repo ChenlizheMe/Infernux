@@ -140,6 +140,9 @@ class TimeShadowReceiver(shader.surface):
                     pipeline.shadow_resolution=1024
                     if plans[plan] is not inx.renderstack.DefaultDeferredPipeline:
                         pipeline.msaa_samples=1
+                    else:
+                        pipeline.temporal_aa=False
+                        pipeline.ssao=False
                     frontend.set_render_pipeline(pipeline)
                     material.frag_shader_name=stages[stage][3]
                     material.vert_shader_name=stages[stage][1]

@@ -8,7 +8,7 @@
 
 #include "../RenderWorld.h"
 #include "../rhi/GpuRetirementQueue.h"
-#include "../rhi/RhiBackendHost.h"
+#include "../host/RendererBackendHost.h"
 #include "../rhi/RhiPipelinePreparation.h"
 #include "../rhi/RhiRenderTexture.h"
 #include "../rhi/RhiTextureResolve.h"
@@ -150,8 +150,12 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     };
     [[nodiscard]] Snapshot CaptureCompletedWorld(std::shared_ptr<const RenderWorldFrame> world);
     [[nodiscard]] Snapshot CaptureWorldCommands(std::shared_ptr<const RenderWorldFrame> world);
+    [[nodiscard]] Snapshot CaptureEmptyWorldCommands(std::shared_ptr<const RenderWorldFrame> world, uint32_t width,
+                                                     uint32_t height);
     [[nodiscard]] bool PrepareSnapshot(const Snapshot &snapshot);
     void SetAuthoringScreenMaterials(const std::vector<UIShaderMaterialBinding> &materials);
+    void WarmMaterials(const std::vector<UIShaderMaterialBinding> &screenMaterials,
+                       const std::vector<UIShaderMaterialBinding> &worldMaterials);
     [[nodiscard]] bool HasAuthoringScreenMaterials() const noexcept
     {
         return !m_authoringScreenMaterials.empty();
@@ -170,6 +174,10 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     void BeginCommandPacket();
     std::shared_ptr<CommandPacket> EndCommandPacket();
     void AbortCommandPacket();
+    [[nodiscard]] bool IsRecordingPacketIncomplete() const noexcept
+    {
+        return m_packetGlyphsIncomplete;
+    }
     void AppendCommandPackets(const std::vector<std::shared_ptr<CommandPacket>> &packets,
                               const std::vector<float> &opacities = {});
     std::array<uint64_t, 3> GetCommandPacketEpoch() const;
@@ -488,6 +496,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     std::array<ImDrawList *, 3> m_packetDrawLists{};
     std::array<std::vector<UIShaderMaterialBinding>, 3> m_commandBindings;
     std::shared_ptr<CommandPacket> m_recordingPacket;
+    bool m_packetGlyphsIncomplete = false;
     std::vector<HDRColorRange> m_cameraHDRRanges;
     std::vector<HDRColorRange> m_overlayHDRRanges;
     std::vector<HDRColorRange> m_worldHDRRanges;
@@ -519,3 +528,4 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
 };
 
 } // namespace infernux
+

@@ -12,6 +12,7 @@ from .editor_modal import (
     EditorModalAction,
     begin_editor_modal,
     end_editor_modal,
+    editor_modal_body,
     render_editor_modal_actions,
 )
 
@@ -80,10 +81,10 @@ class PluginInstallConfirmationCoordinator:
             height=230.0,
         ):
             return False
-        ctx.text_wrapped(t("plugins.restart.message"))
-        ctx.spacing()
-        ctx.text_wrapped(self._value)
-        ctx.spacing()
+        with editor_modal_body(ctx):
+            ctx.text_wrapped(t("plugins.restart.message"))
+            ctx.spacing()
+            ctx.text_wrapped(self._value)
         render_editor_modal_actions(
             ctx,
             (

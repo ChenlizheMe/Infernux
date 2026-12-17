@@ -66,43 +66,12 @@ void InxGUIContext::ProgressBar(float fraction, float width, float height, const
 
 void InxGUIContext::EditorActivityProgressBar(float fraction, float height, const std::string &overlay)
 {
-    const float dpi = GetDpiScale();
-    const float clamped = std::clamp(fraction, 0.0f, 1.0f);
-    ImGui::ProgressBar(clamped, ImVec2(-1.0f, height * dpi), overlay.c_str());
-    const ImVec2 progressLo = ImGui::GetItemRectMin();
-    const ImVec2 progressHi = ImGui::GetItemRectMax();
-    const float filledWidth = (progressHi.x - progressLo.x) * clamped;
-    if (filledWidth <= 0.5f)
-        return;
-    auto *draw = ImGui::GetWindowDrawList();
-    ImVec4 stripe = EditorThemeRegistry::Color("ROLE_TEXT");
-    stripe.w = 0.12f;
-    draw->PushClipRect(progressLo, ImVec2(progressLo.x + filledWidth, progressHi.y), true);
-    const double elapsedMs = ImGui::GetTime() * 1000.0;
-    const float phase = std::fmod(static_cast<float>(elapsedMs * 0.025), 16.0f) * dpi;
-    const float span = progressHi.y - progressLo.y;
-    for (float x = progressLo.x - span + phase; x < progressHi.x; x += 16.0f * dpi)
-        draw->AddLine(ImVec2(x, progressHi.y), ImVec2(x + span, progressLo.y), ImGui::GetColorU32(stripe), 4.0f * dpi);
-    draw->PopClipRect();
+    theme_drawing::ActivityProgress(fraction, height, GetDpiScale(), overlay.c_str());
 }
 
 void InxGUIContext::EditorActivityStatusRow(const std::string &status)
 {
-    const float dpi = GetDpiScale();
-    const float fontSize = ImGui::GetFontSize();
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const float rowHeight = std::max(fontSize, 16.0f * dpi);
-    ImGui::Dummy(ImVec2(14.0f * dpi, rowHeight));
-    const double elapsedMs = ImGui::GetTime() * 1000.0;
-    ImVec4 accent = EditorThemeRegistry::Color("ROLE_ACCENT");
-    const float s = std::sin(static_cast<float>(elapsedMs * 0.003));
-    accent.w = 0.45f + 0.55f * (s * s);
-    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(origin.x + 4.0f * dpi, origin.y + rowHeight * 0.5f),
-                                                3.0f * dpi, ImGui::ColorConvertFloat4ToU32(accent));
-    ImGui::SameLine(0.0f, 4.0f * dpi);
-    ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Color("TEXT_DISABLED"));
-    ImGui::TextWrapped("%s", status.c_str());
-    ImGui::PopStyleColor();
+    theme_drawing::ActivityStatus(status.c_str(), GetDpiScale());
 }
 
 /* layout helpers */
@@ -1417,8 +1386,8 @@ std::pair<float, float> InxGUIContext::CalcTextSizeA(const std::string &text, fl
                                                      const std::string &fontPath, float lineHeight, float letterSpacing,
                                                      const std::vector<std::string> &fallbackFontPaths)
 {
-    const textlayout::TextLayoutResult layout =
-        textlayout::LayoutText({text, fontPath, fontSize, 0.0f, lineHeight, letterSpacing, fallbackFontPaths});
+    const auto &layout =
+        textlayout::LayoutTextCached({text, fontPath, fontSize, 0.0f, lineHeight, letterSpacing, fallbackFontPaths});
     return {layout.totalWidth, layout.totalHeight};
 }
 
@@ -1427,8 +1396,8 @@ std::pair<float, float> InxGUIContext::CalcTextSizeWrappedA(const std::string &t
                                                             float letterSpacing,
                                                             const std::vector<std::string> &fallbackFontPaths)
 {
-    const textlayout::TextLayoutResult layout =
-        textlayout::LayoutText({text, fontPath, fontSize, wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
+    const auto &layout =
+        textlayout::LayoutTextCached({text, fontPath, fontSize, wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
     return {layout.totalWidth, layout.totalHeight};
 }
 

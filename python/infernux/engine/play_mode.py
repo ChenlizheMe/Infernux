@@ -576,11 +576,6 @@ class PlayModeManager(PlayModeSerializationMixin):
         self._initial_world_count = 1
         self._prefab_sources_during_play: dict[str, dict] = {}
         # Original scene file path (to restore correct scene on Stop)
-        self._scene_path_backup: Optional[str] = None
-        self._scene_document_id_backup: str = ""
-        self._scene_revision_backup: int = 0
-        self._scene_saved_revision_backup: int = 0
-        self._scene_document_state_backup = None
         
         # Event listeners
         self._state_change_listeners: List[Callable[[PlayModeEvent], None]] = []
@@ -592,33 +587,12 @@ class PlayModeManager(PlayModeSerializationMixin):
         self._asset_database = None
         self._runtime_hidden_object_ids: set[int] = set()
         self._runtime_hidden_listeners: list[Callable[[], None]] = []
-        self._last_rebuild_timings_ms: dict[str, float] = {}
         self._last_transition_timings_ms: dict[str, Any] = {}
+        self._stop_retirement_observations = {}
         self._enter_stop_callbacks: list[Callable[[bool], None]] | None = None
 
         # C++ engine handle for renderer-level play mode signalling
         self._native_engine = None
-        self._gc_disabled_for_play = False
-
-    def _suspend_cyclic_gc_for_play(self) -> None:
-        import gc
-        if gc.isenabled():
-            gc.collect(0)
-            gc.freeze()
-            gc.disable()
-            self._gc_disabled_for_play = True
-
-    def _restore_cyclic_gc_after_play(self, *, full_collect: bool = False) -> None:
-        import gc
-        if self._gc_disabled_for_play:
-            self._gc_disabled_for_play = False
-            gc.unfreeze()
-            gc.enable()
-            if full_collect:
-                gc.collect()
-        elif full_collect and gc.isenabled():
-            gc.unfreeze()
-            gc.collect()
     
     @classmethod
     def instance(cls) -> Optional['PlayModeManager']:
@@ -777,7 +751,43 @@ class PlayModeManager(PlayModeSerializationMixin):
         phases = timings.get("phases")
         if isinstance(phases, dict):
             timings["phases"] = dict(phases)
+        if isinstance(timings.get("retirement"), dict):
+            timings["retirement"] = dict(timings["retirement"])
         return timings
+
+    def _observe_stop_retirement(self, request_started, metrics=None):
+        """Follow only worlds owned by this Play session, including suspended clones."""
+        session = self._runtime_world_session
+        if session is None:
+            return metrics if metrics is not None else {"pending_worlds": 0, "completed": True, "callback_cpu": 0.0}
+        manager = self._get_scene_manager()
+        pending = {int(handle.id) for handle in manager._managed_runtime_world_handles
+                   if int(handle.id) in session.engine._world_runtimes}
+        if metrics is None:
+            metrics = {"session": session.identity, "callback_cpu": 0.0}
+        else:
+            pending.update(identity for identity, observation in self._stop_retirement_observations.items()
+                           if observation[0] is metrics)
+        metrics.update(pending_worlds=len(pending), completed=not pending)
+        if pending:
+            metrics.pop("total", None)
+        for identity in pending:
+            self._stop_retirement_observations[identity] = (metrics, pending, request_started)
+        return metrics
+
+    def _record_runtime_world_retired(self, identity, callback_ms):
+        observation = self._stop_retirement_observations.pop(int(identity), None)
+        if observation is None:
+            return
+        metrics, pending, requested_at = observation
+        pending.remove(int(identity))
+        metrics["pending_worlds"] = len(pending)
+        metrics["callback_cpu"] += callback_ms
+        if not pending:
+            # Native invokes this after retiring every scene and physics owner,
+            # at its final Python-domain release boundary.
+            metrics["completed"] = True
+            metrics["total"] = (time.perf_counter() - requested_at) * 1000.0
     
     # ========================================================================
     # State Transitions
@@ -791,6 +801,8 @@ class PlayModeManager(PlayModeSerializationMixin):
         Returns:
             True if the deferred Play request was accepted.
         """
+        request_started = time.perf_counter()
+        transition_phases = {}
         if self._state != PlayModeState.EDIT:
             Debug.log_warning("Cannot enter play mode: not in edit mode")
             return False
@@ -816,21 +828,33 @@ class PlayModeManager(PlayModeSerializationMixin):
             )
             return False
 
+        scenes = self._loaded_scenes()
+        if len({scene.physics_backend for scene in scenes}) > 1:
+            descriptions = ", ".join(f"{scene.name}: {scene.physics_backend.name}" for scene in scenes)
+            Debug.log_error(
+                "Play Mode blocked: loaded scenes in the same runtime world must use the same "
+                f"physics backend ({descriptions})."
+            )
+            return False
+
         # Play must consume saved script revisions before rebuilding the scene.
         from infernux.engine.resources_manager import ResourcesManager
         from infernux.lib import RuntimeMode
 
         resources = ResourcesManager.instance()
+        self._last_transition_timings_ms = {"transition": "enter", "completed": False}
         deferred_scripts = (
             self._native_engine is not None
             and self._native_engine.runtime_mode == RuntimeMode.Graphical
         )
         if resources is not None and not deferred_scripts:
+            scripts_started = time.perf_counter()
             try:
                 resources.prepare_play_scripts()
             except (OSError, RuntimeError, ValueError) as exc:
                 Debug.log_error(f"Play Mode blocked: saved scripts could not be published. {exc}")
                 return False
+            transition_phases["scripts"] = (time.perf_counter() - scripts_started) * 1000.0
 
         # Pre-flight check: block play if any script has load errors
         from infernux.components.script_loader import has_script_errors, get_script_errors
@@ -858,6 +882,7 @@ class PlayModeManager(PlayModeSerializationMixin):
         from infernux.engine.ui.engine_status import EngineStatus
 
         self._enter_stop_callbacks = None
+        self._enter_stop_requested_at = None
         show_progress = deferred_scripts and Application.is_editor()
 
         def continue_initialization():
@@ -874,6 +899,7 @@ class PlayModeManager(PlayModeSerializationMixin):
 
             close_editor_previews()
             transition_started = time.perf_counter()
+            transition_phases["request_to_snapshot"] = (transition_started - request_started) * 1000.0
             # Capture authoring before any preparation can modify the graph.
             # Capture failure leaves Edit untouched and must not reuse an old backup.
             snapshot_started = time.perf_counter()
@@ -926,49 +952,54 @@ class PlayModeManager(PlayModeSerializationMixin):
                 native_start_started = time.perf_counter()
                 from infernux.engine.startup_warmup import run_project_script_warmups, run_component_warmups
                 from infernux.engine.project_context import get_project_root
-                session = self._runtime_world_session
-                handle = scene_manager._get_runtime_world_handle(scene_manager._runtime_world_ids[0])
                 report_progress(0.6, "Warming project scripts")
+                phase_started = time.perf_counter()
                 run_project_script_warmups(
                     project_path=get_project_root(), scope="editor-startup",
                     can_continue=lambda: self._enter_stop_callbacks is None and session.initialization_current(handle),
+                    script_paths=resources.startup_warmup_script_paths() if resources is not None else None,
                 )
+                transition_phases["project_warmup"] = (time.perf_counter() - phase_started) * 1000.0
                 continue_initialization()
                 if not session.initialization_current(handle):
                     raise RuntimeWorldInitializationCancelled('Editor project warmup cancelled Play')
                 report_progress(0.75, "Starting scene components")
+                phase_started = time.perf_counter()
                 session.release_initial_components()
                 _control_world_group(scene_manager, scene_manager.play)
+                transition_phases["component_start"] = (time.perf_counter() - phase_started) * 1000.0
                 continue_initialization()
                 if not session.initialization_current(handle, started=True):
                     raise RuntimeWorldInitializationCancelled('Editor Start cancelled Play')
                 from infernux.components.component import InxComponent
                 from infernux.engine.runtime_worlds import component_world_id
                 report_progress(0.9, "Warming component resources")
+                phase_started = time.perf_counter()
                 run_component_warmups(
                     (
                         component
                         for values in InxComponent._active_instances.values()
                         for component in values
-                        if component_world_id(component) in scene_manager._runtime_world_ids
+                        if component_world_id(component) == handle.id
                     ),
                     scope="editor-play",
                     project_path=get_project_root(),
                     can_continue=lambda: self._enter_stop_callbacks is None and session.initialization_current(handle, started=True),
                 )
+                transition_phases["component_warmup"] = (time.perf_counter() - phase_started) * 1000.0
                 continue_initialization()
                 if not session.initialization_current(handle, started=True):
                     raise RuntimeWorldInitializationCancelled('Editor warmup cancelled Play')
-                session.finish_initialization()
+                phase_started = time.perf_counter()
+                session.finish_initialization(handle.id)
                 self._mark_native_scene_temporal_discontinuity()
+                transition_phases["render_assets"] = (time.perf_counter() - phase_started) * 1000.0
                 native_start_ms = (time.perf_counter() - native_start_started) * 1000.0
                 notify_started = time.perf_counter()
-                self._suspend_cyclic_gc_for_play()
                 self._state = PlayModeState.PLAYING
                 self._notify_state_change(PlayModeState.ENTERING, PlayModeState.PLAYING)
                 notify_ms += (time.perf_counter() - notify_started) * 1000.0
             except BaseException as enter_error:
-                self._restore_cyclic_gc_after_play(full_collect=False)
                 self._state = PlayModeState.RESTORING
                 try:
                     scene_manager = self._get_scene_manager()
@@ -980,6 +1011,10 @@ class PlayModeManager(PlayModeSerializationMixin):
                     _NativeInputManager.instance().set_editor_cursor_capture_allowed(False)
                     self._cancel_runtime_scene_loads()
                     if self._runtime_world_session is not None:
+                        if self._enter_stop_callbacks is not None:
+                            self._enter_stop_retirement = self._observe_stop_retirement(
+                                self._enter_stop_requested_at, self._enter_stop_retirement,
+                            )
                         self._runtime_world_session.close()
                         self._runtime_world_session = None
 
@@ -1013,6 +1048,7 @@ class PlayModeManager(PlayModeSerializationMixin):
                 "native_start": native_start_ms,
                 "sprite_init": sprite_init_ms,
                 "notify": notify_ms,
+                "phases": transition_phases,
             }
 
         def enter_with_progress():
@@ -1020,9 +1056,10 @@ class PlayModeManager(PlayModeSerializationMixin):
                 return
             try:
                 if deferred_scripts:
+                    scripts_started = time.perf_counter()
+                    transition_phases["queue"] = (scripts_started - request_started) * 1000.0
                     report_progress(0.0, "Publishing saved scripts")
                     try:
-                        yield
                         continue_initialization()
                         if resources is not None:
                             preparation = resources.prepare_play_scripts_deferred()
@@ -1033,6 +1070,7 @@ class PlayModeManager(PlayModeSerializationMixin):
                             finally:
                                 preparation.close()
                         continue_initialization()
+                        transition_phases["scripts"] = (time.perf_counter() - scripts_started) * 1000.0
                     except RuntimeWorldInitializationCancelled:
                         return
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -1041,7 +1079,6 @@ class PlayModeManager(PlayModeSerializationMixin):
                     if not scripts_ready():
                         return False
                     report_progress(0.05, "Saving the authored scene")
-                    yield
                     if self._enter_stop_callbacks is not None:
                         return
                 yield from step_enter()
@@ -1050,10 +1087,20 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         def on_done(ok):
             from infernux.engine.ui.engine_status import EngineStatus
+            completed_at = time.perf_counter()
+            self._last_transition_timings_ms.update(
+                transition="enter", total=(completed_at - request_started) * 1000.0,
+                phases=dict(transition_phases), completed=bool(ok and self.is_playing),
+            )
             stop_callbacks, self._enter_stop_callbacks = self._enter_stop_callbacks, None
             if stop_callbacks is not None:
-                self._restore_cyclic_gc_after_play(full_collect=False)
                 restored = ok and self.is_edit_mode
+                self._last_transition_timings_ms = {
+                    "transition": "exit_during_enter", "completed": restored,
+                    "total": (completed_at - self._enter_stop_requested_at) * 1000.0,
+                    "phases": dict(transition_phases),
+                    "retirement": self._enter_stop_retirement,
+                }
                 if restored:
                     EngineStatus.flash(t("editor.status.stopped"), 1.0, duration=1.5)
                 for callback in stop_callbacks:
@@ -1061,11 +1108,8 @@ class PlayModeManager(PlayModeSerializationMixin):
                 if restored:
                     return
             if ok and self.is_playing:
-                if self._state == PlayModeState.PLAYING:
-                    self._suspend_cyclic_gc_for_play()
                 EngineStatus.flash(t("editor.status.playing"), 1.0, duration=1.5)
             elif not ok:
-                self._restore_cyclic_gc_after_play(full_collect=False)
                 EngineStatus.flash(t("editor.status.play_failed"), 0.0, duration=2.0)
 
         runner.submit("Enter Play Mode", [
@@ -1081,9 +1125,13 @@ class PlayModeManager(PlayModeSerializationMixin):
         Returns:
             True if the Stop request was accepted. ``on_complete`` reports restoration success.
         """
+        request_started = time.perf_counter()
+        stop_phases = {}
         if self.is_entering:
             if self._enter_stop_callbacks is None:
                 self._enter_stop_callbacks = []
+                self._enter_stop_requested_at = request_started
+                self._enter_stop_retirement = self._observe_stop_retirement(request_started)
             if on_complete is not None:
                 self._enter_stop_callbacks.append(on_complete)
             return True
@@ -1105,6 +1153,12 @@ class PlayModeManager(PlayModeSerializationMixin):
         # Freeze displayed images before retiring their runtime World. The
         # presentation listeners retain pixels until authored outputs are ready.
         old_state = self._state
+        phase_started = time.perf_counter()
+        retirement_metrics = self._observe_stop_retirement(request_started)
+        self._last_transition_timings_ms = {
+            "transition": "exit", "completed": False, "phases": stop_phases,
+            "retirement": retirement_metrics,
+        }
         self._state = PlayModeState.RESTORING
         self._step_deltas.clear()
         self._step_completion = None
@@ -1113,6 +1167,7 @@ class PlayModeManager(PlayModeSerializationMixin):
         Material._suppress_auto_save = True
         RenderEffect._suppress_auto_save = True
         self._notify_state_change(old_state, PlayModeState.RESTORING)
+        stop_phases["freeze_notify"] = (time.perf_counter() - phase_started) * 1000.0
 
         # ── Immediate actions (same frame as button click) ───────────
         # 1. Stop C++ gameplay loop immediately so no further Update /
@@ -1122,6 +1177,7 @@ class PlayModeManager(PlayModeSerializationMixin):
         #    where user scripts modify state after the user expected
         #    simulation to end.
         scene_manager = self._get_scene_manager()
+        phase_started = time.perf_counter()
         if scene_manager and old_state in (
             PlayModeState.PLAYING, PlayModeState.PAUSED, PlayModeState.RECOVERY_REQUIRED,
         ):
@@ -1132,9 +1188,11 @@ class PlayModeManager(PlayModeSerializationMixin):
                     world_ids=getattr(scene_manager, "_runtime_world_ids", None),
                 )
             _control_world_group(scene_manager, scene_manager.stop)
+        stop_phases["synchronous_stop"] = (time.perf_counter() - phase_started) * 1000.0
 
         # Stop owns the editor cursor boundary even when the Game View is
         # hidden and therefore cannot run its normal per-frame input route.
+        phase_started = time.perf_counter()
         from infernux.input import Input
         Input.set_game_focused(False)
         Input.set_cursor_locked(False)
@@ -1142,19 +1200,28 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         # Discard runtime scene loads queued during the last play frame.
         self._cancel_runtime_scene_loads()
+        stop_phases["input_and_cancel_loads"] = (time.perf_counter() - phase_started) * 1000.0
 
         from infernux.lib import RuntimeMode
         graphical = self._native_engine is not None and self._native_engine.runtime_mode == RuntimeMode.Graphical
+        queued_at = time.perf_counter()
 
         # ── Deferred step (single frame to avoid flicker) ─────────
 
         def step_exit():
             """Retire runtime clones and rebind the retained authored graph."""
             transition_started = time.perf_counter()
+            stop_phases["request_to_restore"] = (transition_started - request_started) * 1000.0
+            stop_phases["queue"] = (transition_started - queued_at) * 1000.0
             from infernux.core.assets import AssetManager
+            phase_started = time.perf_counter()
             if self._runtime_world_session is not None:
-                self._runtime_world_session.close(defer_retirement=graphical)
+                self._observe_stop_retirement(request_started, retirement_metrics)
+                retirement = self._runtime_world_session.close(defer_retirement=graphical)
+                if retirement is not None:
+                    stop_phases.update(retirement)
                 self._runtime_world_session = None
+            stop_phases["runtime_close"] = (time.perf_counter() - phase_started) * 1000.0
 
             # Rebind the retained authoring graph after runtime retirement.
             rebuild_started = time.perf_counter()
@@ -1186,12 +1253,16 @@ class PlayModeManager(PlayModeSerializationMixin):
                 "total": total_ms,
                 "rebuild": rebuild_ms,
                 "notify": notify_ms,
-                "phases": dict(self._last_rebuild_timings_ms),
+                "phases": dict(stop_phases),
+                "retirement": retirement_metrics,
             }
 
         def on_done(ok):
             from infernux.engine.ui.engine_status import EngineStatus
-            self._restore_cyclic_gc_after_play(full_collect=bool(ok and not graphical))
+            self._last_transition_timings_ms.update(
+                total=(time.perf_counter() - request_started) * 1000.0,
+                completed=bool(ok),
+            )
             if ok:
                 EngineStatus.flash(t("editor.status.stopped"), 1.0, duration=1.5)
             else:
@@ -1240,7 +1311,6 @@ class PlayModeManager(PlayModeSerializationMixin):
         from infernux.input import Input
         Input.set_game_focused(False)
         _NativeInputManager.instance().set_editor_cursor_capture_allowed(False)
-        self._restore_cyclic_gc_after_play(full_collect=False)
 
         old_state = self._state
         self._state = PlayModeState.PAUSED
@@ -1265,7 +1335,6 @@ class PlayModeManager(PlayModeSerializationMixin):
         if scene_manager:
             _control_world_group(scene_manager, scene_manager.play)
 
-        self._suspend_cyclic_gc_for_play()
         old_state = self._state
         self._state = PlayModeState.PLAYING
         if scene_manager:
@@ -1361,32 +1430,6 @@ class PlayModeManager(PlayModeSerializationMixin):
             return True
         return False
 
-    def _prepare_active_scene_for_play(self, snapshot: Optional[Any]) -> bool:
-        """Refresh Python component instances while preserving native objects."""
-        if not snapshot:
-            raise ValueError("Cannot prepare scene for Play Mode: empty snapshot")
-        scene_manager = self._get_scene_manager()
-        scene = scene_manager.get_active_scene() if scene_manager else None
-        if scene is None:
-            raise RuntimeError("Cannot prepare scene for Play Mode: no active scene")
-
-        return self._prepare_scene_for_play(scene, snapshot)
-
-    def _prepare_scene_for_play(self, scene, snapshot: Optional[Any]) -> bool:
-        if scene is None or not snapshot:
-            raise ValueError("Play Mode preparation requires a Scene snapshot")
-        from infernux.engine.component_restore import replace_scene_python_components_for_play
-        from infernux.renderstack.render_stack import RenderStack
-
-        replace_scene_python_components_for_play(
-            scene,
-            snapshot,
-            asset_database=self._asset_database,
-        )
-        RenderStack.clear_active_instance(scene)
-        scene.set_playing(True)
-        return True
-
     def _prepare_loaded_scenes_for_play(self) -> bool:
         from infernux.application import Application
         from infernux.engine.runtime_worlds import RuntimeWorldSession
@@ -1406,8 +1449,11 @@ class PlayModeManager(PlayModeSerializationMixin):
                 state = RuntimeSceneManager._load_state()
                 state._scene_load_generation += 1
                 transaction = state._active_scene_transaction
-                if transaction is not None and not transaction.is_complete:
-                    transaction.cancel()
+                if transaction is not None:
+                    if not transaction.is_complete:
+                        transaction.cancel()
+                    if transaction.status == "cancelled":
+                        RuntimeSceneManager._discard_active_additive_target()
                 RuntimeSceneManager._clear_runtime_load_state()
 
     # ========================================================================
@@ -1415,113 +1461,23 @@ class PlayModeManager(PlayModeSerializationMixin):
     # ========================================================================
     
     def prepare_frame(self) -> None:
-        """Advance each owner's queued scene transaction before frame admission."""
+        """Commit active loads before frame admission and queue held preloads as background work."""
         if not self.is_playing:
             return
-        from infernux.lib import _Infernux
+        from infernux.lib import RuntimeMode, _Infernux
         manager = self._get_scene_manager()
-        domains = self._runtime_world_session.engine._world_runtimes
+        session = self._runtime_world_session
+        domains = session.engine._world_runtimes
+        graphical = self._native_engine is not None and self._native_engine.runtime_mode == RuntimeMode.Graphical
         for identity in manager._runtime_world_ids:
             state = domains[identity].scene_loads
+            if graphical and state._active_scene_hold_for_activation and state._active_scene_transaction is not None:
+                if state._active_scene_transaction.status != "ready_to_commit":
+                    session.defer_held_scene_load(identity, self._scene_manager_api.process_pending_load)
+                continue
             if state._pending_scene_load is not None or state._active_scene_transaction is not None:
                 with _Infernux._RuntimeWorldScope(identity):
                     self._scene_manager_api.process_pending_load()
-
-    def _rebuild_active_scene(
-        self,
-        snapshot: Optional[Any],
-        *,
-        for_play: bool,
-        restore_scene_path: bool = False,
-    ) -> bool:
-        """Restore *snapshot* into the active scene and recreate Python components.
-
-        This is the core of the unified component mode: play/edit transitions no
-        longer try to reset lifecycle flags on existing objects. Instead, the
-        active scene is rebuilt from serialized data, producing a fresh native
-        component graph and fresh Python component instances.
-        """
-        if not snapshot:
-            Debug.log_warning("Cannot rebuild scene: empty snapshot")
-            return False
-
-        scene_manager = self._get_scene_manager()
-        if not scene_manager:
-            Debug.log_warning("Cannot rebuild scene: no SceneManager")
-            return False
-
-        scene = scene_manager.get_active_scene()
-        if not scene:
-            Debug.log_warning("Cannot rebuild scene: no active scene")
-            return False
-
-        return self._rebuild_scene(scene, snapshot, for_play=for_play,
-                                   restore_scene_path=restore_scene_path)
-
-    def _rebuild_scene(
-        self,
-        scene,
-        snapshot: Optional[Any],
-        *,
-        for_play: bool,
-        restore_scene_path: bool = False,
-    ) -> bool:
-        if scene is None or not snapshot:
-            Debug.log_warning("Cannot rebuild scene: missing Scene snapshot")
-            return False
-
-        from infernux.renderstack.render_stack import RenderStack
-
-        def before_commit():
-            # The incoming scene owns a fresh RenderStack instance. Clear the
-            # previous scene's singleton before component deserialization so
-            # on_after_deserialize() can promote the replacement naturally.
-            RenderStack.clear_active_instance(scene)
-
-        def after_publish():
-            self.clear_runtime_hidden_object_ids()
-            RenderStack.refresh_active_instance(scene)
-            if for_play:
-                scene.set_playing(True)
-            from infernux.components.builtin.sprite_renderer import SpriteRenderer
-            SpriteRenderer.init_all_in_scene(scene)
-
-        from infernux.engine.scene_document_transaction import SceneDocumentTransaction
-        transaction = SceneDocumentTransaction(
-            scene,
-            document=snapshot,
-            asset_database=self._asset_database,
-            clear_registries=True,
-            borrow_document=True,
-            prefer_loaded_types=True,
-            before_commit=before_commit,
-            after_publish=after_publish,
-        )
-        if not transaction.run_to_completion(raise_on_failure=False):
-            self._last_rebuild_timings_ms = transaction.phase_timings_ms
-            Debug.log_error(f"Cannot rebuild scene: document transaction failed: {transaction.error}")
-            return False
-        self._last_rebuild_timings_ms = transaction.phase_timings_ms
-
-        # A play/edit transition replaces native objects while preserving
-        # their authored IDs. Cached editor projections therefore cannot use
-        # identity alone to detect the replacement. Publish the rebuild once
-        # so Inspector, render extraction, and other revision consumers all
-        # observe the fresh graph on the next frame.
-        from infernux.engine.runtime_change_journal import (
-            RuntimeChangeDomain,
-            runtime_change_journal,
-        )
-
-        change_journal = runtime_change_journal()
-        change_journal.publish(RuntimeChangeDomain.SCENE_TOPOLOGY, broad=True)
-        change_journal.publish(RuntimeChangeDomain.COMPONENT_STRUCTURE, broad=True)
-        change_journal.publish(RuntimeChangeDomain.TRANSFORM_LOCAL, broad=True)
-        change_journal.publish(RuntimeChangeDomain.TRANSFORM_WORLD, broad=True)
-        if restore_scene_path:
-            self._restore_scene_file_path()
-
-        return True
 
     def _restore_loaded_scenes_after_play(self) -> bool:
         """Reactivate the authored graph retained throughout this Play session."""
@@ -1548,7 +1504,6 @@ class PlayModeManager(PlayModeSerializationMixin):
                 if RenderStack.instance(scene) is None:
                     RenderStack.refresh_active_instance(scene)
                 SpriteRenderer.init_all_in_scene(scene)
-            self._last_rebuild_timings_ms = {}
             self._restore_scene_documents_after_play(restored_scenes)
             self._restore_reloaded_prefabs(restored_scenes.values())
         return True
@@ -2113,11 +2068,6 @@ class PlayModeManager(PlayModeSerializationMixin):
         self._prefab_sources_during_play.clear()
         active_backup = next(backup for backup in backups if backup.was_active)
         self._scene_backup = active_backup.snapshot
-        self._scene_path_backup = active_backup.resource_path
-        self._scene_document_id_backup = active_backup.document_id
-        self._scene_revision_backup = active_backup.revision
-        self._scene_saved_revision_backup = active_backup.saved_revision
-        self._scene_document_state_backup = active_backup.document_state
 
     def _loaded_scenes(self) -> tuple[Any, ...]:
         scene_manager = self._get_scene_manager()
@@ -2179,48 +2129,6 @@ class PlayModeManager(PlayModeSerializationMixin):
             # The Scene view owns its navigation state across Play sessions.
             sfm._remember_last_scene(sfm.current_scene_path)
 
-    def _restore_scene_file_path(self):
-        """Restore the exact editor Scene document identity after Play Mode."""
-        if not self._scene_document_id_backup:
-            return
-        from infernux.engine.scene_manager import SceneFileManager
-        sfm = SceneFileManager.instance()
-        if sfm is None:
-            raise RuntimeError("Cannot restore Play Mode scene without SceneFileManager")
-        from infernux.engine.interaction import (
-            DocumentIdentityKind,
-            DocumentRegistry,
-            DocumentState,
-        )
-
-        registry = DocumentRegistry.instance()
-        document = registry.require(self._scene_document_id_backup)
-        current_path = (
-            sfm._scene_path_for_guid(document.key.identity)
-            if document.key.identity_kind is DocumentIdentityKind.ASSET_GUID
-            else self._scene_path_backup
-        )
-        path_changed = sfm.current_scene_path != current_path
-        sfm._current_scene_path = current_path
-        sfm._scene_document_id = document.document_id
-        registry.restore_revision_state(
-            document.document_id,
-            revision=self._scene_revision_backup,
-            saved_revision=self._scene_saved_revision_backup,
-            state=(document.state if DocumentState.CONFLICT in (document.state, self._scene_document_state_backup)
-                   else self._scene_document_state_backup or DocumentState.READY),
-        )
-        if path_changed and sfm._on_scene_changed:
-            sfm._on_scene_changed()
-        # Reassert the authored scene at the Stop boundary so the next Editor
-        # launch returns to the pre-play document.
-        if sfm.current_scene_path:
-            sfm._remember_last_scene(sfm.current_scene_path)
-    
-    # ========================================================================
-    # Event System
-    # ========================================================================
-    
     def add_state_change_listener(self, callback: Callable[[PlayModeEvent], None]):
         """Add a listener for play mode state changes."""
         if callback not in self._state_change_listeners:

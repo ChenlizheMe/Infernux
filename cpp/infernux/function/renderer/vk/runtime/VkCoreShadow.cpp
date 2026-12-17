@@ -33,41 +33,29 @@ bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> 
     if (depthFormat == VK_FORMAT_UNDEFINED)
         return true;
 
-    std::unordered_set<const InxMaterial *> materials;
-    const InxMaterial *lastCheckedMaterial = nullptr;
+    std::unordered_set<uintptr_t> materials;
+    uintptr_t lastCheckedMaterialKey = 0;
     bool ready = true;
-    const bool hasShadowMeta = m_shadowListMetadataSource == &draws && m_shadowListMetadata.size() == draws.size() &&
-                               m_shadowListBufferRevision == m_objectBufferRevision;
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto &draw = draws[i];
         if (!draw.castsShadows || DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
             continue;
         const auto &material = GetDrawMaterial(draw);
-        if (!material || material.get() == lastCheckedMaterial)
+        const bool rigidGeometry = (!draw.skinBoneMatrices || draw.skinBoneMatrices->empty()) && !draw.isLineGeometry;
+        const uintptr_t materialKey =
+            material ? (reinterpret_cast<uintptr_t>(material.get()) | (rigidGeometry ? 1u : 0u)) : uintptr_t{0};
+        if (!material || materialKey == lastCheckedMaterialKey)
             continue;
-        const bool hasSourceMesh = (draw.meshVertices && draw.meshIndices) || static_cast<bool>(draw.meshVertexBuffer);
-        if (!hasSourceMesh) {
-            if (hasShadowMeta && m_shadowListMetadata[i].objectId == draw.objectId) {
-                const auto &meta = m_shadowListMetadata[i];
-                if (!meta.HasVertexBuffer() || !meta.indexBuffer ||
-                    static_cast<uint64_t>(draw.indexStart) + draw.indexCount > meta.indexCapacity)
-                    continue;
-            } else {
-                const auto geometry = m_perObjectBuffers.find(draw.objectId);
-                const auto end = static_cast<uint64_t>(draw.indexStart) + draw.indexCount;
-                if (geometry == m_perObjectBuffers.end() || !geometry->second.HasVertexBuffer() ||
-                    !geometry->second.indexBuffer || end > geometry->second.indexCount)
-                    continue;
-            }
-        }
-        lastCheckedMaterial = material.get();
+        lastCheckedMaterialKey = materialKey;
         if (material->GetRenderQueue() < queueMin || material->GetRenderQueue() > queueMax ||
-            !materials.insert(material.get()).second)
+            !materials.insert(materialKey).second)
             continue;
         if (auto *forward = ResolveMeshMaterial(material)) {
-            const auto program = ResolveMaterialShadowProgram(*forward);
+            const auto &renderState = material->GetRenderState();
+            const auto program = ResolveMaterialShadowProgram(*forward, renderState.alphaClipEnabled, rigidGeometry);
             if (program)
-                ready &= PrepareMaterialShadowPipeline(program, material->GetRenderState().cullMode, depthFormat);
+                ready &= PrepareMaterialShadowPipeline(program, renderState.cullMode, depthFormat,
+                                                       renderState.alphaClipEnabled);
         }
     }
     return ready;
@@ -151,7 +139,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
     bool reusedShadowScratch =
         m_shadowScratchValid &&
         (m_shadowScratchDrawListActivation == m_drawListActivation ||
-         (m_shadowScratchStatic && activeShadowBufferIdentity != 0 &&
+         (activeShadowBufferIdentity != 0 &&
           m_shadowScratchBufferIdentity == activeShadowBufferIdentity &&
           (hasShadowListMetadata || usesMainDrawListMetadata))) &&
         m_shadowScratchMaterialPublicationGeneration == shadowMaterialPublicationGeneration &&
@@ -179,32 +167,58 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 }
             }
         } else {
-            for (ShadowDraw &sd : m_shadowDrawScratch) {
+            size_t lastDirtyGroup = SIZE_MAX;
+            std::vector<size_t> dirtyGroups;
+            for (size_t idx = 0; idx < m_shadowDrawScratch.size(); ++idx) {
+                ShadowDraw &sd = m_shadowDrawScratch[idx];
                 if (sd.sourceDrawIndex >= activeShadowDrawCalls.size()) {
                     reusedShadowScratch = false;
                     break;
                 }
                 const DrawCall &dc = activeShadowDrawCalls[sd.sourceDrawIndex];
+                const bool drawRigid = (!dc.skinBoneMatrices || dc.skinBoneMatrices->empty()) && !dc.isLineGeometry;
+                if (!dc.castsShadows || dc.parameterBlock.get() != sd.parameterBlock ||
+                    drawRigid != sd.rigidGeometry) {
+                    reusedShadowScratch = false;
+                    break;
+                }
                 sd.dc = &dc;
-                sd.worldBounds = dc.worldBounds;
+                if (sd.worldBounds.min != dc.worldBounds.min || sd.worldBounds.max != dc.worldBounds.max) {
+                    sd.worldBounds = dc.worldBounds;
+                    const size_t groupIdx = idx / SceneShadowCasterGroups::GroupSize;
+                    if (groupIdx != lastDirtyGroup) {
+                        dirtyGroups.push_back(groupIdx);
+                        lastDirtyGroup = groupIdx;
+                    }
+                }
             }
-            if (reusedShadowScratch)
-                m_shadowCullGroups.Prepare(static_cast<uint32_t>(m_shadowDrawScratch.size()), readShadowCaster);
+            if (reusedShadowScratch && !dirtyGroups.empty()) {
+                if (dirtyGroups.size() * 2 >= m_shadowCullGroups.GroupCount()) {
+                    m_shadowCullGroups.Prepare(static_cast<uint32_t>(m_shadowDrawScratch.size()), readShadowCaster);
+                } else {
+                    for (const size_t groupIdx : dirtyGroups)
+                        m_shadowCullGroups.RefreshGroup(groupIdx, readShadowCaster);
+                }
+            }
         }
         if (reusedShadowScratch)
             m_shadowScratchDrawListActivation = m_drawListActivation;
+    }
+    if (reusedShadowScratch && !m_shadowBindlessIndicesScratch.empty()) {
+        m_backend.Device().GetRhiDevice().MarkBindlessTexturesUsed(
+            m_shadowBindlessIndicesScratch.data(), m_shadowBindlessIndicesScratch.size());
     }
     std::vector<DrawListMetadata> fallbackBufferLeases;
     if (!reusedShadowScratch) {
         m_shadowDrawScratch.clear();
         m_shadowDrawScratch.reserve(activeShadowDrawCalls.size());
+        m_shadowBindlessIndicesScratch.clear();
         m_resolvedShadowMaterialsScratch.clear();
         m_resolvedShadowMaterialsScratch.reserve(std::min<size_t>(activeShadowDrawCalls.size(), 256));
         if (!hasShadowListMetadata && !usesMainDrawListMetadata)
             fallbackBufferLeases.reserve(activeShadowDrawCalls.size());
-        const InxMaterial *lastResolvedShadowMaterial = nullptr;
+        uintptr_t lastResolvedShadowMaterialKey = 0;
         ResolvedShadowMaterial lastResolvedShadowResources{};
-        bool hasRendererParameters = false;
         for (size_t drawCallIndex = 0; drawCallIndex < activeShadowDrawCalls.size(); ++drawCallIndex) {
             const DrawCall &dc = activeShadowDrawCalls[drawCallIndex];
             if (DrawSetForDomain(dc.identity.domain) != RenderDrawSet::Scene)
@@ -240,19 +254,22 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             if (!bufferLease)
                 continue;
 
+            const bool rigidGeometry = (!dc.skinBoneMatrices || dc.skinBoneMatrices->empty()) && !dc.isLineGeometry;
+            const uintptr_t shadowMaterialKey =
+                reinterpret_cast<uintptr_t>(material.get()) | (rigidGeometry ? 1u : 0u);
             ResolvedShadowMaterial resources{};
-            if (material.get() == lastResolvedShadowMaterial) {
+            if (shadowMaterialKey == lastResolvedShadowMaterialKey) {
                 resources = lastResolvedShadowResources;
             } else {
-                auto resolved = m_resolvedShadowMaterialsScratch.find(material.get());
+                auto resolved = m_resolvedShadowMaterialsScratch.find(shadowMaterialKey);
                 if (resolved == m_resolvedShadowMaterialsScratch.end()) {
-                    resources.descriptorSet =
-                        EnsureMaterialShadowPipeline(material, depthFormat, resources.program, resources.pipeline);
-                    resolved = m_resolvedShadowMaterialsScratch.emplace(material.get(), resources).first;
+                    resources.descriptorSet = EnsureMaterialShadowPipeline(material, depthFormat, resources.program,
+                                                                           resources.pipeline, rigidGeometry);
+                    resolved = m_resolvedShadowMaterialsScratch.emplace(shadowMaterialKey, resources).first;
                 } else {
                     resources = resolved->second;
                 }
-                lastResolvedShadowMaterial = material.get();
+                lastResolvedShadowMaterialKey = shadowMaterialKey;
                 lastResolvedShadowResources = resources;
             }
             const VkPipeline pip = resources.pipeline;
@@ -260,16 +277,19 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             if (pip == VK_NULL_HANDLE || shadowMatDesc == VK_NULL_HANDLE)
                 continue;
             if (dc.parameterBlock) {
-                hasRendererParameters = true;
                 const auto *descriptor =
                     m_materialPipelineManager.GetDescriptorManager().GetOrCreateRendererDescriptorSet(
                         *material, *resources.program, dc.parameterBlock);
                 if (!descriptor || !descriptor->isValid)
                     continue;
                 shadowMatDesc = descriptor->descriptorSet;
-                if (descriptor->usesBindlessTextureABI)
+                if (descriptor->usesBindlessTextureABI) {
                     m_backend.Device().GetRhiDevice().MarkBindlessTexturesUsed(
                         descriptor->bindlessTextureIndices.data(), descriptor->bindlessTextureIndices.size());
+                    m_shadowBindlessIndicesScratch.insert(m_shadowBindlessIndicesScratch.end(),
+                                                          descriptor->bindlessTextureIndices.begin(),
+                                                          descriptor->bindlessTextureIndices.end());
+                }
             }
             if (dc.devicePose.value && !resources.program->UsesDevicePoseABI())
                 continue;
@@ -277,7 +297,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                                            pip, resources.program, shadowMatDesc, dc.worldBounds,
                                            bufferLease->indexFormat, bufferLease->GetVertexUpload(),
                                            bufferLease->indexBuffer->GetUploadSubmission(),
-                                           static_cast<uint32_t>(drawCallIndex)});
+                                           static_cast<uint32_t>(drawCallIndex), dc.parameterBlock.get(),
+                                           material->GetRenderState().alphaClipEnabled, rigidGeometry});
         }
 
 #if INFERNUX_FRAME_PROFILE
@@ -294,11 +315,18 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             return;
         }
 
-        // Sort shadow draw scratch by (pipeline, VB, submesh) for instanced batching.
+        // Fill depth with opaque casters before evaluating alpha-tested foliage.
+        // Within each group keep the same pipeline and mesh batching.
         // Stable scene extraction commonly already produces this order (and one
         // uniform batch compares equivalent throughout), so avoid an unconditional
         // O(N log N) sort for large standard-GameObject scenes.
         const auto shadowDrawLess = [](const ShadowDraw &a, const ShadowDraw &b) {
+            if (a.alphaClip != b.alphaClip)
+                return !a.alphaClip;
+            const bool skinA = a.dc && a.dc->skinBoneMatrices && !a.dc->skinBoneMatrices->empty();
+            const bool skinB = b.dc && b.dc->skinBoneMatrices && !b.dc->skinBoneMatrices->empty();
+            if (skinA != skinB)
+                return !skinA;
             if (a.shadowPipeline != b.shadowPipeline)
                 return a.shadowPipeline < b.shadowPipeline;
             if (a.shadowMaterialDescSet != b.shadowMaterialDescSet)
@@ -323,20 +351,21 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         for (uint32_t index = 0; index < m_shadowAllVisible.size(); ++index)
             m_shadowAllVisible[index] = index;
 
-        m_shadowScratchStatic =
-            !m_shadowDrawScratch.empty() &&
-            std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc && !draw.dc->skinBoneMatrices;
-            });
+        uint32_t staticCount = 0;
+        while (staticCount < m_shadowDrawScratch.size()) {
+            const DrawCall *dc = m_shadowDrawScratch[staticCount].dc;
+            if (!dc || (dc->skinBoneMatrices && !dc->skinBoneMatrices->empty()))
+                break;
+            ++staticCount;
+        }
+        m_shadowStaticCount = staticCount;
+        m_shadowScratchStatic = !m_shadowDrawScratch.empty() && staticCount == m_shadowDrawScratch.size();
         m_shadowScratchImmutableOrDevicePose =
             m_shadowScratchStatic &&
             std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc->isStatic || draw.dc->devicePose.value != nullptr;
+                return (draw.dc->isStatic || draw.dc->devicePose.value != nullptr) && !draw.parameterBlock;
             });
-        m_shadowScratchHasSkins =
-            std::any_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc && draw.dc->skinBoneMatrices && !draw.dc->skinBoneMatrices->empty();
-            });
+        m_shadowScratchHasSkins = staticCount < m_shadowDrawScratch.size();
         const auto samePoseBatch = [](const RenderPoseBinding &a, const RenderPoseBinding &b) {
             return a.value == b.value ||
                    (PoseAllocations(a) == PoseAllocations(b) &&
@@ -380,7 +409,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         m_shadowScratchDepthFormat = depthFormat;
         m_shadowScratchQueueMin = queueMin;
         m_shadowScratchQueueMax = queueMax;
-        m_shadowScratchValid = !m_shadowDrawScratch.empty() && (m_shadowScratchStatic || !hasRendererParameters) &&
+        m_shadowScratchValid = !m_shadowDrawScratch.empty() &&
                                (hasShadowListMetadata || usesMainDrawListMetadata);
     }
 
@@ -399,7 +428,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
     const bool staticShadowSubmission = m_shadowScratchStatic;
     auto &staticShadowCache = cameraResources.staticSubmissionCache;
     auto stateMatches = [](const ShadowCameraResources::StaticShadowDrawState &cached, const ShadowDraw &current,
-                           bool *onlyPoseOffsetChanged) {
+                           bool descriptorPoseOffset, bool &auxiliaryOffsetChanged) {
         const DrawCall &draw = *current.dc;
         const bool hasDevicePose = draw.devicePose.value != nullptr;
         if (cached.objectId != draw.objectId || cached.layerMask != draw.layerMask ||
@@ -414,13 +443,9 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             if (cached.devicePoseElement != draw.devicePose.element ||
                 !(cached.poseAllocations == PoseAllocations(draw.devicePose)))
                 return false;
-            if (cached.devicePoseFirstModel != draw.devicePose.value->firstModel) {
-                if (onlyPoseOffsetChanged) {
-                    *onlyPoseOffsetChanged = true;
-                    return true;
-                }
-                return false;
-            }
+            auxiliaryOffsetChanged |= cached.devicePoseFirstBounds != draw.devicePose.value->firstBounds ||
+                                      (!descriptorPoseOffset &&
+                                       cached.devicePoseFirstModel != draw.devicePose.value->firstModel);
         } else {
             if (std::memcmp(&cached.worldMatrix, &draw.worldMatrix, sizeof(glm::mat4)) != 0 ||
                 cached.worldBounds.min.x != draw.worldBounds.min.x ||
@@ -442,6 +467,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         state.hasDevicePose = draw.devicePose.value != nullptr;
         state.devicePoseElement = draw.devicePose.element;
         state.devicePoseFirstModel = state.hasDevicePose ? draw.devicePose.value->firstModel : 0u;
+        state.devicePoseFirstBounds = state.hasDevicePose ? draw.devicePose.value->firstBounds : 0u;
         state.poseAllocations = PoseAllocations(draw.devicePose);
         if (!state.hasDevicePose) {
             state.worldMatrix = draw.worldMatrix;
@@ -488,21 +514,21 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                                      staticShadowCache.draws.size() == m_shadowDrawScratch.size();
     if (staticShadowStateUnchanged && m_shadowScratchImmutableOrDevicePose) {
         if (reusedShadowScratch) {
-            if (!canOffsetAllDevicePoses) {
-                for (size_t index = 0; index < m_shadowDrawScratch.size(); ++index) {
-                    const DrawCall &draw = *m_shadowDrawScratch[index].dc;
-                    const uint32_t currentFirstModel = draw.devicePose.value ? draw.devicePose.value->firstModel : 0u;
-                    if (staticShadowCache.draws[index].devicePoseFirstModel != currentFirstModel) {
-                        staticShadowCache.draws[index].devicePoseFirstModel = currentFirstModel;
-                        staticShadowPoseOffsetChanged = true;
-                    }
-                }
+            for (size_t index = 0; index < m_shadowDrawScratch.size(); ++index) {
+                const DrawCall &draw = *m_shadowDrawScratch[index].dc;
+                const uint32_t currentFirstModel = draw.devicePose.value ? draw.devicePose.value->firstModel : 0u;
+                const uint32_t currentFirstBounds = draw.devicePose.value ? draw.devicePose.value->firstBounds : 0u;
+                auto &cached = staticShadowCache.draws[index];
+                staticShadowPoseOffsetChanged |= cached.devicePoseFirstBounds != currentFirstBounds ||
+                                                (!canOffsetAllDevicePoses &&
+                                                 cached.devicePoseFirstModel != currentFirstModel);
+                cached.devicePoseFirstModel = currentFirstModel;
+                cached.devicePoseFirstBounds = currentFirstBounds;
             }
         } else {
-            bool ignoredPoseOffsetDelta = false;
-            bool *poseDeltaTarget = canOffsetAllDevicePoses ? &ignoredPoseOffsetDelta : &staticShadowPoseOffsetChanged;
             for (size_t index = 0; index < m_shadowDrawScratch.size(); ++index) {
-                if (!stateMatches(staticShadowCache.draws[index], m_shadowDrawScratch[index], poseDeltaTarget)) {
+                if (!stateMatches(staticShadowCache.draws[index], m_shadowDrawScratch[index],
+                                  canOffsetAllDevicePoses, staticShadowPoseOffsetChanged)) {
                     staticShadowStateUnchanged = false;
                     staticShadowPoseOffsetChanged = false;
                     break;
@@ -513,6 +539,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                     const DrawCall &draw = *m_shadowDrawScratch[index].dc;
                     staticShadowCache.draws[index].devicePoseFirstModel =
                         draw.devicePose.value ? draw.devicePose.value->firstModel : 0u;
+                    staticShadowCache.draws[index].devicePoseFirstBounds =
+                        draw.devicePose.value ? draw.devicePose.value->firstBounds : 0u;
                 }
             }
         }
@@ -629,14 +657,30 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             staticShadowSubmission && cachedView.valid && cachedView.cullingMask == shadowView.cullingMask &&
             cachedView.type == shadowView.type &&
             (cachedView.fullSequence ||
-             std::memcmp(&cachedView.viewProjection, &shadowView.viewProjection, sizeof(glm::mat4)) == 0);
+             (std::memcmp(&cachedView.viewProjection, &shadowView.viewProjection, sizeof(glm::mat4)) == 0 &&
+              cachedView.cullingPlaneCount == shadowView.cullingPlaneCount &&
+              (shadowView.cullingPlaneCount == 0 ||
+               std::memcmp(cachedView.cullingPlanes.data(), shadowView.cullingPlanes.data(),
+                           shadowView.cullingPlaneCount * sizeof(glm::vec4)) == 0)));
         if (cachedVisibility) {
             visibleIndices = cachedView.fullSequence ? &m_shadowAllVisible : &cachedView.visibleIndices;
         } else {
             m_shadowViewVisible.clear();
             m_shadowViewVisible.reserve(m_shadowDrawScratch.size());
+            const glm::vec4 fallbackSphere(shadowView.lightVector, shadowView.farPlane * shadowView.farPlane);
+            const bool hasTightSphere = shadowView.cullingSphere.w > 0.0f;
+            const bool useLocalRangeSphere =
+                hasTightSphere ||
+                (shadowView.lightVectorIsPosition && shadowView.farPlane > 0.0f &&
+                 (shadowView.type == lighting::ShadowViewType::PointFace ||
+                  shadowView.type == lighting::ShadowViewType::Spot));
+            const glm::vec4 *activeSphere =
+                hasTightSphere ? &shadowView.cullingSphere : (useLocalRangeSphere ? &fallbackSphere : nullptr);
+            const glm::vec4 *activePlanes =
+                shadowView.cullingPlaneCount > 0 ? shadowView.cullingPlanes.data() : nullptr;
             m_shadowCullGroups.ForEachVisible(shadowFrustum, shadowView.cullingMask, ignoreNearPlane, readShadowCaster,
-                                              [&](uint32_t index) { m_shadowViewVisible.push_back(index); });
+                                              [&](uint32_t index) { m_shadowViewVisible.push_back(index); },
+                                              activeSphere, activePlanes, shadowView.cullingPlaneCount);
             const bool everyCasterLayerAccepted = m_shadowCullGroups.AcceptsEveryCasterLayer(shadowView.cullingMask);
             // Compacting and uploading a list that already contains nearly all
             // static casters costs more CPU than letting fixed-function clipping
@@ -658,9 +702,13 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             const bool cheapUniformFullSequence = m_shadowScratchUniformBatch && m_shadowAllVisible.size() >= 4096 &&
                                                   fullSequenceIndexWork <= kSimpleStaticShadowIndexBudget &&
                                                   m_shadowViewVisible.size() * 4 >= m_shadowAllVisible.size();
+            const bool denseFieldFullSequence =
+                m_shadowAllVisible.size() >= 4096 &&
+                m_shadowViewVisible.size() * 5 >= m_shadowAllVisible.size() * 4;
             const bool useFullOrderedSequence =
                 everyCasterLayerAccepted && !m_shadowAllVisible.empty() &&
-                (m_shadowViewVisible.size() * 5 >= m_shadowAllVisible.size() * 4 || cheapUniformFullSequence);
+                (m_shadowViewVisible.size() == m_shadowAllVisible.size() || denseFieldFullSequence ||
+                 cheapUniformFullSequence);
             visibleIndices = useFullOrderedSequence ? &m_shadowAllVisible : &m_shadowViewVisible;
             if (staticShadowSubmission) {
                 // Adaptive CSM may move the light-space matrix by tiny amounts
@@ -672,6 +720,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                                             cachedView.fullSequence == useFullOrderedSequence &&
                                             (useFullOrderedSequence || cachedView.visibleIndices == m_shadowViewVisible);
                 cachedView.viewProjection = shadowView.viewProjection;
+                cachedView.cullingPlanes = shadowView.cullingPlanes;
+                cachedView.cullingPlaneCount = shadowView.cullingPlaneCount;
                 cachedView.cullingMask = shadowView.cullingMask;
                 cachedView.type = shadowView.type;
                 if (!sameVisibility) {
@@ -738,11 +788,12 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 instance.objectId = PackGPUObjectId(draw.objectId);
                 instance.flags = draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows;
                 instance.layerMask = draw.layerMask;
+                ApplyDevicePose(instance, draw.devicePose);
                 if (canOffsetAllDevicePoses && draw.devicePose.value) {
-                    const uint32_t relativeIndex = 1u + draw.devicePose.element;
-                    instance.poseIndices = {relativeIndex, relativeIndex, 0u, 0u};
-                } else {
-                    ApplyDevicePose(instance, draw.devicePose);
+                    // Only the model descriptors are rebased. Bounds keep the
+                    // absolute row and device-pose flag from the shared encoder.
+                    instance.poseIndices.x = draw.devicePose.element;
+                    instance.poseIndices.y = draw.devicePose.element;
                 }
                 // A mapped upload buffer is write-combined. Set flags in local storage before writing it.
                 auxiliary[writeBase + vi] = instance;
@@ -772,9 +823,14 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                     return skinData;
                 };
 
-                for (uint32_t vi = 0; vi < visibleCount; ++vi) {
+                std::memset(&skinInstances[writeBase], 0, visibleCount * sizeof(GPUSkinInstanceData));
+                const uint32_t firstSkinVisible = static_cast<uint32_t>(
+                    std::lower_bound(visibleIndices->begin(), visibleIndices->end(), m_shadowStaticCount) -
+                    visibleIndices->begin());
+                for (uint32_t vi = firstSkinVisible; vi < visibleCount; ++vi) {
                     const DrawCall *dc = m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
-                    skinInstances[writeBase + vi] = resolveSkinData(dc ? dc->skinBoneMatrices.get() : nullptr);
+                    if (dc && dc->skinBoneMatrices)
+                        skinInstances[writeBase + vi] = resolveSkinData(dc->skinBoneMatrices.get());
                 }
             }
             if (staticShadowSubmission) {
@@ -813,34 +869,43 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         const RenderPoseBinding *batchPose = nullptr;
         RenderPoseAllocations batchPoseAllocations{};
         auto &rhiDevice = m_backend.Device().GetRhiDevice();
-        const VkDescriptorSet bindlessSet = rhiDevice.Resolve(rhiDevice.GetBindlessTextureTableBinding().group);
+        const auto bindlessSet = rhiDevice.Resolve(rhiDevice.GetBindlessTextureTableBinding().group);
+        decltype(m_shadowDrawScratch.front().program->GetPipelineLayout()) lastBoundLayout{};
+        uint32_t lastBoundSetCount = 0;
+        std::array<std::remove_cv_t<decltype(bindlessSet)>, 4> lastBoundSets{};
 
         auto *uploadReads = vk::SubmissionReadScope::Current(cmdBuf);
         auto emitShadowBatch = [&]() {
             if (batchCount == 0)
                 return;
             const auto &first = m_shadowDrawScratch[(*visibleIndices)[batchStart]];
-            const VkPipelineLayout layout = first.program->GetPipelineLayout();
-            const VkDeviceSize poseModelByteOffset =
+            const auto layout = first.program->GetPipelineLayout();
+            const auto poseModelByteOffset =
                 (canOffsetAllDevicePoses && first.dc->devicePose.value)
-                    ? static_cast<VkDeviceSize>(first.dc->devicePose.value->firstModel) * 64ull
+                    ? static_cast<uint64_t>(first.dc->devicePose.value->firstModel) * 64ull
                     : 0ull;
             const auto poseGlobals =
                 ResolvePoseGlobalsBinding(shadowStreamDescSet, first.dc->devicePose, {}, nullptr, poseModelByteOffset);
-            const std::array<VkDescriptorSet, 4> descriptorSets = {batchShadowMaterialDescSet, cascadeDescSet,
-                                                                   poseGlobals, bindlessSet};
-            vkdebug::CmdBindDescriptorSetsTracked(
-                "VkCoreDraw.DrawShadowCasters.AllSets", cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
-                first.program->UsesBindlessTextureABI() ? 4u : 3u, descriptorSets.data(), 0, nullptr);
-            struct PushData
-            {
-                glm::mat4 model;
-                glm::mat4 normalMat;
-            } pushData;
-            pushData.model = m_shadowDrawScratch[(*visibleIndices)[batchStart]].dc->worldMatrix;
-            pushData.normalMat = glm::mat4(1.0f);
-            if (!first.program->GetVertexReflection().GetPushConstants().empty())
+            const std::array descriptorSets = {batchShadowMaterialDescSet, cascadeDescSet, poseGlobals, bindlessSet};
+            const uint32_t setCount = first.program->UsesBindlessTextureABI() ? 4u : 3u;
+            if (layout != lastBoundLayout || setCount != lastBoundSetCount || descriptorSets != lastBoundSets) {
+                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawShadowCasters.AllSets", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, setCount,
+                                                      descriptorSets.data(), 0, nullptr);
+                lastBoundLayout = layout;
+                lastBoundSetCount = setCount;
+                lastBoundSets = descriptorSets;
+            }
+            if (!first.program->GetVertexReflection().GetPushConstants().empty()) {
+                struct PushData
+                {
+                    glm::mat4 model;
+                    glm::mat4 normalMat;
+                } pushData;
+                pushData.model = first.dc->worldMatrix;
+                pushData.normalMat = glm::mat4(1.0f);
                 vkCmdPushConstants(cmdBuf, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushData), &pushData);
+            }
             vkCmdDrawIndexed(cmdBuf, batchIdxCount, batchCount, batchIdxStart, batchVtxStart,
                              writeBase + static_cast<uint32_t>(batchStart));
             vk::RenderStatisticsScope::MeshDraw(cmdBuf, batchIdxCount, batchCount, true);

@@ -15,6 +15,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.dont_write_bytecode = True
 
 _PLAYER_ROOT = os.path.dirname(sys.executable)
+_COMPILE_REQUEST = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--infernux-compile-cache" else ""
 _GAME_NAME = os.path.splitext(os.path.basename(sys.argv[0]))[0] or "InfernuxPlayer"
 _SAFE_GAME_NAME = "".join(
     _ch if _ch not in '<>:"/\\|?*' else '_' for _ch in _GAME_NAME
@@ -33,6 +34,10 @@ _PLAYER_STATE_ROOT = os.path.join(
 _LOGS_DIR = os.path.join(_PLAYER_STATE_ROOT, "Logs")
 _LOG = os.path.join(_LOGS_DIR, "player.log")
 _CRASH_LOG = os.path.join(_LOGS_DIR, "crash.log")
+if _COMPILE_REQUEST:
+    _LOGS_DIR = os.path.dirname(_COMPILE_REQUEST)
+    _LOG = os.path.join(_LOGS_DIR, "worker.log")
+    _CRASH_LOG = os.path.join(_LOGS_DIR, "crash.log")
 os.environ["_INFERNUX_PLAYER_LOG"] = _LOG
 
 _NATIVE_PACK = None
@@ -63,7 +68,7 @@ def _crash_report(_exc):
     except OSError:
         pass
     show_error = getattr(_NATIVE_PACK, "_inxplayer_show_error", None)
-    if show_error is None or os.environ.get("_INFERNUX_PLAYER_CONTROL_FILE"):
+    if _COMPILE_REQUEST or show_error is None or os.environ.get("_INFERNUX_PLAYER_CONTROL_FILE"):
         return
     try:
         show_error(
@@ -139,6 +144,14 @@ def _start():
     os.makedirs(_PLAYER_PERSISTENT_DATA_ROOT, exist_ok=True)
     os.environ["_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT"] = _PLAYER_PERSISTENT_DATA_ROOT
     _CACHE_ROOT = os.path.join(_PLAYER_STATE_ROOT, "Cache")
+    if _COMPILE_REQUEST:
+        for _dll_dir in (_PLAYER_ROOT, _CORE_RUNTIME_DIR, _STDLIB_RUNTIME_DIR, _INFERNUX_LIB_DIR):
+            _register_player_dll_directory(_dll_dir)
+        from infernux.engine.player_compilation import run_compile_worker
+
+        run_compile_worker(_COMPILE_REQUEST, _DATA_ROOT,
+                           os.environ["_INFERNUX_PACKAGED_RESOURCE_ROOT"])
+        return
     _RUNTIME_MODULE_DIR = os.path.join(_DATA_ROOT, "Modules", "Parallel")
     _PARALLEL_ARCHIVE = os.path.join(_DATA_ROOT, "Modules", "Parallel.inxmod")
     if os.path.isfile(_PARALLEL_ARCHIVE) and not os.path.isdir(_RUNTIME_MODULE_DIR):

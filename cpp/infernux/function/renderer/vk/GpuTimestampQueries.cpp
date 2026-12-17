@@ -294,6 +294,7 @@ std::optional<rhi::GpuTimestampFrame> GpuTimestampQueries::CollectCompletedFrame
 
         auto &sample = completed.samples[completed.sampleCount++];
         sample.name = region.name;
+        sample.beginTick = begin.value;
         sample.milliseconds =
             static_cast<double>(rhi::TimestampTickDelta(begin.value, end.value, m_capabilities.validBits)) *
             m_capabilities.nanosecondsPerTick / 1.0e6;

@@ -35,6 +35,7 @@ class _Publication:
     initialized: int = 0
     error: Exception | None = None
     retired: bool = False
+    observed_sources: dict = field(default_factory=dict)
 
 
 class ReloadCoordinator:
@@ -54,6 +55,7 @@ class ReloadCoordinator:
         self._source_inputs = set()
         self._initialization_failures = {}
         self._wave = None
+        self._publication_order = None
         self._closed = False
         sys.meta_path.insert(0, self)
         observe_runtime_imports(self)
@@ -506,6 +508,7 @@ class ReloadCoordinator:
             publications.append(candidate)
             wave.update((name, candidate) for name in batch.sources)
         self._wave = wave
+        self._publication_order = None
         self._native_checks = {}
         try:
             for candidate in publications:
@@ -592,6 +595,7 @@ class ReloadCoordinator:
             emit_signal("operations.changed")
         finally:
             self._wave = None
+            self._publication_order = None
             self._native_checks = None
             # Unreadable sources have no graph record, but still finish this
             # accepted request with a failed current-source result.
@@ -641,6 +645,9 @@ class ReloadCoordinator:
             activated[candidate] = len(candidate.prepared)
 
     def _ordered_publications(self, publications):
+        signature = (self.graph.revision, tuple((candidate, candidate.owner.paths) for candidate in publications))
+        if self._publication_order is not None and self._publication_order[0] == signature:
+            return self._publication_order[1]
         by_path = {path: candidate for candidate in publications for path in candidate.owner.paths}
         ordered = []
         for records in self.graph.ordered_batches(by_path):
@@ -648,6 +655,9 @@ class ReloadCoordinator:
                 candidate = by_path[record.source_path]
                 if candidate not in ordered:
                     ordered.append(candidate)
+        # Runtime imports advance the graph revision, and owned-library
+        # admission changes owner.paths. Both invalidate this wave's order.
+        self._publication_order = (signature, ordered)
         return ordered
 
     def _publication_call(self, candidate, callback):
@@ -663,11 +673,16 @@ class ReloadCoordinator:
             batch = candidate.batch
             candidate.owner.paths = candidate.owner.paths.union(item.path for item in batch.sources.values())
             candidate.owner.bind_modules(batch.modules)
-            imported = {item.path: item.source for item in batch.sources.values()
+            # A publication consumes frozen SourceResults. Reconcile each
+            # result once; later phases can only append newly imported sources.
+            observed = tuple(item for item in batch.sources.values()
+                             if candidate.observed_sources.get(item.path) is not item)
+            imported = {item.path: item.source for item in observed
                         if self.graph.published_source(item.path) != item.source and item.source is not None}
             if imported:
                 self.graph.commit_transaction(self.graph.stage_transaction(imported))
                 self.adapter.record_dependencies(self.graph)
+            candidate.observed_sources.update((item.path, item) for item in observed)
             self.graph.record_runtime_imports(batch.runtime_imports)
             for name in batch.sources:
                 self._wave[name] = candidate

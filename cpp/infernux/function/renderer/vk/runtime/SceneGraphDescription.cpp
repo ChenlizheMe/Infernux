@@ -242,13 +242,15 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
                                           lightIndex);
                 break;
             case GraphCommandType::DrawWorldUI:
+                // World text is composited after temporal resolve. Sample offsets
+                // belong to scene geometry, not the final positions of glyphs.
                 if (m_screenUIRenderer)
                     m_screenUIRenderer->RenderWorld(
-                        rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h, m_cachedProj * m_drawView,
+                        rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h, m_cachedUnjitteredProj * m_drawView,
                         materialPass.RenderingSignature(),
                         vkCore->GetCurrentFrameSlot(), worldUILayerMask & (m_cachedCameraView.cullingMask),
                         {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(m_backend->GetViewGlobalsBinding())}, m_drawView,
-                        m_cachedProj, m_hasBillboardView ? m_billboardView : m_drawView, 0, 0xffffffffu,
+                        m_cachedUnjitteredProj, m_hasBillboardView ? m_billboardView : m_drawView, 0, 0xffffffffu,
                         m_worldUISnapshot);
                 break;
             case GraphCommandType::DrawScreenUI:
@@ -280,6 +282,7 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
         m_importedTextureBindings.clear();
         m_deferredFallbackInputs = {};
         m_emptyDeferredFallbackPasses.clear();
+        m_depthPrepassDeferredFallbackPasses.clear();
     }
     m_pythonGraphDesc = std::move(normalizedDesc);
     m_backend->viewGraph.ConfigureScreenDirectionalShadow(m_pythonGraphDesc);

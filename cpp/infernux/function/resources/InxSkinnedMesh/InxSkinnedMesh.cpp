@@ -246,6 +246,26 @@ float SkinnedRuntimeAnimation::DurationSeconds() const
     return static_cast<float>(durationTicks / ticksPerSecond);
 }
 
+const std::vector<SkinnedNodePose> &Skeleton::GetBindLocalPoses() const
+{
+    const bool valid = m_bindPoseNodesData == nodes.data() && m_bindPoseNodesCount == nodes.size() &&
+                       m_bindLocalPoses.size() == nodes.size() &&
+                       (nodes.empty() ||
+                        (m_firstBindLocal == nodes.front().bindLocal && m_lastBindLocal == nodes.back().bindLocal));
+    if (!valid) {
+        m_bindLocalPoses.resize(nodes.size());
+        for (size_t index = 0; index < nodes.size(); ++index)
+            m_bindLocalPoses[index] = BindNodePose(nodes[index]);
+        m_bindPoseNodesData = nodes.data();
+        m_bindPoseNodesCount = nodes.size();
+        if (!nodes.empty()) {
+            m_firstBindLocal = nodes.front().bindLocal;
+            m_lastBindLocal = nodes.back().bindLocal;
+        }
+    }
+    return m_bindLocalPoses;
+}
+
 RootMotionDelta InxSkinnedMesh::SampleRootMotionDelta(const std::string &takeName, float fromSeconds, float toSeconds,
                                                       bool loop) const
 {
@@ -713,6 +733,7 @@ size_t InxSkinnedMesh::PaletteCacheKeyHash::operator()(const PaletteCacheKey &ke
     HashCombine(seed, std::hash<std::string>{}(key.blendAnimationSourceIdentity));
     HashCombine(seed, std::hash<int64_t>{}(key.blendTimeMicros));
     HashCombine(seed, std::hash<int32_t>{}(key.blendWeightMicros));
+    HashCombine(seed, std::hash<bool>{}(key.blendLoop));
     return seed;
 }
 
@@ -736,6 +757,7 @@ InxSkinnedMesh::PaletteCacheKey InxSkinnedMesh::MakePaletteCacheKey(const Skinne
     }
     key.blendTimeMicros = QuantizeSeconds(request.blendTimeSeconds);
     key.blendWeightMicros = QuantizeUnitFloat(request.blendWeight);
+    key.blendLoop = request.blendLoop;
     return key;
 }
 
@@ -805,22 +827,32 @@ std::vector<SkinnedNodePose> InxSkinnedMesh::BuildRetargetedLocalPoses(const Ske
                                                                        const SkeletonRetargetMap &mapping,
                                                                        double timeTicks) const
 {
-    std::vector<SkinnedNodePose> targetPoses(skeleton.nodes.size());
+    std::vector<SkinnedNodePose> targetPoses;
+    BuildRetargetedLocalPosesInto(sourceSkeleton, animation, mapping, timeTicks, targetPoses);
+    return targetPoses;
+}
+
+void InxSkinnedMesh::BuildRetargetedLocalPosesInto(const Skeleton &sourceSkeleton,
+                                                   const SkinnedRuntimeAnimation *animation,
+                                                   const SkeletonRetargetMap &mapping, double timeTicks,
+                                                   std::vector<SkinnedNodePose> &targetPoses) const
+{
+    const auto &targetBindLocals = skeleton.GetBindLocalPoses();
+    targetPoses = targetBindLocals;
     const bool sameSkeleton = &sourceSkeleton == &skeleton;
-    for (size_t index = 0; index < skeleton.nodes.size(); ++index) {
-        targetPoses[index] = BindNodePose(skeleton.nodes[index]);
-        if (sameSkeleton && animation)
+    if (sameSkeleton && animation) {
+        for (size_t index = 0; index < skeleton.nodes.size(); ++index)
             ApplyNodeTrack(targetPoses[index], *animation, index, timeTicks);
     }
     // An asset's own tracks already use its local joint coordinates. Retargeting
     // them through global TRS loses shear introduced by scaled ancestors.
     if (!animation || sameSkeleton || sourceSkeleton.nodes.empty())
-        return targetPoses;
+        return;
 
-    std::vector<SkinnedNodePose> sourcePoses(sourceSkeleton.nodes.size());
+    const auto &sourceBindLocals = sourceSkeleton.GetBindLocalPoses();
+    std::vector<SkinnedNodePose> sourcePoses = sourceBindLocals;
     std::vector<glm::mat4> sourceGlobals(sourceSkeleton.nodes.size(), glm::mat4(1.0f));
     for (size_t index = 0; index < sourceSkeleton.nodes.size(); ++index) {
-        sourcePoses[index] = BindNodePose(sourceSkeleton.nodes[index]);
         ApplyNodeTrack(sourcePoses[index], *animation, index, timeTicks);
         const glm::mat4 local =
             MakeTRS(sourcePoses[index].translation, sourcePoses[index].rotation, sourcePoses[index].scale);
@@ -897,8 +929,7 @@ std::vector<SkinnedNodePose> InxSkinnedMesh::BuildRetargetedLocalPoses(const Ske
                 }
             }
 
-            const SkinnedNodePose sourceBindLocal =
-                BindNodePose(sourceSkeleton.nodes[static_cast<size_t>(sourceIndex)]);
+            const SkinnedNodePose &sourceBindLocal = sourceBindLocals[static_cast<size_t>(sourceIndex)];
             // Global rotations above use the X-reflection convention. Compare
             // scale deltas in that same representation, not the authored signs.
             const glm::vec3 authoredScale = sourcePoses[static_cast<size_t>(sourceIndex)].scale;
@@ -918,7 +949,6 @@ std::vector<SkinnedNodePose> InxSkinnedMesh::BuildRetargetedLocalPoses(const Ske
         targetGlobals[targetIndex] =
             targetNode.parent >= 0 ? targetGlobals[static_cast<size_t>(targetNode.parent)] * local : local;
     }
-    return targetPoses;
 }
 
 std::vector<glm::mat4> InxSkinnedMesh::EvaluateNodeGlobals(const SkinnedSampleRequest &request,
@@ -940,8 +970,7 @@ std::vector<glm::mat4> InxSkinnedMesh::EvaluateNodeGlobals(const SkinnedSampleRe
         throw std::invalid_argument("blend animation source skeleton is incompatible with render model: " +
                                     compatibilityReason);
     const double tTicks = ToAnimationTicks(anim, request.timeSeconds, request.loop);
-    // Blend source always loops: it represents the outgoing state mid-fade.
-    const double blendTicks = ToAnimationTicks(blendAnim, request.blendTimeSeconds, true);
+    const double blendTicks = ToAnimationTicks(blendAnim, request.blendTimeSeconds, request.blendLoop);
     // Same-take cross-fades at different times are valid (e.g. restarting a
     // clip with a fade) — only a missing blend animation disables blending.
     const float w = blendAnim ? glm::clamp(request.blendWeight, 0.0f, 1.0f) : 0.0f;
@@ -993,60 +1022,91 @@ InxSkinnedMesh::EvaluatePoseStackGlobals(const std::vector<PoseStackLayer> &laye
         localPoses->reserve(N);
     }
 
-    // Bind pose per node (the base / fallback for uncovered nodes).
-    std::vector<SkinnedNodePose> bind(N);
-    for (size_t ni = 0; ni < N; ++ni)
-        bind[ni] = BindNodePose(skeleton.nodes[ni]);
+    struct PoseStackScratch
+    {
+        std::vector<SkinnedNodePose> layerPoses;
+        std::vector<glm::vec3> posSum;
+        std::vector<glm::vec3> scaleSum;
+        std::vector<glm::quat> rotAccum;
+        std::vector<float> wSum;
+    };
+    thread_local PoseStackScratch s_scratch;
 
-    // Non-additive accumulation (coverage-normalized weighted average).
-    std::vector<glm::vec3> posSum(N, glm::vec3(0.0f));
-    std::vector<glm::vec3> scaleSum(N, glm::vec3(0.0f));
-    std::vector<glm::quat> rotAccum(N, glm::quat(0.0f, 0.0f, 0.0f, 0.0f));
-    std::vector<float> wSum(N, 0.0f);
+    const auto &bind = skeleton.GetBindLocalPoses();
+
+    s_scratch.posSum.assign(N, glm::vec3(0.0f));
+    s_scratch.scaleSum.assign(N, glm::vec3(0.0f));
+    s_scratch.rotAccum.assign(N, glm::quat(0.0f, 0.0f, 0.0f, 0.0f));
+    s_scratch.wSum.assign(N, 0.0f);
+    auto &posSum = s_scratch.posSum;
+    auto &scaleSum = s_scratch.scaleSum;
+    auto &rotAccum = s_scratch.rotAccum;
+    auto &wSum = s_scratch.wSum;
+
+    bool anyAdditive = false;
+    bool anyMasks = false;
+    bool anyGroups = false;
+    for (const auto &layer : layers) {
+        anyAdditive |= layer.additive;
+        anyMasks |= !layer.boneMask.empty();
+        anyGroups |= (!layer.blendGroup.empty() && !layer.additive);
+    }
 
     // Additive accumulation (delta from bind, applied on top).
-    std::vector<glm::vec3> addPos(N, glm::vec3(0.0f));
-    std::vector<glm::vec3> addScale(N, glm::vec3(0.0f));
-    std::vector<glm::quat> addRot(N, glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
-    std::vector<bool> hasAdd(N, false);
+    std::vector<glm::vec3> addPos;
+    std::vector<glm::vec3> addScale;
+    std::vector<glm::quat> addRot;
+    std::vector<uint8_t> hasAdd;
+    if (anyAdditive) {
+        addPos.assign(N, glm::vec3(0.0f));
+        addScale.assign(N, glm::vec3(0.0f));
+        addRot.assign(N, glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        hasAdd.assign(N, 0u);
+    }
 
-    std::vector<std::vector<uint8_t>> masks(layers.size());
-    for (size_t index = 0; index < layers.size(); ++index) {
-        const auto &names = layers[index].boneMask;
-        if (names.empty())
-            continue;
-        auto &mask = masks[index];
-        mask.assign(N, 0);
-        for (const auto &name : names) {
-            const auto node = skeleton.nodeByName.find(name);
-            if (node != skeleton.nodeByName.end())
-                mask[static_cast<size_t>(node->second)] = 1;
+    std::vector<std::vector<uint8_t>> masks;
+    if (anyMasks) {
+        masks.resize(layers.size());
+        for (size_t index = 0; index < layers.size(); ++index) {
+            const auto &names = layers[index].boneMask;
+            if (names.empty())
+                continue;
+            auto &mask = masks[index];
+            mask.assign(N, 0);
+            for (const auto &name : names) {
+                const auto node = skeleton.nodeByName.find(name);
+                if (node != skeleton.nodeByName.end())
+                    mask[static_cast<size_t>(node->second)] = 1;
+            }
         }
     }
 
     std::unordered_map<std::string, std::vector<float>> groupCoverage;
-    for (size_t index = 0; index < layers.size(); ++index) {
-        const auto &layer = layers[index];
-        if (layer.blendGroup.empty() || layer.additive)
-            continue;
-        auto &coverage = groupCoverage.try_emplace(layer.blendGroup, N, 0.0f).first->second;
-        const float weight = glm::clamp(layer.weight, 0.0f, 1.0f);
-        if (masks[index].empty()) {
-            for (float &value : coverage)
-                value += weight;
-        } else {
-            for (size_t ni = 0; ni < N; ++ni)
-                if (masks[index][ni])
-                    coverage[ni] += weight;
+    if (anyGroups) {
+        for (size_t index = 0; index < layers.size(); ++index) {
+            const auto &layer = layers[index];
+            if (layer.blendGroup.empty() || layer.additive)
+                continue;
+            auto &coverage = groupCoverage.try_emplace(layer.blendGroup, N, 0.0f).first->second;
+            const float weight = glm::clamp(layer.weight, 0.0f, 1.0f);
+            if (!anyMasks || masks[index].empty()) {
+                for (float &value : coverage)
+                    value += weight;
+            } else {
+                for (size_t ni = 0; ni < N; ++ni)
+                    if (masks[index][ni])
+                        coverage[ni] += weight;
+            }
         }
     }
 
+    static const std::vector<uint8_t> kEmptyMask;
     for (size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
         const PoseStackLayer &layer = layers[layerIndex];
         const float weight = glm::clamp(layer.weight, 0.0f, 1.0f) * glm::clamp(layer.groupWeight, 0.0f, 1.0f);
         if (weight <= kEpsilon)
             continue;
-        const auto group = groupCoverage.find(layer.blendGroup);
+        const auto group = anyGroups ? groupCoverage.find(layer.blendGroup) : groupCoverage.end();
         const InxSkinnedMesh *source = layerIndex < animationSources.size() && animationSources[layerIndex]
                                            ? animationSources[layerIndex].get()
                                            : this;
@@ -1060,12 +1120,12 @@ InxSkinnedMesh::EvaluatePoseStackGlobals(const std::vector<PoseStackLayer> &laye
         const double tTicks = ToAnimationTicks(anim, layer.timeSeconds, layer.loop);
         const SkeletonRetargetMap retarget =
             anim && source != this ? BuildRetargetMap(*source, *anim) : SkeletonRetargetMap{};
-        const std::vector<SkinnedNodePose> retargetedPoses =
-            BuildRetargetedLocalPoses(source->skeleton, anim, retarget, tTicks);
+        BuildRetargetedLocalPosesInto(source->skeleton, anim, retarget, tTicks, s_scratch.layerPoses);
+        const auto &retargetedPoses = s_scratch.layerPoses;
 
         // Exact local-channel mask (empty = all nodes). Hierarchy propagation
         // still makes children inherit an animated parent's global transform.
-        const auto &mask = masks[layerIndex];
+        const auto &mask = anyMasks ? masks[layerIndex] : kEmptyMask;
 
         for (size_t ni = 0; ni < N; ++ni) {
             if (!mask.empty() && !mask[ni])
@@ -1078,7 +1138,7 @@ InxSkinnedMesh::EvaluatePoseStackGlobals(const std::vector<PoseStackLayer> &laye
                 glm::quat delta = glm::normalize(pose.rotation * glm::inverse(bind[ni].rotation));
                 glm::quat scaled = glm::slerp(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), delta, w);
                 addRot[ni] = glm::normalize(scaled * addRot[ni]);
-                hasAdd[ni] = true;
+                hasAdd[ni] = 1u;
             } else {
                 posSum[ni] += pose.translation * w;
                 scaleSum[ni] += pose.scale * w;
@@ -1105,7 +1165,7 @@ InxSkinnedMesh::EvaluatePoseStackGlobals(const std::vector<PoseStackLayer> &laye
             finalPose.scale = glm::mix(bind[ni].scale, avg.scale, coverage);
             finalPose.rotation = glm::normalize(glm::slerp(bind[ni].rotation, avg.rotation, coverage));
         }
-        if (hasAdd[ni]) {
+        if (anyAdditive && hasAdd[ni]) {
             finalPose.translation += addPos[ni];
             finalPose.scale += addScale[ni];
             finalPose.rotation = glm::normalize(addRot[ni] * finalPose.rotation);
@@ -1177,11 +1237,167 @@ InxSkinnedMesh::EvaluatePoseStack(const std::vector<PoseStackLayer> &layers,
     return MakeEvaluatedPose(std::move(globals), std::move(locals));
 }
 
+void InxSkinnedMesh::EvaluatePoseStackLocalPoses(
+    const std::vector<PoseStackLayer> &layers,
+    const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources,
+    std::vector<SkinnedNodePose> &outLocalPoses) const
+{
+    const size_t N = skeleton.nodes.size();
+    outLocalPoses.clear();
+    outLocalPoses.reserve(N);
+
+    struct LocalPoseStackScratch
+    {
+        std::vector<SkinnedNodePose> layerPoses;
+        std::vector<glm::vec3> posSum;
+        std::vector<glm::vec3> scaleSum;
+        std::vector<glm::quat> rotAccum;
+        std::vector<float> wSum;
+    };
+    thread_local LocalPoseStackScratch s_scratch;
+
+    const auto &bind = skeleton.GetBindLocalPoses();
+
+    s_scratch.posSum.assign(N, glm::vec3(0.0f));
+    s_scratch.scaleSum.assign(N, glm::vec3(0.0f));
+    s_scratch.rotAccum.assign(N, glm::quat(0.0f, 0.0f, 0.0f, 0.0f));
+    s_scratch.wSum.assign(N, 0.0f);
+    auto &posSum = s_scratch.posSum;
+    auto &scaleSum = s_scratch.scaleSum;
+    auto &rotAccum = s_scratch.rotAccum;
+    auto &wSum = s_scratch.wSum;
+
+    bool anyAdditive = false;
+    bool anyMasks = false;
+    bool anyGroups = false;
+    for (const auto &layer : layers) {
+        anyAdditive |= layer.additive;
+        anyMasks |= !layer.boneMask.empty();
+        anyGroups |= (!layer.blendGroup.empty() && !layer.additive);
+    }
+
+    std::vector<glm::vec3> addPos;
+    std::vector<glm::vec3> addScale;
+    std::vector<glm::quat> addRot;
+    std::vector<uint8_t> hasAdd;
+    if (anyAdditive) {
+        addPos.assign(N, glm::vec3(0.0f));
+        addScale.assign(N, glm::vec3(0.0f));
+        addRot.assign(N, glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        hasAdd.assign(N, 0u);
+    }
+
+    std::vector<std::vector<uint8_t>> masks;
+    if (anyMasks) {
+        masks.resize(layers.size());
+        for (size_t index = 0; index < layers.size(); ++index) {
+            const auto &names = layers[index].boneMask;
+            if (names.empty())
+                continue;
+            auto &mask = masks[index];
+            mask.assign(N, 0);
+            for (const auto &name : names) {
+                const auto node = skeleton.nodeByName.find(name);
+                if (node != skeleton.nodeByName.end())
+                    mask[static_cast<size_t>(node->second)] = 1;
+            }
+        }
+    }
+
+    std::unordered_map<std::string, std::vector<float>> groupCoverage;
+    if (anyGroups) {
+        for (size_t index = 0; index < layers.size(); ++index) {
+            const auto &layer = layers[index];
+            if (layer.blendGroup.empty() || layer.additive)
+                continue;
+            auto &coverage = groupCoverage.try_emplace(layer.blendGroup, N, 0.0f).first->second;
+            const float weight = glm::clamp(layer.weight, 0.0f, 1.0f);
+            if (!anyMasks || masks[index].empty()) {
+                for (float &value : coverage)
+                    value += weight;
+            } else {
+                for (size_t ni = 0; ni < N; ++ni)
+                    if (masks[index][ni])
+                        coverage[ni] += weight;
+            }
+        }
+    }
+
+    static const std::vector<uint8_t> kEmptyMask;
+    for (size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
+        const PoseStackLayer &layer = layers[layerIndex];
+        const float weight = glm::clamp(layer.weight, 0.0f, 1.0f) * glm::clamp(layer.groupWeight, 0.0f, 1.0f);
+        if (weight <= kEpsilon)
+            continue;
+        const auto group = anyGroups ? groupCoverage.find(layer.blendGroup) : groupCoverage.end();
+        const InxSkinnedMesh *source = layerIndex < animationSources.size() && animationSources[layerIndex]
+                                           ? animationSources[layerIndex].get()
+                                           : this;
+        const SkinnedRuntimeAnimation *anim = source->FindAnimation(layer.takeName);
+        if (anim && source != this) {
+            std::string compatibilityReason;
+            if (!IsAnimationCompatible(*source, *anim, &compatibilityReason))
+                throw std::invalid_argument("pose-stack animation source skeleton is incompatible with render model: " +
+                                            compatibilityReason);
+        }
+        const double tTicks = ToAnimationTicks(anim, layer.timeSeconds, layer.loop);
+        const SkeletonRetargetMap retarget =
+            anim && source != this ? BuildRetargetMap(*source, *anim) : SkeletonRetargetMap{};
+        BuildRetargetedLocalPosesInto(source->skeleton, anim, retarget, tTicks, s_scratch.layerPoses);
+        const auto &retargetedPoses = s_scratch.layerPoses;
+
+        const auto &mask = anyMasks ? masks[layerIndex] : kEmptyMask;
+        for (size_t ni = 0; ni < N; ++ni) {
+            if (!mask.empty() && !mask[ni])
+                continue;
+            const float w = group == groupCoverage.end() ? weight : weight / std::max(group->second[ni], 1.0f);
+            const SkinnedNodePose &pose = retargetedPoses[ni];
+            if (layer.additive) {
+                addPos[ni] += (pose.translation - bind[ni].translation) * w;
+                addScale[ni] += (pose.scale - bind[ni].scale) * w;
+                glm::quat delta = glm::normalize(pose.rotation * glm::inverse(bind[ni].rotation));
+                glm::quat scaled = glm::slerp(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), delta, w);
+                addRot[ni] = glm::normalize(scaled * addRot[ni]);
+                hasAdd[ni] = 1u;
+            } else {
+                posSum[ni] += pose.translation * w;
+                scaleSum[ni] += pose.scale * w;
+                glm::quat q = pose.rotation;
+                if (wSum[ni] > 0.0f && glm::dot(rotAccum[ni], q) < 0.0f)
+                    q = -q;
+                rotAccum[ni] += q * w;
+                wSum[ni] += w;
+            }
+        }
+    }
+
+    for (size_t ni = 0; ni < N; ++ni) {
+        SkinnedNodePose finalPose = bind[ni];
+        if (wSum[ni] > kEpsilon) {
+            const float coverage = glm::clamp(wSum[ni], 0.0f, 1.0f);
+            SkinnedNodePose avg;
+            avg.translation = posSum[ni] / wSum[ni];
+            avg.scale = scaleSum[ni] / wSum[ni];
+            avg.rotation = glm::normalize(rotAccum[ni]);
+            finalPose.translation = glm::mix(bind[ni].translation, avg.translation, coverage);
+            finalPose.scale = glm::mix(bind[ni].scale, avg.scale, coverage);
+            finalPose.rotation = glm::normalize(glm::slerp(bind[ni].rotation, avg.rotation, coverage));
+        }
+        if (anyAdditive && hasAdd[ni]) {
+            finalPose.translation += addPos[ni];
+            finalPose.scale += addScale[ni];
+            finalPose.rotation = glm::normalize(addRot[ni] * finalPose.rotation);
+        }
+        outLocalPoses.push_back(finalPose);
+    }
+}
+
 void InxSkinnedMesh::InvalidatePoseCache() const
 {
     m_gpuPaletteCache.clear();
     m_gpuPaletteCacheOrder.clear();
     m_boundsSlices.clear();
+    skeleton.InvalidateBindPoses();
 }
 
 std::shared_ptr<const EvaluatedSkinPose>

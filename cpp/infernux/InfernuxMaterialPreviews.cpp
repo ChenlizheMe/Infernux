@@ -8,7 +8,7 @@
 #include <chrono>
 #include <function/renderer/gui/InxResourcePreviewer.h>
 #include <function/renderer/gui/PreviewImage.h>
-#include <function/renderer/vk/VulkanBackendContext.h>
+#include <function/renderer/rhi/RhiBackend.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxFileLoader/InxTextureLoader.hpp>
 #include <function/resources/InxMaterial/InxMaterial.h>

@@ -295,6 +295,7 @@ class BuildLibraryContentMixin:
 
         by_guid = {str(item["guid"]): item for item in entries}
         assets_root = resolved_path(os.path.join(self.project_path, "Assets"))
+        packages_root = resolved_path(os.path.join(self.project_path, "Packages"))
         # Resolve aliases once before comparing the published source identities.
         source_paths = {
             str(entry["guid"]): self._library_source_entry_path(entry)
@@ -351,6 +352,14 @@ class BuildLibraryContentMixin:
                     f"{source_paths[guid]}"
                 )
             entry = by_guid[guid]
+            # A dependency or a plug-in root must not smuggle a cooked artifact
+            # from an unrelated project folder into the runtime catalog.
+            source = source_paths[guid]
+            if (not is_lexical_path_within(source, assets_root, allow_root=False)
+                    and not is_lexical_path_within(source, packages_root, allow_root=False)
+                    and not (entry.get("read_only") and self._builtin_resource_relative_path(
+                        source, roots=builtin_roots))):
+                raise RuntimeError(f"Player dependency is outside runtime asset roots: {guid} ({source})")
             selected[guid] = entry
             for dependency in sorted(entry.get("dependencies", [])):
                 if dependency not in selected:
@@ -682,6 +691,19 @@ class BuildLibraryContentMixin:
                 if suffix == ".mat" and isinstance(document, dict):
                     document.pop("_shader_property_order", None)
                 Path(destination).write_bytes(encode_asset_document(document))
+
+            if suffix == ".scene":
+                from infernux.lib import _Infernux as native
+
+                # Prefab resolution and portable-path rewriting are complete.
+                # Preserve the scene JSON contract while removing authoring
+                # whitespace; the index is bound to these final shipped bytes.
+                payload, reference_index = native._cook_scene_document_artifact(Path(destination).read_bytes())
+                Path(destination).write_bytes(payload)
+                entry = self._cooked_asset_entries[guid]
+                entry.setdefault("metadata", {}).setdefault("metadata", {})["scene_resource_references"] = {
+                    "type": "string", "value": reference_index,
+                }
 
             source_state = entry.get("source", {})
             document_fingerprint = {

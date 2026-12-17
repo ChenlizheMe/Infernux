@@ -428,7 +428,7 @@ def test_deferred_single_bounce_keeps_taa_history_out_of_transport(temporal_aa):
     names = list(passes)
     assert "Record Scene Radiance" not in passes
     resolve = passes["TAA_Resolve"]
-    assert names.index("TransparentPass") < names.index("_WorldUI") < names.index(resolve.name)
+    assert names.index(resolve.name) < names.index("TAA_Commit") < names.index("TransparentPass") < names.index("_WorldUI")
     history_key = textures[dict(resolve.write_colors)[0]].temporal_key
     assert history_key
     for stage in ("Ray Diffuse Candidates", "Ray Diffuse Irradiance", "Ray Probe Shade"):

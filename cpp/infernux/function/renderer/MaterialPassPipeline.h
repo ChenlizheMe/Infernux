@@ -39,6 +39,7 @@ struct MaterialPassPipelineDescriptor
     rhi::PixelFormat depthFormat = rhi::PixelFormat::Undefined;
     rhi::SampleCount samples = rhi::SampleCount::One;
     bool depthReadOnly = false;
+    bool depthPrepassCompleted = false;
     bool invertCulling = false;
     [[nodiscard]] rhi::GraphicsRenderingSignature RenderingSignature() const noexcept
     {
@@ -96,8 +97,9 @@ struct MaterialPassPipelineDescriptor
             return colorFormats.size() == 1 && colorFormats.front() == rhi::PixelFormat::RG32UInt &&
                    depthFormat != rhi::PixelFormat::Undefined;
         case ShaderCompileTarget::RaySurface:
-            return colorFormats.size() == 1 && colorFormats.front() == rhi::PixelFormat::RGBA32UInt &&
-                   depthFormat == rhi::PixelFormat::D32SFloat && samples == rhi::SampleCount::One && !depthReadOnly;
+            return colorFormats.size() == 2 && colorFormats[0] == rhi::PixelFormat::RGBA32UInt &&
+                   colorFormats[1] == rhi::PixelFormat::RG16SFloat && depthFormat == rhi::PixelFormat::D32SFloat &&
+                   samples == rhi::SampleCount::One && !depthReadOnly;
         case ShaderCompileTarget::Forward:
         case ShaderCompileTarget::ForwardPlus:
         case ShaderCompileTarget::GBuffer:
@@ -118,6 +120,7 @@ struct MaterialPassPipelineDescriptor
     {
         return lhs.target == rhs.target && lhs.colorFormats == rhs.colorFormats && lhs.depthFormat == rhs.depthFormat &&
                lhs.samples == rhs.samples && lhs.depthReadOnly == rhs.depthReadOnly &&
+               lhs.depthPrepassCompleted == rhs.depthPrepassCompleted &&
                lhs.invertCulling == rhs.invertCulling;
     }
 
@@ -140,6 +143,7 @@ struct MaterialPassPipelineDescriptorHash
         combine(static_cast<size_t>(descriptor.samples));
         combine(static_cast<size_t>(descriptor.depthFormat));
         combine(static_cast<size_t>(descriptor.depthReadOnly));
+        combine(static_cast<size_t>(descriptor.depthPrepassCompleted));
         combine(static_cast<size_t>(descriptor.invertCulling));
         combine(descriptor.colorFormats.size());
         for (const rhi::PixelFormat format : descriptor.colorFormats)

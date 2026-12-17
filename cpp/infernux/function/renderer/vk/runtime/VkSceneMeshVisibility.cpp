@@ -11,6 +11,7 @@
 #include "rhi/RhiBuffer.h"
 #include "shader/BuiltinSceneProgram.h"
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <function/resources/ShaderAsset/ShaderAsset.h>
 #include <function/scene/SceneRenderBridge.h>
 #include <function/scene/SceneRenderer.h>
 
@@ -44,6 +45,53 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sources.size() == output.plan.candidates.size() && output.sources.size() == output.seeds.size() &&
         worldOwner->WorldId() == output.structuralWorldId &&
         worldOwner->StructuralRevision() == output.structuralRevision &&
+        worldOwner->ContentRevision() != output.contentRevision &&
+        canRefreshTransformsInPlace && !worldOwner->HasForcedBufferUpdate() &&
+        output.geometryRevision == m_objectBufferRevision && output.historySource == &history &&
+        output.renderMetaRevision == renderMetaRevision && output.materialRoutingRevision == materialRoutingRevision) {
+        const auto &prevDraws = output.drawOwner->DrawCalls().drawCalls;
+        bool onlyParametersChanged = prevDraws.size() == draws.size();
+        for (size_t h = 0; onlyParametersChanged && h < output.heads.size(); ++h) {
+            const size_t begin = output.heads[h].firstInstance;
+            const size_t end = (h + 1 < output.heads.size()) ? output.heads[h + 1].firstInstance : output.sources.size();
+            const RendererParameterBlock *batchParam =
+                draws[output.sourceDrawIndices[begin]].parameterBlock.get();
+            for (size_t i = begin; i < end; ++i) {
+                const size_t srcIdx = output.sourceDrawIndices[i];
+                const DrawCall &prevDraw = prevDraws[srcIdx];
+                const DrawCall &draw = draws[srcIdx];
+                if (draw.objectId != prevDraw.objectId || draw.surfaceId != prevDraw.surfaceId ||
+                    draw.receivesShadows != prevDraw.receivesShadows ||
+                    draw.material.get() != prevDraw.material.get() ||
+                    bool(draw.skinBoneMatrices) != bool(prevDraw.skinBoneMatrices) ||
+                    draw.indexCount != prevDraw.indexCount || draw.indexStart != prevDraw.indexStart ||
+                    draw.vertexStart != prevDraw.vertexStart ||
+                    bool(draw.parameterBlock) != bool(prevDraw.parameterBlock) ||
+                    draw.parameterBlock.get() != batchParam) {
+                    onlyParametersChanged = false;
+                    break;
+                }
+            }
+        }
+        if (onlyParametersChanged) {
+            for (size_t i = 0; i < output.sources.size(); ++i) {
+                const DrawCall &draw = draws[output.sourceDrawIndices[i]];
+                auto &src = output.sources[i];
+                src.dc = &draw;
+                src.materialOwner = &draw.material;
+                src.material = draw.material.get();
+                src.parameters = &draw.parameterBlock;
+            }
+            output.sourceDrawsData = draws.data();
+            output.allSourcesSynchronized = true;
+            output.contentRevision = worldOwner->ContentRevision();
+        }
+    }
+    if (!reuseInputs && worldOwner && output.drawOwner && output.sourceDrawsSize == draws.size() &&
+        output.sources.size() == output.sourceDrawIndices.size() &&
+        output.sources.size() == output.plan.candidates.size() && output.sources.size() == output.seeds.size() &&
+        worldOwner->WorldId() == output.structuralWorldId &&
+        worldOwner->StructuralRevision() == output.structuralRevision &&
         worldOwner->ContentRevision() == output.contentRevision &&
         canRefreshTransformsInPlace && !worldOwner->HasForcedBufferUpdate() &&
         output.geometryRevision == m_objectBufferRevision && output.historySource == &history &&
@@ -72,40 +120,49 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             const RenderPoseValue *expectedPoseVal = nullptr;
             const RenderPoseValue *expectedPrevVal = nullptr;
             bool hasValidHistory = false;
-            bool stillUniform = false;
+            bool checkedAnyPoseHead = false;
+            bool stillUniform = nonPoseTransformsUnchanged;
             for (const auto &head : output.heads) {
-                if (!nonPoseTransformsUnchanged)
+                if (!stillUniform)
                     break;
                 const auto &repDraw = draws[output.sourceDrawIndices[head.firstInstance]];
                 if (!repDraw.devicePose.value)
                     continue;
-                expectedPoseVal = repDraw.devicePose.value.get();
-                if (!expectedPoseVal->models || !expectedPoseVal->bounds ||
-                    expectedPoseVal->models->GetBuffer() != output.sharedPoseModelsBuffer ||
-                    expectedPoseVal->bounds->GetBuffer() != output.sharedPoseBoundsBuffer ||
+                const auto *headPoseVal = repDraw.devicePose.value.get();
+                if (!headPoseVal->models || !headPoseVal->bounds ||
+                    headPoseVal->models->GetBuffer() != output.sharedPoseModelsBuffer ||
+                    headPoseVal->bounds->GetBuffer() != output.sharedPoseBoundsBuffer ||
                     repDraw.devicePose.continuity != output.sharedPoseContinuity ||
-                    expectedPoseVal->firstModel >= 0x80000000u || expectedPoseVal->firstBounds >= 0x80000000u) {
-                    expectedPoseVal = nullptr;
+                    headPoseVal->firstModel >= 0x80000000u || headPoseVal->firstBounds >= 0x80000000u) {
+                    stillUniform = false;
                     break;
                 }
                 const auto *repPrev = history.Previous(repDraw.identity, repDraw.skinContinuity, repDraw.devicePose);
+                const RenderPoseValue *headPrevVal = nullptr;
+                bool headHasHistory = false;
                 if (repPrev) {
-                    expectedPrevVal = repPrev->devicePose.value.get();
-                    if (!expectedPrevVal || !expectedPrevVal->models ||
-                        expectedPrevVal->models->GetBuffer() != output.sharedPoseModelsBuffer ||
-                        expectedPrevVal->firstModel >= 0x80000000u ||
-                        history.AcceptedCount() < output.sources.size()) {
-                        expectedPoseVal = nullptr;
+                    headPrevVal = repPrev->devicePose.value.get();
+                    if (!headPrevVal || !headPrevVal->models ||
+                        headPrevVal->models->GetBuffer() != output.sharedPoseModelsBuffer ||
+                        headPrevVal->firstModel >= 0x80000000u) {
+                        stillUniform = false;
                         break;
                     }
-                    hasValidHistory = true;
-                } else if (history.AcceptedCount() != 0) {
-                    expectedPoseVal = nullptr;
+                    headHasHistory = true;
+                }
+                if (!checkedAnyPoseHead) {
+                    checkedAnyPoseHead = true;
+                    expectedPoseVal = headPoseVal;
+                    expectedPrevVal = headPrevVal;
+                    hasValidHistory = headHasHistory;
+                } else if (headPoseVal != expectedPoseVal ||
+                           (usesMotionHistory && (headHasHistory != hasValidHistory || headPrevVal != expectedPrevVal))) {
+                    stillUniform = false;
                     break;
                 }
-                stillUniform = true;
-                break;
             }
+            if (!checkedAnyPoseHead)
+                stillUniform = false;
             if (stillUniform && expectedPoseVal) {
                 const bool sameDrawStorage = draws.data() == output.sourceDrawsData;
                 if (!usesMotionHistory && worldOwner->HasUniformDevicePose() &&
@@ -181,6 +238,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 }
             }
             if (poseBuffersMatch) {
+                const bool sameDrawStorage = draws.data() == output.sourceDrawsData;
                 output.sourceDrawsData = draws.data();
                 output.activePoseOffsets = {};
                 output.hasExplicitPoseBoundsProducers = true;
@@ -196,67 +254,101 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                         output.activePoseBoundsProducers.push_back(ticket);
                     }
                 }
+                const bool unchangedPosesAndHistory =
+                    transformMatches && output.poseRevision == worldOwner->PoseRevision() &&
+                    (!usesMotionHistory || output.historyRevision == history.AcceptedRevision());
                 bool anyCandidateOrSeedChanged = false;
-                for (size_t i = 0; i < output.sources.size(); ++i) {
-                    const DrawCall &draw = draws[output.sourceDrawIndices[i]];
-                    auto &src = output.sources[i];
-                    src.dc = &draw;
-                    src.materialOwner = &draw.material;
-                    src.material = draw.material.get();
-                    src.parameters = &draw.parameterBlock;
-                    auto &cand = output.plan.candidates[i];
-                    if (draw.devicePose.value) {
-                        const uint32_t nextIdx = draw.devicePose.value->firstBounds + draw.devicePose.element;
-                        if (cand.boundsKind != 2u || cand.boundsIndex != nextIdx || cand.layers != draw.layerMask) {
-                            cand.boundsKind = 2u;
-                            cand.boundsIndex = nextIdx;
-                            cand.layers = draw.layerMask;
-                            anyCandidateOrSeedChanged = true;
+                if (unchangedPosesAndHistory) {
+                    if (!sameDrawStorage || !output.allSourcesSynchronized) {
+                        for (size_t i = 0; i < output.sources.size(); ++i) {
+                            const DrawCall &draw = draws[output.sourceDrawIndices[i]];
+                            auto &src = output.sources[i];
+                            src.dc = &draw;
+                            src.materialOwner = &draw.material;
+                            src.material = draw.material.get();
+                            src.parameters = &draw.parameterBlock;
                         }
-                        const auto *previous = history.Previous(draw.identity, draw.skinContinuity, draw.devicePose);
-                        output.seeds[i] = MakeSceneMeshInstanceSeedFromPrevious(draw, previous);
-                        anyCandidateOrSeedChanged = true;
-                    } else {
-                        const uint32_t nextKind = uint32_t(draw.worldBounds.IsValid());
-                        const bool boundsChanged = cand.boundsKind != nextKind || cand.layers != draw.layerMask ||
-                                                   glm::vec3(cand.minimum) != draw.worldBounds.min ||
-                                                   glm::vec3(cand.maximum) != draw.worldBounds.max;
-                        if (boundsChanged) {
-                            cand.minimum = glm::vec4(draw.worldBounds.min, 0.0f);
-                            cand.maximum = glm::vec4(draw.worldBounds.max, 0.0f);
-                            cand.boundsKind = nextKind;
-                            cand.boundsIndex = 0u;
-                            cand.layers = draw.layerMask;
-                            anyCandidateOrSeedChanged = true;
-                        }
-                        if (usesMotionHistory || boundsChanged || !transformMatches) {
-                            const auto &m = draw.worldMatrix;
-                            const auto &s = output.seeds[i];
-                            const bool matrixSame =
-                                !usesMotionHistory && !boundsChanged &&
-                                s.model[0].x == m[0][0] && s.model[0].y == m[1][0] && s.model[0].z == m[2][0] &&
-                                s.model[0].w == m[3][0] && s.model[1].x == m[0][1] && s.model[1].y == m[1][1] &&
-                                s.model[1].z == m[2][1] && s.model[1].w == m[3][1] && s.model[2].x == m[0][2] &&
-                                s.model[2].y == m[1][2] && s.model[2].z == m[2][2] && s.model[2].w == m[3][2];
-                            if (!matrixSame) {
-                                const auto *previous =
-                                    usesMotionHistory
-                                        ? history.Previous(draw.identity, draw.skinContinuity, draw.devicePose)
-                                        : nullptr;
-                                output.seeds[i] = MakeSceneMeshInstanceSeedFromPrevious(draw, previous);
+                    }
+                } else {
+                    const bool consecutiveHistory =
+                        usesMotionHistory && history.AcceptedCount() != 0 &&
+                        output.historyRevision != 0 && output.historyRevision + 1 == history.AcceptedRevision();
+                    for (size_t i = 0; i < output.sources.size(); ++i) {
+                        const DrawCall &draw = draws[output.sourceDrawIndices[i]];
+                        auto &src = output.sources[i];
+                        src.dc = &draw;
+                        src.materialOwner = &draw.material;
+                        src.material = draw.material.get();
+                        src.parameters = &draw.parameterBlock;
+                        auto &cand = output.plan.candidates[i];
+                        if (draw.devicePose.value) {
+                            const uint32_t nextIdx = draw.devicePose.value->firstBounds + draw.devicePose.element;
+                            if (cand.boundsKind != 2u || cand.boundsIndex != nextIdx || cand.layers != draw.layerMask) {
+                                cand.boundsKind = 2u;
+                                cand.boundsIndex = nextIdx;
+                                cand.layers = draw.layerMask;
                                 anyCandidateOrSeedChanged = true;
+                            }
+                            const auto *previous =
+                                usesMotionHistory
+                                    ? history.Previous(draw.identity, draw.skinContinuity, draw.devicePose)
+                                    : nullptr;
+                            const auto nextSeed = MakeSceneMeshInstanceSeedFromPrevious(draw, previous);
+                            if (std::memcmp(&nextSeed, &output.seeds[i], sizeof(SceneMeshInstanceSeed)) != 0) {
+                                output.seeds[i] = nextSeed;
+                                anyCandidateOrSeedChanged = true;
+                            }
+                        } else {
+                            const uint32_t nextKind = uint32_t(draw.worldBounds.IsValid());
+                            const bool boundsChanged = cand.boundsKind != nextKind || cand.layers != draw.layerMask ||
+                                                       glm::vec3(cand.minimum) != draw.worldBounds.min ||
+                                                       glm::vec3(cand.maximum) != draw.worldBounds.max;
+                            if (boundsChanged) {
+                                cand.minimum = glm::vec4(draw.worldBounds.min, 0.0f);
+                                cand.maximum = glm::vec4(draw.worldBounds.max, 0.0f);
+                                cand.boundsKind = nextKind;
+                                cand.boundsIndex = 0u;
+                                cand.layers = draw.layerMask;
+                                anyCandidateOrSeedChanged = true;
+                            }
+                            if (usesMotionHistory || boundsChanged || !transformMatches) {
+                                const auto &m = draw.worldMatrix;
+                                const auto &s = output.seeds[i];
+                                const bool modelSame =
+                                    !boundsChanged &&
+                                    s.model[0].x == m[0][0] && s.model[0].y == m[1][0] && s.model[0].z == m[2][0] &&
+                                    s.model[0].w == m[3][0] && s.model[1].x == m[0][1] && s.model[1].y == m[1][1] &&
+                                    s.model[1].z == m[2][1] && s.model[1].w == m[3][1] && s.model[2].x == m[0][2] &&
+                                    s.model[2].y == m[1][2] && s.model[2].z == m[2][2] && s.model[2].w == m[3][2];
+                                const uint32_t expectedFlags =
+                                    (usesMotionHistory ? kGPUInstanceAuxFlagValidHistory : 0u) |
+                                    (draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows);
+                                const bool stationaryReusable =
+                                    modelSame && (!usesMotionHistory ||
+                                                  (consecutiveHistory && s.previous == s.model &&
+                                                   s.object.z == expectedFlags && s.object.w == draw.layerMask &&
+                                                   s.pose.w == draw.surfaceId));
+                                if (!stationaryReusable) {
+                                    const auto *previous =
+                                        usesMotionHistory
+                                            ? history.Previous(draw.identity, draw.skinContinuity, draw.devicePose)
+                                            : nullptr;
+                                    const auto nextSeed = MakeSceneMeshInstanceSeedFromPrevious(draw, previous);
+                                    if (std::memcmp(&nextSeed, &s, sizeof(SceneMeshInstanceSeed)) != 0) {
+                                        output.seeds[i] = nextSeed;
+                                        anyCandidateOrSeedChanged = true;
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 output.allSourcesSynchronized = true;
                 output.transformRevision = worldOwner->TransformRevision();
-                if (anyCandidateOrSeedChanged || output.poseRevision != worldOwner->PoseRevision() ||
-                    (usesMotionHistory && output.historyRevision != history.AcceptedRevision())) {
-                    output.poseRevision = worldOwner->PoseRevision();
-                    output.historyRevision = history.AcceptedRevision();
+                output.poseRevision = worldOwner->PoseRevision();
+                output.historyRevision = history.AcceptedRevision();
+                if (anyCandidateOrSeedChanged)
                     ++output.inputRevision;
-                }
                 refreshedPoseOnly = true;
             }
         }
@@ -287,7 +379,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
 
         for (size_t drawIndex = 0; drawIndex < draws.size(); ++drawIndex) {
             const auto &draw = draws[drawIndex];
-            if (!draw.material || !draw.indexCount || draw.skinBoneMatrices ||
+            if (!draw.material || !draw.indexCount || draw.skinBoneMatrices || draw.isLineGeometry ||
                 !IsSceneMeshVisibilityMaterial(*draw.material)) {
                 continue;
             }
@@ -355,8 +447,15 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         const auto batchKeyLess = [](const PendingVisibilityDraw &lhs, const PendingVisibilityDraw &rhs) noexcept {
             const auto &a = lhs.key;
             const auto &b = rhs.key;
-            if (a.material != b.material)
+            if (a.material != b.material) {
+                const auto &ra = a.material->GetRenderState();
+                const auto &rb = b.material->GetRenderState();
+                if (ra.alphaClipEnabled != rb.alphaClipEnabled)
+                    return !ra.alphaClipEnabled;
+                if (ra.renderQueue != rb.renderQueue)
+                    return ra.renderQueue < rb.renderQueue;
                 return std::less<const InxMaterial *>{}(a.material, b.material);
+            }
             if (a.parameters != b.parameters)
                 return std::less<const RendererParameterBlock *>{}(a.parameters, b.parameters);
             if (a.vertices != b.vertices)
@@ -409,14 +508,13 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 sharedPrevPoseVal = prevVal;
                 sharedContinuity = draw.devicePose.continuity;
                 sharedHasHistory = prevPose != nullptr;
-            } else if (poseVal != sharedPoseVal || prevVal != sharedPrevPoseVal ||
-                       draw.devicePose.continuity != sharedContinuity || (prevPose != nullptr) != sharedHasHistory) {
+            } else if (poseVal != sharedPoseVal ||
+                       (usesMotionHistory && ((prevPose != nullptr) != sharedHasHistory || prevVal != sharedPrevPoseVal)) ||
+                       draw.devicePose.continuity != sharedContinuity) {
                 canUseUniformPoseOffsets = false;
                 break;
             }
         }
-        if (canUseUniformPoseOffsets && sharedHasHistory && history.AcceptedCount() < pending.size())
-            canUseUniformPoseOffsets = false;
 
         for (const auto &item : pending) {
             const auto &draw = *item.source.dc;
@@ -499,6 +597,32 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.renderMetaRevision = renderMetaRevision;
         output.materialRoutingRevision = materialRoutingRevision;
         ++output.inputRevision;
+        ++output.topologyRevision;
+    }
+    const uint64_t materialPublicationGen = m_materialPipelineManager.GetPublicationGeneration();
+    if (output.stationaryMotionInputRevision != output.inputRevision ||
+        output.stationaryMotionPublicationGeneration != materialPublicationGen) {
+        for (auto &head : output.heads) {
+            const auto &entry = output.sources[head.firstInstance];
+            const InxMaterial *mat = entry.material;
+            // Only standard, stationary instances with usable history need
+            // the more expensive material publication and descriptor checks.
+            bool stationary = mat != nullptr && mat->GetVertShaderName() == kStandardVertexShaderId;
+            const uint32_t count = output.plan.batches[head.batch].instanceCount;
+            for (uint32_t k = 0; stationary && k < count; ++k) {
+                const auto &s = output.seeds[head.firstInstance + k];
+                constexpr uint32_t kMask = kGPUInstanceAuxFlagValidHistory | kGPUInstanceAuxFlagDevicePose;
+                stationary = (s.object.z & kMask) == kGPUInstanceAuxFlagValidHistory && s.previous == s.model;
+            }
+            if (stationary) {
+                const auto *committed = entry.materialOwner ? ResolveMeshMaterial(*entry.materialOwner) : nullptr;
+                const auto *artifact = committed ? committed->shaderArtifact.get() : nullptr;
+                stationary = SceneDrawMatchesMaterial(GraphMaterialFilter::DeferredCompatible, artifact);
+            }
+            head.stationaryCameraMotion = stationary;
+        }
+        output.stationaryMotionInputRevision = output.inputRevision;
+        output.stationaryMotionPublicationGeneration = materialPublicationGen;
     }
     auto &device = GetDeviceContext().GetRhiDevice();
     if (!output.plan.FitsDevice(device.GetCapabilities()))
@@ -513,13 +637,13 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
     if (!frame) {
         if (!m_meshVisibilityProgram->TryPublish())
             return false;
-        frame = std::make_unique<SceneMeshVisibilityFrame>(m_meshVisibilityProgram);
+        frame = std::make_unique<SceneMeshVisibilityFrame>(m_meshVisibilityProgram, output.capacity);
     }
     Frustum frustum;
     frustum.ExtractFromMatrix(camera.viewProjection);
     frame->Prepare(output.plan.candidates, output.plan.batches, frustum, camera.cullingMask,
                    frustumCulling ? (1u << Frustum::Count) - 1u : 0u, output.plan.batchBounds, output.seeds,
-                   output.inputRevision, output.activePoseOffsets);
+                   output.inputRevision, output.activePoseOffsets, output.topologyRevision);
     output.active = frame.get();
     return true;
 }
@@ -644,8 +768,9 @@ bool SceneRenderGraph::PrepareMeshVisibility()
         const auto buffer = static_cast<visibility::Buffer>(slot);
         const auto handle = meshes.active->GetBuffer(buffer);
         if (meshes.bindings[slot] != handle) {
-            const auto writer = visibility::IsHostInput(buffer) ? rhi::QueueRole::Count : rhi::QueueRole::Graphics;
-            bindings.push_back({meshes.imports[slot], handle, writer, true});
+            // DeclareMeshVisibility imports both host-written inputs and graph-local
+            // scratch buffers with initial queue ownership QueueRole::Count.
+            bindings.push_back({meshes.imports[slot], handle, rhi::QueueRole::Count, true});
         }
     }
     for (size_t index = 0; index < poseInputs.size(); ++index) {

@@ -148,8 +148,27 @@ struct Parameters { float4 signal; };
             Require(std::chrono::steady_clock::now() < visibilityDeadline, "Visibility pipelines did not publish");
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        std::array<SceneMeshVisibilityFrame, 2> meshViews{SceneMeshVisibilityFrame(visibility),
-                                                          SceneMeshVisibilityFrame(visibility)};
+        auto capacity = std::make_shared<SceneMeshVisibilityCapacity>();
+        std::array<SceneMeshVisibilityFrame, 2> meshViews{SceneMeshVisibilityFrame(visibility, capacity),
+                                                          SceneMeshVisibilityFrame(visibility, capacity)};
+        // Different populations at first use must not invalidate the compiled
+        // graph on every frame-slot rotation, even with unchanged publications.
+        auto prepareSlot = [&](uint32_t slot, uint32_t population) {
+            Frustum frustum;
+            frustum.ExtractFromMatrix(glm::mat4(1));
+            std::vector<SceneVisibilityCandidate> candidates(population);
+            for (uint32_t i = 0; i < population; ++i)
+                candidates[i] = {{0, 0, .25f, 0}, {1, 1, .75f, 0}, i, 1, 1};
+            meshViews[slot].Prepare(candidates, {{population, 3, 0, 0}}, frustum, 1, 0, {nullptr},
+                                    std::vector<SceneMeshInstanceSeed>(population), population, {}, population);
+            return meshViews[slot].GetBufferSize(visibility::Candidates);
+        };
+        const auto small = prepareSlot(0, 3);
+        const auto large = prepareSlot(1, 257);
+        Require(small < large && prepareSlot(0, 3) == large && prepareSlot(1, 257) == large,
+                "Visibility slot sizes must converge without repeated growth");
+        Require(meshViews[0].GetBuffer(visibility::Candidates) != meshViews[1].GetBuffer(visibility::Candidates),
+                "Visibility slots must retain independent GPU buffers");
         const std::array<uint32_t, 3> indices{0, 1, 2};
         const std::vector<SceneMeshInstanceSeed> seeds(indices.size());
         const auto indexStream = device.CreateBuffer(

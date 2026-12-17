@@ -16,6 +16,31 @@ FONTS = Path(__file__).resolve().parents[2] / "external/imgui_for_infernux/misc/
 SAMPLE = "WWWWWWiiiiii"
 
 
+def test_script_glyphs_follow_published_changes_and_reuse_library(tmp_path, monkeypatch):
+    from infernux.engine import script_glyphs
+
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    path = assets / "hud.py"
+    path.write_text("def hud(): return ('门', {'灯', '伞'})", encoding="utf-8")
+    glyphs = script_glyphs.ProjectScriptGlyphs(tmp_path)
+    glyphs.prepare((assets,))
+    assert set("门灯伞") <= set(glyphs.characters)
+    scan = script_glyphs.ProjectScriptGlyphs(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(script_glyphs, "_file_chars", lambda _: pytest.fail("recompiled unchanged script"))
+        scan.prepare((assets,))
+        assert scan.characters == glyphs.characters
+
+    path.write_text("title = '桥'", encoding="utf-8")
+    scan.changed(path, "modified")
+    assert "桥" in scan.characters and "门" not in scan.characters
+    path.unlink()
+    scan.changed(path, "deleted")
+    assert scan.characters == ""
+    scan.flush()
+
+
 @pytest.mark.parametrize("force_store", [True, False], ids=["stored", "compressed"])
 def test_player_font_reference_materializes_only_guid_payload_once(tmp_path, monkeypatch, force_store):
     from infernux.core.vfs import VfsRegistry, write_streaming_inxpack

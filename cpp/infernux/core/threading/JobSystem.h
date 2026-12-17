@@ -252,6 +252,7 @@ class JobSystem
 
     INFERNUX_FOUNDATION_API JobHandle Schedule(TaskGroup &group, JobFn job);
     INFERNUX_FOUNDATION_API JobHandle Schedule(TaskGroup &group, JobFn job, JobPriority priority);
+    INFERNUX_FOUNDATION_API void ScheduleDetached(TaskGroup &group, JobFn job);
 
     INFERNUX_FOUNDATION_API JobHandle ScheduleBatch(uint32_t count, std::function<JobFn(uint32_t index)> factory,
                                                     JobDomain domain = JobDomain::Default,
@@ -260,6 +261,8 @@ class JobSystem
                                                     std::function<JobFn(uint32_t index)> factory);
     INFERNUX_FOUNDATION_API JobHandle ScheduleBatch(TaskGroup &group, uint32_t count,
                                                     std::function<JobFn(uint32_t index)> factory, JobPriority priority);
+    INFERNUX_FOUNDATION_API void ScheduleBatchDetached(TaskGroup &group, uint32_t count,
+                                                       std::function<JobFn(uint32_t index)> factory);
 
     INFERNUX_FOUNDATION_API void ParallelFor(uint32_t count, std::function<void(uint32_t index)> body,
                                              JobDomain domain = JobDomain::Default,
@@ -399,9 +402,11 @@ class JobSystem
                                     JobPriority priority, std::shared_ptr<JobHandle::State> groupState,
                                     std::mutex *groupMutex);
 
-    bool DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed);
+    bool DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed,
+                     const JobHandle::State *onlyState = nullptr);
     bool TryPopFromShard(WorkerShard &shard, bool worker, const std::function<bool(const Task &)> &allowed,
-                         bool &hasDomainBlocked, ProfilerState *&blockedProfiler, Task &outTask);
+                         const JobHandle::State *onlyState, bool &hasDomainBlocked, ProfilerState *&blockedProfiler,
+                         Task &outTask);
     bool CanRunDomain(JobDomain domain) const noexcept;
     bool TryAcquirePermit(JobDomain domain) noexcept;
     void AcquirePermitBlocking(JobDomain domain);

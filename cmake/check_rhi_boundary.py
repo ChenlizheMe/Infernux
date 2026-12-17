@@ -1,6 +1,8 @@
-"""Keep Vulkan out of shared renderer code and track native runtime debt.
+"""Keep Vulkan out of the engine core and shared renderer code, and track
+native runtime debt.
 
-No Vulkan references are allowed outside ``vk/``. The high-level native
+No Vulkan references are allowed outside ``vk/``; that includes the engine
+lifecycle translation units in ``cpp/infernux/`` itself. The high-level native
 ``vk/runtime/`` implementation must stay within its checked-in per-file
 limits. The low-level Vulkan backend implements the native API and is
 outside this check.
@@ -49,10 +51,28 @@ def _vulkan_references(path: Path) -> dict[str, int]:
 
 def audit(root: Path) -> tuple[list[str], dict[str, dict[str, int]]]:
     renderer = root / "cpp" / "infernux" / "function" / "renderer"
+    engine_core = root / "cpp" / "infernux"
     budget_path = root / "cmake" / _RUNTIME_BUDGET
     budget = json.loads(budget_path.read_text(encoding="utf-8")) if budget_path.exists() else {}
     errors: list[str] = []
     debt = {}
+
+    # The engine lifecycle and platform layer own the backend-neutral boundary.
+    # A new Vulkan include here would make the Web Player depend on a desktop
+    # backend again.
+    for path in sorted(engine_core.glob("*")):
+        if path.suffix not in _SOURCES:
+            continue
+        counts = _vulkan_references(path)
+        for kind, count in counts.items():
+            if count:
+                errors.append(f"{path.relative_to(root).as_posix()}: Vulkan {kind} {count} exceeds limit 0")
+    for path in _sources(root / "cpp" / "infernux" / "platform"):
+        counts = _vulkan_references(path)
+        for kind, count in counts.items():
+            if count:
+                errors.append(f"{path.relative_to(root).as_posix()}: Vulkan {kind} {count} exceeds limit 0")
+
     for path in _sources(renderer):
         relative = path.relative_to(renderer).as_posix()
         runtime = relative.startswith("vk/runtime/")
@@ -79,7 +99,7 @@ def main(root: Path) -> int:
         print("\n".join(errors), file=sys.stderr)
         return 1
     refs = sum(sum(counts.values()) for counts in debt.values())
-    print(f"RHI boundary check passed. Shared renderer has zero Vulkan references. "
+    print(f"RHI boundary check passed. Engine core, platform layer and shared renderer have zero Vulkan references. "
           f"vk/runtime has {refs} tracked references in {len(debt)} files.")
     return 0
 

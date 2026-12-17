@@ -20,20 +20,76 @@ TransformECSStore &SkeletonPhysicsPoseRead::Prepare(const std::vector<Transform 
     return store;
 }
 
+bool SkeletonInstance::HasSubtreeRigidbody() const
+{
+    const auto *root = GetGameObject();
+    const auto *scene = root ? root->GetScene() : nullptr;
+    if (!scene)
+        return false;
+    if (const auto *world = scene->GetRuntimeWorld();
+        world && PhysicsECSStore::Instance().GetAliveRigidbodyCount(*world) == 0)
+        return false;
+    const uint64_t structureVer = scene->GetStructureVersion();
+    const uint64_t componentVer = scene->GetComponentLifetimeVersion();
+    if (m_physicsCheckWorldId == scene->GetWorldId() && m_physicsCheckStructureVersion == structureVer &&
+        m_physicsCheckComponentVersion == componentVer) {
+        return m_cachedHasSubtreeRigidbody;
+    }
+    bool subtreeHasBody = false;
+    const auto visit = [&](auto &&self, const GameObject *object) -> void {
+        if (subtreeHasBody || !object)
+            return;
+        if (object->GetAllComponents().size() > 1 && object->GetComponent<Rigidbody>() != nullptr) {
+            subtreeHasBody = true;
+            return;
+        }
+        for (const auto &child : object->GetChildren()) {
+            if (child)
+                self(self, child.get());
+        }
+    };
+    visit(visit, root);
+    bool ancestorHasBody = false;
+    for (const auto *parent = root ? root->GetParent() : nullptr; parent; parent = parent->GetParent()) {
+        if (parent->GetAllComponents().size() > 1 && parent->GetComponent<Rigidbody>() != nullptr) {
+            ancestorHasBody = true;
+            break;
+        }
+    }
+    m_physicsCheckWorldId = scene->GetWorldId();
+    m_physicsCheckStructureVersion = structureVer;
+    m_physicsCheckComponentVersion = componentVer;
+    m_cachedHasSubtreeRigidbody = subtreeHasBody;
+    m_cachedHasAncestorRigidbody = ancestorHasBody;
+    return subtreeHasBody;
+}
+
+bool SkeletonInstance::HasPhysicsPoseDependency() const
+{
+    if (HasSubtreeRigidbody())
+        return true;
+    return m_cachedHasAncestorRigidbody;
+}
+
 std::vector<Transform *> SkeletonInstance::GetPhysicsControlledTransforms() const
 {
     auto *root = GetGameObject();
     std::vector<Transform *> transforms;
-    if (!m_model || !root || !root->GetScene() || !root->GetScene()->IsPlaying())
+    auto *scene = root ? root->GetScene() : nullptr;
+    if (!m_model || !scene || !scene->IsPlaying() || !root->IsActiveInHierarchy())
+        return transforms;
+    if (!HasSubtreeRigidbody())
         return transforms;
     const auto visit = [&](auto &&self, GameObject *object) -> void {
-        if (!object->IsActiveInHierarchy())
-            return;
-        if (auto *body = object->GetComponent<Rigidbody>();
-            body && body->IsEnabled() && !body->IsKinematic() && body->GetParticipatingBodyId() != 0xFFFFFFFF)
-            transforms.push_back(object->GetTransform());
-        for (const auto &child : object->GetChildren())
-            self(self, child.get());
+        if (object->GetAllComponents().size() > 1) {
+            if (auto *body = object->GetComponent<Rigidbody>();
+                body && body->IsEnabled() && !body->IsKinematic() && body->GetParticipatingBodyId() != 0xFFFFFFFF)
+                transforms.push_back(object->GetTransform());
+        }
+        for (const auto &child : object->GetChildren()) {
+            if (child && child->IsActive())
+                self(self, child.get());
+        }
     };
     visit(visit, root);
     return transforms;
@@ -58,12 +114,20 @@ void SkeletonInstance::CaptureAnimationPose()
 
 void SkeletonInstance::ApplySampledPose(const EvaluatedSkinPose &pose)
 {
+    ApplySampledLocalPoses(pose.localPoses);
+}
+
+void SkeletonInstance::ApplySampledLocalPoses(const std::vector<SkinnedNodePose> &localPoses)
+{
     EnsureBindings();
-    if (pose.localPoses.size() != m_nodes.size())
+    if (localPoses.size() != m_nodes.size())
         throw std::invalid_argument("Sampled pose must contain this skeleton's complete node layout");
-    m_animationPose = pose.localPoses;
-    for (auto &local : m_animationPose)
-        local.translation *= m_model->scaleFactor;
+    m_animationPose = localPoses;
+    const float scale = m_model->scaleFactor;
+    if (scale != 1.0f) {
+        for (auto &local : m_animationPose)
+            local.translation *= scale;
+    }
     ApplyAnimationPose();
 }
 
@@ -76,8 +140,40 @@ void SkeletonInstance::ApplyAnimationPose()
     const auto controlledTransforms = GetPhysicsControlledTransforms();
     SkeletonPhysicsPoseRead reading(controlledTransforms, SkeletonPhysicsPoseRead::Space::World);
     if (controlledTransforms.empty()) {
-        for (size_t index = 0; index < m_nodes.size(); ++index) {
-            auto *bone = ResolveBoundBone(index);
+        const size_t boneCount = m_nodes.size();
+        if (boneCount == 0)
+            return;
+        static thread_local std::vector<Transform *> bonesScratch;
+        static thread_local std::vector<glm::vec3> posScratch;
+        static thread_local std::vector<glm::quat> rotScratch;
+        static thread_local std::vector<glm::vec3> scaleScratch;
+        bonesScratch.resize(boneCount);
+        posScratch.resize(boneCount);
+        rotScratch.resize(boneCount);
+        scaleScratch.resize(boneCount);
+        TransformECSStore *sharedStore = nullptr;
+        bool singleStore = true;
+        for (size_t index = 0; index < boneCount; ++index) {
+            Transform *bone = ResolveBoundBone(index);
+            bonesScratch[index] = bone;
+            const auto &local = m_animationPose[index];
+            posScratch[index] = local.translation;
+            rotScratch[index] = local.rotation;
+            scaleScratch[index] = local.scale;
+            if (bone) {
+                if (!sharedStore)
+                    sharedStore = &bone->Store();
+                else if (&bone->Store() != sharedStore)
+                    singleStore = false;
+            }
+        }
+        if (singleStore && sharedStore) {
+            sharedStore->ApplySkeletonLocalPoses(bonesScratch.data(), posScratch.data(), rotScratch.data(),
+                                                 scaleScratch.data(), boneCount);
+            return;
+        }
+        for (size_t index = 0; index < boneCount; ++index) {
+            auto *bone = bonesScratch[index];
             const auto &local = m_animationPose[index];
             bone->SetLocalPosition(local.translation);
             bone->SetLocalRotation(local.rotation);

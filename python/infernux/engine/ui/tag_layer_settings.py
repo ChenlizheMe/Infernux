@@ -140,7 +140,7 @@ class TagLayerSettingsPanel(EditorPanel):
 
             ctx.separator()
             ctx.label(t("tags.add_tag"))
-            ctx.same_line(_metric(ctx, 70.0))
+            ctx.same_line()
             ctx.set_next_item_width(
                 ctx.get_content_region_avail_width() - _metric(ctx, 60.0)
             )
@@ -402,26 +402,6 @@ class PhysicsLayerMatrixPanel(EditorPanel):
             view_id=self.window_id,
         )
 
-    @staticmethod
-    def _draw_vertical_text(ctx: InxGUIContext, child_id: str, text: str, width: float, height: float):
-        child_visible = ctx.begin_child(child_id, width, height, False)
-        if child_visible:
-            min_x = ctx.get_window_pos_x()
-            min_y = ctx.get_window_pos_y()
-            ctx.draw_text_aligned(
-                min_x,
-                min_y,
-                min_x + width,
-                min_y + height,
-                text,
-                *Theme.TEXT_DIM,
-                0.5,
-                0.5,
-                0.0,
-                True,
-            )
-        ctx.end_child()
-
     def on_render_content(self, ctx: InxGUIContext):
         mgr = self._get_mgr()
         if mgr is None:
@@ -453,49 +433,30 @@ class PhysicsLayerMatrixPanel(EditorPanel):
             ctx.label(t("physics.no_layers"))
             return
 
-        name_col_w = _metric(ctx, 180.0)
-        cell_w = _metric(ctx, 32.0)
-        header_h = _metric(ctx, 24.0)
+        # Scroll both axes inside the page when a project names all 32 layers.
+        scroll_xy = (1 << 24) | (1 << 25)
+        fixed_columns = 1 << 13
+        if not ctx.begin_table("##physics_matrix_scroll", len(visible_layers) + 1,
+                               scroll_xy | fixed_columns, 0):
+            return
+        try:
+            ctx.table_setup_column("##layer_name", 1 << 4, _metric(ctx, 180.0), 0)
+            for layer, _ in visible_layers:
+                ctx.table_setup_column(f"{layer:02d}", 1 << 4, _metric(ctx, 32.0), layer + 1)
+            ctx.table_headers_row()
 
-        if ctx.begin_child("##physics_matrix_scroll", 0, 0, False, padding=True):
-            ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DIM)
-            ctx.begin_child("##physics_matrix_spacer", name_col_w, header_h, False)
-            ctx.end_child()
-            for col_idx, (layer_idx, _) in enumerate(visible_layers):
-                ctx.same_line(name_col_w + col_idx * cell_w)
-                self._draw_vertical_text(
-                    ctx,
-                    f"##physics_header_{layer_idx}",
-                    f"{layer_idx:02d}",
-                    cell_w,
-                    header_h,
-                )
-            ctx.pop_style_color(1)
-            ctx.separator()
-
-            for row_idx, (layer_a, name_a) in enumerate(visible_layers):
-                ctx.push_id_str(f"physics_matrix_row_{layer_a}")
-                ctx.begin_child(
-                    f"##physics_matrix_label_{layer_a}",
-                    name_col_w,
-                    _metric(ctx, 24.0),
-                    False,
-                )
+            for row, (layer_a, name_a) in enumerate(visible_layers):
+                ctx.table_next_row()
+                ctx.table_set_column_index(0)
                 ctx.label(f"{layer_a:2d} {name_a}")
                 if capture_semantics:
                     ctx.record_semantic_item(
-                        "status",
-                        f"Layer {layer_a}",
-                        False,
-                        f"physics_layer_matrix.layer.{layer_a}.name",
-                        string_value=name_a,
+                        "status", f"Layer {layer_a}", False,
+                        f"physics_layer_matrix.layer.{layer_a}.name", string_value=name_a,
                     )
-                ctx.end_child()
-
-                for col_idx in range(len(visible_layers)):
-                    layer_b, _ = visible_layers[col_idx]
-                    ctx.same_line(name_col_w + col_idx * cell_w)
-                    if col_idx < row_idx:
+                for col, (layer_b, name_b) in enumerate(visible_layers):
+                    ctx.table_set_column_index(col + 1)
+                    if col < row:
                         ctx.label(Theme.ICON_DOT)
                         continue
                     current = mgr.get_layers_collide(layer_a, layer_b)
@@ -504,16 +465,13 @@ class PhysicsLayerMatrixPanel(EditorPanel):
                         self._commit_collision_pair(layer_a, layer_b, new_value)
                         new_value = mgr.get_layers_collide(layer_a, layer_b)
                     if capture_semantics:
-                        low, high = sorted((layer_a, layer_b))
                         ctx.record_semantic_item(
-                            "checkbox",
-                            f"{name_a} / {visible_layers[col_idx][1]}",
-                            True,
-                            f"physics_layer_matrix.collision.{low}.{high}",
+                            "checkbox", f"{name_a} / {name_b}", True,
+                            f"physics_layer_matrix.collision.{layer_a}.{layer_b}",
                             bool_value=new_value,
                         )
-                ctx.pop_id()
-        ctx.end_child()
+        finally:
+            ctx.end_table()
 
     def _render_settings_section(self, ctx: InxGUIContext):
         render_section_kicker(ctx, t("physics.simulation"))

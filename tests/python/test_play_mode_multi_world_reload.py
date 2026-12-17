@@ -83,3 +83,27 @@ def test_reload_prepares_and_commits_each_world(monkeypatch):
     assert result.success
     committed = [event[1] for event in events if event[0] == 'commit']
     assert committed == [11, 21, 31], committed
+
+
+def test_repeated_world_import_does_not_probe_the_source(monkeypatch):
+    from types import ModuleType
+    from infernux.engine.runtime_worlds import ProjectModules
+
+    world = ProjectModules(-812, {})
+    try:
+        loaded = ModuleType("fixtures.words")
+        loaded.label = "before"
+        world.modules[loaded.__name__] = loaded
+
+        def unexpected_probe(name):
+            raise AssertionError(f"already published module was re-resolved: {name}")
+
+        monkeypatch.setattr(world, "_path", unexpected_probe)
+        namespace = {"__package__": world.prefix + ".fixtures"}
+        assert world._import("words", namespace, fromlist=("label",), level=1) is loaded
+        updated = ModuleType("fixtures.words")
+        updated.label = "after"
+        world.modules[updated.__name__] = updated
+        assert world._import("fixtures.words", fromlist=("label",)) is updated
+    finally:
+        world.close()

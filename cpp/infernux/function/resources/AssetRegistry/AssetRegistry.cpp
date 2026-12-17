@@ -775,9 +775,10 @@ void AssetRegistry::WaitAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket
 {
     do {
         bool progressed = false;
-        if (!SubmitAssetLoad(ticket, true, progressed))
-            JobSystem::Get().WaitPassive(m_activeLoad->m_job);
-        else if (ticket->m_job.IsValid())
+        if (!SubmitAssetLoad(ticket, true, progressed)) {
+            const auto &active = m_activeLoad ? m_activeLoad : m_activeCpuLoads.front().ticket;
+            JobSystem::Get().WaitPassive(active->m_job);
+        } else if (ticket->m_job.IsValid())
             JobSystem::Get().WaitPassive(ticket->m_job);
         ObserveAssetLoad();
     } while (!ticket->IsComplete());
@@ -800,6 +801,21 @@ void AssetRegistry::RejectSupersededLoad(AssetLoadTicket &ticket)
 
 void AssetRegistry::ObserveAssetLoad()
 {
+    for (auto active = m_activeCpuLoads.begin(); active != m_activeCpuLoads.end();) {
+        if (!active->ticket->m_job.IsComplete()) {
+            ++active;
+            continue;
+        }
+        auto completed = std::move(*active);
+        active = m_activeCpuLoads.erase(active);
+        if (m_frameWork) {
+            m_frameWork->ObserveResource(FrameWorkResource::Cpu, completed.ticket->m_executionNanoseconds,
+                                         completed.frame, completed.grant);
+            if (completed.grant && !completed.ticket->m_failure)
+                m_cpuPreparationNanoseconds[completed.ticket->m_resourceType] = completed.ticket->m_executionNanoseconds;
+        }
+        FinishPreparedAssetLoad(completed.ticket);
+    }
     if (!m_activeLoad || !m_activeLoad->m_job.IsComplete())
         return;
     if (m_frameWork) {
@@ -817,6 +833,19 @@ void AssetRegistry::ObserveAssetLoad()
     auto completed = std::exchange(m_activeLoad, {});
     m_loadFrame = m_loadGrant = 0;
     m_acceptedRead = {};
+    FinishPreparedAssetLoad(completed);
+}
+
+bool AssetRegistry::HasCpuPreparationSlot() const
+{
+    const auto &jobs = JobSystem::Get();
+    const auto workers = (std::max)(jobs.GetWorkerCount(), 1u);
+    const auto limit = jobs.GetDomainConcurrency(JobDomain::Asset);
+    return m_activeCpuLoads.size() < (limit ? (std::min)(workers, limit) : workers);
+}
+
+void AssetRegistry::FinishPreparedAssetLoad(const std::shared_ptr<AssetLoadTicket> &completed)
+{
     if (!completed->m_failure && !IsAssetLoadContentCurrent(completed)) {
         RejectSupersededLoad(*completed);
         return;
@@ -887,7 +916,8 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
         m_assetDb->CompleteRuntimeArtifactPublication();
     }
     if (!IsAssetLoadContentCurrent(ticket)) {
-        if (ticket && ticket->m_registry == this && !ticket->m_committed && ticket != m_activeLoad)
+        if (ticket && ticket->m_registry == this && !ticket->m_committed &&
+            (!ticket->m_job.IsValid() || ticket->m_job.IsComplete()))
             RejectSupersededLoad(*ticket);
         throw AssetLoadSuperseded("Asset load ticket is stale before acceptance");
     }
@@ -916,15 +946,18 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
             return true;
         }
         ObserveAssetLoad();
-        if (m_activeLoad)
+        const bool cpuPreparation = ticket->m_loader->IsWorkerCpuPreparation();
+        if (cpuPreparation ? !HasCpuPreparationSlot() : bool(m_activeLoad))
             return false;
         const bool managed = !synchronous && m_frameWork;
+        const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
         const auto read = ticket->m_workerPlan.read;
-        const auto range = managed ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(FrameWorkResource::Io),
-                                                    m_readRates[static_cast<size_t>(read.kind)],
-                                                    m_loadControlNanoseconds[ticket->m_resourceType])
-                                   : detail::FileIoWindow{read.bytes, 0};
-        if (managed && !m_frameWork->CanAdmitResource(FrameWorkResource::Io, range.prediction, true))
+        const auto range = cpuPreparation ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
+                           : managed ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(resource),
+                                                       m_readRates[static_cast<size_t>(read.kind)],
+                                                       m_loadControlNanoseconds[ticket->m_resourceType])
+                                     : detail::FileIoWindow{read.bytes, 0};
+        if (managed && !m_frameWork->CanAdmitResource(resource, range.prediction, true))
             return false;
         auto claim = ticket->m_storageClaim;
         if (!claim && managed && ticket->m_workerPlan.advance) {
@@ -935,6 +968,8 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
             if (!claim)
                 return false;
         }
+        if (cpuPreparation)
+            m_activeCpuLoads.reserve(m_activeCpuLoads.size() + 1);
         ticket->m_job = JobSystem::Get().Schedule(
             [ticket, managed, bytes = range.bytes] {
                 const auto started = std::chrono::steady_clock::now();
@@ -976,14 +1011,25 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started)
                         .count());
             },
-            JobDomain::IO, JobPriority::Low, detail::IoJobAffinity);
+            cpuPreparation ? JobDomain::Asset : JobDomain::IO, JobPriority::Low,
+            cpuPreparation ? JobAffinity::WorkerOnly : detail::IoJobAffinity);
         ticket->m_storageClaim = std::move(claim);
-        m_activeLoad = ticket;
+        if (cpuPreparation)
+            m_activeCpuLoads.push_back({ticket});
+        else
+            m_activeLoad = ticket;
         progressed = true;
         if (managed) {
-            m_loadFrame = m_frameWork->Opportunity();
-            m_loadGrant = m_frameWork->RecordAcceptedResource(FrameWorkResource::Io, range.prediction);
-            m_acceptedRead = {range.bytes, read.kind};
+            const auto frame = m_frameWork->Opportunity();
+            const auto grant = m_frameWork->RecordAcceptedResource(resource, range.prediction);
+            if (cpuPreparation) {
+                m_activeCpuLoads.back().frame = frame;
+                m_activeCpuLoads.back().grant = grant;
+            } else {
+                m_loadFrame = frame;
+                m_loadGrant = grant;
+                m_acceptedRead = {range.bytes, read.kind};
+            }
         }
         return true;
     } catch (...) {
@@ -1000,6 +1046,7 @@ FrameWorkSource AssetRegistry::GetAssetLoadWorkSource(FrameWorkOwner &owner)
     m_frameWork = &owner;
     m_readRates.fill(0);
     m_loadControlNanoseconds.clear();
+    m_cpuPreparationNanoseconds.clear();
     m_cpuResidency = std::make_shared<FrameCpuResidencySource>(
         FrameCpuResidencySource{[this] { return GetTotalCpuBytes(); },
                                 [this](uint64_t target, bool reclaim) { return FitCpuStorage(target, reclaim); }});
@@ -1046,32 +1093,42 @@ FrameWorkSource AssetRegistry::GetAssetLoadWorkSource(FrameWorkOwner &owner)
                 continue;
             if (replacementReady && !m_frameWork->IsLate()) {
                 facts.host = {ticket->m_token, 0, true, false};
+                facts.ioReady = false;
                 continue;
             }
             if (ticket->m_job.IsValid() || ticket->m_repairPending)
                 continue;
             if (ticket->m_repairNeeded) {
-                if (m_assetDb->CanBeginMeshArtifactRepair() || !IsAssetLoadContentCurrent(ticket))
+                if (m_assetDb->CanBeginMeshArtifactRepair() || !IsAssetLoadContentCurrent(ticket)) {
                     facts.host = {ticket->m_token, 0, true, false};
+                    facts.ioReady = false;
+                }
                 continue;
             }
-            if (m_activeLoad)
+            const bool cpuPreparation = ticket->m_loader->IsWorkerCpuPreparation();
+            if (cpuPreparation ? !HasCpuPreparationSlot() : bool(m_activeLoad))
                 continue;
             const auto read = ticket->m_workerPlan.read;
-            const auto range = PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
-                                              m_loadControlNanoseconds[ticket->m_resourceType]);
-            if (!m_frameWork->CanAdmitResource(FrameWorkResource::Io, range.prediction, true))
+            const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
+            const auto range = cpuPreparation ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
+                                              : PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
+                                                                 m_loadControlNanoseconds[ticket->m_resourceType]);
+            if (!m_frameWork->CanAdmitResource(resource, range.prediction, true))
                 continue;
             const auto bytes = ticket->m_workerPlan.storageBytes;
             if (ticket->m_storageClaim || !bytes || m_frameWork->CanReserveCpuStorage(bytes) ||
                 bytes > m_frameWork->CpuStorageLimit() || !IsAssetLoadContentCurrent(ticket) ||
                 (!ticket->m_replaceMesh && m_loadedAssets.find(ticket->m_guid) != m_loadedAssets.end()))
+            {
                 facts.host = {ticket->m_token, 0, true, false};
+                facts.ioReady = !cpuPreparation;
+            }
         }
         facts.workerBusy |= m_activeLoad && !m_activeLoad->m_job.IsComplete();
         facts.pending |= bool(m_activeLoad);
-        facts.observe = !m_pendingLoads.empty() || bool(m_activeLoad);
-        facts.ioReady = facts.host.ready;
+        facts.workerBusy |= !m_activeCpuLoads.empty();
+        facts.pending |= !m_activeCpuLoads.empty();
+        facts.observe = !m_pendingLoads.empty() || bool(m_activeLoad) || !m_activeCpuLoads.empty();
         return facts;
     };
     source.advance = [this](bool, uint64_t token) {
@@ -1306,6 +1363,9 @@ void AssetRegistry::DrainPendingLoads() noexcept
         JobSystem::Get().WaitPassiveCompletion(m_activeLoad->m_job);
         ObserveAssetLoad();
     }
+    for (const auto &active : m_activeCpuLoads)
+        JobSystem::Get().WaitPassiveCompletion(active.ticket->m_job);
+    ObserveAssetLoad();
     for (const auto &task : m_textureReads) {
         task->Cancel();
         task->Wait();
@@ -1518,8 +1578,10 @@ std::optional<MeshArtifactReference> AssetRegistry::CaptureMeshArtifact(const st
     auto path = m_assetDb->GetRuntimeArtifactPath(guid, ResourceType::Mesh);
     if (path.empty())
         return std::nullopt;
+    const auto local = mesh->GetModelSourceGeometry();
     return MeshArtifactReference{std::move(path), metadata->GetDataAs<std::string>("content_hash"),
-                                 *mesh->m_primaryArtifactRevision};
+                                 *mesh->m_primaryArtifactRevision, mesh->GetVertexCount(),
+                                 local ? local->vertexCount : 0u};
 }
 
 void AssetRegistry::MarkMeshGpuViewResident(const std::string &guid, uint64_t runtimeVersion, MeshGeometryView view)

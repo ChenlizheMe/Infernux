@@ -89,6 +89,8 @@ def test_builtin_forward_anti_aliasing_replaces_the_temporal_effect():
     assert description.msaa_samples == 1 and description.temporal_jitter is True
     resolve, = (p for p in description.passes if p.name.endswith("TAA_Resolve"))
     assert dict(resolve.write_colors)[0].endswith("_taa_history/write")
+    order = [p.name.rsplit("/", 1)[-1] for p in description.passes]
+    assert order.index("SkyboxPass") < order.index("TAA_Resolve") < order.index("TAA_Commit") < order.index("TransparentPass")
     assert int(stack.pipeline.msaa_samples) == 4
 
 

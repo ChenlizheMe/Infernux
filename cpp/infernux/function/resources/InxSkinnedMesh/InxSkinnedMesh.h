@@ -182,6 +182,20 @@ class Skeleton
     [[nodiscard]] bool IsAnimationCompatible(const Skeleton &source, const SkinnedRuntimeAnimation &animation,
                                              std::string *reason = nullptr) const;
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
+    [[nodiscard]] const std::vector<SkinnedNodePose> &GetBindLocalPoses() const;
+    void InvalidateBindPoses() const noexcept
+    {
+        m_bindPoseNodesData = nullptr;
+        m_bindPoseNodesCount = 0;
+        m_bindLocalPoses.clear();
+    }
+
+  private:
+    mutable const SkinnedRuntimeNode *m_bindPoseNodesData = nullptr;
+    mutable size_t m_bindPoseNodesCount = 0;
+    mutable glm::mat4 m_firstBindLocal{1.0f};
+    mutable glm::mat4 m_lastBindLocal{1.0f};
+    mutable std::vector<SkinnedNodePose> m_bindLocalPoses;
 };
 
 struct SkinnedSampleRequest
@@ -192,6 +206,7 @@ struct SkinnedSampleRequest
     std::string blendTakeName;
     float blendTimeSeconds = 0.0f;
     float blendWeight = 0.0f;
+    bool blendLoop = true;
 };
 
 /// One weighted contribution to a multi-layer pose blend (AnimationTree output).
@@ -306,6 +321,10 @@ class InxSkinnedMesh
     [[nodiscard]] EvaluatedSkinPose
     EvaluatePoseStack(const std::vector<PoseStackLayer> &layers,
                       const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources = {}) const;
+    void EvaluatePoseStackLocalPoses(
+        const std::vector<PoseStackLayer> &layers,
+        const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources,
+        std::vector<SkinnedNodePose> &outLocalPoses) const;
 
     void NormalizeInfluences();
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
@@ -337,6 +356,7 @@ class InxSkinnedMesh
         std::string blendAnimationSourceIdentity;
         int64_t blendTimeMicros = 0;
         int32_t blendWeightMicros = 0;
+        bool blendLoop = true;
 
         bool operator==(const PaletteCacheKey &rhs) const
         {
@@ -345,7 +365,8 @@ class InxSkinnedMesh
                    animationSourceIdentity == rhs.animationSourceIdentity &&
                    blendAnimationSourcePtr == rhs.blendAnimationSourcePtr &&
                    blendAnimationSourceIdentity == rhs.blendAnimationSourceIdentity &&
-                   blendTimeMicros == rhs.blendTimeMicros && blendWeightMicros == rhs.blendWeightMicros;
+                   blendTimeMicros == rhs.blendTimeMicros && blendWeightMicros == rhs.blendWeightMicros &&
+                   blendLoop == rhs.blendLoop;
         }
     };
 
@@ -361,6 +382,9 @@ class InxSkinnedMesh
                                                                          const SkinnedRuntimeAnimation *animation,
                                                                          const SkeletonRetargetMap &mapping,
                                                                          double timeTicks) const;
+    void BuildRetargetedLocalPosesInto(const Skeleton &sourceSkeleton, const SkinnedRuntimeAnimation *animation,
+                                       const SkeletonRetargetMap &mapping, double timeTicks,
+                                       std::vector<SkinnedNodePose> &targetPoses) const;
     [[nodiscard]] std::vector<glm::mat4> BuildBoneMatrices(const SkinnedSampleRequest &request,
                                                            const InxSkinnedMesh *animationSource,
                                                            const InxSkinnedMesh *blendAnimationSource) const;

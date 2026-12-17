@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <new>
 
@@ -1020,6 +1021,7 @@ VulkanRhiDevice::VulkanRhiDevice(VkDevice device, VmaAllocator allocator, const 
 
 VulkanRhiDevice::~VulkanRhiDevice()
 {
+    DrainPipelinePreparations();
     // Cached native wrappers release against the still-live device gate.
     m_stagingPool.clear();
     if (m_lifetime) {
@@ -1043,8 +1045,10 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
                             uint32_t graphicsQueueFamily, uint32_t computeQueueFamily, uint32_t transferQueueFamily,
                             const vk::VulkanFeatureState &capabilityState, std::string pipelineCachePath) noexcept
 {
+    DrainPipelinePreparations();
     m_stagingPool.clear();
     m_stagingStats = {};
+    ClearPrivateReadbackPool();
     m_deviceLocalAllocationPressure = 0;
     m_managedDeviceLocalPressure = {};
     if (m_lifetime) {
@@ -1135,12 +1139,14 @@ void VulkanRhiDevice::CreatePipelineCache() noexcept
 bool VulkanRhiDevice::PersistPipelineCache() const noexcept
 {
     try {
+        std::shared_lock access(m_pipelineCacheAccess);
         size_t size = 0;
         if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0)
             return false;
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS)
             return false;
+        access.unlock();
         // Readers keep their snapshot while another Player replaces the file.
         AtomicFileWriter output(m_pipelineCachePath);
         output.Append(std::string_view(data.data(), size));
@@ -1151,6 +1157,31 @@ bool VulkanRhiDevice::PersistPipelineCache() const noexcept
         INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: unknown filesystem error");
     }
     return false;
+}
+
+void VulkanRhiDevice::MergePipelineCache(const std::string &sourcePath)
+{
+    const auto path = ToFsPath(sourcePath);
+    if (!m_pipelineCache || path.filename() != ToFsPath(m_pipelineCachePath).filename())
+        throw std::runtime_error("Compile worker selected a different Vulkan pipeline cache device");
+    std::ifstream input(path, std::ios::binary);
+    std::vector<char> data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (data.empty())
+        throw std::runtime_error("Compile worker did not publish a Vulkan pipeline cache");
+
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    VkPipelineCache source = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(m_device, &info, nullptr, &source) != VK_SUCCESS)
+        throw std::runtime_error("Could not open the Vulkan compile worker cache");
+    std::unique_lock access(m_pipelineCacheAccess);
+    const auto result = vkMergePipelineCaches(m_device, m_pipelineCache, 1, &source);
+    access.unlock();
+    vkDestroyPipelineCache(m_device, source, nullptr);
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Could not merge the Vulkan compile worker cache");
+    m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
 }
 
 void VulkanRhiDevice::CheckpointPipelineCache()
@@ -1181,16 +1212,23 @@ void VulkanRhiDevice::CheckpointPipelineCache()
         JobDomain::IO, JobPriority::Low, JobAffinity::WorkerOnly);
 }
 
-void VulkanRhiDevice::SaveAndDestroyPipelineCache() noexcept
+void VulkanRhiDevice::FlushPipelineCache() noexcept
 {
-    if (m_device == VK_NULL_HANDLE || m_pipelineCache == VK_NULL_HANDLE)
+    if (m_pipelineCache == VK_NULL_HANDLE || m_pipelineCachePath.empty())
         return;
     if (m_pipelineCacheCheckpoint.IsValid() && !m_pipelineCacheCheckpoint.IsComplete())
         JobSystem::Get().WaitPassiveCompletion(m_pipelineCacheCheckpoint);
     m_pipelineCacheCheckpoint = {};
     const auto revision = m_pipelineCacheRevision.load(std::memory_order_relaxed);
-    if (!m_pipelineCachePath.empty() && revision != m_persistedPipelineCacheRevision.load(std::memory_order_relaxed))
-        (void)PersistPipelineCache();
+    if (revision != m_persistedPipelineCacheRevision.load(std::memory_order_relaxed) && PersistPipelineCache())
+        m_persistedPipelineCacheRevision.store(revision, std::memory_order_relaxed);
+}
+
+void VulkanRhiDevice::SaveAndDestroyPipelineCache() noexcept
+{
+    if (m_device == VK_NULL_HANDLE || m_pipelineCache == VK_NULL_HANDLE)
+        return;
+    FlushPipelineCache();
     vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
     m_pipelineCache = VK_NULL_HANDLE;
 }
@@ -1573,6 +1611,13 @@ bool VulkanRhiDevice::ReclaimStaging(const VkPhysicalDeviceMemoryProperties &mem
             available[heap] += bytes;
         }
     }
+    for (const auto &entry : m_privateReadbackPool) {
+        for (const auto &pooled : entry.second) {
+            VmaAllocationInfo allocation{};
+            vmaGetAllocationInfo(m_allocator, pooled.allocation, &allocation);
+            available[memory.memoryTypes[allocation.memoryType].heapIndex] += allocation.size;
+        }
+    }
     VkDeviceSize localAvailable = 0, heapNeeded = 0, unmetLocalHeaps = 0;
     for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
         heapNeeded += needed[heap];
@@ -1621,8 +1666,70 @@ bool VulkanRhiDevice::ReclaimStaging(const VkPhysicalDeviceMemoryProperties &mem
             else
                 ++entry;
         }
+        for (auto entry = m_privateReadbackPool.begin(); entry != m_privateReadbackPool.end() && remaining;) {
+            auto &buffers = entry->second;
+            for (auto it = buffers.begin(); it != buffers.end() && remaining;) {
+                VmaAllocationInfo allocation{};
+                vmaGetAllocationInfo(m_allocator, it->allocation, &allocation);
+                const uint32_t heap = memory.memoryTypes[allocation.memoryType].heapIndex;
+                const VkDeviceSize bytes = allocation.size;
+                const bool local = isDeviceLocal(heap);
+                if (perHeap ? !needed[heap] : !local) {
+                    ++it;
+                    continue;
+                }
+                const auto reclaimed = (std::min)(needed[heap], bytes);
+                needed[heap] -= reclaimed;
+                heapNeeded -= reclaimed;
+                if (local)
+                    localNeeded -= (std::min)(localNeeded, bytes);
+                m_privateReadbackPoolBytes -= it->byteSize;
+                vmaDestroyBuffer(m_allocator, it->buffer, it->allocation);
+                it = buffers.erase(it);
+            }
+            if (buffers.empty())
+                entry = m_privateReadbackPool.erase(entry);
+            else
+                ++entry;
+        }
     }
     return true;
+}
+
+void VulkanRhiDevice::RecyclePrivateReadbackBuffer(PooledReadbackBuffer entry) noexcept
+{
+    if (entry.buffer == VK_NULL_HANDLE || m_allocator == VK_NULL_HANDLE)
+        return;
+    if (entry.byteSize > rhi::MaxPooledUploadStagingClass ||
+        entry.byteSize > rhi::UploadStagingPoolBytes - m_privateReadbackPoolBytes) {
+        vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+        return;
+    }
+    uint32_t familyKey = 0;
+    if (entry.concurrentQueueSharing && entry.concurrentFamilies) {
+        for (uint32_t f : *entry.concurrentFamilies)
+            familyKey = familyKey * 131u + (f + 1u);
+    }
+    try {
+        m_privateReadbackPool[{entry.byteSize, familyKey}].push_back(std::move(entry));
+        m_privateReadbackPoolBytes += entry.byteSize;
+    } catch (...) {
+        vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+    }
+}
+
+void VulkanRhiDevice::ClearPrivateReadbackPool() noexcept
+{
+    if (m_allocator != VK_NULL_HANDLE) {
+        for (auto &bucket : m_privateReadbackPool) {
+            for (auto &entry : bucket.second) {
+                if (entry.buffer != VK_NULL_HANDLE)
+                    vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+            }
+        }
+    }
+    m_privateReadbackPool.clear();
+    m_privateReadbackPoolBytes = 0;
 }
 
 rhi::BufferHandle VulkanRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
@@ -1650,9 +1757,14 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
         (desc.initialDataBytes > 0 && desc.memory == rhi::BufferMemory::DeviceLocal))
         return rhi::BufferHandle{};
 
+    const bool poolableReadback = submissionOwned && desc.memory == rhi::BufferMemory::Readback &&
+                                  desc.usage == rhi::BufferUsageFlags::TransferDestination &&
+                                  desc.initialDataBytes == 0 && desc.byteSize <= rhi::MaxPooledUploadStagingClass;
+    const VkDeviceSize allocationBytes = poolableReadback ? rhi::UploadStagingClass(desc.byteSize) : desc.byteSize;
+
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = desc.byteSize;
+    bufferInfo.size = allocationBytes;
     bufferInfo.usage = usage;
     std::array<uint32_t, 3> requestedFamilies{};
     uint32_t requestedFamilyCount = 0;
@@ -1671,6 +1783,29 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
     bufferInfo.sharingMode = requestedFamilyCount > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
     bufferInfo.queueFamilyIndexCount = requestedFamilyCount > 1 ? requestedFamilyCount : 0;
     bufferInfo.pQueueFamilyIndices = requestedFamilyCount > 1 ? requestedFamilies.data() : nullptr;
+
+    if (poolableReadback && allocationBytes > 0) {
+        uint32_t familyKey = 0;
+        if (requestedFamilyCount > 1) {
+            for (uint32_t i = 0; i < requestedFamilyCount; ++i)
+                familyKey = familyKey * 131u + (requestedFamilies[i] + 1u);
+        }
+        if (auto found = m_privateReadbackPool.find({allocationBytes, familyKey});
+            found != m_privateReadbackPool.end() && !found->second.empty()) {
+            auto reused = std::move(found->second.back());
+            found->second.pop_back();
+            if (found->second.empty())
+                m_privateReadbackPool.erase(found);
+            m_privateReadbackPoolBytes -= allocationBytes;
+            BufferPayload payload{reused.buffer, reused.allocation, reused.mappedData, desc.byteSize,
+                                  true,          desc.memory,       reused.concurrentQueueSharing, desc.usage,
+                                  true,          submissionOwned};
+            payload.concurrentFamilies = std::move(reused.concurrentFamilies);
+            payload.pooledReadbackBytes = allocationBytes;
+            return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
+        }
+    }
+
     // Capture before native allocation: metadata allocation failure must not leak a new VkBuffer.
     std::shared_ptr<const std::vector<uint32_t>> concurrentFamilies;
     if (requestedFamilyCount > 1)
@@ -1732,6 +1867,7 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
                           true,   desc.memory,    requestedFamilyCount > 1, desc.usage,
                           true,   submissionOwned};
     payload.concurrentFamilies = std::move(concurrentFamilies);
+    payload.pooledReadbackBytes = poolableReadback ? allocationBytes : 0;
     return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
 }
 

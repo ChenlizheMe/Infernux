@@ -148,11 +148,18 @@ def test_statistics_value_column_fits_resolution(monkeypatch):
 
 
 def test_game_view_ends_its_child_when_statistics_drawing_raises():
+    from infernux.engine.play_mode import PlayModeState
+    from infernux.engine.ui._scene_view_worlds import WorldViewState
+    from infernux.engine.ui.viewport_utils import ViewActivityDelay
+
     def fail(*_args):
         raise RuntimeError("statistics draw failed")
 
+    world_view = WorldViewState()
+    world_view.world_id, world_view.mode = 4, PlayModeState.PLAYING
     panel = SimpleNamespace(
-        _world_view=SimpleNamespace(world_id=4, layout=0, ordinals={}),
+        _world_view=world_view,
+        _load_activity_delay=ViewActivityDelay(),
         _play_presentation_samples=None,
         _begin_single_world_handoff=lambda _world: None,
         _statistics=SimpleNamespace(visible=True, draw=fail),
@@ -256,6 +263,8 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
         pending = engine._game_screen_status(world)
         assert pending["consumers"] == 1
         assert pending["retained_presentation"].sequence == original.sequence
+        assert engine.game_presentation_ready
+        assert engine.get_game_live_texture_id()
         replacement_scene = manager.create_scene("Replacement scene")
         manager.set_active_scene(replacement_scene)
         manager.unload_scene(scene)
@@ -417,8 +426,12 @@ def test_camera_revisit_reuses_inline_mesh_gpu_uploads(engine, scene, prewarm):
 
     try:
         if prewarm:
+            pipelines_before = engine.renderer_frame_snapshot["graphics_pipeline_create_attempt_count"]
             engine._prepare_scene_render_assets()
             assert engine.pending_mesh_gpu_upload_count == 0
+            assert engine.renderer_frame_snapshot["graphics_pipeline_create_attempt_count"] == pipelines_before, (
+                "Scene residency must not build pass/MSAA/culling variants before an actual view graph demands them"
+            )
             prepared = engine.completed_mesh_gpu_upload_count
         visit(0)
         visit(100)

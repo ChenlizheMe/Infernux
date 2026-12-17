@@ -100,7 +100,7 @@ inline std::string_view GpuParticleCullShaderSources::Reset() noexcept
     static const std::string Source =
         shader_sources::cull::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
-    bool ribbon_segments = pc.mode == 1u;
+    bool ribbon_segments = (pc.mode & 1u) == 1u;
     draw_indirect_arguments[0].draw_vertex_count = ribbon_segments ? 6u : pc.vertex_count;
     draw_indirect_arguments[0].draw_instance_count.store(0u);
     draw_indirect_arguments[0].draw_first_vertex = source_indirect_arguments[0].source_first_vertex;
@@ -155,6 +155,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
 inline std::string_view GpuParticleCullShaderSources::Cull() noexcept
 {
     static const std::string Source = shader_sources::cull::BuildShader(R"slang(
+[[vk::binding(9, 0)]] StructuredBuffer<uint> scene_hiz;
 groupshared Atomic<uint> local_visible_count;
 groupshared uint global_base;
 
@@ -165,6 +166,70 @@ bool inx_visible_sphere(float3 center, float radius) {
     }
     return true;
 }
+
+bool inx_occluded_by_hiz(float3 center, float radius) {
+    if ((pc.mode & 2u) == 0u) return false;
+    uint level_count = scene_hiz[0];
+    if (level_count == 0u) return false;
+    uint scene_w = scene_hiz[1];
+    uint scene_h = scene_hiz[2];
+    if (scene_w == 0u || scene_h == 0u) return false;
+    float4 vp0 = asfloat(uint4(scene_hiz[56], scene_hiz[57], scene_hiz[58], scene_hiz[59]));
+    float4 vp1 = asfloat(uint4(scene_hiz[60], scene_hiz[61], scene_hiz[62], scene_hiz[63]));
+    float4 vp2 = asfloat(uint4(scene_hiz[64], scene_hiz[65], scene_hiz[66], scene_hiz[67]));
+    float4 vp3 = asfloat(uint4(scene_hiz[68], scene_hiz[69], scene_hiz[70], scene_hiz[71]));
+    float4 c_clip = vp0 * center.x + vp1 * center.y + vp2 * center.z + vp3;
+    float4 dx = vp0 * radius;
+    float4 dy = vp1 * radius;
+    float4 dz = vp2 * radius;
+    float min_w = c_clip.w - abs(dx.w) - abs(dy.w) - abs(dz.w);
+    if (min_w <= 1.0e-4f) return false;
+    float2 ndc_min = float2(1.0e30f, 1.0e30f);
+    float2 ndc_max = float2(-1.0e30f, -1.0e30f);
+    float nearest_z = -1.0e30f;
+    [unroll] for (uint corner = 0u; corner < 8u; ++corner) {
+        float4 p = c_clip
+                 + (((corner & 1u) != 0u) ? dx : -dx)
+                 + (((corner & 2u) != 0u) ? dy : -dy)
+                 + (((corner & 4u) != 0u) ? dz : -dz);
+        float inv_w = 1.0f / p.w;
+        float3 ndc = p.xyz * inv_w;
+        ndc_min = min(ndc_min, ndc.xy);
+        ndc_max = max(ndc_max, ndc.xy);
+        nearest_z = max(nearest_z, ndc.z);
+    }
+    if (nearest_z > 1.0f) return false;
+    if (ndc_max.x < -1.0f || ndc_min.x > 1.0f || ndc_max.y < -1.0f || ndc_min.y > 1.0f)
+        return false;
+    float2 uv_min = saturate(ndc_min * 0.5f + 0.5f);
+    float2 uv_max = saturate(ndc_max * 0.5f + 0.5f);
+    uint px0 = min(scene_w - 1u, uint(max(0.0f, floor(uv_min.x * float(scene_w) - 0.5f))));
+    uint py0 = min(scene_h - 1u, uint(max(0.0f, floor(uv_min.y * float(scene_h) - 0.5f))));
+    uint px1 = min(scene_w - 1u, uint(max(0.0f, floor(uv_max.x * float(scene_w) + 0.5f))));
+    uint py1 = min(scene_h - 1u, uint(max(0.0f, floor(uv_max.y * float(scene_h) + 0.5f))));
+    uint span = max(px1 > px0 ? (px1 - px0) : 0u, py1 > py0 ? (py1 - py0) : 0u);
+    uint coarse_mip = min(span > 0u ? firstbithigh(span) : 0u, level_count - 1u);
+    uint mip = coarse_mip > 0u ? (coarse_mip - 1u) : 0u;
+    uint desc_base = 4u + 4u * mip;
+    uint mip_offset = scene_hiz[desc_base];
+    uint mip_w = scene_hiz[desc_base + 1u];
+    uint mip_h = scene_hiz[desc_base + 2u];
+    if (mip_w == 0u || mip_h == 0u) return false;
+    uint shift = mip + 1u;
+    uint tx0 = min(px0 >> shift, mip_w - 1u);
+    uint tx1 = min(px1 >> shift, mip_w - 1u);
+    uint ty0 = min(py0 >> shift, mip_h - 1u);
+    uint ty1 = min(py1 >> shift, mip_h - 1u);
+    float farthest_z = 1.0f;
+    for (uint ty = ty0; ty <= ty1; ++ty) {
+        uint row = mip_offset + ty * mip_w;
+        for (uint tx = tx0; tx <= tx1; ++tx) {
+            farthest_z = min(farthest_z, asfloat(scene_hiz[row + tx]));
+        }
+    }
+    return nearest_z + 1.0e-5f < farthest_z;
+}
+
 [shader("compute")] [numthreads(256, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     bool bounds_fully_inside = (sort_dispatch_arguments[0].stats_flags & 8u) != 0u;
@@ -175,7 +240,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     GroupMemoryBarrierWithGroupSync();
 
     uint source_index = dispatch_id.x;
-    bool ribbon_segments = pc.mode == 1u;
+    bool ribbon_segments = (pc.mode & 1u) == 1u;
+    float radius_scale = pc.view_enabled != 0u ? max(1.0f, asfloat(pc.view_enabled)) : 1.0f;
     uint source_count = ribbon_segments
         ? min(source_indirect_arguments[0].source_vertex_count / 6u, pc.capacity > 0u ? pc.capacity - 1u : 0u)
         : min(source_indirect_arguments[0].source_instance_count, pc.capacity);
@@ -192,11 +258,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
                 ParticleVisibilityInstance second = visibility[second_index];
                 if (first_metadata.ribbon_data.x == second_metadata.ribbon_data.x &&
                     (second_metadata.ribbon_data.z & 1u) == 0u) {
-                    visible = bounds_fully_inside || inx_visible_sphere(
-                                                          (first.position_radius.xyz + second.position_radius.xyz) * 0.5,
-                                                          length(second.position_radius.xyz - first.position_radius.xyz) * 0.5 +
-                                                              max(abs(first.position_radius.w), abs(second.position_radius.w)) *
-                                                                  0.5);
+                    float3 seg_center = (first.position_radius.xyz + second.position_radius.xyz) * 0.5;
+                    float seg_radius = length(second.position_radius.xyz - first.position_radius.xyz) * 0.5 +
+                                       max(abs(first.position_radius.w), abs(second.position_radius.w)) * 0.5;
+                    visible = (bounds_fully_inside || inx_visible_sphere(seg_center, seg_radius)) &&
+                              !inx_occluded_by_hiz(seg_center, seg_radius);
                     output_value = source_index;
                 }
             }
@@ -206,9 +272,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
             uint particle_index = source_indices[source_index];
             if (particle_index < pc.capacity) {
                 ParticleVisibilityInstance instance = visibility[particle_index];
-                visible = bounds_fully_inside || inx_visible_sphere(
-                                                   instance.position_radius.xyz,
-                                                   abs(instance.position_radius.w));
+                float3 center = instance.position_radius.xyz;
+                float radius = abs(instance.position_radius.w) * radius_scale;
+                visible = (bounds_fully_inside || inx_visible_sphere(center, radius)) &&
+                          !inx_occluded_by_hiz(center, radius);
                 output_value = particle_index;
             }
         }

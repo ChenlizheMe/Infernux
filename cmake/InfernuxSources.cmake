@@ -79,6 +79,7 @@ set(INFERNUX_RENDER_CORE_SOURCES
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/FullscreenRenderer.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/shader/DeviceShaderProgram.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneDepthResolver.cpp"
+    "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneHiZPyramid.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/TextureRegionRenderer.cpp"
 )
 

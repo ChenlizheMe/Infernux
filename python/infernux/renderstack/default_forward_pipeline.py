@@ -4,7 +4,7 @@ DefaultForwardPipeline — Standard 3-pass Forward rendering pipeline.
 This is the default pipeline used when no custom pipeline is selected.
 It defines a standard Forward rendering topology:
 
-    OpaquePass → after_opaque → SkyboxPass → after_sky
+    OpaquePass → after_opaque → SkyboxPass → after_sky → TAA (when enabled)
     → TransparentPass → after_transparent
 
 ScreenUI passes and post-process injection points are auto-generated
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack._platform_quality import (
     effective_msaa_samples,
@@ -40,18 +39,18 @@ from infernux.renderstack._pipeline_common import (
     add_forward_opaque_pass,
     add_shadow_caster_pass,
     add_skybox_pass,
-    add_standard_post_process_section,
     add_transparent_pass,
     create_main_scene_targets,
     opaque_queue_range,
     result_resources,
 )
+from infernux.renderstack._temporal_aa import add_temporal_aa
 
 if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
 
 
-class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameters, RenderPipeline):
+class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
     """Standard Forward rendering pipeline.
 
     Defines 3 injection points:
@@ -81,7 +80,7 @@ class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameter
 
         Topology::
 
-            ShadowCasterPass → OpaquePass → after_opaque → SkyboxPass → after_sky
+            ShadowCasterPass → OpaquePass → after_opaque → SkyboxPass → after_sky → TAA (when enabled)
             → TransparentPass → after_transparent
         """
         # ---- Anti-aliasing configuration (from exposed parameters) ----
@@ -98,7 +97,7 @@ class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameter
         # boundary normalization as a final guard for pipeline values restored
         # from external/custom state before descriptor assignment.
         shadow_res = effective_shadow_resolution(self.shadow_resolution)
-        shadows_enabled = bool(self.shadows_enabled)
+        shadows_enabled = self.shadows_enabled and graph._shadow_lights_present
 
         # ---- Create resources ----
         create_main_scene_targets(
@@ -168,6 +167,8 @@ class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameter
             current = graph.current_pass_result
 
         # Pass 3: Transparent objects (back-to-front for blending)
+        if temporal_aa:
+            add_temporal_aa(graph, current)
         add_transparent_pass(graph, material_pass=self.material_pass, reads=lit_reads)
         current = graph.derive_pass_result(
             "transparent", current, {"color": graph.get_texture("color")}
@@ -186,6 +187,6 @@ class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameter
         # one canonical tail in every built-in pipeline.
         if not preview:
             with graph.pass_result(current):
-                add_standard_post_process_section(graph, current, temporal_aa=temporal_aa)
+                graph.screen_ui_section(resources=result_resources(current))
 
         graph.set_output(COLOR_TEXTURE)

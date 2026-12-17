@@ -77,3 +77,24 @@ def test_inspector_flush_retains_the_exact_pending_write_receipt(tmp_path, monke
         path_key(path): [SimpleNamespace(ticket=ticket)],
     })
     assert AssetManager.flush_scheduled_saves(path) is ticket
+
+
+def test_asset_inspector_and_logging_use_host_state_without_a_viewed_world(monkeypatch):
+    from types import SimpleNamespace
+
+    import infernux.lib as lib
+    from infernux.application import Application
+    from infernux.engine import runtime_dispatch
+
+    runtime = SimpleNamespace(data_assets={}, epoch=object())
+    engine = SimpleNamespace(_world_runtimes={2: runtime})
+    manager = SimpleNamespace(_current_runtime_world_id=0, _authoring_runtime_world_id=1)
+    monkeypatch.setattr(Application, "_current_engine", staticmethod(lambda: engine))
+    monkeypatch.setattr(lib, "SceneManager", SimpleNamespace(instance=lambda: manager))
+
+    assert AssetManager._runtime_data_asset_cache() is None
+    assert runtime_dispatch.current_runtime_epoch() is runtime_dispatch._current_epoch
+
+    manager._current_runtime_world_id = 2
+    assert AssetManager._runtime_data_asset_cache() is runtime.data_assets
+    assert runtime_dispatch.current_runtime_epoch() is runtime.epoch

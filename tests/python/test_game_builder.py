@@ -1358,6 +1358,10 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     (source / "lib").mkdir()
     (source / "_compiler").mkdir()
     (source / "nn").mkdir()
+    (source / "ui").mkdir()
+    (source / "ui" / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(Path(infernux.__file__).parent / "ui" / "ui_canvas_utils.py",
+                 source / "ui" / "ui_canvas_utils.py")
     (source / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
     (source / "engine" / "__init__.py").write_text("ENGINE = 1\n", encoding="utf-8")
     (source / "engine" / "runtime.py").write_text(
@@ -1396,10 +1400,10 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     (source / "engine" / "ui" / "theme.py").write_text("THEME = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "viewport_utils.py").write_text("VIEWPORT = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "engine_status.py").write_text("STATUS = 1\n", encoding="utf-8")
-    (source / "engine" / "ui" / "runtime_canvas_snapshot.py").write_text("SNAPSHOT = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "editor_panel.py").write_text("EDITOR = 1\n", encoding="utf-8")
     (source / "lib" / "__init__.py").write_text("NATIVE = True\n", encoding="utf-8")
     (source / "lib" / "stale.dll").write_bytes(b"stale")
+    (source / "lib" / "InxPhyGpu.bin").write_bytes(b"GPU project content")
 
     monkeypatch.setattr(infernux, "__file__", str(source / "__init__.py"))
     builder = object.__new__(NuitkaBuilder)
@@ -1416,10 +1420,12 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     assert (runtime / "engine" / "path_utils.pyc").is_file()
     assert (runtime / "engine" / "runtime_artifact_catalog.pyc").is_file()
     assert (runtime / "engine" / "build_settings.pyc").is_file()
+    assert (runtime / "ui" / "ui_canvas_utils.pyc").is_file()
     assert (runtime / "engine" / "data.json").is_file()
     assert (runtime / "lib" / "__init__.pyc").is_file()
     assert (runtime / "lib" / "native.dll").read_bytes() == b"native"
     assert not (runtime / "lib" / "stale.dll").exists()
+    assert not (runtime / "lib" / "InxPhyGpu.bin").exists()
     assert not (runtime / "engine" / "game_builder.pyc").exists()
     assert not (runtime / "engine" / "nuitka_builder.pyc").exists()
     assert not (runtime / "engine" / "interaction").exists()
@@ -1428,7 +1434,6 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     assert (runtime / "engine" / "ui" / "theme.pyc").is_file()
     assert (runtime / "engine" / "ui" / "viewport_utils.pyc").is_file()
     assert (runtime / "engine" / "ui" / "engine_status.pyc").is_file()
-    assert (runtime / "engine" / "ui" / "runtime_canvas_snapshot.pyc").is_file()
     assert not (runtime / "engine" / "ui" / "editor_panel.pyc").exists()
     assert not list(runtime.rglob("*.py"))
     primitive_path = str(runtime / "nn" / "_primitives.pyc")

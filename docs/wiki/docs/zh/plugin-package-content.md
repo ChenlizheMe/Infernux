@@ -175,6 +175,24 @@ inx.editor.ShortcutRouter.instance().register(inx.editor.ShortcutBinding(
 
 这个入口返回实际文件路径，可交给 `Path(...).read_text(encoding="utf-8")` 等读取函数。插件的 `preload()` 执行前，Player 已准备好这份资产目录，因此预载代码也可以读取 Cook 后的资产。路径只是查找键，作者目录不必原样存在于发行包旁边。
 
+## 随桌面 Player 公开分发文件
+
+Windows 和 Linux 项目可在 `ProjectSettings/PlayerFiles.json` 逐项列出随游戏发布的文档、模组示例和参考数据。以下配置会在程序旁创建 `Mods` 目录。
+
+```json
+{
+  "version": 1,
+  "files": [
+    {"source": "PlayerFiles/Mods/README.md", "path": "Mods/README.md"},
+    {"source": "Assets/Data/Languages/en.json", "path": "Mods/SDK/Reference/en.json"}
+  ]
+}
+```
+
+源文件须在项目的 `PlayerFiles/` 或 `Assets/` 内，路径使用正斜线。每项对应一个文件。目录、通配符、链接、越界路径、重名目标和已由构建产物占用的顶层目录会导致导出失败。未提供清单时保持默认布局。
+
+清单中的副本在封装结束后写入，并在发布前检查目录成员。玩家可以直接读写这些副本。游戏内的 `asset_path` 仍按冻结的资产目录解析。程序需要主动读取外部文件，并自行管理模组的启用和信任。开发笔记、生产源稿和本机进度放在运行资源目录外。
+
 ## 运行时原始资源
 
 需要以原始文件形式交给外部运行时或库的内容放在 `runtime/`，例如 JAR、JSON、Wasm、词表或一整棵带相对 `include` 的目录。构建 Player 时会逐字节保留这棵目录及其相对结构；不要依赖当前工作目录，也不要从生命周期脚本的 `__file__` 推断安装位置。

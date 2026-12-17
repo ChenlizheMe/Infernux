@@ -21,7 +21,7 @@ namespace infernux::rhi
 /// RHI ABI version. The major component changes whenever a plugin must be
 /// rebuilt; the minor component is for additive contracts understood by the
 /// existing device vtable.
-inline constexpr uint32_t kRhiApiVersionMajor = 10;
+inline constexpr uint32_t kRhiApiVersionMajor = 11;
 inline constexpr uint32_t kRhiApiVersionMinor = 0;
 inline constexpr uint32_t kRhiApiVersion = (kRhiApiVersionMajor << 16u) | kRhiApiVersionMinor;
 
@@ -210,6 +210,8 @@ class Device
     {
         return {};
     }
+    /// Checkpoint device-specific pipeline data before leaving startup.
+    virtual void FlushPipelineCache() noexcept {}
 
     virtual bool WriteBuffer(BufferHandle handle, uint64_t offset, const void *data, uint64_t byteSize) = 0;
     /// Borrow a host-visible range; this neither copies nor waits for GPU work.

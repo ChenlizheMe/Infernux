@@ -137,6 +137,11 @@ class VkDeviceContext
     /// Release the adopted surface after swapchain retirement, before SDL closes.
     void DestroySurface() noexcept;
 
+    /// Create and adopt the window surface for an already-created instance.
+    [[nodiscard]] bool CreateWindowSurface(SDL_Window *window);
+    /// Destroy the adopted surface, then create and adopt a replacement.
+    [[nodiscard]] bool RecreateWindowSurface(SDL_Window *window);
+
     // ========================================================================
     // Accessors
     // ========================================================================

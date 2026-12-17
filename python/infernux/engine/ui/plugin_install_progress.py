@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import threading
 from queue import Empty, SimpleQueue
 from dataclasses import dataclass, field
@@ -14,12 +13,11 @@ from infernux.host.commands import CommandOwner, command_owner_scope
 
 from .editor_modal import (
     EditorModalAction,
-    PROGRESS_MODAL_WIDTH,
     begin_editor_modal,
+    editor_modal_body,
     end_editor_modal,
-    render_editor_activity_progress,
-    render_editor_activity_status,
     render_editor_modal_actions,
+    render_editor_progress_modal,
 )
 
 
@@ -31,12 +29,11 @@ class _PluginInstallTransaction:
     owner_engine: object | None = None
     phase: str = "opening"
     stage: str = "preparing"
-    progress: float = 0.02
+    progress: float | None = None
     detail: str = ""
     presented_phase: str = ""
     result: object | None = None
     history: list[str] = field(default_factory=list)
-    completed_at: float = 0.0
     events: SimpleQueue = field(default_factory=SimpleQueue)
     worker: threading.Thread | None = None
     worker_done: threading.Event = field(default_factory=threading.Event)
@@ -48,7 +45,6 @@ class PluginInstallProgressService:
     """Keep one modal visible from source acquisition through preload."""
 
     MODAL_ID = "editor.plugin_install_progress"
-    COMPLETE_MIN_SECONDS = 0.35
     _instance: Optional["PluginInstallProgressService"] = None
 
     @classmethod
@@ -95,6 +91,8 @@ class PluginInstallProgressService:
             is_active=lambda: self.is_active,
             render=self.render,
             cancel=self.cancel,
+            progress=self.progress,
+            post_present=self.post_present_tick,
         )
         self._registered_service = modals
         return modals
@@ -294,13 +292,15 @@ class PluginInstallProgressService:
 
     def post_present_tick(self) -> None:
         transaction = self._transaction
-        if transaction is None or transaction.presented_phase != transaction.phase:
+        if transaction is None:
+            return
+        covered = self._registered_service.active_modal_id != self.MODAL_ID
+        if transaction.presented_phase != transaction.phase and not (covered and transaction.phase != "opening"):
             return
         try:
             if transaction.phase == "opening":
                 transaction.phase = "running"
                 transaction.stage = "resolve_source"
-                transaction.progress = 0.04
                 transaction.worker = threading.Thread(
                     target=self._run_worker,
                     args=(transaction,),
@@ -322,15 +322,10 @@ class PluginInstallProgressService:
                 transaction.stage = "complete"
                 transaction.progress = 1.0
                 transaction.detail = ""
-                transaction.completed_at = time.monotonic()
                 if transaction.history[-1] != t("plugins.install_progress.complete"):
                     transaction.history.append(t("plugins.install_progress.complete"))
                 return
-            if (
-                transaction.phase == "complete"
-                and time.monotonic() - transaction.completed_at
-                >= self.COMPLETE_MIN_SECONDS
-            ):
+            if transaction.phase == "complete":
                 self._finish(True, "")
         except Exception as exc:
             Debug.log_error(f"Plugin operation failed for {transaction.label}: {type(exc).__name__}: {exc}")
@@ -347,6 +342,16 @@ class PluginInstallProgressService:
             self._registered_service.deactivate(self.MODAL_ID)
         transaction.complete(success, transaction.result, str(message or ""))
 
+    def progress(self):
+        transaction = self._transaction
+        if transaction is None:
+            return None
+        key = f"plugins.install_progress.{transaction.stage}"
+        message = t(key)
+        if message == key:
+            message = transaction.stage.replace("_", " ")
+        return message, transaction.progress
+
     def render(self, ctx) -> bool:
         if self._blocked_message:
             return self._render_blocked(ctx)
@@ -354,32 +359,20 @@ class PluginInstallProgressService:
         if transaction is None:
             return False
         title = t("plugins.install_progress.title")
-        if not begin_editor_modal(
+        message, progress = self.progress()
+        history = "\n".join(f"• {step}" for step in transaction.history[-4:])
+        if not render_editor_progress_modal(
             ctx,
-            popup_id=f"{title}##plugin_install_progress",
+            popup_id=self.MODAL_ID,
             title=title,
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=PROGRESS_MODAL_WIDTH,
-            height=245.0,
+            message=message,
+            progress=progress,
+            detail="\n".join(part for part in (transaction.detail, history) if part),
+            status=transaction.label,
         ):
             return False
-        current_key = f"plugins.install_progress.{transaction.stage}"
-        current = t(current_key)
-        if current == current_key:
-            current = transaction.stage.replace("_", " ")
-        ctx.text_wrapped(current)
-        ctx.spacing()
-        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0)
-        if transaction.detail:
-            ctx.spacing()
-            ctx.text_wrapped(transaction.detail)
-        ctx.spacing()
-        render_editor_activity_status(ctx, transaction.label)
-        ctx.spacing()
-        for message in transaction.history[-4:]:
-            ctx.text_wrapped(f"• {message}")
-        end_editor_modal(ctx)
         transaction.presented_phase = transaction.phase
         return True
 
@@ -390,7 +383,8 @@ class PluginInstallProgressService:
             semantic_id=self.MODAL_ID, request_open=True, width=560.0, height=200.0,
         ):
             return False
-        ctx.text_wrapped(self._blocked_message)
+        with editor_modal_body(ctx):
+            ctx.text_wrapped(self._blocked_message)
 
         def dismiss():
             ctx.close_current_popup()

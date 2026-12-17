@@ -171,6 +171,7 @@ struct RhiSceneRenderer::Impl
             SceneMeshVisibilityPlan plan;
             std::vector<SceneMeshInstanceSeed> seeds;
             std::vector<BatchDraw> draws;
+            std::vector<uint8_t> batchStationaryMotion;
             bool fits = true;
         };
 
@@ -303,12 +304,23 @@ struct RhiSceneRenderer::Impl
                          std::initializer_list<lighting::ViewLighting::ReceiverList> receivers);
     void PrepareFullscreenView();
 
+    struct DrawBindState
+    {
+        rhi::GraphicsPipelineHandle pipeline{};
+        const SceneMaterialPass *pass = nullptr;
+        uint32_t slot = UINT32_MAX;
+        rhi::BufferHandle vertexBuffer{};
+        uint64_t vertexBytes = 0;
+        rhi::BufferHandle indexBuffer{};
+        rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint32;
+    };
+
     [[nodiscard]] bool BindResources(const Draw &draw, uint32_t shadowView, bool visibleInstances,
                                      const rhi::TextureResource *sunShadowMask, const ShaderResourceLayout &resource,
                                      rhi::BindGroupDesc &group);
     void RecordDraw(const rhi::GraphicsCommandEncoder &commands, const OrderedDraw &selected, ShaderCompileTarget target,
-                    const rhi::TextureResource *sunShadowMask, uint32_t shadowView = UINT32_MAX,
-                    uint32_t instanceCount = 1);
+                    const rhi::TextureResource *sunShadowMask, DrawBindState &bindState,
+                    uint32_t shadowView = UINT32_MAX, uint32_t instanceCount = 1);
 };
 
 [[nodiscard]] std::string FormatMaterialSamplerKey(const MaterialTextureSampler &sampler);

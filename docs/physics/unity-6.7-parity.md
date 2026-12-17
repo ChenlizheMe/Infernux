@@ -42,28 +42,11 @@ This document records the authoritative alignment between **Unity 6 (6000.x / 6.
 
 Per project architecture policy, **no artificial PhysX `6+1` PGS compatibility mode is imposed** and **solver iterations are not artificially capped**. Both CPU (`Jolt`) and GPU (`InxPhyGPU`) solvers are natively calibrated to simultaneously satisfy game-grade stability (20-layer pyramids, 10-box towers, crisp sleeping, frame-rate independence) and embodied-AI accuracy (Coulomb friction cones, ground reaction forces within $\le 1\%$ of $Mg$, 1:100 mass-ratio chains, PD motor + rotor armature response, and bitwise determinism).
 
-### 2.1 GPU Backend (`InxPhyGPU`) Three-Tier Parallel Primal CG Architecture
+### 2.1 GPU Backend (`InxPhyGPU`) contact solver
 
-1. **Tier 1 — Single-Warp Body-Blocked Full-SRAM Fused Solver for Articulated & Multi-World Scenes (`contact_body_sram_cg.slang` & `contact_compact_world_cg.slang`)**:
-   - Articulated and compact worlds with $\le 16$ free 6-DOF bodies ($\le 96$ DOFs, $\le 160$ constraint rows, and up to $288$ body-row blocks = $1,728$ Jacobian column scalars — covering 10-DOF bipeds such as `microduck` with full joint + contact rows across $W \in [64, 4096]$ parallel RL worlds) execute inside a **single 32-lane hardware warp (`[numthreads(32, 1, 1)]`)** in `cg_seed_solve_and_advance_damped_articulated_scene` (`18.5 KB` total `groupshared` storage).
-   - Exploiting the free-body invariant ($0, 6,$ or $12$ columns per row), Jacobian blocks are reordered by `dof % 6` on preload into `bshRefVal`, body-row incidence lists (`bshBodyTrans`) shrink $6\times$ relative to per-DOF transpose tables, all 32 lanes evaluate per-DOF gradients in parallel, and two lanes per body split $6 \times 6$ Hessian assembly via `WaveReadLaneAt` before Cholesky factorization in `bshChol`.
-   - Single-warp subgroup intrinsics (`WaveActiveSum`, `WaveReadLaneFirst`) execute all CG dot-product and line-search reductions in registers with **zero cross-warp shared-memory barriers**. Larger compact worlds ($17\text{–}32$ bodies, $\le 192$ DOFs) use `contact_compact_world_cg.slang`.
-
-2. **Tier 2 — Three-Queue Cooperative Full-SRAM Island Solver (`contact_packed_cg.slang`, `contact_body_sram_cg.slang`, & `contact_cg.slang`)**:
-   - **Queue 0 (`Packed`, `[numthreads(32, 1, 1)]`)**: Isolated 1-body contact islands ($\le 16$ rows) solve register-resident across 32-lane warps (`cg_solve_packed_scene_islands`).
-   - **Queue 1 (`Small BodySram`, `[numthreads(64, 1, 1)]`)**: Connected islands of $2\text{–}16$ dynamic bodies ($\le 96$ DOFs, $\le 180$ rows, $\le 1,920$ column scalars) inside `cg_solve_scene_islands` execute `trySolveSceneIslandBodySram` inside `20.8 KB` of decoupled on-chip shared SRAM (`bsh*`), with zero `local*` shared-memory pressure.
-   - **Queue 2 (`Large Cooperative SRAM`, `[numthreads(256, 1, 1)]`)**: Connected islands of $17\text{–}128$ dynamic bodies ($\le 768$ DOFs, covering full 128-domino cascade lanes across `Domino4096`..`Domino32768`) execute `cg_solve_large_scene_islands` across 8 warps in `22.5 KB` of dedicated `local*` SRAM (with zero `bsh*` shared-memory overlap, register-only `evalCoulombRay3` 3-point line search, and `trialTol` curvature-noise guard), solving all independent lanes concurrently in a single indirect dispatch with zero global GPU barriers.
-
-3. **Tier 3 — Multi-Workgroup `SuperIsland` Fan-Out for Mega-Islands (`contact_super_cg.slang`, `> 128` Bodies / `> 768` DOFs)**:
-   - Whenever a single connected island exceeds $128$ bodies (such as the `G06` $10,240$-body 3D box pile), `SuperIsland` partitions DOFs and constraint rows across all GPU SMs, using `WaveActiveSum` 2-barrier reductions, shared-SRAM iteration-0 transpose sorting (`superTransSort`, `SuperSortCap = 16`), and register-only `evalSuperCoulombRay4` quad line-search evaluation with zero local-memory spills.
-
-4. **Strong Wolfe Line Search & Float32 Stagnation Calibration (`InxPhyGpuStep.h`)**:
-   - Calibrated solver parameters: `iterations = 20`, `lineIterations = 3`, `tolerance = 1.0e-6`, `lineTolerance = 0.01`, `impedanceRatio = 3.0`, `skin = 2.0e-3 m`.
-   - Why `iterations = 20` & `impedanceRatio = 3.0`: A 20-layer pyramid has contact-graph diameter 20 from ground to apex; `< 20` iterations cold-starts short of the apex on step 1, while `impedanceRatio > 4.0` over-stiffens tangential rows relative to normal rows. At `(20, 3.0)`, 20-layer pyramids settle with `< 0.2 mm` drift and zero micro-slip.
-   - Strong Wolfe directional curvature acceptance (`|phi'(alpha)| <= max(noise, 0.01 * |phi'(0)|, AlphaNoise * |alpha1 * phi''(0)|, ...)`) allows exact/quadratic Newton trial steps (`alpha1`) to accept immediately on Round 0 instead of burning unnecessary quad line-search dispatches on float32 curvature noise.
-   - Post-Hessian-refresh stagnation check (`iteration >= 3`): terminates immediately if `alpha == 0` (exact invariant state) or when scaled gradient norm `< 100 * tolerance` with scaled energy improvement `< 0.1 * tolerance`.
-
-5. **Optimistic Asynchronous Fixed-Step Pipelining, In-Place `RenderPoseBuffer` Publication & 16-Slot Compute Queue (`InxPhyGpuSceneRuntime`, `PhysicsGpuRenderBindings`, `VulkanComputeQueue`)**:
+1. Independent rigid bodies use a six-DOF AVBD primal block. The graph colors bodies that share a constraint. A 32-thread workgroup gathers each body's frozen Jacobians, reduces the local gradient and symmetric Hessian in a fixed order, and solves the full block. Colors run in order, followed by any bodies in the ordered overflow group.
+2. Reduced-coordinate scenes use the coupled mass factors and per-joint incidence lists. Both paths update the contact and joint forces after each primal sweep. The normal force sets the radius of the tangential friction disk. Only accepted substeps publish history and reactions.
+3. **Optimistic Asynchronous Fixed-Step Pipelining, In-Place `RenderPoseBuffer` Publication & 16-Slot Compute Queue (`InxPhyGpuSceneRuntime`, `PhysicsGpuRenderBindings`, `VulkanComputeQueue`)**:
    - The scene runtime uses `kMaxInFlightFixed = 4` to pipeline eligible GPU fixed steps and their `Packet::Preserve` copies on the FIFO queue.
    - Static-topology `RenderPoseBuffer` updates advance `PoseRevision` in $O(1)$ (`sync_rigidbodies_ms = 0.000 ms`) instead of scanning all scene renderers on the CPU.
    - Training code collects observations and applies actions through regular scene and component APIs. The world lifecycle advances physics, and supported compute consumers can use the published buffers.
@@ -91,10 +74,10 @@ Physics state and commands are exposed through the following APIs without a DLPa
 
 ---
 
-## 4. Solver Calibration Matrix (50 Hz Empirical Reference)
+## 4. Historical 50 Hz calibration of the CG solver
 
 | GPU Solver Config `(iterations, impedanceRatio, lineTol)` | 20-Layer Pyramid (60s) | 30° Hold / 32° Slide Ramp | Static GRF Error | `microduck` Determinism | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | `(16, 3.0, 0.01)` | FAIL (Step 1 cold-start short of layer 20) | PASS (`< 0.1 mm`) | `0.02%` | Bitwise Identical | Insufficient graph diameter reach for 20 layers |
 | `(20, 6.0, 0.01)` | WARN (Residual tangential micro-slip) | PASS (`< 0.1 mm`) | `0.03%` | Bitwise Identical | Over-stiffened tangential rows slow CG conditioning |
-| **`(20, 3.0, 0.01)` + Strong Wolfe (Production)** | **PASS (`< 0.2 mm` drift, 0 collapse)** | **PASS (`< 0.1 mm` / `< 1.5%` accel err)** | **`< 0.05%`** | **Bitwise Identical** | **Optimal physical accuracy + minimum CG / line-search cost** |
+| **`(20, 3.0, 0.01)` + Strong Wolfe (previous production configuration)** | **PASS (`< 0.2 mm` drift, 0 collapse)** | **PASS (`< 0.1 mm` / `< 1.5%` accel err)** | **`< 0.05%`** | **Bitwise Identical** | **Optimal physical accuracy + minimum CG / line-search cost** |

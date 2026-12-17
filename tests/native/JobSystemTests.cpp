@@ -381,6 +381,67 @@ void TestGroupAwareNestedWaitReleasesPermit()
     infernux::JobSystem::Shutdown();
 }
 
+void TestWorkerOnlyDependenciesReleaseAssetPermits()
+{
+    // Shader preparation runs a worker-only Asset ticket that waits for
+    // worker-only fragment groups. Exercise the real queued path, including
+    // nested dependencies and a pool whose Asset slots are all occupied.
+    for (const uint32_t workers : {1u, 2u, 4u}) {
+        infernux::JobSystem::Initialize(workers);
+        auto &jobs = infernux::JobSystem::Get();
+        for (const uint32_t limit : {1u, workers}) {
+            jobs.SetDomainConcurrency(infernux::JobDomain::Asset, limit);
+            for (uint32_t repetition = 0; repetition < 32; ++repetition) {
+                std::atomic<uint32_t> completed{0};
+                std::mutex startMutex;
+                std::condition_variable startCondition;
+                uint32_t started = 0;
+                std::vector<infernux::JobHandle> parents;
+                for (uint32_t parent = 0; parent < workers; ++parent) {
+                    parents.push_back(jobs.Schedule(
+                        [&] {
+                            if (limit == workers) {
+                                std::unique_lock lock(startMutex);
+                                ++started;
+                                startCondition.notify_all();
+                                Require(startCondition.wait_for(lock, std::chrono::seconds(2),
+                                                                [&] { return started == workers; }),
+                                        "Asset parent jobs did not occupy all permitted worker slots");
+                            }
+                            std::vector<infernux::JobHandle> groups;
+                            for (uint32_t group = 0; group < 4; ++group) {
+                                groups.push_back(jobs.Schedule(
+                                    [&] {
+                                        auto leaf = jobs.Schedule(
+                                            [&] { completed.fetch_add(1, std::memory_order_relaxed); },
+                                            infernux::JobDomain::Asset, infernux::JobPriority::Normal,
+                                            infernux::JobAffinity::WorkerOnly);
+                                        jobs.WaitDependency(leaf);
+                                    },
+                                    infernux::JobDomain::Asset, infernux::JobPriority::Normal,
+                                    infernux::JobAffinity::WorkerOnly));
+                            }
+                            for (const auto &group : groups)
+                                jobs.WaitDependency(group);
+                        },
+                        infernux::JobDomain::Asset, infernux::JobPriority::High,
+                        infernux::JobAffinity::WorkerOnly));
+                }
+                for (const auto &parent : parents) {
+                    Require(parent.WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(2)),
+                            "worker-only Asset dependency deadlocked under a legal domain limit");
+                    jobs.WaitPassive(parent);
+                }
+                Require(completed.load(std::memory_order_relaxed) == workers * 4,
+                        "worker-only Asset dependency lost a fragment task");
+            }
+            Require(jobs.GetDomainActiveCount(infernux::JobDomain::Asset) == 0,
+                    "worker-only Asset dependency leaked a domain permit");
+        }
+        infernux::JobSystem::Shutdown();
+    }
+}
+
 void TestPriorityAgingPreventsStarvation()
 {
     infernux::JobSystem::Initialize(1);
@@ -665,6 +726,7 @@ int main()
         TestDomainConcurrencyPermitAndProfilerCounters();
         TestTaskGroupCancellationAndException();
         TestGroupAwareNestedWaitReleasesPermit();
+        TestWorkerOnlyDependenciesReleaseAssetPermits();
         TestPriorityAgingPreventsStarvation();
         TestWaitHelpIsProfiled();
         TestInlineExecutionMode();

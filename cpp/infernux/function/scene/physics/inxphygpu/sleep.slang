@@ -14,37 +14,15 @@
 #include "solver_worlds.slang"
 #include "scene_joint_state.slang"
 
-// Header: tree, body, DOF and joint counts.
-// Layout: tree table, body-to-tree table, DOF table and dependency count.
-// Tree: first body, body count, first DOF and DOF count, followed by first joint,
-// joint count and sleep eligibility. DOF records hold tree and velocity scale.
-[[vk::binding(0, 0)]] StructuredBuffer<uint4> sleepModel;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint2> treeSleep; // quiet steps, sleeping group root or NoIndex
 [[vk::binding(2, 0)]] RWStructuredBuffer<TreeActivity> activity;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float> qvel;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> qacc;
 [[vk::binding(5, 0)]] StructuredBuffer<float> appliedForce;
-[[vk::binding(6, 0)]] StructuredBuffer<SpatialMotion> appliedWrench;
-[[vk::binding(7, 0)]] StructuredBuffer<uint> bodyMoved;
-[[vk::binding(8, 0)]] StructuredBuffer<uint4> sleepSettings; // quiet steps required, tolerance (float bits)
 [[vk::binding(9, 0)]] StructuredBuffer<Contact> contacts;
 [[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> contactCounts;
 [[vk::binding(11, 0)]] StructuredBuffer<uint4> constraintSettings;
 [[vk::binding(12, 0)]] StructuredBuffer<uint4> colliderTopology;
-[[vk::binding(13, 0)]] RWStructuredBuffer<Atomic<uint>> rowCounts;
-[[vk::binding(14, 0)]] RWStructuredBuffer<ConstraintRow> rows;
-[[vk::binding(15, 0)]] RWStructuredBuffer<ConstraintColumn> columns;
-[[vk::binding(16, 0)]] StructuredBuffer<uint2> treeDependencies;
-[[vk::binding(17, 0)]] StructuredBuffer<uint> dependencyActive;
-[[vk::binding(18, 0)]] RWStructuredBuffer<Atomic<uint>> awakeCounts; // total DOFs, joints and worlds
-[[vk::binding(19, 0)]] RWStructuredBuffer<uint2> awakeDofs;
-[[vk::binding(20, 0)]] RWStructuredBuffer<uint2> awakeJoints;
-[[vk::binding(21, 0)]] RWStructuredBuffer<uint4> awakeDispatches;
-[[vk::binding(22, 0)]] RWStructuredBuffer<float> qaccWarmstart;
-[[vk::binding(23, 0)]] StructuredBuffer<uint4> solverDispatchLayout;
-[[vk::binding(24, 0)]] RWStructuredBuffer<uint4> solverDispatches;
-[[vk::binding(25, 0)]] RWStructuredBuffer<Atomic<uint>> awakeWorldFlags;
-[[vk::binding(26, 0)]] RWStructuredBuffer<uint> awakeWorlds;
+[[vk::binding(22, 0)]] RWStructuredBuffer<float> previousAcceleration;
 [[vk::binding(27, 0)]] StructuredBuffer<ModelDimensions> sceneDimensions;
 [[vk::binding(28, 0)]] StructuredBuffer<BodyModel> sceneBodies;
 [[vk::binding(29, 0)]] StructuredBuffer<uint> sceneFixedSteps;
@@ -52,23 +30,14 @@
 [[vk::binding(31, 0)]] StructuredBuffer<uint4> sceneJointModels;
 [[vk::binding(33, 0)]] StructuredBuffer<uint> sceneStepStatus;
 [[vk::binding(34, 0)]] RWStructuredBuffer<SceneBodyActivity> sceneActivity;
-[[vk::binding(35, 0)]] StructuredBuffer<float2> sceneSleepSettings;
+[[vk::binding(35, 0)]] StructuredBuffer<float4> sceneSleepSettings; // Quiet time, point speed, numerical substeps.
 [[vk::binding(36, 0)]] StructuredBuffer<float> sceneCommandedForce;
 [[vk::binding(37, 0)]] StructuredBuffer<float> sceneTimestep;
 [[vk::binding(38, 0)]] StructuredBuffer<float> scenePositions;
 [[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
 [[vk::binding(40, 0)]] RWStructuredBuffer<float> sceneSmoothForce;
-[[vk::binding(41, 0)]] RWStructuredBuffer<float4> sceneSleepAnchors;
-
-uint4 treeRange(uint tree)
-{
-    return sleepModel[sleepModel[1].x + 2 * tree];
-}
-
-uint4 treePolicy(uint tree)
-{
-    return sleepModel[sleepModel[1].x + 2 * tree + 1];
-}
+[[vk::binding(41, 0)]] RWStructuredBuffer<SceneSleepSpheres> sceneSleepSpheres;
+[[vk::binding(42, 0)]] StructuredBuffer<float4> sceneGravity;
 
 uint parentOf<let Wake : bool>(uint base, uint tree)
 {
@@ -116,275 +85,30 @@ void linkTrees<let Wake : bool>(uint base, uint left, uint right)
     }
 }
 
-bool hasTreeActivity(uint world, uint tree, float tolerance, uint4 counts)
-{
-    if (treePolicy(tree).z == 0)
-        return true;
-    const uint4 range = treeRange(tree);
-    for (uint i = 0; i < range.y; ++i)
-    {
-        const uint index = world * counts.y + range.x + i;
-        const SpatialMotion wrench = appliedWrench[index];
-        if (bodyMoved[index] != 0 || any(wrench.angular.xyz != 0.0) || any(wrench.linear.xyz != 0.0))
-            return true;
-    }
-    const uint dofBase = world * counts.z;
-    const uint dofTable = sleepModel[1].z;
-    for (uint i = 0; i < range.w; ++i)
-    {
-        const uint dof = range.z + i;
-        const float speed = qvel[dofBase + dof];
-        const float scale = asfloat(sleepModel[dofTable + dof].y);
-        if (appliedForce[dofBase + dof] != 0.0 ||
-            (tolerance > 0.0 ? abs(scale * speed) >= tolerance : speed != 0.0))
-            return true;
-    }
-    return false;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void begin_tree_activity(uint3 id : SV_DispatchThreadID)
-{
-    const uint count = sleepModel[0].x;
-    if (id.x >= count)
-        return;
-    const uint index = id.y * count + id.x;
-    if (id.x == 0)
-        awakeWorldFlags[id.y].store(0u);
-    activity[index].wakeParent.store(id.x);
-    activity[index].islandParent.store(id.x);
-    activity[index].wakeAge.store(NoIndex);
-    activity[index].quietAge.store(NoIndex);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void link_sleeping_groups(uint3 id : SV_DispatchThreadID)
-{
-    const uint count = sleepModel[0].x;
-    if (id.x >= count)
-        return;
-    const uint base = id.y * count;
-    const uint root = treeSleep[base + id.x].y;
-    if (root != NoIndex && root != id.x)
-        linkTrees<true>(base, id.x, root);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void link_contact_wakes(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 limits = constraintSettings[0];
-    if (id.x >= min(contactCounts[id.y].load(), limits.y))
-        return;
-    const Contact contact = contacts[id.y * limits.y + id.x];
-    if ((contact.geometry.w & ContactConstraint) == 0)
-        return;
-    const uint4 counts = sleepModel[0];
-    const uint bodies = sleepModel[1].y;
-    const uint base = id.y * counts.x;
-    const uint firstBody = colliderTopology[contact.geometry.x].x;
-    const uint secondBody = colliderTopology[contact.geometry.y].x;
-    const uint first = sleepModel[bodies + firstBody].x;
-    const uint second = sleepModel[bodies + secondBody].x;
-    if (first != NoIndex && second != NoIndex)
-        linkTrees<true>(base, first, second);
-    else if (first != NoIndex && bodyMoved[id.y * counts.y + secondBody] != 0)
-        activity[base + first].wakeAge.store(0u);
-    else if (second != NoIndex && bodyMoved[id.y * counts.y + firstBody] != 0)
-        activity[base + second].wakeAge.store(0u);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void link_constraint_islands(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 limits = constraintSettings[0];
-    const uint count = rowCounts[2 * id.y].load();
-    if (id.x >= count || count > limits.z || rowCounts[2 * id.y + 1].load() > limits.w)
-        return;
-    const ConstraintRow row = rows[id.y * limits.z + id.x];
-    const uint base = id.y * sleepModel[0].x;
-    const uint dofTable = sleepModel[1].z;
-    const uint firstColumn = id.y * limits.w + row.layout.x;
-    uint first = NoIndex;
-    for (uint i = 0; i < row.layout.y; ++i)
-    {
-        const uint tree = sleepModel[dofTable + columns[firstColumn + i].dof].x;
-        if (first == NoIndex)
-            first = tree;
-        else if (tree != first)
-        {
-            linkTrees<true>(base, first, tree);
-            linkTrees<false>(base, first, tree);
-        }
-    }
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void link_tree_dependencies(uint3 id : SV_DispatchThreadID)
-{
-    const uint count = sleepModel[1].w;
-    if (id.x >= count)
-        return;
-    const uint enabled = dependencyActive[id.y * count + id.x];
-    if (enabled == 0u)
-        return;
-    const uint2 trees = treeDependencies[id.x];
-    const uint base = id.y * sleepModel[0].x;
-    linkTrees<true>(base, trees.x, trees.y);
-    if ((enabled & 2u) != 0)
-        linkTrees<false>(base, trees.x, trees.y);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void collect_tree_wakes(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 counts = sleepModel[0];
-    if (id.x >= counts.x)
-        return;
-    const uint base = id.y * counts.x;
-    const uint index = base + id.x;
-    const uint2 sleep = treeSleep[index];
-    uint age = activity[index].wakeAge.load();
-    if (sleep.y == NoIndex)
-        age = min(age, sleep.x);
-    else if (hasTreeActivity(id.y, id.x, 0.0, counts))
-        age = 0;
-    if (age != NoIndex)
-        activity[base + rootOf<true>(base, id.x)].wakeAge.min(age);
-}
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void clear_awake_work(uint3 id : SV_DispatchThreadID)
-{
-    awakeCounts[0].store(0u);
-    awakeCounts[1].store(0u);
-    awakeCounts[2].store(0u);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void publish_awake_work(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 counts = sleepModel[0];
-    if (id.x >= counts.x)
-        return;
-    const uint base = id.y * counts.x;
-    const uint index = base + id.x;
-    const uint root = rootOf<true>(base, id.x);
-    const uint age = activity[base + root].wakeAge.load();
-    if (age == NoIndex)
-        return;
-    if (root == id.x && awakeWorldFlags[id.y].load() == 0u)
-    {
-        if (awakeWorldFlags[id.y].exchange(1u) == 0u)
-            awakeWorlds[awakeCounts[2].add(1u)] = id.y;
-    }
-    if (treeSleep[index].y != NoIndex)
-        treeSleep[index] = uint2(age, NoIndex);
-    const uint4 range = treeRange(id.x);
-    const uint2 joint = treePolicy(id.x).xy;
-    const uint dofStart = awakeCounts[0].add(range.w);
-    const uint jointStart = awakeCounts[1].add(joint.y);
-    for (uint i = 0; i < range.w; ++i)
-        awakeDofs[dofStart + i] = uint2(range.z + i, id.y);
-    for (uint i = 0; i < joint.y; ++i)
-        awakeJoints[jointStart + i] = uint2(joint.x + i, id.y);
-}
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void emit_awake_dispatches(uint3 id : SV_DispatchThreadID)
-{
-    awakeDispatches[0] = linearDispatch<64>(awakeCounts[0].load());
-    awakeDispatches[1] = linearDispatch<64>(awakeCounts[1].load());
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void emit_awake_solver_dispatches(uint3 id : SV_DispatchThreadID)
-{
-    uint count, stride;
-    solverDispatchLayout.GetDimensions(count, stride);
-    if (id.x >= count)
-        return;
-    uint4 dispatch = solverDispatchLayout[id.x];
-    dispatch.y = awakeCounts[2].load();
-    solverDispatches[id.x] = dispatch;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void measure_tree_quiet(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 counts = sleepModel[0];
-    if (id.x >= counts.x)
-        return;
-    const uint base = id.y * counts.x;
-    const uint index = base + id.x;
-    const uint2 sleep = treeSleep[index];
-    if (sleep.y != NoIndex)
-        return;
-    const uint2 options = sleepSettings[id.y].xy;
-    const uint age = hasTreeActivity(id.y, id.x, asfloat(options.y), counts) ? 0 : min(sleep.x + 1, options.x);
-    treeSleep[index].x = age;
-    activity[base + rootOf<false>(base, id.x)].quietAge.min(age);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void finish_tree_sleep(uint3 id : SV_DispatchThreadID)
-{
-    const uint4 counts = sleepModel[0];
-    if (id.x >= counts.x)
-        return;
-    const uint base = id.y * counts.x;
-    const uint index = base + id.x;
-    const bool wasSleeping = treeSleep[index].y != NoIndex;
-    if (!wasSleeping)
-    {
-        const uint root = rootOf<false>(base, id.x);
-        if (activity[base + root].quietAge.load() < sleepSettings[id.y].x)
-            return;
-        treeSleep[index].y = root;
-    }
-    const uint4 range = treeRange(id.x);
-    const uint dofBase = id.y * counts.z + range.z;
-    for (uint i = 0; i < range.w; ++i)
-    {
-        qacc[dofBase + i] = 0.0;
-        if (wasSleeping)
-            qaccWarmstart[dofBase + i] = 0.0;
-        else
-            qvel[dofBase + i] = 0.0;
-    }
-}
-
 // Scene bodies are independent free trees. Their active contact and joint
-// edges use the same device union/find as articulated tree wakes.
+// edges use device union/find for connected sleep/wake islands.
 void beginSceneWake(uint3 id, ModelDimensions size)
 {
     const uint index = id.y * size.state.z + id.x;
     const uint2 dofs = sceneBodies[id.x].dofs.xy;
     SceneBodyActivity state = sceneActivity[index];
-    bool awake = dofs.y != 0 && (state.group == NoIndex || state.jointEdited != 0u);
+    bool forced = state.jointEdited != 0u;
     if (state.jointEdited != 0u)
     {
         state.marker = 0u;
         state.jointEdited = 0u;
         sceneActivity[index] = state;
     }
-    for (uint dof = 0; dof < dofs.y && !awake; ++dof)
-        awake = appliedForce[id.y * size.state.y + dofs.x + dof] != 0.0;
-    activity[index].wakeParent.store(min(id.x, state.group));
+    for (uint dof = 0; dof < dofs.y && !forced; ++dof)
+        forced = appliedForce[id.y * size.state.y + dofs.x + dof] != 0.0;
+    const bool awake = dofs.y != 0 && (state.group == NoIndex || forced);
+    // Joint islands retain their group root across sleep; contact sleepers link via live touching edges.
+    activity[index].wakeParent.store(awake ? id.x : min(id.x, state.group));
     activity[index].islandParent.store(id.x);
-    activity[index].wakeAge.store(awake ? 0u : NoIndex);
-    activity[index].quietAge.store(0u); // Counts supports until wake resolution.
+    activity[index].wakeAge.store(!awake ? NoIndex : (forced || state.marker == 0u ? 0u : 2u));
+    activity[index].quietAge.store(0u); // Low 16 bits: stationary supports; high 16 bits: coupled dynamic/joint/moving touches.
+    activity[index].proximityPeer.store(0u);
+    activity[index].deferredSleeper.store(NoIndex);
 }
 
 [shader("compute")]
@@ -409,60 +133,212 @@ bool sceneSupportMoves(uint world, uint body, ModelDimensions size)
     return motion.step == step && (any(motion.linear.xyz != 0.0) || any(motion.angular.xyz != 0.0));
 }
 
-void linkScenePair<let CountContacts : bool>(uint world, uint2 bodies)
+void recordProximityPeer(uint index, uint peer)
+{
+    const uint encoded = peer + 1u;
+    const uint previous = activity[index].proximityPeer.compareExchange(0u, encoded);
+    if (previous != 0u && previous != encoded)
+        activity[index].proximityPeer.store(NoIndex);
+}
+
+float proximityClosingTravel(uint worldDofs, BodyModel body, float3 direction, float h, float gap)
+{
+    if (body.hierarchy.x != 0u || body.hierarchy.z != 1u || body.dofs.y != 6u ||
+        body.subtree.y != 1u || body.subtree.w != 0u)
+        return gap;
+    const uint dof = worldDofs + body.dofs.x;
+    const float3 velocity = float3(qvel[dof], qvel[dof + 1u], qvel[dof + 2u]);
+    const float3 acceleration = float3(qacc[dof], qacc[dof + 1u], qacc[dof + 2u]);
+    const float3 spin = float3(qvel[dof + 3u], qvel[dof + 4u], qvel[dof + 5u]);
+    const float3 spinAccel = float3(qacc[dof + 3u], qacc[dof + 4u], qacc[dof + 5u]);
+    const float lever = length(body.inertialPosition.xyz) + length(body.sleepExtents.xyz);
+    const float vClose = max(0.0, dot(velocity, direction)) + length(spin) * lever;
+    const float aClose = max(0.0, dot(acceleration, direction)) + (length(spinAccel) + dot(spin, spin)) * lever;
+    // Bound velocity and acceleration separately because warm starting can oppose the acceleration term.
+    return h * (vClose + h * aClose);
+}
+
+// 0: energetic impact/command (wakes full connected sleeping island),
+// 1: moderate local motion (wakes direct touching sleeper),
+// 2: quiet boundary body (keeps adjacent sleepers at rest).
+uint awakeContactWakeTier(uint world, uint base, uint awakeBody, ModelDimensions size, bool supportsSleeperFromBelow)
+{
+    if (activity[base + awakeBody].wakeAge.load() == 0u)
+        return 0u;
+    const BodyModel body = worldBody(sceneBodies, world, awakeBody);
+    if (body.hierarchy.x != 0u || body.hierarchy.z != 1u || body.dofs.y != 6u || body.subtree.y != 1u)
+        return 0u;
+    const uint dof = world * size.state.y + body.dofs.x;
+    const float3 velocity = float3(qvel[dof], qvel[dof + 1u], qvel[dof + 2u]);
+    const float3 spin = float3(qvel[dof + 3u], qvel[dof + 4u], qvel[dof + 5u]);
+    const float lever = length(body.inertialPosition.xyz) + length(body.sleepExtents.xyz);
+    const float pointSpeed = length(velocity) + length(spin) * lever;
+    const uint worlds = constraintSettings[1].z;
+    const float sleepPointSpeed = 2.0 * asfloat(constraintSettings[worlds + 4u].z);
+    if (pointSpeed > max(40.0 * sleepPointSpeed, 0.20))
+        return 0u;
+    const float localWakeSpeed = supportsSleeperFromBelow ? 2.0 * sleepPointSpeed : max(5.0 * sleepPointSpeed, 0.05);
+    if (pointSpeed > localWakeSpeed)
+        return 1u;
+    return 2u;
+}
+
+void linkScenePair<let ContactEdge : bool>(uint world, uint2 bodies, bool touching,
+                                          float4 proximity = float4(0.0))
 {
     const ModelDimensions size = sceneDimensions[0];
     const uint base = world * size.state.z;
     const bool a = sceneBodies[bodies.x].dofs.y != 0;
     const bool b = sceneBodies[bodies.y].dofs.y != 0;
-    if (CountContacts)
-    {
-        if (a)
-            activity[base + bodies.x].quietAge.add(1u);
-        if (b)
-            activity[base + bodies.y].quietAge.add(1u);
-    }
     const bool sleepingA = a && sceneActivity[base + bodies.x].group != NoIndex;
     const bool sleepingB = b && sceneActivity[base + bodies.y].group != NoIndex;
-    if (a && b)
+    if (!ContactEdge)
     {
-        // Every constraint between dynamic bodies must stay within one solver island.
-        linkTrees<false>(base, bodies.x, bodies.y);
-        if (!CountContacts)
+        if (a)
+            activity[base + bodies.x].quietAge.or(0x40000000u);
+        if (b)
+            activity[base + bodies.y].quietAge.or(0x40000000u);
+        if (a && b)
         {
-            // Jointed pairs wake together.
+            linkTrees<false>(base, bodies.x, bodies.y);
             if (sleepingA || sleepingB)
                 linkTrees<true>(base, bodies.x, bodies.y);
         }
-        else if (sleepingA && sleepingB)
+        else if (a || b)
         {
-            // Propagate lost-support wakes across connected sleeping stacks.
-            linkTrees<true>(base, bodies.x, bodies.y);
+            const uint movable = a ? bodies.x : bodies.y;
+            const uint support = a ? bodies.y : bodies.x;
+            if ((sleepingA || sleepingB) && sceneSupportMoves(world, support, size))
+                activity[base + movable].wakeAge.min(0u);
         }
-        else if (sleepingA && sceneActivity[base + bodies.y].marker == 0u)
+        return;
+    }
+
+    const bool supportMoves = (a != b) && sceneSupportMoves(world, a ? bodies.y : bodies.x, size);
+    if (touching)
+    {
+        const float3 gravity = sceneGravity[world].xyz;
+        const float gNorm = length(gravity);
+        const float upDot = gNorm > 1.0e-6 ? dot(proximity.xyz, -gravity / gNorm) : 0.0;
+        if (a)
         {
-            // Only an actively moving or externally forced body wakes a sleeping neighbor.
-            activity[base + bodies.x].wakeAge.store(0u);
+            if (b || supportMoves)
+                activity[base + bodies.x].quietAge.or(0x40000000u);
+            const bool bodyGravA = gNorm > 1.0e-6 && sceneBodies[bodies.x].subtreeMass.y < 0.999;
+            if (!bodyGravA || upDot < -0.20)
+            {
+                const uint inc = (!b && !supportMoves) ? 1u : (sleepingB ? 0x400u : 0x100000u);
+                activity[base + bodies.x].quietAge.add(inc);
+            }
         }
-        else if (sleepingB && sceneActivity[base + bodies.x].marker == 0u)
+        if (b)
         {
-            activity[base + bodies.y].wakeAge.store(0u);
+            if (a || supportMoves)
+                activity[base + bodies.y].quietAge.or(0x40000000u);
+            const bool bodyGravB = gNorm > 1.0e-6 && sceneBodies[bodies.y].subtreeMass.y < 0.999;
+            if (!bodyGravB || upDot > 0.20)
+            {
+                const uint inc = (!a && !supportMoves) ? 1u : (sleepingA ? 0x400u : 0x100000u);
+                activity[base + bodies.y].quietAge.add(inc);
+            }
+        }
+    }
+    const bool checkProximity = !touching && (constraintSettings[1].w & UncoupledProximitySleep) != 0u;
+    if (checkProximity)
+    {
+        if (a && b)
+        {
+            recordProximityPeer(base + bodies.x, bodies.y);
+            recordProximityPeer(base + bodies.y, bodies.x);
+        }
+        else if (a != b)
+        {
+            const uint movable = a ? bodies.x : bodies.y;
+            const uint support = a ? bodies.y : bodies.x;
+            const bool sleepingMovable = a ? sleepingA : sleepingB;
+            if (supportMoves)
+            {
+                recordProximityPeer(base + movable, support);
+            }
+            else if (!sleepingMovable && proximity.w > 0.0)
+            {
+                const float h = asfloat(constraintSettings[2u + world].x);
+                const float3 dir = a ? proximity.xyz : -proximity.xyz;
+                if (proximityClosingTravel(world * size.state.y, sceneBodies[movable], dir, h, proximity.w) >= proximity.w)
+                    recordProximityPeer(base + movable, support);
+            }
+        }
+    }
+    if (a && b)
+    {
+        // Only joints share a permanent sleep island; sleeping contacts link in the wake tree
+        // while quiet boundary neighbors keep adjacent sleepers retired until real motion arrives.
+        if (touching)
+        {
+            if (sleepingA != sleepingB)
+            {
+                const uint awake = sleepingA ? bodies.y : bodies.x;
+                const uint sleeper = sleepingA ? bodies.x : bodies.y;
+                const float3 gravity = sceneGravity[world].xyz;
+                const float gNorm = length(gravity);
+                bool supportsFromBelow = false;
+                if (gNorm > 1.0e-6)
+                {
+                    const float upDot = dot(proximity.xyz, -gravity / gNorm);
+                    supportsFromBelow = (awake == bodies.x && upDot > 0.50) ||
+                                        (awake == bodies.y && upDot < -0.50);
+                }
+                const uint tier = awakeContactWakeTier(world, base, awake, size, supportsFromBelow);
+                if (tier <= 1u)
+                    activity[base + sleeper].wakeAge.min(tier);
+            }
+        }
+        else if (sleepingA != sleepingB)
+        {
+            const uint awake = sleepingA ? bodies.y : bodies.x;
+            const uint sleeper = sleepingA ? bodies.x : bodies.y;
+            const uint tier = awakeContactWakeTier(world, base, awake, size, false);
+            if (tier >= 2u)
+                return;
+            if (checkProximity && proximity.w > 0.0)
+            {
+                const float h = asfloat(constraintSettings[2u + world].x);
+                const uint worldDofs = world * size.state.y;
+                const float travel = proximityClosingTravel(worldDofs, sceneBodies[bodies.x], proximity.xyz, h,
+                                                            proximity.w) +
+                    proximityClosingTravel(worldDofs, sceneBodies[bodies.y], -proximity.xyz, h, proximity.w);
+                if (travel < proximity.w)
+                {
+                    if (tier == 0u)
+                    {
+                        const uint previous = activity[base + awake].deferredSleeper.exchange(sleeper);
+                        if (previous != NoIndex && previous != sleeper)
+                            activity[base + previous].wakeAge.min(0u);
+                    }
+                    return;
+                }
+            }
+            activity[base + sleeper].wakeAge.min(tier);
         }
     }
     else if (a || b)
     {
         const uint movable = a ? bodies.x : bodies.y;
-        const uint support = a ? bodies.y : bodies.x;
-        if ((sleepingA || sleepingB) && sceneSupportMoves(world, support, size))
-            activity[base + movable].wakeAge.store(0u);
+        if ((sleepingA || sleepingB) && supportMoves)
+            activity[base + movable].wakeAge.min(0u);
     }
 }
 
 void linkSceneContact(uint world, uint index, uint capacity)
 {
     const Contact contact = contacts[world * capacity + index];
-    if ((contact.geometry.w & ContactConstraint) != 0)
-        linkScenePair<true>(world, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x));
+    const uint flags = contact.geometry.w;
+    if ((flags & ContactConstraint) == 0 || (flags & (ContactProximity | ContactManifoldSupport)) == 0)
+        return;
+    const float gap = contact.tangentAdhesion.w == 0.0 ?
+        contact.positionDistance.w - contact.normalMargin.w - contact.bitangent.w : 0.0;
+    linkScenePair<true>(world, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x),
+                        (flags & ContactManifoldSupport) != 0, float4(contact.normalMargin.xyz, gap));
 }
 
 [shader("compute")]
@@ -485,7 +361,7 @@ void link_scene_joint_wakes(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     if (id.x < sceneJointModels[0].x && fixedDispatchWorldEnabled(id.y))
-        linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz);
+        linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz, true);
 }
 
 void collectSceneWake(uint3 id, ModelDimensions size)
@@ -493,12 +369,31 @@ void collectSceneWake(uint3 id, ModelDimensions size)
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
     const SceneBodyActivity state = sceneActivity[index];
-    const bool lostSupport = state.group != NoIndex && activity[index].quietAge.load() < state.supports;
+    const uint counts = activity[index].quietAge.load();
+    const uint staticPts = counts & 0x3ffu;
+    const uint sleepPts = (counts >> 10u) & 0x3ffu;
+    const uint awakePts = (counts >> 20u) & 0x3ffu;
+    const uint anySupport = uint((staticPts | sleepPts | awakePts) != 0u);
+    const uint prevStatic = state.supports & 0x3ffu;
+    const uint prevSleep = (state.supports >> 10u) & 0x3ffu;
+    const uint prevAny = (state.supports >> 20u) & 1u;
+    const bool lostSupport = state.group != NoIndex && state.supports != NoIndex &&
+                             (staticPts < prevStatic || (sleepPts < prevSleep && awakePts == 0u) ||
+                              (prevAny != 0u && anySupport == 0u));
+    const uint deferred = activity[index].deferredSleeper.load();
+    // Another constraint can drive either endpoint into the open gap this substep.
+    if (deferred != NoIndex &&
+        (activity[index].proximityPeer.load() != deferred + 1u ||
+         activity[base + deferred].proximityPeer.load() != id.x + 1u ||
+         (counts & 0x40000000u) != 0u || (activity[base + deferred].quietAge.load() & 0x40000000u) != 0u))
+        activity[base + rootOf<true>(base, deferred)].wakeAge.min(0u);
+    if (lostSupport)
+        activity[index].wakeAge.min(1u);
     if (lostSupport || activity[index].wakeAge.load() == 0u)
     {
         const uint root = rootOf<true>(base, id.x);
-        if (lostSupport || root != id.x)
-            activity[base + root].wakeAge.store(0u);
+        if (root != id.x)
+            activity[base + root].wakeAge.min(0u);
     }
 }
 
@@ -517,8 +412,14 @@ void resolveSceneWake(uint3 id, ModelDimensions size)
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
     SceneBodyActivity state = sceneActivity[index];
-    state.supports = activity[index].quietAge.exchange(NoIndex);
-    if (state.group != NoIndex && activity[base + rootOf<true>(base, id.x)].wakeAge.load() == 0u)
+    const uint counts = activity[index].quietAge.exchange(NoIndex);
+    activity[index].deferredSleeper.store(NoIndex);
+    const uint staticPts = min(counts & 0x3ffu, 0x3ffu);
+    const uint sleepPts = min((counts >> 10u) & 0x3ffu, 0x3ffu);
+    const uint anySupport = uint((counts & 0x3fffffffu) != 0u);
+    state.supports = staticPts | (sleepPts << 10u) | (anySupport << 20u);
+    if (state.group != NoIndex &&
+        (activity[index].wakeAge.load() <= 1u || activity[base + rootOf<true>(base, id.x)].wakeAge.load() == 0u))
     {
         state.group = NoIndex;
         state.marker = 0;
@@ -531,7 +432,7 @@ void resolveSceneWake(uint3 id, ModelDimensions size)
         for (uint dof = 0; dof < dofs.y; ++dof)
         {
             qacc[first + dof] = 0.0;
-            qaccWarmstart[first + dof] = 0.0;
+            previousAcceleration[first + dof] = 0.0;
             sceneSmoothForce[first + dof] = 0.0;
         }
     }
@@ -556,6 +457,197 @@ void syncSceneActivityStorage()
     }
 }
 
+groupshared Atomic<uint> wakeConeFlags;
+groupshared uint wakeConeUniform;
+
+uint loadWakeConeUniform(uint lane, uint value)
+{
+    if (lane == 0u)
+        wakeConeUniform = value;
+#ifdef INX_SHADER_TARGET_WGSL
+    return workgroupUniformLoad(wakeConeUniform);
+#else
+    GroupMemoryBarrierWithGroupSync();
+    const uint result = wakeConeUniform;
+    GroupMemoryBarrierWithGroupSync();
+    return result;
+#endif
+}
+
+bool sleepingBodyWakes(uint base, uint body)
+{
+    return activity[base + body].wakeAge.load() <= 1u ||
+           activity[base + rootOf<true>(base, body)].wakeAge.load() == 0u;
+}
+
+bool sleepingBodyEnergeticWake(uint base, uint body)
+{
+    return activity[base + body].wakeAge.load() == 0u ||
+           activity[base + rootOf<true>(base, body)].wakeAge.load() == 0u;
+}
+
+// Expand energetic impacts by one additional contact hop so immediate backing
+// bodies participate on the impact substep, then wake any supported load cone
+// above woken sleepers without linking distant floor piles horizontally.
+void propagateContactWakeCone(uint world, bool enabled, uint lane, ModelDimensions size)
+{
+    const uint nb = enabled ? size.state.z : 0u;
+    const uint base = enabled ? world * size.state.z : 0u;
+    if (lane == 0u)
+        wakeConeFlags.store(0u);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint anyWoken = 0u;
+    for (uint body = lane; body < nb; body += ContactWorkGroupSize)
+    {
+        if (sceneBodies[body].dofs.y != 0u && sceneActivity[base + body].group != NoIndex &&
+            sleepingBodyWakes(base, body))
+            anyWoken = 1u;
+    }
+    if (anyWoken != 0u)
+        wakeConeFlags.or(1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (loadWakeConeUniform(lane, uint(enabled && wakeConeFlags.load() != 0u)) == 0u)
+        return;
+
+    const uint ng = constraintSettings[0].x;
+    const uint capacity = constraintSettings[0].y;
+    const uint count = min(contactCounts[world].load(), capacity);
+    const uint contactBase = world * capacity;
+
+    // Second undirected hop around energetic wakes (wakeAge == 0).
+    for (uint index = lane; index < count; index += ContactWorkGroupSize)
+    {
+        const Contact contact = contacts[contactBase + index];
+        const uint flags = contact.geometry.w;
+        if ((flags & ContactConstraint) == 0u || (flags & ContactManifoldSupport) == 0u)
+            continue;
+        const uint2 bodies = uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x);
+        const bool a = bodies.x != 0u && colliderTopology[ng + bodies.x].x != NoIndex;
+        const bool b = bodies.y != 0u && colliderTopology[ng + bodies.y].x != NoIndex;
+        if (!a || !b)
+            continue;
+        if (sceneActivity[base + bodies.x].group == NoIndex || sceneActivity[base + bodies.y].group == NoIndex)
+            continue;
+        const bool wakeA = sleepingBodyEnergeticWake(base, bodies.x);
+        const bool wakeB = sleepingBodyEnergeticWake(base, bodies.y);
+        if (wakeA && !wakeB)
+            activity[base + bodies.y].wakeAge.min(1u);
+        else if (wakeB && !wakeA)
+            activity[base + bodies.x].wakeAge.min(1u);
+    }
+    syncSceneActivityStorage();
+
+    const float3 gravity = sceneGravity[world].xyz;
+    const float gravityNorm = length(gravity);
+    if (loadWakeConeUniform(lane, uint(gravityNorm > 1.0e-6)) == 0u)
+        return;
+    const float3 up = -gravity / gravityNorm;
+
+    for (uint pass = 0u; pass < 16u; ++pass)
+    {
+        if (lane == 0u)
+            wakeConeFlags.store(0u);
+        GroupMemoryBarrierWithGroupSync();
+
+        uint localChanged = 0u;
+        for (uint index = lane; index < count; index += ContactWorkGroupSize)
+        {
+            const Contact contact = contacts[contactBase + index];
+            const uint flags = contact.geometry.w;
+            if ((flags & ContactConstraint) == 0u || (flags & ContactManifoldSupport) == 0u)
+                continue;
+            const uint2 bodies = uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x);
+            const bool a = bodies.x != 0u && colliderTopology[ng + bodies.x].x != NoIndex;
+            const bool b = bodies.y != 0u && colliderTopology[ng + bodies.y].x != NoIndex;
+            if (!a || !b)
+                continue;
+            if (sceneActivity[base + bodies.x].group == NoIndex || sceneActivity[base + bodies.y].group == NoIndex)
+                continue;
+            const float upDot = dot(contact.normalMargin.xyz, up);
+            if (abs(upDot) <= 0.25)
+                continue;
+            const uint lower = upDot > 0.0 ? bodies.x : bodies.y;
+            const uint upper = upDot > 0.0 ? bodies.y : bodies.x;
+            if (sleepingBodyWakes(base, lower) && !sleepingBodyWakes(base, upper))
+            {
+                const uint prev = activity[base + upper].wakeAge.min(1u);
+                if (prev > 1u)
+                    localChanged = 1u;
+            }
+        }
+        if (localChanged != 0u)
+            wakeConeFlags.or(1u);
+        syncSceneActivityStorage();
+        GroupMemoryBarrierWithGroupSync();
+        if (loadWakeConeUniform(lane, wakeConeFlags.load()) == 0u)
+            break;
+    }
+}
+
+void expandSceneContactWake<let IncludeImpactHop : bool>(uint world, uint index, uint capacity)
+{
+    const Contact contact = contacts[world * capacity + index];
+    const uint flags = contact.geometry.w;
+    if ((flags & ContactConstraint) == 0u || (flags & ContactManifoldSupport) == 0u)
+        return;
+    const uint ng = constraintSettings[0].x;
+    const uint2 bodies = uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x);
+    const bool a = bodies.x != 0u && colliderTopology[ng + bodies.x].x != NoIndex;
+    const bool b = bodies.y != 0u && colliderTopology[ng + bodies.y].x != NoIndex;
+    if (!a || !b)
+        return;
+    const uint base = world * sceneDimensions[0].state.z;
+    if (sceneActivity[base + bodies.x].group == NoIndex || sceneActivity[base + bodies.y].group == NoIndex)
+        return;
+    if (IncludeImpactHop)
+    {
+        const bool energeticA = sleepingBodyEnergeticWake(base, bodies.x);
+        const bool energeticB = sleepingBodyEnergeticWake(base, bodies.y);
+        if (energeticA && !energeticB)
+            activity[base + bodies.y].wakeAge.min(1u);
+        else if (energeticB && !energeticA)
+            activity[base + bodies.x].wakeAge.min(1u);
+    }
+    const float3 gravity = sceneGravity[world].xyz;
+    const float gravityNorm = length(gravity);
+    if (gravityNorm <= 1.0e-6)
+        return;
+    const float upDot = dot(contact.normalMargin.xyz, -gravity / gravityNorm);
+    if (abs(upDot) <= 0.25)
+        return;
+    const uint lower = upDot > 0.0 ? bodies.x : bodies.y;
+    const uint upper = upDot > 0.0 ? bodies.y : bodies.x;
+    if (sleepingBodyWakes(base, lower))
+        activity[base + upper].wakeAge.min(1u);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void expand_tiled_impact_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
+        return;
+    const uint capacity = constraintSettings[0].y;
+    const uint index = tile.y + lane;
+    if (index < min(contactCounts[tile.x].load(), capacity))
+        expandSceneContactWake<true>(tile.x, index, capacity);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void expand_tiled_upward_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
+        return;
+    const uint capacity = constraintSettings[0].y;
+    const uint index = tile.y + lane;
+    if (index < min(contactCounts[tile.x].load(), capacity))
+        expandSceneContactWake<false>(tile.x, index, capacity);
+}
+
 void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool, let Broken : bool>(uint3 group, uint lane)
 {
     const uint world = solverDispatchId(group).y;
@@ -576,13 +668,18 @@ void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool, le
     {
         if (enabled && lane < sceneJointModels[0].x &&
             (!Broken || sceneJointState[world * sceneJointModels[0].x + lane].x == 0u))
-            linkScenePair<false>(world, sceneJointModels[1 + SceneJointWords * lane].yz);
+            linkScenePair<false>(world, sceneJointModels[1 + SceneJointWords * lane].yz, true);
     }
     if (HasJoints || HasContacts)
         syncSceneActivityStorage();
     for (uint body = lane; body < bodies; body += ContactWorkGroupSize)
         collectSceneWake(uint3(body, world, 0), size);
     syncSceneActivityStorage();
+    if (HasContacts)
+    {
+        propagateContactWakeCone(world, enabled, lane, size);
+        syncSceneActivityStorage();
+    }
     for (uint body = lane; body < bodies; body += ContactWorkGroupSize)
         resolveSceneWake(uint3(body, world, 0), size);
 }
@@ -636,7 +733,34 @@ void link_watched_scene_joint_wakes(uint3 id : SV_DispatchThreadID)
     id = solverDispatchId(id);
     if (fixedDispatchWorldEnabled(id.y) && id.x < sceneJointModels[0].x &&
         sceneJointState[id.y * sceneJointModels[0].x + id.x].x == 0u)
-        linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz);
+        linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz, true);
+}
+
+bool includeSleepPoint(inout float4 sphere, float3 point, float limit)
+{
+    const float3 offset = point - sphere.xyz;
+    const float squared = dot(offset, offset);
+    if (squared <= sphere.w * sphere.w)
+        return true;
+    const float distance = sqrt(squared);
+    const float radius = 0.5 * (sphere.w + distance);
+    sphere.xyz += ((radius - sphere.w) / distance) * offset;
+    sphere.w = radius;
+    return radius <= limit;
+}
+
+bool beginsSleepObservation(uint world, float quietTime, float dt, uint substeps)
+{
+    // Keep the observation longer than the required quiet interval so a body
+    // that settles between resets can qualify before the next aligned reset.
+    const float period = min(ceil(2.0 * quietTime / (dt * float(substeps))), 2147483648.0);
+    if (sceneFixedSteps[world] % max(1u, uint(period)) != 0u)
+        return false;
+    if (substeps == 1u)
+        return true;
+    uint count, stride;
+    sceneFixedSteps.GetDimensions(count, stride);
+    return sceneFixedSteps[count - 1u] == 0u;
 }
 
 void measureSceneQuiet(uint3 id)
@@ -647,16 +771,16 @@ void measureSceneQuiet(uint3 id)
     const BodyModel body = worldBody(sceneBodies, id.y, id.x);
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
-    activity[index].wakeAge.store(NoIndex);
     const SceneBodyActivity state = sceneActivity[index];
     if (body.dofs.y == 0 || state.group != NoIndex)
         return;
     if (body.hierarchy.x != 0u || body.hierarchy.z != 1u || body.subtree.y > 1u ||
         sceneFreeJoints[body.hierarchy.y].indices.x != JointFree)
     {
-        sceneSleepAnchors[2u * index] = float4(0.0);
         sceneActivity[index].marker = 0u;
-        activity[base + rootOf<false>(base, id.x)].quietAge.min(0u);
+        const uint root = rootOf<false>(base, id.x);
+        activity[base + root].quietAge.min(0u);
+        activity[base + root].deferredSleeper.min(0u);
         return;
     }
     const JointModel joint = sceneFreeJoints[body.hierarchy.y];
@@ -664,105 +788,182 @@ void measureSceneQuiet(uint3 id)
     const uint p = id.y * size.state.x + joint.indices.y;
     const float3 origin = float3(scenePositions[p], scenePositions[p + 1u], scenePositions[p + 2u]);
     const float4 rotation = float4(scenePositions[p + 3u], scenePositions[p + 4u], scenePositions[p + 5u], scenePositions[p + 6u]);
-    const float3 spin = rotateVector(float3(qvel[v + 3u], qvel[v + 4u], qvel[v + 5u]), rotation);
-    const float3 offset = rotateVector(body.inertialPosition.xyz, rotation);
-    const float3 com = origin + offset;
-    const float3 speed = float3(qvel[v], qvel[v + 1u], qvel[v + 2u]) + cross(spin, offset);
-    const float bound = length(speed) + body.subtreeMass.z * length(spin);
-    const float2 options = sceneSleepSettings[id.y];
+    const float3 com = origin + rotateVector(body.inertialPosition.xyz, rotation);
+    const float3 extents = body.sleepExtents.xyz;
+    const float3 localA = extents.x < extents.y && extents.x <= extents.z
+                             ? float3(0.0, extents.y, 0.0) : float3(extents.x, 0.0, 0.0);
+    const float3 localB = extents.z < min(extents.x, extents.y)
+                             ? float3(0.0, extents.y, 0.0) : float3(0.0, 0.0, extents.z);
+    const float3 pointA = com + rotateVector(localA, rotation);
+    const float3 pointB = com + rotateVector(localB, rotation);
+    const float4 options = sceneSleepSettings[id.y];
     const float dt = sceneTimestep[id.y];
     bool unforced = true;
     for (uint dof = 0u; dof < 6u && unforced; ++dof)
         unforced = appliedForce[v + dof] == 0.0 && sceneCommandedForce[v + dof] == 0.0;
 
-    // Track net world-space surface-point drift from a pose anchor over quietTime (options.x),
-    // matching Jolt's bounding-sphere sleep detector. Zero-mean solver micro-vibrations in resting
-    // contact stacks stay inside maxDrift = options.x * options.y regardless of instantaneous 1/dt
-    // velocity jitter, while any body steadily moving or swinging past a turning point exits the
-    // sphere before quietTime elapses and re-centers its anchor.
-    const uint anchorSlot = 2u * index;
-    const float maxDrift = options.x * options.y;
-    const float warmupTime = 0.15 * options.x;
-    const float4 prevAnchor = sceneSleepAnchors[anchorSlot];
-    const float prevTimer = prevAnchor.w;
-    // Detect external resets where body_controls or wake resolution cleared state.marker to 0.
-    const bool externallyReset = prevTimer >= warmupTime && state.marker == 0u;
-
-    float nextTimer = 0.0;
-    uint duration = 0u;
-    if (!unforced || (options.y <= 0.0 && bound > 0.0))
+    float duration = 0.0;
+    uint marker = 0u;
+    if (unforced)
     {
-        sceneSleepAnchors[anchorSlot] = float4(com, 0.0);
-    }
-    else if (prevTimer <= 0.0 || externallyReset)
-    {
-        nextTimer = min(options.x, dt);
-        sceneSleepAnchors[anchorSlot] = float4(com, nextTimer);
-        sceneSleepAnchors[anchorSlot + 1u] = rotation;
-        if (bound <= options.y || nextTimer >= warmupTime)
-            duration = asuint(nextTimer);
-    }
-    else
-    {
-        const float4 anchorRot = sceneSleepAnchors[anchorSlot + 1u];
-        const float4 alignedRot = dot(rotation, anchorRot) < 0.0 ? -anchorRot : anchorRot;
-        const float drift = length(com - prevAnchor.xyz) + body.subtreeMass.z * 2.0 * length(rotation - alignedRot);
-        if (drift <= maxDrift)
+        SceneSleepSpheres spheres = {float4(com, 0.0), float4(pointA, 0.0), float4(pointB, 0.0)};
+        marker = SceneSleepObservationSeed;
+        // Shared expiry prevents old motion in a few bodies from indefinitely
+        // vetoing an otherwise quiet island. Each body still measures its own motion.
+        if (state.marker != 0u)
         {
-            nextTimer = min(options.x, prevTimer + dt);
-            sceneSleepAnchors[anchorSlot] = float4(prevAnchor.xyz, nextTimer);
-            if (bound <= options.y || nextTimer >= warmupTime)
-                duration = asuint(nextTimer);
+            SceneSleepSpheres observed = sceneSleepSpheres[index];
+            const float limit = options.x * options.y;
+            const float oldDuration = asfloat(state.marker & ~SceneSleepObservationSeed);
+            if (!beginsSleepObservation(id.y, options.x, dt, uint(options.z)))
+            {
+                if (includeSleepPoint(observed.centerOfMass, com, limit) &&
+                    includeSleepPoint(observed.surfaceA, pointA, limit) &&
+                    includeSleepPoint(observed.surfaceB, pointB, limit))
+                {
+                    spheres = observed;
+                    duration = min(options.x, oldDuration + dt);
+                    marker = asuint(duration);
+                }
+            }
+            else if (oldDuration >= 0.5 * options.x &&
+                     includeSleepPoint(observed.centerOfMass, com, 0.5 * limit) &&
+                     includeSleepPoint(observed.surfaceA, pointA, 0.5 * limit) &&
+                     includeSleepPoint(observed.surfaceB, pointB, 0.5 * limit))
+            {
+                duration = oldDuration >= options.x ? options.x : 0.5 * options.x;
+                marker = asuint(duration);
+            }
         }
-        else
-        {
-            nextTimer = min(options.x, dt);
-            sceneSleepAnchors[anchorSlot] = float4(com, nextTimer);
-            sceneSleepAnchors[anchorSlot + 1u] = rotation;
-            if (bound <= options.y)
-                duration = asuint(nextTimer);
-        }
+        sceneSleepSpheres[index] = spheres;
     }
-    sceneActivity[index].marker = duration;
-    activity[base + rootOf<false>(base, id.x)].quietAge.min(duration);
+    sceneActivity[index].marker = marker;
+    const uint root = rootOf<false>(base, id.x);
+    const uint quietBits = asuint(duration);
+    activity[base + root].quietAge.min(quietBits);
+    activity[base + root].deferredSleeper.min(quietBits);
 }
 
-void propagateContactQuietEdge(uint world, uint index, uint capacity, uint nb)
+void vetoSceneContactSleep(uint world, uint index, uint capacity)
 {
     const Contact contact = contacts[world * capacity + index];
-    if ((contact.geometry.w & ContactConstraint) == 0u)
+    const uint flags = contact.geometry.w;
+    if ((flags & ContactConstraint) == 0u || (flags & ContactManifoldSupport) == 0u)
         return;
-    const uint bodyA = colliderTopology[contact.geometry.x].x;
-    const uint bodyB = colliderTopology[contact.geometry.y].x;
-    if (sceneBodies[bodyA].dofs.y == 0u || sceneBodies[bodyB].dofs.y == 0u)
+    const uint ng = constraintSettings[0].x;
+    const uint2 bodies = uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x);
+    const bool a = bodies.x != 0u && colliderTopology[ng + bodies.x].x != NoIndex;
+    const bool b = bodies.y != 0u && colliderTopology[ng + bodies.y].x != NoIndex;
+    const ModelDimensions size = sceneDimensions[0];
+    const uint base = world * size.state.z;
+    if (a && b)
+    {
+        const bool awakeA = sceneActivity[base + bodies.x].group == NoIndex;
+        const bool awakeB = sceneActivity[base + bodies.y].group == NoIndex;
+        if (awakeA && awakeB)
+        {
+            const uint rootA = rootOf<false>(base, bodies.x);
+            const uint rootB = rootOf<false>(base, bodies.y);
+            if (rootA != rootB)
+            {
+                const uint ageA = activity[base + rootA].quietAge.load();
+                const uint ageB = activity[base + rootB].quietAge.load();
+                activity[base + rootA].deferredSleeper.min(ageB);
+                activity[base + rootB].deferredSleeper.min(ageA);
+            }
+        }
+    }
+    else if (a != b)
+    {
+        const uint movable = a ? bodies.x : bodies.y;
+        const uint support = a ? bodies.y : bodies.x;
+        if (sceneActivity[base + movable].group == NoIndex && sceneSupportMoves(world, support, size))
+            activity[base + rootOf<false>(base, movable)].deferredSleeper.min(0u);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void veto_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    if (!fixedDispatchWorldEnabled(id.y))
         return;
-    const uint base = world * nb;
-    const uint sleepA = sceneActivity[base + bodyA].group != NoIndex;
-    const uint sleepB = sceneActivity[base + bodyB].group != NoIndex;
-    if (sleepA && sleepB)
-        return;
-    const uint rootA = rootOf<false>(base, bodyA);
-    const uint rootB = rootOf<false>(base, bodyB);
-    const uint qa = sleepA ? NoIndex : activity[base + rootA].quietAge.load();
-    const uint qb = sleepB ? NoIndex : activity[base + rootB].quietAge.load();
-    if (!sleepA)
-        activity[base + rootA].wakeAge.min(qb);
-    if (!sleepB)
-        activity[base + rootB].wakeAge.min(qa);
+    const uint capacity = constraintSettings[0].y;
+    if (id.x < min(contactCounts[id.y].load(), capacity))
+        vetoSceneContactSleep(id.y, id.x, capacity);
 }
 
 [shader("compute")]
 [numthreads(ContactWorkGroupSize, 1, 1)]
-void propagate_scene_contact_quiet(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void veto_tiled_scene_contact_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
-    if (tile.x == NoIndex || !fixedDispatchWorldEnabled(tile.x))
+    if (tile.x == NoIndex)
         return;
     const uint capacity = constraintSettings[0].y;
-    const uint count = min(contactCounts[tile.x].load(), capacity);
     const uint index = tile.y + lane;
-    if (index < count)
-        propagateContactQuietEdge(tile.x, index, capacity, sceneDimensions[0].state.z);
+    if (index >= min(contactCounts[tile.x].load(), capacity))
+        return;
+    vetoSceneContactSleep(tile.x, index, capacity);
+}
+
+void propagateUpwardContactSleepVeto(uint world, uint index, uint capacity)
+{
+    const float3 gravity = sceneGravity[world].xyz;
+    const float gravityNorm = length(gravity);
+    if (gravityNorm <= 1.0e-6)
+        return;
+    const Contact contact = contacts[world * capacity + index];
+    const uint flags = contact.geometry.w;
+    if ((flags & ContactConstraint) == 0u || (flags & ContactManifoldSupport) == 0u)
+        return;
+    const float upDot = dot(contact.normalMargin.xyz, -gravity / gravityNorm);
+    if (abs(upDot) <= 0.35)
+        return;
+    const uint ng = constraintSettings[0].x;
+    const uint2 bodies = uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x);
+    const bool a = bodies.x != 0u && colliderTopology[ng + bodies.x].x != NoIndex;
+    const bool b = bodies.y != 0u && colliderTopology[ng + bodies.y].x != NoIndex;
+    if (!a || !b)
+        return;
+    const uint base = world * sceneDimensions[0].state.z;
+    if (sceneActivity[base + bodies.x].group != NoIndex || sceneActivity[base + bodies.y].group != NoIndex)
+        return;
+    const uint lower = upDot > 0.0 ? bodies.x : bodies.y;
+    const uint upper = upDot > 0.0 ? bodies.y : bodies.x;
+    const uint rootLower = rootOf<false>(base, lower);
+    const uint ageLower = activity[base + rootLower].deferredSleeper.load();
+    if (ageLower >= asuint(sceneSleepSettings[world].x))
+        return;
+    const uint rootUpper = rootOf<false>(base, upper);
+    if (rootLower != rootUpper)
+        activity[base + rootUpper].deferredSleeper.min(ageLower);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void propagate_tiled_upward_sleep_veto(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
+        return;
+    const uint capacity = constraintSettings[0].y;
+    const uint index = tile.y + lane;
+    if (index < min(contactCounts[tile.x].load(), capacity))
+        propagateUpwardContactSleepVeto(tile.x, index, capacity);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void propagate_scene_upward_sleep_veto(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    if (!fixedDispatchWorldEnabled(id.y))
+        return;
+    const uint capacity = constraintSettings[0].y;
+    if (id.x < min(contactCounts[id.y].load(), capacity))
+        propagateUpwardContactSleepVeto(id.y, id.x, capacity);
 }
 
 [shader("compute")]
@@ -783,16 +984,16 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
     if (body.dofs.y == 0 || sceneActivity[index].group != NoIndex)
         return;
     const uint root = rootOf<false>(base, id.x);
-    const uint quietBits = min(activity[base + root].quietAge.load(), activity[base + root].wakeAge.load());
+    const uint quietBits = activity[base + root].deferredSleeper.load();
     if (asfloat(quietBits) < sceneSleepSettings[id.y].x)
         return;
     sceneActivity[index].group = root;
-    sceneSleepAnchors[2u * index].w = 0.0;
+    sceneActivity[index].supports = NoIndex;
     const uint v = id.y * size.state.y + body.dofs.x;
     for (uint dof = 0; dof < body.dofs.y; ++dof)
     {
         qvel[v + dof] = 0.0;
-        qaccWarmstart[v + dof] = 0.0;
+        previousAcceleration[v + dof] = 0.0;
     }
 }
 
@@ -810,7 +1011,7 @@ void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
     finishSceneSleep<true>(solverDispatchId(id));
 }
 
-void updateCompactSceneSleep<let HasStatus : bool, let HasContacts : bool>(uint3 group, uint lane)
+void updateCompactSceneSleep<let HasStatus : bool>(uint3 group, uint lane)
 {
     // Every island in this world fits in the same workgroup. Finish sleep
     // only after all bodies contributed their quiet ages to the roots.
@@ -819,14 +1020,6 @@ void updateCompactSceneSleep<let HasStatus : bool, let HasContacts : bool>(uint3
     for (uint body = lane; body < bodyCount; body += 64)
         measureSceneQuiet(uint3(body, world, 0));
     syncSceneActivityStorage();
-    if (HasContacts && fixedDispatchWorldEnabled(world))
-    {
-        const uint capacity = constraintSettings[0].y;
-        const uint count = min(contactCounts[world].load(), capacity);
-        for (uint i = lane; i < count; i += 64)
-            propagateContactQuietEdge(world, i, capacity, bodyCount);
-        syncSceneActivityStorage();
-    }
     for (uint body = lane; body < bodyCount; body += 64)
         finishSceneSleep<HasStatus>(uint3(body, world, 0));
 }
@@ -835,19 +1028,12 @@ void updateCompactSceneSleep<let HasStatus : bool, let HasContacts : bool>(uint3
 [numthreads(64, 1, 1)]
 void update_compact_scene_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    updateCompactSceneSleep<false, false>(group, lane);
+    updateCompactSceneSleep<false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void update_compact_scene_contact_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    updateCompactSceneSleep<true, false>(group, lane);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void update_compact_scene_contact_edge_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    updateCompactSceneSleep<true, true>(group, lane);
+    updateCompactSceneSleep<true>(group, lane);
 }

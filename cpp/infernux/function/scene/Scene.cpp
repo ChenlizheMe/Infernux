@@ -19,6 +19,7 @@
 #include "function/resources/AssetDependencyGraph.h"
 #include "function/resources/AssetRegistry/AssetRegistry.h"
 #include "function/resources/InxMaterial/InxMaterial.h"
+#include "function/resources/InxMesh/SceneMeshArtifacts.h"
 #include "physics/PhysicsDomain.h"
 #include "physics/PhysicsShapeAuthoring.h"
 #include "physics/PhysicsWorld.h"
@@ -199,7 +200,7 @@ class Scene::InstantiationScope
     {
         uint32_t body;
         uint64_t shapeRevision;
-        std::shared_ptr<const PhysicsActorAuthoring> author;
+        std::shared_ptr<PhysicsActorAuthoring> author;
     };
 
     Scene &m_scene;
@@ -707,10 +708,11 @@ void Scene::RetireRootObjects()
     std::vector<std::unique_ptr<GameObject>> retiring;
     retiring.swap(m_rootObjects);
     m_mainCamera = nullptr;
+    ++m_componentLifetimeVersion;
     ++m_structureVersion;
     m_lifecycleObjectCacheVersion = UINT64_MAX;
     m_updateObjects.clear();
-    m_editorUpdateObjects.clear();
+    m_hasEditorUpdateReceivers = false;
     m_fixedUpdateObjects.clear();
     m_contactCallbackObjects.clear();
     m_lateUpdateObjects.clear();
@@ -1007,6 +1009,7 @@ void Scene::UnregisterGameObject(uint64_t id)
         m_nextDocumentComponentId = std::max(m_nextDocumentComponentId, object->GetTransform()->GetComponentID() + 1);
         for (const auto &component : object->GetAllComponents())
             m_nextDocumentComponentId = std::max(m_nextDocumentComponentId, component->GetComponentID() + 1);
+        ++m_componentLifetimeVersion;
     }
     m_objectsById.erase(id);
 }
@@ -1166,6 +1169,24 @@ std::vector<std::string> Scene::GetModelInstanceGuids() const
     return sorted;
 }
 
+std::vector<GameObject *> Scene::GetModelInstanceRoots(const std::string &guid) const
+{
+    std::vector<GameObject *> result;
+    if (guid.empty())
+        return result;
+    const auto collect = [&](const auto &self, GameObject *object) -> void {
+        if (!object || IsPendingDestroy(object))
+            return;
+        if (object->GetModelSourceGuid() == guid && object->GetModelSourcePath().empty())
+            result.push_back(object);
+        for (const auto &child : object->GetChildren())
+            self(self, child.get());
+    };
+    for (const auto &root : m_rootObjects)
+        collect(collect, root.get());
+    return result;
+}
+
 void Scene::CollectAllObjects(GameObject *obj, std::vector<GameObject *> &result) const
 {
     if (!obj)
@@ -1180,17 +1201,29 @@ void Scene::CollectAllObjects(GameObject *obj, std::vector<GameObject *> &result
 
 GameObject *Scene::Find(const std::string &name) const
 {
-    for (const auto &root : m_rootObjects) {
-        if (root->GetName() == name) {
-            return root.get();
-        }
-
-        // Search in children recursively
-        GameObject *found = root->FindDescendant(name);
-        if (found)
-            return found;
+    const GameObject *rootAnchor = m_rootObjects.empty() ? nullptr : m_rootObjects.front().get();
+    if (m_firstObjectByNameStructureVersion != m_structureVersion ||
+        m_firstObjectByNameRevision != m_objectNameRevision ||
+        m_firstObjectByNameRootAnchor != rootAnchor ||
+        m_firstObjectByNameRootCount != m_rootObjects.size()) {
+        m_firstObjectByName.clear();
+        m_firstObjectByName.reserve(m_objectsById.size());
+        const auto populate = [&](const auto &self, GameObject *obj) -> void {
+            if (!obj)
+                return;
+            m_firstObjectByName.try_emplace(obj->GetName(), obj);
+            for (const auto &child : obj->GetChildren())
+                self(self, child.get());
+        };
+        for (const auto &root : m_rootObjects)
+            populate(populate, root.get());
+        m_firstObjectByNameStructureVersion = m_structureVersion;
+        m_firstObjectByNameRevision = m_objectNameRevision;
+        m_firstObjectByNameRootAnchor = rootAnchor;
+        m_firstObjectByNameRootCount = m_rootObjects.size();
     }
-    return nullptr;
+    const auto it = m_firstObjectByName.find(name);
+    return it != m_firstObjectByName.end() ? it->second : nullptr;
 }
 
 std::vector<GameObject *> Scene::FindAll(const std::string &name) const
@@ -1488,17 +1521,17 @@ void Scene::FixedUpdate(float fixedDeltaTime)
     }
 }
 
-void Scene::TraverseActiveObjects(GameObject *obj, float dt, void (GameObject::*updateMethod)(float))
+void Scene::EditorUpdateObject(GameObject *obj, float dt)
 {
     // Retain the original live traversal when callbacks change the hierarchy
     // or receiver set. A stale summary must never hide a newly added receiver.
-    if (obj && updateMethod == &GameObject::EditorUpdate && m_lifecycleObjectCacheVersion == m_structureVersion &&
+    if (obj && m_lifecycleObjectCacheVersion == m_structureVersion &&
         !obj->m_hasEditorUpdateSubtreeReceivers)
         return;
     if (!obj || !obj->IsActiveInHierarchy() || IsPendingDestroy(obj))
         return;
     const ObjectHandle owner = obj->GetHandle();
-    (obj->*updateMethod)(dt);
+    obj->EditorUpdate(dt);
     obj = ResolveGameObject(owner);
     if (!obj)
         return;
@@ -1506,7 +1539,7 @@ void Scene::TraverseActiveObjects(GameObject *obj, float dt, void (GameObject::*
     for (const auto &child : obj->GetChildren())
         children.push_back(child->GetHandle());
     for (ObjectHandle handle : children)
-        TraverseActiveObjects(ResolveGameObject(handle), dt, updateMethod);
+        EditorUpdateObject(ResolveGameObject(handle), dt);
 }
 
 void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
@@ -1533,8 +1566,6 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
     if (wantsUpdate)
         m_updateObjects.push_back(obj->GetHandle());
     obj->m_hasEditorUpdateSubtreeReceivers = obj->m_hasEditorUpdateReceivers;
-    if (obj->m_hasEditorUpdateReceivers)
-        m_editorUpdateObjects.push_back(obj->GetHandle());
     if (wantsFixed)
         m_fixedUpdateObjects.push_back(obj->GetHandle());
     if (wantsLate)
@@ -1558,12 +1589,15 @@ void Scene::RebuildRuntimeLifecycleObjectCaches()
         return;
 
     m_updateObjects.clear();
-    m_editorUpdateObjects.clear();
+    m_hasEditorUpdateReceivers = false;
     m_fixedUpdateObjects.clear();
     m_lateUpdateObjects.clear();
     m_contactCallbackObjects.clear();
-    for (const auto &root : m_rootObjects)
+    for (const auto &root : m_rootObjects) {
         CollectRuntimeLifecycleObjects(root.get());
+        if (root && root->m_hasEditorUpdateSubtreeReceivers)
+            m_hasEditorUpdateReceivers = true;
+    }
     m_lifecycleObjectCacheVersion = m_structureVersion;
 }
 
@@ -1577,16 +1611,6 @@ const std::vector<ObjectHandle> &Scene::GetFixedUpdateObjects()
 {
     RebuildRuntimeLifecycleObjectCaches();
     return m_fixedUpdateObjects;
-}
-
-void Scene::FixedUpdateObject(GameObject *obj, float fixedDeltaTime)
-{
-    TraverseActiveObjects(obj, fixedDeltaTime, &GameObject::FixedUpdate);
-}
-
-void Scene::UpdateObject(GameObject *obj, float deltaTime)
-{
-    TraverseActiveObjects(obj, deltaTime, &GameObject::Update);
 }
 
 void Scene::LateUpdate(float deltaTime)
@@ -1628,23 +1652,13 @@ void Scene::EditorUpdate(float deltaTime)
     PyComponentProxy::PythonLifecyclePhaseScope pythonPhase;
 
     RebuildRuntimeLifecycleObjectCaches();
-    if (m_editorUpdateObjects.empty())
+    if (!m_hasEditorUpdateReceivers)
         return;
 
     const size_t rootCount = m_rootObjects.size();
     for (size_t i = 0; i < rootCount && i < m_rootObjects.size(); ++i) {
         EditorUpdateObject(m_rootObjects[i].get(), deltaTime);
     }
-}
-
-void Scene::LateUpdateObject(GameObject *obj, float deltaTime)
-{
-    TraverseActiveObjects(obj, deltaTime, &GameObject::LateUpdate);
-}
-
-void Scene::EditorUpdateObject(GameObject *obj, float deltaTime)
-{
-    TraverseActiveObjects(obj, deltaTime, &GameObject::EditorUpdate);
 }
 
 // ============================================================================
@@ -2342,7 +2356,7 @@ bool Scene::TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<
         PhysicsActorHandle actor;
         uint32_t body;
         uint64_t revision;
-        std::shared_ptr<const PhysicsActorAuthoring> author;
+        std::shared_ptr<PhysicsActorAuthoring> author;
     };
     std::optional<ParentGeometry> parentGeometry;
     std::vector<uint64_t> newObjectIdentities, newComponentIdentities;
@@ -2587,7 +2601,11 @@ nlohmann::json Scene::SerializeDocument(bool includeAuthoringIdentity) const
         const uint32_t workerCount = std::max(1u, JobSystem::Get().GetWorkerCount());
         const uint32_t jobCount =
             static_cast<uint32_t>(std::min(nativeRootIndices.size(), static_cast<size_t>(workerCount * 4u)));
-        JobSystem::Get().ParallelFor(jobCount, [&](uint32_t jobIndex) {
+        const bool snapshot = SceneMeshArtifacts::IsSnapshot();
+        JobSystem::Get().ParallelFor(jobCount, [&, snapshot](uint32_t jobIndex) {
+            // Serialization policy is thread-local, not an ambient worker
+            // property. Restore the worker's previous policy after this job.
+            const SceneMeshArtifacts::SnapshotScope geometry(snapshot);
             const size_t begin = nativeRootIndices.size() * jobIndex / jobCount;
             const size_t end = nativeRootIndices.size() * (jobIndex + 1u) / jobCount;
             for (size_t position = begin; position < end; ++position) {
@@ -3243,6 +3261,38 @@ std::vector<Camera *> Scene::GetActiveGameCameras(Camera *editorCam) const
     ForEachActiveGameCamera(editorCam, [&](Camera *camera) { cameras.push_back(camera); });
     std::sort(cameras.begin(), cameras.end(), CameraRendersBefore);
     return cameras;
+}
+
+bool Scene::HasActiveShadowCastingLights() const
+{
+    if (m_runtimeWorld && SceneManager::Instance().IsRuntimeScene(this)) {
+        for (const Light *light : m_runtimeWorld->render.activeLights) {
+            if (light && light->IsEnabled() && light->GetShadows() != LightShadows::None) {
+                const GameObject *go = light->GetGameObject();
+                if (go && go->GetScene() == this && go->IsActiveInHierarchy())
+                    return true;
+            }
+        }
+        return false;
+    }
+    const auto visit = [&](const auto &self, const GameObject *obj) -> bool {
+        if (!obj || !obj->IsActive())
+            return false;
+        for (Light *light : obj->GetComponents<Light>()) {
+            if (light && light->IsEnabled() && light->GetShadows() != LightShadows::None)
+                return true;
+        }
+        for (const auto &child : obj->GetChildren()) {
+            if (self(self, child.get()))
+                return true;
+        }
+        return false;
+    };
+    for (const auto &root : m_rootObjects) {
+        if (visit(visit, root.get()))
+            return true;
+    }
+    return false;
 }
 
 } // namespace infernux

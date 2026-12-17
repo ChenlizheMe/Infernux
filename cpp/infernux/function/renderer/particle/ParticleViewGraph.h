@@ -59,7 +59,7 @@ struct ParticleViewStage
     void Record(rhi::ComputePassContext &commands, const ParticleGpuCuller &culler,
                 const ParticleGpuSorter *sorter, ParticleSortMode sortMode,
                 const std::array<float, ParticleGpuCuller::PlaneCount * 4> &planes,
-                const std::array<float, 16> &view, bool enabled) const;
+                const std::array<float, 16> &view, bool enabled, rhi::BufferHandle sceneHiZ = {}) const;
 };
 
 struct ParticleViewGraphEmitter
@@ -87,6 +87,7 @@ struct ParticleViewFrame
     std::array<float, ParticleGpuCuller::PlaneCount * 4> planes;
     std::array<float, 16> view;
     uint32_t cullingMask;
+    rhi::BufferHandle sceneHiZ{};
 };
 
 /// The adapters import physical buffers and supply current view constants.
@@ -94,7 +95,7 @@ struct ParticleViewFrame
 template <typename ImportBuffer, typename AddPass, typename LayerMask, typename DescribeFrame>
 auto DeclareParticleViewGraph(RhiRenderGraphProgram &program, std::shared_ptr<const ParticleViewGraphEmitter> emitter,
                               const ImportBuffer &importBuffer, const AddPass &addPass, const LayerMask &layerMask,
-                              const DescribeFrame &frame)
+                              const DescribeFrame &frame, GraphResourceHandle sceneHiZ = {})
 {
     std::array<GraphResourceHandle, static_cast<size_t>(ParticleViewBuffer::Count)> versions{};
     const std::string prefix = "GpuParticle/" + std::to_string(emitter->entry.id) + "/";
@@ -131,6 +132,11 @@ auto DeclareParticleViewGraph(RhiRenderGraphProgram &program, std::shared_ptr<co
                 node.externalWrite |= !local;
             }
         });
+        if (stage.operation == ParticleViewStage::Operation::Cull && sceneHiZ.IsValid()) {
+            const auto latestHiZ = resources.Latest(sceneHiZ);
+            if (latestHiZ.IsValid())
+                DeclareGraphBufferRead(node, DescribeGraphBufferAccess(latestHiZ, Access::ShaderRead, Stage::ComputeShader));
+        }
         auto &work = program.DeclarePassWork(pass);
         if (stage.operation != ParticleViewStage::Operation::Reset)
             work.executionGate = [layerMask, layers](const void *adapter) { return (layerMask(adapter) & layers) != 0; };
@@ -139,7 +145,8 @@ auto DeclareParticleViewGraph(RhiRenderGraphProgram &program, std::shared_ptr<co
                 const auto &current = emitter->stages[stageIndex];
                 const auto &constants = frame(adapter, current.operation);
                 current.Record(commands, *emitter->culler, emitter->sorter.get(), emitter->entry.semantics.sortMode,
-                               constants.planes, constants.view, (layers & constants.cullingMask) != 0);
+                               constants.planes, constants.view, (layers & constants.cullingMask) != 0,
+                               constants.sceneHiZ);
             });
     }
     for (auto &version : versions)

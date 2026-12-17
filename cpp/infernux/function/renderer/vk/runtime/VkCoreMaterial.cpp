@@ -317,6 +317,7 @@ void InxVkCoreModular::PrepareMaterialAuthoring(const std::shared_ptr<InxMateria
         throw;
     }
 }
+
 void InxVkCoreModular::PrepareMaterialRenderState(const std::shared_ptr<InxMaterial> &material)
 {
     if (!material || material->IsRenderPublication())
@@ -361,7 +362,7 @@ MaterialRenderData *InxVkCoreModular::ResolveMeshMaterial(const std::shared_ptr<
     if (!material)
         return nullptr;
     const bool publication = material->IsRenderPublication();
-    const auto selected = publication ? material->GetSelectedShaderArtifact() : nullptr;
+    const auto &selected = material->GetSelectedShaderArtifact();
     if (publication && !selected)
         throw ShaderProgramSelectionError("Render publication has no prepared shader author contract");
     const std::string &materialKey = material->GetMaterialKey();
@@ -590,7 +591,8 @@ VkShaderModule InxVkCoreModular::GetShaderModule(const std::string &name, const 
 // Shared shadow material bindings and pipeline creation
 // ============================================================================
 
-ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(MaterialRenderData &forward)
+ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(MaterialRenderData &forward,
+                                                                        bool alphaClipEnabled, bool rigidGeometry)
 {
     const ShaderStagePair &stagePair = forward.programKey.stages;
     const auto &artifact = forward.shaderArtifact;
@@ -598,11 +600,13 @@ ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(Material
     if (!artifact || !forwardProgram || artifact->key != forward.programKey ||
         !artifact->FindVariant(ShaderCompileTarget::Shadow))
         return {};
-    auto &cachedShadow = forward.shadowShaderProgram;
+    const uint32_t slot = (alphaClipEnabled ? 1u : 0u) | (rigidGeometry ? 2u : 0u);
+    auto &cachedShadow = forward.shadowShaderPrograms[slot];
     if (!cachedShadow || cachedShadow->GetVariantKey().program != forward.programKey ||
         cachedShadow->GetDescriptorSetLayout(0) != forwardProgram->GetDescriptorSetLayout(0)) {
-        auto publication =
-            m_shaderCache.MaterializeProgramVariant(artifact, ShaderCompileTarget::Shadow, forwardProgram);
+        auto publication = m_shaderCache.MaterializeProgramVariant(artifact, ShaderCompileTarget::Shadow,
+                                                                   forwardProgram, false, alphaClipEnabled,
+                                                                   rigidGeometry);
         if (!publication) {
             INXLOG_ERROR("Failed to materialize committed Shadow variant for '", stagePair.ToString(), "'");
             return {};
@@ -613,9 +617,10 @@ ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(Material
 }
 
 bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublication &program,
-                                                         MaterialCullMode cullMode, VkFormat depthFormat)
+                                                         MaterialCullMode cullMode, VkFormat depthFormat,
+                                                         bool alphaClipEnabled)
 {
-    const ShadowPipelineKey key{program, vk::ToVkCullMode(cullMode), depthFormat};
+    const ShadowPipelineKey key{program, vk::ToVkCullMode(cullMode), depthFormat, alphaClipEnabled};
     auto entry = m_shadowPipelineCache.find(key);
     if (entry != m_shadowPipelineCache.end()) {
         auto &cached = entry->second;
@@ -638,6 +643,7 @@ bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublicat
     state.cullMode = cullMode;
     state.frontFace = MaterialFrontFace::Clockwise;
     state.depthCompareOp = MaterialCompareOp::LessOrEqual;
+    state.alphaClipEnabled = alphaClipEnabled;
 
     auto description = MaterialPipelineDescription(state, pass);
     description.vertexEntryPoint = program->GetVertexEntryPoint().c_str();
@@ -647,8 +653,9 @@ bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublicat
     auto &device = m_backend.Device().GetRhiDevice();
     auto inserted = m_shadowPipelineCache.try_emplace(key).first;
     try {
+        const VkShaderModule fragmentModule = alphaClipEnabled ? program->GetFragmentModule() : VK_NULL_HANDLE;
         inserted->second.preparation = device.PrepareNativeGraphicsPipeline(
-            description, program->GetVertexModule(), program->GetFragmentModule(), program->GetPipelineLayout(),
+            description, program->GetVertexModule(), fragmentModule, program->GetPipelineLayout(),
             program);
     } catch (...) {
         m_shadowPipelineCache.erase(inserted);
@@ -683,7 +690,7 @@ void InxVkCoreModular::WaitPreparedScenePipelines()
 
 VkDescriptorSet InxVkCoreModular::EnsureMaterialShadowPipeline(const std::shared_ptr<InxMaterial> &material,
                                                                VkFormat depthFormat, const ShaderProgram *&outProgram,
-                                                               VkPipeline &outPipeline)
+                                                               VkPipeline &outPipeline, bool rigidGeometry)
 {
     outProgram = nullptr;
     outPipeline = {};
@@ -692,14 +699,16 @@ VkDescriptorSet InxVkCoreModular::EnsureMaterialShadowPipeline(const std::shared
     auto *forward = ResolveMeshMaterial(material);
     if (!forward)
         return {};
-    const auto program = ResolveMaterialShadowProgram(*forward);
+    const auto &renderState = material->GetRenderState();
+    const bool alphaClipEnabled = renderState.alphaClipEnabled;
+    const auto program = ResolveMaterialShadowProgram(*forward, alphaClipEnabled, rigidGeometry);
     if (!program)
         return {};
-    const MaterialCullMode cullMode = material->GetRenderState().cullMode;
-    const ShadowPipelineKey key{program, vk::ToVkCullMode(cullMode), depthFormat};
+    const MaterialCullMode cullMode = renderState.cullMode;
+    const ShadowPipelineKey key{program, vk::ToVkCullMode(cullMode), depthFormat, alphaClipEnabled};
     auto cached = m_shadowPipelineCache.find(key);
     if (cached == m_shadowPipelineCache.end()) {
-        (void)PrepareMaterialShadowPipeline(program, cullMode, depthFormat);
+        (void)PrepareMaterialShadowPipeline(program, cullMode, depthFormat, alphaClipEnabled);
         cached = m_shadowPipelineCache.find(key);
     }
     if (cached != m_shadowPipelineCache.end() && cached->second.preparation.publish) {

@@ -124,4 +124,7 @@ def add_forward_indirect(pipeline, graph, samples, captured):
                                 "surface_depth": captured.depth, "delta": delta})
         composite.write_color(color)
         composite.fullscreen_quad(f"infernux/internal/forward_indirect_composite{suffix}")
-    return {"ambient_visibility": visibility, SURFACE_RECORDS_BUFFER: captured.buffers[SURFACE_RECORDS_BUFFER]}
+    result = {"ambient_visibility": visibility, SURFACE_RECORDS_BUFFER: captured.buffers[SURFACE_RECORDS_BUFFER]}
+    if samples == 1 and surface.has("ray_surface_seeded_motion"):
+        result["ray_surface_seeded_motion"] = surface.sample("ray_surface_seeded_motion")
+    return result

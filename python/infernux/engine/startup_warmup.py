@@ -371,8 +371,19 @@ def run_component_warmups(
     return executed
 
 
+def source_declares_startup_warmup(source: bytes | str, path: str) -> bool:
+    """Index the declaration when its source revision is durably published."""
+    marker = b"_infernux_startup_warmup" if isinstance(source, bytes) else "_infernux_startup_warmup"
+    if marker not in source:
+        return False
+    tree = ast.parse(source, filename=path)
+    return any(isinstance(node, ast.FunctionDef) and node.name == "_infernux_startup_warmup"
+               for node in ast.walk(tree))
+
+
 def run_project_script_warmups(
     *, project_path: str | None, scope: str, can_continue: Callable[[], bool] | None = None,
+    script_paths: Iterable[str] | None = None,
 ) -> int:
     """Discover warmups from the host's explicit Editor/Player contract.
 
@@ -393,6 +404,8 @@ def run_project_script_warmups(
             str(root / str(record["runtime_path"]))
             for record in _runtime_warmup_records(root)
         }, key=lambda value: value.casefold())
+    elif script_paths is not None:
+        paths = list(script_paths)
     else:
         scripts_root = root / "Assets"
         source_paths = (
@@ -403,16 +416,10 @@ def run_project_script_warmups(
         for path in source_paths:
             try:
                 source = path.read_text(encoding="utf-8")
-                if "_infernux_startup_warmup" not in source:
-                    continue
-                tree = ast.parse(source, filename=str(path))
+                declares_warmup = source_declares_startup_warmup(source, str(path))
             except (OSError, UnicodeError, SyntaxError) as exc:
                 raise RuntimeError(f"Cannot inspect startup warmup script: {path}") from exc
-            if any(
-                isinstance(node, ast.FunctionDef)
-                and node.name == "_infernux_startup_warmup"
-                for node in ast.walk(tree)
-            ):
+            if declares_warmup:
                 paths.append(str(path))
     if not paths:
         return 0

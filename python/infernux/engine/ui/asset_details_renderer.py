@@ -613,7 +613,7 @@ class _State:
         try:
             meta_path = (file_path if any(token in file_path for token in ("::subtex:", "::subanim:"))
                          else _meta_host_path_for_virtual_asset(file_path))
-            self.meta = ({} if category == "scene" and file_path.startswith("scene-document:")
+            self.meta = ({} if category == "scene"
                          else read_published_asset_metadata(meta_path))
             result = cat_def.load_fn(file_path)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
@@ -646,7 +646,7 @@ class _State:
 
 
 _state = _State()
-_batch_import_states: Dict[str, _State] = {}
+_batch_import_states: Dict[object, _State] = {}
 
 
 def _configure_mesh_import_batch(
@@ -657,31 +657,45 @@ def _configure_mesh_import_batch(
     """Bind selected model sources to their durable draft documents."""
     global _batch_import_states
 
+    def file_identity(path):
+        # Match samefile's link identity once per row instead of comparing
+        # every pair with repeated filesystem queries on every GUI frame.
+        try:
+            info = os.stat(path)
+            return info.st_dev, info.st_ino
+        except OSError:
+            from infernux.engine.path_utils import path_key
+
+            return path_key(path)
+
+    primary_identity = file_identity(primary.file_path)
     ordered = []
+    seen = set()
     for path in selected_paths:
         value = str(path or "").strip()
         if not value or any(token in value for token in ("::submesh:", "::submat:", "::subanim:", "::subtex:")):
             continue
         if os.path.splitext(value)[1].lower() not in MESH_EXTENSIONS | {".inxmesh"}:
             continue
-        if not any(same_path(value, existing) for existing in ordered):
-            ordered.append(value)
-    if not any(same_path(primary.file_path, path) for path in ordered):
-        ordered.insert(0, primary.file_path)
+        identity = primary_identity if value == primary.file_path else file_identity(value)
+        if identity not in seen:
+            seen.add(identity)
+            ordered.append((value, identity))
+    if primary_identity not in seen:
+        ordered.insert(0, (primary.file_path, primary_identity))
     if len(ordered) < 2:
         for state in _batch_import_states.values():
-            if state.import_controller is not None:
+            if state.import_controller is not None and state.import_controller.state is state:
                 state.import_controller.state = None
         _batch_import_states = {}
         return None
 
     states = [primary]
-    next_states: Dict[str, _State] = {}
-    for path in ordered:
-        if same_path(path, primary.file_path):
+    next_states: Dict[object, _State] = {}
+    for path, identity in ordered:
+        if identity == primary_identity:
             continue
-        key = resolved_path(path)
-        state = _batch_import_states.get(key) or _State()
+        state = _batch_import_states.get(identity) or _State()
         if not state.load(path, "mesh", cat_def):
             continue
         state.exec_layer = get_asset_execution_layer(
@@ -692,13 +706,14 @@ def _configure_mesh_import_batch(
             autosave_debounce_sec=cat_def.autosave_debounce,
         )
         _bind_import_settings_document(state, cat_def, attach_view=False)
-        next_states[key] = state
+        next_states[identity] = state
         states.append(state)
 
     for key, state in _batch_import_states.items():
         if (key not in next_states
                 and not same_path(state.file_path, primary.file_path)
-                and state.import_controller is not None):
+                and state.import_controller is not None
+                and state.import_controller.state is state):
             state.import_controller.state = None
     _batch_import_states = next_states
     return _ImportSettingsBatch(tuple(states)) if len(states) > 1 else None
@@ -882,8 +897,13 @@ def _apply_editable_resource_document(
 def _bind_asset_document(state: _State, cat_def: AssetCategoryDef) -> None:
     if state.category == "scene":
         from infernux.engine.interaction import DocumentRegistry
-        state.document_id = str(state.settings)
-        DocumentRegistry.instance().attach_view(state.document_id, "inspector")
+        registry = DocumentRegistry.instance()
+        document = registry.get_by_key(state.settings)
+        state.document_id = document.document_id if document else ""
+        if document:
+            registry.attach_view(document.document_id, "inspector")
+        else:
+            registry.detach_view("inspector")
         return
     _bind_import_settings_document(state, cat_def)
     if not state.document_id:
@@ -1075,11 +1095,11 @@ def _ensure_categories():
         show_header=False,
     )
 
-    from .scene_asset_inspector import load_scene_asset, render_scene_asset
+    from .scene_asset_inspector import inspect_scene_asset, render_scene_asset
     _categories["scene"] = AssetCategoryDef(
         display_name="asset.display_scene",
         access_mode=AssetAccessMode.READ_ONLY_RESOURCE,
-        load_fn=load_scene_asset,
+        load_fn=inspect_scene_asset,
         custom_body_fn=render_scene_asset,
         show_header=False,
     )

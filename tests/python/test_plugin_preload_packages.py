@@ -347,6 +347,10 @@ def test_native_guid_index_avoids_meta_walk_and_drives_preload_catalog(tmp_path,
             return [guid, subasset_guid]
 
         @staticmethod
+        def get_script_guid_paths():
+            return [(guid, str(script))]
+
+        @staticmethod
         def get_path_from_guid(value):
             return str(script) if value == guid else str(project / "Assets" / "model.glb") + "::subanim:Walk"
 

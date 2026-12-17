@@ -19,6 +19,7 @@ enum class BuiltinSceneProgram : unsigned
     TextureRegionDepthMS,
     RayTexturePageNormalize,
     RayDeformation,
+    HiZPyramid,
     Count
 };
 

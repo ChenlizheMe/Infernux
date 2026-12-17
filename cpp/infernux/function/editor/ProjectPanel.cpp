@@ -1541,7 +1541,8 @@ void ProjectPanel::HandleItemClick(const FileItem &item, InxGUIContext *ctx)
     } else if (doubleClicked) {
         std::string openKind = "system";
         if (item.ext == ".scene") {
-            openKind = "scene";
+            ExecuteEditorCommand("file.open_scene", item.path, "pointer");
+            return;
         } else if (item.ext == ".prefab") {
             openKind = "prefab";
         } else if (item.ext == ".animclip2d") {

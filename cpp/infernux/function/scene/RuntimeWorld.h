@@ -166,7 +166,6 @@ class RuntimeWorld final
         FramePhase phase = FramePhase::Idle;
         uint64_t generation = 0;
         uint64_t automaticCompletionOpportunity = 0;
-        bool automaticCompletionWasLate = false;
         double nextAutomaticStart = 0;
         double lastAutomaticStart = 0;
         double automaticRenderReadyTime = 0;
@@ -204,6 +203,13 @@ class RuntimeWorld final
         std::unordered_set<uint64_t> pendingPersistentRootIdSet;
     };
 
+    enum class ScenePresentation : uint8_t
+    {
+        Inactive,
+        Capture,
+        AwaitPixels,
+    };
+
     struct SimulationState
     {
         float fixedTimeStep = 1.0f / 50.0f; // 50 Hz default (Unity default)
@@ -234,6 +240,7 @@ class RuntimeWorld final
         bool stepFrameOpen = false;
         float pausedStepUnscaledDeltaTime = 0.0f;
         bool startupPending = false;
+        ScenePresentation scenePresentation = ScenePresentation::Inactive;
         // Cold physics belongs to the first Play episode. Consume this
         // reservation at first Play instead of invalidating its publication.
         bool initialPlayEpochReserved = false;
@@ -278,6 +285,7 @@ class RuntimeWorld final
     {
         uint64_t renderTransformRevision = 1;
         uint64_t renderContentRevision = 1;
+        uint64_t renderMeshMaterialRevision = 1;
         bool initialPhysicsPosesReady = false;
 
         // MeshRenderer component registry — populated by MeshRenderer OnEnable/OnDisable.
@@ -307,6 +315,7 @@ class RuntimeWorld final
         queuedAutomaticSeconds = 0.0;
     }
     [[nodiscard]] PhysicsBackend GetPhysicsBackend() const noexcept;
+    [[nodiscard]] bool HasGpuPhysicsComputeWork() const noexcept;
     RuntimeWorld(const RuntimeWorld &) = delete;
     RuntimeWorld &operator=(const RuntimeWorld &) = delete;
     RuntimeWorld(RuntimeWorld &&) = delete;
@@ -331,8 +340,8 @@ class RuntimeWorld final
     {
         std::deque<TimedInputSample> points;
         double acceptedTime = 0, fixedTime = 0;
-        uint64_t lastInitialSource = 0, lastUpdateSource = 0, lastFixedSource = 0;
-        InputFrameLease held, latest, fixedInput, updateInput;
+        uint64_t lastUpdateSource = 0, lastFixedSource = 0;
+        InputFrameLease held, latest, fixedInput;
         bool zeroScaledFrame = false;
         bool automaticFrame = false;
     };

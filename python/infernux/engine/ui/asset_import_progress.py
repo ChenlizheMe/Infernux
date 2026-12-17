@@ -8,14 +8,7 @@ from typing import Callable, Optional
 from infernux.debug import Debug
 from infernux.engine.i18n import t
 
-from .editor_modal import (
-    PROGRESS_MODAL_HEIGHT,
-    PROGRESS_MODAL_WIDTH,
-    begin_editor_modal,
-    end_editor_modal,
-    render_editor_activity_progress,
-    render_editor_activity_status,
-)
+from .editor_modal import render_editor_progress_modal
 
 
 @dataclass(slots=True)
@@ -31,7 +24,7 @@ class _ImportTransaction:
     publishing_message: str = ""
     complete_message: str = ""
     phase: str = "opening"
-    progress: float = 0.05
+    progress: float | None = None
     message: str = ""
     presented_phase: str = ""
 
@@ -75,7 +68,9 @@ class AssetImportProgressService:
             self.MODAL_ID,
             is_active=lambda: self.is_active,
             render=self.render,
-            cancel=lambda: None,
+            cancel=self.cancel,
+            progress=self.progress,
+            post_present=self.post_present_tick,
             allowed_parent_ids={
                 "editor.unsaved_changes",
                 "editor.external_document_conflict",
@@ -140,22 +135,17 @@ class AssetImportProgressService:
         importer from running before the progress modal reaches the screen.
         """
         transaction = self._transaction
-        if transaction is None or transaction.presented_phase != transaction.phase:
+        if transaction is None:
             return
-
-        modals = self._ensure_registered()
-        if self.MODAL_ID not in {entry.modal_id for entry in modals.active_stack}:
-            parent = modals.active_modal_id
-            modals.activate(
-                self.MODAL_ID,
-                owner_id=transaction.owner_id,
-                parent_id=parent,
-            )
+        covered = self._registered_service.active_modal_id != self.MODAL_ID
+        if transaction.presented_phase != transaction.phase and not (
+            covered and transaction.phase in ("publishing", "complete")
+        ):
+            return
 
         try:
             if transaction.phase == "opening":
                 transaction.phase = "importing"
-                transaction.progress = 0.2
                 transaction.message = transaction.processing_message
                 # Present the processing state before entering blocking work.
                 return
@@ -165,7 +155,6 @@ class AssetImportProgressService:
                     self._finish(False, "asset importer rejected the new settings")
                     return
                 transaction.phase = "publishing"
-                transaction.progress = 0.82
                 transaction.message = transaction.publishing_message
 
             if transaction.phase == "publishing" and transaction.is_published():
@@ -189,26 +178,28 @@ class AssetImportProgressService:
             self._registered_service.deactivate(self.MODAL_ID)
         transaction.complete(bool(success), str(message or ""))
 
+    def progress(self):
+        transaction = self._transaction
+        return (transaction.message, transaction.progress) if transaction else None
+
+    def cancel(self) -> None:
+        self._finish(False, t("editor.modal.cancel"))
+
     def render(self, ctx) -> bool:
         transaction = self._transaction
         if transaction is None:
             return False
         title = transaction.title or t("asset.import_progress.title")
-        if not begin_editor_modal(
+        if not render_editor_progress_modal(
             ctx,
-            popup_id=f"{title}##asset_import_progress",
+            popup_id=self.MODAL_ID,
             title=title,
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=PROGRESS_MODAL_WIDTH,
-            height=PROGRESS_MODAL_HEIGHT,
+            message=transaction.message,
+            progress=transaction.progress,
+            status=transaction.path,
         ):
             return False
-        ctx.text_wrapped(transaction.message)
-        ctx.spacing()
-        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0)
-        ctx.spacing()
-        render_editor_activity_status(ctx, transaction.path)
-        end_editor_modal(ctx)
         transaction.presented_phase = transaction.phase
         return True

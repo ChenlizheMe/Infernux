@@ -1509,7 +1509,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Gr
         counters_words[11].store(0u);
         counters_words[12].store(0u);
     }
-    if (simulation_control[0].simulation_allowed == 0u) return;
+    if (simulation_control[0].simulation_allowed == 0u || (pc.diagnostic_flags & 16u) != 0u) return;
     counters_words[1].store(0u);
     indirect_args_words[0].store(6u);
     indirect_args_words[1].store(0u);

@@ -19,6 +19,7 @@ def project_guid_paths(
     project_root: str,
     *,
     engine: Any = None,
+    scripts_only: bool = False,
 ) -> tuple[dict[str, str], bool]:
     """Return GUID-to-path mappings and whether the native index supplied them.
 
@@ -29,6 +30,9 @@ def project_guid_paths(
     the post-refresh preload catch-up, not by re-deriving identity from
     ``.meta`` files. The scan below only serves environments that have no
     native database at all (pure-Python tooling and tests).
+
+    ``scripts_only`` narrows the published batch before any per-path disk
+    checks. It retains both source scripts and compiled Python payloads.
     """
 
     project = resolved_path(project_root)
@@ -37,10 +41,16 @@ def project_guid_paths(
         database_root = resolved_path(str(database.project_root or ""))
         if database_root and lexical_path_key(database_root) == lexical_path_key(project):
             result: dict[str, str] = {}
-            for raw_guid in database.get_all_guids():
+            entries = (
+                database.get_script_guid_paths() if scripts_only
+                else ((guid, database.get_path_from_guid(guid)) for guid in database.get_all_guids())
+            )
+            for raw_guid, raw_path in entries:
                 guid = str(raw_guid).strip().casefold()
-                raw_path = str(database.get_path_from_guid(raw_guid) or "").strip()
+                raw_path = str(raw_path or "").strip()
                 if not guid or not raw_path or "::" in raw_path:
+                    continue
+                if scripts_only and not raw_path.casefold().endswith((".py", ".pyc")):
                     continue
                 # Native catalog paths already passed canonical import publication.
                 path = lexical_path(
@@ -53,7 +63,10 @@ def project_guid_paths(
                     raise ValueError(f"Project contains duplicate GUID {guid}: {other}, {path}")
                 result[guid] = path
             return result, True
-    return _scan_guid_paths(project), False
+    paths = _scan_guid_paths(project)
+    if scripts_only:
+        paths = {guid: path for guid, path in paths.items() if path.casefold().endswith((".py", ".pyc"))}
+    return paths, False
 
 
 def _asset_database(engine: Any):

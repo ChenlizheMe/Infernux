@@ -19,7 +19,8 @@ set(_infernux_player_native_contract "${CMAKE_CURRENT_BINARY_DIR}/PlayerNativeCo
 file(CONFIGURE OUTPUT "${_infernux_player_native_contract}"
     CONTENT "{\"contract\":\"infernux.player-native\",\"runtime_linkage\":\"static\"}\n"
     NEWLINE_STYLE UNIX)
-set(_infernux_runtime_files "${_infernux_player_native_contract}" ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+set(_infernux_runtime_files "${_infernux_player_native_contract}" "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}"
+    ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
 foreach(_dependency IN LISTS _infernux_runtime_dependency_targets)
     get_target_property(_dependency_type ${_dependency} TYPE)
     if(NOT _dependency_type STREQUAL "SHARED_LIBRARY")
@@ -244,7 +245,8 @@ if(MSVC)
         COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
 else()
     list(APPEND _infernux_wheel_targets ${INFERNUX_RUNTIME_DLL_TARGETS} ${_infernux_third_party_runtime_targets})
-    install(FILES "${_infernux_player_native_contract}" "$<TARGET_FILE:${INFERNUX_SLANG_TARGET}>"
+    install(FILES "${_infernux_player_native_contract}" "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}"
+        "$<TARGET_FILE:${INFERNUX_SLANG_TARGET}>"
         ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
         DESTINATION "python/infernux/lib" COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
 endif()

@@ -1,10 +1,9 @@
-"""Single-axis physics hinge backed by the engine's Jolt world."""
+"""Single-axis angular constraint."""
 
 from __future__ import annotations
 
 from infernux.components.builtin_component import BuiltinComponent, CppProperty
-from infernux.components.fields import FieldType
-from ._joint_fields import joint_fields
+from ._joint_fields import joint_fields, joint_motion_field, render_joint_inspector
 
 
 class HingeJoint(BuiltinComponent):
@@ -27,14 +26,15 @@ class HingeJoint(BuiltinComponent):
     joint_damping = CppProperty.from_native("HingeJoint", "joint_damping")
     friction_torque = CppProperty.from_native("HingeJoint", "friction_torque")
     armature = CppProperty.from_native("HingeJoint", "armature")
-    current_angle = CppProperty(
-        "current_angle", FieldType.FLOAT, default=0.0, readonly=True,
-        tooltip="Current hinge angle in degrees",
+    current_angle = joint_motion_field(
+        "current_angle", "Current hinge angle in degrees",
     )
-    current_angular_velocity = CppProperty(
-        "current_angular_velocity", FieldType.FLOAT, default=0.0, readonly=True,
-        tooltip="Relative angular velocity about the hinge axis in degrees per second",
+    current_angular_velocity = joint_motion_field(
+        "current_angular_velocity", "Relative angular velocity about the hinge axis in degrees per second",
     )
+
+    def render_inspector(self, ctx):
+        render_joint_inspector(ctx, self, ("current_angle", "current_angular_velocity"))
 
     def on_draw_gizmos_selected(self):
         from infernux.gizmos import Gizmos

@@ -348,10 +348,12 @@ def test_android_compute_aot_is_requested_from_shared_cook(monkeypatch, tmp_path
         request,
         tmp_path / "staging",
         tmp_path / "engine-package",
+        tmp_path / "player",
         "arm64-v8a",
     )
 
     assert captured["gpu_compute_aot"] is True
+    assert captured["player_runtime_root"] == tmp_path / "player/arm64-v8a"
 
 
 def test_android_portrait_release_host_uses_authored_dpi_and_bundle(monkeypatch, tmp_path):
@@ -610,6 +612,7 @@ def test_android_engine_staging_excludes_desktop_runtime_payloads(
         package / "_runtime_modules/Parallel.inxmod",
         package / "resources/official_packages/default.inxpkg",
         package / "resources/player_runtime/InfernuxPlayerHost.exe",
+        package / "lib/InxPhyGpu.bin",
         package / "templates/project/EmptyProject.json",
         package / "test/test_runtime.py",
         package / "engine/platform_player_bootstrap.pyi",

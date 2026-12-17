@@ -17,6 +17,7 @@
 #include "RenderWorld.h"
 #include "RendererList.h"
 #include "SceneDepthResolver.h"
+#include "SceneHiZPyramid.h"
 #include "gui/InxScreenUIRenderer.h"
 #include "lighting/CanonicalLightGpuBuffer.h"
 #include "lighting/ForwardPlusLightGrid.h"
@@ -24,7 +25,7 @@
 #include "particle/ParticleGpuViewDiagnostics.h"
 #include "raytracing/RayHistoryWorldState.h"
 #include "rhi/CameraViewportTarget.h"
-#include "rhi/RhiBackendHost.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiRenderTexture.h"
 #include <core/config/EngineConfig.h>
@@ -112,6 +113,10 @@ class SceneRenderGraph : public NativeLifetimeOwner
     [[nodiscard]] RenderViewAccess GetResourceAccess() const;
     [[nodiscard]] bool HasPendingPipelines() const;
     [[nodiscard]] bool HasPendingBufferInputs(bool forStep = false) const;
+    [[nodiscard]] bool HasPendingRayInputs() const noexcept
+    {
+        return m_worldRayPending;
+    }
 
     void Destroy();
 
@@ -374,6 +379,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_cachedShadowMeshIdentity = 0;
         m_cachedShadowSourceRevision = 0;
         m_shadowSourcePreparedByVisible = false;
+        m_preparedShadowAllViews = false;
         m_cachedSubmissionSignature = 0;
         m_cachedObjectBufferRevision = 0;
         m_cachedParticleDrawRegistryRevision = 0;
@@ -465,6 +471,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_cachedShadowMeshIdentity = 0;
         m_cachedShadowSourceRevision = 0;
         m_shadowSourcePreparedByVisible = false;
+        m_preparedShadowAllViews = false;
         m_cachedSubmissionSignature = 0;
         m_cachedObjectBufferRevision = 0;
         m_cachedParticleDrawRegistryRevision = 0;
@@ -494,6 +501,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     {
         return m_objectBindingIdentity;
     }
+    [[nodiscard]] uint64_t GetGeometryResidencyIdentity() const noexcept;
     [[nodiscard]] bool ReusesObjectBindings() const noexcept
     {
         return m_reusesObjectBindings;
@@ -636,7 +644,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     bool BindGraphWorkReads(RenderGraphWorkStorage &storage, const GraphWorkReadLayout &layout,
                             const GraphWorkViewBuffers &buffers);
     bool PrepareLiveGraphWorkReads();
-    void RetireWorkReadSnapshots();
+    void RetireWorkReadSnapshots(bool resetLayout = true);
     [[nodiscard]] bool CanRetainEventBuffers(const GraphEventInterests &interests) const;
     void PublishGraphBuffers();
     [[nodiscard]] rhi::ComputeBufferBindings CaptureComputeBufferReads() const;
@@ -752,6 +760,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     std::unordered_map<std::string, MaterialPassPipelineDescriptor> m_pythonMaterialPasses;
     std::array<uint64_t, 8> m_deferredFallbackInputs{};
     std::vector<size_t> m_emptyDeferredFallbackPasses;
+    std::vector<size_t> m_depthPrepassDeferredFallbackPasses;
 
     particle::ParticleGpuDrawRegistry *m_particleDrawRegistry = nullptr;
     uint64_t m_particleDrawRegistryRevision = 0;
@@ -795,12 +804,17 @@ class SceneRenderGraph : public NativeLifetimeOwner
     {
         uint64_t worldId = 0;
         uint64_t structuralRevision = 0;
-        uint64_t contentRevision = 0;
+        uint64_t meshMaterialRevision = 0;
         uint64_t objectBindingIdentity = 0;
         uint64_t shadowMeshIdentity = 0;
+        uint32_t cameraMask = 0;
+        const InxMaterial *skyboxMaterial = nullptr;
         bool valid = false;
         bool hasParameterBuffers = false;
+        bool hasShadowMaterialResources = false;
         std::vector<std::shared_ptr<InxMaterial>> uniqueMaterials;
+        std::vector<uint64_t> uniqueMaterialVersions;
+        std::vector<size_t> viewResourceDrawIndices;
     } m_cachedMaterialResourceScan;
     rhi::ComputeBufferBindings m_computeBufferReads;
     std::unordered_map<std::string, std::vector<std::shared_ptr<const rhi::RenderTextureGeneration>>>
@@ -814,7 +828,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     bool m_prevClearStateValid = false;
     CameraClearFlags m_prevCameraClearFlags = {};
-    glm::vec4 m_prevCameraBgColor{0.1f, 0.1f, 0.1f, 1.0f};
 
     std::string m_mainClearPassName;
 
@@ -838,6 +851,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     uint64_t m_preparedShadowMeshIdentity = 0;
     uint64_t m_preparedShadowSourceRevision = 0;
     uint64_t m_preparedShadowBufferRevision = 0;
+    bool m_preparedShadowAllViews = false;
     uint64_t m_cachedSubmissionSignature = 0;
     uint64_t m_cachedObjectBufferRevision = 0;
     uint64_t m_cachedParticleDrawRegistryRevision = 0;
@@ -931,6 +945,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
     bool m_sceneDepthResolveSupported = false;
     bool m_sceneDepthResolveRequired = false;
     SceneDepthResolver m_sceneDepthResolver;
+    bool m_sceneHiZRequired = false;
+    SceneHiZPyramid m_sceneHiZPyramid;
     lighting::ForwardPlusLightGrid m_forwardPlusGeometryGrid;
     lighting::ForwardPlusLightGrid m_forwardPlusParticleGrid;
     bool m_forwardPlusParticlesRequired = false;
@@ -938,3 +954,4 @@ class SceneRenderGraph : public NativeLifetimeOwner
 };
 
 } // namespace infernux
+

@@ -25,33 +25,19 @@ from infernux.engine.project_view_settings import (
     project_view_settings_path,
     write_project_view_settings_section,
 )
-from infernux.ui.ui_texture_cache import get_shared_cache as _get_tex_cache
-from infernux.ui.ui_render_dispatch import dispatch as _ui_dispatch
 from infernux.ui.ui_event_system import _mouse_pointer_frames
 from infernux.ui.ui_button import UIButton
-from infernux.ui.ui_canvas_utils import runtime_ui_scenes
+from infernux.ui.ui_canvas_utils import collect_sorted_runtime_canvases, runtime_ui_scenes
 from infernux.engine.runtime_input_state import RuntimePointerState, has_view_pointer, world_pointer_state
-from infernux.ui.inx_ui_screen_component import clear_rect_cache
-from .game_input_policy import should_process_game_ui_events, should_route_game_input
+from .game_input_policy import should_route_game_input
 from ._game_view_statistics import GameViewStatistics
-from .runtime_canvas_snapshot import (
-    collect_sorted_runtime_canvas_snapshot,
-    runtime_canvas_snapshot_token,
-)
 from .editor_panel import EditorPanel
 from .closable_panel import ClosablePanel
 from .igui import IGUI
 from .panel_registry import editor_panel
 from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .viewport_utils import ViewActivityDelay, play_view_load_stage
 from infernux.debug import Debug
-
-_GAME_VIEWPORT_SEMANTIC_ID = "game_view.viewport"
-_GAME_UI_BUTTON_SEMANTIC_PREFIX = "game_view.ui_button."
-
-
-def _canvas_sort_order(canvas):
-    return getattr(canvas, "sort_order", 0)
-
 
 class _GameViewPointerState(RuntimePointerState):
     __slots__ = ("time",)
@@ -117,17 +103,6 @@ class GameViewPanel(EditorPanel):
         self._last_game_width = 0
         self._last_game_height = 0
 
-        # Retain the active scene's screen-space canvases across GUI builds.
-        # The shared collector already caches its DFS, but asking it on every
-        # Game View tick still crosses the Python/native scene boundary and
-        # repeats version checks.  The cache is invalidated by scene identity
-        # or structure_version; visual field changes are handled by the UI
-        # render revision and do not require rediscovering canvases.
-        self._cached_ui_scene = None
-        self._cached_ui_snapshot_token = None
-        self._cached_ui_canvases = ()
-        self._cached_ui_sort_signature = ()
-
         # Focus tracking for view-owned interactions
         self._was_focused: bool = False
         self._on_focus_gained = None   # callback() when panel gains focus
@@ -154,6 +129,7 @@ class GameViewPanel(EditorPanel):
         self._game_viewport_presented = False
         self._last_screen_routes = {}
         self._published_game_routing = None
+        self._load_activity_delay = ViewActivityDelay()
 
         self._statistics = GameViewStatistics()
         self._bind_output_settings()
@@ -200,6 +176,7 @@ class GameViewPanel(EditorPanel):
         self._last_screen_routes.clear()
         self._published_game_routing = None
         self._captured_world_id = 0
+        self._load_activity_delay.visible((), _pc())
         Input.set_game_focused(False)
         Input.set_game_viewport_size(0.0, 0.0)
         native = _NativeInputManager.instance()
@@ -481,7 +458,6 @@ class GameViewPanel(EditorPanel):
         self._last_game_width = 0
         self._last_game_height = 0
         self._auto_resolution = (0, 0)
-        self._invalidate_ui_scene_cache()
 
     def on_disable(self):
         self._output_settings.remove_listener(self._apply_project_output)
@@ -525,71 +501,6 @@ class GameViewPanel(EditorPanel):
             if self._on_focus_gained:
                 self._on_focus_gained()
         self._was_focused = focused
-
-    def _invalidate_ui_scene_cache(self) -> None:
-        """Drop retained scene/UI discovery state after a panel reset."""
-        self._cached_ui_scene = None
-        self._cached_ui_snapshot_token = None
-        self._cached_ui_canvases = ()
-        self._cached_ui_sort_signature = ()
-
-    def _get_scene_and_canvases(self):
-        """Return the camera scene and all resident screen-space canvases.
-
-        Game View is rebuilt at the editor UI cadence, while canvas discovery
-        only changes with resident scene epochs or Canvas membership revision.
-        Keeping this snapshot at the panel boundary avoids repeated scene and
-        canvas queries without hiding any UI updates: property changes are
-        still observed by the runtime UI revision and input uses the current
-        cached canvas objects.
-        """
-        scene_manager = _SM.instance()
-        scene = scene_manager.get_active_scene()
-        scenes = runtime_ui_scenes(scene_manager)
-        if scene is None:
-            if self._cached_ui_scene is not None:
-                self._invalidate_ui_scene_cache()
-            return None, ()
-
-        scene_identity = scenes
-        snapshot_token = runtime_canvas_snapshot_token(*scenes)
-        if (
-            scene_identity != self._cached_ui_scene
-            or snapshot_token != self._cached_ui_snapshot_token
-        ):
-            canvases = collect_sorted_runtime_canvas_snapshot(*scenes)
-            # Rectangles are retained by the UI components themselves.  Only
-            # clear them when the scene snapshot changes; doing this every GUI
-            # build defeats the cache and needlessly invalidates layout work.
-            clear_rect_cache(snapshot_token)
-            self._cached_ui_scene = scene_identity
-            self._cached_ui_snapshot_token = snapshot_token
-            # The shared collector owns initial ordering and already promises
-            # a sorted result. Retain it directly instead of sorting twice.
-            self._cached_ui_canvases = tuple(canvases)
-            self._cached_ui_sort_signature = tuple(
-                _canvas_sort_order(canvas)
-                for canvas in self._cached_ui_canvases
-            )
-
-        elif self._cached_ui_canvases:
-            # Canvas.sort_order is a visual ordering property, not a scene
-            # structure mutation.  Re-read only the existing bounded list and
-            # re-sort locally when it changes; no hierarchy traversal is
-            # needed, and the retained tuple never remains in stale order.
-            sort_signature = tuple(
-                _canvas_sort_order(canvas)
-                for canvas in self._cached_ui_canvases
-            )
-            if sort_signature != self._cached_ui_sort_signature:
-                self._cached_ui_canvases = tuple(
-                    sorted(self._cached_ui_canvases, key=_canvas_sort_order)
-                )
-                self._cached_ui_sort_signature = tuple(
-                    _canvas_sort_order(canvas)
-                    for canvas in self._cached_ui_canvases
-                )
-        return scene, self._cached_ui_canvases
 
     def on_render_content(self, ctx: InxGUIContext):
         if not self._engine:
@@ -900,10 +811,35 @@ class GameViewPanel(EditorPanel):
             # Freeze the acquired sample, not a live descriptor retargeted to a new World.
             ctx.image(self._engine._game_screen_image(sample), float(draw_w), float(draw_h), 0., 0., 1., 1.)
 
+    @staticmethod
+    def _is_current_game_screen(world, sample, status):
+        if sample is None or sample.generation != status['generation']:
+            return False
+        from infernux.lib import _Infernux
+
+        # A single runtime World can replace its Scene without changing the
+        # raster generation. Its retained front image is not the new Scene.
+        with _Infernux._RuntimeWorldScope(world):
+            manager = _SM.instance()
+            scene = manager.get_active_scene()
+            return (scene is not None and sample.world_id == world
+                    and sample.simulation_epoch == manager.simulation_epoch
+                    and sample.active_scene_id == scene.world_id
+                    and sample.active_scene_revision == scene.temporal_discontinuity_revision)
+
     def _render_game_viewport(self, ctx, target_w, target_h, fit_scale, *, world_rows, dpi=1.0, stats_right=0.0):
         all_rows = world_rows
         ordinals = self._world_view.ordinals
         rows = tuple(row for row in all_rows if row[3] and row[1] in ('ready','preparing'))
+        mode = self._world_view.mode
+        editing = mode is PlayModeState.EDIT
+        recovery_required = mode is PlayModeState.RECOVERY_REQUIRED
+        if recovery_required:
+            # A failed restore retains its snapshot and pixels for explicit
+            # recovery. It cannot finish the first-image preparation handoff.
+            self._play_preparing = False
+            self._play_ready_worlds = None
+            rows = ()
         single_world = self._world_view.layout == 0
         if single_world:
             rows = tuple(row for row in rows if row[0] == self._world_view.world_id)
@@ -926,6 +862,7 @@ class GameViewPanel(EditorPanel):
             self._game_viewport_presented = bool(cells is not None and cells[0] > 0 and cells[1] > 0
                                                  and extent[0] > 0 and extent[1] > 0)
             start_x,start_y = ctx.get_cursor_pos_x(),ctx.get_cursor_pos_y()
+            pending_images = []
             retained = self._play_presentation_samples
             if retained is None:
                 if single_world:
@@ -958,18 +895,18 @@ class GameViewPanel(EditorPanel):
                         if status['no_camera']:
                             worlds_without_cameras.add(world)
                             continue
-                        if sample is None or sample.generation != status['generation']:
+                        if not self._is_current_game_screen(world, sample, status):
                             pending = True
                             if status['error']:
                                 errors.append(status['error'])
-                if not pending:
+                if not pending and not recovery_required:
                     self._play_ready_worlds = ready_worlds
                 retained = tuple(item for item in retained if item[0] not in worlds_without_cameras)
                 if ready_worlds and len(worlds_without_cameras) == len(ready_worlds):
                     ctx.label(t('game_view.no_camera'))
                 elif retained:
                     self._draw_retained_presentation(ctx, retained, avail_w, avail_h, start_x, start_y)
-                elif not errors:
+                elif editing and not errors:
                     ctx.label(t('game_view.waiting_image'))
                 for error in dict.fromkeys(errors):
                     ctx.label(error)
@@ -982,10 +919,13 @@ class GameViewPanel(EditorPanel):
                 for index,(world,state,error,_display) in enumerate(rows):
                     x = start_x+(index%columns)*(cell_w+gap)
                     y = start_y+(index//columns)*(image_h+label_h+gap)
-                    ctx.set_cursor_pos_x(x); ctx.set_cursor_pos_y(y)
                     if show_tile_labels:
+                        ctx.set_cursor_pos_x(x)
+                        ctx.set_cursor_pos_y(y)
                         ctx.label(f'World {ordinals[world]}  '+(state if state != 'ready' else ''))
-                    elif state != 'ready' and not (single_world and self._hidden_screen_sample is not None):
+                    elif editing and state != 'ready' and not (single_world and self._hidden_screen_sample is not None):
+                        ctx.set_cursor_pos_x(x)
+                        ctx.set_cursor_pos_y(y)
                         ctx.label(state)
                     if error:
                         ctx.label(error)
@@ -994,6 +934,8 @@ class GameViewPanel(EditorPanel):
                         self._draw_retained_presentation(
                             ctx, ((previous.world_id, ordinals[world], previous),), avail_w, avail_h, start_x, start_y)
                     if state != 'ready' or cell_w <= 0 or image_h <= 0:
+                        if editing and state == 'preparing' and not error:
+                            pending_images.append((world, 'preparing'))
                         continue
                     width, height = extent
                     if width <= 0 or height <= 0:
@@ -1010,19 +952,21 @@ class GameViewPanel(EditorPanel):
                         ctx.label(t('game_view.no_camera'))
                         continue
                     native_previous = status.get('retained_presentation')
-                    if sample is not None and sample.generation != status['generation']:
+                    if sample is not None and not self._is_current_game_screen(world, sample, status):
                         native_previous, sample = sample, None
                     previous = native_previous or (hidden_sample if can_use_hidden else None)
                     showing_previous = previous is not None and sample is None
+                    if editing and sample is None and not status['error']:
+                        pending_images.append((world, status['generation']))
                     if showing_previous:
                         sample = previous
                     elif can_use_hidden:
                         self._hidden_screen_sample = None
                     if sample is None:
-                        message = status['error'] or status['wait_reason']
-                        if not message:
-                            message = t('game_view.waiting_image')
-                        ctx.label(message)
+                        if status['error']:
+                            ctx.label(status['error'])
+                        elif editing:
+                            ctx.label(status['wait_reason'] or t('game_view.waiting_image'))
                         continue
                     sample_width, sample_height = sample.width, sample.height
                     if showing_previous and native_previous is None:
@@ -1049,10 +993,30 @@ class GameViewPanel(EditorPanel):
                         hovered = world
                     ctx.record_semantic_item('viewport',f'World {ordinals[world]}',True,
                                              f'{self.window_id}.world.{world}.viewport')
+                    if ctx.semantic_capture_enabled:
+                        self._record_game_ui_buttons(ctx, world, sample, rect, single_world)
                     if any(ctx.is_item_clicked(button) for button in range(3)):
                         self._world_view.select(world)
                         self._captured_world_id = world
                         clicked = True
+            if recovery_required:
+                ctx.label(t('editor.status.restore_failed'))
+            play_stage = play_view_load_stage(mode)
+            stage = play_stage
+            if stage is None and editing:
+                from infernux.engine.scene_manager import SceneFileManager
+                files = SceneFileManager.instance()
+                stage = files.editor_load_stage if files else None
+                if stage:
+                    pending_images.append(('scene', files.last_scene_load.get('path', '')))
+            if not stage and pending_images:
+                stage = (t('game_view.waiting_image'), None)
+            show_scene_activity = self._load_activity_delay.visible(
+                () if play_stage else pending_images, _pc()
+            )
+            if play_stage or (stage and show_scene_activity):
+                from .viewport_utils import draw_view_load_progress
+                draw_view_load_progress(ctx, start_x, start_y, avail_w, avail_h, stage)
             if self._statistics.visible:
                 world = self._world_view.world_id
                 right = min(stats_right, ctx.get_window_pos_x() + start_x + avail_w)
@@ -1075,6 +1039,10 @@ class GameViewPanel(EditorPanel):
             native.set_editor_game_viewport((0,0,0,0),(0,0,0,0))
             return
         rect, width, height, _clip = routes[source_world] if source_world in routes else next(iter(routes.values()))
+        self._last_game_width, self._last_game_height = width, height
+        if self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX:
+            self._auto_resolution = (width, height)
+            self._display_scale = min(rect[2] / width, rect[3] / height)
         self._route_game_input(ctx,width,height,clicked)
         Input.set_game_viewport_origin(rect[0],rect[1])
         Input.set_game_viewport_size(rect[2],rect[3])
@@ -1102,130 +1070,49 @@ class GameViewPanel(EditorPanel):
     # Screen-space UI overlay
     # ------------------------------------------------------------------
 
-    def _render_screen_ui(self, ctx: InxGUIContext, vp_x: float, vp_y: float,
-                          vp_w: float, vp_h: float):
-        """Present UI semantics and the disabled-renderer fallback.
-
-        GPU ScreenUI command submission is owned by
-        :class:`RuntimeScreenUISubmission` at camera render submission.
-        This panel only maps the resulting game image to editor interaction.
-        """
-        if not self._engine:
-            return
-
-        renderer = self._engine.get_screen_ui_renderer()
-        use_overlay = renderer is not None and not renderer.is_enabled()
-        if not use_overlay and not ctx.semantic_capture_enabled:
-            return
-
-        scene, canvases = self._get_scene_and_canvases()
-        if scene is None:
-            return
-
-        game_w = self._last_game_width
-        game_h = self._last_game_height
-        if game_w < 1 or game_h < 1:
-            return
-
-        if not canvases:
-            return
-
-        get_texture_id = None
-        if use_overlay:
-            get_texture_id = _get_tex_cache().get_bound(self._engine)
-
-        for canvas in canvases:
-            self._render_canvas_screen_ui(
-                ctx, canvas, use_overlay, get_texture_id,
-                game_w, game_h, vp_x, vp_y, vp_w, vp_h,
-            )
-
-    def _render_canvas_screen_ui(self, ctx, canvas, use_overlay,
-                                 get_texture_id, game_w, game_h,
-                                 vp_x, vp_y, vp_w, vp_h):
-        """Present one canvas without mutating native ScreenUI commands."""
+    def _record_game_ui_buttons(self, ctx, world, sample, rect, single_world):
+        """Map screen-space buttons to the currently displayed, interactive World tile."""
+        from infernux.lib import _Infernux
         from infernux.ui.enums import RenderMode
+        from infernux.ui.ui_canvas import _canvas_metrics
 
-        canvas_go = canvas.game_object
-        if canvas_go is not None and not canvas_go.active_in_hierarchy:
-            return
-        if not getattr(canvas, 'enabled', True):
-            return
-        if canvas.render_mode not in (RenderMode.CameraOverlay, RenderMode.ScreenOverlay):
-            return
-
-        ref_w = float(canvas.reference_width)
-        ref_h = float(canvas.reference_height)
-        if ref_w < 1 or ref_h < 1:
-            return
-
-        scale_x, scale_y, _ = canvas.compute_scale(float(game_w), float(game_h))
-        logical_w, logical_h = canvas.compute_logical_size(
-            float(game_w), float(game_h)
-        )
-        semantic_capture_enabled = bool(getattr(ctx, "semantic_capture_enabled", False))
-
-        for elem in canvas._get_elements():
-            if not use_overlay and not isinstance(elem, UIButton):
-                continue
-            elem_go = elem.game_object
-            if elem_go is not None and not elem_go.active_in_hierarchy:
-                continue
-            if not getattr(elem, 'enabled', True):
-                continue
-
-            if semantic_capture_enabled or use_overlay:
-                ex, ey, ew, eh = canvas.pixel_adjust_rect(
-                    elem.get_rect(logical_w, logical_h), scale_x, scale_y,
-                )
-            if semantic_capture_enabled:
-                vx, vy, vw, vh = elem._rect_geometry_for_size(ew, eh).visual_rect
-                self._record_game_ui_button_semantic(
-                    ctx,
-                    elem,
-                    vp_x + (ex + vx) * vp_w / game_w,
-                    vp_y + (ey + vy) * vp_h / game_h,
-                    vw * vp_w / game_w,
-                    vh * vp_h / game_h,
-                )
-
-            if use_overlay:
-                ovl_scale_x = scale_x * vp_w / float(game_w)
-                ovl_scale_y = scale_y * vp_h / float(game_h)
-                _ui_dispatch(
-                    elem, "editor",
-                    ctx=ctx,
-                    base_sx=vp_x + ex * vp_w / game_w,
-                    base_sy=vp_y + ey * vp_h / game_h,
-                    base_sw=ew * vp_w / game_w,
-                    base_sh=eh * vp_h / game_h,
-                    zoom=min(ovl_scale_x, ovl_scale_y),
-                    get_tex_id=get_texture_id,
-                )
-
-    def _record_game_ui_button_semantic(self, ctx, elem, x, y, width, height):
-        if not isinstance(elem, UIButton):
-            return
-        recorder = getattr(ctx, "record_semantic_rect", None)
-        if not callable(recorder):
-            return
-        go = getattr(elem, "game_object", None)
-        object_id = int(getattr(go, "id", 0) or 0)
-        if object_id <= 0:
-            return
-        label = str(getattr(elem, "label", "") or getattr(go, "name", "Button")).strip() or "Button"
-        enabled = self._is_playing() and bool(getattr(elem, "interactable", True))
-        enabled = enabled and bool(getattr(elem, "raycast_target", True))
-        recorder(
-            "game_ui_button",
-            label,
-            float(x),
-            float(y),
-            max(float(width), 0.0),
-            max(float(height), 0.0),
-            enabled,
-            f"{_GAME_UI_BUTTON_SEMANTIC_PREFIX}{object_id}",
-        )
+        screen_x, screen_y, screen_w, screen_h = rect
+        game_w, game_h = sample.width, sample.height
+        sx, sy = screen_w / game_w, screen_h / game_h
+        prefix = "game_view.ui_button" if single_world else f"{self.window_id}.world.{world}.ui_button"
+        playing = self._is_playing()
+        with _Infernux._RuntimeWorldScope(world):
+            scenes = runtime_ui_scenes(_SM.instance())
+            for canvas in collect_sorted_runtime_canvases(*scenes):
+                if (not canvas.enabled or not canvas.game_object.active_in_hierarchy
+                        or canvas.render_mode not in (RenderMode.CameraOverlay, RenderMode.ScreenOverlay)
+                        or canvas.reference_width < 1 or canvas.reference_height < 1):
+                    continue
+                scale_x, scale_y, _, logical_w, logical_h = _canvas_metrics(canvas, game_w, game_h)
+                for button in canvas._get_elements():
+                    if not isinstance(button, UIButton) or not button.enabled:
+                        continue
+                    owner = button.game_object
+                    if owner is None or not owner.active_in_hierarchy:
+                        continue
+                    x, y, w, h = canvas.pixel_adjust_rect(button.get_rect(logical_w, logical_h), scale_x, scale_y)
+                    vx, vy, vw, vh = button._rect_geometry_for_size(w, h).visual_rect
+                    left, top = max(0., x + vx), max(0., y + vy)
+                    right, bottom = min(game_w, x + vx + vw), min(game_h, y + vy + vh)
+                    clip = button.get_effective_clip_rect(logical_w, logical_h)
+                    if clip is not None:
+                        cx, cy, cw, ch = canvas.pixel_adjust_rect(
+                            (clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]), scale_x, scale_y)
+                        left, top = max(left, cx), max(top, cy)
+                        right, bottom = min(right, cx + cw), min(bottom, cy + ch)
+                    if right <= left or bottom <= top:
+                        continue
+                    ctx.record_semantic_rect(
+                        "game_ui_button", (button.label or owner.name or "Button").strip() or "Button",
+                        screen_x + left * sx, screen_y + top * sy, (right - left) * sx, (bottom - top) * sy,
+                        playing and button.is_effectively_interactable() and button.effectively_blocks_raycast(),
+                        f"{prefix}.{owner.id}",
+                    )
 
     # ------------------------------------------------------------------
     # UI event processing

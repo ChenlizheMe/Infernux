@@ -82,6 +82,7 @@ infernux = [
     "*.so",
     "*.dylib",
     "lib/PlayerNativeContract.json",
+    "lib/InxPhyGpu.bin",
     "lib/InfernuxEditorProgress*",
     "**/_Infernux*.pyd",
     "**/_Infernux*.so",

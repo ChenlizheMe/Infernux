@@ -183,7 +183,7 @@ def test_failed_cached_prefab_is_unavailable_to_new_instances_and_scene_open(pre
     assert instantiate_prefab(guid=source_guid, scene=scene, asset_database=database) is None
     with pytest.raises(ValueError, match="Prefab source.*unavailable"):
         files.sync_all_prefab_instances(scene)
-    assert not files._do_open_scene(str(target), record_navigation=False)
+    assert not files._do_open_scene(str(target))
     assert files.last_scene_load["status"] == "failed"
     assert database.get_import_error(imported_scene.guid)
     assert errors.error(str(target))
@@ -201,7 +201,7 @@ def test_failed_cached_prefab_is_unavailable_to_new_instances_and_scene_open(pre
     files.sync_prefab_dependents(database.get_guid_from_path(str(base)))
     repaired = instantiate_prefab(guid=source_guid, scene=scene, asset_database=database)
     assert repaired is not None and repaired.get_child(0).layer == 12
-    assert files._do_open_scene(str(target), record_navigation=False)
+    assert files._do_open_scene(str(target))
     assert files.last_scene_load["status"] == "loaded"
     assert not database.get_import_error(imported_scene.guid)
     assert not errors.error(str(target))

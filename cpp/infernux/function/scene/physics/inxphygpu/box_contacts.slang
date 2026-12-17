@@ -85,7 +85,8 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
     BoxManifold manifold;
     manifold.count = 0;
     manifold.normal = (referenceIsFirst ? sign : -sign) * frameAxis(reference, axis);
-    float2 accepted[MaxBoxVertices];
+    float3 candidates[MaxBoxVertices];
+    uint candidateCount = 0;
     const float2 faceExtent = float2(referenceExtent[x], referenceExtent[y]);
     const float duplicateRadius2 = BoxDuplicateEpsilon * dot(faceExtent, faceExtent);
     for (uint i = 0; i < poly.count; ++i)
@@ -94,18 +95,105 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
         if (vertex.z > margin)
             continue;
         bool duplicate = false;
-        for (uint j = 0; j < manifold.count; ++j)
+        for (uint j = 0; j < candidateCount; ++j)
         {
-            const float2 delta = accepted[j] - vertex.xy;
+            const float2 delta = candidates[j].xy - vertex.xy;
             if (dot(delta, delta) < duplicateRadius2)
             {
                 duplicate = true;
                 break;
             }
         }
-        if (duplicate)
-            continue;
-        accepted[manifold.count] = vertex.xy;
+        if (!duplicate)
+            candidates[candidateCount++] = vertex;
+    }
+
+    uint selected[4];
+    uint selectedCount = 0;
+    if (candidateCount <= 4)
+    {
+        selectedCount = candidateCount;
+        for (uint i = 0; i < candidateCount; ++i)
+            selected[i] = i;
+    }
+    else
+    {
+        // Retain at most 4 extreme support points (deepest + maximal area quad)
+        // to bound per-face solver rows without losing rotational support torque.
+        uint p0 = 0;
+        for (uint i = 1; i < candidateCount; ++i)
+            if (candidates[i].z < candidates[p0].z)
+                p0 = i;
+        uint p1 = p0;
+        float bestDist2 = -1.0;
+        for (uint i = 0; i < candidateCount; ++i)
+        {
+            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float dist2 = dot(d, d);
+            if (dist2 > bestDist2)
+            {
+                bestDist2 = dist2;
+                p1 = i;
+            }
+        }
+        const float2 e01 = candidates[p1].xy - candidates[p0].xy;
+        uint p2 = p0;
+        float bestArea = -1.0;
+        for (uint i = 0; i < candidateCount; ++i)
+        {
+            if (i == p0 || i == p1)
+                continue;
+            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float area = abs(e01.x * d.y - e01.y * d.x);
+            if (area > bestArea)
+            {
+                bestArea = area;
+                p2 = i;
+            }
+        }
+        const float2 d2 = candidates[p2].xy - candidates[p0].xy;
+        const float sign2 = e01.x * d2.y - e01.y * d2.x;
+        uint p3 = p0;
+        float bestOpposite = -1.0;
+        for (uint i = 0; i < candidateCount; ++i)
+        {
+            if (i == p0 || i == p1 || i == p2)
+                continue;
+            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float signedArea = e01.x * d.y - e01.y * d.x;
+            if (signedArea * sign2 < 0.0 && abs(signedArea) > bestOpposite)
+            {
+                bestOpposite = abs(signedArea);
+                p3 = i;
+            }
+        }
+        if (bestOpposite < 0.0)
+        {
+            float bestFallback = -1.0;
+            for (uint i = 0; i < candidateCount; ++i)
+            {
+                if (i == p0 || i == p1 || i == p2)
+                    continue;
+                const float2 a = candidates[i].xy - candidates[p0].xy;
+                const float2 b = candidates[i].xy - candidates[p1].xy;
+                const float2 c = candidates[i].xy - candidates[p2].xy;
+                const float minDist2 = min(dot(a, a), min(dot(b, b), dot(c, c)));
+                if (minDist2 > bestFallback)
+                {
+                    bestFallback = minDist2;
+                    p3 = i;
+                }
+            }
+        }
+        // Emit in original polygon winding order for stable ordinal keys.
+        for (uint i = 0; i < candidateCount && selectedCount < 4; ++i)
+            if (i == p0 || i == p1 || i == p2 || i == p3)
+                selected[selectedCount++] = i;
+    }
+
+    for (uint k = 0; k < selectedCount; ++k)
+    {
+        const float3 vertex = candidates[selected[k]];
         float3 position;
         position[x] = vertex.x;
         position[y] = vertex.y;
@@ -206,7 +294,8 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
                                               inverseRotatePoint(first, frameAxis(second, 2))));
     const float tolerance = margin + BoxSeparationEpsilon * dot(extentA + extentB, float3(1.0));
 
-    // Test face axes in reference order. An edge axis must improve on the best face axis.
+    // Test face axes in reference order with deterministic tie-breaking hysteresis
+    // toward the first box so parallel faces do not flip reference ownership across steps.
     float best = -1.0e38;
     uint face = 0;
     for (uint i = 0; i < 6; ++i)
@@ -216,7 +305,8 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
                                   abs(centerA[axis]) - extentB[axis] - dot(abs(matrixColumn(axesB, axis)), extentA);
         if (separation > tolerance)
             return empty;
-        if (separation > best)
+        const float hysteresis = i >= 3 ? (1.0e-5 * min(extentA[axis], extentB[axis]) + 1.0e-5 * abs(separation)) : 0.0;
+        if (separation - hysteresis > best)
         {
             best = separation;
             face = i;
@@ -259,9 +349,7 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
     }
     if (edgeWon)
     {
-        // Any cross-edge axis aligned with ANY face normal of either box represents a face-edge or
-        // face-face contact and must use polygon clipping so both endpoints of the edge generate
-        // symmetric support points instead of a single off-center witness.
+        // A nearly parallel face can preserve both endpoints of the supporting edge.
         const float3 edgeAxisB = abs(mul(edgeAxis, axesB));
         const float3 absEdgeA = abs(edgeAxis);
         const float maxFaceAlignment = max(max(absEdgeA.x, max(absEdgeA.y, absEdgeA.z)),
@@ -269,7 +357,23 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
         const float minExtent = min(min(extentA.x, extentA.y),
                                     min(extentA.z, min(extentB.x, min(extentB.y, extentB.z))));
         const float facePreference = 0.05 * abs(faceSeparation) + 0.01 * minExtent;
-        if (maxFaceAlignment <= 0.966 && best > faceSeparation + facePreference)
+        if (maxFaceAlignment > 0.966)
+        {
+            // Use the face aligned with the winning edge axis. A different face
+            // can be nearly as shallow on its own axis but clip away the support.
+            float alignment = face < 3u ? absEdgeA[face] : edgeAxisB[face - 3u];
+            [unroll]
+            for (uint axis = 0u; axis < 6u; ++axis)
+            {
+                const float score = axis < 3u ? absEdgeA[axis] : edgeAxisB[axis - 3u];
+                if (score > alignment)
+                {
+                    alignment = score;
+                    face = axis;
+                }
+            }
+        }
+        else if (best > faceSeparation + facePreference)
             return boxEdgeManifold(first, extentA, extentB, centerB, axesB, edge.x, edge.y, edgeAxis, tolerance);
     }
 

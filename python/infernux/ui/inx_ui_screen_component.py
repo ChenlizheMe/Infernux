@@ -11,7 +11,7 @@ import math
 from infernux.components import DrivenTransformProperties, GameObjectRef, serialized_field
 from infernux.components.fields import FieldType
 from .inx_ui_component import InxUIComponent
-from .enums import ScreenAlignH, ScreenAlignV, UILayoutPosition, UILayoutSizing
+from .enums import ScreenAlignH, ScreenAlignV, UILayoutDirection, UILayoutPosition, UILayoutSizing
 from .ui_render_revision import is_unchanged_ui_value, mark_runtime_ui_dirty
 from .ui_canvas_utils import _find_nearest_canvas, canvas_membership_revision, scene_canvas_cache_key
 from infernux.lib import Vector2
@@ -129,6 +129,12 @@ class InxUIScreenComponent(InxUIComponent):
         if is_unchanged_ui_value(self, name, value):
             return
         super().__setattr__(name, value)
+        if name == "opacity":
+            mark_runtime_ui_dirty(self, alpha_only=True)
+            return
+        if name in ("text", "color", "letter_spacing"):
+            mark_runtime_ui_dirty(self)
+            return
         if name in ('align_h', 'align_v') and '_native_rect_layout' in self.__dict__:
             layout = self.__dict__['_native_rect_layout']
             position = self.transform.local_position
@@ -143,7 +149,6 @@ class InxUIScreenComponent(InxUIComponent):
             self,
             binding=name in ("material", "text_material", "texture", "background_texture"),
             subtree=name == "clip_content",
-            alpha_only=name == "opacity",
         )
         if name in self._GEOMETRY_FIELDS:
             isolated_geometry = (
@@ -265,8 +270,7 @@ class InxUIScreenComponent(InxUIComponent):
         ref_height = float(reference_height if reference_height is not None else self.height)
         anchor_x, anchor_y = self._anchor_origin(ref_width, ref_height)
         pivot = self.pivot
-        parent = self._get_parent_ui_component()
-        parent_pivot_x, parent_pivot_y = (tuple(parent.pivot) if parent is not None else (.5, .5))
+        parent_pivot_x, parent_pivot_y = self._effective_parent_pivot()
         return (
             ref_width * parent_pivot_x + float(position.x) * units - float(self.width) * pivot.x - anchor_x,
             ref_height * (1 - parent_pivot_y) - float(position.y) * units - float(self.height) * (1 - pivot.y) - anchor_y,
@@ -315,8 +319,7 @@ class InxUIScreenComponent(InxUIComponent):
         pivot = self.pivot
         center_x = float(rect_x) + float(self.width) * pivot.x
         center_y = float(rect_y) + float(self.height) * (1 - pivot.y)
-        parent = self._get_parent_ui_component()
-        parent_pivot_x, parent_pivot_y = (tuple(parent.pivot) if parent is not None else (.5, .5))
+        parent_pivot_x, parent_pivot_y = self._effective_parent_pivot()
         anchor_x, anchor_y = self._anchor_origin(pw, ph)
         reference_x, reference_y = self._anchor_origin(reference[2], reference[3])
         position = game_object.transform.local_position
@@ -438,7 +441,35 @@ class InxUIScreenComponent(InxUIComponent):
                 self.__dict__['_screen_leaf_topology'] = topology, has_children, parent
         if has_children:
             return False
-        return not callable(getattr(parent, "_layout_rect_for_child", None))
+        if parent is None:
+            return True
+        layout_child = getattr(parent, "_layout_rect_for_child", None)
+        if not callable(layout_child):
+            return True
+        from .ui_frame import UIFrame
+        return (
+            type(parent) is UIFrame
+            and (not parent.enabled or parent.layout_direction == UILayoutDirection.None_)
+        )
+
+    def _layout_ancestors_for_owner(self, current, canvas) -> tuple:
+        key = self.__dict__["_canvas_ancestor"][0]
+        cached = self.__dict__.get("_layout_ancestor_cache")
+        if key is not None and cached is not None and cached[0] == key:
+            return cached[1]
+        boundary = canvas.game_object if canvas is not None else None
+        if current is None or (boundary is not None and current.id == boundary.id):
+            return ()
+        current = current.get_parent()
+        parents = []
+        while current is not None:
+            if boundary is not None and current.id == boundary.id:
+                break
+            parents.append(current)
+            current = current.get_parent()
+        result = tuple(parents)
+        self.__dict__["_layout_ancestor_cache"] = (key, result)
+        return result
 
     def _layout_ancestors(self):
         """Walk UI layout parents, stopping before the screen Canvas owner.
@@ -447,24 +478,13 @@ class InxUIScreenComponent(InxUIComponent):
         UI layout above it participates in that coordinate system. World UI
         has no Canvas and retains its ordinary scene ancestry.
         """
-        canvas = self.get_canvas()
-        key = self.__dict__["_canvas_ancestor"][0]
-        cached = self.__dict__.get("_layout_ancestor_cache")
-        if key is not None and cached is not None and cached[0] == key:
-            return iter(cached[1])
-        boundary = canvas.game_object if canvas is not None else None
-        current = self._try_get_game_object()
-        if boundary is not None and current.id == boundary.id:
-            return iter(())
-        current = current.get_parent() if current is not None else None
-        parents = []
-        while current is not None:
-            if boundary is not None and current.id == boundary.id:
-                break
-            parents.append(current)
-            current = current.get_parent()
-        self.__dict__["_layout_ancestor_cache"] = (key, tuple(parents))
-        return iter(parents)
+        owner = self._try_get_game_object()
+        canvas = (
+            self._canvas_for_owner(owner)
+            if getattr(self.get_canvas, "__func__", None) is InxUIScreenComponent.get_canvas
+            else self.get_canvas()
+        )
+        return iter(self._layout_ancestors_for_owner(owner, canvas))
 
     def _get_parent_ui_component(self):
         """Return the nearest UI parent within this layout domain."""
@@ -578,16 +598,57 @@ class InxUIScreenComponent(InxUIComponent):
             anchor_y = 0.0
         return anchor_x, anchor_y
 
-    def _get_parent_world_rect(self, canvas_width: float, canvas_height: float):
-        """Return the world rect (x, y, w, h) of the nearest parent UI element.
+    def _effective_parent_pivot(self) -> tuple[float, float]:
+        if self.is_world_space():
+            parent = self._get_parent_ui_component()
+            return tuple(parent.pivot) if parent is not None else (0.5, 0.5)
+        parent, bridges = self._screen_parent_path()
+        if bridges:
+            transform = bridges[-1].transform
+            if transform._has_rect_layout:
+                pivot = transform._rect_layout.pivot
+                return float(pivot.x), float(pivot.y)
+            return (0.5, 0.5)
+        return tuple(parent.pivot) if parent is not None else (0.5, 0.5)
 
-        Walks up the GameObject hierarchy looking for a parent with an
-        InxUIScreenComponent.  If none is found, returns the canvas rect.
-        """
-        parent = self._get_parent_ui_component()
+    def _screen_parent_frame(self, canvas_width: float, canvas_height: float):
+        """Return ((px, py, pw, ph), (pivot_x, pivot_y)) including bridge nodes."""
+        parent, bridges = self._screen_parent_path()
         if parent is not None:
-            return parent.get_rect(canvas_width, canvas_height)
-        return (0.0, 0.0, canvas_width, canvas_height)
+            px, py, pw, ph = parent.get_rect(canvas_width, canvas_height)
+            pivot_x, pivot_y = float(parent.pivot.x), float(parent.pivot.y)
+            authored_pw, authored_ph = float(parent.width), float(parent.height)
+        else:
+            px, py, pw, ph = 0.0, 0.0, float(canvas_width), float(canvas_height)
+            pivot_x, pivot_y = 0.5, 0.5
+            canvas = self.get_canvas()
+            authored_pw = max(1.0, float(canvas.reference_width)) if canvas is not None else pw
+            authored_ph = max(1.0, float(canvas.reference_height)) if canvas is not None else ph
+        if bridges:
+            from infernux.lib import Vector2
+            for bridge in bridges:
+                transform = bridge.transform
+                if transform._has_rect_layout:
+                    layout = transform._rect_layout
+                    rect, position = layout._resolve_parent(Vector2(pw, ph), Vector2(pivot_x, pivot_y))
+                    px = px + pw * pivot_x + float(position.x) + float(rect.x)
+                    py = py + ph * (1.0 - pivot_y) - float(position.y) - float(rect.y) - float(rect.w)
+                    pw, ph = float(rect.z), float(rect.w)
+                    pivot_x, pivot_y = float(layout.pivot.x), float(layout.pivot.y)
+                    authored = layout._authoring_rect
+                    authored_pw, authored_ph = float(authored[2]), float(authored[3])
+                else:
+                    pos = transform.local_position
+                    px += float(pos.x) - authored_pw * (0.5 - pivot_x)
+                    py -= float(pos.y) - authored_ph * (0.5 - pivot_y)
+                    pivot_x, pivot_y = 0.5, 0.5
+        return (px, py, pw, ph), (pivot_x, pivot_y)
+
+    def _get_parent_world_rect(self, canvas_width: float, canvas_height: float):
+        """Return the world rect (x, y, w, h) of the nearest parent UI frame,
+        including intermediate non-UI bridge GameObjects below the Canvas.
+        """
+        return self._screen_parent_frame(canvas_width, canvas_height)[0]
 
     def get_resolved_size(self) -> tuple[float, float]:
         """Effective local geometry size; text may derive it without editing fields."""
@@ -602,7 +663,8 @@ class InxUIScreenComponent(InxUIComponent):
         the parent's width/height.
         """
         game_object = self._try_get_game_object()
-        if self._canvas_for_owner(game_object) is None:
+        canvas = self._canvas_for_owner(game_object)
+        if canvas is None:
             # World UI has no shared reference rectangle. Every element owns
             # only its local geometry; hierarchy affects its ordinary world
             # Transform and stable order, never a hidden Canvas range.
@@ -628,6 +690,19 @@ class InxUIScreenComponent(InxUIComponent):
             (float(position.x), float(position.y), float(transform.local_euler_angles.z))
             if transform is not None else None
         )
+        ancestors = (
+            self._layout_ancestors_for_owner(game_object, canvas)
+            if getattr(self._layout_ancestors, "__func__", None) is InxUIScreenComponent._layout_ancestors
+            else tuple(self._layout_ancestors())
+        )
+        if ancestors:
+            signature = (
+                signature,
+                tuple(
+                    (float(p.x), float(p.y))
+                    for p in (ancestor.transform.local_position for ancestor in ancestors)
+                ),
+            )
         cache_key = id(self), canvas_width, canvas_height, signature
         result = _rect_cache.get(cache_key)
         if result is None:

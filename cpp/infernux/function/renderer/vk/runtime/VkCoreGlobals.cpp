@@ -11,8 +11,6 @@
 
 #include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 
-#include <cstring>
-
 namespace infernux
 {
 
@@ -100,48 +98,11 @@ bool InxVkCoreModular::CreateGlobalsDescriptorResources()
     ShaderProgram::SetGlobalsDescSetLayout(m_globalsDescSetLayout);
     m_globalsBindingLayout = m_backend.Device().GetRhiDevice().RegisterBindingLayout(m_globalsDescSetLayout);
 
-    auto &descriptorManager = m_backend.Device().GetRhiDevice().GetDescriptorManager();
     m_globalsDescriptorLeases.resize(m_maxFramesInFlight);
-    m_globalsDescSets.resize(m_maxFramesInFlight, VK_NULL_HANDLE);
-
-    // These sets publish only the shared instance streams. Binding 0 is
-    // supplied by each view when copying this revision into its own set.
-    m_instanceBuffers.resize(m_maxFramesInFlight);
-    m_skinInstanceBuffers.resize(m_maxFramesInFlight);
-    m_skinPaletteBuffers.resize(m_maxFramesInFlight);
-    m_instanceAuxBuffers.resize(m_maxFramesInFlight);
-    for (size_t i = 0; i < m_maxFramesInFlight; ++i) {
-        // Create initial instance buffer for this frame
-        const VkDeviceSize initialBytes = INSTANCE_BUFFER_INITIAL_CAPACITY * sizeof(glm::mat4);
-        m_instanceBuffers[i].buffer = m_resourceManager.CreateStorageBuffer(initialBytes, /*deviceLocal=*/false);
-        m_instanceBuffers[i].capacity = INSTANCE_BUFFER_INITIAL_CAPACITY;
-
-        const VkDeviceSize skinInstanceBytes = SKIN_INSTANCE_BUFFER_INITIAL_CAPACITY * sizeof(GPUSkinInstanceData);
-        m_skinInstanceBuffers[i].buffer =
-            m_resourceManager.CreateStorageBuffer(skinInstanceBytes, /*deviceLocal=*/false);
-        m_skinInstanceBuffers[i].capacity = SKIN_INSTANCE_BUFFER_INITIAL_CAPACITY;
-
-        const VkDeviceSize skinPaletteBytes = SKIN_PALETTE_BUFFER_INITIAL_CAPACITY * sizeof(glm::mat4);
-        m_skinPaletteBuffers[i].buffer = m_resourceManager.CreateStorageBuffer(skinPaletteBytes, /*deviceLocal=*/false);
-        m_skinPaletteBuffers[i].capacity = SKIN_PALETTE_BUFFER_INITIAL_CAPACITY;
-
-        const VkDeviceSize instanceAuxBytes = INSTANCE_AUX_BUFFER_INITIAL_CAPACITY * sizeof(GPUInstanceAuxData);
-        m_instanceAuxBuffers[i].buffer = m_resourceManager.CreateStorageBuffer(instanceAuxBytes, /*deviceLocal=*/false);
-        m_instanceAuxBuffers[i].capacity = INSTANCE_AUX_BUFFER_INITIAL_CAPACITY;
-
-        if (!m_instanceBuffers[i].buffer || !m_skinInstanceBuffers[i].buffer || !m_skinPaletteBuffers[i].buffer ||
-            !m_instanceAuxBuffers[i].buffer) {
-            INXLOG_ERROR("Failed to create globals SSBOs for frame ", i);
-            return false;
-        }
-
-        m_instanceBuffers[i].mapped = m_instanceBuffers[i].buffer->Map();
-        m_skinInstanceBuffers[i].mapped = m_skinInstanceBuffers[i].buffer->Map();
-        m_skinPaletteBuffers[i].mapped = m_skinPaletteBuffers[i].buffer->Map();
-        m_instanceAuxBuffers[i].mapped = m_instanceAuxBuffers[i].buffer->Map();
-
-        if (!PublishGlobalsDescriptorRevision(static_cast<uint32_t>(i)))
-            return false;
+    m_instanceStreams.resize(m_maxFramesInFlight);
+    for (uint32_t i = 0; i < m_maxFramesInFlight; ++i) {
+        RequireInstanceStreams(i, {INSTANCE_BUFFER_INITIAL_CAPACITY, SKIN_INSTANCE_BUFFER_INITIAL_CAPACITY,
+                                   SKIN_PALETTE_BUFFER_INITIAL_CAPACITY, INSTANCE_AUX_BUFFER_INITIAL_CAPACITY});
     }
 
     INXLOG_INFO("Created globals descriptor set layout, pool, and ", m_maxFramesInFlight,
@@ -156,11 +117,7 @@ void InxVkCoreModular::DestroyGlobalsDescriptorResources()
         return;
 
     RetirePoseBindings();
-    m_instanceBuffers.clear();
-    m_skinInstanceBuffers.clear();
-    m_skinPaletteBuffers.clear();
-    m_instanceAuxBuffers.clear();
-    m_globalsDescSets.clear();
+    m_instanceStreams.clear();
     auto &descriptorManager = m_backend.Device().GetRhiDevice().GetDescriptorManager();
     for (const auto &lease : m_globalsDescriptorLeases)
         descriptorManager.Retire(lease);
@@ -180,156 +137,15 @@ void InxVkCoreModular::DestroyGlobalsDescriptorResources()
 // Instance buffer management
 // ============================================================================
 
-void InxVkCoreModular::EnsureInstanceBufferCapacity(uint32_t frameIndex, size_t instanceCount)
+void InxVkCoreModular::RequireInstanceStreams(uint32_t frameIndex, const InstanceStreams::Counts &counts)
 {
-    if (frameIndex >= m_instanceBuffers.size())
-        return;
-
-    auto &frame = m_instanceBuffers[frameIndex];
-    if (frame.capacity >= instanceCount && frame.buffer) {
-        if (!frame.mapped) {
-            frame.mapped = frame.buffer->Map();
-        }
-        return;
-    }
-
-    std::unique_ptr<vk::VkBufferHandle> oldBuffer = std::move(frame.buffer);
-    void *oldMapped = frame.mapped;
-    frame.mapped = nullptr;
-
-    // Grow to next power-of-two that fits
-    size_t newCapacity = frame.capacity > 0 ? frame.capacity : INSTANCE_BUFFER_INITIAL_CAPACITY;
-    while (newCapacity < instanceCount)
-        newCapacity *= 2;
-
-    const VkDeviceSize newBytes = newCapacity * sizeof(glm::mat4);
-    auto newBuffer = m_resourceManager.CreateStorageBuffer(newBytes, /*deviceLocal=*/false);
-    if (!newBuffer) {
-        INXLOG_ERROR("Failed to grow instance buffer to ", newCapacity, " instances (", newBytes, " bytes)");
-        frame.buffer = std::move(oldBuffer);
-        frame.mapped = oldMapped;
-        return;
-    }
-
-    void *newMapped = newBuffer->Map();
-
-    // Preserve existing data written earlier in this frame
-    if (oldMapped && newMapped && m_instanceWriteOffset > 0) {
-        std::memcpy(newMapped, oldMapped, m_instanceWriteOffset * sizeof(glm::mat4));
-    }
-
-    frame.buffer = std::move(newBuffer);
-    frame.capacity = newCapacity;
-    frame.mapped = newMapped;
-
-    // Defer updating the instance descriptor set until recording is complete.
-    // This function can run with the set already bound in a command buffer.
-    // PreallocateInstances() publishes a descriptor revision only when the
-    // backing buffer actually changes.
-
-    // Old instance buffers may still be referenced by commands already
-    // recorded earlier in this same command buffer. Defer final destruction
-    // until the submission retirement queue says all in-flight use is complete.
-    if (oldBuffer) {
-        auto retiredBuffer = std::shared_ptr<vk::VkBufferHandle>(oldBuffer.release());
-        m_deletionQueue.Retire([retiredBuffer]() mutable { retiredBuffer.reset(); });
-    }
-}
-
-void InxVkCoreModular::EnsureSkinBuffersCapacity(uint32_t frameIndex, size_t skinInstanceCount, size_t boneMatrixCount)
-{
-    if (frameIndex >= m_skinInstanceBuffers.size() || frameIndex >= m_skinPaletteBuffers.size())
-        return;
-
-    auto growBuffer = [&](SkinBufferFrame &frame, size_t requiredCount, size_t initialCapacity, size_t elementSize,
-                          const char *label) {
-        if (frame.capacity >= requiredCount && frame.buffer) {
-            if (!frame.mapped)
-                frame.mapped = frame.buffer->Map();
-            return;
-        }
-
-        std::unique_ptr<vk::VkBufferHandle> oldBuffer = std::move(frame.buffer);
-        void *oldMapped = frame.mapped;
-        frame.mapped = nullptr;
-
-        size_t newCapacity = frame.capacity > 0 ? static_cast<size_t>(frame.capacity) : initialCapacity;
-        while (newCapacity < requiredCount)
-            newCapacity *= 2;
-
-        auto newBuffer =
-            m_resourceManager.CreateStorageBuffer(static_cast<VkDeviceSize>(newCapacity * elementSize), false);
-        if (!newBuffer) {
-            INXLOG_ERROR("Failed to grow ", label, " buffer to ", newCapacity, " elements");
-            frame.buffer = std::move(oldBuffer);
-            frame.mapped = oldMapped;
-            return;
-        }
-
-        void *newMapped = newBuffer->Map();
-        if (oldMapped && newMapped) {
-            const size_t preserved =
-                std::min(static_cast<size_t>(frame.capacity), requiredCount) * static_cast<size_t>(elementSize);
-            std::memcpy(newMapped, oldMapped, preserved);
-        }
-
-        frame.buffer = std::move(newBuffer);
-        frame.capacity = static_cast<VkDeviceSize>(newCapacity);
-        frame.mapped = newMapped;
-
-        if (oldBuffer) {
-            auto retiredBuffer = std::shared_ptr<vk::VkBufferHandle>(oldBuffer.release());
-            m_deletionQueue.Retire([retiredBuffer]() mutable { retiredBuffer.reset(); });
-        }
-    };
-
-    growBuffer(m_skinInstanceBuffers[frameIndex], skinInstanceCount, SKIN_INSTANCE_BUFFER_INITIAL_CAPACITY,
-               sizeof(GPUSkinInstanceData), "skin instance");
-    growBuffer(m_skinPaletteBuffers[frameIndex], boneMatrixCount, SKIN_PALETTE_BUFFER_INITIAL_CAPACITY,
-               sizeof(glm::mat4), "skin palette");
-}
-
-void InxVkCoreModular::EnsureInstanceAuxBufferCapacity(uint32_t frameIndex, size_t instanceCount)
-{
-    if (frameIndex >= m_instanceAuxBuffers.size())
-        return;
-
-    auto &frame = m_instanceAuxBuffers[frameIndex];
-    if (frame.capacity >= instanceCount && frame.buffer) {
-        if (!frame.mapped)
-            frame.mapped = frame.buffer->Map();
-        return;
-    }
-
-    std::unique_ptr<vk::VkBufferHandle> oldBuffer = std::move(frame.buffer);
-    void *oldMapped = frame.mapped;
-    frame.mapped = nullptr;
-    size_t newCapacity =
-        frame.capacity > 0 ? static_cast<size_t>(frame.capacity) : INSTANCE_AUX_BUFFER_INITIAL_CAPACITY;
-    while (newCapacity < instanceCount)
-        newCapacity *= 2;
-
-    auto newBuffer =
-        m_resourceManager.CreateStorageBuffer(newCapacity * sizeof(GPUInstanceAuxData), /*deviceLocal=*/false);
-    if (!newBuffer) {
-        INXLOG_ERROR("Failed to grow instance auxiliary buffer to ", newCapacity, " instances");
-        frame.buffer = std::move(oldBuffer);
-        frame.mapped = oldMapped;
-        return;
-    }
-
-    void *newMapped = newBuffer->Map();
-    if (oldMapped && newMapped && frame.capacity > 0)
-        std::memcpy(newMapped, oldMapped, static_cast<size_t>(frame.capacity) * sizeof(GPUInstanceAuxData));
-
-    frame.buffer = std::move(newBuffer);
-    frame.capacity = static_cast<VkDeviceSize>(newCapacity);
-    frame.mapped = newMapped;
-
-    if (oldBuffer) {
-        auto retiredBuffer = std::shared_ptr<vk::VkBufferHandle>(oldBuffer.release());
-        m_deletionQueue.Retire([retiredBuffer]() mutable { retiredBuffer.reset(); });
-    }
+    constexpr InstanceStreams::Counts strides{sizeof(glm::mat4), sizeof(GPUSkinInstanceData), sizeof(glm::mat4),
+                                               sizeof(GPUInstanceAuxData)};
+    m_instanceStreams[frameIndex].Require(
+        counts, strides, [this](size_t bytes) { return m_resourceManager.CreateStorageBuffer(bytes, false); },
+        [this, frameIndex](const auto &previous, const auto &next) {
+            PublishGlobalsDescriptorRevision(frameIndex, previous, next);
+        });
 }
 
 void InxVkCoreModular::ResetPerFrameGpuStreamOffsets()
@@ -356,62 +172,22 @@ void InxVkCoreModular::PreallocateInstances(size_t requiredInstances)
     if (requiredInstances == 0)
         return;
 
-    const VkBuffer previousInstanceBuffer =
-        m_instanceBuffers[frameIndex].buffer ? m_instanceBuffers[frameIndex].buffer->GetBuffer() : VK_NULL_HANDLE;
-    const VkBuffer previousSkinInstanceBuffer = m_skinInstanceBuffers[frameIndex].buffer
-                                                    ? m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()
-                                                    : VK_NULL_HANDLE;
-    const VkBuffer previousSkinPaletteBuffer =
-        m_skinPaletteBuffers[frameIndex].buffer ? m_skinPaletteBuffers[frameIndex].buffer->GetBuffer() : VK_NULL_HANDLE;
-    const VkBuffer previousInstanceAuxBuffer =
-        m_instanceAuxBuffers[frameIndex].buffer ? m_instanceAuxBuffers[frameIndex].buffer->GetBuffer() : VK_NULL_HANDLE;
-
-    EnsureInstanceBufferCapacity(frameIndex, requiredInstances);
-    EnsureSkinBuffersCapacity(frameIndex, requiredInstances, SKIN_PALETTE_BUFFER_INITIAL_CAPACITY);
-    EnsureInstanceAuxBufferCapacity(frameIndex, requiredInstances);
-
-    // Descriptor sets may also be referenced by asynchronous preview command
-    // buffers. Even rewriting an identical binding invalidates those recorded
-    // commands, so only publish a descriptor revision when storage changed.
-    const bool instanceChanged = m_instanceBuffers[frameIndex].buffer &&
-                                 previousInstanceBuffer != m_instanceBuffers[frameIndex].buffer->GetBuffer();
-    const bool skinChanged = (m_skinInstanceBuffers[frameIndex].buffer &&
-                              previousSkinInstanceBuffer != m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()) ||
-                             (m_skinPaletteBuffers[frameIndex].buffer &&
-                              previousSkinPaletteBuffer != m_skinPaletteBuffers[frameIndex].buffer->GetBuffer());
-    const bool instanceAuxChanged = m_instanceAuxBuffers[frameIndex].buffer &&
-                                    previousInstanceAuxBuffer != m_instanceAuxBuffers[frameIndex].buffer->GetBuffer();
-    if (instanceChanged || skinChanged || instanceAuxChanged)
-        (void)PublishGlobalsDescriptorRevision(frameIndex);
+    RequireInstanceStreams(frameIndex, {requiredInstances, requiredInstances, 0, requiredInstances});
 }
 
-void InxVkCoreModular::UpdateInstanceBufferDescriptor(uint32_t frameIndex)
-{
-    (void)PublishGlobalsDescriptorRevision(frameIndex);
-}
-
-bool InxVkCoreModular::PublishGlobalsDescriptorRevision(uint32_t frameIndex)
+void InxVkCoreModular::PublishGlobalsDescriptorRevision(uint32_t frameIndex, const InstanceStreams::Streams &previous,
+                                                        const InstanceStreams::Streams &streams)
 {
     VkDevice device = GetDevice();
-    if (device == VK_NULL_HANDLE || m_globalsDescSetLayout == VK_NULL_HANDLE ||
-        frameIndex >= m_globalsDescSets.size() || frameIndex >= m_globalsDescriptorLeases.size() ||
-        frameIndex >= m_instanceBuffers.size() || frameIndex >= m_skinInstanceBuffers.size() ||
-        frameIndex >= m_skinPaletteBuffers.size() || frameIndex >= m_instanceAuxBuffers.size())
-        return false;
-
-    const auto &instances = m_instanceBuffers[frameIndex];
-    const auto &skinInstances = m_skinInstanceBuffers[frameIndex];
-    const auto &skinPalette = m_skinPaletteBuffers[frameIndex];
-    const auto &instanceAux = m_instanceAuxBuffers[frameIndex];
-    if (!instances.buffer || !skinInstances.buffer || !skinPalette.buffer || !instanceAux.buffer)
-        return false;
+    const auto &instances = streams[InstanceStreams::Models];
+    const auto &skinInstances = streams[InstanceStreams::SkinInstances];
+    const auto &skinPalette = streams[InstanceStreams::SkinPalette];
+    const auto &instanceAux = streams[InstanceStreams::Auxiliary];
 
     auto &descriptorManager = m_backend.Device().GetRhiDevice().GetDescriptorManager();
     const auto replacement = descriptorManager.Allocate(m_globalsDescSetLayout, vk::DescriptorArena::Persistent);
-    if (!replacement.IsValid()) {
-        INXLOG_ERROR("Failed to allocate globals descriptor revision for frame ", frameIndex);
-        return false;
-    }
+    if (!replacement.IsValid())
+        throw std::runtime_error("Failed to allocate Vulkan instance stream descriptor revision");
 
     const std::array<VkDescriptorBufferInfo, 6> bufferInfos{{{instances.buffer->GetBuffer(), 0, VK_WHOLE_SIZE},
                                                              {skinInstances.buffer->GetBuffer(), 0, VK_WHOLE_SIZE},
@@ -431,49 +207,17 @@ bool InxVkCoreModular::PublishGlobalsDescriptorRevision(uint32_t frameIndex)
     vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
     const auto retired = m_globalsDescriptorLeases[frameIndex];
+    if (retired.IsValid()) {
+        // Already recorded views keep the buffers referenced by their descriptor copies.
+        try {
+            m_deletionQueue.Retire([previous] {});
+        } catch (...) {
+            descriptorManager.Retire(replacement);
+            throw;
+        }
+    }
     m_globalsDescriptorLeases[frameIndex] = replacement;
-    m_globalsDescSets[frameIndex] = replacement.set;
     descriptorManager.Retire(retired);
-    return true;
-}
-
-void InxVkCoreModular::UpdateInstanceAuxBufferDescriptor(uint32_t frameIndex)
-{
-    (void)PublishGlobalsDescriptorRevision(frameIndex);
-}
-
-void InxVkCoreModular::PrepareInstanceAuxiliary(size_t totalInstances)
-{
-    if (totalInstances == 0)
-        return;
-
-    const uint32_t frameIndex = m_currentFrame % m_maxFramesInFlight;
-
-    const VkBuffer previousBuffer = frameIndex < m_instanceAuxBuffers.size() && m_instanceAuxBuffers[frameIndex].buffer
-                                        ? m_instanceAuxBuffers[frameIndex].buffer->GetBuffer()
-                                        : VK_NULL_HANDLE;
-    EnsureInstanceAuxBufferCapacity(frameIndex, totalInstances);
-    if (frameIndex < m_instanceAuxBuffers.size() && m_instanceAuxBuffers[frameIndex].buffer &&
-        previousBuffer != m_instanceAuxBuffers[frameIndex].buffer->GetBuffer())
-        UpdateInstanceAuxBufferDescriptor(frameIndex);
-}
-
-bool InxVkCoreModular::WriteInstanceAuxiliary(uint32_t frameIndex, uint32_t instanceIndex,
-                                              const GPUInstanceAuxData &auxiliary)
-{
-    if (frameIndex >= m_instanceAuxBuffers.size())
-        return false;
-
-    auto &frame = m_instanceAuxBuffers[frameIndex];
-    if (!frame.buffer || frame.capacity <= instanceIndex)
-        return false;
-    if (!frame.mapped)
-        frame.mapped = frame.buffer->Map();
-    if (!frame.mapped)
-        return false;
-
-    static_cast<GPUInstanceAuxData *>(frame.mapped)[instanceIndex] = auxiliary;
-    return true;
 }
 
 } // namespace infernux

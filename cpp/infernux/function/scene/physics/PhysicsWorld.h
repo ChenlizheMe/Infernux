@@ -315,6 +315,15 @@ class PhysicsWorld
     /// Bind the initial device poses before the first zero-Fixed render extraction.
     [[nodiscard]] bool ServiceInitialRenderPoses();
     [[nodiscard]] bool PrepareInitialGpuFixed();
+    /// Background programs for a scene's authored model; no body state or Fixed admission.
+    /// False means authored geometry is still being published; a true result
+    /// may have no work for CPU scenes or scenes without rigid bodies.
+    [[nodiscard]] std::pair<bool, std::shared_ptr<rhi::PreparedComputeBatch>> PrepareScenePrograms(class Scene *scene);
+    [[nodiscard]] std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
+    PrepareCoreScenePrograms(bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
+    void LoadGpuProgramArchive(const std::string &path);
+    void PrepareStartupGpuPrograms();
+    bool PollStartupGpuPrograms();
     /// Settle the admitted physical prefix and zero-dt authors without consuming Fixed.
     [[nodiscard]] bool ServicePausedAuthorPresentation();
     [[nodiscard]] bool ServicePresentationPoseReads(const std::vector<Transform *> &world,
@@ -506,6 +515,7 @@ class PhysicsWorld
     [[nodiscard]] float GetHingeConstraintAngle(uint64_t constraintId) const;
     [[nodiscard]] float GetHingeConstraintAngularVelocity(uint64_t constraintId) const;
     [[nodiscard]] glm::vec2 GetHingeConstraintMotionState(uint64_t constraintId) const;
+    [[nodiscard]] std::optional<glm::vec2> ReadJointInspectorMotion(const Joint &joint) const;
     /// Scene/constraint identities may only be traversed on the physics owner.
     void RequireOwnerThread() const;
     [[nodiscard]] float GetSliderConstraintPosition(uint64_t constraintId) const;
@@ -846,6 +856,7 @@ class PhysicsWorld
     void AcquireColliderPairOwner(Collider *a, Collider *b, const Component &owner);
     void ReleaseColliderPairOwner(PhysicsDomain &domain, const std::array<uint64_t, 2> &ownerIdentity);
     friend class SkeletonPhysicsPoseRead;
+    friend class SceneRenderExtractor;
     void PrepareCpuPoseReads(const std::vector<Transform *> &transforms, bool worldSpace);
     [[nodiscard]] const PhysicsBodyMotionState *FindCachedMotionState(PhysicsDomain &domain, uint32_t bodyId,
                                                                       PhysicsStateFields fields) const;
@@ -877,7 +888,7 @@ class PhysicsWorld
         bool staticResident = false;
         uint64_t stagedShapeRevision = 0;
         std::shared_ptr<PhysicsStaticBoundaryModel> staticModel;
-        std::shared_ptr<const PhysicsActorAuthoring> nativeAuthor;
+        std::shared_ptr<PhysicsActorAuthoring> nativeAuthor;
         mutable size_t cpuPoseIndex = SIZE_MAX;
         [[nodiscard]] bool HasCpuBody() const noexcept
         {
@@ -956,7 +967,7 @@ class PhysicsWorld
     void ServiceAdmittedGpuBatches();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
-    CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const;
+    CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRestoredReactions = true) const;
     bool AdvanceInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous);
     bool ServiceInxPhyGpuEdits(PhysicsDomain &domain);
     void CollectInxPhyGpuEdit(PhysicsDomain &domain, std::vector<PhysicsGpuSceneEdit> &edits);
@@ -1045,6 +1056,7 @@ class PhysicsWorld
     std::thread::id m_ownerThreadId{};
     std::unique_ptr<CpuServices> m_cpuServices;
     std::unique_ptr<rhi::ComputeHost> m_gpuHost;
+    std::shared_ptr<rhi::PreparedComputeBatch> m_startupGpuPrograms;
     FrameWorkOwner *m_gpuWork = nullptr;
     std::unique_ptr<GpuPublicationReader> m_gpuPublicationReader;
     std::unique_ptr<PhysicsGpuRenderPoses> m_gpuRenderProgram;

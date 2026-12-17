@@ -75,10 +75,13 @@ class SkeletonInstance final : public Component
     void AlignAnimationRoot(Transform *physicalRoot, const glm::vec3 &position, const glm::quat &rotation);
     /// Apply this model's sampled locals. Imported translation units convert once here.
     void ApplySampledPose(const EvaluatedSkinPose &pose);
+    void ApplySampledLocalPoses(const std::vector<SkinnedNodePose> &localPoses);
     void AttachRenderer(SkinnedMeshRenderer *renderer);
     void DetachRenderer(SkinnedMeshRenderer *renderer);
     void MarkPoseDirty();
     void PublishRenderPoses();
+    [[nodiscard]] bool HasSubtreeRigidbody() const;
+    [[nodiscard]] bool HasPhysicsPoseDependency() const;
     [[nodiscard]] std::vector<Transform *> GetPresentationPoseDependencies() const;
 
     nlohmann::json SerializeDocument() const override;
@@ -91,6 +94,7 @@ class SkeletonInstance final : public Component
     void ReleasePoseBindings();
     void LoadDefinition(const std::string &guid);
     void BindHierarchy(bool createMissing);
+    bool IsBoundHierarchyCurrent(const GameObject &root, const Scene &scene) const;
     void RefreshBindings() const;
     void EnsureBindings() const;
     void RetireHierarchy(const std::string &guid);
@@ -102,11 +106,17 @@ class SkeletonInstance final : public Component
     std::vector<ObjectHandle> m_nodes;
     std::vector<SkinnedNodePose> m_bindPose;
     std::vector<SkinnedNodePose> m_animationPose;
-    uint64_t m_boundStructureVersion = 0;
+    mutable uint64_t m_boundStructureVersion = 0;
+    mutable uint64_t m_physicsCheckWorldId = 0;
+    mutable uint64_t m_physicsCheckStructureVersion = 0;
+    mutable uint64_t m_physicsCheckComponentVersion = 0;
+    mutable bool m_cachedHasSubtreeRigidbody = false;
+    mutable bool m_cachedHasAncestorRigidbody = false;
     uint64_t m_poseEpoch = 1;
     std::string m_bindingError;
     std::vector<Transform *> m_registeredBones;
     std::unordered_set<SkinnedMeshRenderer *> m_renderers;
+    std::vector<glm::mat4> m_rootSpaceMatricesScratch;
     bool m_poseDirty = false;
 };
 } // namespace infernux

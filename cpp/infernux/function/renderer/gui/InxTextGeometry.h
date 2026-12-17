@@ -60,6 +60,7 @@ class TextGeometry
         return m_layoutRevision;
     }
     void Prepare(float scale);
+    [[nodiscard]] bool IsReadyForScale(float scale) const noexcept;
     float Render(ImDrawList &draw, float minX, float minY, float maxX, float maxY, ImVec4 color, float alignX,
                  float alignY, float scale, float rotation = 0.0f, bool mirrorH = false, bool mirrorV = false,
                  bool allowHDR = true, bool clip = false, std::vector<float> *vertexDepths = nullptr,

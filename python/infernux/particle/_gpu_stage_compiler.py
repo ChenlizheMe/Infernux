@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, replace
+
+from .kernel_ir import KernelOperand
 from .gpu_backend import (
     AnimationCurve,
     Any,
@@ -41,6 +45,133 @@ from .gpu_backend import (
     re,
 )
 
+_STATELESS_PURE_OPCODES: frozenset[str] = frozenset(
+    {
+        "constant",
+        "load_uniform",
+        "numeric_resize",
+        "compose_vec2",
+        "compose_vec3",
+        "compose_vec4",
+        "split_component",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "normalized_age",
+        "lerp",
+        "less_than",
+        "less_equal",
+        "greater_than",
+        "greater_equal",
+        "equal",
+        "not_equal",
+        "logical_and",
+        "logical_or",
+        "logical_not",
+        "normalize",
+        "minimum",
+        "maximum",
+        "power",
+        "clamp",
+        "saturate",
+        "absolute",
+        "floor",
+        "ceil",
+        "fraction",
+        "square_root",
+        "sine",
+        "cosine",
+        "length",
+        "dot",
+        "cross",
+        "target_position_velocity",
+        "sample_curve",
+        "sample_curve_parameter",
+        "sample_gradient",
+        "sample_gradient_parameter",
+        "sample_texture2d",
+        "value_noise_3d",
+        "vector_noise_3d",
+        "sample_vector_field",
+        "sample_sdf_distance",
+        "sample_sdf_gradient",
+        "sample_mesh",
+        "convert_space",
+        "collide_plane_position",
+        "collide_plane_velocity",
+        "collide_sphere_position",
+        "collide_sphere_velocity",
+        "force_stack_velocity",
+        "load_external_buffer",
+        "collide_sdf_position",
+        "collide_sdf_velocity",
+    }
+)
+
+_COLLIDE_SCENE_WRITTEN_ATTR_KEYS: tuple[str, ...] = (
+    "position_attribute",
+    "velocity_attribute",
+    "hit_attribute",
+    "normal_attribute",
+    "point_attribute",
+    "relative_velocity_attribute",
+    "penetration_attribute",
+    "trigger_attribute",
+    "material_attribute",
+    "collider_id_low_attribute",
+    "collider_id_high_attribute",
+)
+
+
+def _freeze_immediate(value: Any) -> Any:
+    if isinstance(value, dict):
+        return tuple((k, _freeze_immediate(value[k])) for k in sorted(value))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_immediate(item) for item in value)
+    return (type(value), value)
+
+
+def _slang_zero_literal(type_ref: TypeRef) -> str:
+    vt = type_ref.value_type
+    if vt is ValueType.BOOL:
+        return "false"
+    if vt is ValueType.I32:
+        return "0"
+    if vt is ValueType.U32:
+        return "0u"
+    if vt is ValueType.F32:
+        return "0.0"
+    if vt in {ValueType.VEC2, ValueType.VEC3, ValueType.VEC4, ValueType.MAT3, ValueType.MAT4}:
+        return f"{_slang_type(type_ref)}(0.0)"
+    return f"({_slang_type(type_ref)})0"
+
+
+@dataclass
+class _OptInstNode:
+    uid: int
+    inst: KernelInstruction
+    is_pure: bool
+    result_id: str
+    used_values: frozenset[str]
+    read_attrs: frozenset[str]
+    read_params: frozenset[str]
+    write_attrs: frozenset[str]
+    write_params: frozenset[str]
+
+
+@dataclass
+class _OptIfNode:
+    uid: int
+    cond_id: str
+    begin_inst: KernelInstruction
+    end_inst: KernelInstruction
+    body: deque[Any]
+    body_used_values: set[str]
+    write_attrs: set[str]
+    write_params: set[str]
+
+
 class _StageCompiler:
     def __init__(
         self,
@@ -79,6 +210,7 @@ class _StageCompiler:
         self._force_flow_aware = bool(force_flow_aware)
         self._symbol_prefix = str(symbol_prefix)
         self._active_lane_var: str | None = None
+        self._predeclared_results: set[str] = set()
         self._suspension_join_contexts: dict[str, tuple[int, int]] = {}
         self._volume_interfaces = {
             interface["stable_id"]: interface["interface_index"]
@@ -119,12 +251,557 @@ class _StageCompiler:
         ):
             self._compile_flow_aware(function, tuple(flows))
         else:
-            for instruction in function.instructions:
-                self._compile_instruction(instruction)
+            self._compile_optimized_linear(
+                self._optimize_linear_instructions(function.instructions)
+            )
         return (
             "\n".join(f"    {line}" for line in self._lines),
             dict(self._exports),
         )
+
+    def _compile_optimized_linear(
+        self, instructions: list[KernelInstruction]
+    ) -> None:
+        n = len(instructions)
+        if n == 0:
+            return
+
+        # Build conjunct sets for boolean SSA values and track top-level pure instructions.
+        conjuncts: dict[str, frozenset[str]] = {}
+        top_level_def_index: dict[str, int] = {}
+        enclosing_conds: list[frozenset[str]] = []
+        top_pure_flags: list[bool] = [False] * n
+        defined_values: set[str] = set()
+        cond_stack: list[frozenset[str]] = []
+        depth = 0
+
+        for idx, inst in enumerate(instructions):
+            opcode = inst.opcode
+            if opcode == "begin_if":
+                enclosing_conds.append(
+                    cond_stack[-1] if cond_stack else frozenset()
+                )
+                cond_id = inst.operands[0].value_id if inst.operands else ""
+                c_set = conjuncts.get(
+                    cond_id, frozenset({cond_id}) if cond_id else frozenset()
+                )
+                merged = (cond_stack[-1] | c_set) if cond_stack else c_set
+                cond_stack.append(merged)
+                depth += 1
+                continue
+            if opcode == "end_if":
+                if cond_stack:
+                    cond_stack.pop()
+                depth = max(depth - 1, 0)
+                enclosing_conds.append(
+                    cond_stack[-1] if cond_stack else frozenset()
+                )
+                continue
+
+            enclosing_conds.append(cond_stack[-1] if cond_stack else frozenset())
+            is_pure, _, _ = self._classify_pure_instruction(inst, defined_values)
+            if (
+                depth == 0
+                and is_pure
+                and inst.result_type is not None
+                and inst.result_type.value_type
+                not in {ValueType.TEXTURE2D, ValueType.CURVE, ValueType.GRADIENT}
+            ):
+                top_pure_flags[idx] = True
+
+            if inst.result_id:
+                defined_values.add(inst.result_id)
+                if depth == 0:
+                    top_level_def_index[inst.result_id] = idx
+                if (
+                    inst.result_type is not None
+                    and inst.result_type.value_type is ValueType.BOOL
+                ):
+                    if opcode == "logical_and" and len(inst.operands) == 2:
+                        op0 = inst.operands[0].value_id
+                        op1 = inst.operands[1].value_id
+                        s0 = conjuncts.get(
+                            op0, frozenset({op0}) if op0 else frozenset()
+                        )
+                        s1 = conjuncts.get(
+                            op1, frozenset({op1}) if op1 else frozenset()
+                        )
+                        conjuncts[inst.result_id] = s0 | s1 | {inst.result_id}
+                    else:
+                        conjuncts[inst.result_id] = frozenset({inst.result_id})
+
+        # Backward propagation of common dominating top-level boolean conjuncts.
+        use_guards: dict[str, frozenset[str]] = {}
+        chosen_guard: list[str | None] = [None] * n
+        for idx in range(n - 1, -1, -1):
+            inst = instructions[idx]
+            eff = enclosing_conds[idx]
+            if top_pure_flags[idx]:
+                req = use_guards.get(inst.result_id, frozenset())
+                candidates = [
+                    g
+                    for g in req
+                    if g in top_level_def_index and top_level_def_index[g] < idx
+                ]
+                if candidates:
+                    best = min(candidates, key=lambda g: top_level_def_index[g])
+                    chosen_guard[idx] = best
+                    eff = conjuncts.get(best, frozenset({best}))
+            for op in inst.operands:
+                u = op.value_id
+                if not u:
+                    continue
+                if u not in use_guards:
+                    use_guards[u] = eff
+                else:
+                    use_guards[u] = use_guards[u] & eff
+
+        # Partition contiguous runs of top-level pure instructions by chosen_guard
+        # so shared constants execute first and each guard wraps one unified block.
+        reordered: list[tuple[str | None, KernelInstruction]] = []
+        cursor = 0
+        while cursor < n:
+            if not top_pure_flags[cursor]:
+                reordered.append((None, instructions[cursor]))
+                cursor += 1
+                continue
+            end = cursor + 1
+            while end < n and top_pure_flags[end]:
+                end += 1
+            segment = [
+                (chosen_guard[k], instructions[k]) for k in range(cursor, end)
+            ]
+            if any(g is not None for g, _ in segment):
+                segment.sort(
+                    key=lambda pair: (
+                        0 if pair[0] is None else 1,
+                        0 if pair[0] is None else top_level_def_index[pair[0]],
+                    )
+                )
+            reordered.extend(segment)
+            cursor = end
+
+        last_use: dict[str, int] = {}
+        for idx, (_guard, inst) in enumerate(reordered):
+            for op in inst.operands:
+                if op.value_id:
+                    last_use[op.value_id] = idx
+
+        cursor = 0
+        m = len(reordered)
+        while cursor < m:
+            guard, inst = reordered[cursor]
+            if guard is None:
+                self._compile_instruction(inst)
+                cursor += 1
+                continue
+            end = cursor + 1
+            while end < m and reordered[end][0] == guard:
+                end += 1
+            # Only guard blocks with nontrivial work (>= 4 instructions) to avoid
+            # branching overhead on single scalar expressions.
+            if end - cursor < 4:
+                for k in range(cursor, end):
+                    self._compile_instruction(reordered[k][1])
+                cursor = end
+                continue
+            for k in range(cursor, end):
+                g_inst = reordered[k][1]
+                res_id = g_inst.result_id
+                if (
+                    res_id
+                    and g_inst.result_type is not None
+                    and last_use.get(res_id, -1) >= end
+                ):
+                    var_name = _value_name(res_id, self._symbol_prefix)
+                    self._lines.append(
+                        f"{_slang_type(g_inst.result_type)} {var_name} = "
+                        f"{_slang_zero_literal(g_inst.result_type)};"
+                    )
+                    self._predeclared_results.add(res_id)
+            guard_expr = self._values[guard]
+            self._lines.append(f"if ({guard_expr}) {{")
+            for k in range(cursor, end):
+                self._compile_instruction(reordered[k][1])
+            self._lines.append("}")
+            cursor = end
+
+    def _classify_pure_instruction(
+        self,
+        inst: KernelInstruction,
+        defined_values: set[str],
+    ) -> tuple[bool, frozenset[str], frozenset[str]]:
+        if not inst.result_id or inst.result_type is None:
+            return False, frozenset(), frozenset()
+        for op in inst.operands:
+            if op.value_id and op.value_id not in defined_values:
+                return False, frozenset(), frozenset()
+        opcode = inst.opcode
+        imm = inst.immediate_dict()
+        if opcode == "load_attribute":
+            attr = str(imm.get("attribute", ""))
+            if attr not in self._fields:
+                return False, frozenset(), frozenset()
+            return True, frozenset({attr}), frozenset()
+        if opcode == "load_parameter":
+            stable_id = str(imm.get("parameter", ""))
+            param = self._parameter_slots.get(stable_id)
+            if param is None or param[1] != inst.result_type:
+                return False, frozenset(), frozenset()
+            if (
+                inst.result_type.value_type is ValueType.TEXTURE2D
+                and stable_id not in self._texture_parameters
+            ):
+                return False, frozenset(), frozenset()
+            return True, frozenset(), frozenset({stable_id})
+        if opcode == "random_f32":
+            if "builtin.id" not in self._fields:
+                return False, frozenset(), frozenset()
+            return True, frozenset({"builtin.id"}), frozenset()
+        if opcode.startswith("sample_shape_"):
+            if "builtin.id" not in self._fields:
+                return False, frozenset(), frozenset()
+            shape = imm.get("shape")
+            if shape == "mesh" and not opcode.endswith("position"):
+                return False, frozenset(), frozenset()
+            if shape == "sdf" and (
+                not opcode.endswith("position")
+                or imm.get("sdf_interface") not in self._volume_interfaces
+            ):
+                return False, frozenset(), frozenset()
+            return True, frozenset({"builtin.id"}), frozenset()
+        if opcode not in _STATELESS_PURE_OPCODES:
+            return False, frozenset(), frozenset()
+        if opcode == "load_uniform" and imm.get("name") != "delta_time":
+            return False, frozenset(), frozenset()
+        if (
+            opcode
+            in {
+                "sample_vector_field",
+                "sample_sdf_distance",
+                "sample_sdf_gradient",
+                "collide_sdf_position",
+                "collide_sdf_velocity",
+            }
+            and imm.get("interface") not in self._volume_interfaces
+        ):
+            return False, frozenset(), frozenset()
+        if opcode == "sample_mesh" and imm.get("interface") not in self._mesh_interfaces:
+            return False, frozenset(), frozenset()
+        if (
+            opcode == "load_external_buffer"
+            and imm.get("interface") not in self._external_tensor_slots
+        ):
+            return False, frozenset(), frozenset()
+        return True, frozenset(), frozenset()
+
+    def _written_state(
+        self, inst: KernelInstruction
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        opcode = inst.opcode
+        if opcode == "store_attribute":
+            return frozenset({str(inst.immediate_dict().get("attribute", ""))}), frozenset()
+        if opcode == "store_parameter":
+            return frozenset(), frozenset({str(inst.immediate_dict().get("parameter", ""))})
+        if opcode == "collide_scene":
+            imm = inst.immediate_dict()
+            attrs = frozenset(
+                str(imm[key])
+                for key in _COLLIDE_SCENE_WRITTEN_ATTR_KEYS
+                if imm.get(key)
+            )
+            return attrs, frozenset()
+        if opcode in {"event_begin", "event_enqueue", "event_complete"}:
+            imm = inst.immediate_dict()
+            prefix = _event_state_prefix(int(imm["event_type_index"]))
+            attrs = frozenset(k for k in self._fields if k.startswith(prefix))
+            return attrs, frozenset()
+        return frozenset(), frozenset()
+
+    def _cse_pass(
+        self, instructions: tuple[KernelInstruction, ...] | list[KernelInstruction]
+    ) -> list[KernelInstruction]:
+        remap: dict[str, str] = {}
+        scope_stack: list[dict[Any, str]] = [{}]
+        attr_version: dict[str, int] = {}
+        param_version: dict[str, int] = {}
+        defined_values: set[str] = set()
+        out: list[KernelInstruction] = []
+
+        for inst in instructions:
+            if inst.operands and any(op.value_id in remap for op in inst.operands):
+                new_operands = tuple(
+                    KernelOperand(op.value_type, remap.get(op.value_id, op.value_id), op.literal)
+                    if op.value_id in remap
+                    else op
+                    for op in inst.operands
+                )
+                inst = replace(inst, operands=new_operands)
+
+            opcode = inst.opcode
+            if opcode == "begin_if":
+                scope_stack.append({})
+                out.append(inst)
+                continue
+            if opcode == "end_if":
+                if len(scope_stack) > 1:
+                    scope_stack.pop()
+                out.append(inst)
+                continue
+
+            is_pure, read_attrs, read_params = self._classify_pure_instruction(
+                inst, defined_values
+            )
+            if is_pure:
+                key = (
+                    opcode,
+                    inst.result_type,
+                    tuple((k, _freeze_immediate(v)) for k, v in inst.immediates),
+                    tuple(
+                        (op.value_type, op.value_id, _freeze_immediate(op.literal))
+                        for op in inst.operands
+                    ),
+                    tuple((a, attr_version.get(a, 0)) for a in sorted(read_attrs)),
+                    tuple((p, param_version.get(p, 0)) for p in sorted(read_params)),
+                )
+                existing_id: str | None = None
+                for scope in reversed(scope_stack):
+                    found = scope.get(key)
+                    if found is not None:
+                        existing_id = found
+                        break
+                if existing_id is not None:
+                    remap[inst.result_id] = existing_id
+                    continue
+                scope_stack[-1][key] = inst.result_id
+                defined_values.add(inst.result_id)
+                out.append(inst)
+                continue
+
+            w_attrs, w_params = self._written_state(inst)
+            for a in w_attrs:
+                attr_version[a] = attr_version.get(a, 0) + 1
+            for p in w_params:
+                param_version[p] = param_version.get(p, 0) + 1
+            if inst.result_id:
+                defined_values.add(inst.result_id)
+            out.append(inst)
+
+        return out
+
+    def _optimize_linear_instructions(
+        self, instructions: tuple[KernelInstruction, ...]
+    ) -> list[KernelInstruction]:
+        if len(instructions) < 2:
+            return list(instructions)
+        depth = 0
+        for inst in instructions:
+            if inst.opcode in {
+                "suspend_frames",
+                "suspend_seconds",
+                "until_frames",
+                "until_seconds",
+            }:
+                return list(instructions)
+            if inst.opcode == "begin_if":
+                if len(inst.operands) != 1 or not inst.operands[0].value_id:
+                    return list(instructions)
+                depth += 1
+            elif inst.opcode == "end_if":
+                depth -= 1
+                if depth < 0:
+                    return list(instructions)
+        if depth != 0:
+            return list(instructions)
+
+        pass1 = self._cse_pass(instructions)
+        has_if = any(inst.opcode == "begin_if" for inst in pass1)
+        if not has_if:
+            # Pure backward DCE on straight-line stages.
+            defined_values: set[str] = set()
+            pure_flags: list[bool] = []
+            for inst in pass1:
+                is_pure, _, _ = self._classify_pure_instruction(inst, defined_values)
+                pure_flags.append(is_pure)
+                if inst.result_id:
+                    defined_values.add(inst.result_id)
+            live: set[str] = set()
+            kept_rev: list[KernelInstruction] = []
+            for inst, is_pure in zip(reversed(pass1), reversed(pure_flags)):
+                if is_pure and inst.result_id not in live:
+                    continue
+                for op in inst.operands:
+                    if op.value_id:
+                        live.add(op.value_id)
+                kept_rev.append(inst)
+            kept_rev.reverse()
+            return kept_rev
+
+        # Build nested _OptIfNode / _OptInstNode tree.
+        next_uid = 0
+        defined_values = set()
+        frames: list[tuple[KernelInstruction, list[Any], set[str], set[str], set[str]]] = []
+        root_items: list[Any] = []
+
+        for inst in pass1:
+            if inst.opcode == "begin_if":
+                frames.append((inst, [], set(), set(), set()))
+                continue
+            if inst.opcode == "end_if":
+                begin_inst, body_list, b_used, b_w_attrs, b_w_params = frames.pop()
+                cond_id = begin_inst.operands[0].value_id
+                node = _OptIfNode(
+                    uid=next_uid,
+                    cond_id=cond_id,
+                    begin_inst=begin_inst,
+                    end_inst=inst,
+                    body=deque(body_list),
+                    body_used_values=b_used,
+                    write_attrs=b_w_attrs,
+                    write_params=b_w_params,
+                )
+                next_uid += 1
+                if frames:
+                    parent = frames[-1]
+                    parent[1].append(node)
+                    parent[2].add(cond_id)
+                    parent[2].update(b_used)
+                    parent[3].update(b_w_attrs)
+                    parent[4].update(b_w_params)
+                else:
+                    root_items.append(node)
+                continue
+
+            is_pure, r_attrs, r_params = self._classify_pure_instruction(
+                inst, defined_values
+            )
+            w_attrs, w_params = (
+                (frozenset(), frozenset()) if is_pure else self._written_state(inst)
+            )
+            if inst.result_id:
+                defined_values.add(inst.result_id)
+            used_vals = frozenset(
+                op.value_id for op in inst.operands if op.value_id
+            )
+            inode = _OptInstNode(
+                uid=next_uid,
+                inst=inst,
+                is_pure=is_pure,
+                result_id=inst.result_id,
+                used_values=used_vals,
+                read_attrs=r_attrs,
+                read_params=r_params,
+                write_attrs=w_attrs,
+                write_params=w_params,
+            )
+            next_uid += 1
+            if frames:
+                parent = frames[-1]
+                parent[1].append(inode)
+                parent[2].update(used_vals)
+                parent[3].update(w_attrs)
+                parent[4].update(w_params)
+            else:
+                root_items.append(inode)
+
+        def optimize_block(items: list[Any]) -> list[Any]:
+            kept: list[Any] = []
+            pos_in_kept: dict[int, int] = {}
+            cond_or_inst_users: dict[str, int] = {}
+            body_users: dict[str, set[int]] = {}
+
+            for item in reversed(items):
+                if isinstance(item, _OptIfNode):
+                    if not item.body:
+                        continue
+                    if (
+                        kept
+                        and isinstance(kept[-1], _OptIfNode)
+                        and kept[-1].cond_id == item.cond_id
+                    ):
+                        target: _OptIfNode = kept[-1]
+                        target.body.extendleft(reversed(item.body))
+                        for u in item.body_used_values:
+                            target.body_used_values.add(u)
+                            body_users.setdefault(u, set()).add(target.uid)
+                        target.write_attrs.update(item.write_attrs)
+                        target.write_params.update(item.write_params)
+                        continue
+
+                    pos_in_kept[item.uid] = len(kept)
+                    kept.append(item)
+                    cond_or_inst_users[item.cond_id] = (
+                        cond_or_inst_users.get(item.cond_id, 0) + 1
+                    )
+                    for u in item.body_used_values:
+                        body_users.setdefault(u, set()).add(item.uid)
+                    continue
+
+                # _OptInstNode
+                if not item.is_pure:
+                    pos_in_kept[item.uid] = len(kept)
+                    kept.append(item)
+                    for u in item.used_values:
+                        cond_or_inst_users[u] = cond_or_inst_users.get(u, 0) + 1
+                    continue
+
+                res = item.result_id
+                if cond_or_inst_users.get(res, 0) == 0:
+                    b_set = body_users.get(res)
+                    if not b_set:
+                        # Dead pure instruction.
+                        continue
+                    if len(b_set) == 1:
+                        target_uid = next(iter(b_set))
+                        target_idx = pos_in_kept[target_uid]
+                        target_if: _OptIfNode = kept[target_idx]
+                        can_sink = True
+                        if item.read_attrs or item.read_params:
+                            for k in range(len(kept) - 1, target_idx, -1):
+                                intervening = kept[k]
+                                if (item.read_attrs & intervening.write_attrs) or (
+                                    item.read_params & intervening.write_params
+                                ):
+                                    can_sink = False
+                                    break
+                        if can_sink:
+                            target_if.body.appendleft(item)
+                            for u in item.used_values:
+                                target_if.body_used_values.add(u)
+                                body_users.setdefault(u, set()).add(target_uid)
+                            continue
+
+                pos_in_kept[item.uid] = len(kept)
+                kept.append(item)
+                for u in item.used_values:
+                    cond_or_inst_users[u] = cond_or_inst_users.get(u, 0) + 1
+
+            kept.reverse()
+            final_items: list[Any] = []
+            for item in kept:
+                if isinstance(item, _OptIfNode):
+                    opt_body = optimize_block(list(item.body))
+                    if not opt_body:
+                        continue
+                    item.body = deque(opt_body)
+                final_items.append(item)
+            return final_items
+
+        optimized_tree = optimize_block(root_items)
+
+        flattened: list[KernelInstruction] = []
+
+        def emit_tree(items: Any) -> None:
+            for item in items:
+                if isinstance(item, _OptIfNode):
+                    flattened.append(item.begin_inst)
+                    emit_tree(item.body)
+                    flattened.append(item.end_inst)
+                else:
+                    flattened.append(item.inst)
+
+        emit_tree(optimized_tree)
+        return self._cse_pass(flattened)
 
     def _compile_flow_aware(self, function: ParticleKernelFunction, flows) -> None:
         if not flows:
@@ -1144,7 +1821,10 @@ class _StageCompiler:
             raise KernelCompileError(
                 f"kernel opcode {opcode!r} did not produce a value"
             )
-        self._lines.append(f"{_slang_type(result_type)} {result} = {expression};")
+        if instruction.result_id in self._predeclared_results:
+            self._lines.append(f"{result} = {expression};")
+        else:
+            self._lines.append(f"{_slang_type(result_type)} {result} = {expression};")
         self._values[instruction.result_id] = result
 
     def _field(self, stable_id: str) -> tuple[TypeRef, str]:

@@ -4,6 +4,7 @@
 #include "ShaderReflection.h"
 #include <core/types/ShaderProgramArtifact.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -145,6 +146,7 @@ class ShaderProgram
     {
         return m_fragModule;
     }
+    [[nodiscard]] std::vector<char> BuildEarlyZFragmentSpirv() const;
 
     [[nodiscard]] const std::string &GetVertexEntryPoint() const noexcept
     {
@@ -286,6 +288,8 @@ class ShaderProgram
     // Shader modules
     VkShaderModule m_vertModule = VK_NULL_HANDLE;
     VkShaderModule m_fragModule = VK_NULL_HANDLE;
+    bool m_ownsVertModule = true;
+    std::vector<char> m_fragSpirv;
     std::string m_vertexEntryPoint;
     std::string m_fragmentEntryPoint;
     ShaderProgramDomain m_domain = ShaderProgramDomain::Mesh;
@@ -387,6 +391,11 @@ class ShaderProgramCache
     ShaderProgramPublication GetOrCreateProgram(const ShaderProgramVariantKey &variantKey,
                                                 const std::vector<char> &vertSpirv, const std::vector<char> &fragSpirv,
                                                 const ShaderProgramMetadata &metadata);
+    [[nodiscard]] std::shared_ptr<ShaderProgram>
+    CreateDetachedProgram(const ShaderProgramVariantKey &variantKey, const std::vector<char> &vertSpirv,
+                          const std::vector<char> &fragSpirv, const ShaderProgramMetadata &metadata) const;
+    ShaderProgramPublication AdoptPreparedProgram(const ShaderProgramVariantKey &variantKey,
+                                                  std::shared_ptr<ShaderProgram> prepared);
 
     /**
      * @brief Get existing program

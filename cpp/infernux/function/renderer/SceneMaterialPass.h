@@ -52,6 +52,8 @@ class SceneMaterialPass final
     bool Prepare(std::shared_ptr<const InxMaterial> material, std::shared_ptr<const RendererParameterBlock> parameters,
                  const ResolveResource &resolve, uint32_t view = 0);
     [[nodiscard]] bool TryPublishPipeline() { return m_pipeline->TryPublish(); }
+    [[nodiscard]] rhi::GraphicsPipelineHandle PipelineHandle() const noexcept { return m_pipeline->Handle(); }
+    void BindGroups(const rhi::GraphicsCommandEncoder &encoder, uint32_t view = 0) const;
     void Bind(const rhi::GraphicsCommandEncoder &encoder, uint32_t view = 0) const;
 
   private:

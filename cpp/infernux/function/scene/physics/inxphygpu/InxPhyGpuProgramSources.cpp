@@ -4,24 +4,49 @@
 #include "InxPhyGpuProgramSources.h"
 
 #include <function/renderer/shader/ShaderTargetArchive.h>
+#include <platform/filesystem/InxPath.h>
 
 #include <iterator>
 #include <stdexcept>
 
-extern "C" const void *InxPhyGpuArchive(unsigned program, size_t *size);
-
 namespace infernux::physics::inxphygpu
 {
-
-ShaderTargetCode LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target, bool packedWorlds)
+namespace
 {
+std::vector<ShaderTargetCode> s_programs;
+}
+
+void LoadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target)
+{
+    if (!s_programs.empty())
+        return;
+    std::string bytes;
+    if (!ReadFileText(std::string(path), bytes))
+        throw std::runtime_error("Could not open InxPhyGPU shader archive: " + std::string(path));
+    shader_target_archive::Reader archive(bytes);
+    constexpr auto count = std::size(InxPhyGpuProgramSources);
+    if (!archive.ReadPrefix(InxPhyGpuArchiveMagic) || archive.ReadU32() != count)
+        throw std::runtime_error("InxPhyGPU shader archive does not match this engine build: " + std::string(path));
+    std::vector<ShaderTargetCode> programs;
+    programs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto code = DecodeShaderTarget(archive.ReadString());
+        if (code.target != target)
+            throw std::runtime_error("InxPhyGPU shader archive target does not match the compute device");
+        programs.push_back(std::move(code));
+    }
+    s_programs = std::move(programs);
+}
+
+const ShaderTargetCode &LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target, bool packedWorlds)
+{
+    if (s_programs.empty())
+        throw std::logic_error("This runtime has no InxPhyGPU shader archive");
     for (unsigned i = 0; i < std::size(InxPhyGpuProgramSources); ++i) {
         const auto &source = InxPhyGpuProgramSources[i];
         if (source.module != module || source.packedWorlds != packedWorlds)
             continue;
-        size_t size;
-        const auto *bytes = static_cast<const char *>(InxPhyGpuArchive(i, &size));
-        auto code = DecodeShaderTarget({bytes, size});
+        const auto &code = s_programs[i];
         if (code.target != target)
             throw std::logic_error("Cooked inxphygpu physics target does not match the compute device");
         return code;

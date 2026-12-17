@@ -58,6 +58,12 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanBackendContext : public rhi::Backen
                ticket.serial <= m_queues.GetCompletedSerial(ticket.queue);
     }
     INFERNUX_VULKAN_BACKEND_API void BeginShutdown() noexcept override;
+    /// Create the presentation window surface after InitializeInstance.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool CreateWindowSurface(SDL_Window *window);
+    /// Replace the presentation window surface without rebuilding the device.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool RecreateWindowSurface(SDL_Window *window);
+    /// Destroy the adopted surface; the device and queues stay valid.
+    INFERNUX_VULKAN_BACKEND_API void ReleaseWindowSurface() noexcept;
     /// Device queue timelines outlive presentation and its command pools.
     INFERNUX_VULKAN_BACKEND_API void ReleasePresentation() noexcept;
     void Destroy() noexcept;

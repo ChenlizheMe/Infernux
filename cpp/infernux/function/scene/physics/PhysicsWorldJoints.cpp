@@ -1,9 +1,11 @@
 #include "../ArticulationBody.h"
+#include "../DistanceJoint.h"
 #include "../GameObject.h"
 #include "../HingeJoint.h"
 #include "../Rigidbody.h"
 #include "../RuntimeWorld.h"
 #include "../SceneManager.h"
+#include "../SliderJoint.h"
 #include "JointSettings.h"
 #include "JoltCpuControl.h"
 #include "PhysicsDomain.h"
@@ -1011,6 +1013,56 @@ void PhysicsWorld::DestroyConstraint(uint64_t constraintId)
 float PhysicsWorld::GetHingeConstraintAngle(uint64_t constraintId) const
 {
     return GetHingeConstraintMotionState(constraintId).x;
+}
+
+std::optional<glm::vec2> PhysicsWorld::ReadJointInspectorMotion(const Joint &joint) const
+{
+    RequireOwnerThread();
+    const uint64_t id = joint.GetPhysicsConstraintId();
+    const auto getDomain = [&]() -> PhysicsDomain * {
+        std::shared_lock lock(m_jointDomainsMutex);
+        const auto entry = m_jointDomains.find(id);
+        return entry == m_jointDomains.end() ? nullptr : entry->second;
+    };
+    auto *domain = getDomain();
+    if (!domain || !domain->owner.simulation.isPlaying)
+        return std::nullopt;
+
+    const bool hinge = dynamic_cast<const HingeJoint *>(&joint) != nullptr;
+    if (!domain->UsesGpu()) {
+        std::shared_lock lock(domain->cpuScene->QueryMutex(), std::try_to_lock);
+        if (!lock.owns_lock())
+            return std::nullopt;
+        const auto &constraints = domain->cpuScene->Constraints();
+        if (!constraints.HasJoint(id))
+            return std::nullopt;
+        if (hinge)
+            return glm::degrees(constraints.ReadHinge(id));
+        if (dynamic_cast<const SliderJoint *>(&joint))
+            return glm::vec2(constraints.ReadSliderPosition(id), 0.0f);
+        if (dynamic_cast<const DistanceJoint *>(&joint))
+            return glm::vec2(constraints.ReadDistance(id), 0.0f);
+        return std::nullopt;
+    }
+
+    // A staged joint may have an identity before any fixed publication contains
+    // its motion. Enroll it for a later publication and keep Inspector read-only.
+    EnrollHotTrackedJoint(*domain, id);
+    const auto &publication = domain->nativeFixedPublication;
+    if (!publication || publication->WorldState(domain->owner.id).identity.simulationEpoch !=
+                            domain->owner.simulation.simulationEpoch)
+        return std::nullopt;
+    const auto observed = publication->ObservedJointMotion(domain->owner.id);
+    if (!observed)
+        return std::nullopt;
+    const auto [begin, end] = *observed;
+    const auto found = std::lower_bound(begin, end, id, [](const auto &entry, uint64_t key) {
+        return entry.jointId < key;
+    });
+    if (found == end || found->jointId != id)
+        return std::nullopt;
+    const glm::vec2 values(found->motion.coordinate[0], found->motion.coordinate[1]);
+    return hinge ? glm::degrees(values) : values;
 }
 
 float PhysicsWorld::GetHingeConstraintAngularVelocity(uint64_t constraintId) const

@@ -111,13 +111,14 @@ class UIEditorResizeMixin:
         elem._set_layout_rect_origin(new_rx, new_ry, cw, ch)
 
     def _apply_drag_suppressed(self, vis_x, vis_y, ref_w, ref_h):
-        """Apply drag inside the core-owned continuous edit session."""
-        elem = self._selected_element_comp
-        if elem is None:
-            return False
-        return self._mutate_element_manipulation(
-            lambda: elem.set_visual_position(vis_x, vis_y, ref_w, ref_h)
-        )
+        dx = vis_x - self._drag_elem_start_x
+        dy = vis_y - self._drag_elem_start_y
+
+        def move():
+            for element, start_x, start_y in self._drag_origins:
+                element.set_visual_position(start_x + dx, start_y + dy, ref_w, ref_h)
+
+        return self._mutate_element_manipulation(move)
 
     def _apply_resize_suppressed(self, inp):
         """Apply resize inside the core-owned continuous edit session."""

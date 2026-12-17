@@ -338,6 +338,9 @@ void VulkanComputeQueue::Complete(uint32_t index)
                             static_cast<unsigned long long>(traceSerial));
 #endif
     const auto timing = m_timestamps ? m_timestamps->CollectCompletedFrame(index) : std::nullopt;
+    if (timing)
+        gpu_pass_timing::AccumulateFrameTrace(*timing, m_timestamps->Capabilities(), m_context->GetDevice(),
+                                              slot.epoch, slot.ticket.serial);
     CollectKernelTimestamps(slot);
     m_executor.CompleteFrame(index);
     m_queues->CompleteCompletionEpoch(slot.epoch);

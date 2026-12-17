@@ -3,7 +3,9 @@
 #include <function/renderer/rhi/RhiDevice.h>
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 
 namespace infernux
@@ -52,6 +54,64 @@ std::vector<ShaderStageSelection> SelectEntries(const ShaderTargetCode &program,
     for (const auto index : entries)
         result.push_back({program, index});
     return result;
+}
+
+std::vector<char> BuildEarlyFragmentTestsSpirv(const std::vector<char> &spirv, std::string_view entryPointName)
+{
+    if (spirv.size() < 20 || (spirv.size() % 4) != 0)
+        return {};
+    const auto *words = reinterpret_cast<const uint32_t *>(spirv.data());
+    const size_t wordCount = spirv.size() / 4;
+    if (words[0] != 0x07230203u)
+        return {};
+
+    uint32_t targetEntryPointId = 0;
+    size_t lastEntryPointEnd = 0;
+    for (size_t offset = 5; offset < wordCount;) {
+        const uint16_t instWords = static_cast<uint16_t>(words[offset] >> 16u);
+        const uint16_t opcode = static_cast<uint16_t>(words[offset] & 0xFFFFu);
+        if (instWords == 0 || offset + instWords > wordCount)
+            return {};
+
+        if (opcode == 15u) { // OpEntryPoint
+            lastEntryPointEnd = offset + instWords;
+            if (instWords >= 4 && words[offset + 1] == 4u) { // ExecutionModel::Fragment == 4
+                const char *nameStart = reinterpret_cast<const char *>(&words[offset + 3]);
+                const size_t maxBytes = (static_cast<size_t>(instWords) - 3u) * 4u;
+                const void *nulPos = std::memchr(nameStart, '\0', maxBytes);
+                if (nulPos) {
+                    const std::string_view foundName(nameStart, static_cast<const char *>(nulPos) - nameStart);
+                    if (foundName == entryPointName)
+                        targetEntryPointId = words[offset + 2];
+                }
+            }
+        } else if (opcode == 16u || opcode == 331u) { // OpExecutionMode / OpExecutionModeId
+            if (instWords >= 3 && targetEntryPointId != 0 && words[offset + 1] == targetEntryPointId) {
+                const uint32_t mode = words[offset + 2];
+                // 9=EarlyFragmentTests, 12=DepthReplacing, 14=DepthGreater, 15=DepthLess,
+                // 16=DepthUnchanged, 4446=PostDepthCoverage, 5027=StencilRefReplacingEXT
+                if (mode == 9u || mode == 12u || mode == 14u || mode == 15u || mode == 16u || mode == 4446u ||
+                    mode == 5027u) {
+                    return {};
+                }
+            }
+        } else if (opcode != 17u && opcode != 10u && opcode != 11u && opcode != 14u) {
+            break;
+        }
+        offset += instWords;
+    }
+
+    if (targetEntryPointId == 0 || lastEntryPointEnd == 0)
+        return {};
+
+    std::vector<char> patched((wordCount + 3u) * 4u);
+    auto *dst = reinterpret_cast<uint32_t *>(patched.data());
+    std::memcpy(dst, words, lastEntryPointEnd * 4u);
+    dst[lastEntryPointEnd + 0] = (3u << 16u) | 16u; // OpExecutionMode
+    dst[lastEntryPointEnd + 1] = targetEntryPointId;
+    dst[lastEntryPointEnd + 2] = 9u; // ExecutionMode::EarlyFragmentTests
+    std::memcpy(dst + lastEntryPointEnd + 3u, words + lastEntryPointEnd, (wordCount - lastEntryPointEnd) * 4u);
+    return patched;
 }
 
 } // namespace
@@ -148,7 +208,8 @@ ShaderStageLayout LinkShaderStages(const std::vector<ShaderStageSelection> &entr
 
 std::vector<ShaderStageSelection> SelectMaterialShaderEntries(const ShaderProgramArtifact &program,
                                                               ShaderCompileTarget pass, ShaderCodeTarget target,
-                                                              bool visibleInstances)
+                                                              bool visibleInstances, bool includeFragment,
+                                                              bool alphaClipEnabled, bool rigidGeometry)
 {
     const auto *code = program.FindPassCode(pass, target);
     if (!code)
@@ -158,19 +219,51 @@ std::vector<ShaderStageSelection> SelectMaterialShaderEntries(const ShaderProgra
     const auto indexOf = [&](const ShaderEntryPointCode *entry) {
         return static_cast<uint32_t>(entry - code->module->entries.data());
     };
-    if (const auto *vertex = SelectMaterialVertexEntry(*code, visibleInstances))
+    if (const auto *vertex = SelectMaterialVertexEntry(*code, visibleInstances, alphaClipEnabled, rigidGeometry))
         result.push_back({*code->module, indexOf(vertex)});
-    result.push_back({*code->module, indexOf(code->fragment)});
+    if (includeFragment && code->fragment) {
+        const ShaderEntryPointCode *fragment = code->fragment;
+        if (!alphaClipEnabled) {
+            const auto opaqueName = fragment->name + "_opaque";
+            const auto &entries = code->module->entries;
+            const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+                return entry.stage == rhi::ShaderStage::Fragment && entry.name == opaqueName;
+            });
+            if (found != entries.end())
+                fragment = &*found;
+        }
+        result.push_back({*code->module, indexOf(fragment)});
+    }
     return result;
 }
 
 const ShaderEntryPointCode *SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass,
-                                                      bool visibleInstances)
+                                                      bool visibleInstances, bool alphaClipEnabled,
+                                                      bool rigidGeometry)
 {
-    if (!visibleInstances || !pass.vertex)
-        return pass.vertex;
-    const auto name = pass.vertex->name + "_visible";
+    if (!pass.vertex)
+        return nullptr;
     const auto &entries = pass.module->entries;
+    const ShaderEntryPointCode *base = pass.vertex;
+    if (!alphaClipEnabled) {
+        const auto opaqueName = base->name + "_opaque";
+        const auto opaqueFound = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+            return entry.stage == rhi::ShaderStage::Vertex && entry.name == opaqueName;
+        });
+        if (opaqueFound != entries.end())
+            base = &*opaqueFound;
+    }
+    if (rigidGeometry && !visibleInstances) {
+        const auto rigidName = base->name + "_rigid";
+        const auto rigidFound = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+            return entry.stage == rhi::ShaderStage::Vertex && entry.name == rigidName;
+        });
+        if (rigidFound != entries.end())
+            base = &*rigidFound;
+    }
+    if (!visibleInstances)
+        return base;
+    const auto name = base->name + "_visible";
     const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
         return entry.stage == rhi::ShaderStage::Vertex && entry.name == name;
     });
@@ -187,7 +280,8 @@ DeviceShaderProgram::DeviceShaderProgram(rhi::Device &device, const ShaderTarget
 }
 
 DeviceShaderProgram::DeviceShaderProgram(rhi::Device &device, const std::vector<ShaderStageSelection> &entries,
-                                         const std::vector<rhi::BindingLayoutHandle> &sharedLayouts)
+                                         const std::vector<rhi::BindingLayoutHandle> &sharedLayouts,
+                                         bool forceEarlyFragmentTests)
     : m_impl(std::make_unique<Impl>(device))
 {
     auto linked = LinkShaderStages(entries);
@@ -201,7 +295,14 @@ DeviceShaderProgram::DeviceShaderProgram(rhi::Device &device, const std::vector<
             throw std::runtime_error("Device does not support per-sample fragment inputs: " + entry.name);
         const auto language =
             code.target == ShaderCodeTarget::SpirV ? rhi::ShaderSourceLanguage::SpirV : rhi::ShaderSourceLanguage::Wgsl;
-        const auto module = device.CreateShaderModule({language, entry.code.data(), entry.code.size()});
+        std::vector<char> patchedCode;
+        if (forceEarlyFragmentTests && entry.stage == rhi::ShaderStage::Fragment &&
+            code.target == ShaderCodeTarget::SpirV) {
+            patchedCode = BuildEarlyFragmentTestsSpirv(entry.code, entry.name);
+        }
+        const auto *moduleData = patchedCode.empty() ? entry.code.data() : patchedCode.data();
+        const size_t moduleBytes = patchedCode.empty() ? entry.code.size() : patchedCode.size();
+        const auto module = device.CreateShaderModule({language, moduleData, moduleBytes});
         if (!module.IsValid())
             throw std::runtime_error("Device shader module creation failed: " + entry.name);
         m_impl->entries.push_back({entry.name, entry.stage, module});

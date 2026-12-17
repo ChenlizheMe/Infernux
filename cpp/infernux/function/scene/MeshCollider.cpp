@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 
 #include "ComponentDocumentValidation.h"
 #include "MeshCollider.h"
@@ -16,10 +17,12 @@
 #include "GameObject.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "core/math/Bvh.h"
 #include "core/threading/JobSystem.h"
 #include "physics/PhysicsECSStore.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -265,6 +268,167 @@ static void CookMeshGeometry(std::vector<glm::vec3> &vertices, std::vector<uint3
     indices = std::move(clean);
 }
 
+static uint64_t MeshEdgeKey(uint32_t a, uint32_t b)
+{
+    return (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+}
+
+static std::unordered_map<uint64_t, uint32_t> CountMeshEdges(const std::vector<uint32_t> &indices)
+{
+    std::unordered_map<uint64_t, uint32_t> uses;
+    uses.reserve(indices.size());
+    for (size_t face = 0; face < indices.size(); face += 3)
+        for (size_t edge = 0; edge < 3; ++edge)
+            ++uses[MeshEdgeKey(indices[face + edge], indices[face + (edge + 1) % 3])];
+    return uses;
+}
+
+// Stitch partial, coplanar edge matches before Jolt classifies active edges.
+// Reusing existing vertices preserves the surface and leaves exposed portions
+// of a partly shared edge active. A child keeps its original cooked triangle ID.
+static std::vector<uint32_t> StitchMeshEdges(const std::vector<glm::vec3> &vertices, std::vector<uint32_t> &indices,
+                                             const JPH::VertexList &nativeVertices,
+                                             const std::unordered_map<uint64_t, uint32_t> &uses)
+{
+    constexpr float matchDistance = 1.0e-6f;
+    const glm::vec3 padding(matchDistance);
+    struct Edge
+    {
+        size_t index;
+        uint32_t start;
+        uint32_t end;
+        glm::dvec3 normal;
+    };
+    std::vector<Edge> edges;
+    std::vector<spatial::Bounds> bounds;
+    for (size_t face = 0; face < indices.size(); face += 3) {
+        const glm::dvec3 a = vertices[indices[face]];
+        const glm::dvec3 b = vertices[indices[face + 1]];
+        const glm::dvec3 c = vertices[indices[face + 2]];
+        const glm::dvec3 normal = glm::normalize(glm::cross(b - a, c - a));
+        for (size_t edge = 0; edge < 3; ++edge) {
+            const auto start = indices[face + edge];
+            const auto end = indices[face + (edge + 1) % 3];
+            if (uses.at(MeshEdgeKey(start, end)) != 1)
+                continue;
+            edges.push_back({face + edge, start, end, normal});
+            bounds.push_back({glm::min(vertices[start], vertices[end]), glm::max(vertices[start], vertices[end])});
+        }
+    }
+    if (edges.size() < 2)
+        return {};
+
+    const auto tree = spatial::BuildBvh(bounds);
+    std::unordered_map<size_t, std::vector<uint32_t>> cuts;
+    const auto interior = [](double distance, double length) {
+        return distance > matchDistance && distance < length - matchDistance;
+    };
+    const auto match = [&](const Edge &edge, const Edge &other) {
+        if (edge.index / 3 == other.index / 3 || glm::dot(edge.normal, other.normal) < 1.0 - 1.0e-12)
+            return;
+        const glm::dvec3 a = vertices[edge.start], b = vertices[edge.end];
+        const glm::dvec3 c = vertices[other.start], d = vertices[other.end];
+        const glm::dvec3 ab = b - a;
+        const double length = glm::length(ab);
+        const glm::dvec3 axis = ab / length;
+        const double tc = glm::dot(c - a, axis), td = glm::dot(d - a, axis);
+        if (tc <= td || std::min(tc, length) - std::max(td, 0.0) <= matchDistance)
+            return;
+        if (glm::length(c - a - tc * axis) > matchDistance || glm::length(d - a - td * axis) > matchDistance)
+            return;
+        if (interior(tc, length))
+            cuts[edge.index].push_back(other.start);
+        if (interior(td, length))
+            cuts[edge.index].push_back(other.end);
+        if (interior(-td, tc - td))
+            cuts[other.index].push_back(edge.start);
+        if (interior(length - td, tc - td))
+            cuts[other.index].push_back(edge.end);
+    };
+    for (size_t index = 0; index < edges.size(); ++index) {
+        const auto lo = bounds[index].minimum - padding;
+        const auto hi = bounds[index].maximum + padding;
+        const auto visit = [&](const auto &self, uint32_t nodeIndex) -> void {
+            const auto &node = tree.nodes[nodeIndex];
+            const glm::vec3 nodeLo(node.minimum[0], node.minimum[1], node.minimum[2]);
+            const glm::vec3 nodeHi(node.maximum[0], node.maximum[1], node.maximum[2]);
+            if (glm::any(glm::lessThan(hi, nodeLo)) || glm::any(glm::lessThan(nodeHi, lo)))
+                return;
+            if ((node.second & spatial::kBvhLeafBit) == 0) {
+                self(self, node.first);
+                self(self, node.second);
+                return;
+            }
+            const uint32_t end = node.first + (node.second & ~spatial::kBvhLeafBit);
+            for (uint32_t i = node.first; i < end; ++i) {
+                const auto other = tree.primitiveOrder[i];
+                if (other > index)
+                    match(edges[index], edges[other]);
+            }
+        };
+        visit(visit, 0);
+    }
+    if (cuts.empty())
+        return {};
+
+    // Jolt can reject a short split segment after compressing its vertices.
+    // The source and its subdivisions have the same bounds for that encoding.
+    JPH::IndexedTriangleList originalFaces;
+    originalFaces.reserve(indices.size() / 3);
+    for (size_t face = 0; face < indices.size(); face += 3)
+        originalFaces.emplace_back(indices[face], indices[face + 1], indices[face + 2], 0);
+    const JPH::TriangleCodecIndexed8BitPackSOA4Flags::ValidationContext codec(originalFaces, nativeVertices);
+    std::vector<uint32_t> stitched;
+    stitched.reserve(indices.size() + 3 * cuts.size());
+    std::vector<uint32_t> sourceTriangles;
+    sourceTriangles.reserve(stitched.capacity() / 3);
+    using Triangle = std::array<uint32_t, 3>;
+    std::vector<Triangle> faces;
+    for (size_t face = 0; face < indices.size(); face += 3) {
+        const Triangle original{indices[face], indices[face + 1], indices[face + 2]};
+        faces.assign(1, original);
+        for (size_t edge = 0; edge < 3; ++edge) {
+            const auto split = cuts.find(face + edge);
+            if (split == cuts.end())
+                continue;
+            const uint32_t start = original[edge], end = original[(edge + 1) % 3];
+            auto &points = split->second;
+            const glm::dvec3 origin = vertices[start];
+            const glm::dvec3 direction = glm::dvec3(vertices[end]) - origin;
+            const auto along = [&](uint32_t vertex) { return glm::dot(glm::dvec3(vertices[vertex]) - origin, direction); };
+            std::sort(points.begin(), points.end(), [&](uint32_t a, uint32_t b) {
+                return std::pair{along(a), a} < std::pair{along(b), b};
+            });
+            points.erase(std::unique(points.begin(), points.end()), points.end());
+            // Splitting another original side never removes this side.
+            for (auto &piece : faces) {
+                const auto startAt = std::find(piece.begin(), piece.end(), start);
+                if (startAt == piece.end() || piece[(startAt - piece.begin() + 1) % 3] != end)
+                    continue;
+                const auto apex = piece[(startAt - piece.begin() + 2) % 3];
+                piece = {start, points.front(), apex};
+                points.push_back(end);
+                for (size_t i = 1; i < points.size(); ++i)
+                    faces.push_back({points[i - 1], points[i], apex});
+                break;
+            }
+        }
+        if (faces.size() > 1 && std::any_of(faces.begin(), faces.end(), [&](const Triangle &piece) {
+                const JPH::IndexedTriangle triangle(piece[0], piece[1], piece[2], 0);
+                return triangle.IsDegenerate(nativeVertices) || codec.IsDegenerate(triangle);
+            }))
+            faces.assign(1, original);
+        for (const auto &piece : faces) {
+            stitched.insert(stitched.end(), piece.begin(), piece.end());
+            sourceTriangles.push_back(static_cast<uint32_t>(face / 3));
+        }
+    }
+    if (stitched.size() == indices.size())
+        return {};
+    indices = std::move(stitched);
+    return sourceTriangles;
+}
+
 // ---------------------------------------------------------------------------
 // Winding-order correction for Jolt MeshShape (CCW = outward-facing front).
 //
@@ -374,25 +538,26 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
     // The source has already been welded and cleaned. Preserve its topological
     // boundary with the immutable cook: ray parity and signed-volume winding
     // checks only define an interior for a closed manifold, never for an open surface.
-    std::unordered_map<uint64_t, uint32_t> edgeUses;
-    edgeUses.reserve(indices.size());
-    for (size_t index = 0; index < indices.size(); index += 3)
-        for (size_t edge = 0; edge < 3; ++edge) {
-            const auto a = indices[index + edge], b = indices[index + (edge + 1) % 3];
-            const auto key = (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
-            ++edgeUses[key];
-        }
-    cooked->closedMesh = !edgeUses.empty() && std::all_of(edgeUses.begin(), edgeUses.end(),
-                                                          [](const auto &edge) { return edge.second == 2; });
-    EnsureOutwardWinding(vertices, indices, worldScale, cooked->closedMesh);
     JPH::MeshShapeSettings settings;
     settings.mTriangleVertices.reserve(static_cast<int>(vertices.size()));
     for (const auto &vertex : vertices)
         settings.mTriangleVertices.emplace_back(vertex.x, vertex.y, vertex.z);
+    auto edgeUses = CountMeshEdges(indices);
+    const bool hasBoundary = std::any_of(edgeUses.begin(), edgeUses.end(), [](const auto &edge) {
+        return edge.second == 1;
+    });
+    const auto sourceTriangles =
+        hasBoundary ? StitchMeshEdges(vertices, indices, settings.mTriangleVertices, edgeUses) : std::vector<uint32_t>();
+    if (!sourceTriangles.empty())
+        edgeUses = CountMeshEdges(indices);
+    cooked->closedMesh = !edgeUses.empty() && std::all_of(edgeUses.begin(), edgeUses.end(),
+                                                          [](const auto &edge) { return edge.second == 2; });
+    EnsureOutwardWinding(vertices, indices, worldScale, cooked->closedMesh);
     settings.mIndexedTriangles.reserve(static_cast<int>(indices.size() / 3));
     for (size_t index = 0; index < indices.size(); index += 3) {
+        const uint32_t triangle = static_cast<uint32_t>(index / 3);
         settings.mIndexedTriangles.emplace_back(indices[index], indices[index + 1], indices[index + 2], 0,
-                                                static_cast<uint32_t>(index / 3));
+                                                sourceTriangles.empty() ? triangle : sourceTriangles[triangle]);
     }
     settings.mPerTriangleUserData = true;
     settings.SetEmbedded();

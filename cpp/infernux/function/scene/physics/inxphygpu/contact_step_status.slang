@@ -3,9 +3,6 @@
 
 #include "convex_status.slang"
 
-// The island queue has at most one entry per mass block. A rejected world has no entries.
-static const uint IslandConstraintOverflow = 0xffffffffu;
-
 uint2 contactStepLimits(StructuredBuffer<uint4> settings)
 {
     return uint2(settings[2u + settings[1].z].y, settings[0].y);

@@ -15,6 +15,7 @@ from .editor_modal import (
     EditorModalAction,
     begin_editor_modal,
     end_editor_modal,
+    editor_modal_body,
     render_editor_modal_actions,
 )
 
@@ -162,14 +163,15 @@ class ExternalDocumentConflictCoordinator:
             self._show_popup = True
             return False
 
-        ctx.text_wrapped(
-            t("editor.external_conflict.message").format(document=document.title)
-        )
-        ctx.text_wrapped(t("editor.external_conflict.question"))
-        error = self._localized_error()
-        if error:
-            ctx.spacing()
-            ctx.text_wrapped(error)
+        with editor_modal_body(ctx):
+            ctx.text_wrapped(
+                t("editor.external_conflict.message").format(document=document.title)
+            )
+            ctx.text_wrapped(t("editor.external_conflict.question"))
+            error = self._localized_error()
+            if error:
+                ctx.spacing()
+                ctx.text_wrapped(error)
         render_editor_modal_actions(
             ctx,
             [

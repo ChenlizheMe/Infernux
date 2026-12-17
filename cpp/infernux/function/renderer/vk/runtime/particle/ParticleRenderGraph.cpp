@@ -88,20 +88,56 @@ void ParticleSpawnGraphResources::DeclareKernelWrite(Builder &builder)
 }
 
 template <typename Builder>
+void ParticleSpawnGraphResources::DeclareExportRead(Builder &builder)
+{
+    builder.ReadStorageBuffer(parameters);
+    builder.ReadStorageBuffer(playingStates);
+}
+
+template <typename Builder>
 void ParticleSpawnGraphResources::DeclareInitRead(Builder &builder)
 {
     builder.ReadStorageBuffer(metadata);
     builder.ReadIndirectBuffer(metadata);
 }
 
-template <typename Graph>
-bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
-                                 ParticleGpuGraphSpawnDomain &spawnDomain,
-                                 ParticleSpawnGraphResources &spawnResources,
-                                 uint32_t graphEmitterIndex, const std::string &namePrefix,
-                                 ParticleGpuMigrator *migration, ParticleGpuRibbonTopology *ribbonTopology)
+struct ParticleRenderGraph::PendingAttachment
 {
-    if (IsAttached() || !runtime.IsValid() || !bounds.IsValid() || !spawnDomain.IsValid() ||
+    GraphResourceHandle states;
+    GraphResourceHandle freeList;
+    GraphResourceHandle counters;
+    GraphResourceHandle instances;
+    GraphResourceHandle visibility;
+    GraphResourceHandle renderIndices;
+    GraphResourceHandle indirect;
+    GraphResourceHandle transforms;
+    GraphResourceHandle simulationControl;
+    std::array<GraphResourceHandle, 2> aliveIndices{};
+    GraphResourceHandle aliveDispatch;
+    GraphResourceHandle aliveControl;
+    GraphResourceHandle continuationRecords;
+    GraphResourceHandle continuationFreeList;
+    GraphResourceHandle continuationActiveQueueA;
+    GraphResourceHandle continuationActiveQueueB;
+    GraphResourceHandle continuationCounters;
+    GraphResourceHandle continuationLaneSlots;
+    GraphResourceHandle continuationJoinStates;
+    GraphResourceHandle boundsBuffer;
+    GraphResourceHandle boundsDispatch;
+    std::vector<GraphResourceHandle> meshBuffers;
+};
+
+ParticleRenderGraph::ParticleRenderGraph() = default;
+ParticleRenderGraph::~ParticleRenderGraph() = default;
+
+template <typename Graph>
+bool ParticleRenderGraph::AttachSimulation(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
+                                           ParticleGpuGraphSpawnDomain &spawnDomain,
+                                           ParticleSpawnGraphResources &spawnResources, uint32_t graphEmitterIndex,
+                                           const std::string &namePrefix, ParticleGpuMigrator *migration,
+                                           ParticleGpuRibbonTopology *ribbonTopology)
+{
+    if (IsAttached() || m_pendingAttachment || !runtime.IsValid() || !bounds.IsValid() || !spawnDomain.IsValid() ||
         !spawnResources.IsValid() || graphEmitterIndex >= spawnDomain.SlotCount() ||
         !spawnDomain.RuntimeGroup(graphEmitterIndex).IsValid() ||
         bounds.VisibilityBuffer() != runtime.VisibilityBuffer() ||
@@ -560,7 +596,6 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
     graph.AddComputeWorkPass(StageName(namePrefix, "AlivePrepareUpdate"), [&](auto &builder) {
         readMeshBuffers(builder);
         counters = builder.ReadWrite(counters, rhi::PipelineStage::ComputeShader);
-        indirect = builder.ReadWrite(indirect, rhi::PipelineStage::ComputeShader);
         aliveDispatch = builder.WriteStorageBuffer(aliveDispatch);
         aliveControl = builder.ReadWrite(aliveControl, rhi::PipelineStage::ComputeShader);
         builder.ReadStorageBuffer(simulationControl);
@@ -569,7 +604,7 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
                 ShouldUseFusedUpdateRendering(m_request, *m_runtime))
                 return;
             if (!m_runtime->RecordRenderReset(context.GetComputeCommandEncoder(),
-                                              m_spawnDomain->RuntimeGroup(m_graphEmitterIndex), false, true))
+                                              m_spawnDomain->RuntimeGroup(m_graphEmitterIndex), false, true, false))
                 return;
             context.RecordComputeDispatch(1, 1, 1, 1, false);
         };
@@ -684,6 +719,84 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
         });
     }
 
+    m_simulationTailPass = simulationTail;
+    auto pending = std::make_unique<PendingAttachment>();
+    pending->states = states;
+    pending->freeList = freeList;
+    pending->counters = counters;
+    pending->instances = instances;
+    pending->visibility = visibility;
+    pending->renderIndices = renderIndices;
+    pending->indirect = indirect;
+    pending->transforms = transforms;
+    pending->simulationControl = simulationControl;
+    pending->aliveIndices = aliveIndices;
+    pending->aliveDispatch = aliveDispatch;
+    pending->aliveControl = aliveControl;
+    pending->continuationRecords = continuationRecords;
+    pending->continuationFreeList = continuationFreeList;
+    pending->continuationActiveQueueA = continuationActiveQueueA;
+    pending->continuationActiveQueueB = continuationActiveQueueB;
+    pending->continuationCounters = continuationCounters;
+    pending->continuationLaneSlots = continuationLaneSlots;
+    pending->continuationJoinStates = continuationJoinStates;
+    pending->boundsBuffer = boundsBuffer;
+    pending->boundsDispatch = boundsDispatch;
+    pending->meshBuffers = std::move(meshBuffers);
+    m_pendingAttachment = std::move(pending);
+    return true;
+}
+
+template <typename Graph>
+bool ParticleRenderGraph::AttachRenderExport(Graph &graph, ParticleSpawnGraphResources &spawnResources,
+                                             const std::string &namePrefix, bool setSubmissionBoundary)
+{
+    if (IsAttached() || !m_pendingAttachment || !m_runtime || !m_bounds || !m_spawnDomain ||
+        !spawnResources.IsValid() || namePrefix.empty())
+        return false;
+
+    auto pending = std::move(m_pendingAttachment);
+    auto &runtime = *m_runtime;
+    auto *ribbonTopology = m_ribbonTopology;
+    auto states = pending->states;
+    auto freeList = pending->freeList;
+    auto counters = pending->counters;
+    auto instances = pending->instances;
+    auto visibility = pending->visibility;
+    auto renderIndices = pending->renderIndices;
+    auto indirect = pending->indirect;
+    auto transforms = pending->transforms;
+    auto simulationControl = pending->simulationControl;
+    auto aliveIndices = pending->aliveIndices;
+    auto aliveDispatch = pending->aliveDispatch;
+    auto aliveControl = pending->aliveControl;
+    auto continuationRecords = pending->continuationRecords;
+    auto continuationFreeList = pending->continuationFreeList;
+    auto continuationActiveQueueA = pending->continuationActiveQueueA;
+    auto continuationActiveQueueB = pending->continuationActiveQueueB;
+    auto continuationCounters = pending->continuationCounters;
+    auto continuationLaneSlots = pending->continuationLaneSlots;
+    auto continuationJoinStates = pending->continuationJoinStates;
+    auto boundsBuffer = pending->boundsBuffer;
+    auto boundsDispatch = pending->boundsDispatch;
+    const auto &meshBuffers = pending->meshBuffers;
+    std::array<GraphResourceHandle, 2> ribbonIndices{};
+    GraphResourceHandle ribbonIndirect;
+    GraphResourceHandle ribbonDispatch;
+    GraphResourceHandle ribbonHistograms;
+    GraphResourceHandle ribbonBlockOffsets;
+    GraphResourceHandle ribbonGlobalOffsets;
+    const auto readMeshBuffers = [&](auto &builder) {
+        for (const auto buffer : meshBuffers)
+            builder.ReadStorageBuffer(buffer);
+    };
+    const auto declareExportSpawn = [&](auto &builder) {
+        if (runtime.ExportReadsOnlySpawnDomain())
+            spawnResources.DeclareExportRead(builder);
+        else
+            spawnResources.DeclareKernelWrite(builder);
+    };
+
     const auto renderExportBoundary =
         graph.AddComputeWorkPass(StageName(namePrefix, "RenderReset"), [&](auto &builder) {
             readMeshBuffers(builder);
@@ -703,14 +816,14 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
                 (void)ConsumeRenderResetPending();
             };
         });
-    m_simulationTailPass = simulationTail;
     m_renderExportPass = renderExportBoundary;
-    graph.SetSubmissionBoundaryBefore(renderExportBoundary);
+    if (setSubmissionBoundary)
+        graph.SetSubmissionBoundaryBefore(renderExportBoundary);
 
     if (runtime.SupportsFusedUpdateRendering()) {
         graph.AddComputeWorkPass(StageName(namePrefix, "UpdateRenderingFused"), [&](auto &builder) {
             readMeshBuffers(builder);
-            spawnResources.DeclareKernelWrite(builder);
+            declareExportSpawn(builder);
             states = builder.ReadWrite(states, rhi::PipelineStage::ComputeShader);
             freeList = builder.ReadWrite(freeList, rhi::PipelineStage::ComputeShader);
             counters = builder.ReadWrite(counters, rhi::PipelineStage::ComputeShader);
@@ -754,7 +867,7 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
 
     graph.AddComputeWorkPass(StageName(namePrefix, "Rendering"), [&](auto &builder) {
         readMeshBuffers(builder);
-        spawnResources.DeclareKernelWrite(builder);
+        declareExportSpawn(builder);
         states = builder.ReadWrite(states, rhi::PipelineStage::ComputeShader);
         freeList = builder.ReadWrite(freeList, rhi::PipelineStage::ComputeShader);
         counters = builder.ReadWrite(counters, rhi::PipelineStage::ComputeShader);
@@ -913,7 +1026,8 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
         return [this](rhi::ComputePassContext &context) {
             if (!m_framePending)
                 return;
-            if (m_bounds && (m_request.simulate || m_request.render || m_resetPending))
+            if (m_bounds && (m_request.simulate || m_request.render || m_resetPending) &&
+                (m_request.boundsMode != GpuParticleBoundsMode::Manual || m_resetPending))
                 m_bounds->RecordReduce(context.GetComputeCommandEncoder());
             m_lastConsumedFrame = m_request.frameIndex;
             m_lastConsumedSubstep = m_request.substepIndex;
@@ -927,16 +1041,41 @@ bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, Part
     return m_outputs.IsValid();
 }
 
+template <typename Graph>
+bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
+                                 ParticleGpuGraphSpawnDomain &spawnDomain,
+                                 ParticleSpawnGraphResources &spawnResources, uint32_t graphEmitterIndex,
+                                 const std::string &namePrefix, ParticleGpuMigrator *migration,
+                                 ParticleGpuRibbonTopology *ribbonTopology)
+{
+    return AttachSimulation(graph, runtime, bounds, spawnDomain, spawnResources, graphEmitterIndex, namePrefix,
+                            migration, ribbonTopology) &&
+           AttachRenderExport(graph, spawnResources, namePrefix, true);
+}
+
 template bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &, RhiRenderGraph &, const std::string &,
                                         ParticleSpawnGraphResources &);
+template bool ParticleRenderGraph::AttachSimulation(RhiRenderGraph &, ParticleGpuRuntime &, ParticleGpuBounds &,
+                                                    ParticleGpuGraphSpawnDomain &, ParticleSpawnGraphResources &,
+                                                    uint32_t, const std::string &, ParticleGpuMigrator *,
+                                                    ParticleGpuRibbonTopology *);
+template bool ParticleRenderGraph::AttachRenderExport(RhiRenderGraph &, ParticleSpawnGraphResources &,
+                                                      const std::string &, bool);
 template bool ParticleRenderGraph::Attach(RhiRenderGraph &, ParticleGpuRuntime &, ParticleGpuBounds &,
                                           ParticleGpuGraphSpawnDomain &, ParticleSpawnGraphResources &, uint32_t,
                                           const std::string &, ParticleGpuMigrator *, ParticleGpuRibbonTopology *);
 
 // Native integration fixtures append graphics and readback to these declarations.
-template bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &, vk::VulkanGraphBindings &, const std::string &,
+using VulkanFixtureGraph = vk::VulkanGraphBindings;
+template bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &, VulkanFixtureGraph &, const std::string &,
                                         ParticleSpawnGraphResources &);
-template bool ParticleRenderGraph::Attach(vk::VulkanGraphBindings &, ParticleGpuRuntime &, ParticleGpuBounds &,
+template bool ParticleRenderGraph::AttachSimulation(VulkanFixtureGraph &, ParticleGpuRuntime &,
+                                                    ParticleGpuBounds &, ParticleGpuGraphSpawnDomain &,
+                                                    ParticleSpawnGraphResources &, uint32_t, const std::string &,
+                                                    ParticleGpuMigrator *, ParticleGpuRibbonTopology *);
+template bool ParticleRenderGraph::AttachRenderExport(VulkanFixtureGraph &, ParticleSpawnGraphResources &,
+                                                      const std::string &, bool);
+template bool ParticleRenderGraph::Attach(VulkanFixtureGraph &, ParticleGpuRuntime &, ParticleGpuBounds &,
                                           ParticleGpuGraphSpawnDomain &, ParticleSpawnGraphResources &, uint32_t,
                                           const std::string &, ParticleGpuMigrator *, ParticleGpuRibbonTopology *);
 

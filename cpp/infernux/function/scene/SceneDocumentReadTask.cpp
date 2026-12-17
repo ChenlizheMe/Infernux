@@ -1,13 +1,24 @@
 #include "SceneDocumentReadTask.h"
+#include "SceneDocumentReadCache.h"
 
 #include <core/threading/JobSystem.h>
+#include <algorithm>
+#include <chrono>
+#include <core/log/InxLog.h>
+#include <cstdlib>
 #include <function/resources/InxMesh/SceneMeshArtifacts.h>
+#include <function/resources/AssetDatabase/AssetDatabase.h>
+#include <function/resources/AssetImporter/SceneDocumentArtifact.h>
+#include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/scene/ComponentFactory.h>
 #include <function/scene/ComponentRecord.h>
 #include <function/scene/GameObject.h>
 #include <function/scene/SceneAuthoringIdentity.h>
 #include <functional>
+#include <platform/filesystem/AssetDocument.h>
+#include <platform/filesystem/InxPath.h>
 #include <stdexcept>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -271,6 +282,22 @@ bool SceneDocumentReadTicket::RanOnWorker() const noexcept
     return workerThread != 0 && workerThread != m_state->callerThread.load(std::memory_order_acquire);
 }
 
+bool SceneDocumentReadTicket::WasCacheHit() const
+{
+    if (!m_state)
+        return false;
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->cacheHit;
+}
+
+bool SceneDocumentReadTicket::UsedResourceReferenceIndex() const
+{
+    if (!m_state)
+        return false;
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->resourceReferenceIndexHit;
+}
+
 std::string SceneDocumentReadTicket::GetStatusName() const
 {
     if (!m_state)
@@ -320,6 +347,8 @@ bool SceneDocumentReadTicket::Cancel()
         m_state->document = json();
         m_state->identities = {};
         m_state->meshAssets.clear();
+        m_state->directResourceReferences.clear();
+        m_state->objectIndex = {};
         m_state->fileState.reset();
         m_state->status.store(Status::Cancelled, std::memory_order_release);
         return true;
@@ -335,7 +364,8 @@ SceneDocumentReadPayload SceneDocumentReadTicket::TakePayload()
     if (m_state->status.load(std::memory_order_acquire) != Status::Ready)
         throw std::logic_error("scene document ticket is not ready");
     SceneDocumentReadPayload payload{std::move(m_state->document), std::move(m_state->identities),
-                                     std::move(m_state->meshAssets)};
+                                     std::move(m_state->meshAssets), std::move(m_state->directResourceReferences),
+                                     std::move(m_state->objectIndex)};
     m_state->status.store(Status::Consumed, std::memory_order_release);
     return payload;
 }
@@ -348,6 +378,130 @@ nlohmann::json SceneDocumentReadTicket::TakeDocument()
     return std::move(payload.document);
 }
 
+namespace
+{
+ScenePrebuiltObjectIndex BuildPrebuiltObjectIndex(const nlohmann::json &document)
+{
+    ScenePrebuiltObjectIndex index;
+    const auto objectsIt = document.find("objects");
+    if (objectsIt == document.end() || !objectsIt->is_array())
+        return index;
+
+    static constexpr std::string_view kNativeTypePrefix = "native:infernux.";
+    index.objectIds.reserve(objectsIt->size() * 2u);
+    index.nativeTypesByObject.reserve(objectsIt->size() * 2u);
+
+    const auto tryParseUint64 = [](const nlohmann::json &val, uint64_t &out) noexcept -> bool {
+        if (val.is_number_unsigned()) {
+            out = val.get<uint64_t>();
+            return true;
+        }
+        if (val.is_number_integer()) {
+            const int64_t signedVal = val.get<int64_t>();
+            if (signedVal >= 0) {
+                out = static_cast<uint64_t>(signedVal);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto visit = [&](const auto &self, const nlohmann::json &object) -> bool {
+        if (!object.is_object())
+            return false;
+        const auto idIt = object.find("id");
+        uint64_t objectId = 0;
+        const bool hasValidObjectId = (idIt != object.end() && tryParseUint64(*idIt, objectId));
+        if (hasValidObjectId) {
+            index.objectIds.insert(objectId);
+            index.highestObjectId = std::max(index.highestObjectId, objectId);
+        }
+
+        uint64_t parsedCid = 0;
+        const auto transformIt = object.find("transform");
+        if (transformIt != object.end() && transformIt->is_object()) {
+            const auto cidIt = transformIt->find("component_id");
+            if (cidIt != transformIt->end() && tryParseUint64(*cidIt, parsedCid))
+                index.highestComponentId = std::max(index.highestComponentId, parsedCid);
+        }
+
+        bool subtreeHasCandidate = object.contains("model_source");
+        const auto componentsIt = object.find("components");
+        if (componentsIt != object.end() && componentsIt->is_array()) {
+            std::vector<std::string> *vecPtr = nullptr;
+            if (hasValidObjectId) {
+                auto &vec = index.nativeTypesByObject[objectId];
+                vec.reserve(componentsIt->size() + 1u);
+                if (transformIt != object.end() && transformIt->is_object()) {
+                    const auto typeIt = transformIt->find("type");
+                    if (typeIt != transformIt->end() && typeIt->is_string())
+                        vec.push_back(typeIt->get_ref<const std::string &>());
+                }
+                vecPtr = &vec;
+            }
+            size_t componentIndex = 0;
+            for (const auto &component : *componentsIt) {
+                if (component.is_object()) {
+                    if (const auto cidIt = component.find("component_id");
+                        cidIt != component.end() && tryParseUint64(*cidIt, parsedCid))
+                        index.highestComponentId = std::max(index.highestComponentId, parsedCid);
+                }
+                const auto typeIt = component.is_object() ? component.find("type_id") : component.end();
+                if (typeIt != component.end() && typeIt->is_string()) {
+                    const std::string &typeId = typeIt->get_ref<const std::string &>();
+                    if (typeId.rfind(kNativeTypePrefix, 0) == 0) {
+                        const std::string_view nativeType = std::string_view(typeId).substr(kNativeTypePrefix.size());
+                        if (vecPtr)
+                            vecPtr->emplace_back(nativeType);
+                        if (!subtreeHasCandidate &&
+                            (nativeType == "MeshRenderer" || nativeType == "SkinnedMeshRenderer")) {
+                            const auto dataIt = component.find("data");
+                            if (dataIt != component.end() && dataIt->is_object()) {
+                                const auto checkPath = [&](const char *key) {
+                                    const auto it = dataIt->find(key);
+                                    if (it == dataIt->end())
+                                        return false;
+                                    if (it->is_string())
+                                        return !it->get_ref<const std::string &>().empty();
+                                    return it->is_array() && !it->empty();
+                                };
+                                if (checkPath("modelNodePath") || checkPath("model_node_path") ||
+                                    checkPath("modelSubresourceId"))
+                                    subtreeHasCandidate = true;
+                            }
+                        }
+                    } else if (hasValidObjectId && typeId.rfind("python:", 0) == 0) {
+                        index.pythonDescriptors.push_back(
+                            {objectId,
+                             "snapshot.objects[id=" + std::to_string(objectId) + "].components[" +
+                                 std::to_string(componentIndex) + "]",
+                             component});
+                    }
+                }
+                ++componentIndex;
+            }
+        }
+
+        const auto childrenIt = object.find("children");
+        if (childrenIt != object.end() && childrenIt->is_array()) {
+            for (const auto &child : *childrenIt) {
+                if (self(self, child))
+                    subtreeHasCandidate = true;
+            }
+        }
+        return subtreeHasCandidate;
+    };
+
+    for (size_t i = 0; i < objectsIt->size(); ++i) {
+        if (visit(visit, (*objectsIt)[i])) {
+            index.modelCandidateRootIndices.push_back(i);
+            index.hasModelReconciliationCandidates = true;
+        }
+    }
+    return index;
+}
+} // namespace
+
 SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
 {
     if (path.empty())
@@ -357,20 +511,75 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
 
     auto state = std::make_shared<SceneDocumentReadTicket::State>();
     state->callerThread = CurrentThreadId();
-    const auto meshes = SceneMeshArtifacts::Capture(path);
-    JobSystem::Get().Schedule([state, path, meshes] {
+    JobSystem::Get().Schedule([state, path] {
         state->workerThread = CurrentThreadId();
+        const char *profileSetting = std::getenv("INFERNUX_PROFILE_STARTUP");
+        const bool profile = profileSetting && std::string_view(profileSetting) == "1";
+        auto phaseStart = std::chrono::steady_clock::now();
+        std::ostringstream phases;
+        const auto measure = [&](const char *name) {
+            if (!profile)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            phases << name << '=' << std::chrono::duration<double, std::milli>(now - phaseStart).count() << "ms ";
+            phaseStart = now;
+        };
         try {
             if (state->cancelRequested.load(std::memory_order_acquire)) {
                 state->status.store(SceneDocumentReadTicket::Status::Cancelled, std::memory_order_release);
                 return;
             }
-            const auto snapshot = ReadTextFileSnapshot(path);
-            json document = json::parse(snapshot.content);
+            FileInput source(ToFsPath(path));
+            std::string serializedMeshes;
+            std::string serializedReferences;
+            std::filesystem::path projectionPath;
+            if (const auto *database = AssetRegistry::Instance().GetAssetDatabase()) {
+                const auto metadata = database->GetMetaByPath(path);
+                if (metadata) {
+                    if (metadata->HasKey("inline_mesh_artifacts"))
+                        serializedMeshes = metadata->GetDataAs<std::string>("inline_mesh_artifacts");
+                    if (metadata->HasKey("scene_resource_references")) {
+                        serializedReferences = metadata->GetDataAs<std::string>("scene_resource_references");
+                        if (!source.IsVirtual() && !IsCookedAssetDocument(path))
+                            projectionPath = ToFsPath(database->GetProjectRoot()) /
+                                             ToFsPath(scene_document_artifact::RelativePath(metadata->GetGuid()));
+                    }
+                }
+            }
+            SceneDocumentReadCache cache(path, source, serializedMeshes);
+            auto cached = cache.Load();
+            measure("cache_lookup");
+            AtomicFileState fileState;
+            json document;
+            std::vector<std::string> meshArtifactKeys;
+            if (cached) {
+                document = std::move(cached->document);
+                fileState = cached->fileState;
+                meshArtifactKeys = std::move(cached->meshArtifactKeys);
+            } else {
+                auto snapshot = ReadTextFileSnapshot(path);
+                fileState = snapshot.state;
+                measure("source_read");
+                std::string bytes;
+                if (!projectionPath.empty() && ReadFileText(projectionPath, bytes) &&
+                    scene_document_artifact::Matches(bytes, fileState.contentHash)) {
+                    document = DecodeAssetDocument(std::string_view(bytes).substr(scene_document_artifact::HeaderSize));
+                    measure("imported_projection");
+                } else {
+                    document = ParseAssetDocument(path, snapshot.content);
+                    SceneMeshArtifacts::Apply(document, SceneMeshArtifacts::ParseSerialized(serializedMeshes));
+                }
+                measure("parse_projection");
+                auto meshPlan = SceneMeshArtifacts::InspectForPreload(document);
+                meshArtifactKeys = std::move(meshPlan.artifactKeys);
+                if (!meshPlan.hasUnpreparedInlineGeometry)
+                    cache.Prepare(document, fileState, meshArtifactKeys);
+                measure("cache_prepare");
+            }
             // Import produced these binary streams before the scene is made
             // visible. Keep the runtime projection compact across the bridge.
-            SceneMeshArtifacts::Apply(document, meshes);
-            auto meshAssets = SceneMeshArtifacts::Preload(document);
+            auto meshAssets = SceneMeshArtifacts::PreloadKeys(meshArtifactKeys);
+            measure("mesh_preload");
             // These are two explicit file contracts, never a legacy numeric
             // fallback. Editor assets and cooked Player artifacts share the
             // runtime staging/preflight path after this boundary.
@@ -380,7 +589,34 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
             } else {
                 document = DecodeSceneAuthoringDocumentForRuntime(std::move(document), identities);
             }
-            ValidateResolvedSceneDocument(document);
+            measure("identity_decode");
+            // A memory entry is published only after structural validation in this process.
+            if (!cached)
+                ValidateResolvedSceneDocument(document);
+            measure("validation");
+            auto importedReferences = ReadSceneResourceReferenceIndex(serializedReferences, fileState.contentHash);
+            auto rawDirectRefs = importedReferences ? std::move(*importedReferences)
+                                                    : CollectDirectSceneResourceReferences(document);
+            std::vector<DirectSceneResourceReference> directRefs;
+            directRefs.reserve(std::min<size_t>(rawDirectRefs.size(), 128u));
+            std::unordered_set<std::string> seenRefKeys;
+            seenRefKeys.reserve(directRefs.capacity());
+            for (auto &ref : rawDirectRefs) {
+                std::string key = ref.guid;
+                key.push_back('#');
+                key.append(std::to_string(static_cast<uint32_t>(ref.expectedType)));
+                if (seenRefKeys.insert(std::move(key)).second)
+                    directRefs.push_back(std::move(ref));
+            }
+            measure("references");
+            auto objectIndex = BuildPrebuiltObjectIndex(document);
+            measure("references_index");
+            if (!state->cancelRequested.load(std::memory_order_acquire))
+                cache.Publish();
+            measure("cache_publish");
+            if (profile)
+                INXLOG_DIAGNOSTIC("Scene document read ", path, " cache_hit=", cached.has_value(),
+                                  " reference_index_hit=", importedReferences.has_value(), " ", phases.str());
             std::lock_guard<std::mutex> lock(state->mutex);
             if (state->cancelRequested.load(std::memory_order_acquire)) {
                 state->status.store(SceneDocumentReadTicket::Status::Cancelled, std::memory_order_release);
@@ -389,7 +625,11 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
             state->document = std::move(document);
             state->identities = std::move(identities);
             state->meshAssets = std::move(meshAssets);
-            state->fileState = snapshot.state;
+            state->directResourceReferences = std::move(directRefs);
+            state->objectIndex = std::move(objectIndex);
+            state->fileState = fileState;
+            state->cacheHit = cached.has_value();
+            state->resourceReferenceIndexHit = importedReferences.has_value();
             state->status.store(SceneDocumentReadTicket::Status::Ready, std::memory_order_release);
         } catch (const std::exception &error) {
             std::lock_guard<std::mutex> lock(state->mutex);

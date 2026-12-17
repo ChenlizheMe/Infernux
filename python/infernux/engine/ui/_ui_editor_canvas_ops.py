@@ -16,22 +16,6 @@ class UIEditorCanvasOps:
         scene_manager = SceneManager.instance()
         return collect_runtime_canvases_with_go(*runtime_ui_scenes(scene_manager))
 
-    def _get_active_canvas(self):
-        """Return (go, UICanvas) for the first canvas, or (None, None)."""
-        canvases = self._get_all_canvases()
-        if not canvases:
-            return None, None
-        # SelectionService is the only selection authority. The UI Editor must
-        # never infer semantic state from another panel's rendering cache.
-        from infernux.engine.interaction import SelectionService
-
-        selected_id = SelectionService.instance().primary_scene_object_id()
-        if selected_id:
-            for go, canvas in canvases:
-                if self._is_descendant_of(selected_id, go):
-                    return go, canvas
-        return canvases[0]
-
     def _get_focused_canvas(self, all_canvases=None):
         """Return (go, UICanvas) the user is currently focused on, or (None, None)."""
         if all_canvases is None:

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "model.slang"
+#include "joint_kinematics.slang"
 #include "fixed_world_selection.slang"
 #include "prescribed_motion.slang"
 #include "linear_dispatch.slang"
@@ -27,6 +28,8 @@ static const uint PreserveDrive = 1;
 // Shares the snapshot lane used by dynamic sleep time. Negative zero is a
 // finite marker distinct from the dynamic timer's nonnegative bit patterns.
 static const uint PersistentKinematicVelocity = 0x80000000u;
+static const uint HandoffShapeEdited = 1u;
+static const uint HandoffMotionTypeChanged = 2u;
 
 struct BodyCommand
 {
@@ -68,13 +71,14 @@ struct KinematicState
 [[vk::binding(10, 0)]] StructuredBuffer<uint> status;
 [[vk::binding(11, 0)]] RWStructuredBuffer<SavedMotion> saved;
 [[vk::binding(12, 0)]] RWStructuredBuffer<PrescribedMotion> prescribed;
+[[vk::binding(13, 0)]] StructuredBuffer<uint> branches;
 [[vk::binding(14, 0)]] RWStructuredBuffer<uint4> bodyStates;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fixedSteps;
 [[vk::binding(16, 0)]] RWStructuredBuffer<Pose> staticPoses;
 [[vk::binding(17, 0)]] StructuredBuffer<uint4> previousStates;
 [[vk::binding(18, 0)]] RWStructuredBuffer<float> importedClocks;
 [[vk::binding(19, 0)]] RWStructuredBuffer<uint> importedSteps;
-[[vk::binding(20, 0)]] StructuredBuffer<uint> previousAddresses;
+[[vk::binding(20, 0)]] StructuredBuffer<uint2> previousAddresses;
 [[vk::binding(21, 0)]] StructuredBuffer<SceneRigidMotion> sceneMotion;
 [[vk::binding(22, 0)]] StructuredBuffer<float> fixedTimeSteps;
 [[vk::binding(23, 0)]] RWStructuredBuffer<SceneBodyActivity> bodyActivity;
@@ -82,7 +86,7 @@ struct KinematicState
 [[vk::binding(25, 0)]] StructuredBuffer<float> previousWrenches;
 [[vk::binding(26, 0)]] RWStructuredBuffer<Atomic<uint>> fixedSummary;
 [[vk::binding(27, 0)]] StructuredBuffer<uint> fixedWindowStarts;
-[[vk::binding(28, 0)]] RWStructuredBuffer<float> warmstartAcceleration;
+[[vk::binding(28, 0)]] RWStructuredBuffer<float> previousAcceleration;
 [[vk::binding(29, 0)]] StructuredBuffer<uint4> impulseRows;
 [[vk::binding(30, 0)]] StructuredBuffer<float> deviceImpulses;
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
@@ -133,15 +137,6 @@ bool isIndependentFreeBody(BodyModel body)
            joints[body.hierarchy.y].indices.x == JointFree;
 }
 
-bool isArticulatedBody(BodyModel body)
-{
-    if (body.hierarchy.x != 0u)
-        return true;
-    if (body.dofs.y == 0u)
-        return body.hierarchy.z != 0u;
-    return !isIndependentFreeBody(body);
-}
-
 uint2 freeAddresses(ModelDimensions size, BodyModel body, uint world)
 {
     return world * size.state.xy + joints[body.hierarchy.y].indices.yz;
@@ -160,18 +155,37 @@ void import_body_states(uint3 id : SV_DispatchThreadID)
     if (id.x >= size.state.z)
         return;
     const uint route = id.y * (size.state.z + 1u);
-    const uint world = previousAddresses[route];
-    const uint address = previousAddresses[route + 1u + id.x];
-    if (address == NoIndex)
-        return;
+    const uint2 destination = previousAddresses[route];
+    const uint world = destination.x;
+    const uint2 mapping = previousAddresses[route + 1u + id.x];
+    const uint address = mapping.x;
     if (id.x == 0)
     {
+        if (address == NoIndex)
+            return;
         const uint4 header = previousStates[address];
         importedClocks[world] = asfloat(header.x);
         importedSteps[world] = header.z;
         return;
     }
-    const BodyModel body = worldBody(bodies, id.y, id.x);
+    const BodyModel body = worldBody(bodies, world, id.x);
+    const uint activityRow = world * size.state.z + id.x;
+    const bool edited = (mapping.y & HandoffShapeEdited) != 0u;
+    const bool changedDrive = (mapping.y & HandoffMotionTypeChanged) != 0u;
+    uint accepted = destination.y;
+    if (body.dofs.y == 0u)
+    {
+        const uint header = previousAddresses[route + 1u].x;
+        if (header != NoIndex)
+            accepted = previousStates[header].z;
+        // Newly added or edited supports wake only bodies touching them on the next step.
+        if (edited)
+            bodyActivity[activityRow].marker = accepted + 1u;
+        else if (address != NoIndex)
+            bodyActivity[activityRow].marker = previousStates[address + 4].w;
+    }
+    if (address == NoIndex)
+        return;
     const Pose pose = {asfloat(previousStates[address]), asfloat(previousStates[address + 1])};
     const float3 linear = projectSceneAxes(asfloat(previousStates[address + 3].xyz), body.subtree.w);
     const float3 spin = projectSceneAxes(asfloat(previousStates[address + 4].xyz), body.subtree.w >> 3u);
@@ -182,16 +196,21 @@ void import_body_states(uint3 id : SV_DispatchThreadID)
         storeOrigin(offset.x, pose);
         store3(qvel, offset.y, linear - cross(spin, shift));
         store3(qvel, offset.y + 3, rotateVector(spin, conjugate(pose.rotation)));
-        bodyActivity[world * size.state.z + id.x] = {previousStates[address + 3].w,
-            asfloat(previousStates[address + 2].w) != 0.0 ? id.x : NoIndex, previousStates[address + 4].w, 0u};
+        if (!edited)
+        {
+            // A topology handoff carries pose and sleep status. Quiet spheres
+            // belong to the old body layout, so restart their observation interval.
+            bodyActivity[activityRow] = {0u, asfloat(previousStates[address + 2].w) != 0.0 ? id.x : NoIndex,
+                                         previousStates[address + 4].w, 0u};
+        }
     }
     else if (body.hierarchy.w != NoIndex)
     {
         const uint row = world * size.layout.y + body.hierarchy.w;
         mocap[row] = pose;
-        const uint accepted = previousStates[previousAddresses[route + 1u]].z;
         const uint motionRow = world * prescribedStride(size, bodies[0]) + body.hierarchy.w;
-        const float mode = float(previousStates[address + 3].w == PersistentKinematicVelocity);
+        const float mode = changedDrive ? float(any(linear != 0.0) || any(spin != 0.0)) :
+                                          float(previousStates[address + 3].w == PersistentKinematicVelocity);
         prescribed[motionRow] = {float4(linear, mode), float4(spin, 0.0),
                                  pose.position.xyz + shift, accepted};
     }
@@ -209,9 +228,10 @@ void import_pending_wrenches(uint3 id : SV_DispatchThreadID)
     if (id.x == 0 || id.x >= width || bodies[id.x].dofs.y == 0)
         return;
     const uint route = id.y * (width + 1u);
-    const uint row = previousAddresses[route] * width + id.x;
-    const uint address = previousAddresses[route + 1u + id.x];
-    if (address == NoIndex)
+    const uint row = previousAddresses[route].x * width + id.x;
+    const uint2 mapping = previousAddresses[route + 1u + id.x];
+    const uint address = mapping.x;
+    if (address == NoIndex || (mapping.y & HandoffMotionTypeChanged) != 0u)
         return;
     const uint source = (address / 5) * 6;
     store3(pendingWrenches, row * 6, float3(previousWrenches[source], previousWrenches[source + 1],
@@ -768,7 +788,7 @@ void clear_reset_warmstart(uint3 id : SV_DispatchThreadID)
         {
             const uint first = span.x * model.state.y + dofs.x;
             for (uint dof = 0; dof < dofs.y; ++dof)
-                warmstartAcceleration[first + dof] = 0.0;
+                previousAcceleration[first + dof] = 0.0;
             return;
         }
     }
@@ -829,154 +849,77 @@ void finish_contact_body_commands(uint3 id : SV_DispatchThreadID)
     finishCommands<true>(linearWorkIndex<64>(id));
 }
 
-void evaluateArticulatedState(ModelDimensions size, uint world, uint targetBody,
-                              out Pose outPose, out float3 outOriginVel, out float3 outSpin)
+float advancePublishedBody(ModelDimensions size, uint world, BodyModel body, inout Pose pose,
+                           inout float3 originVelocity, inout float3 spin)
 {
-    uint chain[32];
-    uint depth = 0u;
-    uint cur = targetBody;
-    while (cur != 0u && cur != NoIndex && depth < 32u)
-    {
-        chain[depth++] = cur;
-        cur = bodies[cur].hierarchy.x;
-    }
-    Pose pose = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
-    float3 velLin = float3(0.0);
-    float3 velAng = float3(0.0);
-    const uint qBase = world * size.state.x;
-    const uint vBase = world * size.state.y;
-    for (uint stepIdx = depth; stepIdx != 0u; --stepIdx)
-    {
-        const uint bIdx = chain[stepIdx - 1u];
-        const BodyModel b = worldBody(bodies, world, bIdx);
-        if (b.hierarchy.z == 1u && joints[b.hierarchy.y].indices.x == JointFree)
-        {
-            const JointModel jf = joints[b.hierarchy.y];
-            pose = loadOrigin(qBase + jf.indices.y);
-            pose.rotation = normalize(pose.rotation);
-            const uint vAddr = vBase + jf.indices.z;
-            velAng = rotateVector(load3(qvel, vAddr + 3u), pose.rotation);
-            velLin = load3(qvel, vAddr);
-            continue;
-        }
-        Pose local = {b.position, b.rotation};
-        if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
-            local = loadPrescribedPose(world, b, bodies[0], size);
-        const float3 r = rotateVector(local.position.xyz, pose.rotation);
-        pose.position.xyz += r;
-        velLin += cross(velAng, r);
-        pose.rotation = normalize(mulQuat(pose.rotation, local.rotation));
-        if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
-        {
-            const PrescribedMotion motion = prescribed[prescribedAddress(world, b, bodies[0], size)];
-            if (motion.step == fixedSteps[world])
-            {
-                velAng = motion.angular.xyz;
-                velLin = motion.linear.xyz - cross(velAng, centerOffset(b, pose));
-            }
-        }
-        for (uint localJ = 0u; localJ < b.hierarchy.z; ++localJ)
-        {
-            const JointModel j = joints[b.hierarchy.y + localJ];
-            const uint qIdx = qBase + j.indices.y;
-            const uint vIdx = vBase + j.indices.z;
-            const float3 anchorWorld = pose.position.xyz + rotateVector(j.anchor.xyz, pose.rotation);
-            const float3 axisWorld = rotateVector(j.axis.xyz, pose.rotation);
-            if (j.indices.x == JointSlide)
-            {
-                const float dq = qpos[qIdx] - j.axis.w;
-                pose.position.xyz += axisWorld * dq;
-                velLin += cross(velAng, axisWorld * dq) + axisWorld * qvel[vIdx];
-            }
-            else
-            {
-                const float3 velAnchor = velLin + cross(velAng, anchorWorld - pose.position.xyz);
-                float4 localRot;
-                float3 jointOmega;
-                if (j.indices.x == JointBall)
-                {
-                    localRot = normalize(float4(qpos[qIdx], qpos[qIdx + 1u], qpos[qIdx + 2u], qpos[qIdx + 3u]));
-                    pose.rotation = normalize(mulQuat(pose.rotation, localRot));
-                    jointOmega = rotateVector(load3(qvel, vIdx), pose.rotation);
-                }
-                else
-                {
-                    localRot = axisAngleQuat(j.axis.xyz, qpos[qIdx] - j.axis.w);
-                    pose.rotation = normalize(mulQuat(pose.rotation, localRot));
-                    jointOmega = axisWorld * qvel[vIdx];
-                }
-                velAng += jointOmega;
-                pose.position.xyz = anchorWorld - rotateVector(j.anchor.xyz, pose.rotation);
-                velLin = velAnchor + cross(velAng, pose.position.xyz - anchorWorld);
-            }
-        }
-    }
-    outPose = pose;
-    outOriginVel = velLin;
-    outSpin = velAng;
-}
-
-Pose publishedPose(ModelDimensions size, BodyModel body, uint3 id)
-{
-    const Pose root = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
-    if (id.x == 0)
-        return root;
     if (isIndependentFreeBody(body))
     {
-        Pose pose = loadOrigin(freeAddresses(size, body, id.y).x);
+        const uint2 address = freeAddresses(size, body, world);
+        pose = loadOrigin(address.x);
         pose.rotation = normalize(pose.rotation);
-        return pose;
+        originVelocity = load3(qvel, address.y);
+        spin = rotateVector(load3(qvel, address.y + 3u), pose.rotation);
+        return 0.0;
     }
 
-    Pose pose = {body.position, body.rotation};
-    if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
-        pose = loadPrescribedPose(id.y, body, bodies[0], size);
-    pose.position.xyz = root.position.xyz + rotateVector(pose.position.xyz, root.rotation);
-    pose.rotation = normalize(mulQuat(root.rotation, pose.rotation));
-    return pose;
-}
-
-void publishBodies<let HasStatus : bool>(uint3 id)
-{
-    const ModelDimensions size = model;
-    if (id.x >= size.state.z)
-        return;
-    const BodyModel body = worldBody(bodies, id.y, id.x);
-    const uint row = id.y * size.state.z + id.x;
-    Pose pose;
-    float3 speed = float3(0.0);
-    float3 spin = float3(0.0);
-    float velocityMode = 0.0;
-    const float time = clocks[id.y];
-    float3 offset;
-    if (id.x != 0 && isArticulatedBody(body))
-    {
-        float3 originVel;
-        evaluateArticulatedState(size, id.y, id.x, pose, originVel, spin);
-        offset = centerOffset(body, pose);
-        speed = originVel + cross(spin, offset);
-    }
+    const bool prescribedBody = body.dofs.z != 0u || body.hierarchy.w != NoIndex;
+    Pose local = {body.position, body.rotation};
+    if (prescribedBody)
+        local = loadPrescribedPose(world, body, bodies[0], size);
+    if (body.hierarchy.x == 0u)
+        pose = local;
     else
     {
-        pose = publishedPose(size, body, id);
-        offset = centerOffset(body, pose);
-        if (isIndependentFreeBody(body))
+        const float3 displacement = rotateVector(local.position.xyz, pose.rotation);
+        pose.position.xyz += displacement;
+        originVelocity += cross(spin, displacement);
+        pose.rotation = mulQuat(pose.rotation, local.rotation);
+    }
+
+    float velocityMode = 0.0;
+    if (prescribedBody)
+    {
+        const PrescribedMotion motion = prescribed[prescribedAddress(world, body, bodies[0], size)];
+        if (motion.step == fixedSteps[world])
         {
-            const uint address = id.y * size.state.y + body.dofs.x;
-            spin = rotateVector(load3(qvel, address + 3), pose.rotation);
-            speed = load3(qvel, address) + cross(spin, offset);
+            spin = motion.angular.xyz;
+            originVelocity = motion.linear.xyz - cross(spin, centerOffset(body, pose));
         }
-        else if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
+        velocityMode = motion.linear.w;
+    }
+    for (uint localJoint = 0u; localJoint < body.hierarchy.z; ++localJoint)
+    {
+        const JointModel joint = joints[body.hierarchy.y + localJoint];
+        const uint q = world * size.state.x + joint.indices.y;
+        const uint v = world * size.state.y + joint.indices.z;
+        const uint type = joint.indices.x;
+        const float4 coords = type == JointBall ? float4(qpos[q], load3(qpos, q + 1u))
+                                                : float4(qpos[q], 0.0, 0.0, 0.0);
+        const JointPose frame = worldJointFrame(pose, joint);
+        const float3 oldArm = rotateVector(joint.anchor.xyz, pose.rotation);
+        applyJointCoordinates(pose, joint, frame, coords);
+        if (type == JointSlide)
         {
-            const PrescribedMotion motion = prescribed[prescribedAddress(id.y, body, bodies[0], size)];
-            if (motion.step == fixedSteps[id.y])
-            {
-                speed = motion.linear.xyz;
-                spin = motion.angular.xyz;
-            }
-            velocityMode = motion.linear.w;
+            const float3 offset = frame.axis.xyz * (coords.x - joint.axis.w);
+            originVelocity += cross(spin, offset) + frame.axis.xyz * qvel[v];
+        }
+        else
+        {
+            const float3 anchorVelocity = originVelocity + cross(spin, oldArm);
+            spin += type == JointBall ? rotateVector(load3(qvel, v), pose.rotation) : frame.axis.xyz * qvel[v];
+            originVelocity = anchorVelocity - cross(spin, rotateVector(joint.anchor.xyz, pose.rotation));
         }
     }
+    pose.rotation = normalize(pose.rotation);
+    return velocityMode;
+}
+
+void writePublishedBody<let HasStatus : bool>(ModelDimensions size, uint world, uint bodyIndex, BodyModel body,
+                                              Pose pose, float3 originVelocity, float3 spin, float velocityMode)
+{
+    const uint row = world * size.state.z + bodyIndex;
+    const float3 offset = centerOffset(body, pose);
+    const float3 speed = originVelocity + cross(spin, offset);
     const uint base = 5 * row;
     bodyStates[base] = asuint(pose.position);
     bodyStates[base + 1] = asuint(pose.rotation);
@@ -986,23 +929,58 @@ void publishBodies<let HasStatus : bool>(uint3 id)
     if (HasStatus && ((dynamic && !sleeping) || velocityMode != 0.0 || any(speed != 0.0) || any(spin != 0.0)))
         fixedSummary[1].or(1u);
     bodyStates[base + 2] = asuint(float4(pose.position.xyz + offset, sleeping ? 1.0 : 0.0));
-    bodyStates[base + 3] = uint4(asuint(speed), velocityMode != 0.0 ? PersistentKinematicVelocity : 0u);
-    bodyStates[base + 4] = asuint(float4(spin, 0.0));
-    if (dynamic)
-    {
-        bodyStates[base + 3].w = activity.marker;
-        bodyStates[base + 4].w = activity.supports;
-    }
+    const uint motionState = dynamic ? (activity.marker & ~SceneSleepObservationSeed)
+                                     : (velocityMode != 0.0 ? PersistentKinematicVelocity : 0u);
+    bodyStates[base + 3] = uint4(asuint(speed), motionState);
+    bodyStates[base + 4] = uint4(asuint(spin), dynamic ? activity.supports : activity.marker);
+}
+
+void publishBodies<let HasStatus : bool>(uint3 id)
+{
+    const ModelDimensions size = model;
+    if (id.x >= size.state.z)
+        return;
+    const BodyModel body = worldBody(bodies, id.y, id.x);
+    Pose pose = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
+    float3 originVelocity = float3(0.0);
+    float3 spin = float3(0.0);
     if (id.x == 0)
     {
+        writePublishedBody<HasStatus>(size, id.y, 0u, body, pose, originVelocity, spin, 0.0);
         uint count, stride;
         clocks.GetDimensions(count, stride);
         const uint value = HasStatus ? status[id.y] : 0u;
         const uint accepted = fixedSteps[id.y];
         const uint completed = HasStatus ? accepted - fixedWindowStarts[id.y] : 0u;
-        bodyStates[5 * count * size.state.z + id.y] = uint4(asuint(time), value, accepted, completed);
+        bodyStates[5 * count * size.state.z + id.y] = uint4(asuint(clocks[id.y]), value, accepted, completed);
         if (HasStatus && value != 0)
+        {
             fixedSummary[0].or(value);
+            // A single world can report its accepted prefix in the same receipt.
+            if (count == 1u)
+                fixedSummary[2].exchange(completed);
+        }
+        return;
+    }
+    if (body.subtree.y != 1u)
+        return;
+    if (body.hierarchy.x == 0u)
+    {
+        const float mode = advancePublishedBody(size, id.y, body, pose, originVelocity, spin);
+        writePublishedBody<HasStatus>(size, id.y, id.x, body, pose, originVelocity, spin, mode);
+        return;
+    }
+
+    // Re-evaluate the cooked branch with the accepted coordinates after integration or rollback.
+    // A shared ancestor has one output owner, while each leaf carries its own parent motion.
+    const uint branch = body.subtree.z;
+    for (uint index = branches[branch]; index < branches[branch + 1u]; ++index)
+    {
+        const uint row = branches[size.layout.z + 1u + index];
+        const BodyModel link = worldBody(bodies, id.y, row);
+        const float mode = advancePublishedBody(size, id.y, link, pose, originVelocity, spin);
+        if (link.subtree.z == branch)
+            writePublishedBody<HasStatus>(size, id.y, row, link, pose, originVelocity, spin, mode);
     }
 }
 

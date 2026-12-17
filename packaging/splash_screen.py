@@ -353,26 +353,25 @@ class EngineSplashScreen(QWidget):
             p.drawText(QRectF(left, 278 + index * 18, rect.width() - left - 40, 16),
                        Qt.AlignLeft | Qt.AlignVCenter, text)
 
-        # Segmented meter.
-        meter_y, meter_h = rect.height() - 58, 8
+        meter_y, meter_h = rect.height() - 58, 18
         right = rect.width() - 32
-        pitch, segment = 7, 5
-        count = int((right - left) // pitch)
-        lit = round(value / 100 * count)
-        head = (self._angle // 3) % (count + 8)
-        off = qcolor(palette.text_muted, 40)
-        for index in range(count):
-            if index < lit:
-                color = fill
-            elif head - 5 <= index < head and value < 100 and not self._failed:
-                color = qcolor(palette.accent, 110 + 25 * (index - head + 5))
-            else:
-                color = off
-            p.fillRect(QRectF(left + index * pitch, meter_y, segment, meter_h), color)
+        track = QRectF(left, meter_y, right - left, meter_h)
+        filled = QRectF(left, meter_y, track.width() * progress, meter_h)
+        p.fillRect(track, QColor(palette.bg_deep))
+        p.fillRect(filled, accent)
+        if not filled.isEmpty() and not self._failed:
+            p.save()
+            p.setClipRect(filled)
+            p.setPen(QPen(qcolor(palette.text_primary, 31), 4))
+            phase = (time.monotonic() - self._shown_at) * 25.0 % 16.0
+            for offset in range(-32, int(filled.width()) + 16, 16):
+                x = left + offset + phase
+                p.drawLine(QPointF(x, meter_y + meter_h), QPointF(x + meter_h, meter_y))
+            p.restore()
         p.setFont(self._font(10, tracking=1.0))
         p.setPen(muted)
-        p.drawText(QRectF(left, meter_y + 14, 200, 16), Qt.AlignLeft | Qt.AlignVCenter, f"{value:03d}%")
-        p.drawText(QRectF(right - 220, meter_y + 14, 220, 16), Qt.AlignRight | Qt.AlignVCenter,
+        p.drawText(QRectF(left, meter_y + 22, 200, 16), Qt.AlignLeft | Qt.AlignVCenter, f"{value}%")
+        p.drawText(QRectF(right - 220, meter_y + 22, 220, 16), Qt.AlignRight | Qt.AlignVCenter,
                    "INFERNUX  ·  " + ("ESC TO HIDE" if not self._failed else "SEE DETAILS"))
         p.setPen(QPen(QColor(palette.border_hover), 1))
         p.setBrush(Qt.NoBrush)

@@ -5,6 +5,7 @@
 // publication, and O(1) body identity directory.
 
 #include "PhysicsWorldInternal.h"
+#include "inxphygpu/InxPhyGpuKernelCache.h"
 
 namespace infernux
 {
@@ -212,6 +213,9 @@ void PhysicsWorld::Shutdown()
         m_domains.clear();
     }
     m_runningGpuBatches.clear();
+    m_startupGpuPrograms = {};
+    if (m_gpuHost)
+        physics::inxphygpu::InxPhyGpuKernelCache::Clear(*m_gpuHost);
     m_gpuHost.reset();
     m_gpuWork = nullptr;
     m_initialized = false;
@@ -272,8 +276,10 @@ PhysicsContactPublication::Policy PhysicsWorld::CaptureContactPolicy(const Physi
 
     std::sort(bodies.begin(), bodies.end());
     bodies.erase(std::unique(bodies.begin(), bodies.end()), bodies.end());
+    policy.ReserveSurfaces(bodies.size());
     for (const auto id : bodies)
         policy.CaptureActor(domain.owner, store.GetActor(FindBodyRegistration(id)->actor));
+    policy.EnsureSorted();
     return policy;
 }
 
@@ -405,6 +411,8 @@ void PhysicsWorld::SolveCpuFixed(PhysicsDomain &domain)
             beforeSubstep->RethrowIfFailed();
         domain.lastStepCompleteNs = nowNs();
         domain.lastStepDeviceNs = domain.lastStepCompleteNs - domain.lastStepSubmitNs;
+        if ((error & JPH::EPhysicsUpdateError::ContinuousMotionDidNotConverge) != JPH::EPhysicsUpdateError::None)
+            throw std::runtime_error("CPU continuous collision detection failed to converge");
         if (error != JPH::EPhysicsUpdateError::None)
             throw std::runtime_error("CPU physics exceeded its configured native capacity");
     } catch (...) {
@@ -538,12 +546,26 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
         return index < domain.cpuPoses.size() && domain.cpuPoses[index].pose.bodyId == id ? &domain.cpuPoses[index]
                                                                                           : nullptr;
     };
+    GameObject *verifiedStaticParent = nullptr;
+    const auto canPublishFlat = [&](GameObject *object) {
+        if (!object || !object->GetChildren().empty())
+            return false;
+        GameObject *parent = object->GetParent();
+        if (!parent || parent == verifiedStaticParent)
+            return true;
+        for (GameObject *anc = parent; anc; anc = anc->GetParent()) {
+            if (store.IsValid(store.FindActor(anc)))
+                return false;
+        }
+        verifiedStaticParent = parent;
+        return true;
+    };
     for (const auto &sample : domain.cpuPoses) {
         auto *body = ResolveCpuPoseBody(domain, sample.pose.bodyId, sample.actor, sample.rigidbody);
         if (!body)
             continue;
         GameObject *object = body->GetGameObject();
-        if (object && !object->GetParent() && object->GetChildren().empty()) {
+        if (canPublishFlat(object)) {
             const auto id = sample.pose.bodyId;
             const bool interpolate = body->GetInterpolation() == static_cast<int>(RigidbodyInterpolation::Interpolate);
             ++publication.syncedBodies;
@@ -570,7 +592,7 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
             if (auto *body = FindCpuPoseBody(domain, *it)) {
                 if (!pending(*it)) {
                     GameObject *object = body->GetGameObject();
-                    if (object && !object->GetParent() && object->GetChildren().empty()) {
+                    if (canPublishFlat(object)) {
                         const bool interpolate =
                             body->GetInterpolation() == static_cast<int>(RigidbodyInterpolation::Interpolate);
                         ++publication.interpolatedBodies;
@@ -589,32 +611,18 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
             }
         }
     }
-    bool hasHierarchyTargets = false;
-    for (const auto &level : byDepth) {
-        if (!level.empty()) {
-            hasHierarchyTargets = true;
-            break;
-        }
-    }
-    if (!hasHierarchyTargets) {
-        domain.cpuPoses.clear();
-        domain.publishedCpuInterpolationAlpha = alpha;
-        return publication;
-    }
-    std::unordered_set<GameObject *> visited;
-    if (byDepth.size() > 1)
-        visited.reserve(domain.cpuPoses.size() + domain.cpuInterpolated.size());
+    std::unordered_set<uint32_t> coveredTargets;
     const auto apply = [&](auto &&self, GameObject *object, PoseTarget target, bool ancestorMoved) -> void {
-        // Roots occur once in the pose list. Descendants can also be reached
-        // through a moved ancestor before their own depth is published.
-        if (object->GetParent() && !visited.insert(object).second)
-            return;
         if (ancestorMoved) {
             const auto handle = store.FindActor(object);
             if (store.IsValid(handle)) {
                 const auto id = store.GetActor(handle).bodyId;
-                if (auto *body = FindCpuPoseBody(domain, id))
+                if (auto *body = FindCpuPoseBody(domain, id)) {
                     target = {body, id, pending(id)};
+                    // Only a scheduled descendant can be encountered again in a later depth bucket.
+                    if (target.sample || (advanceInterpolation && domain.cpuInterpolated.count(id)))
+                        coveredTargets.insert(id);
+                }
             }
         }
         bool moved = false;
@@ -654,7 +662,8 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
     };
     for (const auto &level : byDepth)
         for (const auto &target : level)
-            apply(apply, target.body->GetGameObject(), target, false);
+            if (coveredTargets.empty() || !coveredTargets.erase(target.id))
+                apply(apply, target.body->GetGameObject(), target, false);
     domain.cpuPoses.clear();
     domain.publishedCpuInterpolationAlpha = alpha;
     return publication;
@@ -1225,24 +1234,20 @@ void PhysicsWorld::EnrollHotTrackedBody(PhysicsDomain &domain, uint32_t bodyId) 
     if (!domain.UsesGpu() || !domain.owner.simulation.isPlaying)
         return;
     const auto epoch = domain.owner.simulation.simulationEpoch;
-    const auto revision = domain.bodyIdentityRevision;
-    if (domain.hotTrackedEpoch != epoch || domain.hotTrackedRevision != revision) {
-        domain.hotTrackedBodies.clear();
-        domain.hotTrackedEpoch = epoch;
-        domain.hotTrackedRevision = revision;
-    }
     auto &tracked = domain.hotTrackedBodies;
+    if (domain.hotTrackedEpoch != epoch) {
+        tracked.clear();
+        domain.hotTrackedRows.reset();
+        domain.hotTrackedEpoch = epoch;
+    }
     const auto pos = std::lower_bound(tracked.begin(), tracked.end(), bodyId);
     if (pos == tracked.end() || *pos != bodyId) {
         if (tracked.size() >= 512)
             return;
         tracked.insert(pos, bodyId);
-        domain.stickyFixedMotion =
-            std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{tracked, PhysicsStateFields::All});
-        domain.stickyFixedMotionEpoch = epoch;
-        domain.stickyFixedMotionRevision = revision;
+        domain.hotTrackedRows.reset();
     }
-    domain.stickyFixedMotionSteps = 100;
+    domain.hotTrackedSteps = 100;
 }
 
 void PhysicsWorld::EnrollHotTrackedJoint(PhysicsDomain &domain, uint64_t jointId) const
@@ -1326,8 +1331,15 @@ bool PhysicsWorld::ServiceInitialRenderPoses()
 bool PhysicsWorld::PrepareInitialGpuFixed()
 {
     auto &domain = CurrentDomain();
-    if (!domain.UsesGpu() ||
-        (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && !HasActiveParticipants()))
+    if (!domain.UsesGpu()) {
+        if (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && domain.pendingStatic.empty())
+            return true;
+        if (!EnsureStaticBoundaries(domain))
+            return false;
+        ApplyCpuControl(domain);
+        return true;
+    }
+    if (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && !HasActiveParticipants())
         return true;
     const auto substeps = EngineConfig::Get().physicsCollisionSteps;
     if (substeps <= 0)
@@ -1607,6 +1619,12 @@ void PhysicsWorld::UnregisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId
     domain.bodyActors.erase(bodyId);
     domain.bodyIds.erase(bodyId);
     ++domain.bodyIdentityRevision;
+    auto &tracked = domain.hotTrackedBodies;
+    const auto hot = std::lower_bound(tracked.begin(), tracked.end(), bodyId);
+    if (hot != tracked.end() && *hot == bodyId) {
+        tracked.erase(hot);
+        domain.hotTrackedRows.reset();
+    }
     domain.pendingStatic.erase(bodyId);
     domain.pendingStaticMoves.erase(bodyId);
     if (domain.UsesGpu()) {

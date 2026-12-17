@@ -289,6 +289,7 @@ class ModuleBatch(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                         base = getattr(namespace, base_name, None)
                         if base is not None and issubclass(value, base):
                             self.catalog_sources.add(result.path)
+            module.__infernux_pipeline_catalog__ = result.path in self.catalog_sources
             if result.path in self.catalog_sources and module.__infernux_reload_owner__ is not None:
                 def retire_catalog(source=result.path):
                     from infernux.renderstack.discovery import invalidate_discovery_cache

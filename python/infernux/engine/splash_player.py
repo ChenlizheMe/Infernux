@@ -36,6 +36,7 @@ class SplashPlayer:
         self._idx = 0
         self._start: Optional[float] = None
         self._finished = len(self._items) == 0
+        self._holding_image = False
 
         # GPU texture currently displayed
         self._tex_id: int = 0
@@ -65,8 +66,12 @@ class SplashPlayer:
     def is_finished(self) -> bool:
         return self._finished
 
+    @property
+    def allows_activation(self) -> bool:
+        return self._finished or self._holding_image
+
     def update(self, ctx, native_engine, x0: float, y0: float,
-               vp_w: float, vp_h: float):
+               vp_w: float, vp_h: float, *, game_ready: bool = True):
         """Call once per frame to advance & render the splash sequence."""
         if self._finished:
             return
@@ -102,6 +107,15 @@ class SplashPlayer:
 
         if item["type"] != "video" and not self._tex_id:
             self._poll_image_texture(native_engine)
+            self._start = now
+            elapsed = 0.0
+            alpha = 0.0 if item["fade_in"] else 1.0
+
+        last_image = item["type"] == "image" and self._idx + 1 == len(self._items)
+        if last_image and not game_ready:
+            # Keep the last image opaque through the wait for the first Game output.
+            alpha = self._alpha(elapsed, duration, item["fade_in"], 0.0) if elapsed < duration else 1.0
+            self._holding_image = elapsed >= duration
 
         # Render using the package's explicit current layout.
         if self._tex_id:
@@ -115,7 +129,7 @@ class SplashPlayer:
             )
 
         # Advance?
-        if elapsed >= duration:
+        if elapsed >= duration and not self._holding_image:
             self._unload_item(native_engine)
             self._idx += 1
             if self._idx >= len(self._items):
@@ -123,6 +137,10 @@ class SplashPlayer:
             else:
                 self._start = now
                 self._load_item(native_engine)
+
+    def release_held_image(self):
+        self._holding_image = False
+        self._finished = True
 
     def cleanup(self, native_engine):
         """Release any held resources."""

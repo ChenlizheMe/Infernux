@@ -192,6 +192,10 @@ class LineRenderer : public MeshRenderer
     {
         return true;
     }
+    [[nodiscard]] bool IsLineGeometry() const noexcept override
+    {
+        return true;
+    }
     void ComputeWorldBounds(const glm::mat4 &worldMatrix, glm::vec3 &outMin, glm::vec3 &outMax) const override;
 
     [[nodiscard]] nlohmann::json SerializeDocument() const override;

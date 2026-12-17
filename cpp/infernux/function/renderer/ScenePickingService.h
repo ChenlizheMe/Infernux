@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <function/renderer/ScenePickingTypes.h>
-#include <function/renderer/rhi/RhiBackendHost.h>
+#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/rhi/RhiHandles.h>
 #include <glm/glm.hpp>
 #include <memory>
@@ -80,3 +80,4 @@ class ScenePickingService
 };
 
 } // namespace infernux
+

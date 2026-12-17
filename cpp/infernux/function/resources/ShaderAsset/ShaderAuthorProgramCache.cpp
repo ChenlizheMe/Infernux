@@ -5,11 +5,22 @@
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetFormatRegistry.h>
+#include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <platform/filesystem/InxPath.h>
 #include <system_error>
 #include <unordered_map>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace infernux
 {
@@ -35,6 +46,112 @@ std::optional<std::string> ReadAuthorInput(const std::string &path)
             return std::nullopt;
         throw;
     }
+}
+
+std::optional<uint64_t> ReadAuthorInputRevision(const std::string &path)
+{
+    struct CachedRevision
+    {
+        uint64_t fileSize = 0;
+        uint64_t writeStamp = 0;
+        uint64_t revision = 0;
+        bool virtualFile = false;
+    };
+    static std::mutex s_mutex;
+    static std::unordered_map<std::string, CachedRevision> s_cache;
+
+    const auto fsPath = ToFsPath(path);
+    bool cacheable = false;
+    bool fastStatDone = false;
+    uint64_t fileSize = 0;
+    uint64_t writeStamp = 0;
+    std::optional<vfs::VfsOpenedFile> virtualFile;
+    try {
+        auto opened = vfs::VfsRegistry::Instance().Open(FromFsPath(fsPath.lexically_normal()));
+        if (opened && std::dynamic_pointer_cast<const vfs::InxPackVfsMount>(opened->mount)) {
+            virtualFile = std::move(opened);
+            fileSize = virtualFile->stat.rawBytes;
+            writeStamp = virtualFile->generation;
+            cacheable = true;
+            fastStatDone = true;
+        }
+    } catch (const std::invalid_argument &) {
+        // Match FileInput's handling of ordinary host paths outside the VFS namespace.
+    }
+#ifdef _WIN32
+    if (!fastStatDone) {
+        WIN32_FILE_ATTRIBUTE_DATA attrData{};
+        if (GetFileAttributesExW(fsPath.c_str(), GetFileExInfoStandard, &attrData)) {
+            if ((attrData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                return std::nullopt;
+            if ((attrData.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+                fileSize = (static_cast<uint64_t>(attrData.nFileSizeHigh) << 32) |
+                           static_cast<uint64_t>(attrData.nFileSizeLow);
+                writeStamp = (static_cast<uint64_t>(attrData.ftLastWriteTime.dwHighDateTime) << 32) |
+                             static_cast<uint64_t>(attrData.ftLastWriteTime.dwLowDateTime);
+                FILETIME nowFt{};
+                GetSystemTimeAsFileTime(&nowFt);
+                const uint64_t nowStamp =
+                    (static_cast<uint64_t>(nowFt.dwHighDateTime) << 32) | static_cast<uint64_t>(nowFt.dwLowDateTime);
+                cacheable = nowStamp > writeStamp && (nowStamp - writeStamp) > 500000ULL;
+                fastStatDone = true;
+            }
+        } else {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME)
+                return std::nullopt;
+        }
+    }
+#endif
+    if (!fastStatDone) {
+        std::error_code ec;
+        const auto status = std::filesystem::status(fsPath, ec);
+        if (ec == std::errc::no_such_file_or_directory ||
+            (std::filesystem::status_known(status) && !std::filesystem::exists(status)))
+            return std::nullopt;
+        if (!ec && std::filesystem::is_regular_file(status)) {
+            const auto sz = std::filesystem::file_size(fsPath, ec);
+            if (!ec) {
+                const auto writeTime = std::filesystem::last_write_time(fsPath, ec);
+                if (!ec) {
+                    fileSize = static_cast<uint64_t>(sz);
+                    writeStamp = static_cast<uint64_t>(writeTime.time_since_epoch().count());
+                    const auto now = std::filesystem::file_time_type::clock::now();
+                    cacheable = now > writeTime && (now - writeTime) > std::chrono::milliseconds(50);
+                }
+            }
+        }
+    }
+    if (cacheable) {
+        const std::lock_guard lock(s_mutex);
+        const auto found = s_cache.find(path);
+        if (found != s_cache.end() && found->second.fileSize == fileSize && found->second.writeStamp == writeStamp &&
+            found->second.virtualFile == virtualFile.has_value())
+            return found->second.revision;
+    }
+    // FileInput gives immutable package entries precedence over host files.
+    // Validate that same opened mount generation; an OS stat cannot observe it.
+    const auto source = [&]() -> std::optional<std::string> {
+        if (!virtualFile)
+            return ReadAuthorInput(path);
+        std::string text;
+        if (fileSize > text.max_size())
+            throw std::length_error("Shader source does not fit in a memory buffer: " + path);
+        text.resize(static_cast<size_t>(fileSize));
+        if (virtualFile->ReadRange(0, reinterpret_cast<uint8_t *>(text.data()), text.size()) != text.size())
+            throw std::runtime_error("Shader source ended before the requested range: " + path);
+        return text;
+    }();
+    if (!source)
+        return std::nullopt;
+    const uint64_t revision = binary_codec::Fnv1a64(*source);
+    if (cacheable) {
+        const std::lock_guard lock(s_mutex);
+        if (s_cache.size() >= 4096)
+            s_cache.clear();
+        s_cache[path] = {fileSize, writeStamp, revision, virtualFile.has_value()};
+    }
+    return revision;
 }
 
 const ShaderCacheInput *PathInput(const std::string &path, const std::vector<ShaderCacheInput> &inputs)
@@ -218,7 +335,12 @@ void ShaderAuthorObservations::Append(const ShaderAuthorObservations &other)
 }
 
 ShaderAuthorObservationValidator::ShaderAuthorObservationValidator(const AssetDatabase &database)
-    : m_catalog(database.CaptureShaderCatalog()), m_surfaces(ProjectSurfaces(m_catalog))
+    : ShaderAuthorObservationValidator(database.CaptureShaderCatalog())
+{
+}
+
+ShaderAuthorObservationValidator::ShaderAuthorObservationValidator(AssetDatabase::ShaderCatalog catalog)
+    : m_catalog(std::move(catalog)), m_surfaces(ProjectSurfaces(m_catalog))
 {
 }
 
@@ -227,8 +349,7 @@ bool ShaderAuthorObservationValidator::IsCurrent(const ShaderAuthorObservations 
     for (const auto &[path, revision] : observed.files) {
         const auto [found, inserted] = m_files.try_emplace(path);
         if (inserted)
-            if (const auto source = ReadAuthorInput(path))
-                found->second = binary_codec::Fnv1a64(*source);
+            found->second = ReadAuthorInputRevision(path);
         if (found->second != revision)
             return false;
     }
@@ -329,8 +450,7 @@ FindProgram(const AssetDatabase::ShaderCatalog &database, std::string_view selec
             if (!path.empty()) {
                 paths.emplace(id, path);
                 if (inserted)
-                    if (const auto source = ReadAuthorInput(path))
-                        it->second = binary_codec::Fnv1a64(*source);
+                    it->second = ReadAuthorInputRevision(path);
             }
         }
         if (it->second)

@@ -613,7 +613,15 @@ def test_play_body_reload_preserves_identity_state_and_uses_new_body(
     assert component._awake_called is True
     assert component._has_started is True
 
-    component._call_update(0.25)
+    from infernux.components._component_lifecycle import RuntimeExecutionScheduler
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    owner = manager._get_scene_manager().get_active_scene().get_all_objects()[0]
+    monkeypatch.setattr(component, "_game_object", owner)
+    scheduler.register_component(component)
+    try:
+        scheduler.execute_phase("update", 0.25)
+    finally:
+        scheduler.unregister_component(component)
     assert component.phase == ("new", 0.25)
     assert component.helper() == "new-helper"
     assert component.label == "new-property"

@@ -95,7 +95,7 @@ class AudioSource(BuiltinComponent):
             track_index: 0-based track index.
             clip: An ``AudioClip`` (Python wrapper) or C++ native clip.
         """
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is None:
             return
         # Accept both Python AudioClip wrapper and raw C++ clip
@@ -104,7 +104,7 @@ class AudioSource(BuiltinComponent):
 
     def get_track_clip(self, track_index: int) -> Optional[AudioClip]:
         """Return the shared Python AudioClip proxy on a track, or None."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             native = cpp.get_track_clip(track_index)
             return AudioClip.from_native(native) if native is not None else None
@@ -112,7 +112,7 @@ class AudioSource(BuiltinComponent):
 
     def get_track_clip_guid(self, track_index: int) -> str:
         """Get the GUID of the AudioClip on a specific track."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.get_track_clip_guid(track_index)
         return ""
@@ -124,19 +124,19 @@ class AudioSource(BuiltinComponent):
             track_index: 0-based track index.
             guid: Asset GUID of the AudioClip. Empty string clears the clip.
         """
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.set_track_clip_by_guid(track_index, guid)
 
     def set_track_volume(self, track_index: int, volume: float) -> None:
         """Set per-track volume (0.0–1.0)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.set_track_volume(track_index, volume)
 
     def get_track_volume(self, track_index: int) -> float:
         """Get per-track volume."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.get_track_volume(track_index)
         return 0.0
@@ -147,44 +147,44 @@ class AudioSource(BuiltinComponent):
 
     def play(self, track_index: int = 0) -> None:
         """Start playing a track (default: track 0)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.play(track_index)
 
     def stop(self, track_index: int = 0) -> None:
         """Stop a track (default: track 0)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.stop(track_index)
 
     def play_one_shot(self, clip, volume_scale: float = 1.0) -> None:
         """Play a transient clip using the source's pooled one-shot voices."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             native_clip = getattr(clip, "native", clip) if clip is not None else None
             cpp.play_one_shot(native_clip, volume_scale)
 
     def stop_one_shots(self) -> None:
         """Stop all pooled one-shot voices."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.stop_one_shots()
 
     def pause(self, track_index: int = 0) -> None:
         """Pause a track (default: track 0)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.pause(track_index)
 
     def un_pause(self, track_index: int = 0) -> None:
         """Resume a paused track (default: track 0)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.un_pause(track_index)
 
     def stop_all(self) -> None:
         """Stop all tracks and all pooled one-shot voices."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.stop_all()
 
@@ -194,7 +194,7 @@ class AudioSource(BuiltinComponent):
         The hardware can lag this position by its output buffering latency.
         Individual/global pause freezes the sample cursor.
         """
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         return cpp.get_track_time(track_index) if cpp is not None else 0.0
 
     def set_track_time(self, track_index: int, seconds: float) -> None:
@@ -204,39 +204,39 @@ class AudioSource(BuiltinComponent):
         Position is runtime state and is not saved into Scene or Prefab assets.
         A loaded clip and a finite time in [0, clip duration] are required.
         """
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             cpp.set_track_time(track_index, seconds)
 
     def is_track_playing(self, track_index: int) -> bool:
         """Whether a specific track is currently playing."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.is_track_playing(track_index)
         return False
 
     def is_track_paused(self, track_index: int) -> bool:
         """Whether a specific track is paused."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.is_track_paused(track_index)
         return False
 
     def is_track_virtual(self, track_index: int = 0) -> bool:
         """True when playback advances without occupying a physical mixing voice."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         return cpp.is_track_virtual(track_index) if cpp is not None else False
 
     @property
     def rejected_one_shot_count(self) -> int:
         """Quieter incoming one-shots rejected by this source's full pool."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         return cpp.rejected_one_shot_count if cpp is not None else 0
 
     @property
     def is_playing(self) -> bool:
         """Whether track 0 is currently playing."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.is_track_playing(0)
         return False
@@ -244,7 +244,7 @@ class AudioSource(BuiltinComponent):
     @property
     def is_paused(self) -> bool:
         """Whether track 0 is paused."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.is_track_paused(0)
         return False
@@ -256,7 +256,7 @@ class AudioSource(BuiltinComponent):
     @property
     def game_object_id(self) -> int:
         """Owning GameObject ID (for Wwise gameObjectId mapping)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.game_object_id
         return 0
@@ -267,14 +267,14 @@ class AudioSource(BuiltinComponent):
 
     def serialize(self) -> str:
         """Serialize AudioSource to JSON string (delegates to C++)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.serialize()
         return "{}"
 
     def deserialize(self, json_str: str) -> bool:
         """Deserialize AudioSource from JSON string (delegates to C++)."""
-        cpp = self._cpp_component
+        cpp = self._get_bound_native_component()
         if cpp is not None:
             return cpp.deserialize(json_str)
         return False

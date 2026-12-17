@@ -46,22 +46,29 @@ bool inx_evaluate_ray_lit_hit(RaySurfaceHit attributes, uint surface_id, float l
     return inx_evaluate_ray_lit_hit(attributes, surface_id, inx_ray_material_header(surface_id), lod, surface);
 }
 
-[noinline] bool inx_accept_alpha_clipped_hit(RayPage page, TraceRay ray, RayHit candidate, uint4 header, float lod)
+[noinline]
+bool inx_accept_alpha_clipped_hit(RayPage page, TraceRay ray, RayHit candidate, uint4 header, float lod)
 {
-    InxSurfaceData surface;
-    return inx_evaluate_ray_lit_hit(ray_surface_at_hit_fast(page, ray, candidate), candidate.surface_id, header, lod, surface);
+    float threshold = asfloat(header.w);
+    float alpha = inx_ray_author_alpha(page, ray, candidate, header, lod);
+    return !(threshold > 0.0 && alpha < threshold);
 }
 
 struct InxRayLitHitPolicy : RayHitPolicy
 {
     float lod;
 
+    RayInstanceFilter filter_instance(uint surface_id, uint instance_index)
+    {
+        uint4 header = inx_ray_material_header(surface_id);
+        return {header.x != inx_ray_material_excluded,
+                inx_ray_has_surface(header.x) && asfloat(header.w) > 0.0};
+    }
+
     bool accepts(RayPage page, TraceRay ray, RayHit candidate)
     {
         uint4 header = inx_ray_material_header(candidate.surface_id);
-        if (!inx_ray_has_surface(header.x))
-            return header.x != inx_ray_material_excluded;
-        if (!(asfloat(header.w) > 0.0))
+        if (!inx_ray_has_surface(header.x) || !(asfloat(header.w) > 0.0))
             return true;
         return inx_accept_alpha_clipped_hit(page, ray, candidate, header, lod);
     }
@@ -100,7 +107,7 @@ public InxRaySurfaceHit inx_world_ray_closest(float3 origin_ws, float3 direction
         }
         result.found = true;
         result.distance = hit.distance;
-        RaySurfaceHit attributes = ray_surface_at_hit(page, ray, hit);
+        RaySurfaceHit attributes = ray_surface_at_hit_fast(page, ray, hit);
         result.position_ws = attributes.position_ws;
         result.surface_id = hit.surface_id;
         inx_evaluate_ray_lit_hit(attributes, hit.surface_id, header, lod, result.surface);
@@ -180,10 +187,16 @@ struct InxRayShadowHitPolicy : RayHitPolicy
     InxBuffer_uint4 records;
     InxRayLitHitPolicy material;
 
+    RayInstanceFilter filter_instance(uint surface_id, uint instance_index)
+    {
+        if (inx_buffer_load(records, surface_id * 3u).w == 0u)
+            return {false, false};
+        return material.filter_instance(surface_id, instance_index);
+    }
+
     bool accepts(RayPage page, TraceRay ray, RayHit candidate)
     {
-        return inx_buffer_load(records, candidate.surface_id * 3u).w != 0u &&
-               material.accepts(page, ray, candidate);
+        return material.accepts(page, ray, candidate);
     }
 };
 
@@ -203,7 +216,7 @@ TraceRay inx_ray_light_visibility(float3 origin, InxTransportLight light)
     return inx_ray_open_segment(origin, to_light);
 }
 
-[noinline] float3 inx_ray_direct_radiance<let UseDirectionalAtlas : bool>(
+float3 inx_ray_direct_radiance<let UseDirectionalAtlas : bool>(
     RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
     uint4 metadata, InxBuffer_uint4 records, float3 outgoing, uint seed)
 {
@@ -215,9 +228,10 @@ TraceRay inx_ray_light_visibility(float3 origin, InxTransportLight light)
     InxPbrLightResponse response = inx_secondary_light_response(surface, surface.normal_ws, outgoing);
     uint strata = min(count, inx_transport_light_stratum_limit);
     float3 radiance = float3(0.0);
-    float3 total = float3(0.0);
-    float3 orientation = float3(0.0);
-    uint3 selected = uint3(ray_invalid_index);
+    float total_weight = 0.0;
+    uint selected = ray_invalid_index;
+    float3 selected_shadowed = float3(0.0);
+    float selected_weight = 0.0;
     for (uint i = 0u; i < strata; ++i)
     {
         // Each stratum estimates its own sum. Only the shadow-dependent part needs a visibility query.
@@ -235,42 +249,44 @@ TraceRay inx_ray_light_visibility(float3 origin, InxTransportLight light)
         float strength = metadata.z != 0u ? light.shadow_strength : 0.0;
         radiance += (1.0 - strength) * contribution;
         float3 shadowed = strength * contribution;
-        float3 weight = abs(shadowed);
-        total += weight;
-        // A shared random number correlates RGB without changing each channel's selection PDF.
+        float3 abs_shadowed = abs(shadowed);
+        float weight = dot(abs_shadowed, float3(0.2126, 0.7152, 0.0722));
+        if (weight <= 0.0)
+            weight = max(abs_shadowed.x, max(abs_shadowed.y, abs_shadowed.z));
+        if (weight <= 0.0)
+            continue;
+        total_weight += weight;
+        // One scalar luminance-weighted reservoir traces at most one shadow ray while keeping all RGB channels unbiased.
         float replace_u = float(inx_ray_sample_hash(stream ^ 0xc2b2ae35u) >> 8u) * (1.0 / 16777216.0);
-        uint key = (index << 2u) | corner;
-        bool3 replace = weight > replace_u * total;
-        selected = select(replace, uint3(key), selected);
-        orientation = select(replace, float3(sign(shadowed)), orientation);
+        if (weight > replace_u * total_weight)
+        {
+            selected = (index << 2u) | corner;
+            selected_shadowed = shadowed;
+            selected_weight = weight;
+        }
     }
-    if (all(selected == uint3(ray_invalid_index)))
+    if (selected == ray_invalid_index || selected_weight <= 0.0)
         return radiance;
     float3 origin = inx_ray_origin(attributes.position_ws, geometric, attributes.position_error_ws);
     InxRayLitHitPolicy material = {0.0};
     InxRayShadowHitPolicy caster = {records, material};
-    // Channels that selected the same light endpoint share one visibility query.
-    do
-    {
-        uint key = selected.x != ray_invalid_index ? selected.x :
-                   selected.y != ray_invalid_index ? selected.y : selected.z;
-        uint index = key >> 2u;
-        InxTransportLight light = inx_transport_light(index, attributes.position_ws, key & 3u);
-        float2 atlas = float2(0.0);
-        if (UseDirectionalAtlas && light.directional) {
+    uint index = selected >> 2u;
+    InxTransportLight light = inx_transport_light(index, attributes.position_ws, selected & 3u);
+    float2 atlas = float2(0.0);
+    if (UseDirectionalAtlas && light.directional) {
+        float4 view_clip = mul(inx_view.view_projection, float4(attributes.position_ws, 1.0));
+        if (view_clip.w > 0.0 && all(abs(view_clip.xy) <= view_clip.ww)) {
             float depth = mul(inx_view.view, float4(attributes.position_ws, 1.0)).z;
             atlas = inx_secondary_directional_shadow(index, attributes.position_ws, geometric, depth);
         }
-        float visibility = atlas.x;
-        if (atlas.y < 1.0) {
-            TraceRay shadow_ray = inx_ray_light_visibility(origin, light);
-            bool visible = shadow_ray.maximum <= 0.0 || trace_visibility(page, shadow_ray, light.layer_mask, caster);
-            visibility = lerp(visible ? 1.0 : 0.0, atlas.x, atlas.y);
-        }
-        bool3 match = selected == uint3(key);
-        radiance = select(match, radiance + visibility * total * orientation, radiance);
-        selected = select(match, uint3(ray_invalid_index), selected);
-    } while (any(selected != uint3(ray_invalid_index)));
+    }
+    float visibility = atlas.x;
+    if (atlas.y < 1.0) {
+        TraceRay shadow_ray = inx_ray_light_visibility(origin, light);
+        bool visible = shadow_ray.maximum <= 0.0 || trace_visibility(page, shadow_ray, light.layer_mask, caster);
+        visibility = lerp(visible ? 1.0 : 0.0, atlas.x, atlas.y);
+    }
+    radiance += selected_shadowed * (visibility * (total_weight / selected_weight));
     return radiance;
 }
 
@@ -292,7 +308,7 @@ InxRayEmitterSample inx_ray_emitter_sample(RayPage page, float3 position, float3
         return sample;
     sample.endpoint = uint2(selection.hit.instance_index, selection.hit.triangle_index);
     TraceRay ray = {position, 0.0, float3(0.0), maximum};
-    sample.attributes = ray_surface_at_hit(page, ray, selection.hit);
+    sample.attributes = ray_surface_at_hit_fast(page, ray, selection.hit);
     float3 delta = sample.attributes.position_ws - position;
     float distance = length(delta);
     if (!(distance > 0.0 && distance <= maximum))
@@ -315,6 +331,14 @@ struct InxRayEndpointHitPolicy : RayHitPolicy
 {
     uint2 endpoint;
 
+    RayInstanceFilter filter_instance(uint surface_id, uint instance_index)
+    {
+        InxRayLitHitPolicy material = {0.0};
+        RayInstanceFilter filter = material.filter_instance(surface_id, instance_index);
+        filter.test_triangles = filter.test_triangles || instance_index == endpoint.x;
+        return filter;
+    }
+
     bool accepts(RayPage page, TraceRay ray, RayHit candidate)
     {
         // Rounding can put the sampled triangle just inside the open segment.
@@ -335,7 +359,8 @@ bool inx_ray_emitter_visible(RayPage page, float3 origin, InxRayEmitterSample sa
     return trace_visibility(page, inx_ray_open_segment(origin, segment), 0xffffffffu, material);
 }
 
-[noinline] float3 inx_ray_emissive_direct(RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
+float3 inx_ray_emissive_direct_impl<let UseRussianRoulette : bool>(
+    RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
     float3 outgoing, float3 geometric, uint seed, float maximum)
 {
     let sample = inx_ray_emitter_sample(page, attributes.position_ws, inx_ray_uniform3(seed ^ 0x39aa145du), maximum);
@@ -343,10 +368,33 @@ bool inx_ray_emitter_visible(RayPage page, float3 origin, InxRayEmitterSample sa
         return float3(0.0);
     float3 normal = normalize(surface.normal_ws);
     float3 response = inx_secondary_projected_bsdf(surface, normal, outgoing, sample.direction);
+    if (all(sample.emission * response <= 0.0))
+        return float3(0.0);
+    float3 unshadowed = sample.emission * response * (1.0 / sample.pdf);
+    if (UseRussianRoulette)
+    {
+        float peak = max(unshadowed.r, max(unshadowed.g, unshadowed.b));
+        if (!(peak > 0.0))
+            return float3(0.0);
+        float survival = min(1.0, peak * 20.0);
+        if (survival < 1.0)
+        {
+            float rr_u = float(inx_ray_sample_hash(seed ^ 0x517cc1b7u) >> 8u) * (1.0 / 16777216.0);
+            if (rr_u >= survival)
+                return float3(0.0);
+            unshadowed *= 1.0 / survival;
+        }
+    }
     if (!inx_ray_emitter_visible(page, inx_ray_origin(attributes.position_ws, geometric,
                                                      attributes.position_error_ws), sample))
         return float3(0.0);
-    return sample.emission * response * (1.0 / sample.pdf);
+    return unshadowed;
+}
+
+float3 inx_ray_emissive_direct(RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
+    float3 outgoing, float3 geometric, uint seed, float maximum)
+{
+    return inx_ray_emissive_direct_impl<false>(page, attributes, surface, outgoing, geometric, seed, maximum);
 }
 
 InxRaySignal inx_ray_signal_output(float3 signal, uint2 witness)
@@ -514,7 +562,7 @@ InxDiffuseIncident inx_shade_diffuse_candidate(RayPage page, TraceRay ray, RayHi
     float3 radiance = inx_ray_direct_radiance<true>(page, attributes, surface,
         inx_buffer_load(records, hit.surface_id * 3u), records, -ray.direction, seed);
     if (emitters)
-        radiance += inx_ray_emissive_direct(page, attributes, surface, -ray.direction, geometric, seed, ray.maximum);
+        radiance += inx_ray_emissive_direct_impl<true>(page, attributes, surface, -ray.direction, geometric, seed, ray.maximum);
     return {radiance, surface.emission, emitter_pdf, witness, true};
 }
 
@@ -603,11 +651,11 @@ InxRaySignal inx_weight_diffuse_incident(InxDiffuseIncident hit, uint axis, floa
     return {float4(color, 1.0), uint2(axis, hit.witness.y)};
 }
 
-InxDiffuseStrategies inx_diffuse_strategies(float3 shading_normal, float4 guide, bool emitters)
+InxDiffuseStrategies inx_diffuse_strategies(float3 shading_normal, float4 guide, float emitter_share)
 {
     InxDiffuseStrategies strategies;
     strategies.normal = shading_normal;
-    strategies.emitter = emitters ? 0.25 : 0.0;
+    strategies.emitter = emitter_share;
     float lobe_exponent = length(guide.xyz);
     float lobe_share = lobe_exponent > 0.0 ? saturate(guide.w) : 0.0;
     strategies.lobe = (1.0 - strategies.emitter) * lobe_share;
@@ -618,8 +666,11 @@ InxDiffuseStrategies inx_diffuse_strategies(float3 shading_normal, float4 guide,
 }
 
 // The sign bit marks a world ray and its first-hit distance after traversal.
+// Bit 30 on an untraversed candidate marks an emitter visibility segment deferred
+// into the world trace pass so Ray Diffuse Candidates carries zero BVH codegen.
 // Completed radiance has a nonnegative count.
 public static const uint inx_diffuse_world_hit = 0x80000000u;
+static const uint inx_diffuse_emitter_hit = 0x40000000u;
 
 public struct InxDiffuseCandidate
 {
@@ -655,7 +706,8 @@ public InxDiffuseCandidate inx_ray_diffuse_sample(float3 position, float3 geomet
     // a power-cosine lobe toward the dominant light of last frame's estimate here,
     // and emitter sampling. Emission is the only part the emitter strategy covers.
     bool emitters = ray_has_emissive();
-    let strategies = inx_diffuse_strategies(shading_normal, guide, emitters);
+    float emitter_share = emitters ? ray_emitter_mis_share(origin) : 0.0;
+    let strategies = inx_diffuse_strategies(shading_normal, guide, emitter_share);
     // A failed candidate is a zero sample; the shading normal keeps it in every gather.
     InxRaySignal blocked = inx_ray_signal_output(float3(0.0), uint2(inx_pack_ray_axis(shading_normal), 0u));
 
@@ -663,14 +715,16 @@ public InxDiffuseCandidate inx_ray_diffuse_sample(float3 position, float3 geomet
     float choice = float(branch >> 8u) * (1.0 / 16777216.0);
     if (choice < strategies.emitter)
     {
-        let emitter = inx_ray_emitter_sample(page, origin, inx_ray_uniform3(inx_ray_sample_hash(branch)), 100000.0);
+        uint emitter_seed = inx_ray_sample_hash(branch);
+        let emitter = inx_ray_emitter_sample(page, origin, inx_ray_uniform3(emitter_seed), 100000.0);
         if (!emitter.active || dot(emitter.direction, geometric_normal) <= 0.0
-            || dot(emitter.direction, shading_normal) <= 0.0 || !inx_ray_emitter_visible(page, origin, emitter))
+            || dot(emitter.direction, shading_normal) <= 0.0)
             return inx_finished_diffuse_candidate(blocked);
         float weight = 1.0 / (strategies.directional_pdf(emitter.direction) + strategies.emitter * emitter.pdf);
-        float distance = length(emitter.attributes.position_ws - origin);
-        return inx_finished_diffuse_candidate(inx_ray_signal_output(max(emitter.emission, 0.0) * weight,
-                                              uint2(inx_pack_ray_axis(emitter.direction), asuint(distance))));
+        float3 weighted_emission = max(emitter.emission, 0.0) * weight;
+        return {uint4(asuint(origin), inx_diffuse_world_hit | inx_diffuse_emitter_hit |
+                                      (inx_pack_ray_axis(shading_normal) & 0x3fffffffu)),
+                uint4(asuint(weighted_emission), emitter_seed)};
     }
 
     float3 direction = choice < strategies.emitter + strategies.lobe
@@ -689,16 +743,34 @@ public InxDiffuseCandidate inx_trace_diffuse_world(uint4 candidate, uint4 payloa
     if ((candidate.w & inx_diffuse_world_hit) == 0u)
         return {candidate, payload};
 
+    RayPage page = ray_page();
+    if ((candidate.w & inx_diffuse_emitter_hit) != 0u)
+    {
+        float3 origin = asfloat(candidate.xyz);
+        uint blocked_axis = candidate.w & 0x3fffffffu;
+        let selection = ray_sample_emissive(page, inx_ray_uniform3(payload.w));
+        float3 segment = ray_triangle_position_ws_at_hit(page, selection.hit) - origin;
+        InxRayEndpointHitPolicy endpoint_policy = {uint2(selection.hit.instance_index, selection.hit.triangle_index)};
+        if (all(segment == float3(0.0)) ||
+            !trace_visibility(page, inx_ray_open_segment(origin, segment), 0xffffffffu, endpoint_policy))
+            return inx_finished_diffuse_candidate(inx_ray_signal_output(float3(0.0), uint2(blocked_axis, 0u)));
+        float distance = length(segment);
+        float3 emitter_dir = distance > 0.0 ? (segment / distance) : float3(0.0, 0.0, 1.0);
+        return inx_finished_diffuse_candidate(inx_ray_signal_output(asfloat(payload.xyz),
+                                              uint2(inx_pack_ray_axis(emitter_dir), asuint(distance))));
+    }
+
     float3 direction = asfloat(candidate.xyz);
     TraceRay ray = {asfloat(payload.xyz), 0.0, direction, 100000.0};
-    RayHit hit = inx_trace_lit_closest(ray_page(), ray, 0xffffffffu, 0.0);
+    RayHit hit = inx_trace_lit_closest(page, ray, 0xffffffffu, 0.0);
     if (hit.triangle_index == ray_invalid_index)
     {
         let sky = inx_diffuse_incident_light(inx_environment_radiance(direction, 6u), uint2(0u));
         bool emitters = ray_has_emissive();
+        float emitter_share = emitters ? ray_emitter_mis_share(ray.origin) : 0.0;
         return inx_finished_diffuse_candidate(inx_weight_diffuse_incident(sky, inx_pack_ray_axis(direction),
                                                                           asfloat(payload.w), emitters,
-                                                                          emitters ? 0.25 : 0.0));
+                                                                          emitter_share));
     }
     return {uint4(candidate.xyz, asuint(hit.distance) | inx_diffuse_world_hit),
             uint4(asuint(hit.barycentrics), hit.instance_index, hit.triangle_index)};
@@ -720,6 +792,7 @@ public InxRaySignal inx_ray_diffuse_sample(uint2 cell, bool temporal, uint4 cand
     uint frame = temporal ? inx_view_sample_index() : 0u;
     uint index = inx_diffuse_hilbert(cell) + 288u * (frame & 63u);
     let incident = inx_shade_diffuse_candidate(page, ray, hit, records, inx_ray_sample_hash(index), emitters);
+    float emitter_share = emitters ? ray_emitter_mis_share(origin) : 0.0;
     return inx_weight_diffuse_incident(incident, inx_pack_ray_axis(direction), asfloat(proposal.w),
-                                      emitters, emitters ? 0.25 : 0.0);
+                                      emitters, emitter_share);
 }

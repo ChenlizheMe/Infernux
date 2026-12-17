@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../rhi/RhiBackendHost.h"
+#include "../host/RendererBackendHost.h"
 #include "ParticleGpuBounds.h"
 #include "ParticleGpuCollisionScene.h"
 #include "ParticleGpuCuller.h"
@@ -127,3 +127,4 @@ class ParticleGpuSystemManager
 
 } // namespace particle
 } // namespace infernux
+

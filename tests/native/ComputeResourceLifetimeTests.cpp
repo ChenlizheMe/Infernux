@@ -1,4 +1,5 @@
 #include <function/renderer/rhi/RhiComputeKernel.h>
+#include <function/scene/physics/inxphygpu/InxPhyGpuKernelCache.h>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -75,8 +76,10 @@ class TestDevice final : public Device
     }
     BufferHandle CreateBuffer(const BufferDesc &) override
     {
+        ++bufferCreations;
         return Allocate<BufferHandle>();
     }
+    uint32_t bufferCreations = 0;
     ShaderModuleHandle CreateShaderModule(const ShaderModuleDesc &) override
     {
         return Allocate<ShaderModuleHandle>();
@@ -97,6 +100,16 @@ class TestDevice final : public Device
     ComputePipelineHandle CreateComputePipeline(const ComputePipelineDesc &) override
     {
         return Allocate<ComputePipelineHandle>();
+    }
+    bool pipelinesReady = true;
+    uint32_t scheduledPipelines = 0;
+    ComputePipelinePreparation PrepareComputePipeline(const ComputePipelineDesc &) override
+    {
+        ++scheduledPipelines;
+        ComputePipelinePreparation preparation;
+        preparation.ready = [this] { return pipelinesReady; };
+        preparation.publish = [this] { return Allocate<ComputePipelineHandle>(); };
+        return preparation;
     }
     bool WriteBuffer(BufferHandle, uint64_t, const void *, uint64_t) override
     {
@@ -500,6 +513,52 @@ int main()
     if (!VerifyDispatchLimits())
         return 1;
     VerifyIndirectLifetime();
+    {
+        using infernux::physics::inxphygpu::InxPhyGpuKernelCache;
+        TestDevice device;
+        TestQueue firstQueue, secondQueue;
+        ComputeHost first(device, firstQueue), second(device, secondQueue), alias(device, firstQueue);
+        infernux::ShaderEntryPointCode entry;
+        entry.name = "main";
+        entry.code.resize(20);
+        auto a = InxPhyGpuKernelCache::Acquire(first, infernux::ShaderCodeTarget::SpirV, entry, {});
+        auto b = InxPhyGpuKernelCache::Acquire(second, infernux::ShaderCodeTarget::SpirV, entry, {});
+        assert(a == InxPhyGpuKernelCache::Acquire(alias, infernux::ShaderCodeTarget::SpirV, entry, {}));
+        std::weak_ptr<ComputeKernel> firstLifetime = a, secondLifetime = b;
+        a.reset();
+        b.reset();
+        InxPhyGpuKernelCache::Clear(alias);
+        assert(firstLifetime.expired() && !secondLifetime.expired());
+        InxPhyGpuKernelCache::Clear(second);
+        assert(secondLifetime.expired() && device.live.empty());
+    }
+    {
+        TestDevice device;
+        TestQueue queue;
+        ComputeHost host(device, queue);
+        const uint32_t spirv[] = {0x07230203u, 0, 0, 0, 0};
+        const ShaderModuleDesc code{ShaderSourceLanguage::SpirV, spirv, sizeof(spirv)};
+        auto kernel = std::make_shared<ComputeKernel>(host, code, "main",
+            std::vector<ComputeBufferBinding>{{2}, {7}}, 0, ComputeKernel::PipelineCreation::FirstDispatch);
+        auto reversed = std::make_shared<ComputeKernel>(kernel, std::vector<ComputeBufferBinding>{{7}, {2}});
+        assert((reversed->GetBufferBindings() == std::vector<uint32_t>{7, 2}));
+        auto batch = PreparedComputeBatch::CreatePipelinePreparation(host, {kernel, reversed});
+        assert(!batch->IsPipelinePreparationBlocked()); // Scheduling is still useful owner work.
+        device.pipelinesReady = false;
+        assert(!batch->PreparePipelines());
+        assert(device.scheduledPipelines == 1 && queue.submissions == 0);
+        for (int poll = 0; poll < 100; ++poll)
+            assert(batch->IsPipelinePreparationBlocked());
+        assert(device.scheduledPipelines == 1); // Observing readiness never submits or republishes work.
+        device.pipelinesReady = true;
+        assert(!batch->IsPipelinePreparationBlocked()); // Completion wakes an owner publication visit.
+        assert(batch->PreparePipelines());
+        assert(!batch->RequiresPreparation() && !batch->IsPipelinePreparationBlocked());
+        assert(queue.submissions == 0);
+        assert(!batch->HasWork() && batch->GetRetainedPayloadBytes() == 0);
+        assert(device.bufferCreations == 0);
+        assert(batch->Cancel());
+    }
     TestDevice device;
     TestQueue originalQueue, replacementQueue;
     std::optional<ComputeHost> wrapper;

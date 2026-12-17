@@ -395,6 +395,51 @@ JobHandle JobSystem::Schedule(TaskGroup &group, JobFn job, JobPriority priority)
     }
 }
 
+void JobSystem::ScheduleDetached(TaskGroup &group, JobFn job)
+{
+    if (!job) {
+        throw std::invalid_argument("JobSystem::ScheduleDetached requires a callable");
+    }
+    const JobPriority priority = group.GetPriority();
+    const JobDomain domain = group.m_domain;
+    std::shared_ptr<JobHandle::State> groupState;
+    {
+        std::lock_guard<std::mutex> groupLock(group.m_mutex);
+        if (!group.m_state || group.m_state->closed.load(std::memory_order_acquire)) {
+            throw std::logic_error("JobSystem::ScheduleDetached cannot add work to a closed TaskGroup");
+        }
+        group.m_state->remaining.fetch_add(1, std::memory_order_acq_rel);
+        groupState = group.m_state;
+    }
+
+    const size_t shardCount = m_shards.size();
+    const size_t shardIndex =
+        (s_workerSystem == this && s_workerIndex >= 0 && static_cast<size_t>(s_workerIndex) < shardCount)
+            ? static_cast<size_t>(s_workerIndex)
+            : (m_nextSubmitShard.fetch_add(1, std::memory_order_relaxed) % shardCount);
+    auto &shard = *m_shards[shardIndex];
+    auto *taskProfiler = ProfilerForDomain(domain);
+    Task task{std::move(job), nullptr, groupState, taskProfiler, domain, priority, 0, JobAffinity::AnyThread};
+
+    {
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        if (!m_accepting.load(std::memory_order_acquire)) {
+            CompleteState(groupState);
+            throw std::runtime_error("JobSystem is shutting down");
+        }
+        task.sequence = m_scheduleClock.fetch_add(1, std::memory_order_relaxed);
+        shard.queues[PriorityIndex(task.priority)].push_back(std::move(task));
+        shard.count.fetch_add(1, std::memory_order_release);
+        m_totalQueued.fetch_add(1, std::memory_order_release);
+        m_globalProfiler.submitted.fetch_add(1, std::memory_order_relaxed);
+        m_globalProfiler.queued.fetch_add(1, std::memory_order_relaxed);
+        taskProfiler->submitted.fetch_add(1, std::memory_order_relaxed);
+        taskProfiler->queued.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    NotifyWake(1);
+}
+
 JobHandle JobSystem::ScheduleInternal(JobFn job, JobDomain domain, JobPriority priority,
                                       std::shared_ptr<JobHandle::State> groupState, JobAffinity affinity)
 {
@@ -448,6 +493,85 @@ JobHandle JobSystem::ScheduleBatch(TaskGroup &group, uint32_t count, std::functi
                                    JobPriority priority)
 {
     return ScheduleBatchInternal(count, std::move(factory), group.GetDomain(), priority, group.m_state, &group.m_mutex);
+}
+
+void JobSystem::ScheduleBatchDetached(TaskGroup &group, uint32_t count, std::function<JobFn(uint32_t index)> factory)
+{
+    if (count == 0) {
+        return;
+    }
+    if (!factory) {
+        throw std::invalid_argument("JobSystem::ScheduleBatchDetached requires a factory");
+    }
+
+    std::vector<JobFn> jobs;
+    jobs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto job = factory(i);
+        if (!job) {
+            throw std::invalid_argument("JobSystem::ScheduleBatchDetached factory returned an empty job");
+        }
+        jobs.push_back(std::move(job));
+    }
+
+    const JobDomain domain = group.GetDomain();
+    const JobPriority priority = group.GetPriority();
+    std::shared_ptr<JobHandle::State> groupState;
+    {
+        std::lock_guard<std::mutex> groupLock(group.m_mutex);
+        if (!group.m_state || group.m_state->closed.load(std::memory_order_acquire)) {
+            throw std::logic_error("JobSystem::ScheduleBatchDetached cannot add work to a closed TaskGroup");
+        }
+        if (!m_accepting.load(std::memory_order_acquire)) {
+            throw std::runtime_error("JobSystem is shutting down");
+        }
+        group.m_state->remaining.fetch_add(count, std::memory_order_acq_rel);
+        groupState = group.m_state;
+    }
+
+    const size_t shardCount = m_shards.size();
+    const uint32_t baseShard = m_nextSubmitShard.fetch_add(count, std::memory_order_relaxed);
+    auto *profiler = ProfilerForDomain(domain);
+    const size_t pIdx = PriorityIndex(priority);
+    const uint64_t baseSeq = m_scheduleClock.fetch_add(count, std::memory_order_relaxed);
+
+    m_globalProfiler.submitted.fetch_add(count, std::memory_order_relaxed);
+    m_globalProfiler.queued.fetch_add(count, std::memory_order_relaxed);
+    profiler->submitted.fetch_add(count, std::memory_order_relaxed);
+    profiler->queued.fetch_add(count, std::memory_order_relaxed);
+
+    const size_t touchedShards = std::min<size_t>(shardCount, count);
+    for (size_t s = 0; s < touchedShards; ++s) {
+        const size_t shardIdx = (baseShard + s) % shardCount;
+        auto &shard = *m_shards[shardIdx];
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        if (!m_accepting.load(std::memory_order_acquire)) {
+            uint32_t remainingItems = 0;
+            for (size_t rem = s; rem < touchedShards; ++rem) {
+                for (uint32_t idx = static_cast<uint32_t>(rem); idx < count; idx += static_cast<uint32_t>(shardCount)) {
+                    ++remainingItems;
+                }
+            }
+            m_globalProfiler.submitted.fetch_sub(remainingItems, std::memory_order_relaxed);
+            m_globalProfiler.queued.fetch_sub(remainingItems, std::memory_order_relaxed);
+            profiler->submitted.fetch_sub(remainingItems, std::memory_order_relaxed);
+            profiler->queued.fetch_sub(remainingItems, std::memory_order_relaxed);
+            for (uint32_t r = 0; r < remainingItems; ++r) {
+                CompleteState(groupState);
+            }
+            throw std::runtime_error("JobSystem is shutting down");
+        }
+        auto &queue = shard.queues[pIdx];
+        size_t addedToShard = 0;
+        for (uint32_t idx = static_cast<uint32_t>(s); idx < count; idx += static_cast<uint32_t>(shardCount)) {
+            queue.push_back(Task{std::move(jobs[idx]), nullptr, groupState, profiler, domain, priority, baseSeq + idx});
+            ++addedToShard;
+        }
+        shard.count.fetch_add(addedToShard, std::memory_order_release);
+        m_totalQueued.fetch_add(addedToShard, std::memory_order_release);
+    }
+
+    NotifyWake(count);
 }
 
 JobHandle JobSystem::ScheduleBatchInternal(uint32_t count, std::function<JobFn(uint32_t index)> factory,
@@ -815,9 +939,10 @@ void JobSystem::ReleasePermit(JobDomain domain, uint32_t count) noexcept
 }
 
 bool JobSystem::TryPopFromShard(WorkerShard &shard, bool worker, const std::function<bool(const Task &)> &allowed,
-                                bool &hasDomainBlocked, ProfilerState *&blockedProfiler, Task &outTask)
+                                const JobHandle::State *onlyState, bool &hasDomainBlocked,
+                                ProfilerState *&blockedProfiler, Task &outTask)
 {
-    const bool fastPath = !allowed && m_limitedDomainCount.load(std::memory_order_acquire) == 0;
+    const bool fastPath = !allowed && !onlyState && m_limitedDomainCount.load(std::memory_order_acquire) == 0;
     const uint64_t nowSeq = m_scheduleClock.load(std::memory_order_relaxed);
 
     for (;;) {
@@ -836,6 +961,9 @@ bool JobSystem::TryPopFromShard(WorkerShard &shard, bool worker, const std::func
             for (size_t index = 0; index < candidateCount; ++index) {
                 const Task &candidate = queue[index];
                 if (candidate.affinity == JobAffinity::WorkerOnly && !worker) {
+                    continue;
+                }
+                if (onlyState && candidate.state.get() != onlyState && candidate.groupState.get() != onlyState) {
                     continue;
                 }
                 if (allowed && !allowed(candidate)) {
@@ -896,7 +1024,8 @@ bool JobSystem::TryPopFromShard(WorkerShard &shard, bool worker, const std::func
     }
 }
 
-bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed)
+bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed,
+                            const JobHandle::State *onlyState)
 {
     if (m_totalQueued.load(std::memory_order_acquire) == 0) {
         return false;
@@ -922,7 +1051,7 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
         if (offset == 0) {
             std::lock_guard<std::mutex> guard(shard.mutex);
             if (shard.count.load(std::memory_order_relaxed) != 0 &&
-                TryPopFromShard(shard, worker, allowed, hasDomainBlocked, blockedProfiler, task)) {
+                TryPopFromShard(shard, worker, allowed, onlyState, hasDomainBlocked, blockedProfiler, task)) {
                 return true;
             }
         } else {
@@ -932,7 +1061,7 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
                 continue;
             }
             if (shard.count.load(std::memory_order_relaxed) != 0 &&
-                TryPopFromShard(shard, worker, allowed, hasDomainBlocked, blockedProfiler, task)) {
+                TryPopFromShard(shard, worker, allowed, onlyState, hasDomainBlocked, blockedProfiler, task)) {
                 return true;
             }
         }
@@ -947,7 +1076,7 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
             }
             std::lock_guard<std::mutex> guard(shard.mutex);
             if (shard.count.load(std::memory_order_relaxed) != 0 &&
-                TryPopFromShard(shard, worker, allowed, hasDomainBlocked, blockedProfiler, task)) {
+                TryPopFromShard(shard, worker, allowed, onlyState, hasDomainBlocked, blockedProfiler, task)) {
                 return true;
             }
         }
@@ -965,7 +1094,7 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
 bool JobSystem::TryRunOne()
 {
     Task task;
-    if (!DequeueTask(task, {})) {
+    if (!DequeueTask(task, {}, nullptr)) {
         return false;
     }
     Execute(std::move(task), false);
@@ -975,12 +1104,17 @@ bool JobSystem::TryRunOne()
 bool JobSystem::TryRunOneForWait(const JobHandle &handle, WaitPolicy policy)
 {
     Task task;
-    auto allowed = [this, &handle, policy](const Task &candidate) {
+    if (policy == WaitPolicy::HelpDependency) {
+        if (!DequeueTask(task, {}, handle.m_state.get())) {
+            return false;
+        }
+        Execute(std::move(task), true);
+        return true;
+    }
+    auto allowed = [this, &handle](const Task &candidate) {
         if (candidate.state == handle.m_state || candidate.groupState == handle.m_state) {
             return true;
         }
-        if (policy == WaitPolicy::HelpDependency)
-            return false;
         auto *context = s_currentContext;
         if (context == nullptr || context->system != this) {
             return true;
@@ -991,7 +1125,7 @@ bool JobSystem::TryRunOneForWait(const JobHandle &handle, WaitPolicy policy)
         }
         return candidate.domain == context->domain;
     };
-    if (!DequeueTask(task, allowed)) {
+    if (!DequeueTask(task, allowed, nullptr)) {
         return false;
     }
     Execute(std::move(task), true);
@@ -1375,10 +1509,12 @@ void JobSystem::Execute(Task task, bool helped) noexcept
     ExecutionContext *previous = s_currentContext;
     s_currentContext = &context;
 
-    const bool cancelled = task.state->cancelRequested.load(std::memory_order_acquire) ||
+    const bool cancelled = (task.state && task.state->cancelRequested.load(std::memory_order_acquire)) ||
                            (task.groupState && task.groupState->cancelRequested.load(std::memory_order_acquire));
     if (cancelled) {
-        task.state->cancelRequested.store(true, std::memory_order_release);
+        if (task.state) {
+            task.state->cancelRequested.store(true, std::memory_order_release);
+        }
         m_globalProfiler.cancelled.fetch_add(1, std::memory_order_relaxed);
         task.profiler->cancelled.fetch_add(1, std::memory_order_relaxed);
     } else {

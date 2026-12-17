@@ -71,7 +71,7 @@ float3 tuneConvexDirection(float3 direction, float norm, float3 simplex[4], uint
     return unitDirection;
 }
 
-ConvexDistance gjkDistance(inout ConvexGeometry first, inout ConvexGeometry second, float tolerance,
+ConvexDistance gjkDistance<let TriangleFirst : bool = false>(inout ConvexGeometry first, inout ConvexGeometry second, float tolerance,
                            float cutoff, uint iterations, StructuredBuffer<uint4> model, bool seedCoincident = false)
 {
     const bool discrete = convexDiscreteGeometry(first) && convexDiscreteGeometry(second);
@@ -81,7 +81,7 @@ ConvexDistance gjkDistance(inout ConvexGeometry first, inout ConvexGeometry seco
     if (seedCoincident && all(direction == 0.0))
     {
         const float3 axis = float3(1.0, 0.0, 0.0);
-        direction = convexSupport(first, -axis, model).point - convexSupport(second, axis, model).point;
+        direction = firstConvexSupport<TriangleFirst>(first, -axis, model).point - convexSupport(second, axis, model).point;
     }
     float norm = length(direction);
     float previousNorm = 0.0;
@@ -97,7 +97,7 @@ ConvexDistance gjkDistance(inout ConvexGeometry first, inout ConvexGeometry seco
         float3 supportDirection = direction / norm;
         if (discrete && norm < 1.0e-4)
             supportDirection = tuneConvexDirection(direction, norm, simplex, result.count, search);
-        const ConvexSupportPoint a = convexSupport(first, -supportDirection, model);
+        const ConvexSupportPoint a = firstConvexSupport<TriangleFirst>(first, -supportDirection, model);
         const ConvexSupportPoint b = convexSupport(second, supportDirection, model);
         first.cachedVertex = a.cachedVertex;
         second.cachedVertex = b.cachedVertex;
@@ -156,7 +156,7 @@ ConvexDistance gjkDistance(inout ConvexGeometry first, inout ConvexGeometry seco
     {
         const float3 unitDirection = direction / norm;
         result.outward = unitDirection;
-        const ConvexSupportPoint a = convexSupport(first, -unitDirection, model);
+        const ConvexSupportPoint a = firstConvexSupport<TriangleFirst>(first, -unitDirection, model);
         const ConvexSupportPoint b = convexSupport(second, unitDirection, model);
         result.separated = dot(direction, a.point - b.point) > 0.0;
     }
@@ -184,9 +184,10 @@ float shrinkConvexGeometry(inout ConvexGeometry geometry, bool polygonalPair)
 }
 
 // Use frames rebased to the first shape's origin, including for the EPA consumer.
-ConvexDistance convexDistancePhase(inout ConvexGeometry first, inout ConvexGeometry second, float tolerance,
+ConvexDistance convexDistancePhase<let TriangleFirst : bool = false>(inout ConvexGeometry first, inout ConvexGeometry second, float tolerance,
                                    float cutoff, uint iterations, StructuredBuffer<uint4> model,
-                                   out bool needsPenetration, bool seedCoincident = false)
+                                   out bool needsPenetration, bool seedCoincident = false,
+                                   float overlapLimit = 0.0)
 {
     needsPenetration = false;
     if (first.margin > 0.0 || second.margin > 0.0 || first.shape.type.x <= GeomCapsule ||
@@ -203,10 +204,23 @@ ConvexDistance convexDistancePhase(inout ConvexGeometry first, inout ConvexGeome
         const float thickness = inflateA + inflateB;
         if (thickness > 0.0)
         {
-            ConvexDistance result = gjkDistance(reducedA, reducedB, tolerance, cutoff + thickness, iterations,
+            ConvexDistance result = gjkDistance<TriangleFirst>(reducedA, reducedB, tolerance, cutoff + thickness, iterations,
                                                model);
             first.cachedVertex = reducedA.cachedVertex;
             second.cachedVertex = reducedB.cachedVertex;
+            // A pair of points in the two unrounded cores bounds the
+            // separation from above. With enough skin this proves an
+            // initial overlap even if the simplex has no stable normal.
+            // Queries requiring a penetration witness still run full GJK.
+            if (overlapLimit > 0.0 && thickness > overlapLimit && result.count != 0u && result.distance <= tolerance)
+            {
+                const float upper = length(result.first - result.second) - thickness;
+                if (upper < -overlapLimit)
+                {
+                    result.distance = upper;
+                    return result;
+                }
+            }
             if (result.distance > tolerance)
             {
                 if (result.distance < ConvexFarDistance)
@@ -219,7 +233,7 @@ ConvexDistance convexDistancePhase(inout ConvexGeometry first, inout ConvexGeome
             }
         }
     }
-    const ConvexDistance result = gjkDistance(first, second, tolerance, cutoff, iterations, model, seedCoincident);
+    const ConvexDistance result = gjkDistance<TriangleFirst>(first, second, tolerance, cutoff, iterations, model, seedCoincident);
     needsPenetration = result.distance <= tolerance && result.count >= 2 && !result.separated;
     return result;
 }

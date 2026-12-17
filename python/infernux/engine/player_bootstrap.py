@@ -9,8 +9,8 @@ Replaces :class:`EditorBootstrap` with a stripped-down path that:
   5. Registers the fullscreen PlayerGUI (with optional splash sequence)
   6. Loads the first BuildManifest scene (or a Supervisor-approved Debug
      validation scene)
-  7. Leaves the scene loaded but not playing. The native window stays hidden
-     during engine loading; Play starts after an optional project splash
+  7. Starts the frame loop, services the initial scene's dependencies and
+     prepares later scenes while the Player runs
 
 No undo, no selection, no hierarchy, no inspector, no docking layout.
 """
@@ -57,6 +57,7 @@ class PlayerBootstrap:
         window_icon: str = "",
         window_resizable: bool = True,
         render_output: Optional[dict] = None,
+        gpu_physics: Optional[dict] = None,
     ):
         self.project_path = project_path
         self.engine_log_level = engine_log_level
@@ -69,6 +70,7 @@ class PlayerBootstrap:
         self.window_icon = window_icon
         self.window_resizable = window_resizable
         self.render_output = render_output
+        self._gpu_physics = gpu_physics or {}
         self.engine: Optional[Engine] = None
         self.runtime_session = None
         self._player_gui: Optional[PlayerGUI] = None
@@ -108,15 +110,7 @@ class PlayerBootstrap:
         phase("register player GUI", self._register_player_gui)
         self._pump_startup_events()
         phase("schedule initial scene", self._load_initial_scene)
-        if self.engine is not None:
-            phase("prepare runtime scripts", self.engine.prepare_startup_refresh)
         self._pump_startup_events()
-        # Splash products activate from PlayerGUI after the authored splash.
-        if not self.splash_items:
-            phase("activate runtime scene", self._enter_play_mode)
-            if self.engine.get_native_engine().exit_requested:
-                return
-            self._pump_startup_events()
         _plog(
             f"[Startup] bootstrap ready: "
             f"{(time.perf_counter() - startup_started) * 1000.0:.1f} ms"
@@ -126,7 +120,9 @@ class PlayerBootstrap:
         """Choose declarations that each Player world prepares before publication."""
         if self.runtime_session is None:
             raise RuntimeError("Player startup warmup requires a runtime session")
-        self.runtime_session.configure_startup_warmup(self.project_path)
+        gpu_archive = (os.path.join(self.project_path, "Library", "ShaderPrograms", "InxPhyGpu.bin")
+                       if self._gpu_physics.get("required") else None)
+        self.runtime_session.configure_startup_warmup(self.project_path, gpu_archive)
 
     @staticmethod
     def _force_player_mode() -> None:
@@ -250,7 +246,7 @@ class PlayerBootstrap:
         records_path = os.path.join(
             self.project_path, "Library", "RuntimeAssetRecords.json"
         )
-        from infernux.engine.platform_player_bootstrap import read_project_json
+        from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
 
         try:
             asset_records = read_project_json(records_path)
@@ -400,16 +396,8 @@ class PlayerBootstrap:
         if self.window_icon:
             os.environ["_INFERNUX_PLAYER_WINDOW_ICON"] = self.window_icon
 
-        # For windowed mode, use the requested size;
-        # for fullscreen borderless, start at a default size — native
-        # Init() applies borderless fullscreen from the environment.
-        if self.display_mode == "windowed":
-            w, h = self.window_width, self.window_height
-        else:
-            w, h = 1920, 1080
-
         self.engine.init_renderer(
-            width=w, height=h, project_path=self.project_path
+            width=self.window_width, height=self.window_height, project_path=self.project_path
         )
         native = self.engine.get_native_engine()
         if native is not None:
@@ -514,6 +502,7 @@ class PlayerBootstrap:
             data_root=self.project_path,
             control_channel=control_channel,
             activate_play=self._activate_initial_scene_for_play,
+            startup_ready=lambda: self.runtime_session.startup_ready,
             render_output=self.render_output,
         )
         self.engine.register_gui("player_gui", self._player_gui)
@@ -546,7 +535,7 @@ class PlayerBootstrap:
         # resource identity and make packaged scene loading dependent on paths.
         if (
             self.runtime_session is None
-            or not self.runtime_session.load_scene(first_scene_guid)
+            or not self.runtime_session.queue_initial_scene(first_scene_guid)
         ):
             detail = (
                 str(getattr(self.runtime_session, "last_scene_error", ""))
@@ -557,11 +546,6 @@ class PlayerBootstrap:
                 f"Failed to load initial scene GUID {first_scene_guid}: "
                 f"{detail or 'scene transaction rejected the document'}"
             )
-
-    def _enter_play_mode(self):
-        """Use the same activation owner as the first visible GUI frame."""
-        if not self._player_gui.begin_play_when_ready() and not self._player_gui._play_start_cancelled:
-            raise RuntimeError("Cannot activate the initial Player scene")
 
     def _activate_initial_scene_for_play(self):
         """Start the freshly loaded scene without rebuilding it a second time."""

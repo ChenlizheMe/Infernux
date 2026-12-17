@@ -96,6 +96,11 @@ class Rigidbody : public PhysicsBody
     Rigidbody();
     ~Rigidbody() override;
 
+    [[nodiscard]] virtual bool IsArticulationBody() const noexcept
+    {
+        return false;
+    }
+
     [[nodiscard]] uint32_t GetBodyId() const;
     [[nodiscard]] uint32_t GetParticipatingBodyId() const;
     [[nodiscard]] std::optional<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t>> GetResultTargetEpoch() const;

@@ -16,8 +16,9 @@ This module orchestrates those primitives into a complete workflow.
 """
 
 import os
-from infernux.engine.path_utils import resolved_path
+from infernux.engine.path_utils import resolved_path, same_path
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional, Callable
 
@@ -36,50 +37,6 @@ DEFAULT_SCENE_NAME = "Untitled Scene"
 DEFAULT_SCENE_FILE_BASE = "UntitledScene"
 PREFAB_MODE_SCENE_NAME = "__PrefabMode__"
 PREFAB_RESTORE_SCENE_NAME = "__PrefabRestore__"
-
-
-class _SceneRestoreSnapshot:
-    __slots__ = (
-        "locator",
-        "_document",
-        "_native_snapshot",
-        "resource_path",
-        "title",
-        "revision",
-        "saved_revision",
-    )
-
-    def __init__(
-        self,
-        locator: Any,
-        document: Any,
-        resource_path: str,
-        title: str,
-        revision: int,
-        saved_revision: int,
-    ) -> None:
-        self.locator = locator
-        if isinstance(document, dict) or document is None:
-            self._document = document
-            self._native_snapshot = None
-        else:
-            self._document = None
-            self._native_snapshot = document
-        self.resource_path = resource_path
-        self.title = title
-        self.revision = revision
-        self.saved_revision = saved_revision
-
-    @property
-    def document(self) -> Optional[dict]:
-        if self._document is None and self._native_snapshot is not None:
-            to_dict = getattr(self._native_snapshot, "_to_dict", None)
-            if callable(to_dict):
-                self._document = to_dict()
-        return self._document
-
-    def transaction_document(self) -> Any:
-        return self._native_snapshot if self._native_snapshot is not None else self._document
 
 
 @dataclass(slots=True)
@@ -190,28 +147,26 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         self._save_as_ticket_id: str = ""
         # Automation receives an editor modal it can address semantically;
         # desktop users receive the platform-native Save As dialog.
-        self._save_as_popup_open: bool = False
-        self._save_as_popup_requested: bool = False
-        self._save_as_focus_name: bool = False
-        self._save_as_agent_modal: bool = False
-        self._save_as_native_dialog_pending: bool = False
-        self._save_as_folder: str = "Assets"
-        self._save_as_name: str = ""
-        self._save_as_error: str = ""
+        self._save_as_form = None
         self._save_as_modal_service = None
         self._asset_database = None  # Set via set_asset_database()
         self._published_prefab_sources: dict[str, dict] = {}
         self._engine = None  # set via set_engine()
+        from infernux.engine.scene_program_preparation import SceneProgramPreparation
+        self._scene_program_preparation = SceneProgramPreparation()
+        self._scene_shader_hints = None
+        self._scene_shader_hint_poll_at = 0.0
 
         # Deferred scene loading — actual load runs on the NEXT frame so
         # the scene view has one frame to stop rendering old 3D content,
         # preventing in-flight GPU resources from being destroyed mid-use.
         self._deferred_load_path: Optional[str] = None   # non-None → load pending
+        self._deferred_load_reuse_resident = False
+        self._next_scene_open: tuple[str, bool] | None = None
         # Additive scene opens use the same owner-safe transaction path as
         # regular scene replacement.  Never mutate the native SceneManager
         # from a drag/drop command while a frame is active.
         self._deferred_additive_guid: Optional[str] = None
-        self._deferred_additive_record_history: bool = False
         self._deferred_unload_world_id: Optional[int] = None
         self._deferred_new_scene: bool = False            # True → new scene pending
         self._deferred_exit_prefab: bool = False           # True → exit prefab mode task pending
@@ -224,12 +179,9 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         self._last_scene_load = {"status": "idle", "path": "", "error": ""}
         self._last_loaded_file_state = None
         self._pending_external_reloads: dict[str, bool] = {}
-        self._scene_restore_snapshots: dict[str, _SceneRestoreSnapshot] = {}
-        self._pending_scene_before_context = None
         self._loaded_scene_documents: dict[int, _LoadedSceneDocument] = {}
 
-        # True while _do_open_scene / _do_new_scene is running.
-        # Prevents stacking deferred loads from rapid user clicks.
+        # Notifications can call editor commands before a load finishes publishing.
         self._load_in_progress: bool = False
 
         # Guard against repeated request_close() calls while the shared
@@ -263,6 +215,9 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         """Set the AssetDatabase for GUID→path resolution during scene load."""
         if self._asset_database is not asset_db:
             self._published_prefab_sources.clear()
+            if self._scene_shader_hints is not None:
+                self._scene_shader_hints.close()
+                self._scene_shader_hints = None
         self._asset_database = asset_db
         if self._current_scene_path and self._scene_document_id:
             from infernux.engine.interaction import (
@@ -280,7 +235,80 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
     def set_engine(self, engine):
         """Set the native Infernux reference (for close-request handling)."""
+        if engine is None:
+            self._scene_program_preparation.cancel_all()
+            if self._scene_shader_hints is not None:
+                self._scene_shader_hints.close()
+                self._scene_shader_hints = None
         self._engine = engine
+
+    def _shader_hint_service(self):
+        if self._scene_shader_hints is None:
+            if self._engine is None or not self._engine.has_renderer or self._asset_database is None:
+                return None
+            root = _effective_project_root()
+            if not root:
+                return None
+            from infernux.engine.scene_shader_preload import SceneShaderPreloadHints
+
+            self._scene_shader_hints = SceneShaderPreloadHints(root, self._engine, self._asset_database)
+        return self._scene_shader_hints
+
+    def _poll_shader_hints(self):
+        hints = self._shader_hint_service()
+        if hints is None:
+            return
+        hints.poll()
+        import time
+
+        now = time.monotonic()
+        if now < self._scene_shader_hint_poll_at or self.is_loading:
+            return
+        self._scene_shader_hint_poll_at = now + 1.0
+        from infernux.engine.interaction import DocumentRegistry, DocumentState
+        from infernux.lib import SceneManager
+
+        documents = DocumentRegistry.instance()
+        bindings = tuple(self._loaded_scene_documents.values())
+        if not bindings or any(not binding.resource_path for binding in bindings):
+            return
+        records = [documents.get(binding.document_id) for binding in bindings]
+        if any(record is None or record.is_dirty or record.state is DocumentState.CONFLICT for record in records):
+            return
+        native = SceneManager.instance()
+        scene = native.get_active_scene()
+        if scene is None:
+            return
+        sample = self._engine._acquire_game_screen(int(native._authoring_runtime_world_id))
+        if (sample is None or sample.active_scene_id != scene.world_id
+                or sample.active_scene_revision != scene.temporal_discontinuity_revision):
+            return
+        revision = tuple((record.document_id, record.revision, record.saved_revision) for record in records)
+        hints.record(self._current_scene_path, (binding.resource_path for binding in bindings),
+                     sample.fullscreen_shader_guids, revision,
+                     lambda: self._shader_hint_pipeline_sources(scene))
+
+    @staticmethod
+    def _shader_hint_pipeline_sources(scene):
+        import inspect
+        from infernux.renderstack.render_stack import RenderStack
+        from infernux.renderstack.render_pipeline import RenderPipeline
+        from infernux.engine.resources_manager import ResourcesManager
+
+        stack = RenderStack.instance(scene)
+        if stack is not None and stack._pipeline is not None:
+            pipeline_type = type(stack._pipeline)
+        else:
+            from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+
+            pipeline_type = DefaultForwardPipeline
+        paths = {inspect.getsourcefile(cls) for cls in pipeline_type.__mro__ if issubclass(cls, RenderPipeline)}
+        paths.discard(None)
+        resources = ResourcesManager.instance()
+        handler = resources._event_handler if resources is not None else None
+        if handler is not None and handler._dependency_graph is not None:
+            paths.update(handler._dependency_graph.dependency_paths(paths))
+        return paths
 
     def _native_engine_for_close(self):
         """Return native engine for close confirmation, with service fallback."""
@@ -494,6 +522,16 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
     def activate_loaded_scene(self, scene_or_world_id) -> bool:
         """Make one resident Scene and its authoring document active together."""
+        if self.is_loading:
+            return False
+        previous_id = self._scene_document_id
+        if not self._activate_loaded_scene(scene_or_world_id):
+            return False
+        if previous_id != self._scene_document_id:
+            self._retire_scene_history(self._scene_history_owners((previous_id,)))
+        return True
+
+    def _activate_loaded_scene(self, scene_or_world_id) -> bool:
         world_id = self._world_id(scene_or_world_id)
         binding = self._loaded_scene_documents.get(world_id)
         if binding is None:
@@ -521,7 +559,22 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         self._notify_scene_changed()
         return True
 
+    @contextmanager
+    def _scene_load_scope(self):
+        self._load_in_progress = True
+        try:
+            yield
+        finally:
+            self._load_in_progress = False
+
     def unregister_loaded_scene(self, scene_or_world_id) -> bool:
+        owners = self._scene_history_owners((self.document_id_for_scene(scene_or_world_id),))
+        if not self._unregister_loaded_scene(scene_or_world_id):
+            return False
+        self._retire_scene_history(owners)
+        return True
+
+    def _unregister_loaded_scene(self, scene_or_world_id) -> bool:
         world_id = self._world_id(scene_or_world_id)
         binding = self._loaded_scene_documents.get(world_id)
         if binding is None:
@@ -530,22 +583,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
         registry = DocumentRegistry.instance()
         document = registry.get(binding.document_id)
-        if document is not None:
-            locator = registry.locate(binding.document_id)
-            capture_snapshot = getattr(binding.scene, "_capture_play_mode_snapshot", None)
-            snapshot_payload = (
-                capture_snapshot() if callable(capture_snapshot) else binding.scene.serialize_document()
-            )
-            self._scene_restore_snapshots[locator.stable_id] = _SceneRestoreSnapshot(
-                locator,
-                snapshot_payload,
-                (
-                    ""
-                    if locator.key_hint.identity_kind.value == "asset_guid"
-                    else binding.resource_path
-                ),
-                document.title, document.revision, document.saved_revision,
-            )
         del self._loaded_scene_documents[world_id]
         if document is not None and not document.view_ids:
             registry.unregister(
@@ -554,78 +591,19 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             )
         return True
 
-    def restore_loaded_scene_locator(self, locator):
-        """Restore a history owner additively, without replacing the active Scene."""
-        from infernux.engine.interaction import DocumentCapability, DocumentRegistry
-        from infernux.lib import SceneManager
-        from infernux.engine.scene_document_transaction import SceneDocumentTransaction
-
-        registry = DocumentRegistry.instance()
-        document = registry.resolve_locator(locator)
-        if document is not None:
-            existing = self.scene_for_document(document.document_id)
-            if existing is not None:
-                return existing
-        snapshot = self._scene_restore_snapshots.get(locator.stable_id)
-        if snapshot is None:
-            raise RuntimeError(f"No editor history snapshot for closed Scene '{locator.title}'")
-        if self.is_loading or self.is_prefab_mode or self._is_play_mode():
-            raise RuntimeError("Scene history restoration requires idle Edit Mode")
-        canonical = registry.canonical_locator(locator)
-        resource_path = self._locator_resource_path(
-            canonical,
-            snapshot.resource_path,
-        )
-        manager = SceneManager.instance()
-        scene = manager.create_scene(snapshot.title)
-        try:
-            transaction = SceneDocumentTransaction(
-                scene, document=snapshot.transaction_document(), asset_database=self._asset_database,
-                clear_registries=False, prefer_loaded_types=True,
-            )
-            transaction.run_to_completion(raise_on_failure=True)
-            document, _ = registry.open_or_create(
-                canonical.key_hint, snapshot.title, stable_id=locator.stable_id,
-                resource_path=resource_path,
-                revision=snapshot.revision, saved_revision=snapshot.saved_revision,
-                capabilities=DocumentCapability.SAVE | DocumentCapability.SAVE_AS | DocumentCapability.DISCARD,
-                controller=self,
-            )
-        except Exception:
-            manager.unload_scene(scene)
-            raise
-        self._loaded_scene_documents[int(scene.world_id)] = _LoadedSceneDocument(
-            scene,
-            (
-                document.key.identity
-                if document.key.identity_kind.value == "asset_guid"
-                else ""
-            ),
-            document.resource_path,
-            document.document_id,
-        )
-        from infernux.renderstack.render_stack import RenderStack
-        from infernux.gizmos.collector import notify_scene_changed
-        from infernux.components.builtin.sprite_renderer import SpriteRenderer
-
-        RenderStack.refresh_active_instance(scene)
-        SpriteRenderer.init_all_in_scene(scene)
-        notify_scene_changed()
-        return scene
-
     def _loaded_scene_document_ids(self) -> tuple[str, ...]:
         """Return resident Scene documents in their native Scene order."""
         from infernux.lib import SceneManager
 
         native = SceneManager.instance()
-        result: list[str] = []
+        result = {}
         for index in range(int(native.scene_count)):
             scene = native.get_scene_at(index)
             document_id = self.document_id_for_scene(scene)
-            if document_id and document_id not in result:
-                result.append(document_id)
-        if self._scene_document_id and self._scene_document_id not in result:
-            result.append(self._scene_document_id)
+            if document_id:
+                result[document_id] = None
+        if self._scene_document_id:
+            result[self._scene_document_id] = None
         return tuple(result)
 
     def loaded_scene_document_ids(self) -> tuple[str, ...]:
@@ -657,7 +635,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         from infernux.engine.ui.dirty_panel_confirmation import DirtyPanelConfirmationCoordinator
 
         DirtyPanelConfirmationCoordinator.instance().request_documents_replace(
-            document_ids, on_complete=on_complete, on_cancel=self._cancel_scene_navigation,
+            document_ids, on_complete=on_complete,
         )
         return False
 
@@ -672,8 +650,26 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             scene = native.get_scene_at(index)
             if scene is None or self._world_id(scene) == active_world_id:
                 continue
-            self.unregister_loaded_scene(scene)
+            self._unregister_loaded_scene(scene)
             native.unload_scene(scene)
+
+    @staticmethod
+    def _scene_history_owners(document_ids):
+        from infernux.engine.interaction import DocumentRegistry
+
+        registry = DocumentRegistry.instance()
+        return tuple(
+            document.stable_id for identifier in document_ids
+            if (document := registry.get(identifier)) is not None
+        )
+
+    @staticmethod
+    def _retire_scene_history(owners):
+        from infernux.engine.undo import UndoManager
+
+        undo = UndoManager.instance()
+        if undo is not None and owners:
+            undo.retire_scene_history(owners)
 
     @property
     def is_dirty(self) -> bool:
@@ -690,14 +686,36 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     def is_loading(self) -> bool:
         """True while a deferred scene load is pending."""
         return (
-            self._scene_transaction is not None
+            self._load_in_progress
+            or self._scene_transaction is not None
             or self._additive_scene_transaction is not None
             or self._deferred_load_path is not None
+            or self._next_scene_open is not None
             or self._deferred_additive_guid is not None
             or self._deferred_unload_world_id is not None
             or self._deferred_new_scene
             or self._deferred_exit_prefab
         )
+
+    @property
+    def editor_load_stage(self):
+        """Current file-open stage for the editor viewports and status bar."""
+        load = self._last_scene_load
+        if load["status"] not in ("pending", "pending_additive", "loading"):
+            return None
+        transaction = self._scene_transaction or self._additive_scene_transaction
+        state = transaction.status if transaction is not None else "reading"
+        if state in ("created", "reading"):
+            stage, key = 0, "read"
+        elif state in ("document_ready", "mesh_preflighting", "resource_preflighting"):
+            stage, key = 1, "resources"
+        elif state in ("resources_ready", "preflighting", "ready_to_commit"):
+            stage, key = 2, "objects"
+        else:
+            stage, key = 3, "activate"
+        from infernux.engine.i18n import t
+        name = os.path.splitext(os.path.basename(load["path"]))[0]
+        return t(f"scene_load.{key}").format(name=name), stage / 4.0
 
     @property
     def last_scene_load(self) -> dict[str, str]:
@@ -718,6 +736,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         emit_signal("scene.changed", self._last_scene_load)
 
     def _scene_load_failed(self, path: str, error: str) -> None:
+        self._scene_program_preparation.retain(binding.scene for binding in self._loaded_scene_documents.values())
         self._set_scene_load_state(status="failed", path=resolved_path(path), error=str(error))
         if path:
             from infernux.core.asset_load_reporting import report_asset_load_error
@@ -759,15 +778,17 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 return DocumentKey.asset(document_kind, guid)
         return DocumentKey.session(document_kind)
 
-    def _locator_resource_path(self, locator, session_fallback: str = "") -> str:
-        from infernux.engine.interaction import DocumentIdentityKind
+    def open_document_locator(self, locator):
+        from infernux.engine.interaction import DocumentOpenResult, DocumentOpenStatus, DocumentRegistry
 
-        if locator.key_hint.identity_kind is DocumentIdentityKind.ASSET_GUID:
-            resolver = getattr(self._asset_database, "get_path_from_guid", None)
-            if not callable(resolver):
-                return ""
-            return str(resolver(locator.key_hint.identity) or "").strip()
-        return str(locator.resource_path or session_fallback or "").strip()
+        document = DocumentRegistry.instance().resolve_locator(locator)
+        if document is not None:
+            scene = self.scene_for_document(document.document_id)
+            if scene is not None:
+                return document.document_id == self._scene_document_id or self.activate_loaded_scene(scene)
+        if locator.resource_path and self.open_scene(locator.resource_path):
+            return DocumentOpenResult(DocumentOpenStatus.PENDING)
+        return False
 
     def _replace_scene_document(
         self,
@@ -778,9 +799,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         dirty: bool,
         preserve_previous: bool = False,
         key_override=None,
-        stable_id: str = "",
-        revision: Optional[int] = None,
-        saved_revision: Optional[int] = None,
         loaded_file_state=None,
     ):
         from infernux.engine.interaction import (
@@ -797,12 +815,9 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         document, created = registry.open_or_create(
             key_override or self._document_key(kind, path),
             title,
-            stable_id=stable_id,
             resource_path=path,
-            revision=(1 if dirty else 0) if revision is None else int(revision),
-            saved_revision=(
-                0 if saved_revision is None else int(saved_revision)
-            ),
+            revision=int(dirty),
+            saved_revision=0,
             capabilities=capabilities,
             controller=self,
         )
@@ -812,17 +827,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 document.document_id, durable_file_state=loaded_file_state,
             )
         elif not created:
-            if revision is not None or saved_revision is not None:
-                registry.restore_revision_state(
-                    document.document_id,
-                    revision=(document.revision if revision is None else int(revision)),
-                    saved_revision=(
-                        document.saved_revision
-                        if saved_revision is None
-                        else int(saved_revision)
-                    ),
-                )
-            elif dirty and not document.is_dirty:
+            if dirty and not document.is_dirty:
                 registry.mark_changed(document.document_id)
             elif not dirty and document.is_dirty:
                 registry.establish_loaded_baseline(document.document_id)
@@ -830,17 +835,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             previous = registry.get(previous_id)
             if previous is not None:
                 # Transfer the views before retiring the departure document.
-                # Scene navigation archives its own snapshot before the native
-                # swap; unlike panel-owned drafts, its stable identity must
-                # remain available to history and subsequent opens. Destructive
-                # replacement would orphan that snapshot on every transition.
                 for view_id in tuple(previous.view_ids):
                     registry.attach_view(document.document_id, view_id)
                 previous = registry.get(previous_id)
             if previous is not None and not previous.view_ids:
-                # Scene history may reopen this document after several other
-                # scene transitions. Retire it to dormant state so its
-                # stable identity and controller snapshot remain addressable.
                 registry.unregister(previous_id, preserve_dormant=True)
         if previous_id and previous_id != document.document_id:
             try:
@@ -973,6 +971,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 Debug.log_suppressed("SceneFileManager.restore_session_state", exc)
                 return False
 
+        departed = self._scene_history_owners((self._scene_document_id,))
         self._current_scene_path = resolved_path(path) if path else None
         self._replace_scene_document(
             kind="scene",
@@ -984,11 +983,12 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             ),
             dirty=True,
         )
-        self._reset_undo_history()
+        self._retire_scene_history(departed)
         self._notify_scene_changed()
         return True
 
     def _notify_scene_changed(self):
+        self._scene_program_preparation.retain(binding.scene for binding in self._loaded_scene_documents.values())
         if self._on_scene_changed:
             self._on_scene_changed()
         from infernux.host.queries import emit_signal
@@ -998,92 +998,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     def set_on_scene_changed(self, cb: Callable[[], None]):
         """Register callback invoked after a scene is opened/created."""
         self._on_scene_changed = cb
-
-    def _capture_active_scene_snapshot(self) -> Optional[_SceneRestoreSnapshot]:
-        if self.is_prefab_mode or self._is_play_mode():
-            return None
-        try:
-            from infernux.engine.interaction import DocumentRegistry
-            from infernux.lib import SceneManager
-
-            registry = DocumentRegistry.instance()
-            document = registry.get(self._scene_document_id)
-            locator = registry.locate(self._scene_document_id)
-            scene = SceneManager.instance().get_active_scene()
-            capture_snapshot = getattr(scene, "_capture_play_mode_snapshot", None) if scene is not None else None
-            payload = (
-                capture_snapshot()
-                if callable(capture_snapshot)
-                else (scene.serialize_document() if scene is not None else None)
-            )
-            is_valid_payload = isinstance(payload, dict) or callable(
-                getattr(payload, "_python_component_records", None)
-            )
-            if document is None or locator is None or not is_valid_payload:
-                return None
-            return _SceneRestoreSnapshot(
-                locator=locator,
-                document=payload,
-                resource_path=(
-                    ""
-                    if locator.key_hint.identity_kind.value == "asset_guid"
-                    else self._current_scene_path or ""
-                ),
-                title=document.title,
-                revision=document.revision,
-                saved_revision=document.saved_revision,
-            )
-        except Exception as exc:
-            Debug.log_suppressed("SceneFileManager.capture_history_snapshot", exc)
-            return None
-
-    def _archive_active_scene(self) -> Optional[_SceneRestoreSnapshot]:
-        snapshot = self._capture_active_scene_snapshot()
-        if snapshot is not None:
-            self._scene_restore_snapshots[snapshot.locator.stable_id] = snapshot
-        return snapshot
-
-    def _stage_scene_navigation(self) -> None:
-        """Capture the departure Scene before a save/discard decision mutates it."""
-        if self._pending_scene_before_context is not None:
-            return
-        self._archive_active_scene()
-        try:
-            from infernux.engine.interaction import EditorInteractionCore
-
-            core = EditorInteractionCore.instance()
-            self._pending_scene_before_context = (
-                core.capture_context() if core is not None else None
-            )
-        except (AttributeError, ImportError, RuntimeError):
-            self._pending_scene_before_context = None
-
-    def _cancel_scene_navigation(self) -> None:
-        self._pending_scene_before_context = None
-
-    def _publish_scene_navigation(self, description: str) -> None:
-        before = self._pending_scene_before_context
-        self._pending_scene_before_context = None
-        if before is None:
-            return
-        try:
-            from infernux.engine.interaction import EditorInteractionCore
-            from infernux.engine.undo import GlobalContextCommand, UndoManager
-
-            manager = UndoManager.instance()
-            core = EditorInteractionCore.instance()
-            if manager is None or core is None or manager.is_executing:
-                return
-            after = core.capture_context()
-            if before == after:
-                return
-            manager.record(
-                GlobalContextCommand(before, after, description=description),
-                before_context=before,
-                after_context=after,
-            )
-        except Exception as exc:
-            Debug.log_suppressed("SceneFileManager.publish_scene_navigation", exc)
 
     # ------------------------------------------------------------------
     # Core operations
@@ -1119,13 +1033,27 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         """Load a .scene file, replacing the current scene.
 
         If the current scene is dirty, shows a save-confirmation popup first.
+        A clean scene already loaded additively keeps its published World;
+        the other scenes are unloaded. Use ``reload_current_scene`` to reread it.
         ``discard_changes=True`` is the automation path: the popup cannot be
         answered by a client, so the current documents are replaced directly.
         The actual load is deferred to the next frame so the scene view can
         stop rendering old 3D content first.
         """
+        opening = self._scene_transaction_path or self._deferred_load_path
+        if not self._load_in_progress and (opening or self._next_scene_open is not None):
+            target = resolved_path(path)
+            if not os.path.isfile(target) or not self._is_under_assets(target):
+                return False
+            self._next_scene_open = (
+                None if same_path(target, opening) else (target, discard_changes)
+            )
+            return True
         if not self._can_replace_scene():
             return False
+        if (not discard_changes and not self.is_prefab_mode and len(self._loaded_scene_documents) == 1
+                and same_path(self._current_scene_path, path)):
+            return True
         if discard_changes:
             from infernux.engine.interaction import DocumentActionStatus, DocumentRegistry, DocumentState
 
@@ -1136,7 +1064,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     result = registry.request_discard(identifier)
                     if result.status not in {DocumentActionStatus.APPLIED, DocumentActionStatus.NO_OP}:
                         return False
-            self._stage_scene_navigation()
             if self._current_scene_path:
                 self._save_camera_state(self._current_scene_path)
             self._begin_deferred_open(resolved_path(path))
@@ -1148,7 +1075,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
         return self._continue_open_scene(path)
 
-    def open_scene_additive(self, path: str, *, record_history: bool = True) -> bool:
+    def open_scene_additive(self, path: str) -> bool:
         """Open an authored Scene beside the current editor Scenes.
 
         This is the editor equivalent of Unity's ``Open Scene Additive``.  The
@@ -1166,13 +1093,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             or not self._is_under_assets(path)
         ):
             return False
-        return self.open_scene_additive_guid(
-            asset_guid,
-            record_history=record_history,
-        )
+        return self.open_scene_additive_guid(asset_guid)
 
     def open_scene_additive_guid(
-        self, asset_guid: str, *, record_history: bool = True
+        self, asset_guid: str
     ) -> bool:
         """Queue an additive Scene load by registered asset identity."""
         identity = str(asset_guid or "").strip().casefold()
@@ -1186,28 +1110,28 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             return self.activate_loaded_scene(resident.scene)
 
         if not self._resolve_scene_asset_draft(
-            path, lambda: self._begin_deferred_additive(identity, path, record_history=record_history)
+            path, lambda: self._begin_deferred_additive(identity, path)
         ):
             return False
 
-        return self._begin_deferred_additive(identity, path, record_history=record_history)
+        return self._begin_deferred_additive(identity, path)
 
-    def _begin_deferred_additive(self, identity: str, path: str, *, record_history: bool) -> bool:
+    def _begin_deferred_additive(self, identity: str, path: str) -> bool:
         if not self._can_replace_scene() or self.is_prefab_mode:
             return False
 
         # The command is dispatched from the native frame.  Queue the actual
         # Scene creation/read for poll_deferred_load(), which is the owner
         # safe point used by normal scene loads.
-        if record_history:
-            self._stage_scene_navigation()
-        self._deferred_additive_record_history = bool(record_history)
         self._deferred_additive_guid = identity
+        hints = self._shader_hint_service()
+        if hints is not None:
+            hints.begin(path, (*[binding.resource_path for binding in self._loaded_scene_documents.values()], path))
         self._set_scene_load_state(status="pending_additive", path=path, error="")
         return True
 
     def load_scene_additive_immediate(
-        self, path: str, *, record_history: bool = True
+        self, path: str
     ) -> bool:
         """Load one authored Scene additively at the owner safe point.
 
@@ -1217,7 +1141,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         use :meth:`open_scene_additive`, which advances the same transaction
         over subsequent editor ticks.  Both routes publish through
         ``_finish_open_scene_additive`` and therefore share document ownership,
-        undo history, selection, and dirty-state semantics.
+        selection and dirty-state semantics.
         """
         asset_guid, path = self._scene_asset_from_path(path)
         if self.is_loading or self.is_prefab_mode or self._is_play_mode():
@@ -1230,13 +1154,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         ):
             return False
 
-        return self.load_scene_additive_guid_immediate(
-            asset_guid,
-            record_history=record_history,
-        )
+        return self.load_scene_additive_guid_immediate(asset_guid)
 
     def load_scene_additive_guid_immediate(
-        self, asset_guid: str, *, record_history: bool = True
+        self, asset_guid: str
     ) -> bool:
         """Load one registered Scene asset immediately at an owner safe point."""
         identity = str(asset_guid or "").strip().casefold()
@@ -1254,13 +1175,14 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             return self.activate_loaded_scene(resident.scene)
 
         if not self._resolve_scene_asset_draft(
-            path, lambda: self._begin_deferred_additive(identity, path, record_history=record_history)
+            path, lambda: self._begin_deferred_additive(identity, path)
         ):
             return False
 
-        if record_history:
-            self._stage_scene_navigation()
-        self._deferred_additive_record_history = bool(record_history)
+        with self._scene_load_scope():
+            return self._load_additive_scene(native, identity, path)
+
+    def _load_additive_scene(self, native, identity, path):
         scene = native.create_scene(os.path.splitext(os.path.basename(path))[0])
         try:
             from infernux.engine.scene_document_transaction import (
@@ -1278,8 +1200,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             if not transaction.run_to_completion(raise_on_failure=False):
                 native.unload_scene(scene)
                 self._scene_load_failed(path, transaction.error)
-                self._deferred_additive_record_history = False
-                self._cancel_scene_navigation()
                 return False
             return self._finish_open_scene_additive(
                 scene,
@@ -1293,8 +1213,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         except Exception as exc:
             native.unload_scene(scene)
             self._scene_load_failed(path, str(exc))
-            self._deferred_additive_record_history = False
-            self._cancel_scene_navigation()
             return False
 
     def request_unload_scene_path(self, path: str) -> bool:
@@ -1362,7 +1280,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         path = resolved_path(self._current_scene_path)
         if not os.path.isfile(path):
             return False
-        self._stage_scene_navigation()
         self._save_camera_state(path)
         self._begin_deferred_open(path)
         return True
@@ -1371,8 +1288,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         """Resolve the active Scene document before scheduling a replacement."""
         if self.is_prefab_mode or not self._can_replace_scene():
             return False
-        self._stage_scene_navigation()
-
         # Save current camera state before switching
         if self._current_scene_path:
             self._save_camera_state(self._current_scene_path)
@@ -1393,12 +1308,16 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
             DirtyPanelConfirmationCoordinator.instance().request_documents_replace(
                 document_ids,
-                on_complete=lambda: self._begin_deferred_open(path),
-                on_cancel=self._cancel_scene_navigation,
+                on_complete=lambda: self._begin_normal_scene_open(path),
             )
             return False
-        self._begin_deferred_open(path)
+        self._begin_normal_scene_open(path)
         return True
+
+    def _begin_normal_scene_open(self, path: str) -> None:
+        self._begin_deferred_open(path)
+        if self._deferred_load_path is not None:
+            self._deferred_load_reuse_resident = True
 
     def new_scene(self):
         """Replace the current scene with a fresh default scene (no file).
@@ -1418,7 +1337,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         """Resolve the active Scene document before creating a replacement."""
         if self.is_prefab_mode or not self._can_replace_scene():
             return
-        self._stage_scene_navigation()
 
         # Persist camera state before switching away
         if self._current_scene_path:
@@ -1439,7 +1357,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             DirtyPanelConfirmationCoordinator.instance().request_documents_replace(
                 document_ids,
                 on_complete=self._begin_deferred_new,
-                on_cancel=self._cancel_scene_navigation,
             )
             return
         self._begin_deferred_new()
@@ -1461,6 +1378,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         # each frame, preventing the user from clicking any button.
         if self._close_in_progress:
             return
+        import sys
+        caller = sys._getframe(1).f_code
+        Debug.log_internal(f"Editor close requested by {caller.co_filename}:{caller.co_qualname} "
+                           f"(scene load {self._last_scene_load['status']})")
         self._close_in_progress = True
         self._close_on_confirmed = on_confirmed
 
@@ -1519,7 +1440,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         if scene_guid and self._asset_database is not None:
             last_scene = str(self._asset_database.get_path_from_guid(scene_guid) or "")
         if last_scene and os.path.isfile(last_scene):
-            if self._do_open_scene(last_scene, record_navigation=False):
+            if self._do_open_scene(last_scene):
                 self._remember_last_scene(last_scene)
             return
 
@@ -1534,7 +1455,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 path = self._scene_path_for_guid(guids[0])
                 if not path:
                     self._scene_load_failed("", "The project's initial scene asset is missing")
-                elif self._do_open_scene(path, record_navigation=False):
+                elif self._do_open_scene(path):
                     self._remember_last_scene(path)
                 return
 
@@ -1548,53 +1469,38 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     def _begin_deferred_open(self, path: str):
         """Schedule a scene open for the next frame."""
         if not self._can_replace_scene():
-            self._cancel_scene_navigation()
             return
         from .interaction.previews import close_editor_previews
 
         close_editor_previews()
-        self._set_scene_load_state(status="pending", path=resolved_path(path), error="")
         self._deferred_load_path = path
+        self._deferred_load_reuse_resident = False
         self._deferred_new_scene = False
+        self._set_scene_load_state(status="pending", path=resolved_path(path), error="")
 
     def _begin_deferred_new(self):
         """Schedule a new-scene creation for the next frame."""
         if not self._can_replace_scene():
-            self._cancel_scene_navigation()
             return
         from .interaction.previews import close_editor_previews
 
         close_editor_previews()
-        self._set_scene_load_state(status="idle", path="", error="")
         self._deferred_load_path = None
         self._deferred_new_scene = True
+        self._set_scene_load_state(status="idle", path="", error="")
 
     def complete_pending_startup_load(self) -> bool:
         """Synchronously finish a deferred scene open queued during startup."""
-        if self._deferred_load_path is None and self._scene_transaction is None:
+        if self._load_in_progress or (self._deferred_load_path is None and self._scene_transaction is None):
             return False
-        if self._scene_transaction is None and self._deferred_load_path is not None:
+        if self._scene_transaction is None:
             path = self._deferred_load_path
             self._deferred_load_path = None
-            return self._do_open_scene(path, record_navigation=False)
-        transaction = self._scene_transaction
-        path = self._scene_transaction_path
-        self._scene_transaction = None
-        self._scene_transaction_path = None
-        self._load_in_progress = False
-        transaction.run_to_completion(raise_on_failure=False)
-        if transaction.succeeded:
-            return self._finish_open_scene(
-                path,
-                record_navigation=False,
-                file_state=transaction.file_state,
-                document_reconciliation_count=transaction.document_reconciliation_count,
-                content_prepared=True,
-                content_reconciliation_count=transaction.content_reconciliation_count,
-            )
-        self._scene_load_failed(path or "", transaction.error)
-        self._cancel_scene_navigation()
-        return False
+            return self._do_open_scene(path)
+        with self._scene_load_scope():
+            transaction, self._scene_transaction = self._scene_transaction, None
+            path, self._scene_transaction_path = self._scene_transaction_path, None
+            return self._complete_open_transaction(transaction, path)
 
     def poll_deferred_load(self):
         """Execute a pending deferred scene load/new/prefab-exit.
@@ -1603,6 +1509,38 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         presentation. Submitted views retain their resources until their GPU
         receipts complete.
         """
+        self._scene_program_preparation.poll()
+        self._poll_shader_hints()
+        if self._load_in_progress or not self.is_loading:
+            return
+        if self._next_scene_open is not None and self._advance_latest_open():
+            return
+        with self._scene_load_scope():
+            self._advance_deferred_load()
+
+    def _advance_latest_open(self) -> bool:
+        transaction = self._scene_transaction
+        interrupted = self._scene_transaction_path or self._deferred_load_path
+        if transaction is not None:
+            # Once the native swap has started, finish publishing that World
+            # before applying the next request and its document decisions.
+            if transaction._native_committed or transaction.is_complete:
+                return False
+            with self._scene_load_scope():
+                if not transaction.cancel():
+                    return False
+            self._scene_transaction = None
+            self._scene_transaction_path = None
+        self._deferred_load_path = None
+        target, discard = self._next_scene_open
+        self._next_scene_open = None
+        if interrupted and same_path(self._current_scene_path, target):
+            self._set_scene_load_state(status="cancelled", path=resolved_path(interrupted))
+            return True
+        self.open_scene(target, discard_changes=discard)
+        return True
+
+    def _advance_deferred_load(self):
         if self._deferred_unload_world_id is not None:
             if self._scene_transaction is not None or self._additive_scene_transaction is not None:
                 return
@@ -1620,7 +1558,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     None,
                 )
                 if replacement is not None:
-                    self.activate_loaded_scene(replacement)
+                    self._activate_loaded_scene(replacement)
             else:
                 # The native active Scene and the editor document can briefly
                 # diverge while a Scene Header activation and an Undo unload
@@ -1637,7 +1575,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     active_binding is not None
                     and self._scene_document_id != active_binding.document_id
                 ):
-                    self.activate_loaded_scene(active)
+                    self._activate_loaded_scene(active)
             self.unregister_loaded_scene(target)
             native.unload_scene(target)
             try:
@@ -1655,7 +1593,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             transaction = self._scene_transaction
             from infernux.lib import _pump_inline_jobs
 
-            _pump_inline_jobs(64)
+            _pump_inline_jobs(256)
             if not transaction.poll():
                 if self._engine is not None:
                     request_frame = getattr(self._engine, "request_full_speed_frame", None)
@@ -1665,10 +1603,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             path = self._scene_transaction_path
             self._scene_transaction = None
             self._scene_transaction_path = None
-            self._load_in_progress = False
             if transaction.succeeded:
                 self._finish_open_scene(
                     path,
+                    scene=transaction._scene,
                     file_state=transaction.file_state,
                     document_reconciliation_count=transaction.document_reconciliation_count,
                     content_prepared=True,
@@ -1676,14 +1614,13 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 )
             else:
                 self._scene_load_failed(path, transaction.error)
-                self._cancel_scene_navigation()
             return
 
         if self._additive_scene_transaction is not None:
             transaction = self._additive_scene_transaction
             from infernux.lib import _pump_inline_jobs
 
-            _pump_inline_jobs(64)
+            _pump_inline_jobs(256)
             if not transaction.poll():
                 if self._engine is not None:
                     request_frame = getattr(self._engine, "request_full_speed_frame", None)
@@ -1696,7 +1633,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             self._additive_scene_transaction = None
             self._additive_scene_transaction_path = None
             self._additive_scene_transaction_guid = None
-            self._load_in_progress = False
             if transaction.succeeded and scene is not None:
                 self._finish_open_scene_additive(
                     scene,
@@ -1715,34 +1651,27 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     except Exception as exc:
                         Debug.log_error(f"Additive scene cleanup failed: {exc}")
                 self._scene_load_failed(path or "", transaction.error)
-                self._deferred_additive_record_history = False
-                self._cancel_scene_navigation()
             return
 
-        if self._load_in_progress:
-            return
         if self._deferred_load_path is not None:
             path = self._deferred_load_path
             self._deferred_load_path = None
-            self._load_in_progress = True
+            reuse_resident = self._deferred_load_reuse_resident
+            self._deferred_load_reuse_resident = False
             try:
-                transaction = self._create_open_scene_transaction(path)
-                if transaction is None:
-                    self._load_in_progress = False
-                    self._cancel_scene_navigation()
+                if reuse_resident and self._open_resident_scene_single(path):
                     return
+                transaction = self._create_open_scene_transaction(path)
+                self._set_scene_load_state(status="loading", path=resolved_path(path))
                 transaction.start()
                 self._scene_transaction = transaction
                 self._scene_transaction_path = resolved_path(path)
             except Exception as exc:
                 self._scene_load_failed(path, str(exc))
-                self._load_in_progress = False
-                self._cancel_scene_navigation()
         elif self._deferred_additive_guid is not None:
             asset_guid = self._deferred_additive_guid
             self._deferred_additive_guid = None
             path = self._scene_path_for_guid(asset_guid)
-            self._load_in_progress = True
             scene = None
             try:
                 from infernux.lib import SceneManager
@@ -1757,10 +1686,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 # owner-safe point (for example, automation double-clicking).
                 resident = self._binding_for_scene_guid(asset_guid)
                 if resident is not None:
-                    self._load_in_progress = False
-                    self._deferred_additive_record_history = False
-                    self._cancel_scene_navigation()
-                    self.activate_loaded_scene(resident.scene)
+                    self._activate_loaded_scene(resident.scene)
                     return
                 scene = native.create_scene(os.path.splitext(os.path.basename(path))[0])
                 transaction = SceneDocumentTransaction(
@@ -1769,6 +1695,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     asset_database=self._asset_database,
                     native_engine=self._native_engine_for_close(),
                     clear_registries=False,
+                    interactive=True,
                     prepare_content=lambda: self._prepare_open_scene_content(scene, path),
                 )
                 transaction.start()
@@ -1782,19 +1709,12 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                     except RuntimeError as cleanup_error:
                         Debug.log_suppressed("SceneManager.unload_failed_additive", cleanup_error)
                 self._scene_load_failed(path, str(exc))
-                self._load_in_progress = False
-                self._deferred_additive_record_history = False
-                self._cancel_scene_navigation()
         elif self._deferred_new_scene:
             self._deferred_new_scene = False
-            self._load_in_progress = True
             try:
                 self._do_new_scene()
             except Exception as exc:
                 Debug.log_error(f"New scene failed: {exc}")
-                self._cancel_scene_navigation()
-            finally:
-                self._load_in_progress = False
 
     # ------------------------------------------------------------------
     # Display helpers
@@ -1813,6 +1733,49 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     # ------------------------------------------------------------------
     # Internal — actual scene operations (no dirty check)
     # ------------------------------------------------------------------
+
+    def _open_resident_scene_single(self, path: str) -> bool:
+        """Reuse a published clean World while retaining normal Single ownership.
+
+        Run at the deferred owner safe point, after document decisions. Explicit
+        discard/reload requests never enter this path: they require disk data.
+        """
+        from infernux.engine.interaction import DocumentRegistry, DocumentState
+        from infernux.lib import SceneManager
+
+        identity, canonical_path = self._scene_asset_from_path(path)
+        binding = self._binding_for_scene_guid(identity)
+        if binding is None:
+            return False
+        registry = DocumentRegistry.instance()
+        document = registry.get(binding.document_id)
+        if document is None or document.is_dirty or document.state is DocumentState.CONFLICT:
+            return False
+        native = SceneManager.instance()
+        scene = binding.scene
+        if native.get_scene_by_world_id(self._world_id(scene)) is not scene:
+            return False
+        departed = self._scene_history_owners(tuple(
+            identifier for identifier in self._loaded_scene_document_ids()
+            if identifier != binding.document_id
+        ))
+        self._prepare_native_scene_swap()
+        native.set_active_scene(scene)
+        self._current_scene_path = canonical_path
+        self._last_loaded_file_state = document.durable_file_state
+        self._replace_scene_document(
+            kind="scene", resource_path=canonical_path, title=document.title, dirty=False,
+        )
+        self._unload_non_active_scenes()
+        self._restore_camera_state(canonical_path)
+        self._remember_last_scene(canonical_path)
+        self._set_scene_load_state(status="loaded", path=canonical_path, error="")
+        self._retire_scene_history(departed)
+        from infernux.gizmos.collector import notify_scene_changed
+
+        notify_scene_changed()
+        self._notify_scene_changed()
+        return True
 
     def _prepare_native_scene_swap(self):
         """Release the active world's view bindings before replacing its objects."""
@@ -1839,17 +1802,20 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         if self._engine.has_renderer:
             self._engine._retire_active_scene_views()
 
-    def _create_open_scene_transaction(self, path: str, *, publish_disk_scripts=True):
-        """Build a path-backed transaction without mutating the live scene."""
+    def _create_open_scene_transaction(
+        self, path: str, *, publish_disk_scripts=True, interactive: bool = True
+    ):
+        """Build a transaction shared by editor opens and runtime preloads."""
         if not path or not os.path.isfile(path):
-            self._scene_load_failed(path, f"Scene file not found: {path}")
-            return None
+            raise FileNotFoundError(f"Scene file not found: {path}")
 
         if not self._is_under_assets(path):
-            self._scene_load_failed(path, "Scene file must be under the project's Assets/ directory.")
-            return None
+            raise ValueError("Scene file must be under the project's Assets/ directory.")
 
-        self._set_scene_load_state(status="loading", path=resolved_path(path), error="")
+        if interactive:
+            hints = self._shader_hint_service()
+            if hints is not None:
+                hints.begin(path, (path,))
 
         from infernux.lib import SceneManager
         sm = SceneManager.instance()
@@ -1877,6 +1843,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             asset_database=self._asset_database,
             native_engine=self._native_engine_for_close(),
             clear_registries=True,
+            interactive=interactive,
             before_commit=before_commit,
             publish_disk_scripts=publish_disk_scripts,
             prepare_content=lambda: self._prepare_open_scene_content(scene, path),
@@ -1892,8 +1859,23 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         document_reconciliation_count: int = 0,
         content_prepared: bool = False,
         content_reconciliation_count: int = 0,
-    ) -> None:
+    ) -> bool:
         """Publish one additive Scene after its owner-safe transaction commits."""
+        from infernux.lib import SceneManager
+        from infernux.engine.interaction import DocumentRegistry
+
+        native = SceneManager.instance()
+        registry = DocumentRegistry.instance()
+        previous_active = native.get_active_scene()
+        previous_path = self._current_scene_path
+        previous_document_id = self._scene_document_id
+        previous_file_state = self._last_loaded_file_state
+        previous_document = registry.get(previous_document_id)
+        previous_views = tuple(previous_document.view_ids) if previous_document is not None else ()
+        existing_documents = {
+            document.document_id: document.controller
+            for document in registry.documents_for_resource(path, guid=asset_guid)
+        }
         try:
             canonical_path = self._scene_path_for_guid(asset_guid)
             if not canonical_path:
@@ -1901,7 +1883,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             if not content_prepared:
                 content_reconciliation_count = int(self._prepare_open_scene_content(scene, canonical_path))
             self.register_loaded_scene(scene, canonical_path)
-            self.activate_loaded_scene(scene)
+            self._activate_loaded_scene(scene)
             self._last_loaded_file_state = file_state
             if content_reconciliation_count or document_reconciliation_count:
                 from infernux.engine.model_instance_sync import _mark_scene_dirty
@@ -1910,40 +1892,43 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             from infernux.gizmos.collector import notify_scene_changed
             notify_scene_changed()
             self._set_scene_load_state(status="loaded_additive", path=resolved_path(path), error="")
-            record_history = self._deferred_additive_record_history
-            self._deferred_additive_record_history = False
-            before = self._pending_scene_before_context
-            self._pending_scene_before_context = None
-            if record_history and before is not None:
-                try:
-                    from infernux.engine.undo import (
-                        AdditiveSceneResidencyCommand,
-                        UndoManager,
-                    )
-
-                    manager = UndoManager.instance()
-                    if manager is not None and not manager.is_executing:
-                        manager.record(
-                            AdditiveSceneResidencyCommand(
-                                self,
-                                asset_guid,
-                                f"Open Scene {os.path.splitext(os.path.basename(path))[0]} Additively",
-                            ),
-                            before_context=before,
-                            # Residency history deliberately keeps the prior Scene
-                            # as its replay barrier.  Redo queues the additive load;
-                            # the completed load then activates the new Scene.  A
-                            # locator for the not-yet-resident Scene would make the
-                            # generic context restorer take its Single-scene path
-                            # before that owner-safe load can finish.
-                            after_context=before,
-                        )
-                except Exception as exc:
-                    Debug.log_error(f"Failed to publish additive Scene history: {exc}")
+            if previous_document_id != self._scene_document_id:
+                self._retire_scene_history(self._scene_history_owners((previous_document_id,)))
             return True
         except Exception as exc:
+            # The native transaction is already finalized. A publication
+            # failure must retire its candidate, rather than leave an
+            # unowned World beside the original authoring Scene.
+            cleanup_errors = []
+            try:
+                if previous_active is not None and previous_active is not scene:
+                    if not self._activate_loaded_scene(previous_active):
+                        native.set_active_scene(previous_active)
+            except Exception as cleanup_error:
+                cleanup_errors.append(f"restore active Scene: {cleanup_error}")
+            self._current_scene_path = previous_path
+            self._scene_document_id = previous_document_id
+            self._last_loaded_file_state = previous_file_state
+            binding = self._loaded_scene_documents.pop(self._world_id(scene), None)
+            try:
+                for view_id in previous_views:
+                    registry.attach_view(previous_document_id, view_id)
+                if binding is not None:
+                    if binding.document_id in existing_documents:
+                        registry.update_metadata(
+                            binding.document_id, controller=existing_documents[binding.document_id],
+                        )
+                    elif binding.document_id != previous_document_id:
+                        registry.unregister(binding.document_id, preserve_dormant=True)
+            except Exception as cleanup_error:
+                cleanup_errors.append(f"retire candidate document: {cleanup_error}")
+            try:
+                native.unload_scene(scene)
+            except Exception as cleanup_error:
+                cleanup_errors.append(f"retire candidate Scene: {cleanup_error}")
+            if cleanup_errors:
+                Debug.log_error("Additive Scene publication cleanup failed: " + "; ".join(cleanup_errors))
             self._scene_load_failed(path, str(exc))
-            self._cancel_scene_navigation()
             return False
 
     def _prepare_open_scene_content(self, scene, path: str, *, runtime_load: bool = False) -> bool:
@@ -1965,6 +1950,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 self._restore_camera_state(path)
             self.sync_all_prefab_instances(scene)
             reconciled = synchronize_scene_model_instances(scene, mark_dirty=False)
+            if not runtime_load and self._engine is not None:
+                from infernux.lib import PhysicsBackend
+                if scene.physics_backend == PhysicsBackend.GPU and not scene.is_preview:
+                    self._scene_program_preparation.request(scene)
             if not runtime_load and self._engine is not None and self._engine.has_renderer:
                 self._engine._prepare_scene_render_assets(wait_for_mesh_uploads=False)
                 from infernux.components.particle_system import ParticleSystem
@@ -1983,7 +1972,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         *,
         scene=None,
         runtime_load: bool = False,
-        record_navigation: bool = True,
         preserve_document: bool = False,
         file_state=None,
         document_reconciliation_count: int = 0,
@@ -2007,6 +1995,11 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 raise ValueError("non-active scene publication must preserve its document")
             if not content_prepared:
                 content_reconciliation_count = int(self._prepare_open_scene_content(scene, path, runtime_load=runtime_load))
+            departed = ()
+            if not runtime_load:
+                owners = ((self.document_id_for_scene(scene),) if preserve_document
+                          else self._loaded_scene_document_ids())
+                departed = self._scene_history_owners(owners)
             if is_active:
                 self._current_scene_path = resolved_path(path)
                 self._last_loaded_file_state = file_state
@@ -2028,40 +2021,49 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 _mark_scene_dirty(scene)
 
             self._set_scene_load_state(status="loaded", path=resolved_path(path), error="")
+            self._retire_scene_history(departed)
 
             from infernux.gizmos.collector import notify_scene_changed
 
             notify_scene_changed()
             if is_active and self._on_scene_changed:
                 self._on_scene_changed()
-            if is_active and not runtime_load and record_navigation:
-                self._publish_scene_navigation(
-                    f"Open Scene {os.path.splitext(os.path.basename(path))[0]}"
-                )
             return True
         except Exception as exc:
             self._scene_load_failed(path, str(exc))
-            self._cancel_scene_navigation()
             return False
 
     def _do_open_scene(
         self,
         path: str,
         *,
-        record_navigation: bool = True,
         preserve_document: bool = False,
     ) -> bool:
         """Synchronously run the same transaction used by deferred loading."""
-        transaction = self._create_open_scene_transaction(path)
-        if transaction is None:
+        if self.is_loading:
             return False
-        transaction.run_to_completion(raise_on_failure=False)
+        with self._scene_load_scope():
+            try:
+                transaction = self._create_open_scene_transaction(path)
+            except (OSError, ValueError) as exc:
+                self._scene_load_failed(path, str(exc))
+                return False
+            self._set_scene_load_state(status="loading", path=resolved_path(path))
+            return self._complete_open_transaction(
+                transaction, path, preserve_document=preserve_document
+            )
+
+    def _complete_open_transaction(
+        self, transaction, path, *, preserve_document: bool = False,
+    ) -> bool:
+        hints = self._scene_shader_hints
+        transaction.run_to_completion(raise_on_failure=False, on_tick=hints.poll if hints else None)
         if not transaction.succeeded:
             self._scene_load_failed(path, transaction.error)
             return False
         return self._finish_open_scene(
             path,
-            record_navigation=record_navigation,
+            scene=transaction._scene,
             preserve_document=preserve_document,
             file_state=transaction.file_state,
             document_reconciliation_count=transaction.document_reconciliation_count,
@@ -2141,7 +2143,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         if not self._finish_open_scene(
             current_path,
             scene=scene,
-            record_navigation=False,
             preserve_document=True,
             file_state=transaction.file_state,
             content_prepared=True,
@@ -2266,104 +2267,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         """Advance controller-owned persistence and durable reload work."""
         return self._advance_pending_external_reload()
 
-    def restore_document_locator(self, locator) -> bool:
-        """Restore a Scene required by the global history replay barrier."""
-        from infernux.engine.interaction import DocumentKind, DocumentRegistry
-
-        if locator is None or locator.key_hint.kind is not DocumentKind.SCENE:
-            return False
-        registry = DocumentRegistry.instance()
-        active = registry.get(self._scene_document_id)
-        if active is not None and active.stable_id == locator.stable_id:
-            return True
-        if self.is_loading or self.is_prefab_mode or self._is_play_mode():
-            return False
-
-        snapshot = self._scene_restore_snapshots.get(locator.stable_id)
-        # A history entry may contain the pre-Save-As session key.  Resolve
-        # the current registry address first so restoring the scene reuses the
-        # original stable identity instead of creating a duplicate document.
-        history_locator = snapshot.locator if snapshot is not None else locator
-        canonical_locator = registry.canonical_locator(history_locator)
-        path = self._locator_resource_path(
-            canonical_locator,
-            snapshot.resource_path if snapshot is not None else "",
-        )
-        if snapshot is None and (not path or not os.path.isfile(path)):
-            return False
-
-        self._archive_active_scene()
-        from infernux.lib import SceneManager
-
-        scene = SceneManager.instance().get_active_scene()
-        if scene is None:
-            scene = SceneManager.instance().create_scene(locator.title or DEFAULT_SCENE_NAME)
-
-        def before_commit():
-            self._prepare_native_scene_swap()
-            from infernux.renderstack.render_stack import RenderStack
-
-            RenderStack.clear_active_instance(scene)
-
-        from infernux.engine.scene_document_transaction import SceneDocumentTransaction
-
-        transaction = SceneDocumentTransaction(
-            scene,
-            document=snapshot.transaction_document() if snapshot is not None else None,
-            path=None if snapshot is not None else path,
-            asset_database=self._asset_database,
-            native_engine=self._native_engine_for_close(),
-            clear_registries=True,
-            before_commit=before_commit,
-        )
-        if not transaction.run_to_completion(raise_on_failure=False):
-            Debug.log_error(
-                f"Scene history restore failed for '{path or locator.title}': "
-                f"{transaction.error}"
-            )
-            return False
-
-        self._current_scene_path = resolved_path(path) if path else None
-        dirty = bool(snapshot and snapshot.revision != snapshot.saved_revision)
-        document = self._replace_scene_document(
-            kind="scene",
-            resource_path=self._current_scene_path or "",
-            title=(canonical_locator.title or (snapshot.title if snapshot is not None else ""))
-            or DEFAULT_SCENE_NAME,
-            dirty=dirty,
-            key_override=canonical_locator.key_hint,
-            stable_id=locator.stable_id,
-            revision=snapshot.revision if snapshot is not None else 0,
-            saved_revision=snapshot.saved_revision if snapshot is not None else 0,
-        )
-        if document.stable_id != locator.stable_id:
-            Debug.log_error(
-                "Scene history restore resolved a different stable document identity: "
-                f"requested={locator.stable_id} actual={document.stable_id} "
-                f"requested_key={locator.key_hint!r} canonical_key={canonical_locator.key_hint!r} "
-                f"document_key={document.key!r} path={path!r}"
-            )
-            return False
-
-        from infernux.renderstack.render_stack import RenderStack
-
-        RenderStack.refresh_active_instance(scene)
-        try:
-            from infernux.components.builtin.sprite_renderer import SpriteRenderer
-
-            SpriteRenderer.init_all_in_scene(scene)
-        except Exception as exc:
-            Debug.log_internal(f"SpriteRenderer init after history restore: {exc}")
-        if self._current_scene_path:
-            self._restore_camera_state(self._current_scene_path)
-        self.sync_all_prefab_instances(scene)
-        from infernux.gizmos.collector import notify_scene_changed
-
-        notify_scene_changed()
-        self._notify_scene_changed()
-        return True
-
-
     def _do_new_scene(self):
         """Create a blank scene with default Camera and Light (no dirty guard)."""
         from infernux.lib import SceneManager
@@ -2396,6 +2299,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         except Exception as exc:
             Debug.log_error(f"Error populating default objects: {exc}")
 
+        departed = self._scene_history_owners(self._loaded_scene_document_ids())
         self._current_scene_path = None
         self._replace_scene_document(
             kind="scene",
@@ -2404,13 +2308,13 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             dirty=True,
         )
         self._unload_non_active_scenes()
+        self._retire_scene_history(departed)
 
         # Invalidate gizmos icon cache (scene objects are new)
         from infernux.gizmos.collector import notify_scene_changed
         notify_scene_changed()
 
         self._notify_scene_changed()
-        self._publish_scene_navigation("New Scene")
 
         try:
             from infernux.components.builtin.sprite_renderer import SpriteRenderer
@@ -2450,15 +2354,6 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
-
-    def _reset_undo_history(self):
-        """Reset undo/redo history after a non-historical scene replacement."""
-        from infernux.engine.undo import UndoManager
-        mgr = UndoManager.instance()
-        if not mgr:
-            return
-        mgr.clear()
-
 
     def _save_camera_state(self, scene_path: str):
         """Save current editor camera state for the given scene path."""

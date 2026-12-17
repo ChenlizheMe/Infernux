@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 from time import perf_counter
 from typing import Callable, Iterable
 
@@ -31,6 +32,11 @@ ACTION_MIN_WIDTH = 80.0
 ACTION_HEIGHT = 28.0
 ACTION_PAD_X = 16.0
 ACTION_GAP = 8.0
+ACTION_SEPARATOR_GAP = 8.0
+
+
+def _action_footer_height(dpi: float) -> float:
+    return (ACTION_HEIGHT + ACTION_SEPARATOR_GAP + 1.0) * dpi
 
 
 def render_editor_activity_progress(
@@ -41,20 +47,19 @@ def render_editor_activity_progress(
     overlay: str = "",
 ) -> None:
     """Render the Editor candy-stripe progress bar matching InfernuxEditorProgress."""
-    if fraction is None:
+    value = -1.0 if fraction is None else max(0.0, min(1.0, float(fraction)))
+    native_bar = getattr(ctx, "editor_activity_progress_bar", None)
+    if callable(native_bar):
+        native_bar(value, float(height), str(overlay))
+    elif fraction is None:
         animation = -1.0 - perf_counter() % 60.0
         ctx.push_style_color(ImGuiCol.PlotHistogram, *Theme.ROLE_ACCENT)
         try:
             ctx.progress_bar(animation, -1.0, float(height) * editor_dpi_scale(ctx), str(overlay))
         finally:
             ctx.pop_style_color(1)
-        return
-    clamped = max(0.0, min(1.0, float(fraction)))
-    native_bar = getattr(ctx, "editor_activity_progress_bar", None)
-    if callable(native_bar):
-        native_bar(clamped, float(height), str(overlay))
     else:
-        ctx.progress_bar(clamped, -1.0, float(height), str(overlay))
+        ctx.progress_bar(value, -1.0, float(height) * editor_dpi_scale(ctx), str(overlay))
 
 
 def render_editor_activity_status(ctx, status: str) -> None:
@@ -65,6 +70,29 @@ def render_editor_activity_status(ctx, status: str) -> None:
         native_row(text)
     elif text:
         ctx.text_wrapped(text)
+
+
+def render_editor_activity_card(
+    ctx,
+    message: str,
+    fraction: float | None,
+    *,
+    detail: str = "",
+    status: str = "",
+    overlay: str = "",
+    height: float = 22.0,
+) -> None:
+    """Draw activity content inside the caller's panel, overlay or modal."""
+    if message:
+        render_editor_activity_status(ctx, message)
+        ctx.spacing()
+    render_editor_activity_progress(ctx, fraction, height=height, overlay=overlay)
+    if detail:
+        ctx.spacing()
+        ctx.text_wrapped(str(detail))
+    if status:
+        ctx.spacing()
+        ctx.text_wrapped(str(status))
 
 
 def begin_editor_modal(
@@ -114,8 +142,8 @@ def render_editor_modal_actions(
 
     # Anchor actual button bounds. Spacing()/Separator()/Spacing() used to
     # add inherited ItemSpacing three times, overflowing the reserved footer.
-    separator_gap = 8.0 * dpi
-    action_block_h = button_h + separator_gap + 1.0 * dpi
+    separator_gap = ACTION_SEPARATOR_GAP * dpi
+    action_block_h = _action_footer_height(dpi)
     remaining = float(ctx.get_content_region_avail_height())
     footer_y = float(ctx.get_cursor_pos_y()) + max(0.0, remaining - action_block_h)
     ctx.set_cursor_pos_y(footer_y)
@@ -145,6 +173,43 @@ def render_editor_modal_actions(
                 ctx.same_line(0.0, gap)
             ctx.set_cursor_pos_x(max(float(ctx.get_cursor_pos_x()), row_x + available - trailing_w))
         _render_action(ctx, action, widths[id(action)], button_h, semantic_prefix)
+
+
+@contextmanager
+def editor_modal_body(ctx, *, actions: bool = True):
+    """Scroll modal content, reserving the action row when one is present.
+
+    The body owns only its child region. Popup lifetime and decision callbacks
+    remain with the caller and the existing ModalService portal.
+    """
+    dpi = editor_dpi_scale(ctx)
+    footer = _action_footer_height(dpi) + Theme.MODAL_ITEM_SPC[1] * dpi if actions else 0.0
+    height = max(1.0, float(ctx.get_content_region_avail_height()) - footer)
+    ctx.begin_child("##editor_modal_body", 0.0, height, False)
+    try:
+        yield
+    finally:
+        ctx.end_child()
+
+
+def render_editor_progress_modal(
+    ctx, *, popup_id, title, semantic_id, request_open, message, progress,
+    status="", detail="", overlay="", actions=(),
+) -> bool:
+    if not begin_editor_modal(
+        ctx, popup_id=popup_id, title=title, semantic_id=semantic_id, request_open=request_open,
+        width=PROGRESS_MODAL_WIDTH, height=PROGRESS_MODAL_HEIGHT,
+    ):
+        return False
+    try:
+        with editor_modal_body(ctx, actions=bool(actions)):
+            render_editor_activity_card(ctx, message, progress, detail=detail, status=status, overlay=overlay)
+            ctx.record_semantic_item("progress", message, False, f"{semantic_id}.progress")
+        if actions:
+            render_editor_modal_actions(ctx, actions, semantic_prefix=semantic_id)
+    finally:
+        end_editor_modal(ctx)
+    return True
 
 
 def _render_action(ctx, action: EditorModalAction, width: float, height: float, semantic_prefix: str) -> None:

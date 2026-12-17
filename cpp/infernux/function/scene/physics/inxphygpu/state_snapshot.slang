@@ -57,6 +57,7 @@ void import_generalized_state(uint3 id : SV_DispatchThreadID)
 void restore_masked_world_slice(uint3 id : SV_DispatchThreadID)
 {
     const uint4 header = restoreMeta[0]; // x: wordsPerWorld, y: entryCount, z: maskByteOffset, w: maskMode (0=u8, 1=u32)
+    id.x += id.z * (LinearDispatchGroupsPerRow * 64u);
     if (id.x >= header.x || id.y >= header.y)
         return;
     const uint4 entry = restoreMeta[1u + id.y]; // x: maskIndex, y: srcWordOffset, z: dstWordOffset
@@ -85,6 +86,18 @@ void initialize_step_scratch(uint3 id : SV_DispatchThreadID)
     const uint index = linearWorkIndex<64>(id);
     if (index < count)
         scratchWords[index] = 0;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void initialize_prefixed_scratch(uint3 id : SV_DispatchThreadID)
+{
+    uint words, prefix, stride;
+    scratchWords.GetDimensions(words, stride);
+    templateWords.GetDimensions(prefix, stride);
+    const uint index = linearWorkIndex<64>(id);
+    if (index < words)
+        scratchWords[index] = index < prefix ? templateWords[index] : 0u;
 }
 
 void writeSnapshot<let IncludeStatus : bool>(uint3 id)

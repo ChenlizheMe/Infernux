@@ -135,6 +135,69 @@ def test_catch_up_publishes_failure_even_when_no_lifecycle_was_created(package_p
     assert state.loaded and not state.error and len(state.lifecycle) == 1
 
 
+def test_catch_up_activates_dependencies_once_and_isolates_failed_sources(package_project):
+    root, manager, _install = package_project
+    library = root / 'StartupLibrary'
+    library.mkdir()
+    (library / 'PublishedStartupLibrary.py').write_text('value = 19\n', encoding='utf-8')
+    sources = {
+        'AAStartupLibrary': '''from infernux.lifecycle import InxPreload
+from pathlib import Path
+import sys
+class AAStartupLibrary(InxPreload):
+    def preload(self, context):
+        root = str(Path(context.project_root) / 'StartupLibrary')
+        sys.path.insert(0, root)
+        __import__('PublishedStartupLibrary')
+        context.add_cleanup(lambda: sys.modules.pop('PublishedStartupLibrary', None))
+''',
+        'StartupProvider': '''from infernux.lifecycle import InxPreload
+class StartupProvider(InxPreload):
+    ready = False
+    calls = 0
+    def preload(self, context):
+        type(self).calls += 1
+        type(self).ready = True
+''',
+        'StartupConsumer': '''from infernux.lifecycle import InxPreload
+from StartupProvider import StartupProvider
+class StartupConsumer(InxPreload):
+    def preload(self, context):
+        assert StartupProvider.ready and StartupProvider.calls == 1
+        self.ready = True
+''',
+        'StartupBroken': FAILURES['body'],
+        'StartupHealthy': GOOD_SOURCE,
+        'ZZStartupLibraryConsumer': '''from infernux.lifecycle import InxPreload
+from PublishedStartupLibrary import value
+class ZZStartupLibraryConsumer(InxPreload):
+    def preload(self, context):
+        assert value == 19
+        self.ready = True
+''',
+    }
+    for name, source in sources.items():
+        path = root / 'Assets' / (name + '.py')
+        path.write_text(source, encoding='utf-8')
+        _ensure_script_guid(str(path), str(root))
+    try:
+        manager.catch_up_preloads()
+        states = {Path(state.source_path).stem: state for state in manager.preloads.states.values()}
+        assert states['StartupProvider'].loaded and states['StartupProvider'].instance.calls == 1
+        assert states['StartupConsumer'].loaded and states['StartupConsumer'].instance.ready
+        assert states['StartupHealthy'].loaded
+        assert states['ZZStartupLibraryConsumer'].loaded and states['ZZStartupLibraryConsumer'].instance.ready
+        assert any('preload-body-rejected' in error for error in manager.preloads.failures.values())
+        manager.catch_up_preloads()
+        assert states['StartupProvider'].instance.calls == 1
+        assert manager.preloads.states[states['StartupConsumer'].identity] is states['StartupConsumer']
+    finally:
+        manager.preloads.unload_all()
+        for name in sources:
+            sys.modules.pop(name, None)
+        sys.modules.pop('PublishedStartupLibrary', None)
+
+
 def test_failed_reload_retires_live_service_and_reports_current_source(package_project):
     root, manager, install = package_project
     state = install('test/live-service', {'runtime/startup.py': GOOD_SOURCE})

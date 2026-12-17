@@ -30,7 +30,8 @@
 #include "particle/ParticleGpuSorter.h"
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
-#include "rhi/RhiBackendHost.h"
+#include "rhi/RhiBackend.h"
+#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
@@ -45,6 +46,7 @@
 #include <core/threading/JobSystem.h>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -67,6 +69,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <platform/filesystem/InxPath.h>
 #include <platform/window/InxView.h>
@@ -131,9 +134,33 @@ void InxRenderer::ResizeRelativeRenderTextures(uint64_t worldId, uint32_t width,
     m_renderTextures.Resize(worldId, width, height);
 }
 
-InxRenderer::InxRenderer(rhi::BackendContext &backend)
+InxRenderer::InxRenderer(rhi::Backend &backend)
 {
-    m_vkCore = rhi::CreateRendererBackendHost(backend, static_cast<int>(ResolveMaxFramesInFlight()));
+    static std::once_flag s_terminateInstalled;
+    std::call_once(s_terminateInstalled, []() {
+        static std::terminate_handler s_previousTerminate = nullptr;
+        s_previousTerminate = std::set_terminate([]() {
+            if (const auto ep = std::current_exception()) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception &ex) {
+                    INXLOG_ERROR("Unhandled C++ exception triggered std::terminate: ", ex.what());
+                } catch (...) {
+                    INXLOG_ERROR("Unhandled non-std C++ exception triggered std::terminate");
+                }
+            } else {
+                INXLOG_ERROR("std::terminate invoked without an active C++ exception");
+            }
+            INXLOG_FLUSH_FILE();
+            if (s_previousTerminate)
+                s_previousTerminate();
+            std::abort();
+        });
+    });
+    m_backend = &backend;
+    m_vkCore = backend.CreateEditorRenderHost(static_cast<int>(ResolveMaxFramesInFlight()));
+    if (!m_vkCore)
+        throw std::runtime_error("This graphics backend does not provide the desktop editor renderer host");
     m_vkCore->SetRenderTextureAssetLoader([this](const std::string &guid) { return LoadRenderTexture(guid); });
     m_view = std::make_unique<InxView>();
     m_view->SetPresentationSuspendHandler([this]() {
@@ -181,6 +208,7 @@ InxRenderer::~InxRenderer()
     m_sceneCameraPreviewGraph.reset();
     m_sceneCameraPreviewTarget.reset();
     m_sceneRenderGraph.reset();
+    m_startupGraphicsPipelines.clear();
 
     m_particleGpuSystemManager.reset();
     m_particleCollisionConsumer.reset();
@@ -234,7 +262,8 @@ void InxRenderer::SetAppMetadata(InxAppMetadata appMetaData)
     m_view->SetAppMetadata(appMetaData);
 }
 
-void InxRenderer::Init(int width, int height, InxAppMetadata appMetaData, const std::string &pipelineCacheDirectory)
+void InxRenderer::Init(int width, int height, InxAppMetadata appMetaData, const std::string &pipelineCacheDirectory,
+                       const std::function<void(const char *, double)> &startupPhase)
 {
     SetAppMetadata(appMetaData);
     if (!m_vkCore) {
@@ -246,14 +275,41 @@ void InxRenderer::Init(int width, int height, InxAppMetadata appMetaData, const 
         throw std::logic_error("Renderer initialization requires the runtime's worker JobSystem");
 
     INXLOG_DEBUG("Init View.");
+    using StartupClock = std::chrono::steady_clock;
+    auto phaseBegin = StartupClock::now();
     m_view->Init(width, height);
+    if (startupPhase)
+        startupPhase("window_create",
+                     std::chrono::duration<double, std::milli>(StartupClock::now() - phaseBegin).count());
+
+    // The RHI backend owns instance, surface, device and queue creation.
+    if (!m_backend)
+        throw std::logic_error("Renderer initialization requires an rhi::Backend");
+
+    rhi::BackendInit backendInit;
+    backendInit.nativeWindow = m_view->GetNativeWindow();
+    backendInit.applicationName = m_appMetadata.appName ? m_appMetadata.appName : "Infernux App";
+    backendInit.engineName = m_rendererMetadata.appName ? m_rendererMetadata.appName : "Infernux";
+    backendInit.pipelineCacheDirectory = pipelineCacheDirectory;
+    backendInit.framesInFlight = static_cast<uint32_t>(ResolveMaxFramesInFlight());
+
+    phaseBegin = StartupClock::now();
+    if (!m_backend->Initialize(backendInit))
+        throw std::runtime_error("Failed to initialize the graphics backend");
+    m_view->RefreshSurfaceExtent();
     m_vkCore->SetWindowSize(static_cast<uint32_t>(m_view->GetFramebufferWidth()),
                             static_cast<uint32_t>(m_view->GetFramebufferHeight()));
+    if (startupPhase)
+        startupPhase("backend_init",
+                     std::chrono::duration<double, std::milli>(StartupClock::now() - phaseBegin).count());
 
-    if (!m_vkCore->InitializeWindowPresentation(*m_view, m_appMetadata, m_rendererMetadata, pipelineCacheDirectory,
-                                                [this] { return PumpStartupEvents(); })) {
-        throw std::runtime_error("Failed to initialize window presentation");
+    phaseBegin = StartupClock::now();
+    if (!m_vkCore->InitializeWindowPresentation([this] { return PumpStartupEvents(); })) {
+        throw std::runtime_error("Failed to initialize renderer presentation");
     }
+    if (startupPhase)
+        startupPhase("presentation_init",
+                     std::chrono::duration<double, std::milli>(StartupClock::now() - phaseBegin).count());
 }
 
 void InxRenderer::PreparePipeline()
@@ -282,9 +338,6 @@ void InxRenderer::PreparePipeline()
         m_sceneRenderTarget->Initialize(800, 600);
         ++m_sceneRenderTargetGeneration;
         pumpStartup();
-
-        // Set initial scene render target size for aspect ratio calculation
-        m_vkCore->SetSceneRenderTargetSize(800, 600);
 
         const char *playerModeFlag = std::getenv("_INFERNUX_PLAYER_MODE");
         const bool playerMode = playerModeFlag != nullptr && playerModeFlag[0] == '1' && playerModeFlag[1] == '\0';
@@ -335,15 +388,28 @@ void InxRenderer::PreparePipeline()
                 // cross-frame synchronization cost. Small systems are faster
                 // and just as safe when their compute graph is recorded on
                 // Graphics, where Vulkan queue order provides the dependency
-                // without a CPU fence or a terminal timeline join.
+                // without a CPU fence or a terminal timeline join. When GPU
+                // physics owns the compute queue, keeping particles inline on
+                // Graphics also avoids blocking physics behind AsyncExport's
+                // wait on finalGraphics.
                 constexpr uint32_t kAsyncParticleCapacityThreshold = 4096;
-                return m_particleGpuSystemManager && m_particleGpuSystemManager->CanExecuteAsync() &&
+                Scene *activeScene = SceneManager::Instance().GetActiveScene();
+                const bool gpuPhysicsActive =
+                    activeScene && activeScene->GetRuntimeWorld() &&
+                    activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
+                return !gpuPhysicsActive && m_particleGpuSystemManager &&
+                       m_particleGpuSystemManager->CanExecuteAsync() &&
                        m_particleGpuSystemManager->TelemetrySnapshot().totalCapacity >= kAsyncParticleCapacityThreshold;
             },
             [this] { return m_particleGpuSystemManager ? m_particleGpuSystemManager->AsyncExecutionGeneration() : 0; },
             [this] {
                 constexpr uint32_t kAsyncParticleCapacityThreshold = 4096;
-                return m_particleGpuSystemManager && m_particleGpuSystemManager->CanRecordPartitioned() &&
+                Scene *activeScene = SceneManager::Instance().GetActiveScene();
+                const bool gpuPhysicsActive =
+                    activeScene && activeScene->GetRuntimeWorld() &&
+                    activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
+                return !gpuPhysicsActive && m_particleGpuSystemManager &&
+                       m_particleGpuSystemManager->CanRecordPartitioned() &&
                        m_particleGpuSystemManager->TelemetrySnapshot().totalCapacity >= kAsyncParticleCapacityThreshold;
             });
 
@@ -468,7 +534,7 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
     auto t0 = Clock::now();
 #endif
     const auto key = [](const SceneRenderGraph *graph) {
-        return std::make_pair(graph->GetRenderViewContext().id, graph->GetObjectBindingIdentity());
+        return std::make_pair(graph->GetRenderViewContext().id, graph->GetGeometryResidencyIdentity());
     };
     // UpdateViewSchedule has already swapped the pending lists. The current
     // schedule owns this frame's geometry, including views awaiting inputs.
@@ -524,10 +590,21 @@ void InxRenderer::SetShaderAssetResolver(std::function<bool(const std::string &,
 
 bool InxRenderer::PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact)
 {
+    return PublishPreparedShaderProgramArtifact(artifact, nullptr);
+}
+
+std::shared_ptr<void> InxRenderer::PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const
+{
+    return m_vkCore ? m_vkCore->ShaderPrograms().PrepareShaderProgramOnWorker(artifact) : nullptr;
+}
+
+bool InxRenderer::PublishPreparedShaderProgramArtifact(const ShaderProgramArtifact &artifact,
+                                                       const std::shared_ptr<void> &prepared)
+{
     if (!m_vkCore)
         return false;
     const bool unchanged = m_vkCore->ShaderPrograms().HasShaderProgramArtifact(artifact.key);
-    if (!m_vkCore->ShaderPrograms().PublishShaderProgramArtifact(artifact))
+    if (!m_vkCore->ShaderPrograms().PublishPreparedShaderProgramArtifact(artifact, prepared))
         return false;
     if (!unchanged && m_screenUIRenderer)
         m_screenUIRenderer->InvalidateMaterialProgram(artifact.key.stages);
@@ -1199,9 +1276,11 @@ void InxRenderer::UpdateSceneLighting()
         if (graph && view && frame && frame->Lighting() && graph->IsViewRequested(m_viewRequestSerial))
             graph->StageCameraLighting(frame->Lighting(), *view);
     };
-    if (const auto *editor = bridge.GetEditorCamera()) {
-        const auto frame = bridge.AcquirePreparedFrameForCamera(editor->GetComponentID());
-        stage(m_sceneRenderGraph.get(), frame, frame ? frame->FindView(editor->GetComponentID()) : nullptr);
+    if (m_sceneRenderGraph && m_sceneRenderGraph->IsViewRequested(m_viewRequestSerial)) {
+        if (const auto *editor = bridge.GetEditorCamera()) {
+            const auto frame = bridge.AcquirePreparedFrameForCamera(editor->GetComponentID());
+            stage(m_sceneRenderGraph.get(), frame, frame ? frame->FindView(editor->GetComponentID()) : nullptr);
+        }
     }
     if (m_cameraPreviewFrame)
         stage(m_sceneCameraPreviewGraph.get(), m_cameraPreviewFrame,
@@ -1620,11 +1699,6 @@ std::unique_ptr<SceneRenderTarget> InxRenderer::ReplaceSceneRenderTarget(uint32_
     ++m_sceneRenderTargetGeneration;
     if (m_captureService)
         m_captureService->InvalidateSource(CaptureSource::Scene, m_sceneRenderTargetGeneration);
-    // Update aspect ratio for projection matrix calculation
-    if (m_vkCore) {
-        m_vkCore->SetSceneRenderTargetSize(width, height);
-    }
-
     // Update scene camera aspect ratio
     SceneRenderBridge::Instance().OnWindowResize(width, height);
     if (m_gui)
@@ -1791,9 +1865,10 @@ void InxRenderer::UpdateParticleCollisionScene()
         return; // Rejected/unrecorded publication remains available for retry.
 
     particle::GpuParticleCollisionSceneSnapshot snapshot;
-    if (m_particleCollisionPublishedRevision == std::numeric_limits<uint64_t>::max())
+    const uint64_t nextRevision = m_particleCollisionPublishedRevision + 1;
+    if (nextRevision == 0)
         throw std::overflow_error("GPU particle collision publication revision exhausted");
-    snapshot.revision = ++m_particleCollisionPublishedRevision;
+    snapshot.revision = nextRevision;
     snapshot.topologyRevision = 1;
     if (scene) {
         // One owner-controlled operation selects the immutable publication,
@@ -1805,8 +1880,16 @@ void InxRenderer::UpdateParticleCollisionScene()
             *scene, m_particleCollisionAcceptedDevice, snapshot.revision, m_particleCollisionConsumer);
         if (!snapshot.device)
             throw std::runtime_error("GPU particle collision export returned no device publication");
+        if (snapshot.device == m_particleCollisionAcceptedDevice) {
+            m_particleCollisionSourceScene = scene;
+            m_particleCollisionEmpty = false;
+            return;
+        }
+        if (snapshot.device->revision > snapshot.revision)
+            snapshot.revision = snapshot.device->revision;
         snapshot.topologyRevision = snapshot.device->topologyRevision;
     }
+    m_particleCollisionPublishedRevision = snapshot.revision;
     std::string error;
     if (!m_particleGpuSystemManager->PublishCollisionScene(snapshot, &error))
         throw std::runtime_error("Failed to publish GPU particle collision scene: " + error);
@@ -2638,3 +2721,4 @@ void InxRenderer::RequestExternalWake()
 }
 
 } // namespace infernux
+

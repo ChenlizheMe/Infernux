@@ -9,6 +9,7 @@ from .editor_modal import (
     EditorModalAction,
     begin_editor_modal,
     end_editor_modal,
+    editor_modal_body,
     render_editor_modal_actions,
 )
 
@@ -34,12 +35,13 @@ def render_unsaved_changes_dialog(
     ):
         return None
 
-    ctx.text_wrapped(t("editor.unsaved.message").format(document=document_title))
-    question_key = "editor.unsaved.before_exit" if action == "exit" else "editor.unsaved.before_close"
-    ctx.text_wrapped(t(question_key))
-    if error:
-        ctx.spacing()
-        ctx.text_wrapped(error)
+    with editor_modal_body(ctx):
+        ctx.text_wrapped(t("editor.unsaved.message").format(document=document_title))
+        question_key = "editor.unsaved.before_exit" if action == "exit" else "editor.unsaved.before_close"
+        ctx.text_wrapped(t(question_key))
+        if error:
+            ctx.spacing()
+            ctx.text_wrapped(error)
     selected: Optional[str] = None
 
     def _choose(value: str) -> None:

@@ -13,6 +13,7 @@ from .editor_modal import (
     EditorModalAction,
     begin_editor_modal,
     end_editor_modal,
+    editor_modal_body,
     render_editor_modal_actions,
 )
 from infernux.engine.interaction import ModalService
@@ -124,20 +125,21 @@ class ProjectDeleteConfirmationCoordinator:
             self._close(ctx)
             end_editor_modal(ctx)
             return
-        if self._load_error:
-            ctx.text_wrapped(t("asset.load_error_message"))
-            ctx.text_wrapped(self._load_error)
-        elif len(self._paths) == 1:
-            message = t("project.delete_confirm_msg").format(
-                name=os.path.basename(self._paths[0])
-            )
-            ctx.text_wrapped(message)
-        else:
-            message = t("project.delete_confirm_multi_msg").format(count=len(self._paths))
-            ctx.text_wrapped(message)
-        if self._error:
-            ctx.spacing()
-            ctx.text_wrapped(t(self._error))
+        with editor_modal_body(ctx):
+            if self._load_error:
+                ctx.text_wrapped(t("asset.load_error_message"))
+                ctx.text_wrapped(self._load_error)
+            elif len(self._paths) == 1:
+                message = t("project.delete_confirm_msg").format(
+                    name=os.path.basename(self._paths[0])
+                )
+                ctx.text_wrapped(message)
+            else:
+                message = t("project.delete_confirm_multi_msg").format(count=len(self._paths))
+                ctx.text_wrapped(message)
+            if self._error:
+                ctx.spacing()
+                ctx.text_wrapped(t(self._error))
         render_editor_modal_actions(
             ctx,
             [

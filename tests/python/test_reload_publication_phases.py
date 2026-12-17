@@ -13,6 +13,31 @@ from infernux.engine.path_utils import path_key
 from infernux.runtime_services import get_runtime_service, remove_runtime_service
 
 
+@pytest.mark.parametrize('pipeline', (False, True))
+def test_published_catalog_classification_uses_accepted_module_not_later_disk(tmp_path, monkeypatch, pipeline):
+    from infernux.engine.reload.modules import ModuleBatch
+    from infernux.engine.reload.source import SourceResult
+    from infernux.renderstack import discovery
+
+    name = 'PublicationCatalogSnapshot'
+    path = tmp_path / (name + '.py')
+    ordinary = b'class Ordinary:\n    pass\n'
+    render = (b'from infernux.renderstack.render_pipeline import RenderPipeline\n'
+              b'class PublishedPipeline(RenderPipeline):\n    name = "Published test"\n')
+    accepted = render if pipeline else ordinary
+    path.write_bytes(ordinary if pipeline else render)
+    batch = ModuleBatch({name: SourceResult(str(path), 1, accepted, compile(accepted, str(path), 'exec'))})
+    try:
+        module = batch.load()[name]
+        assert module.__infernux_pipeline_catalog__ is pipeline
+        monkeypatch.setattr(discovery, '_read_source_inheritance',
+                            lambda path: pytest.fail('Accepted declarations must not reopen disk'))
+        assert discovery.script_may_affect_pipeline_catalog(
+            str(path), published_pipeline=module.__infernux_pipeline_catalog__) is pipeline
+    finally:
+        batch.discard()
+
+
 def _attach(scene, *names):
     obj = scene.create_game_object("Current publication")
     for name in names:

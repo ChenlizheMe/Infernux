@@ -2,23 +2,13 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from infernux.debug import Debug
 from infernux.engine.i18n import t
 
-from .editor_modal import (
-    EditorModalAction,
-    PROGRESS_MODAL_HEIGHT,
-    PROGRESS_MODAL_WIDTH,
-    begin_editor_modal,
-    end_editor_modal,
-    render_editor_activity_progress,
-    render_editor_activity_status,
-    render_editor_modal_actions,
-)
+from .editor_modal import EditorModalAction, render_editor_progress_modal
 
 
 @dataclass(slots=True)
@@ -28,14 +18,11 @@ class _PluginReloadTransaction:
     complete: Callable[[bool, tuple[object, ...], str], None]
     phase: str = "opening"
     message: str = ""
-    progress: float = 0.02
+    progress: float | None = None
     presented_phase: str = ""
     index: int = 0
     states: list[object] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-    cancelled: bool = False
-    phase_started_at: float = field(default_factory=time.monotonic)
-    last_step_at: float = field(default_factory=time.monotonic)
 
 
 class PluginReloadProgressService:
@@ -48,9 +35,6 @@ class PluginReloadProgressService:
     """
 
     MODAL_ID = "editor.plugin_reload_progress"
-    OPENING_MIN_SECONDS = 0.16
-    STEP_MIN_SECONDS = 0.10
-    COMPLETE_MIN_SECONDS = 0.30
     _instance: Optional["PluginReloadProgressService"] = None
 
     @classmethod
@@ -81,6 +65,8 @@ class PluginReloadProgressService:
             is_active=lambda: self.is_active,
             render=self.render,
             cancel=self.cancel,
+            progress=self.progress,
+            post_present=self.post_present_tick,
             allowed_parent_ids={
                 "editor.unsaved_changes",
                 "editor.external_document_conflict",
@@ -111,31 +97,26 @@ class PluginReloadProgressService:
         return True
 
     def cancel(self) -> None:
+        self._finish(False, t("plugins.reload_progress.cancelled"))
+
+    def progress(self):
         transaction = self._transaction
-        if transaction is not None:
-            transaction.cancelled = True
+        return (transaction.message, transaction.progress) if transaction else None
 
     def post_present_tick(self) -> None:
         transaction = self._transaction
-        if transaction is None or transaction.presented_phase != transaction.phase:
+        if transaction is None:
             return
-        now = time.monotonic()
-        if transaction.cancelled:
-            self._finish(False, t("plugins.reload_progress.cancelled"))
+        covered = self._registered_service.active_modal_id != self.MODAL_ID
+        if transaction.presented_phase != transaction.phase and not (covered and transaction.phase == "complete"):
             return
         try:
             if transaction.phase == "opening":
-                if now - transaction.phase_started_at < self.OPENING_MIN_SECONDS:
-                    return
                 transaction.phase = "reloading"
-                transaction.progress = 0.08
+                transaction.progress = 0.0
                 transaction.message = t("plugins.reload_progress.starting")
-                transaction.phase_started_at = now
-                transaction.last_step_at = now
                 return
             if transaction.phase == "reloading":
-                if now - transaction.last_step_at < self.STEP_MIN_SECONDS:
-                    return
                 reference = transaction.references[transaction.index]
                 transaction.message = t("plugins.reload_progress.current").format(
                     reference=reference,
@@ -148,11 +129,9 @@ class PluginReloadProgressService:
                 if error:
                     transaction.errors.append(f"{reference}: {error}")
                 transaction.index += 1
-                transaction.last_step_at = now
                 transaction.progress = transaction.index / len(transaction.references)
                 if transaction.index >= len(transaction.references):
                     transaction.phase = "complete"
-                    transaction.phase_started_at = now
                     transaction.message = (
                         t("plugins.reload_progress.failed").format(count=len(transaction.errors))
                         if transaction.errors
@@ -160,8 +139,6 @@ class PluginReloadProgressService:
                     )
                 return
             if transaction.phase == "complete":
-                if now - transaction.phase_started_at < self.COMPLETE_MIN_SECONDS:
-                    return
                 self._finish(not transaction.errors, "\n".join(transaction.errors))
         except Exception as exc:
             Debug.log_error(f"Plugin reload failed: {exc}")
@@ -181,36 +158,17 @@ class PluginReloadProgressService:
         if transaction is None:
             return False
         title = t("plugins.reload_progress.title")
-        if not begin_editor_modal(
-            ctx,
-            popup_id=f"{title}##plugin_reload_progress",
-            title=title,
-            semantic_id=self.MODAL_ID,
-            request_open=not transaction.presented_phase,
-            width=PROGRESS_MODAL_WIDTH,
-            height=PROGRESS_MODAL_HEIGHT,
+        if not render_editor_progress_modal(
+            ctx, semantic_id=self.MODAL_ID, request_open=not transaction.presented_phase,
+            message=transaction.message, progress=transaction.progress,
+            popup_id=self.MODAL_ID, title=title,
+            status=t("plugins.reload_progress.locked"), overlay=f"{transaction.index} / {len(transaction.references)}",
+            actions=(EditorModalAction(
+                t("plugins.reload_progress.cancel"), "cancel", self.cancel,
+                enabled=transaction.phase != "complete", kind="ghost",
+            ),),
         ):
             return False
-        ctx.text_wrapped(transaction.message)
-        ctx.spacing()
-        overlay = f"{transaction.index} / {len(transaction.references)}"
-        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0, overlay=overlay)
-        ctx.spacing()
-        render_editor_activity_status(ctx, t("plugins.reload_progress.locked"))
-        render_editor_modal_actions(
-            ctx,
-            (
-                EditorModalAction(
-                    t("plugins.reload_progress.cancel"),
-                    "plugin_reload_progress.cancel",
-                    self.cancel,
-                    enabled=transaction.phase != "complete",
-                    kind="ghost",
-                ),
-            ),
-            semantic_prefix=self.MODAL_ID,
-        )
-        end_editor_modal(ctx)
         transaction.presented_phase = transaction.phase
         return True
 

@@ -50,6 +50,13 @@ if(INFERNUX_BUILD_TESTS)
         LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
 
+    infernux_add_native_test(infernux_rhi_render_host_tests tests/native/RhiRenderHostTests.cpp)
+    target_link_libraries(infernux_rhi_render_host_tests PRIVATE infernux_runtime_test_support InfernuxShaderCompiler SDL3::SDL3)
+    add_test(NAME infernux.rhi_render_host COMMAND infernux_rhi_render_host_tests)
+    set_tests_properties(infernux.rhi_render_host PROPERTIES
+        LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
+
     infernux_add_native_test(infernux_render_graph_schedule_tests tests/native/RenderGraphScheduleTests.cpp)
     target_link_libraries(infernux_render_graph_schedule_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.render_graph_schedule COMMAND infernux_render_graph_schedule_tests)
@@ -60,6 +67,12 @@ if(INFERNUX_BUILD_TESTS)
         cpp/infernux/function/renderer/raytracing/RayWideBvh.cpp)
     target_link_libraries(infernux_ray_geometry_tests PRIVATE InfernuxFoundation glm::glm)
     add_test(NAME infernux.ray_geometry COMMAND infernux_ray_geometry_tests)
+
+    infernux_add_native_test(infernux_scene_document_read_cache_tests
+        tests/native/SceneDocumentReadCacheTests.cpp
+        cpp/infernux/function/scene/SceneDocumentReadCache.cpp)
+    target_link_libraries(infernux_scene_document_read_cache_tests PRIVATE InfernuxFoundation)
+    add_test(NAME infernux.scene_document_read_cache COMMAND infernux_scene_document_read_cache_tests)
 
     infernux_add_native_test(infernux_path_tests
         tests/native/PathTests.cpp
@@ -73,6 +86,9 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_frame_work_owner_tests tests/native/FrameWorkOwnerTests.cpp)
     target_link_libraries(infernux_frame_work_owner_tests PRIVATE InfernuxFoundation)
     add_test(NAME infernux.frame_work_owner COMMAND infernux_frame_work_owner_tests)
+
+    infernux_add_native_test(infernux_contact_readback_prefix_tests tests/native/InxPhyGpuContactReadbackTests.cpp)
+    add_test(NAME infernux.contact_readback_prefix COMMAND infernux_contact_readback_prefix_tests)
 
     infernux_add_native_test(infernux_world_ui_occlusion_plan_tests
         tests/native/WorldUIOcclusionPlanTests.cpp
@@ -406,6 +422,10 @@ if(INFERNUX_BUILD_TESTS)
     )
     target_link_libraries(infernux_render_instance_history_tests PRIVATE glm::glm)
     add_test(NAME infernux.render_instance_history COMMAND infernux_render_instance_history_tests)
+    infernux_add_native_test(infernux_vulkan_instance_stream_storage_tests
+        tests/native/VulkanInstanceStreamStorageTests.cpp
+    )
+    add_test(NAME infernux.vulkan_instance_stream_storage COMMAND infernux_vulkan_instance_stream_storage_tests)
 
     infernux_add_native_test(infernux_material_pass_pipeline_tests
         tests/native/MaterialPassPipelineTests.cpp
@@ -569,6 +589,9 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_runtime_frame_barrier_tests
         tests/native/RuntimeFrameBarrierTests.cpp
     )
+    get_filename_component(_physics_archive_directory "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}" DIRECTORY)
+    target_compile_definitions(infernux_runtime_frame_barrier_tests PRIVATE
+        INFERNUX_TEST_PHYSICS_ARCHIVE_DIR="${_physics_archive_directory}")
     target_link_libraries(infernux_runtime_frame_barrier_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.runtime_frame_barrier COMMAND infernux_runtime_frame_barrier_tests)
 
@@ -1321,6 +1344,14 @@ if(INFERNUX_BUILD_TESTS)
         NAME infernux.world_ray_geometry_gpu
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/world_ray_geometry_gpu_test.py
     )
+    add_test(
+        NAME infernux.world_ray_deformation_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/world_ray_deformation_gpu_test.py
+    )
+    add_test(
+        NAME infernux.device_pose_shadow_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/device_pose_shadow_gpu_test.py
+    )
     set_tests_properties(
         infernux.compute_buffer_gpu
         infernux.compute_kernel_gpu
@@ -1331,6 +1362,8 @@ if(INFERNUX_BUILD_TESTS)
         infernux.compute_dynamic_scalar_gpu
         infernux.skinned_culling_gpu
         infernux.world_ray_geometry_gpu
+        infernux.world_ray_deformation_gpu
+        infernux.device_pose_shadow_gpu
         PROPERTIES
         FAIL_REGULAR_EXPRESSION "Validation Error:"
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>"

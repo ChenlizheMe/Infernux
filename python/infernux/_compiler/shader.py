@@ -179,9 +179,15 @@ class _Author(ParameterAuthor):
         self.aliases = (self.alias,)
         if self.domain == "particle":
             self.lighting_mode = "tiled_lighting"
+            self.particle_evaluate_color = "inx_evaluate_color"
+            self.particle_coverage_expr = "inx_evaluate_color"
         self.declare_locals(main.body, parameters=(field.arg for field in arguments[1:]))
         self.local_declarations()
-        self.block(main.body)
+        if self.domain == "particle":
+            self._emit_particle_body(main.body, result, arguments[1].arg if len(arguments) == 2 else None)
+            self.particle_coverage_expr = None
+        else:
+            self.block(main.body)
         semantic = " : SV_Target0" if result in {"float4", "uint4"} else ""
         if self.domain in {"mesh", "particle"} and not self.is_surface:
             argument = self.value_names[arguments[1].arg] if len(arguments) == 2 else ""
@@ -191,8 +197,8 @@ class _Author(ParameterAuthor):
             evaluation_signature = signature or ("InxParticleInput inx_input" if self.domain == "particle" else "")
             coverage = ["    if (!(" + (argument or "inx_input") + ".alpha > 0.0)) discard;"] if self.domain == "particle" else []
             inline = ["[ForceInline]"] if self.domain == "particle" else []
-            specialization = "<let tiled_lighting : bool>" if self.domain == "particle" else ""
-            arguments_specialization = "<tiled_lighting>" if self.domain == "particle" else ""
+            specialization = "<let tiled_lighting : bool, let inx_evaluate_color : bool = true>" if self.domain == "particle" else ""
+            arguments_specialization = "<tiled_lighting, inx_evaluate_color>" if self.domain == "particle" else ""
             evaluator = [self.source_directive(main), *inline,
                     result + " inx_author_fragment" + specialization + "(" + signature + ")",
                     "{", *self.lines, "}", *inline,
@@ -223,8 +229,131 @@ class _Author(ParameterAuthor):
 
 
 
+    def _plan_particle_coverage_hoist(self, body, ctx_arg):
+        if len(body) < 2 or not isinstance(body[-1], ast.Return):
+            return None
+        ret_val = body[-1].value
+        if (not isinstance(ret_val, ast.Call) or ret_val.keywords
+                or self.qualified(ret_val.func) != self.alias + ".vec4"
+                or len(ret_val.args) not in {2, 4}):
+            return None
+        alpha_ast = ret_val.args[-1]
+        for stmt in body[:-1]:
+            if any(isinstance(n, (ast.Return, ast.While, ast.For)) for n in ast.walk(stmt)):
+                return None
+
+        def is_pure_math(expr) -> bool:
+            for n in ast.walk(expr):
+                if isinstance(n, ast.Call):
+                    q = self.qualified(n.func)
+                    op = self.symbol(q)
+                    if op == q or op not in _PURE_PARTICLE_ALPHA_OPS:
+                        return False
+            return True
+
+        if not is_pure_math(alpha_ast):
+            return None
+        lighting_targets = {self.alias + ".lighting.particle_pbr", self.alias + ".lighting.six_way_smoke"}
+        lighting_idxs = {
+            i for i, stmt in enumerate(body[:-1])
+            if any(isinstance(n, ast.Call) and self.qualified(n.func) in lighting_targets for n in ast.walk(stmt))
+        }
+        if not lighting_idxs:
+            return None
+        first_light = min(lighting_idxs)
+        store_counts: dict[str, int] = {}
+        defs: dict[str, set[int]] = {}
+        for i, stmt in enumerate(body[:-1]):
+            for n in ast.walk(stmt):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    store_counts[n.id] = store_counts.get(n.id, 0) + 1
+                    defs.setdefault(n.id, set()).add(i)
+        if "self" in store_counts or (ctx_arg and ctx_arg in store_counts):
+            return None
+        hoist_set: set[int] = set()
+        visited_vars: set[str] = set()
+        ignored_names = {"self", ctx_arg, self.alias, *self.aliases}
+        queue = [
+            n.id for n in ast.walk(alpha_ast)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in ignored_names
+        ]
+        while queue:
+            var = queue.pop()
+            if var in visited_vars:
+                continue
+            visited_vars.add(var)
+            var_defs = defs.get(var)
+            if not var_defs or (var_defs & lighting_idxs):
+                return None
+            if all(d < first_light for d in var_defs):
+                continue
+            if len(var_defs) != 1 or store_counts.get(var, 0) != 1:
+                return None
+            idx = next(iter(var_defs))
+            stmt = body[idx]
+            if (not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1
+                    or not isinstance(stmt.targets[0], ast.Name) or not is_pure_math(stmt.value)):
+                return None
+            hoist_set.add(idx)
+            for n in ast.walk(stmt.value):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in ignored_names:
+                    queue.append(n.id)
+
+        non_derivative_ops = _PURE_PARTICLE_ALPHA_OPS | {
+            "sample_level", "load", "dimensions", "sample_count",
+            "particle_pbr", "six_way_smoke", "lighting.particle_pbr", "lighting.six_way_smoke", "SurfaceData",
+            "view", "camera", "frame_time", "frame_delta_time",
+            "normalize", "cross", "reflect", "refract", "atan2", "asin", "acos",
+            "_view_jitter_pixels", "_view_jitter_delta_uv",
+        }
+
+        def stmt_may_use_derivatives(stmt) -> bool:
+            for n in ast.walk(stmt):
+                if isinstance(n, ast.Call):
+                    q = self.qualified(n.func)
+                    op = self.symbol(q)
+                    if op == q or op not in non_derivative_ops:
+                        return True
+            return False
+
+        last_deriv = max((i for i, stmt in enumerate(body) if stmt_may_use_derivatives(stmt)), default=-1)
+        can_early_discard = last_deriv < first_light
+        if can_early_discard:
+            last_pre_dep = max(
+                (d for var in visited_vars for d in defs.get(var, ()) if d < first_light),
+                default=-1,
+            )
+            hoist_point = min(first_light, max(last_deriv + 1, last_pre_dep + 1))
+        else:
+            hoist_point = first_light
+        return hoist_point, sorted(hoist_set), alpha_ast, can_early_discard
+
+    def _emit_particle_body(self, body, result, ctx_arg):
+        plan = self._plan_particle_coverage_hoist(body, ctx_arg) if result == "float4" else None
+        if plan is None:
+            self.block(body)
+            return
+        hoist_point, hoist_indices, alpha_ast, can_early_discard = plan
+        hoist_lookup = set(hoist_indices)
+        self.block(body[:hoist_point])
+        self.block([body[idx] for idx in hoist_indices])
+        if self.infer(alpha_ast) == "float":
+            alpha_slang = self.visit(alpha_ast)
+            if can_early_discard:
+                self.line(f"float _inx_particle_alpha = {alpha_slang};")
+                self.line("if (!(_inx_particle_alpha >= max(inx_parameters._alpha_clip_threshold, 0.0001))) discard;")
+                self.line("if (!inx_evaluate_color) return float4(0.0, 0.0, 0.0, _inx_particle_alpha);")
+            else:
+                self.line(
+                    f"bool _inx_particle_covered = inx_evaluate_color && "
+                    f"(({alpha_slang}) >= max(inx_parameters._alpha_clip_threshold, 0.0001));"
+                )
+                self.particle_coverage_expr = "_inx_particle_covered"
+        self.block([body[idx] for idx in range(hoist_point, len(body)) if idx not in hoist_lookup])
+
+
 def _particle_passes(result):
-    call = "inx_evaluate_particle<false>(input)"
+    call = "inx_evaluate_particle<false, false>(input)"
     depth = result == "InxFragmentOutput"
     color_depth = "float depth : SV_Depth;" if depth else ""
     picking_result = "InxParticlePickingOutput" if depth else "uint2"
@@ -238,7 +367,7 @@ def _particle_passes(result):
     color = "value.color" if depth else "value"
     color_passes = []
     for prefix, tiled in (("fragment", "false"), ("fragment_forward_plus", "true")):
-        color_call = f"inx_evaluate_particle<{tiled}>(input)"
+        color_call = f"inx_evaluate_particle<{tiled}, true>(input)"
         entry = "fragment_main" if tiled == "false" else prefix
         color_passes.append(f"""
 [shader("fragment")]
@@ -305,9 +434,8 @@ bool inx_bounds_halfspace(float4 plane, float3 center, float3 extent)
 {
     return dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent) >= 0.0;
 }
-void inx_clip_device_bounds(inout InxMeshInput result, uint instance, bool ignore_near = false)
+void inx_clip_device_bounds_mesh_data(inout InxMeshInput result, InxInstanceData data, bool ignore_near = false)
 {
-    InxInstanceData data = inx_instances[instance];
     if ((data.object_flags & 4u) == 0u) return;
     InxWorldBounds bounds = inx_pose_bounds[data.pose_indices.z];
     float3 center = (bounds.minimum.xyz + bounds.maximum.xyz) * 0.5;
@@ -321,16 +449,83 @@ void inx_clip_device_bounds(inout InxMeshInput result, uint instance, bool ignor
         && (ignore_near || inx_bounds_halfspace(clip[3] - clip[2], center, extent));
     if (!visible) result.position = float4(2.0, 2.0, 2.0, 1.0);
 }
+void inx_clip_device_bounds(inout InxMeshInput result, uint instance, bool ignore_near = false)
+{
+    inx_clip_device_bounds_mesh_data(result, inx_instances[instance], ignore_near);
+}
+void inx_clip_device_bounds_data(inout float4 clip_position, InxInstanceData data, bool ignore_near = false)
+{
+    if ((data.object_flags & 4u) == 0u) return;
+    InxWorldBounds bounds = inx_pose_bounds[data.pose_indices.z];
+    float3 center = (bounds.minimum.xyz + bounds.maximum.xyz) * 0.5;
+    float3 extent = (bounds.maximum.xyz - bounds.minimum.xyz) * 0.5;
+    float4x4 clip = mul(inx_view.projection, inx_view.view);
+    bool visible = inx_bounds_halfspace(clip[3] + clip[0], center, extent)
+        && inx_bounds_halfspace(clip[3] - clip[0], center, extent)
+        && inx_bounds_halfspace(clip[3] + clip[1], center, extent)
+        && inx_bounds_halfspace(clip[3] - clip[1], center, extent)
+        && inx_bounds_halfspace(clip[2], center, extent)
+        && (ignore_near || inx_bounds_halfspace(clip[3] - clip[2], center, extent));
+    if (!visible) clip_position = float4(2.0, 2.0, 2.0, 1.0);
+}
+void inx_clip_device_bounds_position(inout float4 clip_position, uint instance, bool ignore_near = false)
+{
+    inx_clip_device_bounds_data(clip_position, inx_instances[instance], ignore_near);
+}
+float3 inx_skin_position_only(InxVertexInput input, InxSkinState skin, StructuredBuffer<InxModelMatrix> bones)
+{
+    if ((skin.flags & 1u) != 0u && skin.bone_count != 0u && input.bone_indices.w != 0x4C494E45u)
+    {
+        uint4 index = skin.bone_offset + min(input.bone_indices, skin.bone_count - 1u);
+        float4x4 matrix = input.bone_weights.x * bones[index.x].value
+                       + input.bone_weights.y * bones[index.y].value
+                       + input.bone_weights.z * bones[index.z].value
+                       + input.bone_weights.w * bones[index.w].value;
+        return mul(matrix, float4(input.position, 1.0)).xyz;
+    }
+    return input.position;
+}
+float3 inx_expand_line_world_position(InxVertexInput input, float3 world_xyz, float4x4 model, float4x4 view)
+{
+    if (input.bone_indices.w == 0x4C494E45u)
+    {
+        float3 normal = inx_transform_normal(model, input.normal);
+        float3 tangent = normalize(mul((float3x3)model, input.tangent.xyz));
+        float3 right = view[0].xyz;
+        float3 up = view[1].xyz;
+        float3 facing = input.bone_indices.z == 0u ? -view[2].xyz : normal;
+        float3 fallback = right - tangent * dot(right, tangent);
+        if (dot(fallback, fallback) < 1.0e-8)
+            fallback = up - tangent * dot(up, tangent);
+        if (dot(fallback, fallback) < 1.0e-10)
+            fallback = abs(tangent.x) < 0.9 ? cross(tangent, float3(1, 0, 0)) : cross(tangent, float3(0, 1, 0));
+        fallback = normalize(fallback);
+        float3 side = cross(facing, tangent);
+        float side_length = length(side);
+        if (side_length > 0.20)
+            side /= side_length;
+        else if (side_length > 1.0e-6)
+        {
+            side /= side_length;
+            if (dot(fallback, side) < 0.0) fallback = -fallback;
+            side = normalize(lerp(fallback, side, smoothstep(0.025, 0.20, side_length)));
+        }
+        else side = fallback;
+        world_xyz += side * input.bone_weights.x;
+    }
+    return world_xyz;
+}
 """
 
 _VERTEX_DEFORM = """
-InxVertexInput inx_apply_vertex(InxVertexInput input, uint instance, float time, float4x4 model)
+[ForceInline]
+InxVertexInput inx_apply_vertex_data(InxVertexInput input, InxInstanceData data, float time, float4x4 model)
 {
     InxVertexContext context;
     context.time = time;
     context.delta_time = inx_globals.time.w;
-    context.object_id = inx_instances[instance].object_id;
-    context.layer_mask = inx_instances[instance].layer_mask;
+    context.object_id = data.object_id;
+    context.layer_mask = data.layer_mask;
     context.model_matrix = model;
     InxVertexData vertex = inx_vertex_author::deform(inx_vertex_data(input), context);
     input.position = vertex.position_os;
@@ -340,6 +535,11 @@ InxVertexInput inx_apply_vertex(InxVertexInput input, uint instance, float time,
     input.uv0 = vertex.uv0;
     input.uv1 = vertex.uv1;
     return input;
+}
+[ForceInline]
+InxVertexInput inx_apply_vertex(InxVertexInput input, uint instance, float time, float4x4 model)
+{
+    return inx_apply_vertex_data(input, inx_instances[instance], time, model);
 }
 """
 
@@ -355,24 +555,103 @@ float4 inx_project_vertex(InxMeshInput vertex)
 """
 
 
-def _mesh_instance_entries(entry, implementation):
-    return f"""
+_VERTEX_LOC_FIELDS = {
+    0: ("float3", "position", "TEXCOORD0"),
+    1: ("float3", "normal", "TEXCOORD1"),
+    2: ("float4", "tangent", "TEXCOORD2"),
+    3: ("float3", "color", "TEXCOORD3"),
+    4: ("float2", "uv0", "TEXCOORD4"),
+    5: ("uint4", "bone_indices", "TEXCOORD5"),
+    6: ("float4", "bone_weights", "TEXCOORD6"),
+    7: ("float2", "uv1", "TEXCOORD7"),
+}
+_RIGID_MESH_LOCS = (0, 1, 2, 3, 4, 7)
+
+
+def _narrow_vertex_input(locs: tuple[int, ...], emitted: set[tuple[int, ...]]) -> tuple[str, str, str]:
+    canonical = tuple(sorted(set(locs)))
+    if canonical == (0, 1, 2, 3, 4, 5, 6, 7):
+        return "", "InxVertexInput", ""
+    suffix = "".join(str(loc) for loc in canonical)
+    struct_name = f"InxVertexInput_{suffix}"
+    widen_name = f"_inx_widen_vertex_{suffix}"
+    decl = ""
+    if canonical not in emitted:
+        emitted.add(canonical)
+        fields = "\n".join(
+            f"    [[vk::location({loc})]] {_VERTEX_LOC_FIELDS[loc][0]} {_VERTEX_LOC_FIELDS[loc][1]} : {_VERTEX_LOC_FIELDS[loc][2]};"
+            for loc in canonical
+        )
+        copies = "\n".join(
+            f"    v.{_VERTEX_LOC_FIELDS[loc][1]} = src.{_VERTEX_LOC_FIELDS[loc][1]};"
+            for loc in canonical
+        )
+        decl = (
+            f"\nstruct {struct_name}\n{{\n{fields}\n}};\n"
+            f"[ForceInline]\nInxVertexInput {widen_name}({struct_name} src)\n{{\n"
+            f"    InxVertexInput v = (InxVertexInput)0;\n{copies}\n    return v;\n}}\n"
+        )
+    return decl, struct_name, widen_name
+
+
+def _deform_vertex_locs(vertex) -> frozenset[int]:
+    if vertex is None:
+        return frozenset()
+    if len(vertex.methods) != 1 or vertex.methods[0].name != "deform" or vertex.dependencies:
+        return frozenset(_RIGID_MESH_LOCS)
+    method = vertex.methods[0]
+    if len(method.args.args) != 3:
+        return frozenset(_RIGID_MESH_LOCS)
+    v_arg = method.args.args[1].arg
+    attr_to_loc = {"position_os": 0, "normal_os": 1, "tangent_os": 2, "color": 3, "uv0": 4, "uv1": 7}
+    parent_map = {child: parent for parent in ast.walk(method) for child in ast.iter_child_nodes(parent)}
+    read_locs: set[int] = set()
+    for node in ast.walk(method):
+        if isinstance(node, ast.Name) and node.id == v_arg:
+            if isinstance(node.ctx, ast.Store):
+                return frozenset(_RIGID_MESH_LOCS)
+            parent = parent_map.get(node)
+            if isinstance(parent, ast.Return) and parent.value is node:
+                continue
+            if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in attr_to_loc:
+                if not isinstance(parent.ctx, ast.Store):
+                    read_locs.add(attr_to_loc[parent.attr])
+                continue
+            return frozenset(_RIGID_MESH_LOCS)
+    return frozenset(read_locs)
+
+
+def _mesh_instance_entries(entry, implementation, result_type="InxMeshInput", semantics="",
+                           visible_implementation=None, *, input_locs=None, visible_locs=None, emitted_structs=None):
+    vis_impl = visible_implementation or implementation
+    emitted = emitted_structs if emitted_structs is not None else set()
+    decl_a, type_a, widen_a = (
+        _narrow_vertex_input(input_locs, emitted) if input_locs is not None else ("", "InxVertexInput", "")
+    )
+    decl_b, type_b, widen_b = (
+        _narrow_vertex_input(visible_locs, emitted) if visible_locs is not None else ("", "InxVertexInput", "")
+    )
+    arg_a = f"{widen_a}(input)" if widen_a else "input"
+    arg_b = f"{widen_b}(input)" if widen_b else "input"
+    return f"""{decl_a}{decl_b}
 [shader("vertex")]
-InxMeshInput {entry}(InxVertexInput input, uint instance : SV_VulkanInstanceID)
+{result_type} {entry}({type_a} input, uint instance : SV_VulkanInstanceID){semantics}
 {{
-    return {implementation}(input, instance);
+    return {implementation}({arg_a}, instance);
 }}
 [shader("vertex")]
-InxMeshInput {entry}_visible(InxVertexInput input, [[vk::location(8)]] uint instance : TEXCOORD8)
+{result_type} {entry}_visible({type_b} input, [[vk::location(8)]] uint instance : TEXCOORD8){semantics}
 {{
-    return {implementation}(input, instance);
+    return {vis_impl}({arg_b}, instance);
 }}
 """
 
 
-def _mesh_vertex(*, deform=False, project=False):
+def _mesh_vertex(*, deform=False, project=False, emitted_structs=None):
     deformation = ("input = inx_apply_vertex(input, instance, inx_globals.time.x, inx_current_model(instance));"
                    if deform else "")
+    rigid_deformation = ("input = inx_apply_vertex_data(input, data, inx_globals.time.x, model);"
+                         if deform else "")
     projection = "result.position = inx_project_vertex(result);" if project else ""
     return _MESH_RESOURCES + f'''
 InxMeshInput inx_mesh_vertex(InxVertexInput input, uint instance)
@@ -380,6 +659,13 @@ InxMeshInput inx_mesh_vertex(InxVertexInput input, uint instance)
     {deformation}
     input = inx_skin_vertex(input, inx_skins[instance], inx_bones);
     return inx_transform_vertex(input, inx_current_model(instance), inx_view.view, inx_view.projection, inx_instances[instance]);
+}}
+InxMeshInput inx_mesh_rigid_vertex(InxVertexInput input, uint instance, out InxInstanceData data)
+{{
+    data = inx_instances[instance];
+    float4x4 model = inx_models[(data.object_flags & 4u) != 0u ? data.pose_indices.x : instance].value;
+    {rigid_deformation}
+    return inx_transform_rigid_vertex(input, model, inx_view.view, inx_view.projection, data);
 }}
 {_VERTEX_PROJECT if project else ""}
 InxMeshInput inx_finish_mesh_vertex(InxVertexInput input, uint instance)
@@ -389,7 +675,17 @@ InxMeshInput inx_finish_mesh_vertex(InxVertexInput input, uint instance)
     inx_clip_device_bounds(result, instance);
     return result;
 }}
-''' + _mesh_instance_entries("vertex_main", "inx_finish_mesh_vertex")
+InxMeshInput inx_finish_mesh_rigid_vertex(InxVertexInput input, uint instance)
+{{
+    InxInstanceData data;
+    InxMeshInput result = inx_mesh_rigid_vertex(input, instance, data);
+    {projection}
+    inx_clip_device_bounds_mesh_data(result, data);
+    return result;
+}}
+''' + _mesh_instance_entries("vertex_main", "inx_finish_mesh_vertex",
+                             visible_implementation="inx_finish_mesh_rigid_vertex",
+                             visible_locs=_RIGID_MESH_LOCS, emitted_structs=emitted_structs)
 
 
 _SURFACE_PASSES = """
@@ -409,9 +705,17 @@ InxMeshInput inx_finish_shadow_vertex(InxVertexInput input, uint instance)
         result.position.z = min(result.position.z, result.position.w);
     result.view_depth = 0.0;
     inx_clip_device_bounds(result, instance, inx_shadow_parameters.light_vector.w < 0.5);
-    float4 p = result.position;
-    float4 viewport = inx_shadow_parameters.atlas_viewport;
-    result.motion_current_clip = float4(float2(p.x, -p.y) * viewport.xy + p.w * viewport.zw, p.zw);
+    return result;
+}
+InxMeshInput inx_finish_shadow_rigid_vertex(InxVertexInput input, uint instance)
+{
+    InxInstanceData data;
+    InxMeshInput result = inx_mesh_rigid_vertex(input, instance, data);
+    bool ignore_near = inx_shadow_parameters.light_vector.w < 0.5;
+    if (ignore_near)
+        result.position.z = min(result.position.z, result.position.w);
+    result.view_depth = 0.0;
+    inx_clip_device_bounds_mesh_data(result, data, ignore_near);
     return result;
 }
 InxMeshInput inx_finish_motion_vertex(InxVertexInput input, uint instance)
@@ -431,6 +735,146 @@ InxMeshInput inx_finish_motion_vertex(InxVertexInput input, uint instance)
     inx_clip_device_bounds(result, instance);
     return result;
 }
+InxMeshInput inx_finish_motion_rigid_vertex(InxVertexInput input, uint instance)
+{
+    InxVertexInput raw_input = input;
+    InxInstanceData history;
+    InxMeshInput result = inx_mesh_rigid_vertex(input, instance, history);
+    result.motion_current_clip = float4(result.position.x, -result.position.y, result.position.zw);
+    result.motion_previous_clip = result.motion_current_clip;
+    if ((history.object_flags & 1u) != 0u)
+    {
+        InxVertexInput prev_input = raw_input;
+        // $MOTION_PREV_RIGID_DEFORM
+        float4 previous_clip = mul(inx_view.previous_view_projection, mul(inx_previous_model(history), float4(prev_input.position, 1.0)));
+        result.motion_previous_clip = previous_clip;
+    }
+    inx_clip_device_bounds_mesh_data(result, history);
+    return result;
+}
+struct InxOpaqueMotionInput
+{
+    float4 position : SV_Position;
+    float3 position_ws : TEXCOORD0;
+    nointerpolation uint object_flags : TEXCOORD1;
+    nointerpolation uint surface_id : TEXCOORD2;
+    float4 motion_current_clip : TEXCOORD3;
+    float4 motion_previous_clip : TEXCOORD4;
+};
+float4 inx_finish_shadow_position_only(inout InxVertexInput input, uint instance)
+{
+    float4x4 model = inx_current_model(instance);
+    // $SHADOW_DEFORM
+    float3 local_pos = inx_skin_position_only(input, inx_skins[instance], inx_bones);
+    float3 world_pos = mul(model, float4(local_pos, 1.0)).xyz;
+    world_pos = inx_expand_line_world_position(input, world_pos, model, inx_view.view);
+    if (input.bone_indices.w == 0x4C494E45u && input.bone_weights.z > 0.0)
+    {
+        float4 light = inx_shadow_parameters.light_vector;
+        float3 toward_light = light.w < 0.5 ? light.xyz : light.xyz - world_pos;
+        world_pos -= normalize(toward_light) * (2.0 * abs(input.bone_weights.x) * input.bone_weights.z);
+    }
+    float4 clip_pos = mul(inx_view.projection, mul(inx_view.view, float4(world_pos, 1.0)));
+    clip_pos.y = -clip_pos.y;
+    if (inx_shadow_parameters.light_vector.w < 0.5)
+        clip_pos.z = min(clip_pos.z, clip_pos.w);
+    inx_clip_device_bounds_position(clip_pos, instance, inx_shadow_parameters.light_vector.w < 0.5);
+    return clip_pos;
+}
+float4 inx_finish_shadow_position_only_rigid(inout InxVertexInput input, uint instance)
+{
+    InxInstanceData data = inx_instances[instance];
+    float4x4 model = inx_models[(data.object_flags & 4u) != 0u ? data.pose_indices.x : instance].value;
+    // $SHADOW_RIGID_DEFORM
+    float3 world_pos = mul(model, float4(input.position, 1.0)).xyz;
+    float4 clip_pos = mul(inx_view.projection, mul(inx_view.view, float4(world_pos, 1.0)));
+    clip_pos.y = -clip_pos.y;
+    bool ignore_near = inx_shadow_parameters.light_vector.w < 0.5;
+    if (ignore_near)
+        clip_pos.z = min(clip_pos.z, clip_pos.w);
+    inx_clip_device_bounds_data(clip_pos, data, ignore_near);
+    return clip_pos;
+}
+float4 inx_finish_shadow_opaque_vertex(InxVertexInput input, uint instance)
+{
+    return inx_finish_shadow_position_only(input, instance);
+}
+float4 inx_finish_shadow_opaque_rigid_vertex(InxVertexInput input, uint instance)
+{
+    return inx_finish_shadow_position_only_rigid(input, instance);
+}
+InxOpaqueMotionInput inx_finish_motion_position_only(inout InxVertexInput input, uint instance)
+{
+    InxVertexInput raw_input = input;
+    float4x4 model = inx_current_model(instance);
+    // $SHADOW_DEFORM
+    InxSkinState current_skin = inx_skins[instance];
+    float3 local_pos = inx_skin_position_only(input, current_skin, inx_bones);
+    float3 world_pos = mul(model, float4(local_pos, 1.0)).xyz;
+    world_pos = inx_expand_line_world_position(input, world_pos, model, inx_view.view);
+    float4 raw_clip = mul(inx_view.projection, mul(inx_view.view, float4(world_pos, 1.0)));
+    InxInstanceData history = inx_instances[instance];
+    InxOpaqueMotionInput result;
+    result.position = float4(raw_clip.x, -raw_clip.y, raw_clip.zw);
+    result.position_ws = world_pos;
+    result.object_flags = history.object_flags;
+    result.surface_id = history.pose_indices.w;
+    result.motion_current_clip = raw_clip;
+    result.motion_previous_clip = raw_clip;
+    if ((history.object_flags & 1u) != 0u)
+    {
+        InxSkinState prev_skin = current_skin;
+        prev_skin.bone_offset = prev_skin.previous_bone_offset;
+        InxVertexInput prev_input = raw_input;
+        // $MOTION_PREV_DEFORM
+        float3 previous_local = inx_skin_position_only(prev_input, prev_skin, inx_bones);
+        result.motion_previous_clip = mul(inx_view.previous_view_projection, mul(inx_previous_model(history), float4(previous_local, 1.0)));
+    }
+    inx_clip_device_bounds_position(result.position, instance);
+    return result;
+}
+InxOpaqueMotionInput inx_finish_motion_position_only_rigid(inout InxVertexInput input, uint instance)
+{
+    InxVertexInput raw_input = input;
+    InxInstanceData history = inx_instances[instance];
+    float4x4 model = inx_models[(history.object_flags & 4u) != 0u ? history.pose_indices.x : instance].value;
+    // $MOTION_RIGID_DEFORM
+    float3 world_pos = mul(model, float4(input.position, 1.0)).xyz;
+    float4 raw_clip = mul(inx_view.projection, mul(inx_view.view, float4(world_pos, 1.0)));
+    InxOpaqueMotionInput result;
+    result.position = float4(raw_clip.x, -raw_clip.y, raw_clip.zw);
+    result.position_ws = world_pos;
+    result.object_flags = history.object_flags;
+    result.surface_id = history.pose_indices.w;
+    result.motion_current_clip = raw_clip;
+    result.motion_previous_clip = raw_clip;
+    if ((history.object_flags & 1u) != 0u)
+    {
+        InxVertexInput prev_input = raw_input;
+        // $MOTION_PREV_RIGID_DEFORM
+        result.motion_previous_clip = mul(inx_view.previous_view_projection, mul(inx_previous_model(history), float4(prev_input.position, 1.0)));
+    }
+    inx_clip_device_bounds_data(result.position, history);
+    return result;
+}
+InxOpaqueMotionInput inx_finish_motion_opaque_vertex(InxVertexInput input, uint instance)
+{
+    return inx_finish_motion_position_only(input, instance);
+}
+InxOpaqueMotionInput inx_finish_motion_opaque_rigid_vertex(InxVertexInput input, uint instance)
+{
+    return inx_finish_motion_position_only_rigid(input, instance);
+}
+bool inx_opaque_motion_has_history(InxOpaqueMotionInput input)
+{
+    return (input.object_flags & 1u) != 0u &&
+           input.motion_current_clip.w > 0.0 && input.motion_previous_clip.w > 0.0;
+}
+float2 inx_opaque_motion_vector(InxOpaqueMotionInput input)
+{
+    return inx_opaque_motion_has_history(input)
+        ? inx_raster_motion(input.motion_current_clip, input.motion_previous_clip) : float2(0.0);
+}
 [shader("fragment")]
 float4 fragment_main(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
 {
@@ -444,31 +888,46 @@ float4 fragment_forward_plus(InxMeshInput input, bool front_facing : SV_IsFrontF
 [shader("fragment")]
 void fragment_depth(InxMeshInput input, bool front_facing : SV_IsFrontFace)
 {
-    inx_evaluate_surface(input, front_facing);
+    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
+        inx_evaluate_surface(input, front_facing);
 }
 [shader("fragment")]
-float fragment_shadow(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Depth
+void fragment_shadow(InxMeshInput input, bool front_facing : SV_IsFrontFace)
 {
-    // Evaluate the projected caster plane at the atlas texel center, even on grazing triangles.
-    float3 projected = input.motion_current_clip.xyz / input.motion_current_clip.w;
-    float3 plane = cross(ddx(projected), ddy(projected));
-    float depth = plane.z != 0.0
-        ? projected.z - dot(plane.xy, input.position.xy - projected.xy) / plane.z : input.position.z;
-    inx_evaluate_surface(input, front_facing);
-    return saturate(depth);
+    // The single-sample atlas uses the rasterizer's depth at the texel center.
+    // Retain alpha discard without exporting depth, so occluded fragments can test depth early.
+    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
+        inx_evaluate_surface(input, front_facing);
+}
+[shader("fragment")]
+void fragment_shadow_opaque()
+{
 }
 [shader("fragment")]
 uint2 fragment_picking(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
 {
-    inx_evaluate_surface(input, front_facing);
+    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
+        inx_evaluate_surface(input, front_facing);
+    return input.object_id;
+}
+[shader("fragment")]
+uint2 fragment_picking_opaque(InxMeshInput input) : SV_Target0
+{
     return input.object_id;
 }
 [shader("fragment")]
 float2 fragment_motion(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
 {
-    inx_evaluate_surface(input, front_facing);
+    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
+        inx_evaluate_surface(input, front_facing);
     return inx_mesh_has_motion_history(input)
         ? inx_mesh_motion(input) - inx_view_jitter_delta_uv() : float2(0.0);
+}
+[shader("fragment")]
+float2 fragment_motion_opaque(InxOpaqueMotionInput input) : SV_Target0
+{
+    return inx_opaque_motion_has_history(input)
+        ? inx_raster_motion(input.motion_current_clip, input.motion_previous_clip) - inx_view_jitter_delta_uv() : float2(0.0);
 }
 [shader("fragment")]
 float4 fragment_normal(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
@@ -619,31 +1078,60 @@ InxGBufferOutput fragment_gbuffer(InxMeshInput input, bool front_facing : SV_IsF
 
 // Raster depth determines coverage. A ray starts on the original triangle:
 // subpixel snapping can place its unprojected depth on either side of that plane.
-float inx_ray_receiver_depth(InxMeshInput input, float3 plane_normal)
+float inx_ray_receiver_depth(float4 clip_position, float3 position_ws, float3 plane_normal)
 {
-    float2 ndc = input.position.xy * inx_globals.screen_params.zw * 2.0 - 1.0;
-    float4 point = mul(inx_view.inverse_view_projection, float4(ndc, input.position.z, 1.0));
+    float2 ndc = clip_position.xy * inx_globals.screen_params.zw * 2.0 - 1.0;
+    float4 point = mul(inx_view.inverse_view_projection, float4(ndc, clip_position.z, 1.0));
     float4 step_z = mul(inx_view.inverse_view_projection, float4(0.0, 0.0, 1.0, 0.0));
-    float residual = dot(plane_normal, input.position_ws * point.w - point.xyz);
-    float slope = dot(plane_normal, step_z.xyz - input.position_ws * step_z.w);
-    return slope != 0.0 ? saturate(input.position.z + residual / slope) : input.position.z;
+    float residual = dot(plane_normal, position_ws * point.w - point.xyz);
+    float slope = dot(plane_normal, step_z.xyz - position_ws * step_z.w);
+    return slope != 0.0 ? saturate(clip_position.z + residual / slope) : clip_position.z;
 }
 
+struct InxRaySurfaceOutput
+{
+    uint4 witness : SV_Target0;
+    float2 motion : SV_Target1;
+};
+
 [shader("fragment")]
-uint4 fragment_ray_surface(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
+InxRaySurfaceOutput fragment_ray_surface(InxMeshInput input, bool front_facing : SV_IsFrontFace)
 {
     // Form the plane before coverage can discard a lane in this derivative quad.
     float3 normal = cross(ddx(input.position_ws), ddy(input.position_ws));
-    inx_evaluate_surface(input, front_facing);
+    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
+        inx_evaluate_surface(input, front_facing);
+    bool has_history = inx_mesh_has_motion_history(input);
+    float2 raw_motion = inx_mesh_motion(input);
+    float2 out_motion = has_history ? raw_motion - inx_view_jitter_delta_uv() : float2(0.0);
     float length_squared = dot(normal, normal);
     if (!(length_squared > 0.0))
-        return uint4(0u);
+        return {uint4(0u), out_motion};
     float3 toward_eye = inx_camera_toward_eye(input.position_ws);
     normal *= (dot(normal, toward_eye) < 0.0 ? -1.0 : 1.0) * rsqrt(length_squared);
     float2 encoded = inx_encode_surface_normal(normal);
-    uint depth_and_motion = $depth::pack_ray_surface_depth(input.position.z, inx_ray_receiver_depth(input, normal),
-                                                          input.motion_previous_clip, inx_mesh_has_motion_history(input));
-    return uint4(input.surface_id, packHalf2x16(encoded), packHalf2x16(inx_mesh_motion(input)), depth_and_motion);
+    uint depth_and_motion = $depth::pack_ray_surface_depth(
+        input.position.z, inx_ray_receiver_depth(input.position, input.position_ws, normal),
+        input.motion_previous_clip, has_history);
+    return {uint4(input.surface_id, packHalf2x16(encoded), packHalf2x16(raw_motion), depth_and_motion), out_motion};
+}
+[shader("fragment")]
+InxRaySurfaceOutput fragment_ray_surface_opaque(InxOpaqueMotionInput input)
+{
+    float3 normal = cross(ddx(input.position_ws), ddy(input.position_ws));
+    bool has_history = inx_opaque_motion_has_history(input);
+    float2 raw_motion = has_history ? inx_raster_motion(input.motion_current_clip, input.motion_previous_clip) : float2(0.0);
+    float2 out_motion = has_history ? raw_motion - inx_view_jitter_delta_uv() : float2(0.0);
+    float length_squared = dot(normal, normal);
+    if (!(length_squared > 0.0))
+        return {uint4(0u), out_motion};
+    float3 toward_eye = inx_camera_toward_eye(input.position_ws);
+    normal *= (dot(normal, toward_eye) < 0.0 ? -1.0 : 1.0) * rsqrt(length_squared);
+    float2 encoded = inx_encode_surface_normal(normal);
+    uint depth_and_motion = $depth::pack_ray_surface_depth(
+        input.position.z, inx_ray_receiver_depth(input.position, input.position_ws, normal),
+        input.motion_previous_clip, has_history);
+    return {uint4(input.surface_id, packHalf2x16(encoded), packHalf2x16(raw_motion), depth_and_motion), out_motion};
 }
 """
 
@@ -715,6 +1203,228 @@ def _read_fragment(source, source_path, reader=None, graph=None, *, author_type=
     return _FragmentSource(author, graph, declaration, main, helpers, shading_model, dependencies, info)
 
 
+_UV_ONLY_SHADOW_OPS = frozenset({
+    "sample", "sample_level", "_surface_sample",
+    "vec2", "vec3", "vec4", "float", "int", "uint", "bool",
+    "sin", "cos", "tan", "abs", "min", "max", "clamp", "saturate",
+    "lerp", "mix", "smoothstep", "step", "dot", "length", "distance",
+    "frac", "floor", "ceil", "round", "sqrt", "rsqrt", "pow",
+    "exp", "exp2", "log", "log2", "fmod", "select",
+})
+_PURE_PARTICLE_ALPHA_OPS = _UV_ONLY_SHADOW_OPS - frozenset({"sample", "sample_level", "_surface_sample"})
+
+
+def _shadow_alpha_uv_analysis(fragment: _FragmentSource) -> tuple[bool, bool, bool, frozenset[str]]:
+    shader_id = fragment.info["shader_id"]
+    if shader_id == "infernux/lit":
+        return True, True, True, frozenset()
+    if shader_id == "infernux/unlit":
+        return True, True, False, frozenset()
+    if fragment.helpers or len(fragment.main.args.args) != 2:
+        return False, False, False, frozenset()
+    author = fragment.author
+    ctx_name = fragment.main.args.args[1].arg
+    assigned: dict[str, list[ast.AST]] = {}
+    alphas: list[ast.AST] = []
+
+    def walk_stmts(stmts, conds) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                next_conds = (*conds, stmt.test)
+                if not walk_stmts(stmt.body, next_conds) or not walk_stmts(stmt.orelse, next_conds):
+                    return False
+            elif isinstance(stmt, ast.While):
+                next_conds = (*conds, stmt.test)
+                if not walk_stmts(stmt.body, next_conds) or not walk_stmts(stmt.orelse, next_conds):
+                    return False
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            assigned.setdefault(sub.id, []).extend((*conds, stmt.value))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                for sub in ast.walk(stmt.target):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and stmt.value is not None:
+                        assigned.setdefault(sub.id, []).extend((*conds, stmt.value))
+            elif isinstance(stmt, ast.Return):
+                val = stmt.value
+                if not isinstance(val, ast.Call) or author.symbol(author.qualified(val.func)) != "SurfaceData" or val.args:
+                    return False
+                alpha = next((kw.value for kw in val.keywords if kw.arg == "alpha"), None)
+                if alpha is not None:
+                    alphas.extend((*conds, alpha))
+                elif conds:
+                    alphas.extend(conds)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                continue
+            else:
+                return False
+        return True
+
+    if not walk_stmts(fragment.main.body, ()) or ctx_name in assigned or "self" in assigned:
+        return False, False, False, frozenset()
+    uses_uv0 = False
+    uses_uv1 = False
+    visited_vars: set[str] = set()
+    queue = list(alphas)
+    while queue:
+        expr = queue.pop()
+        if isinstance(expr, ast.Call):
+            q = author.qualified(expr.func)
+            op = author.symbol(q)
+            if op == q or op not in _UV_ONLY_SHADOW_OPS:
+                return False, False, False, frozenset()
+            queue.extend(expr.args)
+            queue.extend(kw.value for kw in expr.keywords)
+        elif isinstance(expr, ast.Attribute):
+            if isinstance(expr.value, ast.Name) and expr.value.id == ctx_name:
+                if expr.attr == "uv0":
+                    uses_uv0 = True
+                elif expr.attr == "uv1":
+                    uses_uv1 = True
+                else:
+                    return False, False, False, frozenset()
+            elif isinstance(expr.value, ast.Name) and expr.value.id == "self":
+                if expr.attr not in author.fields:
+                    return False, False, False, frozenset()
+            else:
+                queue.append(expr.value)
+        elif isinstance(expr, ast.Name):
+            if expr.id in {ctx_name, "self"}:
+                return False, False, False, frozenset()
+            if expr.id in assigned:
+                if expr.id not in visited_vars:
+                    visited_vars.add(expr.id)
+                    queue.extend(assigned[expr.id])
+            else:
+                return False, False, False, frozenset()
+        else:
+            queue.extend(ast.iter_child_nodes(expr))
+    return True, uses_uv0, uses_uv1, frozenset(visited_vars)
+
+
+def _shadow_alpha_uv_mask(fragment: _FragmentSource) -> tuple[bool, bool, bool]:
+    ok, uses_uv0, uses_uv1, _ = _shadow_alpha_uv_analysis(fragment)
+    return ok, uses_uv0, uses_uv1
+
+
+def _emit_surface_alpha_clip_helper(fragment: _FragmentSource, source: str, body_path: str,
+                                    visited_vars: frozenset[str]) -> str:
+    shader_id = fragment.info["shader_id"]
+    if shader_id == "infernux/lit":
+        tex = resource_symbol("albedo_map")
+        return (
+            "void inx_clip_surface_alpha(float2 uv0, float2 uv1, float line_alpha)\n{\n"
+            "    float2 uv = (inx_parameters.base_color_uv_set == 1 ? uv1 : uv0) * inx_parameters.albedo_map_st.xy + inx_parameters.albedo_map_st.zw;\n"
+            f"    float alpha = {tex}.texture.Sample({tex}.sampler, uv).a * inx_parameters.base_color.a * line_alpha;\n"
+            "    if (inx_parameters._alpha_clip_threshold > 0.0 && alpha < inx_parameters._alpha_clip_threshold) discard;\n}\n"
+        )
+    if shader_id == "infernux/unlit":
+        tex = resource_symbol("albedo_map")
+        return (
+            "void inx_clip_surface_alpha(float2 uv0, float2 uv1, float line_alpha)\n{\n"
+            "    float2 uv = uv0 * inx_parameters.albedo_map_st.xy + inx_parameters.albedo_map_st.zw;\n"
+            f"    float alpha = {tex}.texture.Sample({tex}.sampler, uv).a * inx_parameters.base_color.a * line_alpha;\n"
+            "    if (inx_parameters._alpha_clip_threshold > 0.0 && alpha < inx_parameters._alpha_clip_threshold) discard;\n}\n"
+        )
+
+    def slice_stmts(stmts):
+        out = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                b = slice_stmts(stmt.body)
+                o = slice_stmts(stmt.orelse)
+                if b is None or o is None:
+                    return None
+                if not b and not o:
+                    continue
+                if not b and o:
+                    return None
+                out.append(ast.copy_location(ast.If(test=stmt.test, body=b, orelse=o), stmt))
+            elif isinstance(stmt, ast.While):
+                b = slice_stmts(stmt.body)
+                o = slice_stmts(stmt.orelse)
+                if b is None or o is None or o:
+                    return None
+                if not b:
+                    continue
+                out.append(ast.copy_location(ast.While(test=stmt.test, body=b, orelse=[]), stmt))
+            elif isinstance(stmt, ast.Assign):
+                stored = {
+                    sub.id for t in stmt.targets for sub in ast.walk(t)
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+                }
+                if not (stored & visited_vars):
+                    continue
+                if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                    return None
+                out.append(stmt)
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                if not isinstance(stmt.target, ast.Name):
+                    return None
+                if stmt.target.id not in visited_vars:
+                    continue
+                out.append(stmt)
+            elif isinstance(stmt, ast.Return):
+                val = stmt.value
+                alpha = next((kw.value for kw in val.keywords if kw.arg == "alpha"), None)
+                ret_val = alpha if alpha is not None else ast.copy_location(ast.Constant(value=1.0), stmt)
+                out.append(ast.copy_location(ast.Return(value=ret_val), stmt))
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                continue
+            else:
+                return None
+        return out
+
+    sliced = slice_stmts(fragment.main.body)
+    if sliced:
+        author = fragment.author
+        ctx_arg = fragment.main.args.args[1].arg
+        emitter = _Author(source, body_path)
+        emitter.alias = author.alias
+        emitter.aliases = (author.alias,)
+        emitter.fields = author.fields
+        emitter.domain = author.domain
+        emitter.is_surface = True
+        emitter.types = {k: v for k, v in author.types.items() if k.startswith("self.")}
+        emitter.types[ctx_arg] = "InxMeshInput"
+        emitter.functions = author.functions
+        ctx_slang = emitter.bind_value(ctx_arg)
+        emitter.declare_locals(sliced, parameters=(ctx_arg,))
+        emitter.local_declarations()
+        emitter.block(sliced)
+        sampling_gen = "<Sampling : InxSurfaceSampling>" if emitter.uses_surface_sampling else ""
+        sampling_param = ", Sampling inx_surface_sampling" if emitter.uses_surface_sampling else ""
+        sampling_arg = ", InxRasterSurfaceSampling()" if emitter.uses_surface_sampling else ""
+        if emitter.uses_surface_sampling:
+            author.uses_surface_sampling = True
+        author.required_modules.update(emitter.required_modules)
+        body_lines = "\n".join(emitter.lines)
+        return (
+            f"float inx_author_surface_alpha{sampling_gen}(InxMeshInput {ctx_slang}{sampling_param})\n{{\n"
+            f"{body_lines}\n}}\n"
+            "void inx_clip_surface_alpha(float2 uv0, float2 uv1, float line_alpha)\n{\n"
+            "    InxMeshInput input = (InxMeshInput)0;\n"
+            "    input.uv0 = uv0;\n"
+            "    input.uv1 = uv1;\n"
+            f"    float alpha = inx_author_surface_alpha(input{sampling_arg}) * line_alpha;\n"
+            "    if (inx_parameters._alpha_clip_threshold > 0.0 && alpha < inx_parameters._alpha_clip_threshold) discard;\n}\n"
+        )
+
+    return (
+        "void inx_clip_surface_alpha(float2 uv0, float2 uv1, float line_alpha)\n{\n"
+        "    InxMeshInput input = (InxMeshInput)0;\n"
+        "    input.uv0 = uv0;\n"
+        "    input.uv1 = uv1;\n"
+        "    input.line_color = float4(1.0, 1.0, 1.0, line_alpha);\n"
+        "    inx_evaluate_surface(input, true);\n}\n"
+    )
+
+
+def _shadow_alpha_uv_only(fragment: _FragmentSource) -> bool:
+    return _shadow_alpha_uv_mask(fragment)[0]
+
+
 def parse_shader(source: str, source_path: str, module_name: str, *, reader=None, vertex_path=None, ray_surfaces=()) -> ShaderDefinition:
     body_path = Path(source_path)
     variant_info = None
@@ -782,15 +1492,17 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
         code.extend([author.source_directive(author.field_nodes[field.name]),
                      ("ByteAddressBuffer" if field.kind == "Buffer" else RESOURCE_BINDINGS[field.kind]) + " " + resource_symbol(field.name) + ";"])
     code.extend(author.parameter_declarations(parameters))
+    emitted_vertex_structs: set[tuple[int, ...]] = set()
     vertex_ranges = ()
     if vertex:
         vertex_code, vertex_ranges, vertex_modules = vertex.emit()
         author.required_modules.update(vertex_modules)
         code.extend([vertex_code, _VERTEX_DEFORM])
-        code.append(_mesh_vertex(deform=True, project="self.project" in vertex.author.functions))
+        code.append(_mesh_vertex(deform=True, project="self.project" in vertex.author.functions,
+                                 emitted_structs=emitted_vertex_structs))
     else:
         if author.domain == "mesh":
-            code.append(_mesh_vertex())
+            code.append(_mesh_vertex(emitted_structs=emitted_vertex_structs))
         elif author.domain == "fullscreen":
             code.append(_FULLSCREEN_VERTEX)
     if builtin_taa:
@@ -819,22 +1531,224 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
     if author.domain == "particle":
         code.append(_particle_passes(author.annotation(fragment.main.returns)))
     if author.is_surface:
+        builtin_uv_shadow, uses_uv0, uses_uv1, alpha_vars = _shadow_alpha_uv_analysis(fragment)
+        alpha_clip_helper = (
+            _emit_surface_alpha_clip_helper(fragment, source, str(body_path), alpha_vars)
+            if builtin_uv_shadow else ""
+        )
+        if author.uses_surface_sampling and _SURFACE_SAMPLING not in code:
+            code.insert(len(code) - len(entry), _SURFACE_SAMPLING)
         code.append("static const bool INX_RECEIVE_SHADOWS = " + ("true" if fragment.info["receive_shadows"] else "false") + ";")
         code.append(_surface_evaluation(author.uses_surface_sampling))
+        if alpha_clip_helper:
+            code.append(alpha_clip_helper)
         code.append(_SURFACE_LIGHTING)
         passes = _SURFACE_PASSES
         if vertex:
             passes = passes.replace("float3 previous_local = inx_skin_vertex(input, skin, inx_bones).position;",
                                     "InxVertexInput previous = inx_apply_vertex(input, instance, inx_globals.frame_params.w, inx_previous_model(history));\n"
                                     "        float3 previous_local = inx_skin_vertex(previous, skin, inx_bones).position;")
-        code.extend((passes, _mesh_instance_entries("vertex_shadow", "inx_finish_shadow_vertex"),
-                     _mesh_instance_entries("vertex_motion", "inx_finish_motion_vertex")))
+            passes = passes.replace("// $SHADOW_DEFORM",
+                                    "input = inx_apply_vertex(input, instance, inx_globals.time.x, model);")
+            passes = passes.replace("// $SHADOW_RIGID_DEFORM",
+                                    "input = inx_apply_vertex_data(input, data, inx_globals.time.x, model);")
+            passes = passes.replace("// $MOTION_RIGID_DEFORM",
+                                    "input = inx_apply_vertex_data(input, history, inx_globals.time.x, model);")
+            passes = passes.replace("// $MOTION_PREV_DEFORM",
+                                    "prev_input = inx_apply_vertex(prev_input, instance, inx_globals.frame_params.w, inx_previous_model(history));")
+            passes = passes.replace("// $MOTION_PREV_RIGID_DEFORM",
+                                    "prev_input = inx_apply_vertex_data(prev_input, history, inx_globals.frame_params.w, inx_previous_model(history));")
+        if builtin_uv_shadow:
+            rigid_uv_expr = (
+                f"float4({'input.uv0' if uses_uv0 else 'float2(0.0)'}, "
+                f"{'input.uv1' if uses_uv1 else 'float2(0.0)'})"
+            )
+            passes = passes.replace(
+                "[shader(\"fragment\")]\n"
+                "void fragment_depth(InxMeshInput input, bool front_facing : SV_IsFrontFace)\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_evaluate_surface(input, front_facing);\n}",
+                "[shader(\"fragment\")]\n"
+                "void fragment_depth(InxMeshInput input, bool front_facing : SV_IsFrontFace)\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_clip_surface_alpha(input.uv0, input.uv1, input.line_color.a);\n}"
+            )
+            passes = passes.replace(
+                "[shader(\"fragment\")]\n"
+                "uint2 fragment_picking(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_evaluate_surface(input, front_facing);\n"
+                "    return input.object_id;\n}",
+                "[shader(\"fragment\")]\n"
+                "uint2 fragment_picking(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_clip_surface_alpha(input.uv0, input.uv1, input.line_color.a);\n"
+                "    return input.object_id;\n}"
+            )
+            passes = passes.replace(
+                "[shader(\"fragment\")]\n"
+                "void fragment_shadow(InxMeshInput input, bool front_facing : SV_IsFrontFace)\n{\n"
+                "    // The single-sample atlas uses the rasterizer's depth at the texel center.\n"
+                "    // Retain alpha discard without exporting depth, so occluded fragments can test depth early.\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_evaluate_surface(input, front_facing);\n}",
+                "struct InxBuiltinShadowInput\n{\n"
+                "    float4 position : SV_Position;\n"
+                "    float4 uv01 : TEXCOORD0;\n"
+                "    float line_alpha : TEXCOORD1;\n};\n"
+                "InxBuiltinShadowInput inx_finish_builtin_shadow_vertex(InxVertexInput input, uint instance)\n{\n"
+                "    InxBuiltinShadowInput result;\n"
+                "    result.position = inx_finish_shadow_position_only(input, instance);\n"
+                "    result.uv01 = float4(input.uv0, input.uv1);\n"
+                "    result.line_alpha = input.bone_indices.w == 0x4C494E45u ? input.bone_weights.y : 1.0;\n"
+                "    return result;\n}\n"
+                "InxBuiltinShadowInput inx_finish_builtin_shadow_rigid_vertex(InxVertexInput input, uint instance)\n{\n"
+                "    InxBuiltinShadowInput result;\n"
+                "    result.position = inx_finish_shadow_position_only_rigid(input, instance);\n"
+                f"    result.uv01 = {rigid_uv_expr};\n"
+                "    result.line_alpha = 1.0;\n"
+                "    return result;\n}\n"
+                "[shader(\"fragment\")]\n"
+                "void fragment_shadow(InxBuiltinShadowInput shadow_in)\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_clip_surface_alpha(shadow_in.uv01.xy, shadow_in.uv01.zw, shadow_in.line_alpha);\n}"
+            )
+            passes = passes.replace(
+                "[shader(\"fragment\")]\n"
+                "float2 fragment_motion(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_evaluate_surface(input, front_facing);\n"
+                "    return inx_mesh_has_motion_history(input)\n"
+                "        ? inx_mesh_motion(input) - inx_view_jitter_delta_uv() : float2(0.0);\n}",
+                "struct InxUvMotionInput\n{\n"
+                "    float4 position : SV_Position;\n"
+                "    float3 position_ws : TEXCOORD0;\n"
+                "    nointerpolation uint2 flags_and_surface : TEXCOORD1;\n"
+                "    float4 motion_current_clip : TEXCOORD2;\n"
+                "    float4 motion_previous_clip : TEXCOORD3;\n"
+                "    float4 uv01 : TEXCOORD4;\n"
+                "    float line_alpha : TEXCOORD5;\n};\n"
+                "InxUvMotionInput inx_finish_uv_motion_vertex(InxVertexInput input, uint instance)\n{\n"
+                "    InxOpaqueMotionInput base = inx_finish_motion_position_only(input, instance);\n"
+                "    InxUvMotionInput result;\n"
+                "    result.position = base.position;\n"
+                "    result.position_ws = base.position_ws;\n"
+                "    result.flags_and_surface = uint2(base.object_flags, base.surface_id);\n"
+                "    result.motion_current_clip = base.motion_current_clip;\n"
+                "    result.motion_previous_clip = base.motion_previous_clip;\n"
+                "    result.uv01 = float4(input.uv0, input.uv1);\n"
+                "    result.line_alpha = input.bone_indices.w == 0x4C494E45u ? input.bone_weights.y : 1.0;\n"
+                "    return result;\n}\n"
+                "InxUvMotionInput inx_finish_uv_motion_rigid_vertex(InxVertexInput input, uint instance)\n{\n"
+                "    InxOpaqueMotionInput base = inx_finish_motion_position_only_rigid(input, instance);\n"
+                "    InxUvMotionInput result;\n"
+                "    result.position = base.position;\n"
+                "    result.position_ws = base.position_ws;\n"
+                "    result.flags_and_surface = uint2(base.object_flags, base.surface_id);\n"
+                "    result.motion_current_clip = base.motion_current_clip;\n"
+                "    result.motion_previous_clip = base.motion_previous_clip;\n"
+                f"    result.uv01 = {rigid_uv_expr};\n"
+                "    result.line_alpha = 1.0;\n"
+                "    return result;\n}\n"
+                "[shader(\"fragment\")]\n"
+                "float2 fragment_motion(InxUvMotionInput motion_in) : SV_Target0\n{\n"
+                "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                "        inx_clip_surface_alpha(motion_in.uv01.xy, motion_in.uv01.zw, motion_in.line_alpha);\n"
+                "    bool has_history = (motion_in.flags_and_surface.x & 1u) != 0u &&\n"
+                "                       motion_in.motion_current_clip.w > 0.0 && motion_in.motion_previous_clip.w > 0.0;\n"
+                "    return has_history\n"
+                "        ? inx_raster_motion(motion_in.motion_current_clip, motion_in.motion_previous_clip) - inx_view_jitter_delta_uv() : float2(0.0);\n}"
+            )
+            shadow_uv_locs = tuple(sorted({0} | _deform_vertex_locs(vertex) | ({4} if uses_uv0 else set()) | ({7} if uses_uv1 else set())))
+            shadow_entries = (
+                _mesh_instance_entries("vertex_shadow", "inx_finish_builtin_shadow_vertex", "InxBuiltinShadowInput",
+                                       visible_implementation="inx_finish_builtin_shadow_rigid_vertex",
+                                       visible_locs=shadow_uv_locs, emitted_structs=emitted_vertex_structs)
+                + _mesh_instance_entries("vertex_shadow_rigid", "inx_finish_builtin_shadow_rigid_vertex", "InxBuiltinShadowInput",
+                                         input_locs=shadow_uv_locs, visible_locs=shadow_uv_locs,
+                                         emitted_structs=emitted_vertex_structs)
+            )
+            motion_entries = _mesh_instance_entries(
+                "vertex_motion", "inx_finish_uv_motion_vertex", "InxUvMotionInput",
+                visible_implementation="inx_finish_uv_motion_rigid_vertex",
+                visible_locs=shadow_uv_locs, emitted_structs=emitted_vertex_structs
+            )
+        else:
+            shadow_entries = (
+                _mesh_instance_entries("vertex_shadow", "inx_finish_shadow_vertex",
+                                       visible_implementation="inx_finish_shadow_rigid_vertex",
+                                       visible_locs=_RIGID_MESH_LOCS, emitted_structs=emitted_vertex_structs)
+                + _mesh_instance_entries("vertex_shadow_rigid", "inx_finish_shadow_rigid_vertex",
+                                         input_locs=_RIGID_MESH_LOCS, visible_locs=_RIGID_MESH_LOCS,
+                                         emitted_structs=emitted_vertex_structs)
+            )
+            motion_entries = _mesh_instance_entries(
+                "vertex_motion", "inx_finish_motion_vertex",
+                visible_implementation="inx_finish_motion_rigid_vertex",
+                visible_locs=_RIGID_MESH_LOCS, emitted_structs=emitted_vertex_structs
+            )
+        opaque_pos_locs = tuple(sorted({0} | _deform_vertex_locs(vertex)))
+        code.extend((passes,
+                     shadow_entries,
+                     _mesh_instance_entries("vertex_shadow_opaque", "inx_finish_shadow_opaque_vertex", "float4", " : SV_Position",
+                                            visible_implementation="inx_finish_shadow_opaque_rigid_vertex",
+                                            visible_locs=opaque_pos_locs, emitted_structs=emitted_vertex_structs),
+                     _mesh_instance_entries("vertex_shadow_opaque_rigid", "inx_finish_shadow_opaque_rigid_vertex", "float4", " : SV_Position",
+                                            input_locs=opaque_pos_locs, visible_locs=opaque_pos_locs,
+                                            emitted_structs=emitted_vertex_structs),
+                     motion_entries,
+                     _mesh_instance_entries("vertex_motion_opaque", "inx_finish_motion_opaque_vertex", "InxOpaqueMotionInput",
+                                            visible_implementation="inx_finish_motion_opaque_rigid_vertex",
+                                            visible_locs=opaque_pos_locs, emitted_structs=emitted_vertex_structs)))
         if model.deferred_model:
             depth_layout = graph.load_reference("infernux.shader.lib.ray_surface_depth", 0, author, declaration)
             code.insert(0, "import " + depth_layout.name + ";")
             pbr = "true" if model.deferred_model == "PBR" else "false"
             code.append(f"static const bool INX_GBUFFER_PBR = {pbr};")
-            code.append(_SURFACE_GBUFFER.replace("$depth", depth_layout.name))
+            gbuffer_source = _SURFACE_GBUFFER.replace("$depth", depth_layout.name)
+            if builtin_uv_shadow:
+                gbuffer_source = gbuffer_source.replace(
+                    "[shader(\"fragment\")]\n"
+                    "InxRaySurfaceOutput fragment_ray_surface(InxMeshInput input, bool front_facing : SV_IsFrontFace)\n{\n"
+                    "    // Form the plane before coverage can discard a lane in this derivative quad.\n"
+                    "    float3 normal = cross(ddx(input.position_ws), ddy(input.position_ws));\n"
+                    "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                    "        inx_evaluate_surface(input, front_facing);\n"
+                    "    bool has_history = inx_mesh_has_motion_history(input);\n"
+                    "    float2 raw_motion = inx_mesh_motion(input);\n"
+                    "    float2 out_motion = has_history ? raw_motion - inx_view_jitter_delta_uv() : float2(0.0);\n"
+                    "    float length_squared = dot(normal, normal);\n"
+                    "    if (!(length_squared > 0.0))\n"
+                    "        return {uint4(0u), out_motion};\n"
+                    "    float3 toward_eye = inx_camera_toward_eye(input.position_ws);\n"
+                    "    normal *= (dot(normal, toward_eye) < 0.0 ? -1.0 : 1.0) * rsqrt(length_squared);\n"
+                    "    float2 encoded = inx_encode_surface_normal(normal);\n"
+                    "    uint depth_and_motion = " + depth_layout.name + "::pack_ray_surface_depth(\n"
+                    "        input.position.z, inx_ray_receiver_depth(input.position, input.position_ws, normal),\n"
+                    "        input.motion_previous_clip, has_history);\n"
+                    "    return {uint4(input.surface_id, packHalf2x16(encoded), packHalf2x16(raw_motion), depth_and_motion), out_motion};\n}",
+                    "[shader(\"fragment\")]\n"
+                    "InxRaySurfaceOutput fragment_ray_surface(InxUvMotionInput motion_in)\n{\n"
+                    "    float3 normal = cross(ddx(motion_in.position_ws), ddy(motion_in.position_ws));\n"
+                    "    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n"
+                    "        inx_clip_surface_alpha(motion_in.uv01.xy, motion_in.uv01.zw, motion_in.line_alpha);\n"
+                    "    bool has_history = (motion_in.flags_and_surface.x & 1u) != 0u &&\n"
+                    "                       motion_in.motion_current_clip.w > 0.0 && motion_in.motion_previous_clip.w > 0.0;\n"
+                    "    float2 raw_motion = has_history\n"
+                    "        ? inx_raster_motion(motion_in.motion_current_clip, motion_in.motion_previous_clip) : float2(0.0);\n"
+                    "    float2 out_motion = has_history ? raw_motion - inx_view_jitter_delta_uv() : float2(0.0);\n"
+                    "    float length_squared = dot(normal, normal);\n"
+                    "    if (!(length_squared > 0.0))\n"
+                    "        return {uint4(0u), out_motion};\n"
+                    "    float3 toward_eye = inx_camera_toward_eye(motion_in.position_ws);\n"
+                    "    normal *= (dot(normal, toward_eye) < 0.0 ? -1.0 : 1.0) * rsqrt(length_squared);\n"
+                    "    float2 encoded = inx_encode_surface_normal(normal);\n"
+                    "    uint depth_and_motion = " + depth_layout.name + "::pack_ray_surface_depth(\n"
+                    "        motion_in.position.z, inx_ray_receiver_depth(motion_in.position, motion_in.position_ws, normal),\n"
+                    "        motion_in.motion_previous_clip, has_history);\n"
+                    "    return {uint4(motion_in.flags_and_surface.y, packHalf2x16(encoded), packHalf2x16(raw_motion), depth_and_motion), out_motion};\n}"
+                )
+            code.append(gbuffer_source)
     libraries = graph.sources()
     if model:
         libraries = (*libraries, ("inx_surface_model", model.path, model.source))
@@ -902,6 +1816,12 @@ def _prepare_ray_lit(reader=None, *, _graph=None):
                 existing.add(name)
         graph.ordered.append(Module(adapter.module_name, adapter.source_path, adapter.generated_source, {},
                                     adapter.source_ranges))
+    value_offsets = {field.name: index * 16 for index, field in enumerate(values)}
+    texture_offsets = {field.name: len(values) * 16 + 4 + index * 4 for index, field in enumerate(textures)}
+    base_alpha_offset = value_offsets["base_color"] + 12
+    st_offset = value_offsets["albedo_map_st"]
+    uv_set_offset = value_offsets["base_color_uv_set"]
+    albedo_map_offset = texture_offsets["albedo_map"]
     dispatch = ["InxSurfaceData inx_ray_author_surface(InxMeshInput input, uint4 header, InxRayLitSampling sampling)",
                 "{", "    switch (header.z)", "    {",
                 "    case 0u: return inx_ray_author_lit(input, inx_ray_builtin_material(header.y), sampling);",
@@ -910,6 +1830,49 @@ def _prepare_ray_lit(reader=None, *, _graph=None):
         dispatch.append("    case " + str(index) + "u: return " + adapter.manifest["entry"] +
                         "(input, " + adapter.module_name + "_load(ray_lit_materials, header.y));")
     dispatch += ["    }", "    return (InxSurfaceData)0;", "}"]
+    alpha_adapters = [(index, adapter) for index, adapter in enumerate(adapters, 2)
+                      if adapter.manifest.get("may_alpha_clip", True)]
+    alpha_dispatch = [
+        "float inx_ray_builtin_alpha(uint byte_offset, uint entry_index, float4 uv01, float lod)",
+        "{",
+        f"    float base_alpha = asfloat(ray_lit_materials.Load(byte_offset + {base_alpha_offset}u));",
+        f"    uint albedo_tex = ray_lit_materials.Load(byte_offset + {albedo_map_offset}u);",
+        "    if ((albedo_tex & 7u) == 2u)",
+        "        return base_alpha;",
+        f"    float4 st = asfloat(ray_lit_materials.Load4(byte_offset + {st_offset}u));",
+        f"    int uv_set = entry_index == 0u ? asint(ray_lit_materials.Load(byte_offset + {uv_set_offset}u)) : 0;",
+        "    float2 uv = (uv_set == 1 ? uv01.zw : uv01.xy) * st.xy + st.zw;",
+        "    return inx_ray_sample_texture(albedo_tex, uv, lod).a * base_alpha;",
+        "}",
+        "float inx_ray_author_alpha(RayPage page, TraceRay ray, RayHit candidate, uint4 header, float lod)",
+        "{",
+        "    if (header.z <= 1u)",
+        "        return inx_ray_builtin_alpha(header.y, header.z, ray_triangle_uv_at_hit(page, candidate), lod);",
+    ]
+    if alpha_adapters:
+        alpha_dispatch += [
+            "    switch (header.z)",
+            "    {",
+        ]
+        for index, adapter in alpha_adapters:
+            alpha_dispatch += [
+                f"    case {index}u:",
+                "    {",
+                "        RaySurfaceHit attributes = ray_surface_at_hit_fast(page, ray, candidate);",
+                "        InxMeshInput input = (InxMeshInput)0;",
+                "        input.surface_id = candidate.surface_id;",
+                "        input.position_ws = attributes.position_ws;",
+                "        input.normal_ws = attributes.normal_ws;",
+                "        input.tangent_ws = attributes.tangent_ws;",
+                "        input.color = attributes.color.rgb;",
+                "        input.uv0 = attributes.uv0;",
+                "        input.uv1 = attributes.uv1;",
+                "        input.line_color = float4(1.0);",
+                "        return " + adapter.manifest["entry"] + "(input, " + adapter.module_name + "_load(ray_lit_materials, header.y)).alpha;",
+                "    }",
+            ]
+        alpha_dispatch.append("    }")
+    alpha_dispatch += ["    return 1.0;", "}"]
     code = ["import " + RESOURCE_MODULE[0] + ";", "import inx_geometry;", "import inx_ray_traversal;",
             "import inx_ray_bsdf;", "import inx_ray_texture_pages;", "import inx_camera;", "import inx_lighting;", "import inx_frame;",
             *("import " + name + ";" for name in dict.fromkeys(dependencies)),
@@ -932,7 +1895,7 @@ def _prepare_ray_lit(reader=None, *, _graph=None):
             *("    result.values." + field.name + " = payload.values." + field.name + ".value;" for field in values),
             *("    result." + field.name + " = payload." + field.name + ";" for field in textures),
             "    return result;", "}",
-            _SURFACE_SAMPLING, _RAY_LIT_SAMPLING, *entries, *dispatch, _SURFACE_COVERAGE, '#include "inx_ray_transport.slang"']
+            _SURFACE_SAMPLING, _RAY_LIT_SAMPLING, *entries, *dispatch, *alpha_dispatch, _SURFACE_COVERAGE, '#include "inx_ray_transport.slang"']
     return ShaderDefinition("Lit", lit.path, _RAY_LIT_MODULE, parameters, "\n".join(code), graph.sources(),
                             source_ranges=(*graph.ranges(), *ranges), domain="mesh", surface=True, info=fragments["lit"].info,
                             ray_surfaces=tuple(manifests))

@@ -95,6 +95,10 @@ class ParticleGpuOutputRenderer
         return false;
     }
     [[nodiscard]] virtual uint32_t VertexCount() const noexcept = 0;
+    [[nodiscard]] virtual float VisibilityRadiusScale() const noexcept
+    {
+        return 1.0f;
+    }
     [[nodiscard]] virtual rhi::BufferHandle InstanceBuffer() const noexcept = 0;
     [[nodiscard]] virtual rhi::BufferHandle RenderIndexBuffer() const noexcept = 0;
     // A view owns its cull/sort indices. Remove its cached geometry binding when

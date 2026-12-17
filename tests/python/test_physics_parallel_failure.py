@@ -74,6 +74,112 @@ def _fixed_timing(manager, identity, step):
         return next(row for row in manager.get_fixed_step_timings() if row["step_index"] == step)
 
 
+@pytest.mark.parametrize("setting,value,message", [
+    ("physics_collision_steps", 0, "Physics substeps must be positive"),
+    ("physics_time_before_sleep", 0.0, "sleep requires positive quiet time"),
+], ids=["initial-preparation", "queued-topology"])
+def test_native_loop_contains_initial_gpu_failure_and_advances_peer(
+    parallel_physics_worlds, engine, monkeypatch, setting, value, message,
+):
+    manager, build, clock = parallel_physics_worlds
+    failed, _, failed_handle = build(PhysicsBackend.GPU, 2)
+    peer, _, peer_handle = build(PhysicsBackend.CPU, 0)
+    assert clock(failed) == clock(peer) == (0, 0)
+    for identity in (failed, peer):
+        with _Infernux._RuntimeWorldScope(identity):
+            manager.play()
+    deadline = time.monotonic() + 15.0
+
+    def after_host(_foreground_ready):
+        if (failed_handle.state == "failed" and clock(peer)[1] > 0) or time.monotonic() >= deadline:
+            engine.exit()
+
+    # Run's automatic host path prepares initial topology before admitting a
+    # Fixed step. Manual tick/Step would miss this earlier failure boundary.
+    with monkeypatch.context() as invalid_configuration:
+        invalid_configuration.setattr(EngineConfig.get(), setting, value)
+        engine.set_end_frame_callback(after_host)
+        try:
+            engine.run()
+        finally:
+            engine.set_end_frame_callback(None)
+
+    assert failed_handle.state == "failed"
+    assert message in failed_handle.error
+    assert clock(failed) == (0, 0)
+    assert peer_handle.state == "ready"
+    assert clock(peer)[1] > 0
+    with _Infernux._RuntimeWorldScope(failed):
+        assert manager.is_paused()
+        assert not manager.fixed_step_pending
+        with pytest.raises(RuntimeError, match="physical step failed"):
+            manager.play()
+
+
+def test_native_loop_contains_cpu_fixed_failure_and_advances_peer(
+    parallel_physics_worlds, engine, monkeypatch,
+):
+    manager, build, clock = parallel_physics_worlds
+    failed, _, failed_handle = build(PhysicsBackend.CPU, 1)
+    peer, _, peer_handle = build(PhysicsBackend.CPU, 0)
+
+    for identity in (failed, peer):
+        with _Infernux._RuntimeWorldScope(identity):
+            manager.play()
+
+    deadline = time.monotonic() + 15.0
+
+    def after_host(_foreground_ready):
+        if clock(peer)[1] > 2 or time.monotonic() >= deadline:
+            engine.exit()
+
+    with monkeypatch.context() as invalid_configuration:
+        invalid_configuration.setattr(EngineConfig.get(), "physics_collision_steps", 0)
+        engine.set_end_frame_callback(after_host)
+        try:
+            engine.run()
+        finally:
+            engine.set_end_frame_callback(None)
+
+    assert failed_handle.state == "failed"
+    assert "substeps" in failed_handle.error
+    assert clock(failed) == (0, 0)
+    assert peer_handle.state == "ready"
+    assert clock(peer)[1] > 0
+    with _Infernux._RuntimeWorldScope(failed):
+        assert manager.is_paused()
+        assert not manager.fixed_step_pending
+        with pytest.raises(RuntimeError, match="physical step failed"):
+            manager.play()
+
+
+def test_paused_author_gpu_failure_keeps_last_published_fixed(scene, _physics_play, monkeypatch):
+    manager = SceneManager.instance()
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    obj = scene.create_primitive(PrimitiveType.Cube, "Paused author failure")
+    obj.add_component("Rigidbody").use_gravity = False
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        _physics_play.frames(1, manager.get_fixed_time_step())
+        before = (int(manager.completed_fixed_step_index), int(manager.published_fixed_step_index))
+        handle = manager._get_runtime_world_handle(runtime._runtime_world_id)
+        body = runtime.find("Paused author failure").get_component("Rigidbody")
+        with monkeypatch.context() as invalid_configuration:
+            invalid_configuration.setattr(EngineConfig.get(), "physics_time_before_sleep", 0.0)
+            body.mass = 2.0
+            deadline = time.monotonic() + 15.0
+            while handle.state != "failed":
+                assert time.monotonic() < deadline, "Paused author topology failure was not reported"
+                _physics_play.tick_host()
+
+        assert "sleep requires positive quiet time" in handle.error
+        assert (int(manager.completed_fixed_step_index), int(manager.published_fixed_step_index)) == before
+        assert manager.is_paused()
+        assert not manager.fixed_step_pending
+        with pytest.raises(RuntimeError, match="physical step failed"):
+            manager.play()
+
+
 @pytest.mark.parametrize("publisher_backend", [PhysicsBackend.CPU, PhysicsBackend.GPU], ids=["cpu", "gpu"])
 def test_parallel_collision_callback_retires_selected_sibling(parallel_physics_worlds, engine, publisher_backend):
     from infernux.components import InxComponent

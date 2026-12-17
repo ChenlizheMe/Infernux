@@ -467,7 +467,8 @@ inline std::vector<std::vector<PhysicsDomain *>> GroupInxPhyGpuModels(const std:
 inline PhysicsDomain::RenderState::Keys CaptureRenderKeys()
 {
     const auto &manager = SceneManager::Instance();
-    return {manager.GetRenderTransformRevision(), manager.GetMeshRendererVersion(), manager.GetRenderContentRevision()};
+    return {manager.GetRenderTransformRevision(), manager.GetMeshRendererVersion(),
+            manager.GetRenderMeshMaterialRevision()};
 }
 
 inline bool RenderAuthorsCommitted(const PhysicsDomain &domain)
@@ -487,13 +488,14 @@ inline bool ReadsOnlyPose(PhysicsStateFields fields)
 
 inline bool CanDeferFixedForces(const PhysicsDomain &domain)
 {
-    // FixedUpdate authors the upcoming integration. Forces can change motion
-    // and sleep state immediately, but do not change the accepted pose.
+    // FixedUpdate authors the upcoming integration. Forces and gravity factors
+    // can change motion and sleep state immediately, but do not change the accepted pose.
     const auto &simulation = domain.owner.simulation;
     return domain.UsesGpu() && simulation.fixedExecuting &&
            simulation.fixedPhase == RuntimeWorld::FixedPhase::SceneScripts && !domain.gpuBodyCommands.empty() &&
            std::all_of(domain.gpuBodyCommands.begin(), domain.gpuBodyCommands.end(), [](const auto &entry) {
-               return std::holds_alternative<PhysicsBodyCommand::Force>(entry.command.operation);
+               return std::holds_alternative<PhysicsBodyCommand::Force>(entry.command.operation) ||
+                      std::holds_alternative<PhysicsBodyCommand::GravityFactor>(entry.command.operation);
            });
 }
 

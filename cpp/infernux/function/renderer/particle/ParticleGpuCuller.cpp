@@ -1,7 +1,9 @@
 #include "ParticleGpuCuller.h"
 #include "ParticleComputePipeline.h"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 
 namespace infernux::particle
@@ -58,6 +60,7 @@ bool ParticleGpuCuller::Create(rhi::Device &device, const GpuParticleCullerDesc 
     m_device = &device;
     m_capacity = desc.capacity;
     m_vertexCount = desc.vertexCount;
+    m_visibilityRadiusScale = desc.visibilityRadiusScale > 1.0f ? desc.visibilityRadiusScale : 1.0f;
     m_visibility = desc.visibility;
     m_ribbonInstances = desc.ribbonInstances;
     m_sourceIndirectArguments = desc.sourceIndirectArguments;
@@ -92,7 +95,8 @@ bool ParticleGpuCuller::Create(rhi::Device &device, const GpuParticleCullerDesc 
         auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
         program->AddBindings(ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_visibleIndices,
                                                      m_drawIndirectArguments, m_sortDispatchArguments, m_bounds,
-                                                     m_simulationControl, m_sourceIndices, m_ribbonInstances}));
+                                                     m_simulationControl, m_sourceIndices, m_ribbonInstances,
+                                                     m_bounds}));
         *pipelines[index] = std::move(program);
     }
     return true;
@@ -105,13 +109,19 @@ void ParticleGpuCuller::Destroy() noexcept
     m_finalizePipeline.reset();
 
     if (m_device) {
+        for (const auto &[buffer, group] : m_hizGroups) {
+            (void)buffer;
+            m_device->Release(group);
+        }
         m_device->Release(m_sortDispatchArguments);
         m_device->Release(m_drawIndirectArguments);
         m_device->Release(m_visibleIndices);
     }
+    m_hizGroups.clear();
     m_device = nullptr;
     m_capacity = 0;
     m_vertexCount = 0;
+    m_visibilityRadiusScale = 1.0f;
     m_visibility = {};
     m_ribbonInstances = {};
     m_sourceIndirectArguments = {};
@@ -147,7 +157,8 @@ void ParticleGpuCuller::RecordReset(const rhi::ComputeCommandEncoder &encoder,
 }
 
 void ParticleGpuCuller::RecordCull(const rhi::ComputeCommandEncoder &encoder,
-                                   const std::array<float, PlaneCount * 4> &frustumPlanes) const
+                                   const std::array<float, PlaneCount * 4> &frustumPlanes,
+                                   rhi::BufferHandle sceneHiZ) const
 {
     if (!IsValid() || !encoder.IsValid())
         return;
@@ -155,9 +166,31 @@ void ParticleGpuCuller::RecordCull(const rhi::ComputeCommandEncoder &encoder,
     constants.frustumPlanes = frustumPlanes;
     constants.capacity = m_capacity;
     constants.vertexCount = m_vertexCount;
-    constants.mode = m_mode;
-    m_cullPipeline->Bind(encoder, constants);
+    const uint32_t modeBits = static_cast<uint32_t>(m_mode) | (sceneHiZ.IsValid() ? 2u : 0u);
+    constants.mode = static_cast<GpuParticleCullMode>(modeBits);
+    uint32_t radiusScaleBits = 0x3f800000u;
+    std::memcpy(&radiusScaleBits, &m_visibilityRadiusScale, sizeof(radiusScaleBits));
+    constants.viewEnabled = radiusScaleBits;
+    if (sceneHiZ.IsValid()) {
+        m_cullPipeline->BindGroup(encoder, ResolveHiZBindGroup(sceneHiZ), constants);
+    } else {
+        m_cullPipeline->Bind(encoder, constants);
+    }
     encoder.DispatchIndirect(m_sortDispatchArguments);
+}
+
+rhi::BindGroupHandle ParticleGpuCuller::ResolveHiZBindGroup(rhi::BufferHandle sceneHiZ) const
+{
+    const auto found = std::find_if(m_hizGroups.begin(), m_hizGroups.end(),
+                                    [sceneHiZ](const auto &entry) { return entry.first == sceneHiZ; });
+    if (found != m_hizGroups.end())
+        return found->second;
+    const auto group = m_cullPipeline->CreateBindings(
+        ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_visibleIndices, m_drawIndirectArguments,
+                                m_sortDispatchArguments, m_bounds, m_simulationControl, m_sourceIndices,
+                                m_ribbonInstances, sceneHiZ}));
+    m_hizGroups.emplace_back(sceneHiZ, group);
+    return group;
 }
 
 void ParticleGpuCuller::RecordFinalize(const rhi::ComputeCommandEncoder &encoder) const

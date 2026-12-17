@@ -180,6 +180,8 @@ void RegisterRenderPipelineBindings(py::module_ &m)
         .def("_submit_prepared_graph", &ScriptableRenderContext::SubmitPreparedGraph)
 #if !defined(INFERNUX_PYBIND_WEB_PLAYER)
         .def("capture_screen_ui", &ScriptableRenderContext::CaptureScreenUI, py::arg("renderer"))
+        .def("capture_empty_screen_ui", &ScriptableRenderContext::CaptureEmptyScreenUI, py::arg("renderer"),
+             py::arg("width") = 1u, py::arg("height") = 1u)
 #endif
         .def("cull", &ScriptableRenderContext::Cull, py::return_value_policy::reference_internal,
              "Cull this context's retained RenderView") // RenderGraph-driven API
@@ -201,9 +203,7 @@ void RegisterRenderPipelineBindings(py::module_ &m)
              "Check whether the active graph already owns a Python artifact revision")
         // CommandBuffer integration
         .def("execute_command_buffer", &ScriptableRenderContext::ExecuteCommandBuffer, py::arg("cmd"),
-             "Execute a deferred CommandBuffer (commands are buffered until submit)")
-        .def("get_camera_target", &ScriptableRenderContext::GetCameraTarget,
-             "Get a handle representing the final camera render target");
+             "Execute a deferred CommandBuffer (commands are buffered until submit)");
 
     // ---- RenderPipelineCallback (abstract, Python inherits via trampoline) ----
     py::class_<RenderPipelineCallback, PyRenderPipelineCallback, std::shared_ptr<RenderPipelineCallback>>(

@@ -83,23 +83,52 @@ bool VulkanRhiDevice::SupportsPipelineLayout(uint32_t bindingLayoutCount, uint32
     return true;
 }
 
-struct VulkanRhiDevice::NativeComputePipeline
+struct VulkanRhiDevice::NativePipelineResult
 {
     VkDevice device = VK_NULL_HANDLE;
-    VkPipelineCache cache = VK_NULL_HANDLE;
-    VkShaderModule shader = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    rhi::BindingLayoutHandle firstBinding;
-    std::string entryPoint;
+    bool ownsLayout = true;
+    std::shared_ptr<const void> retainedProgram;
+    JobHandle completion;
+    std::shared_mutex *cacheAccess = nullptr;
 
-    ~NativeComputePipeline()
+    void Release() noexcept
     {
         if (pipeline != VK_NULL_HANDLE)
-            vkDestroyPipeline(device, pipeline, nullptr);
-        if (layout != VK_NULL_HANDLE)
+            vkDestroyPipeline(device, std::exchange(pipeline, VK_NULL_HANDLE), nullptr);
+        if (ownsLayout && layout != VK_NULL_HANDLE)
             vkDestroyPipelineLayout(device, layout, nullptr);
+        layout = VK_NULL_HANDLE;
+        retainedProgram.reset();
     }
+
+    ~NativePipelineResult() { Release(); }
+};
+
+void VulkanRhiDevice::CollectPipelinePreparations() noexcept
+{
+    m_pipelinePreparations.erase(std::remove_if(m_pipelinePreparations.begin(), m_pipelinePreparations.end(),
+        [](const auto &item) { return item.use_count() == 1; }), m_pipelinePreparations.end());
+}
+
+void VulkanRhiDevice::DrainPipelinePreparations() noexcept
+{
+    // A finished worker can still have an unpublished pipeline in a consumer's ticket.
+    for (auto &result : m_pipelinePreparations) {
+        if (result->completion.Cancel())
+            JobSystem::Get().WaitPassiveCompletion(result->completion);
+        result->Release();
+    }
+    m_pipelinePreparations.clear();
+}
+
+struct VulkanRhiDevice::NativeComputePipeline : NativePipelineResult
+{
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    VkShaderModule shader = VK_NULL_HANDLE;
+    rhi::BindingLayoutHandle firstBinding;
+    std::string entryPoint;
 
     void Compile() noexcept
     {
@@ -123,6 +152,7 @@ struct VulkanRhiDevice::NativeComputePipeline
         // This cache uses Vulkan's internal synchronization.
         infernux::RecordComputePipelineCreationAttempt();
         const auto result = MeasureShaderBuild(ShaderBuildPhase::ComputePipeline, [&] {
+            std::shared_lock access(*cacheAccess);
             return vkCreateComputePipelines(device, cache, 1, &info, nullptr, &pipeline);
         });
 #if defined(__ANDROID__)
@@ -189,6 +219,7 @@ VulkanRhiDevice::DescribeComputePipeline(const rhi::ComputePipelineDesc &desc)
     auto result = std::make_unique<NativeComputePipeline>();
     result->device = m_device;
     result->cache = m_pipelineCache;
+    result->cacheAccess = &m_pipelineCacheAccess;
     result->shader = shader;
     result->entryPoint = desc.entryPoint;
     if (desc.bindingLayoutCount > 0)
@@ -215,13 +246,17 @@ rhi::ComputePipelinePreparation VulkanRhiDevice::PrepareComputePipeline(const rh
     // The kernel owns this ticket and keeps the shader and layout alive until
     // the job completes. Only the driver call runs on the worker.
     rhi::ComputePipelinePreparation preparation;
-    preparation.publish = [this, native] { return native->Publish(*this); };
+    preparation.publish = [this, native] {
+        return native->pipeline ? native->Publish(*this) : rhi::ComputePipelineHandle{};
+    };
     if (JobSystem::IsAvailable() && !JobSystem::Get().IsInline()) {
         preparation.completion = JobSystem::Get().Schedule([native] { native->Compile(); }, JobDomain::Render,
                                                             JobPriority::High, JobAffinity::WorkerOnly);
     } else {
         native->Compile();
     }
+    native->completion = preparation.completion;
+    m_pipelinePreparations.push_back(native);
     return preparation;
 }
 
@@ -239,30 +274,28 @@ VkResult CompileGraphicsPipeline(VkDevice device, VkPipelineCache cache, const V
 VkResult VulkanRhiDevice::CreateNativeGraphicsPipeline(const VkGraphicsPipelineCreateInfo &info,
                                                        VkPipeline &pipeline) const noexcept
 {
+    std::shared_lock access(m_pipelineCacheAccess);
     const auto result = CompileGraphicsPipeline(m_device, m_pipelineCache, info, pipeline);
     if (result == VK_SUCCESS)
         m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 
-struct VulkanRhiDevice::NativeGraphicsPipeline
+struct VulkanRhiDevice::NativeGraphicsPipeline : NativePipelineResult
 {
     rhi::GraphicsPipelineDesc desc;
-    VkDevice device = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
     VkShaderModule vertex = VK_NULL_HANDLE;
     VkShaderModule fragment = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
     std::string vertexEntryPoint;
     std::string fragmentEntryPoint;
+    std::vector<char> earlyZFragmentSpirv;
 
-    bool ownsLayout = true;
-    std::shared_ptr<const void> retainedProgram;
 
     void UseBorrowedProgram(const rhi::GraphicsPipelineDesc &description, VkDevice target, VkPipelineCache pipelineCache,
-                            VkShaderModule vs, VkShaderModule fs, VkPipelineLayout programLayout)
+                            VkShaderModule vs, VkShaderModule fs, VkPipelineLayout programLayout,
+                            std::vector<char> earlyZSpirv = {})
     {
         desc = description;
         device = target;
@@ -271,16 +304,9 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
         fragment = fs;
         vertexEntryPoint = desc.vertexEntryPoint;
         fragmentEntryPoint = desc.fragmentEntryPoint;
+        earlyZFragmentSpirv = std::move(earlyZSpirv);
         layout = programLayout;
         ownsLayout = false;
-    }
-
-    ~NativeGraphicsPipeline()
-    {
-        if (pipeline != VK_NULL_HANDLE)
-            vkDestroyPipeline(device, pipeline, nullptr);
-        if (ownsLayout && layout != VK_NULL_HANDLE)
-            vkDestroyPipelineLayout(device, layout, nullptr);
     }
 
     void Compile() noexcept
@@ -291,15 +317,30 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
             !rhi::BuildVkPipelineRenderingInfo(desc.renderingSignature, dynamicColorFormats, dynamicRenderingInfo))
             return;
 
+        VkShaderModule transientEarlyZModule = VK_NULL_HANDLE;
+        if (!earlyZFragmentSpirv.empty() && fragment != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+            VkShaderModuleCreateInfo createInfo{};
+            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            createInfo.codeSize = earlyZFragmentSpirv.size();
+            createInfo.pCode = reinterpret_cast<const uint32_t *>(earlyZFragmentSpirv.data());
+            if (vkCreateShaderModule(device, &createInfo, nullptr, &transientEarlyZModule) != VK_SUCCESS)
+                transientEarlyZModule = VK_NULL_HANDLE;
+            std::vector<char>{}.swap(earlyZFragmentSpirv);
+        }
+
         std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        uint32_t stageCount = 1u;
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
         stages[0].module = vertex;
         stages[0].pName = vertexEntryPoint.c_str();
-        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragment;
-        stages[1].pName = fragmentEntryPoint.c_str();
+        if (fragment != VK_NULL_HANDLE) {
+            stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = transientEarlyZModule != VK_NULL_HANDLE ? transientEarlyZModule : fragment;
+            stages[1].pName = fragmentEntryPoint.c_str();
+            stageCount = 2u;
+        }
 
         VkPipelineVertexInputStateCreateInfo vertexInput{};
         vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -366,7 +407,7 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         pipelineInfo.pNext = desc.useDynamicRendering ? &dynamicRenderingInfo : nullptr;
-        pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
+        pipelineInfo.stageCount = stageCount;
         pipelineInfo.pStages = stages.data();
         pipelineInfo.pVertexInputState = &vertexInput;
         pipelineInfo.pInputAssemblyState = &inputAssembly;
@@ -380,11 +421,14 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
         pipelineInfo.renderPass = renderPass;
         pipelineInfo.subpass = 0;
 
+        std::shared_lock access(*cacheAccess);
         if (CompileGraphicsPipeline(device, cache, pipelineInfo, pipeline) != VK_SUCCESS &&
             pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, nullptr);
             pipeline = VK_NULL_HANDLE;
         }
+        if (transientEarlyZModule != VK_NULL_HANDLE)
+            vkDestroyShaderModule(device, transientEarlyZModule, nullptr);
     }
 
     rhi::GraphicsPipelineHandle Publish(VulkanRhiDevice &owner)
@@ -403,10 +447,13 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
 
 bool VulkanRhiDevice::CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex,
                                                    VkShaderModule fragment, VkPipelineLayout layout,
-                                                   VkPipeline &pipeline) const
+                                                   VkPipeline &pipeline,
+                                                   const std::vector<char> *earlyZFragmentSpirv) const
 {
     NativeGraphicsPipeline native;
-    native.UseBorrowedProgram(desc, m_device, m_pipelineCache, vertex, fragment, layout);
+    native.cacheAccess = &m_pipelineCacheAccess;
+    native.UseBorrowedProgram(desc, m_device, m_pipelineCache, vertex, fragment, layout,
+                              earlyZFragmentSpirv ? *earlyZFragmentSpirv : std::vector<char>{});
     native.Compile();
     pipeline = std::exchange(native.pipeline, VK_NULL_HANDLE);
     if (!pipeline)
@@ -418,10 +465,13 @@ bool VulkanRhiDevice::CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDe
 NativeGraphicsPipelinePreparation
 VulkanRhiDevice::PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex,
                                                VkShaderModule fragment, VkPipelineLayout layout,
-                                               std::shared_ptr<const void> program)
+                                               std::shared_ptr<const void> program,
+                                               std::vector<char> earlyZFragmentSpirv)
 {
     auto native = std::make_shared<NativeGraphicsPipeline>();
-    native->UseBorrowedProgram(desc, m_device, m_pipelineCache, vertex, fragment, layout);
+    native->cacheAccess = &m_pipelineCacheAccess;
+    native->UseBorrowedProgram(desc, m_device, m_pipelineCache, vertex, fragment, layout,
+                               std::move(earlyZFragmentSpirv));
     native->retainedProgram = std::move(program);
     NativeGraphicsPipelinePreparation preparation;
     preparation.publish = [this, native] {
@@ -432,6 +482,8 @@ VulkanRhiDevice::PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &
     };
     preparation.completion = JobSystem::Get().Schedule([native] { native->Compile(); }, JobDomain::Render,
                                                        JobPriority::High, JobAffinity::WorkerOnly);
+    native->completion = preparation.completion;
+    m_pipelinePreparations.push_back(native);
     return preparation;
 }
 
@@ -440,8 +492,10 @@ VulkanRhiDevice::DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
 {
     if (!desc.vertexInput.IsValid())
         return {};
-    if (m_device == VK_NULL_HANDLE || !desc.vertexShader.IsValid() || !desc.fragmentShader.IsValid() ||
-        !desc.vertexEntryPoint || !desc.fragmentEntryPoint || !desc.HasValidRenderingContract() ||
+    const bool requiresFragment = desc.colorTargetCount > 0 || desc.renderingSignature.colorFormatCount > 0;
+    const bool hasFragment = desc.fragmentShader.IsValid();
+    if (m_device == VK_NULL_HANDLE || !desc.vertexShader.IsValid() || (requiresFragment && !hasFragment) ||
+        !desc.vertexEntryPoint || (hasFragment && !desc.fragmentEntryPoint) || !desc.HasValidRenderingContract() ||
         desc.bindingLayoutCount > desc.bindingLayouts.size() || desc.colorTargetCount > desc.colorTargets.size() ||
         (desc.pushConstantBytes % 4u) != 0u ||
         (desc.pushConstantBytes > 0 && desc.pushConstantStages == rhi::ShaderStage::None))
@@ -459,9 +513,9 @@ VulkanRhiDevice::DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
     }
 
     const VkShaderModule vertex = Resolve(desc.vertexShader);
-    const VkShaderModule fragment = Resolve(desc.fragmentShader);
+    const VkShaderModule fragment = hasFragment ? Resolve(desc.fragmentShader) : VK_NULL_HANDLE;
     const VkRenderPass renderPass = desc.useDynamicRendering ? VK_NULL_HANDLE : Resolve(desc.renderTargetLayout);
-    if (vertex == VK_NULL_HANDLE || fragment == VK_NULL_HANDLE ||
+    if (vertex == VK_NULL_HANDLE || (hasFragment && fragment == VK_NULL_HANDLE) ||
         (!desc.useDynamicRendering && renderPass == VK_NULL_HANDLE))
         return {};
 
@@ -487,6 +541,7 @@ VulkanRhiDevice::DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
     native->desc = desc;
     native->device = m_device;
     native->cache = m_pipelineCache;
+    native->cacheAccess = &m_pipelineCacheAccess;
     native->vertex = vertex;
     native->fragment = fragment;
     native->renderPass = renderPass;
@@ -512,9 +567,13 @@ rhi::GraphicsPipelinePreparation VulkanRhiDevice::PrepareGraphicsPipeline(const 
     if (!native)
         return {};
     rhi::GraphicsPipelinePreparation preparation;
-    preparation.publish = [this, native] { return native->Publish(*this); };
+    preparation.publish = [this, native] {
+        return native->pipeline ? native->Publish(*this) : rhi::GraphicsPipelineHandle{};
+    };
     preparation.completion = JobSystem::Get().Schedule([native] { native->Compile(); }, JobDomain::Render,
                                                        JobPriority::High, JobAffinity::WorkerOnly);
+    native->completion = preparation.completion;
+    m_pipelinePreparations.push_back(native);
     return preparation;
 }
 
@@ -538,14 +597,30 @@ void VulkanRhiDevice::Release(rhi::BufferHandle handle, GpuRetirementQueue *comp
 {
     const auto *payload = Resolve(m_buffers, handle);
     if (payload && payload->owned && m_allocator != VK_NULL_HANDLE && payload->buffer != VK_NULL_HANDLE) {
-        const VmaAllocator allocator = m_allocator;
-        const VkBuffer buffer = payload->buffer;
-        const VmaAllocation allocation = payload->allocation;
-        if (payload->submissionOwned)
-            vmaDestroyBuffer(allocator, buffer, allocation);
-        else
-            RetireNativeResource([allocator, buffer, allocation] { vmaDestroyBuffer(allocator, buffer, allocation); },
-                                 completionDomain);
+        if (payload->pooledReadbackBytes > 0) {
+            PooledReadbackBuffer entry{payload->buffer,
+                                       payload->allocation,
+                                       payload->mappedData,
+                                       payload->pooledReadbackBytes,
+                                       payload->concurrentQueueSharing,
+                                       payload->concurrentFamilies};
+            if (payload->submissionOwned) {
+                RecyclePrivateReadbackBuffer(std::move(entry));
+            } else {
+                RetireNativeResource([this, entry = std::move(entry)]() mutable {
+                    RecyclePrivateReadbackBuffer(std::move(entry));
+                }, completionDomain);
+            }
+        } else {
+            const VmaAllocator allocator = m_allocator;
+            const VkBuffer buffer = payload->buffer;
+            const VmaAllocation allocation = payload->allocation;
+            if (payload->submissionOwned)
+                vmaDestroyBuffer(allocator, buffer, allocation);
+            else
+                RetireNativeResource([allocator, buffer, allocation] { vmaDestroyBuffer(allocator, buffer, allocation); },
+                                     completionDomain);
+        }
     }
     Release(m_buffers, m_freeBuffer, handle);
 }
@@ -767,6 +842,7 @@ void VulkanRhiDevice::DestroyOwnedResources() noexcept
     // Flush resources retired by earlier releases before destroying objects
     // that are still present in the live slot arrays.
     m_resourceRetirementQueue.FlushAll();
+    ClearPrivateReadbackPool();
     if (m_device == VK_NULL_HANDLE)
         return;
     for (auto &slot : m_textureViews) {

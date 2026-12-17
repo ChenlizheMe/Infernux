@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,10 +16,7 @@
 
 #include "WindowPresentationPolicy.h"
 
-#include <vulkan/vulkan.h>
-
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 
 namespace infernux
 {
@@ -77,8 +75,6 @@ class InxView
     InxView(InxView &&) = delete;
     InxView &operator=(const InxView &) = delete;
     InxView &operator=(InxView &&) = delete;
-
-    const char *const *GetVkExtensions(uint32_t *count);
 
     void Init(int width, int height);
     void ProcessEvent(bool pace, bool profileInput);
@@ -209,8 +205,9 @@ class InxView
     /// touching the non-atomic idle deadline.
     void RequestExternalWake() noexcept;
 
-    void CreateSurface(VkInstance *vkInstance, VkSurfaceKHR *vkSurface);
-    [[nodiscard]] bool TryCreateSurface(VkInstance vkInstance, VkSurfaceKHR *vkSurface) noexcept;
+    /// Publish the current window pixel extent after the backend created or
+    /// replaced the presentation surface.
+    void RefreshSurfaceExtent();
     void SetAppMetadata(InxAppMetadata appMetaData);
 
     [[nodiscard]] SDL_Window *GetNativeWindow() const noexcept
@@ -259,6 +256,7 @@ class InxView
     int m_framebufferHeight = 0;
 
     SDL_Window *m_window = nullptr;
+    std::optional<SDL_Point> m_initialWindowedSize;
 
     bool m_keepRunning;
     bool m_closeRequested = false;
@@ -277,8 +275,6 @@ class InxView
     bool m_needsImmediateGuiRefresh = false;
     std::function<void()> m_presentationSuspendHandler;
     InxAppMetadata m_appMetadata;
-    std::vector<std::string> m_vkInstanceExtensionNames;
-    std::vector<const char *> m_vkInstanceExtensions;
 
     // ---- Power-save idle state ----
     void UpdateDisplayRefreshPeriod();

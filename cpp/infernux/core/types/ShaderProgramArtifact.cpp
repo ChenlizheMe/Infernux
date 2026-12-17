@@ -58,7 +58,8 @@ size_t ShaderProgramKeyHash::operator()(const ShaderProgramKey &key) const noexc
 std::string ShaderProgramVariantKey::ToString() const
 {
     return program.ToString() + ":" + ShaderCompileTargetName(target) + ":abi" + std::to_string(deviceContract) +
-           (visibleInstances ? ":visible" : "");
+           (visibleInstances ? ":visible" : "") + (alphaClipEnabled ? "" : ":opaque") +
+           (rigidGeometry ? ":rigid" : "");
 }
 
 size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &key) const noexcept
@@ -68,6 +69,8 @@ size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &ke
     hash = AppendBytes(hash, &target, sizeof(target));
     hash = AppendBytes(hash, &key.deviceContract, sizeof(key.deviceContract));
     hash = AppendBytes(hash, &key.visibleInstances, sizeof(key.visibleInstances));
+    hash = AppendBytes(hash, &key.alphaClipEnabled, sizeof(key.alphaClipEnabled));
+    hash = AppendBytes(hash, &key.rigidGeometry, sizeof(key.rigidGeometry));
     return static_cast<size_t>(hash);
 }
 

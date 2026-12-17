@@ -261,6 +261,9 @@ class MeshRenderer(BuiltinComponent):
         if cpp is not None:
             cpp.set_material_slot_count(count)
 
+    _cached_cpp_type = None
+    _cached_set_parameter = None
+
     def set_parameter(
         self,
         name: str,
@@ -277,8 +280,32 @@ class MeshRenderer(BuiltinComponent):
         Neither mode modifies or clones the shared material.
         Matrix parameters accept NumPy (4,4) arrays indexed [row, column].
         """
+        obj_dict = self.__dict__
+        cpp = obj_dict.get("_cpp_component")
+        fn = MeshRenderer._cached_set_parameter
+        if (
+            fn is not None
+            and cpp is not None
+            and type(cpp) is MeshRenderer._cached_cpp_type
+            and not obj_dict.get("_is_destroyed", False)
+            and "_native_cleanup_binding" not in obj_dict
+        ):
+            scene = obj_dict.get("_native_scene")
+            scene_fget = BuiltinComponent._cached_scene_structure_fget
+            if scene is not None and scene_fget is not None and type(scene) is BuiltinComponent._cached_scene_cls:
+                try:
+                    if scene_fget(scene) == obj_dict.get("_bound_structure_version"):
+                        fn(cpp, name, value, material_slot, persistent, owner)
+                        return
+                except RuntimeError:
+                    self._require_cpp_component()
+                    raise
         cpp = self._require_cpp_component()
-        cpp.set_parameter(name, value, material_slot, persistent, owner)
+        cpp_cls = type(cpp)
+        if cpp_cls is not MeshRenderer._cached_cpp_type:
+            MeshRenderer._cached_cpp_type = cpp_cls
+            MeshRenderer._cached_set_parameter = cpp_cls.set_parameter
+        MeshRenderer._cached_set_parameter(cpp, name, value, material_slot, persistent, owner)
 
     def get_parameter(
         self,

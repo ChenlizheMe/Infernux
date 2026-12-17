@@ -22,7 +22,7 @@ Topology::
 
     ShadowCasterPass → GBufferPass → after_gbuffer
     → DeferredLightingPass → DeferredForwardFallbackPass → after_opaque
-    → SkyboxPass → after_sky
+    → SkyboxPass → after_sky → TAA (when enabled)
     → TransparentPass (Forward+) → after_transparent
     → [post-process injection points]
 
@@ -65,7 +65,6 @@ from infernux.renderstack._pipeline_common import (
     add_normal_buffer_pass,
     add_shadow_caster_pass,
     add_skybox_pass,
-    add_standard_post_process_section,
     add_transparent_pass,
     draw_deferred_geometry,
     create_deferred_gbuffer,
@@ -75,6 +74,7 @@ from infernux.renderstack._pipeline_common import (
     result_resources,
     write_deferred_gbuffer,
 )
+from infernux.renderstack._temporal_aa import add_temporal_aa
 
 if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
@@ -172,7 +172,7 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
 
             ShadowCaster → GBuffer (MRT) → after_gbuffer
             → DeferredLighting → Deferred Forward+ Fallback → after_opaque
-            → Skybox → after_sky
+            → Skybox → after_sky → TAA (when enabled)
             → Transparent (forward) → after_transparent
         """
         # Deferred pipeline does not support MSAA on GBuffer
@@ -210,6 +210,10 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
         }
         if LIGHT_LIST_BUFFER in self._required_geometry_buffers(graph):
             geometry_buffers[LIGHT_LIST_BUFFER] = graph.create_view_light_list()
+        plan_ray_reprojection = (
+            self.global_illumination
+            and type(self.ray_tracer).build is DefaultRayTracer.build
+        )
         current = self.geometry_stage(
             graph,
             "gbuffer",
@@ -217,12 +221,16 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
             queue_range=geometry_queues,
             sort_mode=geometry_sort,
             clear=True,
+            materialize_requirements=not plan_ray_reprojection,
         )
         raw_gbuffer = current
-        # Plan ray surface reprojection ahead of the Sun shadow mask when GI is active so
-        # Ray Surface Witness fuses reprojection and Sun Shadow Temporal avoids raster motion.
-        if self.global_illumination and type(self.ray_tracer).build is DefaultRayTracer.build:
+        # Plan ray surface reprojection ahead of geometry-buffer requirements and
+        # the Sun shadow mask when GI is active so Ray Surface Replay seeds motion,
+        # Ray Surface Witness fuses reprojection, and Sun Shadow Temporal avoids raster motion.
+        if plan_ray_reprojection:
             raw_gbuffer.sample("ray_surface_reprojection")
+            for semantic in sorted(graph.geometry_buffer_requirements):
+                raw_gbuffer.sample(semantic)
         # Every lit pass reads the Sun's screen shadow mask through the per-view lighting bindings.
         sun_shadow = add_sun_shadow_mask(graph, raw_gbuffer, quality_name=quality_name)
         lit_reads = (sun_shadow,)
@@ -305,6 +313,8 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
             )
             current = graph.current_pass_result
 
+        if temporal_aa:
+            add_temporal_aa(graph, current)
         add_transparent_pass(graph, material_pass="forward_plus", reads=lit_reads)
         current = graph.derive_pass_result(
             "transparent", current, {"color": graph.get_texture(COLOR_TEXTURE)}
@@ -319,8 +329,7 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
             )
             current = graph.current_pass_result
 
-        # ---- Camera UI + temporal AA + post-process + Screen UI tail ----
         with graph.pass_result(current):
-            add_standard_post_process_section(graph, current, temporal_aa=temporal_aa)
+            graph.screen_ui_section(resources=result_resources(current))
 
         graph.set_output(COLOR_TEXTURE)

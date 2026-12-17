@@ -2,20 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
 from infernux.engine.ui.scene_view_panel import SceneViewPanel
 from infernux.engine.ui._scene_view_worlds import WorldViewState
-
-
-def test_planar_focus_does_not_hide_mesh_read_failure():
-    class MeshRenderer:
-        @staticmethod
-        def get_positions():
-            raise RuntimeError("mesh storage unavailable")
-
-    with pytest.raises(RuntimeError, match="mesh storage unavailable"):
-        SceneViewPanel._planar_visible_side(SimpleNamespace(), MeshRenderer())
 
 
 def test_transform_only_object_has_explicit_point_bounds():

@@ -252,7 +252,8 @@ def discovery_name_conflicts(kind: str = "pipeline") -> dict[str, tuple[str, ...
     return dict(_catalog_name_conflicts[kind])
 
 
-def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified") -> bool:
+def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified", *,
+                                     published_pipeline: bool | None = None) -> bool:
     """Return whether one script mutation can change the pipeline catalog.
 
     Ordinary component scripts must not trigger project-wide pipeline
@@ -270,6 +271,10 @@ def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modifi
         # A deleted or moved pipeline source can no longer be inspected, but
         # the discovery cache still remembers that it previously contributed.
         return True
+    if published_pipeline is not None:
+        # ModuleBatch has inspected the actual declarations of this accepted
+        # source. Reopening disk could classify different, unaccepted bytes.
+        return published_pipeline
     if str(event_type or "").lower() == "deleted" or not os.path.isfile(file_path):
         _pipeline_source_classification.pop(normalized, None)
         return False
@@ -583,21 +588,15 @@ def _is_live_class(cls: type) -> bool:
             return False
         if cls.__module__ != published_module:
             return False
-    # In player/packaged builds there is no hot-reload, so every loaded
-    # class is live by definition.
-    if os.environ.get("_INFERNUX_PLAYER_MODE"):
-        return True
-    if not src:
-        return True
-    if not os.path.exists(src):
+    # Cooked modules can have a VFS origin with no host file. Their published
+    # namespace still changes when the next scene imports its scripts.
+    if src and not os.environ.get("_INFERNUX_PLAYER_MODE") and not os.path.exists(src):
         return False
-    if any(value is cls for value in vars(mod).values()):
-        return True
     owner = mod
     for part in cls.__qualname__.split("."):
         if part == "<locals>":
-            return False
+            return any(value is cls for value in vars(mod).values())
         owner = getattr(owner, part, None)
         if owner is None:
-            return False
+            return any(value is cls for value in vars(mod).values())
     return owner is cls

@@ -51,6 +51,9 @@ class PlayerRuntimeSession(WorkRuntime):
             native_engine=native_engine,
         )
         self._scene_service_installed = False
+        self._compilation = None
+        self._startup_physics_ready = False
+        self._startup_gpu_archive = None
         self._runtime_world_session = None
         self._runtime_world_id = None
         if type(initial_world_count) is not int or initial_world_count < 1:
@@ -63,6 +66,7 @@ class PlayerRuntimeSession(WorkRuntime):
         self._content_roots: tuple[str, ...] = ()
         self._state = "stopped"
         self._activation = None
+        self._initial_scene_loading = False
         self._membership_warmup_frames = 0
         self._startup_warmup_records = ()
 
@@ -97,10 +101,20 @@ class PlayerRuntimeSession(WorkRuntime):
         if self._native_engine is not None:
             self._native_engine.request_full_speed_frame()
 
-    def configure_startup_warmup(self, project_path: str) -> None:
+    def configure_startup_warmup(self, project_path: str, gpu_archive=None) -> None:
+        from pathlib import Path
+
+        from infernux.engine.platform_player_bootstrap import read_project_json
+        from infernux.engine.player_compilation import PlayerCompilation, SCENE_COMPILATION_FILENAME
         from infernux.engine.startup_warmup import player_startup_warmup_records
 
         self._startup_warmup_records = player_startup_warmup_records(project_path)
+        plans = read_project_json(Path(project_path, "Library", SCENE_COMPILATION_FILENAME))
+        self._compilation = PlayerCompilation(self._native_engine, self._runtime_catalog, plans,
+                                              self._startup_warmup_records)
+        self._startup_gpu_archive = gpu_archive
+        self._startup_physics_ready = self._compilation.physics_ready = gpu_archive is None
+        self._scene_service.configure_compilation(self._compilation)
 
     def _refresh_execution_membership(self) -> None:
         # Defer the registry scan to the scheduler's next safe point.  Calling
@@ -373,6 +387,32 @@ class PlayerRuntimeSession(WorkRuntime):
         if callable(pump) and pump() is False:
             raise RuntimeError("Player startup cancelled")
 
+    def queue_initial_scene(self, guid: str) -> bool:
+        self._initial_scene_loading = self._scene_service.request_prepared_load(guid, start_for_play=False)
+        return self._initial_scene_loading
+
+    @property
+    def initial_scene_loaded(self) -> bool:
+        return not self._initial_scene_loading and self._scene_service.active_scene_path is not None
+
+    @property
+    def startup_ready(self) -> bool:
+        if not self.initial_scene_loaded:
+            return False
+        if not getattr(self._native_engine, "has_renderer", False):
+            return True
+
+        from infernux.lib import PhysicsBackend, SceneManager
+
+        manager = SceneManager.instance()
+        scene = manager.get_active_scene()
+        if scene.physics_backend == PhysicsBackend.GPU and not self._startup_physics_ready:
+            return False
+        screen = self._native_engine._game_screen_status(manager._authoring_runtime_world_id)
+        if screen["error"]:
+            raise RuntimeError(f"Player startup screen failed: {screen['error']}")
+        return bool(screen["no_camera"] or screen["completed_sequence"])
+
     def activate(self) -> bool:
         """Accept activation; cold Worlds and real GPU init use the existing Host service."""
         if self._activation is not None or self._state != 'stopped':
@@ -420,8 +460,10 @@ class PlayerRuntimeSession(WorkRuntime):
             capture_runtime_sources,
         )
         engine = Application._current_engine()
+        startup_records = (self._compilation.warmup_records(self._scene_service.active_scene_path)
+                           if self._compilation is not None else self._startup_warmup_records)
         session = RuntimeWorldSession(engine, capture_runtime_sources(), scene_service=self._scene_service,
-                                      player_startup_records=self._startup_warmup_records)
+                                      player_startup_records=startup_records)
         self._runtime_world_session = session
         identity = None
         try:
@@ -445,7 +487,7 @@ class PlayerRuntimeSession(WorkRuntime):
                 if not session.initialization_current(handle, started=True):
                     raise RuntimeWorldInitializationCancelled('Player Start cancelled activation')
                 self._refresh_execution_membership()
-                session.finish_initialization()
+                session.finish_initialization(identity)
         except BaseException:
             # A callback can close this session. Never stop or clear its successor.
             if not session.closed and identity in engine._world_runtimes:
@@ -468,6 +510,29 @@ class PlayerRuntimeSession(WorkRuntime):
 
     def prepare_frame(self) -> None:
         """Service cold activation and each published world's existing scene loader."""
+        if self._compilation is not None:
+            self._compilation.pump()
+        if self._startup_gpu_archive and (self.is_playing or self._compilation.physics_requested):
+            from infernux.lib import Physics
+
+            Physics._prepare_startup_gpu_programs(self._startup_gpu_archive)
+            self._startup_gpu_archive = None
+        if (self._startup_gpu_archive is None and not self._startup_physics_ready
+                and getattr(self._native_engine, "has_renderer", False)):
+            from infernux.lib import Physics
+
+            self._startup_physics_ready = Physics._poll_startup_gpu_programs()
+            if self._compilation is not None:
+                self._compilation.physics_ready = self._startup_physics_ready
+        if self._initial_scene_loading:
+            self._scene_service.process_pending_load()
+            self._request_full_speed_frame()
+            if self._scene_service.is_load_pending:
+                return
+            self._initial_scene_loading = False
+            if not self.initial_scene_loaded:
+                raise RuntimeError(f"Player initial scene failed to load: {self._scene_service.last_error}")
+            self._refresh_execution_membership()
         self._advance_activation()
         if not self.is_playing:
             return
@@ -492,6 +557,8 @@ class PlayerRuntimeSession(WorkRuntime):
 
         was_playing = self._state == "playing"
         self._state = "stopping"
+        if self._compilation is not None:
+            self._compilation.close()
         activation, self._activation = self._activation, None
         if activation is not None:
             activation.close()

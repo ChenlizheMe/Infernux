@@ -187,30 +187,23 @@ struct ConvexData
             return cached->second;
         if (mesh.faces.empty() || mesh.faces.size() != mesh.features.size())
             throw std::invalid_argument("inxphygpu triangle mesh requires face features");
+        const auto bvh = EnsurePhysicsRayMeshBvh(mesh);
         const auto base = static_cast<uint32_t>(vertices.size());
-        float radius = 0.0f;
-        for (const auto &vertex : mesh.vertices) {
-            vertices.push_back(FloatWords({vertex.x, vertex.y, vertex.z, 0.0f}));
-            radius = std::max(radius, glm::length(vertex));
-        }
-        const auto descriptor = AppendPhysicsRayMesh(meshRecords, mesh.vertices, mesh.faces, base);
+        vertices.insert(vertices.end(), bvh->packedVertices.begin(), bvh->packedVertices.end());
+        const auto descriptor = AppendPhysicsRayMesh(meshRecords, mesh, base);
         const auto root = meshRecords[descriptor][0];
         const auto &lo = meshRecords[root];
         const auto &hi = meshRecords[root + 1];
         ModelVector lower, upper;
         std::memcpy(lower.data(), lo.data(), sizeof(lower));
         std::memcpy(upper.data(), hi.data(), sizeof(upper));
-        PackedMesh packed{descriptor, {}, {}, radius};
+        PackedMesh packed{descriptor, {}, {}, bvh->radius};
         for (uint32_t axis = 0; axis < 3; ++axis) {
             packed.center[axis] = 0.5f * (upper[axis] + lower[axis]);
             packed.halfExtent[axis] = 0.5f * (upper[axis] - lower[axis]);
         }
         meshRecords[descriptor][3] = static_cast<uint32_t>(meshRecords.size());
-        std::vector<uint32_t> metadata;
-        metadata.reserve(mesh.features.size() * 3);
-        for (const auto &feature : mesh.features)
-            metadata.insert(metadata.end(), feature.begin(), feature.end());
-        AppendScalars(meshRecords, metadata);
+        meshRecords.insert(meshRecords.end(), bvh->packedFeatures.begin(), bvh->packedFeatures.end());
         return triangleMeshes.emplace(&mesh, packed).first->second;
     }
 

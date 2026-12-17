@@ -17,6 +17,7 @@ Usage:
 """
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import ast
 import importlib
 import os
@@ -675,27 +676,38 @@ def get_type_by_identity(
 ) -> Optional[Type['InxComponent']]:
     """Resolve exactly one component class by its complete stable identity."""
     with _registration_lock:
-        component_types = [
-            entry.component_type
-            for entry in _type_table().values()
-            if entry.component_type is not None
-        ]
-    matches = []
-    for component_type in component_types:
-        known_script_guids = {
-            component_type._get_intrinsic_script_guid(),
-            getattr(component_type, "_asset_script_guid_", ""),
-        }
+        registration = _type_table().get(type_guid)
+        component_type = registration.component_type if registration is not None else None
         if (
-            component_type.__name__ == name
+            component_type is not None
+            and component_type.__name__ == name
             and type_guid == component_type._get_type_guid()
-            and script_guid in known_script_guids
+            and script_guid in (
+                component_type._get_intrinsic_script_guid(),
+                getattr(component_type, "_asset_script_guid_", ""),
+            )
         ):
-            matches.append(component_type)
-    # Script hot reload leaves historical class objects alive while existing
-    # references drain. Equal stable identities are successive definitions of
-    # the same authored component, so the newest definition is authoritative.
-    return matches[-1] if matches else None
+            # Publication replaces this GUID's entry atomically. Historical
+            # class objects may remain alive, but cannot win a new lookup.
+            return component_type
+    return None
+
+
+@lru_cache(maxsize=128)
+def _in_engine_package(source: str) -> bool:
+    # Only the installed engine is stable for the interpreter's lifetime.
+    # Project sources may change ownership during preload or project switches.
+    from infernux.engine.path_utils import is_path_within
+
+    return is_path_within(source, os.path.dirname(os.path.dirname(__file__)), allow_root=False)
+
+
+def _is_builtin_component(component_type: type) -> bool:
+    name = component_type.__module__
+    if not name.startswith("infernux."):
+        return False
+    source = getattr(sys.modules.get(name), "__file__", None)
+    return bool(source and _in_engine_package(source))
 
 
 def resolve_published_type(component_type: Type['InxComponent']) -> Type['InxComponent']:
@@ -705,7 +717,7 @@ def resolve_published_type(component_type: Type['InxComponent']) -> Type['InxCom
     publication. That provisional handle is identified by module and qualname,
     never by its short class name alone. Normal bound types use the GUID index.
     """
-    if not component_type._asset_script_guid_:
+    if not component_type._asset_script_guid_ and not _is_builtin_component(component_type):
         from infernux.engine.path_utils import is_path_within
         from infernux.engine.project_context import get_project_root, is_project_component_script
 

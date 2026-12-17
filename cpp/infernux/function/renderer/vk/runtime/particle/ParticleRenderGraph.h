@@ -47,6 +47,7 @@ struct ParticleSpawnGraphResources
     [[nodiscard]] bool IsValid() const noexcept;
     template <typename Builder> void DeclarePrepare(Builder &builder);
     template <typename Builder> void DeclareKernelWrite(Builder &builder);
+    template <typename Builder> void DeclareExportRead(Builder &builder);
     template <typename Builder> void DeclareInitRead(Builder &builder);
 };
 
@@ -91,14 +92,23 @@ struct GpuParticleGraphOutputs
 class ParticleRenderGraph
 {
   public:
-    ParticleRenderGraph() = default;
-    ~ParticleRenderGraph() = default;
+    ParticleRenderGraph();
+    ~ParticleRenderGraph();
 
     ParticleRenderGraph(const ParticleRenderGraph &) = delete;
     ParticleRenderGraph &operator=(const ParticleRenderGraph &) = delete;
     ParticleRenderGraph(ParticleRenderGraph &&) = delete;
     ParticleRenderGraph &operator=(ParticleRenderGraph &&) = delete;
 
+    template <typename Graph>
+    [[nodiscard]] bool AttachSimulation(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
+                                        ParticleGpuGraphSpawnDomain &spawnDomain,
+                                        ParticleSpawnGraphResources &spawnResources, uint32_t graphEmitterIndex,
+                                        const std::string &namePrefix, ParticleGpuMigrator *migration = nullptr,
+                                        ParticleGpuRibbonTopology *ribbonTopology = nullptr);
+    template <typename Graph>
+    [[nodiscard]] bool AttachRenderExport(Graph &graph, ParticleSpawnGraphResources &spawnResources,
+                                          const std::string &namePrefix, bool setSubmissionBoundary = true);
     template <typename Graph>
     [[nodiscard]] bool Attach(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
                               ParticleGpuGraphSpawnDomain &spawnDomain,
@@ -180,11 +190,13 @@ class ParticleRenderGraph
     }
 
   private:
+    struct PendingAttachment;
     ParticleGpuRuntime *m_runtime = nullptr;
     ParticleGpuBounds *m_bounds = nullptr;
     ParticleGpuMigrator *m_migrator = nullptr;
     ParticleGpuRibbonTopology *m_ribbonTopology = nullptr;
     ParticleGpuGraphSpawnDomain *m_spawnDomain = nullptr;
+    std::unique_ptr<PendingAttachment> m_pendingAttachment;
     uint32_t m_graphEmitterIndex = 0;
     GpuParticleFrameRequest m_request{};
     GpuParticleGraphOutputs m_outputs{};

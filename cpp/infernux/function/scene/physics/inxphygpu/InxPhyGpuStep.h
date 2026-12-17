@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "InxPhyGpuContactReadback.h"
+
 #include "../PhysicsDeviceBufferRange.h"
 #include "../PhysicsFixedInputs.h"
 #include "../PhysicsGpuJointMotion.h"
@@ -55,23 +57,21 @@ struct InxPhyGpuCollisionCapacity
 {
     uint32_t candidatesPerWorld = 0;
     uint32_t contactsPerWorld = 0;
+    uint32_t ccdImpactScale = 1;
+
+    static uint32_t SceneImpactCapacity(const InxPhyGpuModel &model, uint32_t scale);
 };
 
 struct InxPhyGpuContactSolver
 {
+    static constexpr uint32_t IterationCount = 4;
+
     uint32_t rowsPerWorld = 0;
     uint32_t columnsPerWorld = 0;
-    uint32_t iterations = 20;
-    uint32_t lineIterations = 3;
-    float tolerance = 1.0e-6f;
-    float lineTolerance = 0.01f;
     float minimumRestitutionSpeed = 2.0f;
     float linearCastThreshold = 0.5f;
-    // MuJoCo impratio for elliptic cones: friction rows are this much stiffer than the
-    // normal row, balancing anti-creep holding stiffness against multi-layer CG conditioning.
-    float impedanceRatio = 3.0f;
-    // Deepest penetration (m) that feeds the contact spring. Deeper overlap is recovered
-    // at this bounded rate instead of injecting an explosive separation velocity.
+    float penetrationSlop = 0.002f; // Penetration tolerated by position recovery, in metres.
+    // Deepest penetration (m) that feeds the contact recovery cap.
     float maxPenetrationRecovery = 0.05f;
     // Maximum static depenetration velocity (m/s, Unity 6.7 defaultMaxDepenetrationVelocity = 10.0).
     float maxDepenetrationVelocity = 10.0f;
@@ -338,7 +338,7 @@ struct InxPhyGpuBodyState
     ModelPose pose;
     ModelVector centerOfMass;    // xyz center of mass, w is 1.0 for a sleeping body.
     ModelVector linearVelocity;  // w carries dynamic quiet time or the kinematic velocity mode.
-    ModelVector angularVelocity; // w carries the support count as raw bits.
+    ModelVector angularVelocity; // w carries the dynamic contact count or the edited support's fixed-step marker.
 };
 
 struct PreparedInxPhyGpuStep
@@ -366,10 +366,11 @@ struct InxPhyGpuStateHandoff
     struct Source
     {
         std::shared_ptr<rhi::ComputeBuffer> states, pendingWrenches;
-        // Each row starts with the destination world, followed by a source
-        // uint4 address per body. Body zero maps the fixed-step header.
-        // NoModelIndex keeps the authored seed.
-        std::vector<uint32_t> addresses;
+        enum : uint32_t { ShapeEdited = 1u, MotionTypeChanged = 2u };
+        // Each world starts with {destination world, accepted host step}. Body zero
+        // holds its device clock header. Other rows hold {source uint4 address, flags}.
+        // NoModelIndex keeps the authored seed or an already uploaded host clock.
+        std::vector<std::array<uint32_t, 2>> addresses;
         std::shared_ptr<rhi::ComputeBuffer> jointParameters;
         std::vector<std::array<uint32_t, 2>> worldAnchorCopies;
         std::shared_ptr<rhi::ComputeBuffer> jointState, jointReaction;
@@ -403,12 +404,29 @@ class InxPhyGpuStep
           uint32_t substeps = 1, const InxPhyGpuStateHandoff &handoff = {}, InxPhyGpuSleepSettings sleep = {},
           const std::vector<InxPhyGpuStepInitialWorld> &initialWorlds = {});
 
+    /// Compile the same selected programs without allocating simulation buffers
+    /// or consuming initial state. A later Build reuses the device-local kernels.
+    [[nodiscard]] static std::shared_ptr<rhi::PreparedComputeBatch>
+    PreparePrograms(rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model,
+                    const InxPhyGpuWorldInitialState &initial, PhysicsFixedInputs input,
+                    const InxPhyGpuCollisionModel &collision, InxPhyGpuCollisionCapacity capacity,
+                    const InxPhyGpuContactSolver &solver, uint32_t substeps);
+
+    /// Model-independent programs used by every controlled scene step. This
+    /// retains only shared kernels; it creates no numerical storage or World.
+    [[nodiscard]] static std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
+    PrepareCoreScenePrograms(rhi::ComputeHost &host, ShaderCodeTarget target, uint32_t substeps,
+                             bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
+    [[nodiscard]] static std::shared_ptr<rhi::PreparedComputeBatch>
+    PrepareStartupPrograms(rhi::ComputeHost &host, ShaderCodeTarget target);
+
     // Exact resident solver state for one world. Transient contact/constraint rows
     // are rebuilt on the next step; warmstart acceleration and sleep history persist.
     /// Capacity handoff retains initialization's logical clock/header seeds,
     /// including a quiescent world's host-advanced accepted ordinal.
     [[nodiscard]] std::vector<rhi::ComputeBufferRead> SnapshotRanges(uint32_t world,
-                                                                    bool capacityHandoff = false) const;
+                                                                    bool capacityHandoff = false,
+                                                                    const InxPhyGpuStep *sourceLayout = nullptr) const;
     [[nodiscard]] std::vector<std::vector<uint8_t>> CaptureWorldState(uint32_t world) const;
     void ValidateWorldState(uint32_t world, const std::vector<std::vector<uint8_t>> &state) const;
     [[nodiscard]] rhi::SubmissionTicket RestoreWorldState(uint32_t world,
@@ -428,7 +446,7 @@ class InxPhyGpuStep
         const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer, uint64_t maskByteOffset, uint32_t maskMode,
         const std::vector<SnapshotBatchEntry> &entries, std::vector<rhi::ComputeBufferUpdate> uploads) const;
 
-    void RequireSceneFixedPipelines(rhi::PreparedComputeBatch &initialization) const;
+    void PrepareSceneFixedPipelines() const;
 
     /// The ordered snapshot holds qpos, qvel, clocks and, with contact response, a uint32 status per world.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
@@ -460,7 +478,10 @@ class InxPhyGpuStep
     /// A reporting step appends device counts to its receipt. Publish the
     /// accepted records in substep/world order through one host readback.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
-    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts) const;
+    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts, uint32_t inlineCount) const;
+    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
+    ReadSingleSliceContactReports(uint32_t count, rhi::ComputeReadback &prefix,
+                                  std::vector<InxPhyGpuContactReport> &reports) const;
     [[nodiscard]] bool HasContactReports() const noexcept
     {
         return bool(m_reports.records);
@@ -468,6 +489,10 @@ class InxPhyGpuStep
     [[nodiscard]] uint32_t ContactReportFilterWordsPerWorld() const noexcept
     {
         return m_reports.filterWordsPerWorld;
+    }
+    [[nodiscard]] uint32_t ContactReportStationaryWordsPerWorld() const noexcept
+    {
+        return m_reports.stationaryWordsPerWorld;
     }
     void AppendContactReportFilter(std::vector<rhi::ComputeBufferUpdate> &updates, uint32_t world,
                                    const std::vector<uint32_t> &words) const;
@@ -563,6 +588,15 @@ class InxPhyGpuStep
                               const std::vector<InxPhyGpuStateHandoff::WorldClockSeed> &clocks) const;
 
   private:
+    [[nodiscard]] static PreparedInxPhyGpuStep
+    Build(rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model, uint32_t worlds, float timestep,
+          const ModelVector &gravity, const InxPhyGpuCollisionModel *collision,
+          InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver *solver,
+          InxPhyGpuRayBatchLayout rayLayout, uint32_t bodyCommandCapacity, bool contactReports,
+          uint32_t substeps, const InxPhyGpuStateHandoff &handoff, InxPhyGpuSleepSettings sleep,
+          const std::vector<InxPhyGpuStepInitialWorld> &initialWorlds,
+          std::vector<std::shared_ptr<rhi::ComputeKernel>> *programs);
+
     struct BodyCommandStreams
     {
         std::shared_ptr<rhi::ComputeBuffer> commands, spans, saved;
@@ -592,6 +626,7 @@ class InxPhyGpuStep
         uint64_t countsOffset = 0, countsBytes = 0;
         uint32_t capacity = 0;
         uint32_t filterWordsPerWorld = 0;
+        uint32_t stationaryWordsPerWorld = 0;
     };
     struct SceneJoints
     {
@@ -687,10 +722,12 @@ class InxPhyGpuStep
     BodyControls m_controls;
     mutable BodyCommandStreams m_expandedBodyCommands;
     ContactReports m_reports;
-    std::array<std::shared_ptr<rhi::ComputeBuffer>, static_cast<size_t>(ConstraintTapeBuffer::TransposeOffsets)>
-        m_constraintSources;
+    mutable ContactReportReadbackPrefix m_contactReadbackPrefix;
+    ConstraintTapeBuffers<std::shared_ptr<rhi::ComputeBuffer>> m_constraintSources;
     uint32_t m_constraintRowCapacity = 0;
+    uint32_t m_contactCapacity = 0;
     uint32_t m_constraintColumnCapacity = 0;
+    bool m_rigidContactColumns = false;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
     mutable std::array<FixedBlocks, 4> m_fixedBlocks;

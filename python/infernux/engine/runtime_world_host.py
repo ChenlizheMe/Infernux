@@ -4,6 +4,7 @@ Native SceneManager owns worlds and clocks. This companion binds Python
 realms, phase plans and result consumers to those same native identities.
 """
 import sys
+import time
 import weakref
 from threading import Lock
 
@@ -63,6 +64,7 @@ class RuntimeWorldHost(WorkRuntime):
             engine = engine_ref()
             if engine is None:
                 return
+            started = time.perf_counter()
             engine._retire_world_presentation(identity)
             if int(identity) == int(scene_manager._authoring_runtime_world_id):
                 from infernux.core.assets import AssetManager
@@ -76,6 +78,11 @@ class RuntimeWorldHost(WorkRuntime):
                 del engine._world_runtimes[int(identity)]
                 from infernux.runtime_services import _invalidate_external_update_snapshot
                 _invalidate_external_update_snapshot(engine)
+                play_mode = vars(engine).get('_play_mode_manager')
+                if play_mode is not None:
+                    play_mode._record_runtime_world_retired(
+                        identity, (time.perf_counter() - started) * 1000.0,
+                    )
         scene_manager._set_runtime_world_retirement_callbacks(_begin_retire_world, _retire_world)
         def _begin_native_frame():
             engine = engine_ref()
@@ -269,20 +276,30 @@ class RuntimeWorldHost(WorkRuntime):
     def _dispatch_runtime_input(self):
         """The platform consumes its captured input inside the native World scope."""
 
+    _BARRIER_COERCE = None
+    _DISPATCH_UPDATES_FN = None
+
     def _consume_runtime_frame_barrier(self, barrier):
-        if not isinstance(barrier, RuntimeFrameBarrier):
-            barrier = RuntimeFrameBarrier(barrier)
+        coerce = RuntimeWorldHost._BARRIER_COERCE
+        if coerce is None:
+            coerce = {member.value: member for member in RuntimeFrameBarrier}
+            coerce.update({member: member for member in RuntimeFrameBarrier})
+            RuntimeWorldHost._BARRIER_COERCE = coerce
+        barrier = coerce.get(barrier) or RuntimeFrameBarrier(barrier)
         if barrier in (RuntimeFrameBarrier.RENDER_SUBMITTED, RuntimeFrameBarrier.RENDER_PRESENTED):
-            from infernux.runtime_services import _dispatch_updates
             changes = None
-            if barrier == RuntimeFrameBarrier.RENDER_SUBMITTED:
+            if barrier is RuntimeFrameBarrier.RENDER_SUBMITTED:
                 changes = self._runtime_scheduler.consume_runtime_changes(barrier)
                 if self._graph_event_signals is not None:
                     from infernux.rendergraph.events import _dispatch_graph_events
                     _dispatch_graph_events(self)
             callbacks = self._clock_callbacks[barrier.value]
             if callbacks:
-                _dispatch_updates(callbacks, self._clock_delta, self._clock_delta, gameplay_phase=False)
+                dispatch_fn = self._DISPATCH_UPDATES_FN
+                if dispatch_fn is None:
+                    from infernux.runtime_services import _dispatch_updates as dispatch_fn
+                    RuntimeWorldHost._DISPATCH_UPDATES_FN = staticmethod(dispatch_fn)
+                dispatch_fn(callbacks, self._clock_delta, self._clock_delta, gameplay_phase=False)
             return changes
         scheduler = self._runtime_scheduler
         if (barrier == RuntimeFrameBarrier.SNAPSHOT_PUBLICATION

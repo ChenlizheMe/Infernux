@@ -62,6 +62,14 @@ class ResourcePreflight
         ExpandAssetDependencies();
     }
 
+    void ValidateDirect(const std::vector<DirectSceneResourceReference> &directReferences)
+    {
+        m_assetTypes.reserve(directReferences.size() * 2);
+        for (const auto &ref : directReferences)
+            RequireAsset(ref.guid, ref.expectedType, ref.location);
+        ExpandAssetDependencies();
+    }
+
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> Dependencies() const
     {
         std::vector<std::pair<std::string, std::string>> result;
@@ -151,6 +159,14 @@ std::vector<std::pair<std::string, std::string>> CollectSceneResourceDependencie
 {
     ResourcePreflight preflight;
     preflight.Validate(document);
+    return preflight.Dependencies();
+}
+
+std::vector<std::pair<std::string, std::string>>
+ValidateDirectSceneResourceReferences(const std::vector<DirectSceneResourceReference> &directReferences)
+{
+    ResourcePreflight preflight;
+    preflight.ValidateDirect(directReferences);
     return preflight.Dependencies();
 }
 

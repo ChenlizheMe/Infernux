@@ -188,6 +188,24 @@ void SceneManager::NotifyMeshRendererContentChanged(MeshRenderer *renderer)
     ++CurrentWorld().render.renderContentRevision;
     if (CurrentWorld().render.renderContentRevision == 0)
         CurrentWorld().render.renderContentRevision = 1;
+    ++CurrentWorld().render.renderMeshMaterialRevision;
+    if (CurrentWorld().render.renderMeshMaterialRevision == 0)
+        CurrentWorld().render.renderMeshMaterialRevision = 1;
+}
+
+void SceneManager::NotifyMeshRendererParameterChanged(MeshRenderer *renderer)
+{
+    auto *ownerScene = renderer && renderer->GetGameObject() ? renderer->GetGameObject()->GetScene() : nullptr;
+    if (!ownerScene || !ownerScene->GetRuntimeWorld())
+        return;
+    const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
+    if (!renderer ||
+        CurrentWorld().render.activeMeshRendererSet.find(renderer) == CurrentWorld().render.activeMeshRendererSet.end())
+        return;
+    RequestPausedAuthorPresentation();
+    ++CurrentWorld().render.renderContentRevision;
+    if (CurrentWorld().render.renderContentRevision == 0)
+        CurrentWorld().render.renderContentRevision = 1;
 }
 
 void SceneManager::QueueSkinPoseHistoryCommit(SkinnedMeshRenderer *renderer)
@@ -227,6 +245,8 @@ void SceneManager::ForgetSkeletonBone(Transform *bone)
 void SceneManager::InvalidatePhysicsSkeletonPoses()
 {
     auto &physics = PhysicsECSStore::Instance();
+    if (physics.GetAliveRigidbodyCount(CurrentWorld()) == 0 || CurrentWorld().render.skeletonBoneOwners.empty())
+        return;
     const auto physicalRoot = [&](GameObject *object) {
         for (; object; object = object->GetParent()) {
             const auto handle = physics.FindActor(object);
@@ -241,6 +261,8 @@ void SceneManager::InvalidatePhysicsSkeletonPoses()
     // A palette needs refresh when a bone has an independently moving physical
     // ancestor. A common rigid root cancels from root-space bone matrices.
     for (const auto &[bone, skeleton] : CurrentWorld().render.skeletonBoneOwners) {
+        if (!skeleton || !skeleton->HasSubtreeRigidbody())
+            continue;
         const auto body = physicalRoot(bone->GetGameObject());
         if (body != UINT32_MAX && body != physicalRoot(skeleton->GetGameObject()))
             skeleton->MarkPoseDirty();
@@ -368,6 +390,9 @@ void SceneManager::NotifyMeshRendererGeometryChanged(MeshRenderer *renderer)
     ++CurrentWorld().render.renderContentRevision;
     if (CurrentWorld().render.renderContentRevision == 0)
         CurrentWorld().render.renderContentRevision = 1;
+    ++CurrentWorld().render.renderMeshMaterialRevision;
+    if (CurrentWorld().render.renderMeshMaterialRevision == 0)
+        CurrentWorld().render.renderMeshMaterialRevision = 1;
     // Camera visibility caches use this revision for every bounds-affecting
     // change, including procedural geometry that moves in world space.
     ++CurrentWorld().render.renderTransformRevision;

@@ -176,9 +176,32 @@ def prepare_ray_surface(source: str, source_path: str, module_name: str, reader=
     manifest = {"entry": entry, "family": "standard_pbr",
                 "record_type": record, "payload_type": payload, "schema_resource": module_name + "_schema",
                 "parameters": [asdict(field) for field in parameters],
-                "may_emit": _may_emit(fragment.main)}
+                "may_emit": _may_emit(fragment.main),
+                "may_alpha_clip": _may_alpha_clip(fragment.main)}
     return RaySurfaceAdapter(source_path, module_name, "\n".join(code), (*graph.sources(), _RAY_TEXTURE_MODULE),
                              (*graph.ranges(), *author.source_ranges), manifest)
+
+
+def _may_alpha_clip(main):
+    """Prove the common absent/unit-alpha case; all other expressions keep cutout support."""
+    for node in ast.walk(main):
+        if not isinstance(node, ast.Return):
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call) or not qualified(value.func).endswith(".SurfaceData"):
+            return True
+        if value.args:
+            return True
+        alpha = next((keyword.value for keyword in value.keywords if keyword.arg == "alpha"), None)
+        if alpha is None:
+            continue
+        unit = (isinstance(alpha, ast.Constant)
+                and isinstance(alpha.value, (int, float))
+                and not isinstance(alpha.value, bool)
+                and float(alpha.value) >= 1.0)
+        if not unit:
+            return True
+    return False
 
 
 def _may_emit(main):

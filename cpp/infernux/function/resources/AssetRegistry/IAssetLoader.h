@@ -133,6 +133,13 @@ class IAssetLoader
         return false;
     }
 
+    /// CPU preparation may overlap independent requests in the shared worker
+    /// pool. File streaming keeps the registry's serialized IO admission.
+    [[nodiscard]] virtual bool IsWorkerCpuPreparation() const noexcept
+    {
+        return false;
+    }
+
     /// Optional worker-side size discovery before a managed payload allocation.
     /// An accepted plan keeps its claim until its last step retires.
     virtual WorkerAssetLoadPlan PlanWorkerLoad(const std::string &, const std::string &, AssetDatabase *)

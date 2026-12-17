@@ -6,14 +6,12 @@ import pytest
 import infernux.lib as native
 
 from infernux.lib import (
-    CommandBuffer,
     DrawParameterBlock,
     GraphBufferUsage,
     GraphCommandType,
     GraphTextureRole,
     GraphPassType,
     PixelFormat,
-    SampleCount,
 )
 from infernux.rendergraph.graph import RenderGraph, Format
 
@@ -34,7 +32,7 @@ def _make_graph():
 
 
 class TestFormat:
-    def test_native_description_and_command_buffer_use_rhi_types(self):
+    def test_native_description_uses_rhi_types(self):
         graph = _make_graph()
         with graph.add_pass("Opaque") as render_pass:
             render_pass.write_color("color")
@@ -44,13 +42,6 @@ class TestFormat:
         description = graph.build()
         assert description.textures[0].format == PixelFormat.RGBA8_UNORM
         assert description.textures[1].format == PixelFormat.D32_SFLOAT
-
-        commands = CommandBuffer("RHI contract")
-        with pytest.raises(RuntimeError, match="RenderGraph"):
-            commands.get_temporary_rt(64, 64, PixelFormat.RGBA16_SFLOAT, SampleCount.COUNT_4)
-        with pytest.raises(RuntimeError, match="RenderGraph"):
-            commands.release_temporary_rt(native.CAMERA_TARGET)
-        assert commands.command_count == 0
 
     def test_explicit_draw_parameter_block_is_typed_and_recorded(self):
         block = DrawParameterBlock()

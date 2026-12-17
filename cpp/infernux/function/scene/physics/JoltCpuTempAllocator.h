@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <core/log/InxLog.h>
 #include <new>
 #include <vector>
 
@@ -110,6 +111,8 @@ class JoltCpuTempAllocator final : public JPH::TempAllocator
     [[noreturn]] static void Fail(const char *reason, size_t bytes)
     {
         JPH::Trace("Jolt CPU scratch: %s (%zu bytes)", reason, bytes);
+        INXLOG_ERROR("JoltCpuTempAllocator::Fail: ", reason, " (", bytes, " bytes)");
+        INXLOG_FLUSH_FILE();
         std::abort();
     }
 

@@ -28,6 +28,16 @@ extending a real workflow over another default snapshot or mock-only matrix.
 The current API and file formats are authoritative; historical migrations do not
 need a parallel test suite.
 
+Plugin startup source ownership and canonical-path reuse are checked without
+an Editor window by `tests/isolated/test_startup_source_ownership.py`; source
+retirement remains covered by `tests/isolated/test_script_domain_relocation.py`.
+
+Scene read projection reuse is covered by the Foundation-only native
+`infernux.scene_document_read_cache` case and the headless
+`tests/isolated/test_scene_document_read_cache.py` workflow. They exercise file
+revision changes, imported metadata, bounded retention, consumer ownership and
+cooked VFS mount changes without creating an Editor window or graphics device.
+
 For publication, recovery and batch correctness changes, these focused suites
 cover finalized reload history collection and runtime imports, retryable editor
 rollback, Scene-bound batch identity, and final world poses across hierarchies:

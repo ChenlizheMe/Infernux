@@ -463,7 +463,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
     if (renderers.empty() && m_impl->entries.empty())
         return {};
     const uint64_t currentRendererVersion = manager.GetMeshRendererVersion();
-    const uint64_t currentContentRevision = manager.GetRenderContentRevision();
+    const uint64_t currentContentRevision = manager.GetRenderMeshMaterialRevision();
     // Fast linear verification before allocating hash maps: camera/UI transform edits and
     // active frame caches bump global transform serials without touching physics-driven hierarchies.
     if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&

@@ -19,9 +19,19 @@ SceneMaterialPipeline::SceneMaterialPipeline(rhi::Device &device, std::shared_pt
     if (!m_artifact)
         throw ShaderProgramSelectionError("Scene material must be prepared before device publication");
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl ? ShaderCodeTarget::Wgsl
-                                                                                            : ShaderCodeTarget::SpirV;
-    const auto entries = SelectMaterialShaderEntries(*m_artifact, pass.target, target, visibleInstances);
-    m_program = std::make_unique<DeviceShaderProgram>(device, entries);
+                                                                                             : ShaderCodeTarget::SpirV;
+    const auto resolvedState = ResolveMaterialPassState(state, pass);
+    const bool includeFragment = target == ShaderCodeTarget::Wgsl ||
+                                 !((pass.target == ShaderCompileTarget::Depth ||
+                                    pass.target == ShaderCompileTarget::Shadow) &&
+                                   pass.colorFormats.empty() && !state.alphaClipEnabled);
+    const bool forceEarlyFragmentTests = includeFragment &&
+                                         (!state.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+                                         !resolvedState.stencilTestEnable && pass.target != ShaderCompileTarget::Shadow;
+    const auto entries = SelectMaterialShaderEntries(*m_artifact, pass.target, target, visibleInstances,
+                                                     includeFragment, state.alphaClipEnabled);
+    m_program = std::make_unique<DeviceShaderProgram>(device, entries, std::vector<rhi::BindingLayoutHandle>{},
+                                                      forceEarlyFragmentTests);
     auto pipeline = MaterialPipelineDescription(state, pass);
     m_program->Apply(pipeline);
     for (const auto &entry : entries) {
@@ -145,12 +155,18 @@ bool SceneMaterialPass::Prepare(std::shared_ptr<const InxMaterial> material,
     return true;
 }
 
+void SceneMaterialPass::BindGroups(const rhi::GraphicsCommandEncoder &encoder, uint32_t view) const
+{
+    const auto pipeline = m_pipeline->Handle();
+    const auto &groups = m_views[view];
+    for (uint32_t i = 0; i < groups.size(); ++i)
+        encoder.BindGroup(pipeline, i, groups[i].handle);
+}
+
 void SceneMaterialPass::Bind(const rhi::GraphicsCommandEncoder &encoder, uint32_t view) const
 {
     const auto pipeline = m_pipeline->Handle();
     encoder.BindPipeline(pipeline);
-    const auto &groups = m_views[view];
-    for (uint32_t i = 0; i < groups.size(); ++i)
-        encoder.BindGroup(pipeline, i, groups[i].handle);
+    BindGroups(encoder, view);
 }
 } // namespace infernux

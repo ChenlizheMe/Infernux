@@ -20,7 +20,7 @@ ModelWords InxPhyGpuJointLimits::Pack() const noexcept
 namespace
 {
 static_assert(sizeof(ModelDimensions) == 32);
-static_assert(sizeof(ModelBody) == 144);
+static_assert(sizeof(ModelBody) == 160);
 static_assert(sizeof(ModelJoint) == 48);
 static_assert(sizeof(ModelGeometry) == 48);
 static_assert(sizeof(ModelDof) == 32);
@@ -71,9 +71,7 @@ void AppendJoint(InxPhyGpuModel &model, const ModelJointDefinition &joint, uint3
     for (uint32_t axis = 0; axis < width; ++axis) {
         const uint32_t depth = parentDof == NoModelIndex ? 1 : model.dofs[parentDof].indices[3] + 1;
         const uint32_t current = Count(model.dofs);
-        model.dofs.push_back({{body, parentDof, massSize, depth},
-                              joint.armature[axis],
-                              static_cast<uint32_t>(joint.gravityCompensatedByActuator)});
+        model.dofs.push_back({{body, parentDof, massSize, depth}, joint.armature[axis], 0u});
         massSize += depth;
         parentDof = current;
     }
@@ -128,7 +126,7 @@ void BuildMassAdjacency(InxPhyGpuModel &model)
     }
 }
 
-ModelMassFactors BuildMassFactors(const InxPhyGpuModel &model, uint32_t massSize, bool referencePose)
+ModelMassFactors BuildMassFactors(const InxPhyGpuModel &model, uint32_t massSize)
 {
     ModelMassFactors factors;
     const auto &adjacency = model.massAdjacency;
@@ -146,16 +144,16 @@ ModelMassFactors BuildMassFactors(const InxPhyGpuModel &model, uint32_t massSize
         while (end < Count(model.dofs) && model.dofs[end].indices[1] != NoModelIndex)
             ++end;
         const uint32_t width = end - first;
-        if (!referencePose && width == 1) {
+        if (width == 1) {
             auto &blocks = factors.smallBlocks;
             if (!blocks.empty() && blocks.back()[2] == CompactMassBlock && blocks.back()[0] + blocks.back()[1] == first)
                 ++blocks.back()[1];
             else
                 blocks.push_back({first, 1, CompactMassBlock, 0});
-        } else if (!referencePose && width <= SmallMassWidth && model.dofs[end - 1].indices[3] == width) {
+        } else if (width <= SmallMassWidth && model.dofs[end - 1].indices[3] == width) {
             factors.smallBlocks.push_back({first, width, dense, 0});
             dense += width * width;
-        } else if (!referencePose && width <= TiledMassWidth) {
+        } else if (width <= TiledMassWidth) {
             const uint32_t gather = Count(factors.tileElements);
             factors.tiledBlocks.push_back({first, width, dense, gather});
             factors.tileElements.resize(gather + width * width, NoModelIndex);
@@ -292,15 +290,10 @@ InxPhyGpuModel BuildInxPhyGpuModel(const std::vector<ModelBodyDefinition> &bodie
     }
     BuildBranches(model, leaves);
     BuildMassAdjacency(model);
-    model.massFactors = BuildMassFactors(model, massSize, false);
+    model.massFactors = BuildMassFactors(model, massSize);
     model.dimensions.state = {Count(model.initial.positions), Count(model.dofs), Count(model.bodies),
                               Count(model.joints)};
     model.dimensions.layout = {Count(model.geometries), Count(model.initial.kinematicPoses), Count(leaves), massSize};
     return model;
-}
-
-ModelMassFactors BuildInxPhyGpuReferenceMassFactors(const InxPhyGpuModel &model)
-{
-    return BuildMassFactors(model, model.dimensions.layout[3], true);
 }
 } // namespace infernux::physics::inxphygpu

@@ -223,8 +223,9 @@ LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule 
                         bool precise, const SlangBuiltinModuleIR &builtinIR)
 {
     ShaderBuildTimer timer(ShaderBuildPhase::SlangModule);
-    // Normalize the diffuse shaders' SPIR-V control flow before driver compilation.
-    const bool diffuseCandidates = source.source.find("inx_ray_diffuse_sample(") != std::string::npos;
+    // Optimize desktop SPIR-V control flow and SSA dead-code before driver compilation
+    // whenever numerical IEEE-754 contraction preservation is not required.
+    const bool optimizeSpirv = !precise;
     SourceCapabilities capabilities;
     ReadSourceCapabilities(source.source, capabilities);
     for (const auto &library : libraries)
@@ -241,7 +242,7 @@ LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule 
             spirvTargetOptions.push_back(opt);
         }
     };
-    if (diffuseCandidates) {
+    if (optimizeSpirv) {
         slang::CompilerOptionEntry rayOptimization{};
         rayOptimization.name = slang::CompilerOptionName::DownstreamArgs;
         rayOptimization.value.kind = slang::CompilerOptionValueKind::String;

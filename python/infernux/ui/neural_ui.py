@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import numpy as np
+from typing import TYPE_CHECKING
 
-from infernux.nn._tensor import Tensor, as_tensor
+if TYPE_CHECKING:
+    from infernux.nn._tensor import Tensor
 
 
 _gpu_norm_params_kernel = None
@@ -116,6 +118,8 @@ def _ensure_gpu_rgba8_kernels():
 
 
 def _coerce_ui_tensor(value) -> Tensor:
+    from infernux.nn._tensor import Tensor, as_tensor
+
     if isinstance(value, Tensor):
         return value
     from infernux.compute import Buffer

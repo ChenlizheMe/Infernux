@@ -1,4 +1,5 @@
 """Failed Play preparation restores authored Scenes before reopening authoring."""
+from contextlib import contextmanager
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -88,14 +89,64 @@ def complete_transition(state):
     while state.runner.is_busy:
         assert time.monotonic() < deadline, "Play transition did not complete"
         state.runner.tick()
-        if state.runner.is_busy:
-            state.host.tick(0.0)
+        # A graphical Stop restores Edit before its budgeted retirement service
+        # turn. Follow the normal frame even when the deferred task just ended.
+        state.host.tick(0.0)
 
 
 def remember_runtime_domains(state):
     for domain in state.host._world_runtimes.values():
         if all(domain is not known for known in state.runtime_domains):
             state.runtime_domains.append(domain)
+
+
+@contextmanager
+def playing_clone(state):
+    assert state.manager.enter_play_mode()
+    try:
+        complete_transition(state)
+        assert state.manager.is_playing
+        identity, = state.native._runtime_world_ids
+        with _Infernux._RuntimeWorldScope(identity):
+            scene = state.native.get_scene(state.scene.name)
+            assert scene is not None and scene is not state.scene
+            yield scene
+    finally:
+        if state.manager.is_playing:
+            assert state.manager.exit_play_mode()
+            complete_transition(state)
+            assert_authoring_restored(state)
+
+
+def test_graphical_play_prepares_clone_on_first_deferred_turn(authoring_project):
+    state = authoring_project
+    assert state.manager.enter_play_mode()
+    state.runner.tick()
+    assert state.manager._runtime_world_session is not None
+    assert state.manager.is_entering or state.manager.is_playing
+    complete_transition(state)
+    assert state.manager.is_playing
+
+
+def test_play_prepares_render_assets_once_per_world(authoring_project, monkeypatch):
+    state = authoring_project
+    prepared = []
+    monkeypatch.setattr(state.host, "_prepare_world_render_assets", prepared.append)
+    state.manager.initial_world_count = 2
+    assert state.manager.enter_play_mode()
+    state.runner.tick()
+
+    # Advance the world scheduler while the editor transition is suspended.
+    deadline = time.monotonic() + 10
+    while len(state.native._runtime_world_ids) < 2:
+        assert time.monotonic() < deadline
+        state.host.tick(0.0)
+    complete_transition(state)
+    assert state.manager.is_playing
+    assert sorted(prepared) == sorted(state.native._runtime_world_ids)
+    assert state.manager.exit_play_mode()
+    complete_transition(state)
+    assert_authoring_restored(state)
 
 
 def mutate_runtime_clone(state):
@@ -134,6 +185,7 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
 
     with monkeypatch.context() as fault:
         if phase == "snapshot":
+            state.manager.register_runtime_hidden_object(state.obj)
             fault.setattr(state.manager, "_save_scene_state", fail)
         elif phase == "sprite":
             initialize = SpriteRenderer.init_all_in_scene
@@ -201,6 +253,8 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
         assert any(expected in entry.message for entry in errors), "The failed preparation must be reported"
         assert state.manager.is_edit_mode, errors
         assert_authoring_restored(state)
+        if phase == "snapshot":
+            assert state.manager.is_runtime_hidden_object_id(state.obj.id)
 
     assert state.manager.enter_play_mode()
     complete_transition(state)

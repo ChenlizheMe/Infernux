@@ -43,10 +43,12 @@ INFERNUX_RENDER_CORE_API void ValidateDeviceShaderBindings(const std::vector<Sha
 /// compiler work or built-in shader-name dispatch belongs to device creation.
 [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<ShaderStageSelection>
 SelectMaterialShaderEntries(const ShaderProgramArtifact &program, ShaderCompileTarget pass, ShaderCodeTarget target,
-                            bool visibleInstances = false);
+                            bool visibleInstances = false, bool includeFragment = true, bool alphaClipEnabled = true,
+                            bool rigidGeometry = false);
 
 [[nodiscard]] INFERNUX_RENDER_CORE_API const ShaderEntryPointCode *
-SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass, bool visibleInstances);
+SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass, bool visibleInstances,
+                          bool alphaClipEnabled = true, bool rigidGeometry = false);
 
 /// A concrete selection of entry points, with only their used bindings.
 /// Device publication owns modules and layouts; it never invokes a compiler
@@ -56,7 +58,8 @@ class DeviceShaderProgram
 {
   public:
     INFERNUX_RENDER_CORE_API DeviceShaderProgram(rhi::Device &device, const std::vector<ShaderStageSelection> &entries,
-                                                 const std::vector<rhi::BindingLayoutHandle> &sharedLayouts = {});
+                                                 const std::vector<rhi::BindingLayoutHandle> &sharedLayouts = {},
+                                                 bool forceEarlyFragmentTests = false);
     INFERNUX_RENDER_CORE_API DeviceShaderProgram(rhi::Device &device, const ShaderTargetCode &code,
                                                  const std::vector<uint32_t> &entries,
                                                  const std::vector<rhi::BindingLayoutHandle> &sharedLayouts = {});

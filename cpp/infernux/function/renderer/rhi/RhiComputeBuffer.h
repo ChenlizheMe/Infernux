@@ -255,6 +255,7 @@ class ComputeReadback final
     INFERNUX_RENDER_CORE_API void Wait();
     /// Materialize once, then release the consumer's staging lease.
     INFERNUX_RENDER_CORE_API void ReadInto(void *destination, uint64_t byteSize);
+    INFERNUX_RENDER_CORE_API void ReadPrefixInto(void *destination, uint64_t byteSize);
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<uint8_t> GetData();
     [[nodiscard]] uint64_t GetByteSize() const noexcept
     {

@@ -28,6 +28,18 @@ struct GraphFullscreenInput
     bool history = false;
 };
 
+/// Compiled passes outlive a same-topology replacement of the graph's resource
+/// values. Retain the logical slot, never an address into that publication.
+struct GraphFullscreenBufferSource
+{
+    uint32_t index;
+
+    [[nodiscard]] const GraphBufferDesc &Resolve(const RenderGraphDescription &graph) const noexcept
+    {
+        return graph.buffers[index];
+    }
+};
+
 enum class GraphSampleResolve
 {
     None,

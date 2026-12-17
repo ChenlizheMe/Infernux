@@ -199,6 +199,24 @@ of the `editor/` role.
 
 The result is a filesystem path that can be passed to readers such as `Path(...).read_text(encoding="utf-8")`. The Player prepares this asset catalog before calling plugin `preload()`, so preloads can read cooked assets too. The authored path is a lookup key; the author directory need not exist beside the distribution.
 
+## Public files next to a desktop Player
+
+Windows and Linux projects can list documentation, example Mods and reference data in `ProjectSettings/PlayerFiles.json`. This example creates a `Mods` folder next to the executable.
+
+```json
+{
+  "version": 1,
+  "files": [
+    {"source": "PlayerFiles/Mods/README.md", "path": "Mods/README.md"},
+    {"source": "Assets/Data/Languages/en.json", "path": "Mods/SDK/Reference/en.json"}
+  ]
+}
+```
+
+Use forward slashes and name one file per entry under the project's `PlayerFiles/` or `Assets/`. Directories, globs, links, traversal, duplicate destinations and top-level folders occupied by build products fail the export. Omitting the manifest keeps the default layout.
+
+The builder writes these copies after sealing the runtime and checks the directory contents before publication. Players can edit the public copies. Calls to `asset_path` still use the frozen asset catalog. The game must explicitly read external files and manage Mod activation and trust. Keep development notes, original art sources and local saves outside the runtime asset roots.
+
 ## Raw runtime resources
 
 Place content that must remain a raw file for an external runtime or library under `runtime/`, such as JARs, JSON, Wasm, vocabularies, or a complete directory tree with relative `include` statements. Player builds preserve this tree byte-for-byte and keep its relative layout. Do not depend on the process working directory or infer the installed location from a lifecycle script's `__file__`.

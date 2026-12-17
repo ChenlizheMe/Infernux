@@ -156,7 +156,7 @@ bool ParticleGpuContactRuntime::CreateInternal(rhi::Device &device, uint32_t par
         }
         const uint32_t contactRecordCapacity =
             static_cast<uint32_t>(std::min<uint64_t>(requestedContactCount, DefaultContactRecordBudget));
-        const uint32_t contactHashCapacity = NextPowerOfTwo(uint64_t(contactRecordCapacity) * 2u);
+        const uint32_t contactHashCapacity = 1u;
         const uint32_t workItemCapacity = contactRecordCapacity * 2u;
         const uint32_t continuationJoinCapacity = NextPowerOfTwo(uint64_t(continuationSnapshotCapacity) * 2u);
         if (contactRecordCapacity == 0 || contactHashCapacity == 0 || continuationJoinCapacity == 0 ||
