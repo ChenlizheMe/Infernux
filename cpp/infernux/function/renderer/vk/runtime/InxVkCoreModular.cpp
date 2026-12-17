@@ -7,9 +7,22 @@
  */
 
 #include "InxVkCoreModular.h"
+#include "FullscreenRenderer.h"
+#include "InxError.h"
+#include "ProfileConfig.h"
+#include "SceneDepthResolver.h"
 #include "SceneRenderGraphBackend.h"
+#include "SceneRenderTarget.h"
+#include "gui/GPUMaterialPreview.h"
+#include "gui/GPUMeshPreview.h"
 #include "gui/backend/ImGuiTextureOwnership.h"
+#include "lighting/ForwardPlusLightGrid.h"
 #include "particle/ParticleRenderGraph.h"
+#include "raytracing/RayWorldGeometry.h"
+#include "raytracing/RayWorldMaterials.h"
+#include "vk/GpuPassTiming.h"
+#include "vk/RhiVulkanTypes.h"
+#include "vk/VulkanGraphBindings.h"
 #include <backends/imgui_impl_vulkan.h>
 #include <function/renderer/MsaaPolicy.h>
 #include <function/renderer/RhiRenderGraph.h>
@@ -18,23 +31,10 @@
 #include <function/renderer/gui/UIMaterialTextureResolver.h>
 #include <function/renderer/particle/ParticleGpuDrawRegistry.h>
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
+#include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/vk/VkRenderUtils.h>
 #include <ostream>
 #include <platform/window/InxView.h>
-#include "FullscreenRenderer.h"
-#include "InxError.h"
-#include "ProfileConfig.h"
-#include "SceneDepthResolver.h"
-#include "SceneRenderTarget.h"
-#include "gui/GPUMaterialPreview.h"
-#include "gui/GPUMeshPreview.h"
-#include "lighting/ForwardPlusLightGrid.h"
-#include "raytracing/RayWorldGeometry.h"
-#include "raytracing/RayWorldMaterials.h"
-#include "vk/GpuPassTiming.h"
-#include "vk/VulkanGraphBindings.h"
-#include "vk/RhiVulkanTypes.h"
-#include <function/renderer/shader/BuiltinSceneProgram.h>
 
 #include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -68,16 +68,14 @@ InxVkCoreModular::InxVkCoreModular(vk::VulkanBackendContext &backend, int maxFra
 
 std::shared_ptr<const SceneDepthResolveProgram> InxVkCoreModular::TryGetSceneDepthResolveProgram()
 {
-    return m_sceneDepthPrograms.TryAcquire(GetDeviceContext().GetRhiDevice(), [] {
-        return LoadBuiltinSceneProgram(BuiltinSceneProgram::DepthResolve);
-    });
+    return m_sceneDepthPrograms.TryAcquire(GetDeviceContext().GetRhiDevice(),
+                                           [] { return LoadBuiltinSceneProgram(BuiltinSceneProgram::DepthResolve); });
 }
 
 std::shared_ptr<const SceneHiZProgram> InxVkCoreModular::TryGetSceneHiZProgram()
 {
-    return m_sceneHiZPrograms.TryAcquire(GetDeviceContext().GetRhiDevice(), [] {
-        return LoadBuiltinSceneProgram(BuiltinSceneProgram::HiZPyramid);
-    });
+    return m_sceneHiZPrograms.TryAcquire(GetDeviceContext().GetRhiDevice(),
+                                         [] { return LoadBuiltinSceneProgram(BuiltinSceneProgram::HiZPyramid); });
 }
 
 std::shared_ptr<const lighting::ForwardPlusGridPipeline> InxVkCoreModular::TryGetForwardPlusGridProgram()
@@ -516,8 +514,7 @@ bool InxVkCoreModular::PublishPreparedShaderProgramArtifact(const ShaderProgramA
     return true;
 }
 
-std::shared_ptr<void>
-InxVkCoreModular::PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const
+std::shared_ptr<void> InxVkCoreModular::PrepareShaderProgramOnWorker(const ShaderProgramArtifact &artifact) const
 {
     return m_shaderCache.CreatePreparedForwardProgram(artifact);
 }
@@ -945,13 +942,14 @@ void InxVkCoreModular::RecordGuiPresentation(VkCommandBuffer commandBuffer, uint
     auto &graph = m_presentationGraphs[imageIndex];
     if (!graph) {
         const auto &presentation = m_backend.Presentation();
-        const auto texture = device.RegisterTexture(presentation.GetImage(imageIndex), presentation.GetImageDescription());
+        const auto texture =
+            device.RegisterTexture(presentation.GetImage(imageIndex), presentation.GetImageDescription());
         const auto textureView = device.RegisterTextureView(presentation.GetImageView(imageIndex), texture);
         auto view = m_presentationView;
         view.color = textureView;
         const auto bytes = rhi::GetPixelFormatLayout(view.colorFormat).RowBytes(view.width) * view.height;
-        auto image = std::make_shared<rhi::TextureResource>(device, texture, textureView, rhi::SamplerHandle{},
-                                                           bytes, view.colorFormat);
+        auto image = std::make_shared<rhi::TextureResource>(device, texture, textureView, rhi::SamplerHandle{}, bytes,
+                                                            view.colorFormat);
         auto description = std::make_shared<RenderGraphDescription>();
         description->name = "Presentation";
         description->outputTexture = "Backbuffer";
@@ -973,9 +971,9 @@ void InxVkCoreModular::RecordGuiPresentation(VkCommandBuffer commandBuffer, uint
     vk::VulkanCommandEncoderContext context;
     const auto commands = device.MakeCommandEncoder(context, commandBuffer);
     graph->Record(commands, {}, {}, nullptr,
-                  [&](const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
-                      const rhi::RasterPassDescription &, const MaterialPassPipelineDescriptor &,
-                      const rhi::TextureResource *, const rhi::TextureResource *) {
+                  [&](const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &, const rhi::RasterPassDescription &,
+                      const MaterialPassPipelineDescriptor &, const rhi::TextureResource *,
+                      const rhi::TextureResource *) {
                       if (m_guiRecorder)
                           m_guiRecorder(rhi::CommandRecordingHandle{commandBuffer});
                   });
@@ -1075,8 +1073,8 @@ void InxVkCoreModular::PollFrameSlot(uint32_t slot, uint64_t timeoutNanoseconds)
         if (vk::gpu_pass_timing::Enabled()) {
             vk::gpu_pass_timing::Accumulate(*timings);
             vk::gpu_pass_timing::AccumulateFrameTrace(*timings, m_gpuTimestampQueries.Capabilities(),
-                                                       m_backend.Device().GetDevice(),
-                                                       m_backend.Queues().GetFrameCompletionEpoch(slot));
+                                                      m_backend.Device().GetDevice(),
+                                                      m_backend.Queues().GetFrameCompletionEpoch(slot));
         }
     }
 }
@@ -1117,8 +1115,7 @@ void InxVkCoreModular::DrainRetiredGpuResources(uint64_t timeoutNanoseconds)
 
     auto &queues = m_backend.Queues();
     const rhi::DeviceId deviceId = GetDeviceId();
-    for (const rhi::QueueRole role :
-         {rhi::QueueRole::Transfer, rhi::QueueRole::Compute, rhi::QueueRole::Graphics}) {
+    for (const rhi::QueueRole role : {rhi::QueueRole::Transfer, rhi::QueueRole::Compute, rhi::QueueRole::Graphics}) {
         const auto snapshot = queues.GetSnapshot(role);
         if (snapshot.lastSubmitted > snapshot.completed) {
             (void)queues.WaitWorkCompletion({deviceId, role, snapshot.lastSubmitted}, timeoutNanoseconds);
@@ -1149,14 +1146,12 @@ void InxVkCoreModular::RetireGpuResource(std::function<void()> deleter)
     m_deletionQueue.Retire(std::move(deleter));
 }
 
-
 rhi::RenderTextureInitializations TakeGuiRenderTextureInitializations(InxGUI &gui);
 
 namespace
 {
 
-template <typename HandleT = VkDescriptorSet>
-HandleT ToImGuiVkDescriptorSet(uint64_t id) noexcept
+template <typename HandleT = VkDescriptorSet> HandleT ToImGuiVkDescriptorSet(uint64_t id) noexcept
 {
     if constexpr (std::is_pointer_v<HandleT>)
         return reinterpret_cast<HandleT>(static_cast<uintptr_t>(id));
@@ -1164,8 +1159,7 @@ HandleT ToImGuiVkDescriptorSet(uint64_t id) noexcept
         return static_cast<HandleT>(id);
 }
 
-template <typename HandleT = VkDescriptorSet>
-uint64_t FromImGuiVkDescriptorSet(HandleT set) noexcept
+template <typename HandleT = VkDescriptorSet> uint64_t FromImGuiVkDescriptorSet(HandleT set) noexcept
 {
     if constexpr (std::is_pointer_v<HandleT>)
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(set));
@@ -1196,10 +1190,10 @@ void InxVkCoreModular::SetFrameComputeExecutor(std::function<void(rhi::CommandRe
     };
 }
 
-void InxVkCoreModular::SetFrameAsyncComputeExecutors(
-    std::function<bool(rhi::CommandRecordingHandle)> simulation,
-    std::function<bool(rhi::CommandRecordingHandle)> exportPhase, std::function<bool()> ready,
-    std::function<uint64_t()> generation, std::function<bool()> partitionedReady)
+void InxVkCoreModular::SetFrameAsyncComputeExecutors(std::function<bool(rhi::CommandRecordingHandle)> simulation,
+                                                     std::function<bool(rhi::CommandRecordingHandle)> exportPhase,
+                                                     std::function<bool()> ready, std::function<uint64_t()> generation,
+                                                     std::function<bool()> partitionedReady)
 {
     std::function<bool(VkCommandBuffer)> vkSim;
     if (simulation) {
@@ -1237,11 +1231,11 @@ uint32_t InxVkCoreModular::GetSupportedSceneTargetSampleCountMask(rhi::PixelForm
 {
     const VkFormat vkColor = rhi::ToVkFormat(colorFormat);
     const VkFormat vkDepth = rhi::ToVkFormat(depthFormat);
-    const auto colorSamples = m_backend.Device().GetImageSampleCountMask(
-        vkColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const auto colorSamples = m_backend.Device().GetImageSampleCountMask(vkColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     const auto resolveSamples = m_backend.Device().GetImageSampleCountMask(
-        vkColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        vkColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     const auto depthSamples =
         m_backend.Device().GetImageSampleCountMask(vkDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     return GetSceneTargetSampleCountMask(colorSamples, resolveSamples, depthSamples);
@@ -1330,9 +1324,9 @@ uint32_t InxVkCoreModular::AppendPersistentTextureInitializations(rhi::FrameSubm
     auto images = TakeGuiRenderTextureInitializations(gui);
     // GUI recording can queue the live screen after this frame has already
     // scheduled its initialization. Its accepted generation is ready here.
-    images.erase(std::remove_if(images.begin(), images.end(), [](const auto &image) {
-                     return image->graphLayoutsInitialized;
-                 }), images.end());
+    images.erase(
+        std::remove_if(images.begin(), images.end(), [](const auto &image) { return image->graphLayoutsInitialized; }),
+        images.end());
     for (SceneRenderGraph *graph : graphs) {
         if (graph)
             graph->CollectRenderTextureInitializations(images);
@@ -1346,23 +1340,24 @@ uint32_t InxVkCoreModular::AppendPersistentTextureInitializations(rhi::FrameSubm
         rhi::PipelineStage::AllCommands, {},
         [&device, pending](rhi::CommandRecordingHandle command) {
             vk::VulkanCommandEncoderContext context;
-            auto commands = device.GetRhiDevice().MakeCommandEncoder(context, static_cast<VkCommandBuffer>(command.native));
+            auto commands =
+                device.GetRhiDevice().MakeCommandEncoder(context, static_cast<VkCommandBuffer>(command.native));
             rhi::RecordRenderTextureInitializations(commands, *pending);
             return true;
         },
         "Frame/InitializeRenderTextures");
     submission.Retain(pending);
-    submission.OnWorkAccepted(work, [pending](rhi::SubmissionTicket) {
-        rhi::AcceptRenderTextureInitializations(*pending);
-    });
+    submission.OnWorkAccepted(work,
+                              [pending](rhi::SubmissionTicket) { rhi::AcceptRenderTextureInitializations(*pending); });
     return work;
 }
 
-uint32_t InxVkCoreModular::AppendScreenPreserveCopy(
-    rhi::FrameSubmissionHost &submission, rhi::RenderViewId outputId,
-    const std::shared_ptr<const rhi::RenderTextureGeneration> &source,
-    const std::shared_ptr<const rhi::RenderTextureGeneration> &destination, const std::vector<uint32_t> &dependencies,
-    bool preserveColor, bool preserveDepth)
+uint32_t
+InxVkCoreModular::AppendScreenPreserveCopy(rhi::FrameSubmissionHost &submission, rhi::RenderViewId outputId,
+                                           const std::shared_ptr<const rhi::RenderTextureGeneration> &source,
+                                           const std::shared_ptr<const rhi::RenderTextureGeneration> &destination,
+                                           const std::vector<uint32_t> &dependencies, bool preserveColor,
+                                           bool preserveDepth)
 {
     if (preserveColor && source->multisampleColor &&
         !m_backend.Device().GetRhiDevice().GetCapabilities().features.multisampleTextureCopies)
@@ -1390,8 +1385,8 @@ uint32_t InxVkCoreModular::AppendScreenPreserveCopy(
                 barriers[1].image = device.Resolve(to.GetTexture());
                 barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                                     0, nullptr, 0, nullptr, 2, barriers);
+                vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 2, barriers);
                 VkImageCopy regions[2]{};
                 uint32_t count = 0;
                 for (const auto bit :
@@ -1410,8 +1405,8 @@ uint32_t InxVkCoreModular::AppendScreenPreserveCopy(
                     barrier.srcAccessMask = barrier.dstAccessMask;
                     barrier.dstAccessMask = access;
                 }
-                vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                     0, nullptr, 0, nullptr, 2, barriers);
+                vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 2, barriers);
             };
             if (preserveColor) {
                 copy(*source->color, *destination->color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1427,9 +1422,9 @@ uint32_t InxVkCoreModular::AppendScreenPreserveCopy(
                 copy(*source->depth, *destination->depth,
                      sampled ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                              : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                     sampled ? VK_ACCESS_SHADER_READ_BIT
-                             : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     sampled
+                         ? VK_ACCESS_SHADER_READ_BIT
+                         : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                      rhi::ToVkImageAspectMask(rhi::ToVkFormat(source->description.depthFormat)));
             }
             return true;
@@ -1448,7 +1443,7 @@ void InxVkCoreModular::InitializeSceneRenderTargetAttachments(const rhi::RenderT
     rhi::RecordRenderTextureInitialization(commands, outlineAttachments);
     // Consumers are submitted on this graphics queue, after the clears. Keep
     // the images alive if the target is replaced again before they execute.
-    const std::array images{attachments.color, attachments.multisampleColor, attachments.depth,
+    const std::array images{attachments.color,        attachments.multisampleColor,        attachments.depth,
                             outlineAttachments.color, outlineAttachments.multisampleColor, outlineAttachments.depth};
     (void)EndSingleTimeCommandsAsync(command, [images] {});
     attachments.graphLayoutsInitialized = true;
@@ -1484,8 +1479,8 @@ InxVkCoreModular::BeginSceneTargetReadback(const SceneRenderTarget &target, rhi:
     auto &device = m_backend.Device().GetRhiDevice();
     return m_resourceManager.BeginImageReadback(
         device.Resolve(attachments->color->GetTexture()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-        target.GetWidth(), target.GetHeight(), rhi::ToVkFormat(target.GetColorFormat()), {}, {}, output);
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, target.GetWidth(),
+        target.GetHeight(), rhi::ToVkFormat(target.GetColorFormat()), {}, {}, output);
 }
 
 bool InxVkCoreModular::InitializeScreenUIRenderer(InxScreenUIRenderer &renderer, rhi::PixelFormat colorFormat,
@@ -1503,8 +1498,8 @@ bool InxVkCoreModular::InitializeParticleGpuSystemManager(
     const particle::GpuParticleCullProgram &cullProgram, const particle::GpuParticleBoundsProgram &boundsProgram,
     const particle::GpuParticleMigrationProgram &migrationProgram,
     const particle::GpuParticleSpawnProgram &spawnProgram,
-    const particle::GpuParticleRibbonProgram &ribbonTopologyProgram,
-    particle::CompiledParticleShader stateGatherShader, const particle::GpuParticleGraphicsPrograms &graphicsPrograms)
+    const particle::GpuParticleRibbonProgram &ribbonTopologyProgram, particle::CompiledParticleShader stateGatherShader,
+    const particle::GpuParticleGraphicsPrograms &graphicsPrograms)
 {
     return particle::InitializeVulkanParticleGpuSystemManager(
         manager, m_backend.Device(), m_pipelineManager, m_resourceManager, m_deletionQueue, drawRegistry,
@@ -1513,12 +1508,14 @@ bool InxVkCoreModular::InitializeParticleGpuSystemManager(
         graphicsPrograms);
 }
 
-void InxVkCoreModular::RecordScenePickingDraws(
-    rhi::CommandRecordingHandle command, uint32_t width, uint32_t height, rhi::TextureHandle colorTexture,
-    rhi::TextureViewHandle colorView, bool &colorInitialized, rhi::TextureHandle depthTexture,
-    rhi::TextureViewHandle depthView, rhi::PixelFormat depthFormat, bool &depthInitialized,
-    rhi::BufferHandle readbackBuffer, uint32_t pixelX, uint32_t pixelY, SceneRenderGraph &sceneGraph,
-    const glm::mat4 &viewMatrix, particle::ParticleGpuDrawRegistry *particleRegistry)
+void InxVkCoreModular::RecordScenePickingDraws(rhi::CommandRecordingHandle command, uint32_t width, uint32_t height,
+                                               rhi::TextureHandle colorTexture, rhi::TextureViewHandle colorView,
+                                               bool &colorInitialized, rhi::TextureHandle depthTexture,
+                                               rhi::TextureViewHandle depthView, rhi::PixelFormat depthFormat,
+                                               bool &depthInitialized, rhi::BufferHandle readbackBuffer,
+                                               uint32_t pixelX, uint32_t pixelY, SceneRenderGraph &sceneGraph,
+                                               const glm::mat4 &viewMatrix,
+                                               particle::ParticleGpuDrawRegistry *particleRegistry)
 {
     const auto commandBuffer = static_cast<VkCommandBuffer>(command.native);
     if (commandBuffer == VK_NULL_HANDLE)
@@ -1546,13 +1543,12 @@ void InxVkCoreModular::RecordScenePickingDraws(
         depthInitialized ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
                          : 0,
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-    vkCmdPipelineBarrier(
-        commandBuffer,
-        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-        0, 0, nullptr, 0, nullptr, 2, preBarriers);
+    vkCmdPipelineBarrier(commandBuffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         0, 0, nullptr, 0, nullptr, 2, preBarriers);
     colorInitialized = true;
     depthInitialized = true;
 
@@ -1607,8 +1603,8 @@ void InxVkCoreModular::RecordScenePickingDraws(
                       5000, "front_to_back", {}, {}, &pickingPass);
 
     if (particleRegistry) {
-        const auto particleEntries = particleRegistry->SnapshotShared(std::numeric_limits<int32_t>::min(),
-                                                                      std::numeric_limits<int32_t>::max());
+        const auto particleEntries =
+            particleRegistry->SnapshotShared(std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max());
         if (particleEntries && !particleEntries->empty()) {
             particle::GpuParticleViewConstants view;
             const glm::mat4 inverseView = glm::inverse(viewMatrix);
@@ -1670,77 +1666,89 @@ void InxVkCoreModular::AppendBackendFrameProfileSummary(std::ostream &oss)
     GetDrawSubCounters(filteredCalls, filteredEligible, filteredIssued, filteredActualDraws, shadowCalls,
                        shadowEligible, shadowIssued, shadowActualDraws);
     oss << "
-  DrawFrame: Acquire=" << (drawSub[0] / n) << "ms RecordAndSubmit=" << (drawSub[1] / n)
-        << "ms Publish=" << (drawSub[2] / n) << "ms Present=" << (drawSub[3] / n) << "ms"
-        << " GPUFrameWait=" << (drawSub[4] / n) << "ms"
-        << "
-    Filtered: total=" << (drawSub[5] / n) << "ms filter=" << (drawSub[6] / n)
-        << "ms sort=" << (drawSub[7] / n) << "ms draw=" << (drawSub[8] / n) << "ms"
-        << " calls/frame=" << (static_cast<double>(filteredCalls) / n)
-        << " eligible/call="
-        << (filteredCalls ? static_cast<double>(filteredEligible) / static_cast<double>(filteredCalls) : 0.0)
-        << " issued/call="
-        << (filteredCalls ? static_cast<double>(filteredIssued) / static_cast<double>(filteredCalls) : 0.0)
-        << " vkDraws/frame=" << (static_cast<double>(filteredActualDraws) / n)
-        << "
-    Shadow: total=" << (drawSub[9] / n) << "ms filter=" << (drawSub[10] / n) << "ms"
-        << " sort=" << (drawSub[12] / n) << "ms cull=" << (drawSub[13] / n) << "ms"
-        << " upload=" << (drawSub[14] / n) << "ms batch=" << (drawSub[15] / n) << "ms"
-        << " calls/frame=" << (static_cast<double>(shadowCalls) / n)
-        << " eligible/call="
-        << (shadowCalls ? static_cast<double>(shadowEligible) / static_cast<double>(shadowCalls) : 0.0)
-        << " issued/call="
-        << (shadowCalls ? static_cast<double>(shadowIssued) / static_cast<double>(shadowCalls) : 0.0)
-        << " vkDraws/frame=" << (static_cast<double>(shadowActualDraws) / n)
-        << "
-    RenderGraph: barrier="
-        << (rgProfile.executeCalls ? rgProfile.barrierMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
-        << "ms begin="
-        << (rgProfile.executeCalls ? rgProfile.beginPassMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
-        << "ms callback="
-        << (rgProfile.executeCalls ? rgProfile.callbackMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
-        << "ms end="
-        << (rgProfile.executeCalls ? rgProfile.endPassMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
-        << "ms passes/exec="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.passCount) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " gfx/exec="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.graphicsPassCount) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " barrierCalls/exec="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.barrierCallCount) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " rhiPipeline/exec="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.rhiPipelineBinds) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " skipped="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.rhiPipelineBindSkips) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " rhiGroups/exec="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.rhiGroupBinds) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0)
-        << " skipped="
-        << (rgProfile.executeCalls
-                ? static_cast<double>(rgProfile.rhiGroupBindSkips) / static_cast<double>(rgProfile.executeCalls)
-                : 0.0);
+        DrawFrame : Acquire =
+        " << (drawSub[0] / n) << "ms RecordAndSubmit =
+            " << (drawSub[1] / n)
+            << "ms Publish=" << (drawSub[2] / n) << "ms Present=" << (drawSub[3] / n) << "ms"
+            << " GPUFrameWait=" << (drawSub[4] / n) << "ms"
+            << "
+            Filtered : total =
+                " << (drawSub[5] / n) << "ms filter =
+                    " << (drawSub[6] / n)
+                    << "ms sort=" << (drawSub[7] / n) << "ms draw=" << (drawSub[8] / n) << "ms"
+                    << " calls/frame=" << (static_cast<double>(filteredCalls) / n) << " eligible/call="
+                    << (filteredCalls ? static_cast<double>(filteredEligible) / static_cast<double>(filteredCalls)
+                                      : 0.0)
+                    << " issued/call="
+                    << (filteredCalls ? static_cast<double>(filteredIssued) / static_cast<double>(filteredCalls) : 0.0)
+                    << " vkDraws/frame=" << (static_cast<double>(filteredActualDraws) / n)
+                    << "
+                    Shadow : total = " << (drawSub[9] / n) << "ms filter =
+                        " << (drawSub[10] / n) << "ms
+                        "
+                        << " sort=" << (drawSub[12] / n) << "ms cull=" << (drawSub[13] / n) << "ms"
+                        << " upload=" << (drawSub[14] / n) << "ms batch=" << (drawSub[15] / n) << "ms"
+                        << " calls/frame=" << (static_cast<double>(shadowCalls) / n) << " eligible/call="
+                        << (shadowCalls ? static_cast<double>(shadowEligible) / static_cast<double>(shadowCalls) : 0.0)
+                        << " issued/call="
+                        << (shadowCalls ? static_cast<double>(shadowIssued) / static_cast<double>(shadowCalls) : 0.0)
+                        << " vkDraws/frame=" << (static_cast<double>(shadowActualDraws) / n)
+                        << "
+                        RenderGraph
+        : barrier = "
+                    << (rgProfile.executeCalls ? rgProfile.barrierMs / static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << "ms begin="
+                    << (rgProfile.executeCalls ? rgProfile.beginPassMs / static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << "ms callback="
+                    << (rgProfile.executeCalls ? rgProfile.callbackMs / static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << "ms end="
+                    << (rgProfile.executeCalls ? rgProfile.endPassMs / static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << "ms passes/exec="
+                    << (rgProfile.executeCalls
+                            ? static_cast<double>(rgProfile.passCount) / static_cast<double>(rgProfile.executeCalls)
+                            : 0.0)
+                    << " gfx/exec="
+                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.graphicsPassCount) /
+                                                     static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << " barrierCalls/exec="
+                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.barrierCallCount) /
+                                                     static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << " rhiPipeline/exec="
+                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBinds) /
+                                                     static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << " skipped="
+                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBindSkips) /
+                                                     static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0)
+                    << " rhiGroups/exec="
+                    << (rgProfile.executeCalls
+                            ? static_cast<double>(rgProfile.rhiGroupBinds) / static_cast<double>(rgProfile.executeCalls)
+                            : 0.0)
+                    << " skipped="
+                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiGroupBindSkips) /
+                                                     static_cast<double>(rgProfile.executeCalls)
+                                               : 0.0);
     if (gpuTimestamps.available) {
         oss << "
-    GPU#" << gpuTimestamps.serial << ':';
-        for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i) {
+            GPU #" << gpuTimestamps.serial << ':';
+            for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i)
+        {
             const auto &sample = gpuTimestamps.samples[i];
             oss << ' ' << sample.Name() << '=' << sample.milliseconds << "ms";
         }
     }
     if (!topPassProfiles.empty()) {
         oss << "
-    CallbackTop:";
-        for (const auto &entry : topPassProfiles) {
+            CallbackTop : ";
+                          for (const auto &entry : topPassProfiles)
+        {
             oss << ' ' << entry.name << '=' << (drawN ? entry.totalMs / n : 0.0) << "ms(" << entry.calls << ')';
         }
     }

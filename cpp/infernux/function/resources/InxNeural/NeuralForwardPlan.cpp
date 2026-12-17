@@ -38,8 +38,8 @@ std::shared_ptr<rhi::ComputeWorkInstance> NeuralForwardPlan::Bind(const std::vec
     return instance;
 }
 
-std::shared_ptr<rhi::PreparedComputeBatch>
-NeuralForwardPlan::Prepare(const rhi::ComputeWorkInstance &instance, const std::vector<RandomKey> &keys) const
+std::shared_ptr<rhi::PreparedComputeBatch> NeuralForwardPlan::Prepare(const rhi::ComputeWorkInstance &instance,
+                                                                      const std::vector<RandomKey> &keys) const
 {
     if (&instance.GetRecipe() != m_recipe.get() || keys.size() != m_uniforms.size())
         throw std::invalid_argument("Neural forward instance or random keys do not match the compiled recipe");

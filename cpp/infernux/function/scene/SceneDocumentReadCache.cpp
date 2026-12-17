@@ -43,7 +43,8 @@ uint64_t DocumentStorage(const nlohmann::json &value)
         const auto &object = value.get_ref<const nlohmann::json::object_t &>();
         // Include tree links, allocator overhead and key capacity. Counting
         // small-string storage twice conservatively bounds the retained DOM.
-        bytes += sizeof(object) + object.size() * (sizeof(nlohmann::json::object_t::value_type) + 4 * sizeof(void *) + 16);
+        bytes +=
+            sizeof(object) + object.size() * (sizeof(nlohmann::json::object_t::value_type) + 4 * sizeof(void *) + 16);
         for (const auto &[key, child] : object)
             bytes += key.capacity() + 17 + DocumentStorage(child) - sizeof(child);
     } else if (value.is_array()) {
@@ -104,9 +105,8 @@ void SceneDocumentReadCache::Prepare(const nlohmann::json &document, const Atomi
 {
     if (m_sourceKey.empty() || !sourceState.revision)
         return;
-    uint64_t bytes = DocumentStorage(document) + sizeof(CachedSceneReadDocument) +
-                     m_sourceKey.capacity() + m_importedMeshes.capacity() + 64 +
-                     meshArtifactKeys.capacity() * sizeof(std::string);
+    uint64_t bytes = DocumentStorage(document) + sizeof(CachedSceneReadDocument) + m_sourceKey.capacity() +
+                     m_importedMeshes.capacity() + 64 + meshArtifactKeys.capacity() * sizeof(std::string);
     for (const auto &key : meshArtifactKeys)
         bytes += key.capacity() + 17;
     if (bytes > MaximumStorageBytes)

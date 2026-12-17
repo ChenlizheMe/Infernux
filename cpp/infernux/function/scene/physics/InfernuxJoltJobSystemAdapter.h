@@ -8,8 +8,8 @@
  * coupled to Infernux scheduling.  core/threading remains Jolt-independent.
  */
 
-#include <Jolt/Core/JobSystem.h>
 #include <Jolt/Core/FixedSizeFreeList.h>
+#include <Jolt/Core/JobSystem.h>
 
 #include <core/threading/JobSystem.h>
 

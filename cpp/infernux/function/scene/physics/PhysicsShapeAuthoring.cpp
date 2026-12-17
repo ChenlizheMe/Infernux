@@ -18,15 +18,15 @@
 #include "PhysicsDomain.h"
 #include "PhysicsECSStore.h"
 #include "PhysicsShapeAuthoring.h"
-#include "inxphygpu/InxPhyGpuSceneModel.h"
 #include "core/config/EngineConfig.h"
+#include "inxphygpu/InxPhyGpuSceneModel.h"
 
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
-#include <utility>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace infernux
 {
@@ -225,9 +225,8 @@ bool PhysicsArticulationAuthoring::RefreshBind(const ArticulationBody &body)
                 old = &(*previous)[index];
             } else {
                 changed = true;
-                const auto found = std::find_if(previous->begin(), previous->end(), [&](const BindFrame &frame) {
-                    return frame.Matches(id, generation);
-                });
+                const auto found = std::find_if(previous->begin(), previous->end(),
+                                                [&](const BindFrame &frame) { return frame.Matches(id, generation); });
                 if (found != previous->end())
                     old = &*found;
             }
@@ -259,7 +258,7 @@ bool PhysicsArticulationAuthoring::RefreshBind(const ArticulationBody &body)
 }
 
 std::optional<PhysicsActorAuthoring> PhysicsActorAuthoring::Capture(const PhysicsActorData &actor,
-                                                                  const PhysicsActorAuthoring *previous)
+                                                                    const PhysicsActorAuthoring *previous)
 {
     const auto *transform = actor.owner->GetTransform();
     TransformECSStore::PhysicsPoseReadScope authoring(transform->Store());
@@ -327,8 +326,8 @@ std::optional<PhysicsActorAuthoring> PhysicsActorAuthoring::Capture(const Physic
 }
 
 PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &world,
-                                                          const std::vector<GameObject *> &roots,
-                                                          const std::vector<GameObject *> &replaced)
+                                                        const std::vector<GameObject *> &roots,
+                                                        const std::vector<GameObject *> &replaced)
 {
     const auto &store = *world.stores.physics;
     const std::unordered_set<const GameObject *> retiring(replaced.begin(), replaced.end());
@@ -361,8 +360,8 @@ PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &worl
         for (const auto &component : object->GetAllComponents()) {
             auto *collider = dynamic_cast<Collider *>(component.get());
             if (collider && collider->IsEnabled()) {
-                auto &actor = actorFor(compound ? compound->GetGameObject() : object, compound,
-                                       compound && compound == external);
+                auto &actor =
+                    actorFor(compound ? compound->GetGameObject() : object, compound, compound && compound == external);
                 actor.colliders.push_back(collider);
             }
         }
@@ -400,16 +399,16 @@ PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &worl
             if (store.IsValid(handle) && store.GetActor(handle).bodyId != UINT32_MAX)
                 --resident;
         }
-        const auto limit = domain.cpuScene ? domain.cpuScene->BodyLimit()
-                                           : JoltCpuScene::ResolveBodyLimit(EngineConfig::Get());
+        const auto limit =
+            domain.cpuScene ? domain.cpuScene->BodyLimit() : JoltCpuScene::ResolveBodyLimit(EngineConfig::Get());
         if (additional.size() > limit || resident > limit - additional.size())
             throw std::length_error("ObjectGraph batch exceeds CPU physics body capacity limit");
     }
 
     using namespace physics::inxphygpu;
     PreparedObjectGraphPhysics prepared;
-    prepared.preparesGpuActors = domain.UsesGpu() &&
-        (!actors.empty() || std::any_of(replaced.begin(), replaced.end(), [&](const auto *object) {
+    prepared.preparesGpuActors =
+        domain.UsesGpu() && (!actors.empty() || std::any_of(replaced.begin(), replaced.end(), [&](const auto *object) {
             return store.IsValid(store.FindActor(object));
         }));
     std::vector<InxPhyGpuSceneActor> gpuActors;
@@ -436,14 +435,15 @@ PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &worl
                 continue;
             if (!domain.cpuScene)
                 PhysicsWorld::Instance().EnsureCpuReady(domain);
-            const auto model = PrepareJoltCpuActor(std::move(*author),
-                                                  SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+            const auto model =
+                PrepareJoltCpuActor(std::move(*author), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
             prepared.allocations.emplace(owner, JoltCpuScene::ReserveBodyCreation(domain.cpuScene, model));
         }
     }
     if (!gpuActors.empty()) {
         InxPhyGpuWorldInitialState initial;
-        (void)BuildInxPhyGpuSceneModel(gpuActors, {}, {}, EngineConfig::Get().physicsSpeculativeContactDistance, initial);
+        (void)BuildInxPhyGpuSceneModel(gpuActors, {}, {}, EngineConfig::Get().physicsSpeculativeContactDistance,
+                                       initial);
     }
     return prepared;
 }

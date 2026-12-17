@@ -11,10 +11,9 @@
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/RenderGraphIdentity.h>
 #include <function/renderer/RenderGraphQueueOwnership.h>
-#include <function/renderer/RhiRenderGraphProgram.h>
 #include <function/renderer/RenderGraphSchedule.h>
-#include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/renderer/RendererList.h>
+#include <function/renderer/RhiRenderGraphProgram.h>
 #include <function/renderer/rhi/ComputePassContext.h>
 #include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/rhi/RenderSubmissionPlan.h>
@@ -35,7 +34,7 @@ namespace infernux::rhi
 {
 struct CommandRecordingHandle;
 struct RenderStatistics;
-}
+} // namespace infernux::rhi
 
 namespace infernux
 {
@@ -135,7 +134,9 @@ class RenderContext
       private:
         friend class RenderContext;
         DrawTiming(GpuTimestampQueries *queries, VkCommandBuffer commands, rhi::TimestampRegionHandle region)
-            : m_queries(queries), m_commands(commands), m_region(region) {}
+            : m_queries(queries), m_commands(commands), m_region(region)
+        {
+        }
         GpuTimestampQueries *m_queries = nullptr;
         VkCommandBuffer m_commands = VK_NULL_HANDLE;
         rhi::TimestampRegionHandle m_region;
@@ -332,8 +333,8 @@ class PassBuilder
     INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadUniformBuffer(ResourceHandle handle);
 
     /// Read a reflected compute input with its combined shader and indirect scopes.
-    INFERNUX_VULKAN_BACKEND_API ResourceHandle
-    ReadComputeBuffer(ResourceHandle handle, rhi::Access access, rhi::PipelineStage stages);
+    INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadComputeBuffer(ResourceHandle handle, rhi::Access access,
+                                                                 rhi::PipelineStage stages);
 
     /// Write a storage buffer from a compute shader.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle WriteStorageBuffer(ResourceHandle handle);
@@ -342,7 +343,7 @@ class PassBuilder
 
     /// Write a storage texture from a compute shader.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle WriteStorageTexture(ResourceHandle handle,
-                                                                  bool preservePreviousContents = true);
+                                                                   bool preservePreviousContents = true);
     /// Read a storage texture in the shader's general layout.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadStorageTexture(ResourceHandle handle);
 
@@ -443,7 +444,6 @@ struct VulkanGraphResourceBinding
     rhi::BufferHandle rhiBuffer;
     uint32_t bufferImportCount = 0;
     const RendererList *externalRendererList = nullptr;
-
 };
 
 // ============================================================================
@@ -911,7 +911,6 @@ class VulkanGraphBindings
     std::vector<VulkanGraphResourceBinding> m_resourceBindings;
     RhiRenderGraphProgram *m_program;
 
-
     // Output
     ResourceHandle m_backbuffer;
     ResourceHandle m_output;
@@ -933,12 +932,15 @@ class GraphRecording
 {
   public:
     INFERNUX_VULKAN_BACKEND_API GraphRecording(VulkanGraphBindings &graph, rhi::CommandRecordingHandle command,
-                                              bool startsFrame = false);
+                                               bool startsFrame = false);
     INFERNUX_VULKAN_BACKEND_API ~GraphRecording();
     GraphRecording(const GraphRecording &) = delete;
     GraphRecording &operator=(const GraphRecording &) = delete;
 
-    [[nodiscard]] const rhi::CommandEncoder &Encoder() const noexcept { return m_encoder; }
+    [[nodiscard]] const rhi::CommandEncoder &Encoder() const noexcept
+    {
+        return m_encoder;
+    }
     [[nodiscard]] GraphQueueResourceBinding ResolveResource(uint32_t id) const
     {
         return m_graph.ResolveQueueResourceBinding(id);
@@ -970,8 +972,14 @@ class GraphPassBinding
     GraphPassBinding &operator=(const GraphPassBinding &) = delete;
 
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool HasDraws() const;
-    [[nodiscard]] RenderContext *Adapter() noexcept { return &m_recording.m_context; }
-    [[nodiscard]] rhi::TransferCommandEncoder Transfer() noexcept { return Adapter()->GetTransferCommandEncoder(); }
+    [[nodiscard]] RenderContext *Adapter() noexcept
+    {
+        return &m_recording.m_context;
+    }
+    [[nodiscard]] rhi::TransferCommandEncoder Transfer() noexcept
+    {
+        return Adapter()->GetTransferCommandEncoder();
+    }
 
     INFERNUX_VULKAN_BACKEND_API void BeginReplay(const GraphPassReplay &replay);
     INFERNUX_VULKAN_BACKEND_API void BeginBody(bool hasCommands);

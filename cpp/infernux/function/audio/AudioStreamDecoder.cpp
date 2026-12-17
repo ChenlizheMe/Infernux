@@ -109,8 +109,8 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
         if (!drmp3_seek_to_pcm_frame(&d.mp3, 0))
             throw std::runtime_error("Cannot rewind MP3: " + path);
     } else if (ext == ".flac") {
-        d.flac = drflac_open(Impl::ReadSource, Impl::SeekSource<drflac_seek_origin>,
-                             Impl::TellSource<drflac_int64>, &d, nullptr);
+        d.flac = drflac_open(Impl::ReadSource, Impl::SeekSource<drflac_seek_origin>, Impl::TellSource<drflac_int64>, &d,
+                             nullptr);
         if (!d.flac)
             throw std::runtime_error("Cannot open FLAC: " + path);
         d.kind = Impl::Kind::Flac;
@@ -126,8 +126,8 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
                 throw std::runtime_error("Ogg source exceeds decoder size limit: " + path);
             d.vorbisBytes.resize(static_cast<size_t>(d.sourceBytes));
             d.input->ReadAt(0, d.vorbisBytes.data(), d.vorbisBytes.size());
-            d.vorbis = stb_vorbis_open_memory(d.vorbisBytes.data(), static_cast<int>(d.vorbisBytes.size()),
-                                             &error, nullptr);
+            d.vorbis =
+                stb_vorbis_open_memory(d.vorbisBytes.data(), static_cast<int>(d.vorbisBytes.size()), &error, nullptr);
         } else {
 #ifdef _WIN32
             FILE *input = _wfopen(file.c_str(), L"rb");

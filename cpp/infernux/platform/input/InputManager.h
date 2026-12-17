@@ -160,8 +160,7 @@ class InputReadScope final
 {
   public:
     explicit InputReadScope(InputFrameLease lease, uint64_t worldId = 0) noexcept;
-    InputReadScope(InputFrameLease lease, uint64_t worldId,
-                   std::shared_ptr<InputFrameReadState> readState) noexcept;
+    InputReadScope(InputFrameLease lease, uint64_t worldId, std::shared_ptr<InputFrameReadState> readState) noexcept;
     ~InputReadScope();
     InputReadScope(const InputReadScope &) = delete;
     InputReadScope &operator=(const InputReadScope &) = delete;

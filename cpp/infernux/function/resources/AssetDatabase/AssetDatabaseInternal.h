@@ -886,8 +886,8 @@ inline std::string ShaderPathIndexKey(const InxResourceMeta &metadata)
 inline bool HasCurrentShaderSourceMetadata(const InxResourceMeta &metadata, const std::string &path)
 {
     const auto *kind = asset_formats::FindShaderSourceKind(path);
-    return !kind || (metadata.HasKey("shader_domain") &&
-                     (kind->stage != "fragment" || metadata.HasKey("shader_surface")));
+    return !kind ||
+           (metadata.HasKey("shader_domain") && (kind->stage != "fragment" || metadata.HasKey("shader_surface")));
 }
 
 inline bool IsRaySurfaceCandidate(const InxResourceMeta &metadata)

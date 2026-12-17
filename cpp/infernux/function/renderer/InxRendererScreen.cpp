@@ -210,8 +210,8 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
                 return {};
             if (const auto &previous = output->PresentationFallback())
                 return {GetGameScreenTextureId(previous), previous};
-            const auto &live = output->inFlight ? output->inFlight
-                                                : (output->lastAccepted ? output->lastAccepted : output->front);
+            const auto &live =
+                output->inFlight ? output->inFlight : (output->lastAccepted ? output->lastAccepted : output->front);
             if (!live)
                 return {};
             const auto texture = GetGameScreenTextureId(live);
@@ -287,4 +287,3 @@ void InxRenderer::ResizeGameRenderTarget(uint32_t width, uint32_t height, rhi::F
 }
 
 } // namespace infernux
-

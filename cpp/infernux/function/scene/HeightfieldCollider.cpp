@@ -1,11 +1,11 @@
 #include "HeightfieldCollider.h"
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include "ComponentDocumentValidation.h"
 #include "ComponentFactory.h"
 #include "Rigidbody.h"
-#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
-#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
-#include <core/log/InxLog.h>
 #include <cmath>
+#include <core/log/InxLog.h>
 #include <stdexcept>
 
 namespace infernux
@@ -21,7 +21,8 @@ void ValidateSize(const glm::vec3 &size)
 void ValidateHeights(const std::vector<float> &heights, uint32_t count)
 {
     if (count < 4 || count > 32768 || count % 2 || heights.size() != uint64_t{count} * count)
-        throw std::invalid_argument("HeightfieldCollider requires an even square grid with 4 to 32768 samples per side");
+        throw std::invalid_argument(
+            "HeightfieldCollider requires an even square grid with 4 to 32768 samples per side");
     for (float value : heights)
         if (!std::isfinite(value) || value < 0.0f || value > 1.0f)
             throw std::invalid_argument("HeightfieldCollider heights must be finite normalized values in [0, 1]");
@@ -29,7 +30,7 @@ void ValidateHeights(const std::vector<float> &heights, uint32_t count)
 SemanticTypeDescriptor DescribeHeightfieldCollider()
 {
     auto type = Collider::DescribeSemanticType("HeightfieldCollider", "infernux.component.heightfield-collider",
-                                              "Heightfield Collider");
+                                               "Heightfield Collider");
     Collider::AddSemanticField(type, "size", "VEC3", {1.0, 1.0, 1.0}, "heightfield_collider.size",
                                "Full X/Z footprint and Y elevation scale")["minimum"] = 0.001;
     Collider::AddSemanticField(type, "sample_count", "INT", 4, "heightfield_collider.sample_count",
@@ -44,7 +45,8 @@ SemanticTypeDescriptor DescribeHeightfieldCollider()
 }
 const bool registeredHeightfieldCollider = ComponentFactory::Register(
     "HeightfieldCollider", [] { return std::make_unique<HeightfieldCollider>(); },
-    HeightfieldCollider::ValidateSerializedDocument, HeightfieldCollider::GetTypeConstraints(), DescribeHeightfieldCollider);
+    HeightfieldCollider::ValidateSerializedDocument, HeightfieldCollider::GetTypeConstraints(),
+    DescribeHeightfieldCollider);
 } // namespace
 
 void HeightfieldCollider::SetSize(const glm::vec3 &size)
@@ -84,8 +86,8 @@ JPH::RefConst<JPH::Shape> HeightfieldCollider::CreateJoltShape() const
         return new JPH::EmptyShape();
     const auto step = size / static_cast<float>(m_sampleCount - 1);
     JPH::HeightFieldShapeSettings settings(m_heights.data(),
-        JPH::Vec3(center.x - size.x * 0.5f, center.y, center.z - size.z * 0.5f),
-        JPH::Vec3(step.x, size.y, step.z), m_sampleCount);
+                                           JPH::Vec3(center.x - size.x * 0.5f, center.y, center.z - size.z * 0.5f),
+                                           JPH::Vec3(step.x, size.y, step.z), m_sampleCount);
     settings.mBitsPerSample = 16;
     const auto result = settings.Create();
     if (result.HasError())
@@ -107,7 +109,7 @@ void HeightfieldCollider::ValidateSerializedDocument(const nlohmann::json &docum
 {
     using namespace component_document_validation;
     ValidateComponentDocument(document, "HeightfieldCollider",
-        {"is_trigger", "center", "physic_material_guid", "size", "sample_count", "heights"});
+                              {"is_trigger", "center", "physic_material_guid", "size", "sample_count", "heights"});
     RequireBoolean(document, "is_trigger", "HeightfieldCollider");
     RequireFiniteVector(document, "center", 3, "HeightfieldCollider");
     RequireString(document, "physic_material_guid", "HeightfieldCollider");

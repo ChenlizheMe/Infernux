@@ -12,9 +12,8 @@ inline rhi::AttachmentLoad GraphColorAttachmentLoad(bool clear, const GraphComma
         return rhi::AttachmentLoad::Clear;
     if (!GraphFullscreenReplacesColor(command))
         return rhi::AttachmentLoad::Load;
-    return command->fullscreenProgram && command->fullscreenProgram->coversEverySample
-               ? rhi::AttachmentLoad::Discard
-               : rhi::AttachmentLoad::Clear;
+    return command->fullscreenProgram && command->fullscreenProgram->coversEverySample ? rhi::AttachmentLoad::Discard
+                                                                                       : rhi::AttachmentLoad::Clear;
 }
 
 /// A declared shader input paired with its graph source before either backend
@@ -55,8 +54,7 @@ struct GraphFullscreenTextureUse
 };
 
 [[nodiscard]] GraphFullscreenTextureUse ResolveGraphFullscreenTexture(const GraphFullscreenInput &input,
-                                                                        rhi::PixelFormat format,
-                                                                        uint32_t frameSamples);
+                                                                      rhi::PixelFormat format, uint32_t frameSamples);
 
 struct GraphFullscreenBindings
 {
@@ -65,9 +63,9 @@ struct GraphFullscreenBindings
 };
 
 [[nodiscard]] GraphFullscreenBindings PrepareGraphFullscreenBindings(const RenderGraphDescription &graph,
-                                                                      const GraphPassDesc &pass,
-                                                                      const GraphCommandDesc &command,
-                                                                      const FullscreenProgram &program);
+                                                                     const GraphPassDesc &pass,
+                                                                     const GraphCommandDesc &command,
+                                                                     const FullscreenProgram &program);
 
 [[nodiscard]] FullscreenPipelineKey GraphFullscreenPipelineKey(const GraphPassDesc &pass,
                                                                const GraphCommandDesc &command,

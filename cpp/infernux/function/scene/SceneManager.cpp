@@ -1,12 +1,12 @@
 // Jolt types hidden behind opaque headers — no Jolt include needed
 #include "SceneManager.h"
-#include "SceneManagerInternal.h"
 #include "Collider.h"
 #include "GameObject.h"
 #include "Light.h"
 #include "MeshCollider.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "SceneManagerInternal.h"
 #include "SceneRenderBridge.h"
 #include "SkeletonInstance.h"
 #include "SkinnedMeshRenderer.h"
@@ -91,38 +91,38 @@ SceneManager::SceneManager()
 
 void SceneManager::InstallTransformObserver(RuntimeWorld &targetWorld)
 {
-    targetWorld.stores.transforms->SetInvalidationObserver(
-        [this](Transform *transform, const Transform *physicsSource, const Transform *authoredSource,
-               bool rotationAuthored) {
-            auto *gameObject = transform ? transform->GetGameObject() : nullptr;
-            if (!gameObject)
-                return;
-            Scene *scene = gameObject->GetScene();
-            auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
-            auto &physicsStore = world ? *world->stores.physics : PhysicsECSStore::Instance();
-            if (physicsSource || authoredSource)
-                physicsStore.MarkGameObjectDirty(gameObject, physicsSource, authoredSource, rotationAuthored);
-            if (!world)
-                return;
-            const bool onOwnerThread = IsOwnerThreadOrUnset();
-            const WorldExecutionScope worldScope(world);
-            world->transformPublicationPending = true;
-            if (authoredSource && onOwnerThread)
-                RequestPausedAuthorPresentation();
-            if (const auto bone = world->render.skeletonBoneOwners.find(transform);
-                bone != world->render.skeletonBoneOwners.end())
-                bone->second->MarkPoseDirty();
-            // A moving camera, light, audio source, or UI element must not force
-            // the renderer to rescan every geometry proxy. Invalidate the shared
-            // RenderWorld only for objects that actually contribute geometry.
-            // Transform invalidation walks descendants, so moving a plain parent
-            // still reaches and invalidates every child MeshRenderer correctly.
-            if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
-                ++world->render.renderTransformRevision;
-                if (world->render.renderTransformRevision == 0)
-                    world->render.renderTransformRevision = 1;
-            }
-        });
+    targetWorld.stores.transforms->SetInvalidationObserver([this](Transform *transform, const Transform *physicsSource,
+                                                                  const Transform *authoredSource,
+                                                                  bool rotationAuthored) {
+        auto *gameObject = transform ? transform->GetGameObject() : nullptr;
+        if (!gameObject)
+            return;
+        Scene *scene = gameObject->GetScene();
+        auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+        auto &physicsStore = world ? *world->stores.physics : PhysicsECSStore::Instance();
+        if (physicsSource || authoredSource)
+            physicsStore.MarkGameObjectDirty(gameObject, physicsSource, authoredSource, rotationAuthored);
+        if (!world)
+            return;
+        const bool onOwnerThread = IsOwnerThreadOrUnset();
+        const WorldExecutionScope worldScope(world);
+        world->transformPublicationPending = true;
+        if (authoredSource && onOwnerThread)
+            RequestPausedAuthorPresentation();
+        if (const auto bone = world->render.skeletonBoneOwners.find(transform);
+            bone != world->render.skeletonBoneOwners.end())
+            bone->second->MarkPoseDirty();
+        // A moving camera, light, audio source, or UI element must not force
+        // the renderer to rescan every geometry proxy. Invalidate the shared
+        // RenderWorld only for objects that actually contribute geometry.
+        // Transform invalidation walks descendants, so moving a plain parent
+        // still reaches and invalidates every child MeshRenderer correctly.
+        if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
+            ++world->render.renderTransformRevision;
+            if (world->render.renderTransformRevision == 0)
+                world->render.renderTransformRevision = 1;
+        }
+    });
 }
 
 Component *SceneManager::FindComponentAcrossWorlds(uint64_t componentId) const noexcept
@@ -628,9 +628,9 @@ bool SceneManager::CanContinueRuntimeFrame() const noexcept
 {
     const auto &world = CurrentWorld();
     return !world.physics->retainingSceneTopology &&
-           (!m_runtimeFrameWork || (m_runtimeFrameWork->IsAccepting() &&
-                                    (!world.simulation.isPlaying || !m_runtimeFrameWork->IsActive() ||
-                                     m_runtimeFrameWork->ServiceRemaining() > 0)));
+           (!m_runtimeFrameWork ||
+            (m_runtimeFrameWork->IsAccepting() && (!world.simulation.isPlaying || !m_runtimeFrameWork->IsActive() ||
+                                                   m_runtimeFrameWork->ServiceRemaining() > 0)));
 }
 
 std::optional<float> SceneManager::PendingRuntimeServiceInterval() const noexcept

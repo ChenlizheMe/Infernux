@@ -257,7 +257,8 @@ std::shared_ptr<const InxPhyGpuTriangleMesh::CachedBvh> EnsurePhysicsRayMeshBvh(
         const auto &hi = node.maximum;
         built->nodeRecords.push_back(
             {glm::floatBitsToUint(lo[0]), glm::floatBitsToUint(lo[1]), glm::floatBitsToUint(lo[2]), node.first});
-        built->nodeRecords.push_back({glm::floatBitsToUint(hi[0]), glm::floatBitsToUint(hi[1]), glm::floatBitsToUint(hi[2]),
+        built->nodeRecords.push_back({glm::floatBitsToUint(hi[0]), glm::floatBitsToUint(hi[1]),
+                                      glm::floatBitsToUint(hi[2]),
                                       (node.second & spatial::kBvhLeafBit) ? node.second : escape[index]});
     }
     built->primitiveOrder = tree.primitiveOrder;

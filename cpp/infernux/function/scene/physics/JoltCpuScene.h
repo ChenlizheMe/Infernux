@@ -6,8 +6,8 @@
 #include <Jolt/Physics/Body/BodyID.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/SimShapeFilter.h>
-#include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/PhysicsStepListener.h>
+#include <Jolt/Physics/PhysicsSystem.h>
 #include "InfernuxJoltJobSystemAdapter.h"
 #include "JoltCpuActor.h"
 #include "JoltCpuConstraints.h"
@@ -81,9 +81,12 @@ class JoltCpuScene final : private JPH::ContactListener,
     ~JoltCpuScene() override;
     [[nodiscard]] static JPH::PhysicsSettings CaptureSettings(const EngineConfig &config);
     [[nodiscard]] static uint32_t ResolveBodyLimit(const EngineConfig &config) noexcept;
-    [[nodiscard]] uint32_t BodyLimit() const noexcept { return m_bodyLimit; }
-    [[nodiscard]] static std::shared_ptr<JoltCpuBodyReservation> ReserveBodyCreation(
-        const std::shared_ptr<JoltCpuScene> &scene, const PreparedCpuActor &actor);
+    [[nodiscard]] uint32_t BodyLimit() const noexcept
+    {
+        return m_bodyLimit;
+    }
+    [[nodiscard]] static std::shared_ptr<JoltCpuBodyReservation>
+    ReserveBodyCreation(const std::shared_ptr<JoltCpuScene> &scene, const PreparedCpuActor &actor);
 
     void AddBodiesBatch(const std::vector<uint32_t> &bodyIds);
     /// The owner cancels any kinematic target and clears its drive-owned velocity before suspension.
@@ -92,8 +95,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     [[nodiscard]] bool NeedsBodyReplacement(uint32_t bodyId, const PreparedCpuActor &actor) const;
     /// Upgrade a collider-only allocation after the owner has explicitly retired the body's constraints.
     /// The owner publishes the accepted geometry and consumes the captured initial velocities.
-    JPH::BodyID ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor,
-                            const std::function<void()> &prepareCommit);
+    JPH::BodyID ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor, const std::function<void()> &prepareCommit);
     /// Install a complete author update between steps without resetting pose,
     /// velocity or pending dynamic forces. Connected constraints receive the
     /// local COM delta. Adding motion storage to an original static allocation
@@ -259,8 +261,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     };
     using BodyAllocation = std::unique_ptr<JPH::Body, BodyAllocationDeleter>;
     /// Allocate without consuming an ID.
-    [[nodiscard]] BodyAllocation PrepareBodyAllocation(uint32_t bodyId,
-                                                       const JPH::BodyCreationSettings &settings);
+    [[nodiscard]] BodyAllocation PrepareBodyAllocation(uint32_t bodyId, const JPH::BodyCreationSettings &settings);
     /// Assign an available native slot and transfer ownership to Jolt.
     [[nodiscard]] JPH::BodyID InstallBodyAllocation(BodyAllocation &body);
     void ReserveBodyDirectory(size_t peakBodies);

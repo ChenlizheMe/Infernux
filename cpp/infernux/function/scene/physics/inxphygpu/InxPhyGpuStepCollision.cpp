@@ -24,7 +24,7 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
 {
     constexpr uint32_t sweepTile = InxPhyGpuSweepTileWidth;
     const auto candidates = [&](std::string_view entry, std::string_view trackedEntry, uint32_t jobs,
-                                 std::initializer_list<Use> uses, bool readsMeshMotion = false) {
+                                std::initializer_list<Use> uses, bool readsMeshMotion = false) {
         if (jobs == 0)
             return;
         std::vector<Use> bindings(uses);
@@ -32,8 +32,8 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
             bindings.push_back({16, jointState, R});
         if (readsMeshMotion)
             bindings.push_back({17, meshMotion, R});
-        b.dispatches.push_back(b.BindAdmitted("broadphase", jointState == NoModelIndex ? entry : trackedEntry,
-                                             jobs, bindings));
+        b.dispatches.push_back(
+            b.BindAdmitted("broadphase", jointState == NoModelIndex ? entry : trackedEntry, jobs, bindings));
     };
     if (b.worlds > 1)
         b.ClearOnInitialize("sweepFrames", geometry.frames);
@@ -42,16 +42,18 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
         const bool predict = meshMotion != NoModelIndex;
         candidates(predict ? "collide_candidate_tile_with_mesh_motion" : "collide_candidate_tile",
                    predict ? "collide_candidate_tile_with_mesh_motion_and_joint_state"
-                           : "collide_candidate_tile_with_joint_state", ng,
-                      {{0, dimensions, R},
-                       {1, output.settings, R},
-                       {2, geometry.bounds, R},
-                       {3, geometry.frames, W, true},
-                       {9, output.rules, R},
-                       {10, output.counts, W, true},
-                       {11, output.pairs, W},
-                       {14, geometry.geometries, R},
-                       {15, bodyPose, R}}, predict);
+                           : "collide_candidate_tile_with_joint_state",
+                   ng,
+                   {{0, dimensions, R},
+                    {1, output.settings, R},
+                    {2, geometry.bounds, R},
+                    {3, geometry.frames, W, true},
+                    {9, output.rules, R},
+                    {10, output.counts, W, true},
+                    {11, output.pairs, W},
+                    {14, geometry.geometries, R},
+                    {15, bodyPose, R}},
+                   predict);
         return;
     }
     const auto geometryWords = uint64_t{ng} * b.worlds;
@@ -68,14 +70,14 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
     const auto sweep = [&](std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses) {
         b.AddAdmitted("broadphase", entry, jobs, uses);
     };
-    std::vector<Use> projection{{0, dimensions, R}, {2, geometry.bounds, R}, {3, geometry.frames, W, true},
-                                {4, projected, W, true}, {6, sorts[0], W, true},
-                                {14, geometry.geometries, R}, {15, bodyPose, R}};
+    std::vector<Use> projection{{0, dimensions, R},      {2, geometry.bounds, R}, {3, geometry.frames, W, true},
+                                {4, projected, W, true}, {6, sorts[0], W, true},  {14, geometry.geometries, R},
+                                {15, bodyPose, R}};
     const bool predict = meshMotion != NoModelIndex;
     if (predict)
         projection.push_back({17, meshMotion, R});
-    b.dispatches.push_back(b.BindAdmitted("broadphase", predict ? "sap_project_tiles_with_mesh_motion" : "sap_project_tiles",
-                                         ng, projection));
+    b.dispatches.push_back(b.BindAdmitted(
+        "broadphase", predict ? "sap_project_tiles_with_mesh_motion" : "sap_project_tiles", ng, projection));
     std::vector<uint32_t> strides;
     uint32_t currentSort = 0;
     if (ng > sweepTile) {
@@ -98,7 +100,10 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
             const auto settings = b.Seed("sweepStride" + std::to_string(stride), 4, &values);
             strides.push_back(settings);
             sweep("sap_merge", ng,
-                  {{0, dimensions, R}, {1, settings, R}, {5, sorts[currentSort], R}, {6, sorts[1 - currentSort], W, true}});
+                  {{0, dimensions, R},
+                   {1, settings, R},
+                   {5, sorts[currentSort], R},
+                   {6, sorts[1 - currentSort], W, true}});
             currentSort = 1 - currentSort;
         }
     }
@@ -115,8 +120,7 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
     if (perGeometry) {
         const uint32_t prefixes64[] = {scratch("sweepTilePrefix64A", 2 * tileWords),
                                        scratch("sweepTilePrefix64B", 2 * tileWords)};
-        sweep("sap_widen_tiles_64", tiles,
-              {{0, dimensions, R}, {7, totals, R}, {19, prefixes64[0], W, true}});
+        sweep("sap_widen_tiles_64", tiles, {{0, dimensions, R}, {7, totals, R}, {19, prefixes64[0], W, true}});
         uint32_t currentScan64 = 0;
         for (const auto settings : strides) {
             sweep("sap_scan_tiles_64", tiles,
@@ -156,15 +160,15 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
         }
     }
     candidates("sap_emit_pairs", "sap_emit_pairs_with_joint_state", output.emitWorkers ? output.emitWorkers : ng,
-          {{0, dimensions, R},
-           {1, output.settings, R},
-           {4, projected, R},
-           {5, sorts[currentSort], R},
-           {7, ranges, R},
-           {9, output.rules, R},
-           {10, output.counts, RW},
-           {11, output.pairs, W},
-           {12, prefixes[currentScan], R}});
+               {{0, dimensions, R},
+                {1, output.settings, R},
+                {4, projected, R},
+                {5, sorts[currentSort], R},
+                {7, ranges, R},
+                {9, output.rules, R},
+                {10, output.counts, RW},
+                {11, output.pairs, W},
+                {12, prefixes[currentScan], R}});
 }
 
 ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
@@ -202,13 +206,20 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
                                   ? b.Zero("discreteMeshMotionModes", 4)
                                   : b.Shared("meshSpeculativeModes", model.sceneContinuousCollision);
         b.AddAdmitted("mesh_speculative_motion", "prepare_mesh_speculative_motion", ng,
-                      {{0, dimensions, R}, {1, geometry.geometries, R}, {2, geometry.bounds, R},
-                       {3, prediction.bodies, R}, {4, bodyPose, R}, {5, prediction.velocities, R},
-                       {6, prediction.timesteps, R}, {7, ccdModes, R}, {8, meshMotion, W, true},
-                       {9, prediction.prescribed, R}, {10, prediction.fixedSteps, R}});
+                      {{0, dimensions, R},
+                       {1, geometry.geometries, R},
+                       {2, geometry.bounds, R},
+                       {3, prediction.bodies, R},
+                       {4, bodyPose, R},
+                       {5, prediction.velocities, R},
+                       {6, prediction.timesteps, R},
+                       {7, ccdModes, R},
+                       {8, meshMotion, W, true},
+                       {9, prediction.prescribed, R},
+                       {10, prediction.fixedSteps, R}});
     }
     AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings, emitWorkers},
-                        collision.hasJointSuppression ? b.sceneJointState : NoModelIndex, meshMotion);
+                       collision.hasJointSuppression ? b.sceneJointState : NoModelIndex, meshMotion);
 
     constexpr uint64_t workerLimit = 8192;
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
@@ -220,7 +231,8 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto materials = b.BindCollisionMaterials(collision);
     const std::array<ModelWords, 2> narrowOptions{
         {{ng, capacity.candidatesPerWorld, capacity.contactsPerWorld, convexWorkers},
-         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, b.sceneMaterialStride}}};
+         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds,
+          b.sceneMaterialStride}}};
     const auto settings = b.Seed("contactSettings", 8, &narrowOptions);
     const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
     const auto contacts =
@@ -244,38 +256,35 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
            {26, rowGrid, W, true},
            {27, rowTileCount, W, true}});
     b.dispatches.back().groupCountY = 1;
-    auto narrow = convexWorkers != 0
-                      ? b.Dispatch("primitive_contacts", "collide_primitives_with_advanced",
-                                   static_cast<uint32_t>(batchCapacity),
-                                   {{0, settings, R},
-                                    {1, frames, R},
-                                    {2, shapes, R},
-                                    {3, pairs, R},
-                                    {4, spans, R},
-                                    {5, materials, R},
-                                    {6, contacts, W},
-                                    {7, counts, RW},
-                                    {12, advancedPairCount, RW},
-                                    {13, advancedPairs, W}})
-                      : b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
-                                   {{0, settings, R},
-                                    {1, frames, R},
-                                    {2, shapes, R},
-                                    {3, pairs, R},
-                                    {4, spans, R},
-                                    {5, materials, R},
-                                    {6, contacts, W},
-                                    {7, counts, RW}});
+    auto narrow =
+        convexWorkers != 0
+            ? b.Dispatch("primitive_contacts", "collide_primitives_with_advanced", static_cast<uint32_t>(batchCapacity),
+                         {{0, settings, R},
+                          {1, frames, R},
+                          {2, shapes, R},
+                          {3, pairs, R},
+                          {4, spans, R},
+                          {5, materials, R},
+                          {6, contacts, W},
+                          {7, counts, RW},
+                          {12, advancedPairCount, RW},
+                          {13, advancedPairs, W}})
+            : b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
+                         {{0, settings, R},
+                          {1, frames, R},
+                          {2, shapes, R},
+                          {3, pairs, R},
+                          {4, spans, R},
+                          {5, materials, R},
+                          {6, contacts, W},
+                          {7, counts, RW}});
     LinearGrid(narrow);
     narrow.indirectArguments = ComputeWorkRange{arguments, 0, ComputeIndirectArguments::ByteSize};
     b.dispatches.push_back(std::move(narrow));
 
     if (convexWorkers != 0) {
         b.Add("primitive_contacts", "prepare_advanced_narrowphase", 1,
-              {{0, settings, R},
-               {8, arguments, RW},
-               {12, advancedPairCount, R},
-               {14, meshFallbackWork, W, true}});
+              {{0, settings, R}, {8, arguments, RW}, {12, advancedPairCount, R}, {14, meshFallbackWork, W, true}});
         b.dispatches.back().groupCountY = 1;
         const auto &layout = collision.convexData[0];
         const auto polygonRecords = 5 * uint64_t{collision.convexData[1][3]};
@@ -309,25 +318,25 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         if (collision.heightfields)
             narrowphase("heightfield_contacts", "collide_heightfield");
         if (collision.triangleMeshes) {
-            const auto sweepMotion = meshMotion == NoModelIndex ? b.Zero("unusedMeshSpeculativeMotion", meshMotionWords)
-                                                               : meshMotion;
+            const auto sweepMotion =
+                meshMotion == NoModelIndex ? b.Zero("unusedMeshSpeculativeMotion", meshMotionWords) : meshMotion;
             const auto meshFallbackPairs = b.Zero("meshFallbackPairs", batchCapacity);
-            auto fastDispatch = b.Dispatch("triangle_mesh_contacts", "collide_triangle_mesh_fast",
-                                           static_cast<uint32_t>(batchCapacity),
-                                           {{0, settings, R},
-                                            {1, frames, R},
-                                            {2, shapes, R},
-                                            {3, pairs, R},
-                                            {4, spans, R},
-                                            {5, materials, R},
-                                            {6, contacts, W},
-                                            {7, counts, RW},
-                                            {8, data, R},
-                                            {12, advancedPairCount, R},
-                                            {13, advancedPairs, R},
-                                            {14, meshFallbackWork, RW},
-                                            {15, meshFallbackPairs, W},
-                                            {19, sweepMotion, R}});
+            auto fastDispatch =
+                b.Dispatch("triangle_mesh_contacts", "collide_triangle_mesh_fast", static_cast<uint32_t>(batchCapacity),
+                           {{0, settings, R},
+                            {1, frames, R},
+                            {2, shapes, R},
+                            {3, pairs, R},
+                            {4, spans, R},
+                            {5, materials, R},
+                            {6, contacts, W},
+                            {7, counts, RW},
+                            {8, data, R},
+                            {12, advancedPairCount, R},
+                            {13, advancedPairs, R},
+                            {14, meshFallbackWork, RW},
+                            {15, meshFallbackPairs, W},
+                            {19, sweepMotion, R}});
             LinearGrid(fastDispatch);
             fastDispatch.indirectArguments =
                 ComputeWorkRange{arguments, 2 * sizeof(ModelWords), ComputeIndirectArguments::ByteSize};

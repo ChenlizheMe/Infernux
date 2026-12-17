@@ -17,7 +17,14 @@ namespace infernux::vk
 template <class Buffer> class InstanceStreamStorage
 {
   public:
-    enum Binding : size_t { Models, SkinInstances, SkinPalette, Auxiliary, BindingCount };
+    enum Binding : size_t
+    {
+        Models,
+        SkinInstances,
+        SkinPalette,
+        Auxiliary,
+        BindingCount
+    };
     using Counts = std::array<size_t, BindingCount>;
     struct Stream
     {
@@ -27,7 +34,10 @@ template <class Buffer> class InstanceStreamStorage
     };
     using Streams = std::array<Stream, BindingCount>;
 
-    const Stream &operator[](Binding index) const noexcept { return m_streams[index]; }
+    const Stream &operator[](Binding index) const noexcept
+    {
+        return m_streams[index];
+    }
 
     template <class Allocate, class Publish>
     void Require(const Counts &required, const Counts &strides, Allocate allocate, Publish publish)

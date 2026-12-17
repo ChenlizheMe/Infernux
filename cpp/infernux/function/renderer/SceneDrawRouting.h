@@ -16,9 +16,8 @@ namespace infernux
 {
 
 /// Properties describe every pass; dependencies belong only to selected entries.
-[[nodiscard]] inline bool SceneMaterialPassReadsResource(const ShaderProgramArtifact &program,
-                                                          ShaderCompileTarget pass, ShaderCodeTarget target,
-                                                          std::string_view name) noexcept
+[[nodiscard]] inline bool SceneMaterialPassReadsResource(const ShaderProgramArtifact &program, ShaderCompileTarget pass,
+                                                         ShaderCodeTarget target, std::string_view name) noexcept
 {
     const auto *code = program.FindPassCode(pass, target);
     if (!code || !code->module)

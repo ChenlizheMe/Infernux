@@ -14,8 +14,8 @@
 #include "PhysicsParticipant.h"
 #include "PhysicsWorld.h"
 #include "inxphygpu/InxPhyGpuSceneModel.h"
-#include <map>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <shared_mutex>

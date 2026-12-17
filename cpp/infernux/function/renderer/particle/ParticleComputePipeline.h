@@ -30,9 +30,9 @@ inline std::vector<rhi::BufferBinding> ParticleBufferBindings(std::initializer_l
 /// emitter or view resources.
 struct ParticleComputeProgram
 {
-    INFERNUX_PARTICLE_RUNTIME_API ParticleComputeProgram(
-        rhi::Device &owner, const ShaderTargetCode &code,
-        const std::vector<rhi::BindingLayoutHandle> &publishedLayouts = {}, bool prepare = false);
+    INFERNUX_PARTICLE_RUNTIME_API
+    ParticleComputeProgram(rhi::Device &owner, const ShaderTargetCode &code,
+                           const std::vector<rhi::BindingLayoutHandle> &publishedLayouts = {}, bool prepare = false);
     INFERNUX_PARTICLE_RUNTIME_API ~ParticleComputeProgram();
 
     [[nodiscard]] bool TryPublish(bool wait = false);
@@ -78,8 +78,8 @@ class ParticleComputeProgramCache
   private:
     const std::shared_ptr<ParticleComputeProgram> &GetProgram(const CompiledParticleShader &code, bool prepare);
     std::shared_ptr<ParticleComputeProgram> GetProgram(const ShaderTargetCode &code,
-                                                      const std::vector<rhi::BindingLayoutHandle> &publishedLayouts,
-                                                      bool prepare);
+                                                       const std::vector<rhi::BindingLayoutHandle> &publishedLayouts,
+                                                       bool prepare);
 
     struct ReflectedProgram
     {
@@ -101,9 +101,10 @@ inline constexpr uint32_t ParticleCollisionSceneBindingCount = 7;
 inline constexpr uint32_t ParticleContactBindingCount = 9;
 inline constexpr uint32_t ParticleContinuationBindingCount = 10;
 
-inline std::vector<rhi::BindingLayoutHandle> ParticleSimulationLayouts(
-    rhi::BindingLayoutHandle spawn, rhi::BindingLayoutHandle continuation,
-    rhi::BindingLayoutHandle collisionScene, rhi::BindingLayoutHandle contacts)
+inline std::vector<rhi::BindingLayoutHandle> ParticleSimulationLayouts(rhi::BindingLayoutHandle spawn,
+                                                                       rhi::BindingLayoutHandle continuation,
+                                                                       rhi::BindingLayoutHandle collisionScene,
+                                                                       rhi::BindingLayoutHandle contacts)
 {
     return {{}, {}, {}, spawn, {}, continuation, collisionScene, contacts};
 }

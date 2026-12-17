@@ -11,8 +11,7 @@
 namespace infernux
 {
 
-template <typename Tag>
-[[nodiscard]] constexpr uint64_t GraphStorageIdentity(rhi::Handle<Tag> handle) noexcept
+template <typename Tag> [[nodiscard]] constexpr uint64_t GraphStorageIdentity(rhi::Handle<Tag> handle) noexcept
 {
     return handle.IsValid() ? static_cast<uint64_t>(handle.generation) << 32 | handle.index : 0;
 }
@@ -49,7 +48,10 @@ class GraphResourceImports
             ++entry->second.bindings;
     }
 
-    void Clear() noexcept { m_resources.clear(); }
+    void Clear() noexcept
+    {
+        m_resources.clear();
+    }
 
     /// Stage an exchange of physical storage without changing logical versions.
     /// Moving only part of an alias group or merging two resources requires recompilation.

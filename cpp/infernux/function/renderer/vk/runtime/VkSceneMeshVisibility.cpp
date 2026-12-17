@@ -4,8 +4,8 @@
 #include "MaterialPassPipeline.h"
 #include "RenderWorld.h"
 #include "SceneDrawRouting.h"
-#include "SceneMeshVisibilityGraph.h"
 #include "SceneMeshStatistics.h"
+#include "SceneMeshVisibilityGraph.h"
 #include "SceneRenderGraphBackend.h"
 #include "ScriptableRenderContext.h"
 #include "rhi/RhiBuffer.h"
@@ -35,9 +35,8 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                              output.materialRoutingRevision == materialRoutingRevision;
     bool refreshedPoseOnly = false;
     const bool transformMatches = worldOwner && worldOwner->TransformRevision() == output.transformRevision;
-    const bool canVerifySparseNonPoseTransforms =
-        worldOwner && !transformMatches && output.uniformDevicePoseOffsets &&
-        output.nonPoseInstanceIndices.size() * 8 <= output.sources.size();
+    const bool canVerifySparseNonPoseTransforms = worldOwner && !transformMatches && output.uniformDevicePoseOffsets &&
+                                                  output.nonPoseInstanceIndices.size() * 8 <= output.sources.size();
     const bool canRefreshTransformsInPlace =
         transformMatches || !output.uniformDevicePoseOffsets || canVerifySparseNonPoseTransforms;
     if (!reuseInputs && worldOwner && output.drawOwner && output.sourceDrawsSize == draws.size() &&
@@ -45,17 +44,17 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sources.size() == output.plan.candidates.size() && output.sources.size() == output.seeds.size() &&
         worldOwner->WorldId() == output.structuralWorldId &&
         worldOwner->StructuralRevision() == output.structuralRevision &&
-        worldOwner->ContentRevision() != output.contentRevision &&
-        canRefreshTransformsInPlace && !worldOwner->HasForcedBufferUpdate() &&
-        output.geometryRevision == m_objectBufferRevision && output.historySource == &history &&
-        output.renderMetaRevision == renderMetaRevision && output.materialRoutingRevision == materialRoutingRevision) {
+        worldOwner->ContentRevision() != output.contentRevision && canRefreshTransformsInPlace &&
+        !worldOwner->HasForcedBufferUpdate() && output.geometryRevision == m_objectBufferRevision &&
+        output.historySource == &history && output.renderMetaRevision == renderMetaRevision &&
+        output.materialRoutingRevision == materialRoutingRevision) {
         const auto &prevDraws = output.drawOwner->DrawCalls().drawCalls;
         bool onlyParametersChanged = prevDraws.size() == draws.size();
         for (size_t h = 0; onlyParametersChanged && h < output.heads.size(); ++h) {
             const size_t begin = output.heads[h].firstInstance;
-            const size_t end = (h + 1 < output.heads.size()) ? output.heads[h + 1].firstInstance : output.sources.size();
-            const RendererParameterBlock *batchParam =
-                draws[output.sourceDrawIndices[begin]].parameterBlock.get();
+            const size_t end =
+                (h + 1 < output.heads.size()) ? output.heads[h + 1].firstInstance : output.sources.size();
+            const RendererParameterBlock *batchParam = draws[output.sourceDrawIndices[begin]].parameterBlock.get();
             for (size_t i = begin; i < end; ++i) {
                 const size_t srcIdx = output.sourceDrawIndices[i];
                 const DrawCall &prevDraw = prevDraws[srcIdx];
@@ -92,10 +91,10 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sources.size() == output.plan.candidates.size() && output.sources.size() == output.seeds.size() &&
         worldOwner->WorldId() == output.structuralWorldId &&
         worldOwner->StructuralRevision() == output.structuralRevision &&
-        worldOwner->ContentRevision() == output.contentRevision &&
-        canRefreshTransformsInPlace && !worldOwner->HasForcedBufferUpdate() &&
-        output.geometryRevision == m_objectBufferRevision && output.historySource == &history &&
-        output.renderMetaRevision == renderMetaRevision && output.materialRoutingRevision == materialRoutingRevision) {
+        worldOwner->ContentRevision() == output.contentRevision && canRefreshTransformsInPlace &&
+        !worldOwner->HasForcedBufferUpdate() && output.geometryRevision == m_objectBufferRevision &&
+        output.historySource == &history && output.renderMetaRevision == renderMetaRevision &&
+        output.materialRoutingRevision == materialRoutingRevision) {
         if (output.uniformDevicePoseOffsets) {
             bool nonPoseTransformsUnchanged = true;
             if (!transformMatches) {
@@ -155,8 +154,8 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                     expectedPoseVal = headPoseVal;
                     expectedPrevVal = headPrevVal;
                     hasValidHistory = headHasHistory;
-                } else if (headPoseVal != expectedPoseVal ||
-                           (usesMotionHistory && (headHasHistory != hasValidHistory || headPrevVal != expectedPrevVal))) {
+                } else if (headPoseVal != expectedPoseVal || (usesMotionHistory && (headHasHistory != hasValidHistory ||
+                                                                                    headPrevVal != expectedPrevVal))) {
                     stillUniform = false;
                     break;
                 }
@@ -202,10 +201,10 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 }
                 if (stillUniform) {
                     output.sourceDrawsData = draws.data();
-                    output.activePoseOffsets = {
-                        true, hasValidHistory, expectedPoseVal->firstModel,
-                        hasValidHistory ? expectedPrevVal->firstModel : expectedPoseVal->firstModel,
-                        expectedPoseVal->firstBounds};
+                    output.activePoseOffsets = {true, hasValidHistory, expectedPoseVal->firstModel,
+                                                hasValidHistory ? expectedPrevVal->firstModel
+                                                                : expectedPoseVal->firstModel,
+                                                expectedPoseVal->firstBounds};
                     output.hasExplicitPoseBoundsProducers = true;
                     output.activePoseBoundsProducers.clear();
                     if (const auto ticket = expectedPoseVal->BoundsProducerTicket(); ticket.IsValid())
@@ -229,10 +228,9 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 const auto &cachedBounds = output.plan.batchBounds[head.batch];
                 if (bool(currentBounds) != bool(cachedBounds) ||
                     (currentBounds && currentBounds->GetBuffer() != cachedBounds->GetBuffer()) ||
-                    (draw.devicePose.value &&
-                     draw.devicePose.value->models->GetBuffer() !=
-                         (previousPose.value ? previousPose.value->models->GetBuffer()
-                                             : draw.devicePose.value->models->GetBuffer()))) {
+                    (draw.devicePose.value && draw.devicePose.value->models->GetBuffer() !=
+                                                  (previousPose.value ? previousPose.value->models->GetBuffer()
+                                                                      : draw.devicePose.value->models->GetBuffer()))) {
                     poseBuffersMatch = false;
                     break;
                 }
@@ -270,9 +268,9 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                         }
                     }
                 } else {
-                    const bool consecutiveHistory =
-                        usesMotionHistory && history.AcceptedCount() != 0 &&
-                        output.historyRevision != 0 && output.historyRevision + 1 == history.AcceptedRevision();
+                    const bool consecutiveHistory = usesMotionHistory && history.AcceptedCount() != 0 &&
+                                                    output.historyRevision != 0 &&
+                                                    output.historyRevision + 1 == history.AcceptedRevision();
                     for (size_t i = 0; i < output.sources.size(); ++i) {
                         const DrawCall &draw = draws[output.sourceDrawIndices[i]];
                         auto &src = output.sources[i];
@@ -315,19 +313,19 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                                 const auto &m = draw.worldMatrix;
                                 const auto &s = output.seeds[i];
                                 const bool modelSame =
-                                    !boundsChanged &&
-                                    s.model[0].x == m[0][0] && s.model[0].y == m[1][0] && s.model[0].z == m[2][0] &&
-                                    s.model[0].w == m[3][0] && s.model[1].x == m[0][1] && s.model[1].y == m[1][1] &&
-                                    s.model[1].z == m[2][1] && s.model[1].w == m[3][1] && s.model[2].x == m[0][2] &&
-                                    s.model[2].y == m[1][2] && s.model[2].z == m[2][2] && s.model[2].w == m[3][2];
+                                    !boundsChanged && s.model[0].x == m[0][0] && s.model[0].y == m[1][0] &&
+                                    s.model[0].z == m[2][0] && s.model[0].w == m[3][0] && s.model[1].x == m[0][1] &&
+                                    s.model[1].y == m[1][1] && s.model[1].z == m[2][1] && s.model[1].w == m[3][1] &&
+                                    s.model[2].x == m[0][2] && s.model[2].y == m[1][2] && s.model[2].z == m[2][2] &&
+                                    s.model[2].w == m[3][2];
                                 const uint32_t expectedFlags =
                                     (usesMotionHistory ? kGPUInstanceAuxFlagValidHistory : 0u) |
                                     (draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows);
                                 const bool stationaryReusable =
-                                    modelSame && (!usesMotionHistory ||
-                                                  (consecutiveHistory && s.previous == s.model &&
-                                                   s.object.z == expectedFlags && s.object.w == draw.layerMask &&
-                                                   s.pose.w == draw.surfaceId));
+                                    modelSame &&
+                                    (!usesMotionHistory ||
+                                     (consecutiveHistory && s.previous == s.model && s.object.z == expectedFlags &&
+                                      s.object.w == draw.layerMask && s.pose.w == draw.surfaceId));
                                 if (!stationaryReusable) {
                                     const auto *previous =
                                         usesMotionHistory
@@ -364,8 +362,8 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sourceDrawIndices.reserve(draws.size());
         output.resolvedPreviousPoses.reserve(draws.size());
 
-        const bool canUseCachedDrawMetadata = m_drawListMetadata.size() >= draws.size() &&
-                                              m_drawListBufferRevision == m_objectBufferRevision;
+        const bool canUseCachedDrawMetadata =
+            m_drawListMetadata.size() >= draws.size() && m_drawListBufferRevision == m_objectBufferRevision;
 
         struct PendingVisibilityDraw
         {
@@ -494,9 +492,9 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             const auto *prevVal = prevPose ? prevPose->devicePose.value.get() : nullptr;
             if (!poseVal->models || !poseVal->bounds || poseVal->firstModel >= 0x80000000u ||
                 poseVal->firstBounds >= 0x80000000u ||
-                (prevPose && (!prevVal || !prevVal->models ||
-                              prevVal->models->GetBuffer() != poseVal->models->GetBuffer() ||
-                              prevVal->firstModel >= 0x80000000u))) {
+                (prevPose &&
+                 (!prevVal || !prevVal->models || prevVal->models->GetBuffer() != poseVal->models->GetBuffer() ||
+                  prevVal->firstModel >= 0x80000000u))) {
                 canUseUniformPoseOffsets = false;
                 sawDevicePose = true;
                 break;
@@ -509,7 +507,8 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 sharedContinuity = draw.devicePose.continuity;
                 sharedHasHistory = prevPose != nullptr;
             } else if (poseVal != sharedPoseVal ||
-                       (usesMotionHistory && ((prevPose != nullptr) != sharedHasHistory || prevVal != sharedPrevPoseVal)) ||
+                       (usesMotionHistory &&
+                        ((prevPose != nullptr) != sharedHasHistory || prevVal != sharedPrevPoseVal)) ||
                        draw.devicePose.continuity != sharedContinuity) {
                 canUseUniformPoseOffsets = false;
                 break;
@@ -547,10 +546,9 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             output.sharedPoseModelsBuffer = sharedPoseVal->models->GetBuffer();
             output.sharedPoseBoundsBuffer = sharedPoseVal->bounds->GetBuffer();
             output.sharedPoseContinuity = sharedContinuity;
-            output.activePoseOffsets = {
-                true, sharedHasHistory, sharedPoseVal->firstModel,
-                sharedHasHistory ? sharedPrevPoseVal->firstModel : sharedPoseVal->firstModel,
-                sharedPoseVal->firstBounds};
+            output.activePoseOffsets = {true, sharedHasHistory, sharedPoseVal->firstModel,
+                                        sharedHasHistory ? sharedPrevPoseVal->firstModel : sharedPoseVal->firstModel,
+                                        sharedPoseVal->firstBounds};
             output.hasExplicitPoseBoundsProducers = true;
             output.activePoseBoundsProducers.clear();
             if (const auto ticket = sharedPoseVal->BoundsProducerTicket(); ticket.IsValid())
@@ -729,13 +727,13 @@ bool SceneRenderGraph::PrepareMeshVisibility()
         if (!m_backend->meshVisibility)
             m_backend->meshVisibility = std::make_unique<VkSceneMeshVisibility>();
         const bool frustumCulling = SceneRenderBridge::Instance().GetSceneRenderer().IsFrustumCullingEnabled();
-        const bool usesMotionHistory = std::any_of(
-            m_pythonMaterialPasses.begin(), m_pythonMaterialPasses.end(),
-            [](const auto &entry) { return UsesInstanceMotion(entry.second.target); });
+        const bool usesMotionHistory =
+            std::any_of(m_pythonMaterialPasses.begin(), m_pythonMaterialPasses.end(),
+                        [](const auto &entry) { return UsesInstanceMotion(entry.second.target); });
         const auto &draws = m_appliedPlan->world->DrawCalls().drawCalls;
-        const bool ready = m_backend->vkCore->PrepareMeshVisibility(
-            *m_backend->meshVisibility, draws,
-            m_cachedCameraView, m_motionHistory, frustumCulling, m_appliedPlan->world.get(), usesMotionHistory);
+        const bool ready = m_backend->vkCore->PrepareMeshVisibility(*m_backend->meshVisibility, draws,
+                                                                    m_cachedCameraView, m_motionHistory, frustumCulling,
+                                                                    m_appliedPlan->world.get(), usesMotionHistory);
         m_backend->meshVisibility->drawOwner = draws.empty() ? nullptr : m_appliedPlan->world;
         if (!ready)
             return false;
@@ -828,7 +826,8 @@ void SceneRenderGraph::DeclareMeshVisibility()
         meshes.bindings[slot] = meshes.active->GetBuffer(buffer);
         if (!meshes.bindings[slot].IsValid())
             continue;
-        buffers[slot] = graph.ImportBuffer(names[slot], meshes.bindings[slot], meshes.active->GetBufferSize(buffer), true);
+        buffers[slot] =
+            graph.ImportBuffer(names[slot], meshes.bindings[slot], meshes.active->GetBufferSize(buffer), true);
         if (IsHostInput(buffer))
             graph.SetResourceInitialState(buffers[slot], rhi::TextureLayout::Undefined, rhi::Access::HostWrite,
                                           rhi::PipelineStage::Host);
@@ -848,10 +847,13 @@ void SceneRenderGraph::DeclareMeshVisibility()
     visibility::DeclareBuild(
         program, meshes.drawResources, poseResources,
         [&](const char *name) {
-            return graph.AddComputePass(name, [](auto &builder) {
-                builder.SetQueueRole(rhi::QueueRole::Graphics);
-                return vk::PassExecuteCallback{};
-            }).id;
+            return graph
+                .AddComputePass(name,
+                                [](auto &builder) {
+                                    builder.SetQueueRole(rhi::QueueRole::Graphics);
+                                    return vk::PassExecuteCallback{};
+                                })
+                .id;
         },
         [this](const void *) { return m_backend->meshVisibility->active; },
         [](const void *adapter, uint64_t bytes) {

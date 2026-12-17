@@ -9,7 +9,9 @@ namespace infernux
 
 struct RhiRenderGraph::ComputeGraph
 {
-    explicit ComputeGraph(rhi::DeviceId id) : device(id) {}
+    explicit ComputeGraph(rhi::DeviceId id) : device(id)
+    {
+    }
     [[nodiscard]] GraphQueueResourceBinding Resolve(uint32_t id) const
     {
         return {buffers[id], ~uint64_t{0}};

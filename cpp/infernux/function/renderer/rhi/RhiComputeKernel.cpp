@@ -267,12 +267,11 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
         throw std::invalid_argument("Graph compute exceeds the sampled descriptor capacity");
     const auto &deviceCaps = host.device.GetCapabilities();
     const uint32_t storageBufferCount =
-        static_cast<uint32_t>(std::count(m_bufferBindingTypes.begin(), m_bufferBindingTypes.end(),
-                                         BindingType::StorageBuffer)) +
-        static_cast<uint32_t>(std::count_if(m_graphReadBindings.begin(), m_graphReadBindings.end(),
-                                            [](const auto &resource) {
-                                                return resource.binding.type == BindingType::StorageBuffer;
-                                            }));
+        static_cast<uint32_t>(
+            std::count(m_bufferBindingTypes.begin(), m_bufferBindingTypes.end(), BindingType::StorageBuffer)) +
+        static_cast<uint32_t>(
+            std::count_if(m_graphReadBindings.begin(), m_graphReadBindings.end(),
+                          [](const auto &resource) { return resource.binding.type == BindingType::StorageBuffer; }));
     if (deviceCaps.limits.maxStorageBuffersPerStage > 0 &&
         storageBufferCount > deviceCaps.limits.maxStorageBuffersPerStage) {
         throw std::runtime_error("Compute kernel storage buffer bindings (" + std::to_string(storageBufferCount) +
@@ -282,8 +281,8 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
     if (m_pushConstantBytes > 0 && deviceCaps.limits.maxPushConstantBytes > 0 &&
         m_pushConstantBytes > deviceCaps.limits.maxPushConstantBytes) {
         throw std::runtime_error("Compute kernel push-constant bytes (" + std::to_string(m_pushConstantBytes) +
-                                 ") exceed device limit (" +
-                                 std::to_string(deviceCaps.limits.maxPushConstantBytes) + ")");
+                                 ") exceed device limit (" + std::to_string(deviceCaps.limits.maxPushConstantBytes) +
+                                 ")");
     }
     if (creation == PipelineCreation::FirstDispatch) {
         if (!shaderDesc.code || !shaderDesc.byteSize)
@@ -368,7 +367,8 @@ bool ComputeKernel::PreparePipeline(bool wait)
         auto &pending = m_pendingPipeline.emplace();
         pending.shader = m_host.device.CreateShaderModule(shaderDesc);
         if (pending.shader.IsValid())
-            pending.preparation = m_host.device.PrepareComputePipeline(DescribePipeline(pending.shader, source.entryPoint));
+            pending.preparation =
+                m_host.device.PrepareComputePipeline(DescribePipeline(pending.shader, source.entryPoint));
     }
     if (m_pendingPipeline) {
         auto &pending = *m_pendingPipeline;
@@ -1307,10 +1307,9 @@ void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::v
 {
     // Use the layout identity while a deferred pipeline is still compiling.
     const auto layout = work.kernel->LayoutHandle();
-    signature.insert(signature.end(),
-                     {layout.index, layout.generation, work.groupCountX, work.groupCountY,
-                      work.groupCountZ, work.allocations.size(), work.IsIndirect(), work.indirectOffset.value_or(0),
-                      work.bufferSlices.size()});
+    signature.insert(signature.end(), {layout.index, layout.generation, work.groupCountX, work.groupCountY,
+                                       work.groupCountZ, work.allocations.size(), work.IsIndirect(),
+                                       work.indirectOffset.value_or(0), work.bufferSlices.size()});
     const auto &slots = work.kernel->GetBufferBindings();
     signature.insert(signature.end(), slots.begin(), slots.end());
     for (size_t index = 0; index < work.allocations.size(); ++index) {
@@ -1371,11 +1370,12 @@ PreparedComputeBatch::~PreparedComputeBatch()
     Cancel();
 }
 
-std::shared_ptr<PreparedComputeBatch> PreparedComputeBatch::CreatePipelinePreparation(
-    ComputeHost &host, const std::vector<std::shared_ptr<ComputeKernel>> &kernels)
+std::shared_ptr<PreparedComputeBatch>
+PreparedComputeBatch::CreatePipelinePreparation(ComputeHost &host,
+                                                const std::vector<std::shared_ptr<ComputeKernel>> &kernels)
 {
-    auto result = std::shared_ptr<PreparedComputeBatch>(new PreparedComputeBatch(
-        host, {}, {}, {}, {}, {}, ComputeBatchSignature::Omit));
+    auto result = std::shared_ptr<PreparedComputeBatch>(
+        new PreparedComputeBatch(host, {}, {}, {}, {}, {}, ComputeBatchSignature::Omit));
     result->RequirePipelines(kernels);
     return result;
 }
@@ -1623,10 +1623,9 @@ uint64_t PreparedComputeBatch::GetPreparationBytes() const
     uint64_t bytes = 0;
     for (const auto &state : WriterStates()) {
         const auto current = state->GetAllocation();
-        const bool hasReusableSpare =
-            state->m_reuseOverwrites && OverwritesBeforeRead(*state) &&
-            std::any_of(state->m_overwriteSpares.begin(), state->m_overwriteSpares.end(),
-                        [](const auto &spare) { return spare && spare.use_count() == 1; });
+        const bool hasReusableSpare = state->m_reuseOverwrites && OverwritesBeforeRead(*state) &&
+                                      std::any_of(state->m_overwriteSpares.begin(), state->m_overwriteSpares.end(),
+                                                  [](const auto &spare) { return spare && spare.use_count() == 1; });
         if (current->m_readers && !state->m_disjointRingReuse && !hasReusableSpare &&
             std::none_of(m_writeVersions.begin(), m_writeVersions.end(),
                          [&](const auto &version) { return version.target == state; }))
@@ -2236,8 +2235,7 @@ void ComputeKernel::SetBufferBindings(BindGroupDesc &description,
         const ComputeBufferSlice slice = slices.empty() ? ComputeBufferSlice{} : slices[index];
         description.buffers[description.bufferCount++] = {
             m_bufferBindings[index], m_bufferBindingTypes[index], allocations[index]->GetBuffer(),
-            slice.byteSize ? slice.offset : 0,
-            slice.byteSize ? slice.byteSize : allocations[index]->GetByteSize()};
+            slice.byteSize ? slice.offset : 0, slice.byteSize ? slice.byteSize : allocations[index]->GetByteSize()};
     }
 }
 
@@ -2686,9 +2684,9 @@ ComputeWorkRecipe::Instantiate(std::vector<ComputeWorkInput> inputs,
     return Bind(std::move(inputs), {}, externalInputs);
 }
 
-std::shared_ptr<ComputeWorkInstance>
-ComputeWorkRecipe::InstantiateIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
-                                      const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
+std::shared_ptr<ComputeWorkInstance> ComputeWorkRecipe::InstantiateIndexed(
+    const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+    const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
 {
     return BindIndexed(portInputs, {}, externalInputs);
 }
@@ -2804,8 +2802,8 @@ const ComputeKernel::PreparedDispatch &ComputeWorkInstance::GetDispatch(uint32_t
     }
     std::optional<ComputeIndirectArguments> arguments;
     if (dispatch.indirectArguments)
-        arguments = ComputeIndirectArguments{m_buffers[dispatch.indirectArguments->slot],
-                                             dispatch.indirectArguments->offset};
+        arguments =
+            ComputeIndirectArguments{m_buffers[dispatch.indirectArguments->slot], dispatch.indirectArguments->offset};
     std::array groups{dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ};
     if (!dispatch.textureDomain.empty()) {
         if (!m_graphReads)
@@ -2817,8 +2815,7 @@ const ComputeKernel::PreparedDispatch &ComputeWorkInstance::GetDispatch(uint32_t
     }
     return prepared.emplace(dispatch.kernel->PrepareDispatch(
         std::move(resources), std::move(accesses), dispatch.pushConstants, groups[0], groups[1], groups[2], {},
-        std::move(arguments), m_graphReads,
-        WorkBufferSlices(dispatch.bindings)));
+        std::move(arguments), m_graphReads, WorkBufferSlices(dispatch.bindings)));
 }
 
 ComputeWorkInstance::ComputeWorkInstance(std::shared_ptr<const ComputeWorkRecipe> recipe,

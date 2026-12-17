@@ -4,9 +4,9 @@
 #include <platform/filesystem/InxPath.h>
 #include <platform/filesystem/VfsMount.h>
 
-#include <stdexcept>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace infernux
@@ -55,18 +55,17 @@ NeuralWeightRegistry &NeuralWeightRegistry::Instance()
     return *instance;
 }
 
-std::shared_ptr<InxNeuralAsset> NeuralWeightRegistry::LoadOrGetFromVfs(const std::string &assetKey,
-                                                                       const std::string &archiveFilePath,
-                                                                       bool preferMmap)
+std::shared_ptr<InxNeuralAsset>
+NeuralWeightRegistry::LoadOrGetFromVfs(const std::string &assetKey, const std::string &archiveFilePath, bool preferMmap)
 {
     const auto archivePath = std::filesystem::weakly_canonical(ToFsPath(archiveFilePath));
     FileInput input(archivePath);
     const auto revision = input.InspectRevision();
     const auto source = FromFsPath(archivePath) + ":" + std::to_string(revision.data.size) + ":" +
                         std::to_string(revision.data.modified.first) + ":" +
-                        std::to_string(revision.data.modified.second) + ":" +
-                        std::to_string(revision.identity.first) + ":" + std::to_string(revision.identity.second) + ":" +
-                        std::to_string(revision.changed.first) + ":" + std::to_string(revision.changed.second);
+                        std::to_string(revision.data.modified.second) + ":" + std::to_string(revision.identity.first) +
+                        ":" + std::to_string(revision.identity.second) + ":" + std::to_string(revision.changed.first) +
+                        ":" + std::to_string(revision.changed.second);
     {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
         const auto existing = m_assets.find(assetKey);
@@ -76,7 +75,8 @@ std::shared_ptr<InxNeuralAsset> NeuralWeightRegistry::LoadOrGetFromVfs(const std
             return existing->second;
     }
 
-    auto mount = std::make_shared<vfs::InxPackVfsMount>("neural-" + assetKey, "", ToFsPath(archiveFilePath), 0, preferMmap);
+    auto mount =
+        std::make_shared<vfs::InxPackVfsMount>("neural-" + assetKey, "", ToFsPath(archiveFilePath), 0, preferMmap);
     const auto &manifest = mount->GetManifest();
     if (!manifest.textHeader || manifest.textHeader->empty())
         throw std::runtime_error("InxNeuralAsset requires an INM JSON text header: " + archiveFilePath);
@@ -164,8 +164,8 @@ std::shared_ptr<InxNeuralAsset> NeuralWeightRegistry::LoadOrGetFromVfs(const std
     std::unordered_set<std::string> names, entries;
     for (const auto &spec : specs) {
         const auto entry = mount->Stat(spec.entryPath);
-        if (spec.name.empty() || !names.insert(spec.name).second || !entries.insert(spec.entryPath).second ||
-            !entry || entry->rawBytes != spec.byteSize || spec.byteSize > std::numeric_limits<size_t>::max())
+        if (spec.name.empty() || !names.insert(spec.name).second || !entries.insert(spec.entryPath).second || !entry ||
+            entry->rawBytes != spec.byteSize || spec.byteSize > std::numeric_limits<size_t>::max())
             throw std::runtime_error("Invalid INM tensor name, entry or byte size");
         for (const auto dim : spec.shape)
             if (dim < 0)

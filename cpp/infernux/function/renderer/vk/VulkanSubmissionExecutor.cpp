@@ -586,9 +586,9 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
         const size_t groupFirst = reservations.next;
         const VkFence fence = finalBatch && !needsTerminalJoin ? sync.completionFence : VK_NULL_HANDLE;
         const auto *signals = elideInternalSignals ? completionSignals.data() + groupFirst : nullptr;
-        const VkResult result = m_queues->SubmitReserved(tickets[groupFirst], submits.data() + groupFirst,
-                                                         static_cast<uint32_t>(batchIndex + 1 - groupFirst), fence,
-                                                         signals);
+        const VkResult result =
+            m_queues->SubmitReserved(tickets[groupFirst], submits.data() + groupFirst,
+                                     static_cast<uint32_t>(batchIndex + 1 - groupFirst), fence, signals);
         if (result != VK_SUCCESS)
             return failSubmission(result);
         output.submittedBatchCount = reservations.next = batchIndex + 1;

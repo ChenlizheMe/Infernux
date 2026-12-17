@@ -22,11 +22,11 @@ Component *ResolveFromRegistry(const std::weak_ptr<const ComponentRegistry> &wea
 }
 } // namespace
 
-thread_local const PhysicsTargetReference::RetainedOwnerScope *
-    PhysicsTargetReference::RetainedOwnerScope::s_current = nullptr;
+thread_local const PhysicsTargetReference::RetainedOwnerScope *PhysicsTargetReference::RetainedOwnerScope::s_current =
+    nullptr;
 
-PhysicsTargetReference::RetainedOwnerScope::RetainedOwnerScope(
-    const Transform &provisional, const Transform &retained, uint64_t retainedId) noexcept
+PhysicsTargetReference::RetainedOwnerScope::RetainedOwnerScope(const Transform &provisional, const Transform &retained,
+                                                               uint64_t retainedId) noexcept
     : m_previous(s_current), m_provisional(provisional), m_retained(retained), m_retainedId(retainedId)
 {
     s_current = this;

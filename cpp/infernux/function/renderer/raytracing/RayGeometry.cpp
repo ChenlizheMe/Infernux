@@ -669,8 +669,8 @@ bool RayInstancePageBuild::Advance(uint32_t budget)
             s.packed.resize(total);
             std::exception_ptr gatherError;
             std::mutex errorMutex;
-            const uint32_t workers = std::min<uint32_t>(JobSystem::Get().GetWorkerCount(),
-                                                        static_cast<uint32_t>((total + 255) / 256));
+            const uint32_t workers =
+                std::min<uint32_t>(JobSystem::Get().GetWorkerCount(), static_cast<uint32_t>((total + 255) / 256));
             JobSystem::Get().ParallelFor(
                 workers,
                 [&](uint32_t workerIndex) {
@@ -683,7 +683,8 @@ bool RayInstancePageBuild::Advance(uint32_t budget)
                             if (instance.mesh.subBoundsCount > 1u) {
                                 Bounds tight;
                                 for (uint32_t sub = 0; sub < instance.mesh.subBoundsCount; ++sub)
-                                    tight.Include(TransformBounds(instance.mesh.subBounds[sub], instance.objectToWorld));
+                                    tight.Include(
+                                        TransformBounds(instance.mesh.subBounds[sub], instance.objectToWorld));
                                 s.bounds[index] = tight;
                             } else {
                                 s.bounds[index] = TransformBounds(instance.mesh.bounds, instance.objectToWorld);
@@ -825,9 +826,9 @@ RayPageUpload::RayPageUpload(const RayMeshPage &page)
 RayPageUpload::RayPageUpload(const RayInstancePage &page, RayGeometryStatus status, uint32_t visibilitySerial,
                              const std::vector<RayGeometryWord> &visibility)
     : m_headerBytes(sizeof(m_header)),
-      m_sections{MeshSection(page.nodes),             MeshSection(page.instances),
-                 MeshSection(visibility),             MeshSection(page.emissiveRanges),
-                 MeshSection(page.emissiveTriangles), MeshSection(page.emissiveBounds)}
+      m_sections{
+          MeshSection(page.nodes),          MeshSection(page.instances),         MeshSection(visibility),
+          MeshSection(page.emissiveRanges), MeshSection(page.emissiveTriangles), MeshSection(page.emissiveBounds)}
 {
     const auto instances = m_headerBytes + m_sections[0].bytes;
     const auto shadowHistory = instances + m_sections[1].bytes;

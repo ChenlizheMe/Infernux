@@ -18,18 +18,18 @@
 #include "SceneDrawRouting.h"
 #include "SceneRenderGraph.h"
 #include "VkSceneMeshVisibility.h"
-#include <function/resources/ShaderAsset/ShaderAsset.h>
 #include "vk/DescriptorBindTrace.h"
 #include "vk/GpuPassTiming.h"
 #include "vk/RenderStatisticsScope.h"
 #include "vk/RhiVulkanTypes.h"
 #include "vk/VkRenderUtils.h"
 #include "vk/VkTypes.h"
+#include <function/resources/ShaderAsset/ShaderAsset.h>
 
 #include <core/threading/FrameWorkOwner.h>
 #include <function/renderer/Frustum.h>
-#include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/renderer/shader/ShaderViewBindings.h>
+#include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -101,9 +101,9 @@ void InxVkCoreModular::ApplyPresentationResult(const QueuedPresentation &present
     if (auditPresent)
         SDL_Log("INFERNUX_PRESENT_RESULT accepted_ns=%llu apply_ns=%lld",
                 static_cast<unsigned long long>(presentation.acceptedNs),
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now() - start)
-                                           .count()));
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+                        .count()));
 }
 
 rhi::PresentationTimingReceipt InxVkCoreModular::DrawFrame(rhi::PresentationWindowOutput output,
@@ -314,8 +314,8 @@ try {
             device, rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame, m_presentationView.id,
             rhi::PipelineStage::ColorOutput, presentationDependencies,
             [this, imageIndex, finishTimings, captureWindow, gpuTiming](VkCommandBuffer commandBuffer) {
-                const auto composition = gpuTiming ? BeginGpuProfileRegion(commandBuffer, "Frame/Present")
-                                                   : rhi::TimestampRegionHandle{};
+                const auto composition =
+                    gpuTiming ? BeginGpuProfileRegion(commandBuffer, "Frame/Present") : rhi::TimestampRegionHandle{};
                 RecordGuiPresentation(commandBuffer, imageIndex);
                 if (gpuTiming)
                     EndGpuProfileRegion(commandBuffer, composition);
@@ -424,8 +424,8 @@ try {
         m_backend.Queues().ReserveWorkCompletions(m_frameSubmission.WorkPublicationCount());
         executeResult = m_submissionExecutor.Execute(
             frameSlot, submissionPlan,
-            [this, &submissionPlan, &residentReadScopes, gpuTiming, &timingStarted](
-                uint32_t batchIndex, VkCommandBuffer commandBuffer) {
+            [this, &submissionPlan, &residentReadScopes, gpuTiming, &timingStarted](uint32_t batchIndex,
+                                                                                    VkCommandBuffer commandBuffer) {
                 if (batchIndex >= submissionPlan.batches.size())
                     return false;
                 const auto &batch = submissionPlan.batches[batchIndex];
@@ -477,7 +477,8 @@ try {
         throw;
     }
     m_frameSubmissionTelemetry.residentComputeWriteSerial =
-        (std::max)(m_frameSubmissionTelemetry.residentComputeWriteSerial, executeResult.residentProducers.computeSerial);
+        (std::max)(m_frameSubmissionTelemetry.residentComputeWriteSerial,
+                   executeResult.residentProducers.computeSerial);
     m_frameSubmissionTelemetry.residentComputeWaitPending |= executeResult.residentProducers.computeWaitPending;
     if (presentationWork && captureWindow && m_presentationReadback) {
         const auto accepted = submissionPlan.batches.begin() + executeResult.submittedBatchCount;
@@ -560,7 +561,8 @@ try {
     const auto presentDeadline = std::exchange(m_nextPresentDeadline, {});
     PresentationTiming timing;
     if (presenting) {
-        const bool paceDisplay = schedule == rhi::PresentationSchedule::DisplayPaced && !m_firstVisiblePresentationPending;
+        const bool paceDisplay =
+            schedule == rhi::PresentationSchedule::DisplayPaced && !m_firstVisiblePresentationPending;
         static const bool auditPresent = SDL_getenv("INFERNUX_PRESENT_AUDIT") != nullptr;
         rhi::SubmissionTicket renderFinished;
         if (auditPresent) {
@@ -570,8 +572,8 @@ try {
             if (graphics != tickets.rend())
                 renderFinished = *graphics;
         }
-        const auto present = [this, imageIndex, paceDisplay, renderFinished, epoch = externalSync.completionEpoch]
-                             (uint64_t deadlineWaitNs) {
+        const auto present = [this, imageIndex, paceDisplay, renderFinished,
+                              epoch = externalSync.completionEpoch](uint64_t deadlineWaitNs) {
             QueuedPresentation receipt;
             auto &queues = m_backend.Queues();
             auto &swapchain = m_backend.Presentation();
@@ -581,9 +583,8 @@ try {
             receipt.result = swapchain.Present(queues, imageIndex, paceDisplay, audit ? &call : nullptr);
             const auto end = std::chrono::steady_clock::now();
             if (receipt.result == vk::SwapchainResult::Success)
-                receipt.acceptedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         end.time_since_epoch())
-                                         .count();
+                receipt.acceptedNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
             if (audit) {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
                 SDL_Log("INFERNUX_PRESENT_CALL epoch=%llu accepted_ns=%llu mode=%d graphics_lane=%u compute_lane=%u "
@@ -598,12 +599,14 @@ try {
                         static_cast<unsigned long long>(call.completedGraphicsBefore),
                         static_cast<unsigned long long>(call.completedGraphicsAfter),
                         static_cast<unsigned long long>(deadlineWaitNs),
-                        static_cast<unsigned long long>(call.queueLockNs), static_cast<unsigned long long>(call.driverNs),
-                        static_cast<long long>(elapsed), static_cast<int>(receipt.result));
+                        static_cast<unsigned long long>(call.queueLockNs),
+                        static_cast<unsigned long long>(call.driverNs), static_cast<long long>(elapsed),
+                        static_cast<int>(receipt.result));
             }
             return receipt;
         };
-        if (presentDeadline == std::chrono::steady_clock::time_point{} && schedule != rhi::PresentationSchedule::Inline &&
+        if (presentDeadline == std::chrono::steady_clock::time_point{} &&
+            schedule != rhi::PresentationSchedule::Inline &&
             presentation.GetActivePresentMode() != VK_PRESENT_MODE_IMMEDIATE_KHR &&
             m_backend.Queues().HasIndependentPresentationQueue()) {
             // Keep one submitted image in flight. The next Host can service
@@ -615,8 +618,8 @@ try {
                     if (paceDisplay && m_queuedPresentation.result == vk::SwapchainResult::Success) {
                         // Leave a FIFO display slot before queuing another image. Some drivers
                         // block work queue submissions while a full display queue is presented.
-                        const auto start = auditPresent ? std::chrono::steady_clock::now()
-                                                        : std::chrono::steady_clock::time_point{};
+                        const auto start =
+                            auditPresent ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         const auto slot = m_backend.Presentation().WaitForDisplaySlot(50'000'000);
                         if (auditPresent)
                             SDL_Log("INFERNUX_PRESENT_DISPLAY_WAIT accepted_ns=%llu wait_ns=%lld result=%d",
@@ -647,9 +650,9 @@ try {
 #endif
                     }
                     if (auditPresent)
-                        deadlineWaitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now() - now)
-                                             .count();
+                        deadlineWaitNs =
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - now)
+                                .count();
                 }
             }
             const auto receipt = present(deadlineWaitNs);
@@ -707,9 +710,9 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
     // instance upload cache without tearing down and rehashing the 8k+ per-object metadata table.
     if (drawCalls && bufferIdentity != 0 && m_drawListBufferIdentity == bufferIdentity && metadataMatches &&
         !m_drawListMetadata.empty()) {
-        const bool keepShadowScratch = m_shadowScratchValid &&
-                                       (m_shadowDrawCallsPtr ? m_shadowScratchBufferIdentity != 0
-                                                             : m_shadowScratchBufferIdentity == bufferIdentity);
+        const bool keepShadowScratch =
+            m_shadowScratchValid && (m_shadowDrawCallsPtr ? m_shadowScratchBufferIdentity != 0
+                                                          : m_shadowScratchBufferIdentity == bufferIdentity);
         InvalidateDrawBufferCaches();
         m_shadowScratchValid = keepShadowScratch;
         m_drawCallsPtr = drawCalls;
@@ -797,8 +800,7 @@ void InxVkCoreModular::SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls
         !m_shadowListMetadata.empty()) {
         m_shadowDrawCallsPtr = drawCalls;
         m_shadowListMetadataSource = drawCalls;
-        m_shadowScratchValid = m_shadowScratchValid &&
-                               m_shadowScratchBufferIdentity == bufferIdentity;
+        m_shadowScratchValid = m_shadowScratchValid && m_shadowScratchBufferIdentity == bufferIdentity;
         return;
     }
 
@@ -875,17 +877,16 @@ void InxVkCoreModular::ReleaseActiveDrawLists() noexcept
 // ============================================================================
 
 ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRenderData &forward,
-                                                                        ShaderCompileTarget target,
-                                                                        bool visibleInstances,
-                                                                        bool alphaClipEnabled)
+                                                                  ShaderCompileTarget target, bool visibleInstances,
+                                                                  bool alphaClipEnabled)
 {
     ShaderProgramPublication program = forward.shaderProgram;
     if (visibleInstances || target != ShaderCompileTarget::Forward || !alphaClipEnabled) {
         // A geometry publication can change the visible population without
         // changing the committed shader. Skip entry lookup and the owning
         // program-key copies on subsequent preparations of the same pass.
-        const auto slot = (static_cast<uint32_t>(target) << 2) | (visibleInstances ? 2u : 0u) |
-                          (alphaClipEnabled ? 1u : 0u);
+        const auto slot =
+            (static_cast<uint32_t>(target) << 2) | (visibleInstances ? 2u : 0u) | (alphaClipEnabled ? 1u : 0u);
         for (const auto &[key, cached] : forward.meshPassPrograms) {
             if (key == slot)
                 return cached;
@@ -896,21 +897,18 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRender
         const ShaderStagePair &stages = forward.programKey.stages;
         const auto &artifact = forward.shaderArtifact;
         if (!artifact || artifact->key != forward.programKey || !artifact->FindVariant(target)) {
-            if (target == ShaderCompileTarget::Normal ||
-                target == ShaderCompileTarget::BaseColor) {
+            if (target == ShaderCompileTarget::Normal || target == ShaderCompileTarget::BaseColor) {
                 static std::unordered_set<std::string> reportedMissingGeometryVariants;
-                const std::string diagnosticKey =
-                    stages.ToString() + "|" + ShaderCompileTargetName(target);
+                const std::string diagnosticKey = stages.ToString() + "|" + ShaderCompileTargetName(target);
                 if (reportedMissingGeometryVariants.insert(diagnosticKey).second) {
-                    INXLOG_ERROR(ShaderCompileTargetName(target),
-                                 " buffer draw skipped: material shader program '", stages.ToString(),
-                                 "' has no compiled ", ShaderCompileTargetName(target), " variant");
+                    INXLOG_ERROR(ShaderCompileTargetName(target), " buffer draw skipped: material shader program '",
+                                 stages.ToString(), "' has no compiled ", ShaderCompileTargetName(target), " variant");
                 }
             }
             return {};
         }
-        program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram,
-                                                          visibleInstances, alphaClipEnabled);
+        program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram, visibleInstances,
+                                                          alphaClipEnabled);
         if (!program)
             return {};
         forward.meshPassPrograms.emplace_back(slot, program);
@@ -1042,9 +1040,9 @@ void InxVkCoreModular::DrawSceneFiltered(
         fallbackBufferLeases.reserve(activeDrawCalls.size());
     const bool hasCachedSkyboxIndices =
         skyboxPass && m_skyboxDrawListSource == m_drawCallsPtr && !m_skyboxDrawCallIndices.empty();
-    const bool hasExcludedVisibilityIndices =
-        meshVisibility && !skyboxPass && activeDrawCalls.data() == meshVisibility->sourceDrawsData &&
-        activeDrawCalls.size() == meshVisibility->sourceDrawsSize;
+    const bool hasExcludedVisibilityIndices = meshVisibility && !skyboxPass &&
+                                              activeDrawCalls.data() == meshVisibility->sourceDrawsData &&
+                                              activeDrawCalls.size() == meshVisibility->sourceDrawsSize;
     const bool allCoveredByMeshVisibility =
         meshVisibility && !skyboxPass && meshVisibility->excludedDrawIndices.empty() &&
         (hasExcludedVisibilityIndices ||
@@ -1056,9 +1054,10 @@ void InxVkCoreModular::DrawSceneFiltered(
                                                                  : activeDrawCalls.size();
     size_t filterCandidateCount = 0;
     for (size_t candidateIndex = 0; !reusedStaticFilter && candidateIndex < candidateCount; ++candidateIndex) {
-        const size_t drawCallIndex = hasCachedSkyboxIndices         ? m_skyboxDrawCallIndices[candidateIndex]
-                                     : hasExcludedVisibilityIndices ? meshVisibility->excludedDrawIndices[candidateIndex]
-                                                                    : candidateIndex;
+        const size_t drawCallIndex = hasCachedSkyboxIndices ? m_skyboxDrawCallIndices[candidateIndex]
+                                     : hasExcludedVisibilityIndices
+                                         ? meshVisibility->excludedDrawIndices[candidateIndex]
+                                         : candidateIndex;
         ++filterCandidateCount;
         const DrawCall &dc = activeDrawCalls[drawCallIndex];
         if (meshVisibility && meshVisibility->ContainsInstance(activeDrawCalls, drawCallIndex, dc.identity))
@@ -1204,7 +1203,8 @@ void InxVkCoreModular::DrawSceneFiltered(
                         continue;
                 } else {
                     const auto *committed = ResolveMeshMaterial(*entry.materialOwner);
-                    if (!SceneDrawMatchesMaterial(materialFilter, committed ? committed->shaderArtifact.get() : nullptr))
+                    if (!SceneDrawMatchesMaterial(materialFilter,
+                                                  committed ? committed->shaderArtifact.get() : nullptr))
                         continue;
                 }
             }
@@ -1617,9 +1617,9 @@ void InxVkCoreModular::DrawSceneFiltered(
                                                        draw.skinContinuity, draw.devicePose);
                     } else {
                         const uint64_t genBefore = motionHistory->RehashGeneration();
-                        slot = motionHistory->RecordReturningSlot(draw.identity, draw.worldMatrix,
-                                                                  draw.skinBoneMatrices, draw.skinContinuity,
-                                                                  draw.devicePose);
+                        slot =
+                            motionHistory->RecordReturningSlot(draw.identity, draw.worldMatrix, draw.skinBoneMatrices,
+                                                               draw.skinContinuity, draw.devicePose);
                         if (motionHistory->RehashGeneration() != genBefore) {
                             meshVisibility->historyTableSlots.assign(meshVisibility->sources.size(), SIZE_MAX);
                             meshVisibility->historyRehashGeneration = motionHistory->RehashGeneration();

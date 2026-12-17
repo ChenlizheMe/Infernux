@@ -126,8 +126,7 @@ bool PackParticleMeshGeometry(const MeshGeometry &geometry, const InxSkinnedMesh
     uniqueEdges.erase(std::unique(uniqueEdges.begin(), uniqueEdges.end()), uniqueEdges.end());
     double cumulativeLength = 0.0;
     for (const auto &[first, second] : uniqueEdges) {
-        const double length =
-            static_cast<double>(glm::length(sourceVertices[second].pos - sourceVertices[first].pos));
+        const double length = static_cast<double>(glm::length(sourceVertices[second].pos - sourceVertices[first].pos));
         if (!std::isfinite(length) || length <= 1.0e-12)
             continue;
         cumulativeLength += length;
@@ -166,12 +165,13 @@ std::shared_ptr<GpuParticleMeshBuffers> UploadParticleMeshBuffers(rhi::Device &d
         return {};
 
     auto result = std::make_shared<GpuParticleMeshBuffers>();
-    result->vertices =
-        CreateUploadedStorageBuffer(device, packed.vertices.data(), packed.vertices.size() * sizeof(PackedParticleMeshVertex));
+    result->vertices = CreateUploadedStorageBuffer(device, packed.vertices.data(),
+                                                   packed.vertices.size() * sizeof(PackedParticleMeshVertex));
     result->indices =
         CreateUploadedStorageBuffer(device, packed.indices.data(), packed.indices.size() * sizeof(uint32_t));
-    result->samplingTriangles = CreateUploadedStorageBuffer(
-        device, packed.samplingPrimitives.data(), packed.samplingPrimitives.size() * sizeof(PackedParticleMeshPrimitive));
+    result->samplingTriangles =
+        CreateUploadedStorageBuffer(device, packed.samplingPrimitives.data(),
+                                    packed.samplingPrimitives.size() * sizeof(PackedParticleMeshPrimitive));
     if (!packed.skinInfluences.empty()) {
         result->skinInfluences = CreateUploadedStorageBuffer(
             device, packed.skinInfluences.data(), packed.skinInfluences.size() * sizeof(PackedParticleSkinInfluence));

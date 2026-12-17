@@ -4,9 +4,9 @@
 #include "PhysicsECSStore.h"
 #include "PhysicsMass.h"
 #include "PhysicsTargetReference.h"
-#include <function/resources/PhysicMaterial/PhysicMaterial.h>
 #include <array>
 #include <cstddef>
+#include <function/resources/PhysicMaterial/PhysicMaterial.h>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -131,7 +131,7 @@ struct PhysicsActorAuthoring
 
     /// A pending child cook leaves the entire previous actor revision in use.
     [[nodiscard]] static std::optional<PhysicsActorAuthoring> Capture(const PhysicsActorData &actor,
-                                                                   const PhysicsActorAuthoring *previous = nullptr);
+                                                                      const PhysicsActorAuthoring *previous = nullptr);
 };
 
 /// Owner-thread authoring: capture all active collider geometry as one shape.
@@ -149,6 +149,7 @@ struct PreparedObjectGraphPhysics
 /// Prepare shapes for a detached graph in its prospective hierarchy before
 /// publishing it. A replacement needs complete geometry before retiring the
 /// old graph. New instances can still have a mesh cook pending after preflight.
-[[nodiscard]] PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(
-    const RuntimeWorld &world, const std::vector<GameObject *> &roots, const std::vector<GameObject *> &replaced);
+[[nodiscard]] PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &world,
+                                                                      const std::vector<GameObject *> &roots,
+                                                                      const std::vector<GameObject *> &replaced);
 } // namespace infernux

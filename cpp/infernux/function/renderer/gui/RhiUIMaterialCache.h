@@ -50,8 +50,8 @@ class RhiUIMaterialCache final
     };
 
     using Group = std::shared_ptr<const BindingGroup>;
-    using TextureResolver = std::function<std::shared_ptr<const rhi::TextureResource>(
-        const std::string &, const MaterialTextureSampler *)>;
+    using TextureResolver =
+        std::function<std::shared_ptr<const rhi::TextureResource>(const std::string &, const MaterialTextureSampler *)>;
 
     RhiUIMaterialCache();
     ~RhiUIMaterialCache();

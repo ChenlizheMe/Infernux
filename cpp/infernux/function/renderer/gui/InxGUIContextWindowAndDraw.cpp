@@ -1,7 +1,7 @@
-#include "InxGUIContext.h"
 #include "EditorMenuItem.h"
 #include "EditorWindowBounds.h"
 #include "ImageFillDraw.h"
+#include "InxGUIContext.h"
 #include "InxGUISemantics.h"
 #include "InxTextGeometry.h"
 #include "InxTextLayout.h"
@@ -23,7 +23,6 @@
 
 namespace infernux
 {
-
 
 namespace
 {
@@ -329,7 +328,6 @@ void InxGUIContext::EndTabItem()
     ImGui::EndTabItem();
 }
 
-
 /* images */
 void InxGUIContext::Image(void *textureId, float width, float height, float uv0_x, float uv0_y, float uv1_x,
                           float uv1_y)
@@ -608,7 +606,6 @@ bool InxGUIContext::IsItemHovered()
 {
     return ImGui::IsItemHovered();
 }
-
 
 bool InxGUIContext::IsItemFocused()
 {
@@ -1396,8 +1393,8 @@ std::pair<float, float> InxGUIContext::CalcTextSizeWrappedA(const std::string &t
                                                             float letterSpacing,
                                                             const std::vector<std::string> &fallbackFontPaths)
 {
-    const auto &layout =
-        textlayout::LayoutTextCached({text, fontPath, fontSize, wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
+    const auto &layout = textlayout::LayoutTextCached(
+        {text, fontPath, fontSize, wrapWidth, lineHeight, letterSpacing, fallbackFontPaths});
     return {layout.totalWidth, layout.totalHeight};
 }
 
@@ -1416,6 +1413,5 @@ void InxGUIContext::PopDrawListClipRect()
 }
 
 //  Batch property renderer
-
 
 } // namespace infernux

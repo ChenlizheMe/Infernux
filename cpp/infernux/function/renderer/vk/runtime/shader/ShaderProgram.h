@@ -1,8 +1,8 @@
 #pragma once
 
-#include <function/renderer/shader/ShaderProgramCode.h>
 #include "ShaderReflection.h"
 #include <core/types/ShaderProgramArtifact.h>
+#include <function/renderer/shader/ShaderProgramCode.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -391,9 +391,10 @@ class ShaderProgramCache
     ShaderProgramPublication GetOrCreateProgram(const ShaderProgramVariantKey &variantKey,
                                                 const std::vector<char> &vertSpirv, const std::vector<char> &fragSpirv,
                                                 const ShaderProgramMetadata &metadata);
-    [[nodiscard]] std::shared_ptr<ShaderProgram>
-    CreateDetachedProgram(const ShaderProgramVariantKey &variantKey, const std::vector<char> &vertSpirv,
-                          const std::vector<char> &fragSpirv, const ShaderProgramMetadata &metadata) const;
+    [[nodiscard]] std::shared_ptr<ShaderProgram> CreateDetachedProgram(const ShaderProgramVariantKey &variantKey,
+                                                                       const std::vector<char> &vertSpirv,
+                                                                       const std::vector<char> &fragSpirv,
+                                                                       const ShaderProgramMetadata &metadata) const;
     ShaderProgramPublication AdoptPreparedProgram(const ShaderProgramVariantKey &variantKey,
                                                   std::shared_ptr<ShaderProgram> prepared);
 

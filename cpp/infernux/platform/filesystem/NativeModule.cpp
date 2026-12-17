@@ -458,7 +458,7 @@ struct NativeModule::Impl
                 // Encoded code and declared static/table storage are observable;
                 // browser VM compilation overhead is not part of this extent.
                 const uint64_t bytes = file->Bytes() + wasmMemory + wasmMemoryPadding +
-                    (wasmTable + (uint64_t{1} << value) - 1) * sizeof(uintptr_t);
+                                       (wasmTable + (uint64_t{1} << value) - 1) * sizeof(uintptr_t);
                 if (bytes > std::numeric_limits<size_t>::max())
                     throw std::runtime_error("native CPU program Wasm image exceeds the address space");
                 imageBytes = static_cast<size_t>(bytes);
@@ -582,9 +582,18 @@ struct NativeModule::Impl
     std::atomic<Phase> phase{Phase::MachHeader};
     uint64_t segmentOffset = 0;
 #elif defined(__EMSCRIPTEN__)
-    enum class WasmField {
-        Section, SectionSize, NameSize, Name, Subsection, SubsectionSize,
-        MemorySize, MemoryAlignment, TableSize, TableAlignment
+    enum class WasmField
+    {
+        Section,
+        SectionSize,
+        NameSize,
+        Name,
+        Subsection,
+        SubsectionSize,
+        MemorySize,
+        MemoryAlignment,
+        TableSize,
+        TableAlignment
     };
     std::array<uint8_t, 8> scratch{};
     std::atomic<void *> module{nullptr};

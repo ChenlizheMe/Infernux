@@ -2,8 +2,8 @@
 #include <SDL3/SDL_main.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
-#include <function/editor/EditorThemeRegistry.h>
 #include <function/editor/EditorThemeDrawing.h>
+#include <function/editor/EditorThemeRegistry.h>
 #include <imgui.h>
 #include <platform/window/EditorDisplayScale.h>
 
@@ -39,17 +39,14 @@ int main(int argc, char **argv)
     const char *title = (argc >= 6 && argv[5][0] != '\0')
                             ? argv[5]
                             : (chinese ? "INFERNUX · 正在准备场景" : "INFERNUX · Preparing scene");
-    const char *initialMessage = (argc >= 7 && argv[6][0] != '\0')
-                                     ? argv[6]
-                                     : (chinese ? "正在准备运行模式…" : "Preparing Play mode…");
-    const char *resumeHint =
-        (argc >= 8 && argv[7][0] != '\0')
-            ? argv[7]
-            : (chinese ? "正在准备场景，编辑器稍后即可继续操作。"
-                       : "The editor will resume when scene preparation finishes.");
-    const char *footerStatus = (argc >= 9 && argv[8][0] != '\0')
-                                   ? argv[8]
-                                   : (chinese ? "正在准备场景资源…" : "Preparing scene resources…");
+    const char *initialMessage =
+        (argc >= 7 && argv[6][0] != '\0') ? argv[6] : (chinese ? "正在准备运行模式…" : "Preparing Play mode…");
+    const char *resumeHint = (argc >= 8 && argv[7][0] != '\0')
+                                 ? argv[7]
+                                 : (chinese ? "正在准备场景，编辑器稍后即可继续操作。"
+                                            : "The editor will resume when scene preparation finishes.");
+    const char *footerStatus =
+        (argc >= 9 && argv[8][0] != '\0') ? argv[8] : (chinese ? "正在准备场景资源…" : "Preparing scene resources…");
     SDL_Window *window = SDL_CreateWindow(title, 560, 205,
                                           SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY |
                                               SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);

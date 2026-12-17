@@ -496,8 +496,7 @@ bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTic
         throw std::invalid_argument("GPU buffer upload ticket belongs to another resource manager");
     if (!data || !bytes || bytes > ticket->m_size - ticket->m_submittedBytes)
         throw std::invalid_argument("GPU buffer upload block exceeds its remaining destination");
-    const auto gpuNanoseconds =
-        (std::max)(ticket->m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
+    const auto gpuNanoseconds = (std::max)(ticket->m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
     if (ticket->IsPending() || !CanPrepareGpuWork(owner, gpuNanoseconds, bytes, indivisible))
         return false;
     auto staging = m_rhiDevice->AcquireStagingBuffer(bytes, owner != nullptr);

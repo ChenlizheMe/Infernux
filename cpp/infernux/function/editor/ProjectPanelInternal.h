@@ -179,7 +179,6 @@ static constexpr int kKeyLeftShift = ImGuiKey_LeftShift;
 static constexpr int kKeyRightShift = ImGuiKey_RightShift;
 static constexpr int kKeyEnter = ImGuiKey_Enter;
 
-
 namespace infernux
 {
 namespace

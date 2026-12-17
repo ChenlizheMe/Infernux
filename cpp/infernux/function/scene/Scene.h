@@ -418,8 +418,7 @@ class Scene : public NativeLifetimeOwner
     bool DeserializeDocument(const nlohmann::json &document,
                              std::unordered_map<uint64_t, uint64_t> *objectIdRemap = nullptr,
                              std::unordered_map<uint64_t, uint64_t> *componentIdRemap = nullptr,
-                             bool newInstanceIds = false,
-                             const SceneAuthoringIdentity *predecodedIdentity = nullptr,
+                             bool newInstanceIds = false, const SceneAuthoringIdentity *predecodedIdentity = nullptr,
                              bool prevalidatedSchema = false);
 
     /// Commit a validated candidate while retaining the current native world.
@@ -500,15 +499,16 @@ class Scene : public NativeLifetimeOwner
                                                   const std::vector<GameObject *> &parents,
                                                   InstantiationScope &publication,
                                                   const std::vector<ClonePlacement> &placements = {});
-    [[nodiscard]] PreparedObjectGraphPhysics PrepareObjectGraphPhysics(
-        const std::vector<GameObject *> &roots, const std::vector<GameObject *> &parents,
-        const std::vector<GameObject *> &replaced = {}, const std::vector<ClonePlacement> &placements = {});
+    [[nodiscard]] PreparedObjectGraphPhysics
+    PrepareObjectGraphPhysics(const std::vector<GameObject *> &roots, const std::vector<GameObject *> &parents,
+                              const std::vector<GameObject *> &replaced = {},
+                              const std::vector<ClonePlacement> &placements = {});
     void AwakePreparedObject(GameObject *object, PreparedObjectGraphPhysics *prepared);
     GameObject *BindPreparedHierarchy(GameObject *object, PreparedObjectGraphPhysics *prepared);
     bool TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<GameObject> &proposed,
                                        const std::vector<GameObject *> &oldObjects,
-                                       const std::unordered_set<Component *> &oldComponents,
-                                       uint64_t rootTransformId, PreparedObjectGraphPhysics &prepared,
+                                       const std::unordered_set<Component *> &oldComponents, uint64_t rootTransformId,
+                                       PreparedObjectGraphPhysics &prepared,
                                        const std::function<void()> &assignComponentIds,
                                        const std::function<void(bool)> &commit);
 
@@ -541,8 +541,7 @@ class Scene : public NativeLifetimeOwner
                                                             ComponentPrototypeCache *prototypeCache = nullptr);
     std::unique_ptr<GameObject> BuildInstantiatedDocument(const nlohmann::json &document, InstantiationIds &ids,
                                                           std::unordered_map<uint64_t, uint64_t> &componentIdRemap);
-    void RemapInstantiatedReferences(GameObject &root,
-                                      const std::unordered_map<uint64_t, uint64_t> &componentIdRemap);
+    void RemapInstantiatedReferences(GameObject &root, const std::unordered_map<uint64_t, uint64_t> &componentIdRemap);
 
     /// @brief Recursively register all objects in a subtree with Scene's lookup map.
     void RegisterObjectSubtree(GameObject *root);

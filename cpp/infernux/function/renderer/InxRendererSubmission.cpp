@@ -7,9 +7,9 @@
 #include "SceneRenderTarget.h"
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
+#include "host/RendererBackendHost.h"
 #include "particle/ParticleGpuCollisionScene.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeKernel.h"
 
 #include <algorithm>
@@ -100,9 +100,9 @@ void InxRenderer::ConfigureFrameSubmission()
             m_vkCore->SetDrawBufferBindings(&graph->GetComputeBufferBindings());
             m_vkCore->SetDrawCalls(graph->HasCachedDrawCalls() ? &graph->GetCachedDrawCalls() : nullptr, false,
                                    graph->GetObjectBindingIdentity());
-            m_vkCore->SetShadowDrawCalls(
-                graph->HasCachedShadowDrawCalls() ? &graph->GetCachedShadowDrawCalls() : nullptr, false,
-                graph->GetCachedShadowMeshIdentity());
+            m_vkCore->SetShadowDrawCalls(graph->HasCachedShadowDrawCalls() ? &graph->GetCachedShadowDrawCalls()
+                                                                           : nullptr,
+                                         false, graph->GetCachedShadowMeshIdentity());
         };
 
         const auto appendView = [&](SceneRenderGraph *graph, bool sceneView, const glm::mat4 &view,
@@ -265,4 +265,3 @@ void InxRenderer::ConfigureFrameSubmission()
 }
 
 } // namespace infernux
-

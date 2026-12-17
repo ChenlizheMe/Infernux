@@ -15,9 +15,23 @@ namespace infernux::particle
 
 enum class ParticleViewBuffer : uint32_t
 {
-    Instances, Visibility, SourceIndirect, SourceIndices, Bounds, SimulationControl,
-    VisibleIndices, DrawIndirect, SortDispatch, Key0, Key1, Index0, Index1, Histogram,
-    BlockOffsets, GlobalOffsets, Count
+    Instances,
+    Visibility,
+    SourceIndirect,
+    SourceIndices,
+    Bounds,
+    SimulationControl,
+    VisibleIndices,
+    DrawIndirect,
+    SortDispatch,
+    Key0,
+    Key1,
+    Index0,
+    Index1,
+    Histogram,
+    BlockOffsets,
+    GlobalOffsets,
+    Count
 };
 
 constexpr uint32_t ParticleViewBit(ParticleViewBuffer buffer) noexcept
@@ -38,7 +52,17 @@ struct ParticleViewBufferBinding
 
 struct ParticleViewStage
 {
-    enum class Operation { Reset, Cull, Finalize, Small, Generate, Histogram, Scan, Scatter };
+    enum class Operation
+    {
+        Reset,
+        Cull,
+        Finalize,
+        Small,
+        Generate,
+        Histogram,
+        Scan,
+        Scatter
+    };
     Operation operation;
     std::string name;
     uint32_t reads;
@@ -56,9 +80,8 @@ struct ParticleViewStage
         }
     }
 
-    void Record(rhi::ComputePassContext &commands, const ParticleGpuCuller &culler,
-                const ParticleGpuSorter *sorter, ParticleSortMode sortMode,
-                const std::array<float, ParticleGpuCuller::PlaneCount * 4> &planes,
+    void Record(rhi::ComputePassContext &commands, const ParticleGpuCuller &culler, const ParticleGpuSorter *sorter,
+                ParticleSortMode sortMode, const std::array<float, ParticleGpuCuller::PlaneCount * 4> &planes,
                 const std::array<float, 16> &view, bool enabled, rhi::BufferHandle sceneHiZ = {}) const;
 };
 
@@ -76,9 +99,9 @@ struct ParticleViewGraphEmitter
     [[nodiscard]] ParticleViewBuffer IndirectArguments(bool prepared) const noexcept;
 };
 
-[[nodiscard]] ParticleViewGraphEmitter MakeParticleViewGraphEmitter(
-    const GpuParticleDrawEntry &entry, std::shared_ptr<const ParticleGpuCuller> culler,
-    std::shared_ptr<const ParticleGpuSorter> sorter);
+[[nodiscard]] ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry &entry,
+                                                                    std::shared_ptr<const ParticleGpuCuller> culler,
+                                                                    std::shared_ptr<const ParticleGpuSorter> sorter);
 
 using ParticleViewGraphEmitters = std::vector<ParticleViewGraphEmitter>;
 
@@ -120,26 +143,32 @@ auto DeclareParticleViewGraph(RhiRenderGraphProgram &program, std::shared_ptr<co
             if (!input.IsValid())
                 throw std::invalid_argument("Missing buffer for particle view pass: " + stage.name);
             if (indirect)
-                DeclareGraphBufferRead(node, DescribeGraphBufferAccess(input, Access::IndirectRead, Stage::DrawIndirect));
+                DeclareGraphBufferRead(node,
+                                       DescribeGraphBufferAccess(input, Access::IndirectRead, Stage::DrawIndirect));
             if (reads)
-                DeclareGraphBufferRead(node, DescribeGraphBufferAccess(input, Access::ShaderRead, Stage::ComputeShader));
+                DeclareGraphBufferRead(node,
+                                       DescribeGraphBufferAccess(input, Access::ShaderRead, Stage::ComputeShader));
             if (writes) {
                 const bool local = emitter->buffers[index].graphLocal;
                 if (!reads && !indirect && local)
                     node.reads.emplace_back(input, Usage::Read | Usage::VersionDependency);
                 output = resources.Advance(input);
-                node.writes.push_back(DescribeGraphBufferAccess(output, Access::ShaderWrite, Stage::ComputeShader, true));
+                node.writes.push_back(
+                    DescribeGraphBufferAccess(output, Access::ShaderWrite, Stage::ComputeShader, true));
                 node.externalWrite |= !local;
             }
         });
         if (stage.operation == ParticleViewStage::Operation::Cull && sceneHiZ.IsValid()) {
             const auto latestHiZ = resources.Latest(sceneHiZ);
             if (latestHiZ.IsValid())
-                DeclareGraphBufferRead(node, DescribeGraphBufferAccess(latestHiZ, Access::ShaderRead, Stage::ComputeShader));
+                DeclareGraphBufferRead(node,
+                                       DescribeGraphBufferAccess(latestHiZ, Access::ShaderRead, Stage::ComputeShader));
         }
         auto &work = program.DeclarePassWork(pass);
         if (stage.operation != ParticleViewStage::Operation::Reset)
-            work.executionGate = [layerMask, layers](const void *adapter) { return (layerMask(adapter) & layers) != 0; };
+            work.executionGate = [layerMask, layers](const void *adapter) {
+                return (layerMask(adapter) & layers) != 0;
+            };
         work.commands = GraphPassWork::AdapterComputeCommands(
             [emitter, stageIndex, frame, layers](rhi::ComputePassContext &commands, const void *adapter) {
                 const auto &current = emitter->stages[stageIndex];

@@ -294,15 +294,16 @@ class PhysicsWorld
                                                             PhysicsParticipant::Controls controls, uint32_t count,
                                                             const std::vector<Rigidbody *> &rigidbodies,
                                                             const PhysicsParticipant::ExchangeStates &exchangeStates);
-    std::shared_ptr<PhysicsParticipant> RegisterCpuParticipant(
-        const Component &component, PhysicsParticipant::CpuRecipes recipes, PhysicsParticipant::CpuControls controls,
-        uint32_t count, const std::vector<Rigidbody *> &rigidbodies,
-        const PhysicsParticipant::ExchangeStates &exchangeStates);
+    std::shared_ptr<PhysicsParticipant>
+    RegisterCpuParticipant(const Component &component, PhysicsParticipant::CpuRecipes recipes,
+                           PhysicsParticipant::CpuControls controls, uint32_t count,
+                           const std::vector<Rigidbody *> &rigidbodies,
+                           const PhysicsParticipant::ExchangeStates &exchangeStates);
     /// Queue a packed 6-float-per-body (linear.xyz, angular.xyz) GPU impulse buffer directly for the next fixed step
     /// on InxPhyGpu domains, falling back to host readback only when the active domain runs CPU Jolt.
     void ApplyDeviceImpulses(const std::vector<Rigidbody *> &rigidbodies,
-                             const std::shared_ptr<rhi::ComputeBuffer> &packedImpulses,
-                             size_t byteOffset = 0, const uint32_t *expectedBodyIds = nullptr,
+                             const std::shared_ptr<rhi::ComputeBuffer> &packedImpulses, size_t byteOffset = 0,
+                             const uint32_t *expectedBodyIds = nullptr,
                              const uint64_t *expectedShapeRevisions = nullptr);
     /// Existing Host service / Tick source only; never waits for GPU completion.
     bool ServiceParticipantPreparation();
@@ -794,8 +795,8 @@ class PhysicsWorld
     friend class Joint;
     friend class PhysicsECSStore;
     friend PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &,
-                                                                     const std::vector<GameObject *> &,
-                                                                     const std::vector<GameObject *> &);
+                                                                   const std::vector<GameObject *> &,
+                                                                   const std::vector<GameObject *> &);
     friend class Rigidbody;
     friend class ArticulationBody;
     friend class Transform;

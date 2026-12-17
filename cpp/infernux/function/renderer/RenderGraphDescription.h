@@ -525,7 +525,7 @@ struct GraphSunShadowElision
 };
 /// Find the private Sun mask chain when no consumer observes its textures as data.
 std::optional<GraphSunShadowElision> ResolveNeutralSunShadowElision(const RenderGraphDescription &graph,
-                                                                  const std::vector<std::string> &sunMasks);
+                                                                    const std::vector<std::string> &sunMasks);
 [[nodiscard]] bool UsesImplicitCameraColor(const GraphPassDesc &pass) noexcept;
 [[nodiscard]] bool WritesCameraColor(const RenderGraphDescription &graph, const GraphPassDesc &pass);
 [[nodiscard]] bool GraphPassUsesForwardPlus(const GraphPassDesc &pass);

@@ -193,8 +193,8 @@ struct WorldRevision
     uint64_t lighting;
     bool operator==(const WorldRevision &other) const noexcept
     {
-        return meshes == other.meshes && pose == other.pose && content == other.content && transform == other.transform &&
-               lighting == other.lighting;
+        return meshes == other.meshes && pose == other.pose && content == other.content &&
+               transform == other.transform && lighting == other.lighting;
     }
 
     bool operator!=(const WorldRevision &other) const noexcept
@@ -224,7 +224,9 @@ WorldRevision GetRevision(const RenderWorldFrame &world)
 {
     return {{world.WorldId(), world.SimulationEpoch(), world.StructuralRevision(), world.MeshMaterialRevision(),
              world.PoseBindingRevision()},
-            world.PoseRevision(), world.ContentRevision(), world.RayTransformRevision(),
+            world.PoseRevision(),
+            world.ContentRevision(),
+            world.RayTransformRevision(),
             world.Lighting() ? world.Lighting()->generation : 0u};
 }
 
@@ -367,10 +369,9 @@ struct RayWorldMeshPage
 
 bool SupportsRayDraw(const DrawCall &draw, DeformationSource deformation) noexcept
 {
-    return draw.surfaceId &&
-           (deformation == DeformationSource::None ||
-            (draw.material && draw.material->GetVertShaderName() == kStandardVertexShaderId &&
-             !(draw.skinBoneMatrices && draw.meshVertexBuffer)));
+    return draw.surfaceId && (deformation == DeformationSource::None ||
+                              (draw.material && draw.material->GetVertShaderName() == kStandardVertexShaderId &&
+                               !(draw.skinBoneMatrices && draw.meshVertexBuffer)));
 }
 
 bool CanPlanRayDraw(const DrawCall &draw) noexcept
@@ -401,17 +402,17 @@ bool SameResidentRayDraws(const RenderWorldFrame &world, const RayWorldMeshPage 
         if (next == page.draws.size() || !SupportsRayDraw(draw, SourceOf(draw)))
             return false;
         const auto &old = page.draws[next++];
-        if (old.surfaceId != draw.surfaceId || old.source != GetMeshSlice(draw) ||
-            old.owner != draw.meshDataOwner || old.assetGuid != draw.meshAssetGuid ||
-            old.version != draw.meshRuntimeVersion ||
+        if (old.surfaceId != draw.surfaceId || old.source != GetMeshSlice(draw) || old.owner != draw.meshDataOwner ||
+            old.assetGuid != draw.meshAssetGuid || old.version != draw.meshRuntimeVersion ||
             old.deformation != SourceOf(draw))
             return false;
     }
     return next == page.draws.size();
 }
 
-std::shared_ptr<const RayWorldMeshPage> RebindResidentRayDraws(
-    const RenderWorldFrame &world, const std::shared_ptr<const RayWorldMeshPage> &page, FrameWorkOwner &owner)
+std::shared_ptr<const RayWorldMeshPage> RebindResidentRayDraws(const RenderWorldFrame &world,
+                                                               const std::shared_ptr<const RayWorldMeshPage> &page,
+                                                               FrameWorkOwner &owner)
 {
     const auto &draws = world.DrawCalls().drawCalls;
     const auto &geometry = page->geometryOwner ? page->geometryOwner : page;
@@ -422,7 +423,8 @@ std::shared_ptr<const RayWorldMeshPage> RebindResidentRayDraws(
     std::map<Key, const DrawMeshPlacement *> sources;
     for (const auto &entry : geometry->draws)
         sources.try_emplace(Key{entry.source, reinterpret_cast<uintptr_t>(entry.owner.get()), entry.version,
-                                entry.assetGuid, entry.deformation}, &entry);
+                                entry.assetGuid, entry.deformation},
+                            &entry);
 
     auto rebound = std::make_shared<RayWorldMeshPage>();
     rebound->draws.reserve(draws.size());
@@ -456,11 +458,11 @@ std::shared_ptr<const RayWorldMeshPage> RebindResidentRayDraws(
     uint64_t rebraidSlots = 0;
     for (const auto &entry : rebound->draws)
         rebraidSlots += entry.deformation == DeformationSource::None ? MaxRebraidInstances(entry.triangleCount) : 1u;
-    rebound->storage = owner.TryReserveCpuStorage(
-        rebound->draws.capacity() * sizeof(DrawMeshPlacement) +
-        std::max<uint64_t>(rebound->draws.capacity(), rebraidSlots) *
-            (sizeof(RayShadowInstance) + 2 * sizeof(spatial::BvhLink) + sizeof(uint32_t)) +
-        rebound->refit.meshes.capacity() * sizeof(RayRefitMesh) + refitBytes);
+    rebound->storage =
+        owner.TryReserveCpuStorage(rebound->draws.capacity() * sizeof(DrawMeshPlacement) +
+                                   std::max<uint64_t>(rebound->draws.capacity(), rebraidSlots) *
+                                       (sizeof(RayShadowInstance) + 2 * sizeof(spatial::BvhLink) + sizeof(uint32_t)) +
+                                   rebound->refit.meshes.capacity() * sizeof(RayRefitMesh) + refitBytes);
     if (!rebound->storage)
         return {};
     rebound->geometryOwner = geometry;
@@ -481,10 +483,9 @@ bool SameRayInstances(const RenderWorldFrame &a, const RenderWorldFrame &b)
     return std::equal(left.begin(), left.end(), right.begin(), [](const auto &x, const auto &y) {
         if (x.meshVertexBuffer || y.meshVertexBuffer || x.devicePose.value != y.devicePose.value ||
             x.devicePose.element != y.devicePose.element || x.devicePose.continuity != y.devicePose.continuity ||
-            x.surfaceId != y.surfaceId || GetMeshSlice(x) != GetMeshSlice(y) ||
-            x.meshDataOwner != y.meshDataOwner || x.meshAssetGuid != y.meshAssetGuid ||
-            x.meshRuntimeVersion != y.meshRuntimeVersion || x.worldMatrix != y.worldMatrix ||
-            x.layerMask != y.layerMask || x.skinBoneMatrices != y.skinBoneMatrices ||
+            x.surfaceId != y.surfaceId || GetMeshSlice(x) != GetMeshSlice(y) || x.meshDataOwner != y.meshDataOwner ||
+            x.meshAssetGuid != y.meshAssetGuid || x.meshRuntimeVersion != y.meshRuntimeVersion ||
+            x.worldMatrix != y.worldMatrix || x.layerMask != y.layerMask || x.skinBoneMatrices != y.skinBoneMatrices ||
             x.material != y.material) {
             return false;
         }
@@ -537,9 +538,9 @@ std::string RayGeometryProgress(const std::shared_ptr<const RayWorldGeometryPubl
     if (!publication || publication->status != RayGeometryStatus::Pending)
         return {};
     const auto &revision = publication->revision;
-    return std::string(publication->preparation) + " (world " + std::to_string(revision.meshes[0]) +
-           ", structure " + std::to_string(revision.meshes[2]) + ", content " + std::to_string(revision.meshes[3]) +
-           ", pose " + std::to_string(revision.meshes[4]) + ", transform " + std::to_string(revision.transform) + ")";
+    return std::string(publication->preparation) + " (world " + std::to_string(revision.meshes[0]) + ", structure " +
+           std::to_string(revision.meshes[2]) + ", content " + std::to_string(revision.meshes[3]) + ", pose " +
+           std::to_string(revision.meshes[4]) + ", transform " + std::to_string(revision.transform) + ")";
 }
 
 class RayWorldGeometryBuild final
@@ -724,16 +725,16 @@ void RayWorldGeometryBuild::PrepareSharedInstances()
         if (!draw.indexCount)
             continue;
         const auto index = drawEmission.size();
-        const auto *cached = index < sharedMeshes->draws.size() && sharedMeshes->draws[index].surfaceId == draw.surfaceId
-                                 ? &sharedMeshes->draws[index]
-                                 : nullptr;
+        const auto *cached =
+            index < sharedMeshes->draws.size() && sharedMeshes->draws[index].surfaceId == draw.surfaceId
+                ? &sharedMeshes->draws[index]
+                : nullptr;
         const uint64_t triangles = cached ? cached->triangleCount : (draw.indexCount / 3u);
         const uint64_t maxSub = (!draw.devicePose.HasValue() && SourceOf(draw) == DeformationSource::None)
                                     ? MaxRebraidInstances(triangles)
                                     : 1u;
-        workspace = AddStorage(
-            workspace, maxSub * (640u + sizeof(RayShadowInstance)) + sizeof(RayEmissiveSource) +
-                           CaptureEmission(draw, cached));
+        workspace = AddStorage(workspace, maxSub * (640u + sizeof(RayShadowInstance)) + sizeof(RayEmissiveSource) +
+                                              CaptureEmission(draw, cached));
     }
 }
 
@@ -767,8 +768,7 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
                 const auto &old = meshBasis->draws[index];
                 reusesSources = old.surfaceId == draw.surfaceId && old.source == GetMeshSlice(draw) &&
                                 old.owner == draw.meshDataOwner && old.assetGuid == draw.meshAssetGuid &&
-                                old.version == draw.meshRuntimeVersion &&
-                                old.deformation == deformationSource;
+                                old.version == draw.meshRuntimeVersion && old.deformation == deformationSource;
             }
         }
 
@@ -813,35 +813,35 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
         const Slice slice{&draw, sliceIndex};
         instances.push_back(slice);
         const uint64_t triangles = draw.indexCount / 3u;
-        const uint64_t maxSub =
-            (!draw.devicePose.HasValue() && deformationSource == DeformationSource::None) ? MaxRebraidInstances(triangles) : 1u;
+        const uint64_t maxSub = (!draw.devicePose.HasValue() && deformationSource == DeformationSource::None)
+                                    ? MaxRebraidInstances(triangles)
+                                    : 1u;
         workspace = AddStorage(workspace, maxSub * (768u + sizeof(RayShadowInstance)) + sizeof(RayEmissiveSource) +
                                               CaptureEmission(draw));
         const auto *artifactSource = artifact ? &recovery[artifact - 1].artifact : nullptr;
-        const uint64_t sourceVertices = artifactSource
-                                            ? (draw.meshGeometryView == MeshGeometryView::NodeLocal
-                                                   ? artifactSource->nodeLocalVertexCount
-                                                   : artifactSource->mergedVertexCount)
-                                            : (hasStreams ? draw.meshVertices->size() : draw.indexCount);
+        const uint64_t sourceVertices = artifactSource ? (draw.meshGeometryView == MeshGeometryView::NodeLocal
+                                                              ? artifactSource->nodeLocalVertexCount
+                                                              : artifactSource->mergedVertexCount)
+                                                       : (hasStreams ? draw.meshVertices->size() : draw.indexCount);
         const uint64_t vertices = std::min<uint64_t>(sourceVertices, draw.indexCount);
         if (deformationSource != DeformationSource::None)
             workspace = AddStorage(workspace, (vertices + 6 * triangles) * sizeof(uint32_t) + 4096);
         if (inserted) {
             if (cachedStatic) {
                 meshStorage = AddStorage(meshStorage, cachedStatic->bytes);
-                wideStorage = AddStorage(wideStorage,
-                                         cachedStatic->widePart.wideNodes.size() * sizeof(RayWideNode) +
-                                             cachedStatic->widePart.wideTriangles.size() * sizeof(RayWideTriangle));
+                wideStorage =
+                    AddStorage(wideStorage, cachedStatic->widePart.wideNodes.size() * sizeof(RayWideNode) +
+                                                cachedStatic->widePart.wideTriangles.size() * sizeof(RayWideTriangle));
                 meshes.emplace_back();
                 cachedSlices.emplace_back(sliceIndex, std::move(cachedStatic));
             } else {
                 uncachedTriangles += triangles;
                 const uint64_t nodes = 2 * triangles;
-                const auto compact = vertices * (sizeof(RayPosition) + sizeof(RayVertexAttributes)) +
-                                     triangles * sizeof(RayTriangle);
+                const auto compact =
+                    vertices * (sizeof(RayPosition) + sizeof(RayVertexAttributes)) + triangles * sizeof(RayTriangle);
                 // Completed meshes and the packed page coexist. Live worker scratch is reserved separately.
-                uint64_t retained = 2 * compact + nodes * sizeof(spatial::BvhNode) +
-                                    triangles * sizeof(float) + sizeof(RayMeshPlacement) + 256;
+                uint64_t retained = 2 * compact + nodes * sizeof(spatial::BvhNode) + triangles * sizeof(float) +
+                                    sizeof(RayMeshPlacement) + 256;
                 if (deformationSource != DeformationSource::None) {
                     retained += nodes * (sizeof(spatial::BvhNode) + 4 * sizeof(uint32_t)) +
                                 vertices * 3 * sizeof(uint32_t) + 4096;
@@ -849,8 +849,8 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
                     retained += triangles * (sizeof(RayWideNode) + sizeof(RayWideTriangle)) + sizeof(spatial::BvhNode) +
                                 (triangles >= 1024u ? 72u * sizeof(RayMeshPlacement) : 0u);
                     // Separately encoded records coexist with the final contiguous page.
-                    wideStorage = AddStorage(wideStorage,
-                                             nodes * sizeof(RayWideNode) + 2 * triangles * sizeof(RayWideTriangle));
+                    wideStorage =
+                        AddStorage(wideStorage, nodes * sizeof(RayWideNode) + 2 * triangles * sizeof(RayWideTriangle));
                 }
                 meshStorage = AddStorage(meshStorage, retained);
                 constexpr uint64_t remapPageSize = 256;
@@ -858,7 +858,8 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
                 const auto remap = sourcePages * sizeof(void *) +
                                    std::min<uint64_t>(draw.indexCount, sourcePages) * remapPageSize * sizeof(uint32_t);
                 const uint64_t scratch = 64 * 1024u + remap + nodes * sizeof(spatial::BvhNode) +
-                    triangles * (sizeof(spatial::Bounds) + sizeof(RayTriangle) + sizeof(glm::vec3) + 2 * sizeof(uint32_t));
+                                         triangles * (sizeof(spatial::Bounds) + sizeof(RayTriangle) +
+                                                      sizeof(glm::vec3) + 2 * sizeof(uint32_t));
                 meshes.emplace_back();
                 auto &work = hasStreams ? resident : recovery[artifact - 1].slices;
                 work.push_back({&draw, sliceIndex, scratch});
@@ -882,8 +883,7 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
             batchScratch.clear();
             std::transform(batch.begin(), batch.end(), std::back_inserter(batchScratch),
                            [](const Slice &slice) { return slice.scratchBytes; });
-            std::partial_sort(batchScratch.begin(), batchScratch.begin() + count, batchScratch.end(),
-                              std::greater<>{});
+            std::partial_sort(batchScratch.begin(), batchScratch.begin() + count, batchScratch.end(), std::greater<>{});
             uint64_t sum = 0;
             for (size_t i = 1; i <= workers; ++i) {
                 if (i <= count)
@@ -897,7 +897,7 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
         const auto available = storageLimit - std::min(storageLimit, reservedStorage);
         meshWorkers = workers;
         while (meshWorkers > 1 && (parallelScratch[meshWorkers] == parallelScratch[meshWorkers - 1] ||
-                                  AddStorage(workspace, parallelScratch[meshWorkers]) > available))
+                                   AddStorage(workspace, parallelScratch[meshWorkers]) > available))
             --meshWorkers;
         workspace = AddStorage(workspace, parallelScratch[meshWorkers]);
         if ((meshWorkers > 1 || !cachedSlices.empty()) && AddStorage(workspace, wideStorage) <= available) {
@@ -981,39 +981,41 @@ std::unique_ptr<RayMeshBuild> RayWorldGeometryBuild::StartMesh(const DrawCall &d
         vertices = &geometry->vertices;
         indices = &geometry->indices;
     }
-    return std::make_unique<RayMeshBuild>(*vertices, *indices, draw.indexStart, draw.indexCount,
-                                          draw.vertexStart, nullptr, nullptr,
-                                          SourceOf(draw) != DeformationSource::None);
+    return std::make_unique<RayMeshBuild>(*vertices, *indices, draw.indexStart, draw.indexCount, draw.vertexStart,
+                                          nullptr, nullptr, SourceOf(draw) != DeformationSource::None);
 }
 
 void RayWorldGeometryBuild::BuildSlicesParallel(const std::vector<Slice> &work)
 {
     std::atomic_size_t next{0};
     const auto jobs = static_cast<uint32_t>(std::min<size_t>(work.size(), std::max(1u, meshWorkers)));
-    JobSystem::Get().ParallelFor(jobs, [&](uint32_t) {
-        for (;;) {
-            const auto i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= work.size())
-                break;
-            const auto &slice = work[i];
-            auto build = StartMesh(*slice.draw);
-            while (!build->Advance(FullBuild)) {
+    JobSystem::Get().ParallelFor(
+        jobs,
+        [&](uint32_t) {
+            for (;;) {
+                const auto i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= work.size())
+                    break;
+                const auto &slice = work[i];
+                auto build = StartMesh(*slice.draw);
+                while (!build->Advance(FullBuild)) {
+                }
+                auto mesh = build->Take();
+                if (!wideParts.empty() && !mesh.gpuRefit && !mesh.nodes.empty()) {
+                    RayWideBvhBuild wide(mesh, 0, wideParts[slice.mesh]);
+                    auto budget = FullBuild;
+                    while (!wide.Advance(budget))
+                        budget = FullBuild;
+                }
+                if (!mesh.gpuRefit) {
+                    if (const auto key = StaticSliceKeyOf(*slice.draw, SourceOf(*slice.draw)))
+                        StaticRaySliceCache::Instance().Store(*key, mesh,
+                                                              !wideParts.empty() ? &wideParts[slice.mesh] : nullptr);
+                }
+                meshes[slice.mesh] = std::move(mesh);
             }
-            auto mesh = build->Take();
-            if (!wideParts.empty() && !mesh.gpuRefit && !mesh.nodes.empty()) {
-                RayWideBvhBuild wide(mesh, 0, wideParts[slice.mesh]);
-                auto budget = FullBuild;
-                while (!wide.Advance(budget))
-                    budget = FullBuild;
-            }
-            if (!mesh.gpuRefit) {
-                if (const auto key = StaticSliceKeyOf(*slice.draw, SourceOf(*slice.draw)))
-                    StaticRaySliceCache::Instance().Store(*key, mesh,
-                                                         !wideParts.empty() ? &wideParts[slice.mesh] : nullptr);
-            }
-            meshes[slice.mesh] = std::move(mesh);
-        }
-    }, JobDomain::Render, JobPriority::Normal);
+        },
+        JobDomain::Render, JobPriority::Normal);
 }
 
 bool RayWorldGeometryBuild::BuildSlices(const std::vector<Slice> &work, uint32_t window)
@@ -1042,7 +1044,8 @@ bool RayWorldGeometryBuild::BuildSlices(const std::vector<Slice> &work, uint32_t
         }
         if (!mesh.gpuRefit) {
             if (const auto key = StaticSliceKeyOf(*slice.draw, SourceOf(*slice.draw)))
-                StaticRaySliceCache::Instance().Store(*key, mesh, !wideParts.empty() ? &wideParts[slice.mesh] : nullptr);
+                StaticRaySliceCache::Instance().Store(*key, mesh,
+                                                      !wideParts.empty() ? &wideParts[slice.mesh] : nullptr);
         }
         meshes[slice.mesh] = std::move(mesh);
         ++nextSlice;
@@ -1151,8 +1154,10 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                 } else {
                     const auto mesh = instances[nextPlacement].mesh;
                     placement = meshPage.placements[mesh];
-                    level1Sub = mesh < meshPage.level1SubPlacements.size() ? meshPage.level1SubPlacements[mesh] : nullptr;
-                    level2Sub = mesh < meshPage.level2SubPlacements.size() ? meshPage.level2SubPlacements[mesh] : nullptr;
+                    level1Sub =
+                        mesh < meshPage.level1SubPlacements.size() ? meshPage.level1SubPlacements[mesh] : nullptr;
+                    level2Sub =
+                        mesh < meshPage.level2SubPlacements.size() ? meshPage.level2SubPlacements[mesh] : nullptr;
                     triangles = triangleRanges[mesh];
                     const InxMaterial *matPtr = draw.material && !draw.parameterBlock ? draw.material.get() : nullptr;
                     meshCandidate->draws.push_back({draw.surfaceId, placement, GetMeshSlice(draw), draw.meshDataOwner,
@@ -1184,8 +1189,12 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                     if (selectedSub) {
                         for (const auto &sub : *selectedSub) {
                             rays.push_back({sub, draw.worldMatrix, draw.surfaceId, draw.layerMask});
-                            shadowInstances.push_back(
-                                {draw.surfaceId, draw.layerMask, lighting.w != 0u, lighting.z != 0u, draw.worldMatrix, {}});
+                            shadowInstances.push_back({draw.surfaceId,
+                                                       draw.layerMask,
+                                                       lighting.w != 0u,
+                                                       lighting.z != 0u,
+                                                       draw.worldMatrix,
+                                                       {}});
                         }
                     } else {
                         rays.push_back({placement, draw.worldMatrix, draw.surfaceId, draw.layerMask});
@@ -1193,7 +1202,8 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                             {draw.surfaceId, draw.layerMask, lighting.w != 0u, lighting.z != 0u, draw.worldMatrix, {}});
                     }
                     if (isEmissive) {
-                        const auto *program = draw.material ? draw.material->GetSelectedShaderArtifact().get() : nullptr;
+                        const auto *program =
+                            draw.material ? draw.material->GetSelectedShaderArtifact().get() : nullptr;
                         const bool customEmissive = program && program->hasRaySurface && program->raySurfaceMayEmit;
                         const bool dynamicEmissive =
                             draw.devicePose.HasValue() || SourceOf(draw) != DeformationSource::None;
@@ -1470,8 +1480,7 @@ std::shared_ptr<const RayWorldMeshPage> RayWorldGeometryBuild::PublishedMeshes()
         for (const auto &mesh : meshCandidate->refit.meshes)
             refitBytes += mesh.levels.capacity() * sizeof(RayRefitRange);
         storage->ReduceTo(meshCandidate->draws.capacity() * sizeof(DrawMeshPlacement) + topologyBytes +
-                          meshCandidate->referenceAreas.capacity() * sizeof(float) + shadowBytes +
-                          refitBytes);
+                          meshCandidate->referenceAreas.capacity() * sizeof(float) + shadowBytes + refitBytes);
         meshCandidate->storage = std::move(storage);
         sharedMeshes = std::move(meshCandidate);
     }
@@ -1528,8 +1537,8 @@ RayWorldGeometryBinding RayWorldGeometry::Acquire(const std::shared_ptr<const Re
     }
     const auto matchesVerified = [&](const RayWorldGeometryPublication &pub) {
         if (pub.revision.meshes == revision.meshes && pub.revision.pose == revision.pose &&
-            pub.revision.transform == revision.transform &&
-            pub.revision.lighting == revision.lighting && pub.verifiedContent == revision.content) {
+            pub.revision.transform == revision.transform && pub.revision.lighting == revision.lighting &&
+            pub.verifiedContent == revision.content) {
             return true;
         }
         if (revision.SharesDrawSlots(pub.revision) && revision.lighting == pub.revision.lighting &&
@@ -1602,9 +1611,9 @@ RayWorldGeometryBinding RayWorldGeometry::Acquire(const std::shared_ptr<const Re
     if (publication->buffer) {
         // Histories compare the immutable slot layout's ownership. A rebound
         // layout can share the same physical BLAS buffer and still invalidate history.
-        auto meshBuffer = std::shared_ptr<const rhi::BufferResource>(
-            publication->meshes, publication->meshes->buffer.get());
-        return {publication->buffer, std::move(meshBuffer), false,
+        auto meshBuffer =
+            std::shared_ptr<const rhi::BufferResource>(publication->meshes, publication->meshes->buffer.get());
+        return {publication->buffer,           std::move(meshBuffer),           false,
                 publication->visibilitySerial, publication->visibilityLighting, publication->producer};
     }
     if (publication->status == RayGeometryStatus::Pending)
@@ -1774,7 +1783,8 @@ bool RayWorldGeometry::TryPublishInlineInstances(const std::shared_ptr<RayWorldG
         const auto transferRemaining =
             residentInstanceRefresh ? RequiredUploadWindow : m_owner.ResourceRemaining(FrameWorkResource::Transfer);
         const auto bytes = build->UploadBytes(transferRemaining, RequiredUploadWindow);
-        if (bytes == 0 || (!residentInstanceRefresh && !m_owner.CanAdmitResource(FrameWorkResource::Transfer, bytes, true)))
+        if (bytes == 0 ||
+            (!residentInstanceRefresh && !m_owner.CanAdmitResource(FrameWorkResource::Transfer, bytes, true)))
             break;
         try {
             const auto outcome = build->Upload(m_device, m_queue, bytes);
@@ -1825,17 +1835,20 @@ bool RayWorldGeometry::TryPublishInlineInstances(const std::shared_ptr<RayWorldG
 
 void RayWorldGeometry::Observe()
 {
-    m_deformations.erase(std::remove_if(m_deformations.begin(), m_deformations.end(), [&](const auto &work) {
-        if (!work.job->IsComplete())
-            return false;
-        const auto elapsed = work.job->Elapsed();
-        m_owner.ObserveResource(FrameWorkResource::Gpu, elapsed, work.opportunity, work.gpuGrant);
-        m_owner.ObserveResource(FrameWorkResource::Transfer, work.job->TransferBytes(),
-                                work.opportunity, work.transferGrant);
-        if (elapsed)
-            m_deformationNanoseconds = elapsed;
-        return true;
-    }), m_deformations.end());
+    m_deformations.erase(
+        std::remove_if(m_deformations.begin(), m_deformations.end(),
+                       [&](const auto &work) {
+                           if (!work.job->IsComplete())
+                               return false;
+                           const auto elapsed = work.job->Elapsed();
+                           m_owner.ObserveResource(FrameWorkResource::Gpu, elapsed, work.opportunity, work.gpuGrant);
+                           m_owner.ObserveResource(FrameWorkResource::Transfer, work.job->TransferBytes(),
+                                                   work.opportunity, work.transferGrant);
+                           if (elapsed)
+                               m_deformationNanoseconds = elapsed;
+                           return true;
+                       }),
+        m_deformations.end());
     if (!m_job.IsValid() || !m_job.IsComplete())
         return;
     m_job = {};
@@ -1857,8 +1870,8 @@ RayDeformationProgram &RayWorldGeometry::PrepareDeformationProgram()
     return *m_deformationProgram;
 }
 
-std::string RayWorldGeometry::DescribePreparation(
-    const std::shared_ptr<const RayWorldGeometryPublication> &publication) const
+std::string
+RayWorldGeometry::DescribePreparation(const std::shared_ptr<const RayWorldGeometryPublication> &publication) const
 {
     if (!publication || publication->status != RayGeometryStatus::Pending || !m_active ||
         m_active->publication.lock() != publication)
@@ -1881,8 +1894,7 @@ std::string RayWorldGeometry::DescribePreparation(
            ", queue pending=" + std::to_string(m_queue.GetPendingSubmissionCount()) +
            ", GPU allowance=" + std::to_string(m_owner.ResourceRemaining(FrameWorkResource::Gpu)) +
            ", transfer allowance=" + std::to_string(m_owner.ResourceRemaining(FrameWorkResource::Transfer)) +
-           ", transfer bytes=" + std::to_string(bytes) +
-           ", GPU service=" + (*gpuService ? gpuService : "available");
+           ", transfer bytes=" + std::to_string(bytes) + ", GPU service=" + (*gpuService ? gpuService : "available");
 }
 
 bool RayWorldGeometry::SubmitDeformation(RayWorldGeometryBuild &build, RayWorldGeometryPublication &publication)
@@ -1930,9 +1942,10 @@ FrameWorkFacts RayWorldGeometry::Describe()
         if (!facts.workerBusy) {
             const auto resource = m_active->Resource();
             const auto prediction = m_active->PredictWork(m_owner, resource);
-            facts.host.ready = m_active->publication.expired() || m_active->failure ||
-                               ((resource != FrameWorkResource::Transfer || prediction != 0) &&
-                                m_owner.CanAdmitResource(resource, prediction, resource == FrameWorkResource::Transfer));
+            facts.host.ready =
+                m_active->publication.expired() || m_active->failure ||
+                ((resource != FrameWorkResource::Transfer || prediction != 0) &&
+                 m_owner.CanAdmitResource(resource, prediction, resource == FrameWorkResource::Transfer));
             facts.ioReady = facts.host.ready && resource == FrameWorkResource::Io;
         }
     } else if (FindPending()) {
@@ -1967,9 +1980,19 @@ bool RayWorldGeometry::Advance(bool gpu)
         }
         if (m_active->failure)
             std::rethrow_exception(m_active->failure);
-        constexpr std::array stages{"Plan", "Open", "Decode", "Build recovered meshes", "Build resident meshes",
-                                    "Pack meshes", "Reference areas", "Collect instances", "Build instances",
-                                    "Update shadows", "Build emissive table", "Upload", "Deform"};
+        constexpr std::array stages{"Plan",
+                                    "Open",
+                                    "Decode",
+                                    "Build recovered meshes",
+                                    "Build resident meshes",
+                                    "Pack meshes",
+                                    "Reference areas",
+                                    "Collect instances",
+                                    "Build instances",
+                                    "Update shadows",
+                                    "Build emissive table",
+                                    "Upload",
+                                    "Deform"};
         publication->preparation = stages[static_cast<size_t>(m_active->step)];
         const auto resource = m_active->Resource();
         const auto prediction = m_active->PredictWork(m_owner, resource);
@@ -2027,9 +2050,9 @@ bool RayWorldGeometry::Advance(bool gpu)
         if (m_active->step == RayWorldGeometryBuild::Step::Plan) {
             // Planning runs inside the frame owner's measured host scope. Keep
             // the worker allowance available to start the accepted build here.
-            const bool supported = m_active->Plan(jobs.IsInline() ? InlineWorkWindow : FullBuild,
-                                                  std::max(1u, jobs.GetWorkerCount()), m_owner.CpuStorageLimit(),
-                                                  m_owner.CpuStorageBytes());
+            const bool supported =
+                m_active->Plan(jobs.IsInline() ? InlineWorkWindow : FullBuild, std::max(1u, jobs.GetWorkerCount()),
+                               m_owner.CpuStorageLimit(), m_owner.CpuStorageBytes());
             if (supported && m_active->step != RayWorldGeometryBuild::Step::Plan && m_active->prepareRefitProgram)
                 PrepareDeformationProgram();
             m_owner.ReportProgress();

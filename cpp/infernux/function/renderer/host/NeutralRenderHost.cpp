@@ -7,8 +7,8 @@
 #include <function/renderer/RenderWorld.h>
 #include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/RhiSceneRenderer.h>
-#include <function/renderer/ScriptableRenderContext.h>
 #include <function/renderer/SceneDepthResolver.h>
+#include <function/renderer/ScriptableRenderContext.h>
 #include <function/renderer/gui/RhiScreenUIRenderer.h>
 #include <function/renderer/raytracing/RayWorldGeometry.h>
 #include <function/renderer/rhi/RhiBackend.h>
@@ -34,7 +34,9 @@ namespace
 class NeutralFullscreenHost final : public FullscreenRendererHost
 {
   public:
-    explicit NeutralFullscreenHost(rhi::Device &device) : m_device(device) {}
+    explicit NeutralFullscreenHost(rhi::Device &device) : m_device(device)
+    {
+    }
 
     [[nodiscard]] rhi::Device &GetRhiDevice() noexcept override
     {
@@ -233,8 +235,7 @@ std::shared_ptr<rhi::TextureResource> NeutralRenderHost::UploadTexture(const rhi
         recorded = true;
     });
     const bool complete =
-        recorded && ticket.IsValid() &&
-        m_backend.WaitSubmission(ticket, std::numeric_limits<uint64_t>::max());
+        recorded && ticket.IsValid() && m_backend.WaitSubmission(ticket, std::numeric_limits<uint64_t>::max());
     for (const auto buffer : buffers)
         m_device.Release(buffer);
     if (!complete) {
@@ -243,8 +244,9 @@ std::shared_ptr<rhi::TextureResource> NeutralRenderHost::UploadTexture(const rhi
         m_device.Release(texture);
         return nullptr;
     }
-    return std::make_shared<rhi::TextureResource>(m_device, texture, view, sampler, (std::max)(uint64_t{1}, residentBytes),
-                                                 textureDescription.format, viewDescription);
+    return std::make_shared<rhi::TextureResource>(m_device, texture, view, sampler,
+                                                  (std::max)(uint64_t{1}, residentBytes), textureDescription.format,
+                                                  viewDescription);
 }
 
 rhi::SubmissionTicket NeutralRenderHost::SubmitCompute(const rhi::ComputeQueue::Recorder &record,
@@ -297,8 +299,7 @@ bool NeutralRenderHost::ExecuteFrame(const std::vector<FrameView> &views)
             auto &depthPrograms = m_viewDepthPrograms[frameView.viewId];
             if (!depthPrograms)
                 depthPrograms = std::make_unique<SceneDepthResolveCache>();
-            graph = std::make_unique<RhiRenderGraph>(m_device, m_fullscreenHost,
-                                                     *depthPrograms);
+            graph = std::make_unique<RhiRenderGraph>(m_device, m_fullscreenHost, *depthPrograms);
         }
 
         const auto generation = frameView.output->Acquire();
@@ -379,8 +380,7 @@ void NeutralRenderHost::SetSceneRecordHook(SceneRecordHook hook)
     m_sceneRecordHook = std::move(hook);
 }
 
-bool NeutralRenderHost::ExecuteSceneView(const RenderViewPlan &plan,
-                                         const std::shared_ptr<rhi::RenderTexture> &output)
+bool NeutralRenderHost::ExecuteSceneView(const RenderViewPlan &plan, const std::shared_ptr<rhi::RenderTexture> &output)
 {
     if (!m_initialized || !m_sceneRenderer || !plan.view || !plan.world || !plan.graph || !output)
         return false;
@@ -463,9 +463,8 @@ bool NeutralRenderHost::ExecuteSceneView(const RenderViewPlan &plan,
     return true;
 }
 bool NeutralRenderHost::Composite(const std::shared_ptr<rhi::RenderTexture> &source,
-                                  const std::shared_ptr<rhi::RenderTexture> &target,
-                                  const FullscreenPipeline &pipeline, const FullscreenParameters &parameters,
-                                  const FullscreenViewResources &resources)
+                                  const std::shared_ptr<rhi::RenderTexture> &target, const FullscreenPipeline &pipeline,
+                                  const FullscreenParameters &parameters, const FullscreenViewResources &resources)
 {
     if (!m_initialized || !m_presentRenderer || !source || !target)
         return false;
@@ -491,15 +490,11 @@ bool NeutralRenderHost::Composite(const std::shared_ptr<rhi::RenderTexture> &sou
     m_presentRenderer->ResetPool();
     bool recorded = false;
     const auto ticket = SubmitGraphics([&](const rhi::CommandEncoder &encoder) {
-        encoder.RasterPass(raster, "ScreenComposite",
-                           [&](rhi::GraphicsCommandEncoder commands) {
-                               commands.SetViewport(0.0f, 0.0f, static_cast<float>(raster.width),
-                                                    static_cast<float>(raster.height));
-                               commands.SetScissor(0, 0, static_cast<int32_t>(raster.width),
-                                                   static_cast<int32_t>(raster.height));
-                               m_presentRenderer->DrawProgram(commands, pipeline.Entry(), &input, parameters, nullptr,
-                                                              resources);
-                           });
+        encoder.RasterPass(raster, "ScreenComposite", [&](rhi::GraphicsCommandEncoder commands) {
+            commands.SetViewport(0.0f, 0.0f, static_cast<float>(raster.width), static_cast<float>(raster.height));
+            commands.SetScissor(0, 0, static_cast<int32_t>(raster.width), static_cast<int32_t>(raster.height));
+            m_presentRenderer->DrawProgram(commands, pipeline.Entry(), &input, parameters, nullptr, resources);
+        });
         recorded = true;
     });
     if (!recorded || !ticket.IsValid())
@@ -510,5 +505,3 @@ bool NeutralRenderHost::Composite(const std::shared_ptr<rhi::RenderTexture> &sou
 }
 
 } // namespace infernux
-
-

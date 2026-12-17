@@ -15,7 +15,7 @@ namespace infernux
 {
 class RhiRenderGraph;
 struct RenderViewData;
-}
+} // namespace infernux
 
 namespace infernux::particle
 {

@@ -117,7 +117,6 @@ class AssetLoadTicket final : public std::enable_shared_from_this<AssetLoadTicke
     bool m_rejected = false;
 };
 
-
 struct PreparedMaterialLoad
 {
     std::shared_ptr<InxMaterial> material;

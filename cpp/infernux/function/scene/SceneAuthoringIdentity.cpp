@@ -39,8 +39,7 @@ uint64_t ReadRuntimeId(const Json &value, bool nullable)
     return id;
 }
 
-template <class Id>
-void RewriteIdentity(Json &value, Id &id, bool nullable, bool declaration, const std::string &path)
+template <class Id> void RewriteIdentity(Json &value, Id &id, bool nullable, bool declaration, const std::string &path)
 {
     try {
         value = id(value, nullable, declaration);
@@ -84,7 +83,8 @@ void RewriteDeclarations(Json &object, ObjectId &objectId, ComponentId &componen
                         path + ".components[" + std::to_string(index) + "].component_id");
     auto &children = object.at("children");
     for (size_t index = 0; index < children.size(); ++index)
-        RewriteDeclarations(children.at(index), objectId, componentId, path + ".children[" + std::to_string(index) + "]");
+        RewriteDeclarations(children.at(index), objectId, componentId,
+                            path + ".children[" + std::to_string(index) + "]");
 }
 
 template <class ObjectId, class ComponentId>
@@ -177,8 +177,8 @@ class Decoder
     Json operator()(const Json &value, bool nullable, bool declaration)
     {
         if (!value.is_string())
-            throw std::invalid_argument(std::string("Scene authoring document identities must be GUID strings; found ") +
-                                        value.type_name());
+            throw std::invalid_argument(
+                std::string("Scene authoring document identities must be GUID strings; found ") + value.type_name());
         const auto &guid = value.get_ref<const std::string &>();
         if (nullable && guid.empty())
             return uint64_t{0};
@@ -288,8 +288,7 @@ nlohmann::json DecodeSceneAuthoringDocumentForRuntime(nlohmann::json &&assetDocu
         assetDocument.contains("authoring_identity"))
         throw std::invalid_argument("Expected the GUID scene authoring format without runtime watermarks");
     Json result = std::move(assetDocument);
-    const size_t rootCount =
-        result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
+    const size_t rootCount = result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
     SceneAuthoringIdentity candidate;
     RewriteDocument(result, Decoder(candidate.objects, rootCount * 2u), Decoder(candidate.components, rootCount * 4u));
     result.erase("identity_format");
@@ -317,8 +316,7 @@ nlohmann::json DecodeSceneRuntimeArtifactForRuntime(nlohmann::json &&artifactDoc
         artifactDocument.contains("nextComponentId"))
         throw std::invalid_argument("Expected a cooked runtime-v1 Scene without authoring tables or watermarks");
     Json result = std::move(artifactDocument);
-    const size_t rootCount =
-        result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
+    const size_t rootCount = result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
     SceneAuthoringIdentity candidate;
     candidate.objects.reserve(rootCount * 2u);
     candidate.components.reserve(rootCount * 4u);

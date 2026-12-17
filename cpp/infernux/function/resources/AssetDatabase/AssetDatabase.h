@@ -155,7 +155,10 @@ class AssetDatabase : public NativeLifetimeOwner
     class ShaderCatalog
     {
       public:
-        [[nodiscard]] const std::string &GetProjectRoot() const noexcept { return m_projectRoot; }
+        [[nodiscard]] const std::string &GetProjectRoot() const noexcept
+        {
+            return m_projectRoot;
+        }
         [[nodiscard]] std::string GetGuidFromPath(const std::string &path) const;
         [[nodiscard]] std::string GetPathFromGuid(const std::string &guid) const;
         [[nodiscard]] std::string FindShaderPathById(const std::string &id, const std::string &stage) const;
@@ -166,7 +169,9 @@ class AssetDatabase : public NativeLifetimeOwner
       private:
         friend class AssetDatabase;
         ShaderCatalog(std::string root, std::shared_ptr<const QuerySnapshot> query)
-            : m_projectRoot(std::move(root)), m_query(std::move(query)) {}
+            : m_projectRoot(std::move(root)), m_query(std::move(query))
+        {
+        }
         std::string m_projectRoot;
         std::shared_ptr<const QuerySnapshot> m_query;
     };
@@ -1134,8 +1139,8 @@ class AssetDatabase : public NativeLifetimeOwner
     AssetRegistry *BoundRegistry() const;
 
     std::string CreateOrLoadMetadata(AssetMutationResult &result, bool readOnly, const std::string &identityKey,
-                                     std::optional<AtomicFileState> *expectedMetadata,
-                                     const PathWriteScope &writeScope, TextureSourceSnapshot *textureSource);
+                                     std::optional<AtomicFileState> *expectedMetadata, const PathWriteScope &writeScope,
+                                     TextureSourceSnapshot *textureSource);
     void DeleteMetadata(const std::string &filePath);
     void MoveMetadata(const std::string &oldFilePath, const std::string &newFilePath, const PathWriteScope &writeScope,
                       const InxResourceMeta *replacement = nullptr);

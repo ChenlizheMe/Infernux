@@ -2,8 +2,8 @@
 
 #include <array>
 #include <core/threading/FrameWorkOwner.h>
-#include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <function/renderer/vk/VkResourceManager.h>
+#include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <stdexcept>
 #include <utility>
 

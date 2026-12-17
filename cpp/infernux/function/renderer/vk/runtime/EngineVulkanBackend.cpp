@@ -5,8 +5,8 @@
 /// headers used here; the Web Player provides the same rhi::CreateBackend
 /// symbol from its WebGPU backend module.
 
-#include <function/renderer/rhi/RhiBackend.h>
 #include <function/renderer/host/NeutralRenderHost.h>
+#include <function/renderer/rhi/RhiBackend.h>
 #include <function/renderer/vk/VkTypes.h>
 #include <function/renderer/vk/VulkanBackendContext.h>
 #include <function/renderer/vk/VulkanWindowExtensions.h>
@@ -41,7 +41,9 @@ namespace
 class EngineVulkanBackend final : public rhi::Backend
 {
   public:
-    EngineVulkanBackend() : m_context(std::make_unique<vk::VulkanBackendContext>()) {}
+    EngineVulkanBackend() : m_context(std::make_unique<vk::VulkanBackendContext>())
+    {
+    }
     ~EngineVulkanBackend() override = default;
 
     [[nodiscard]] bool Initialize(const rhi::BackendInit &init) override
@@ -182,9 +184,9 @@ class EngineVulkanBackend final : public rhi::Backend
         m_context->ReleasePresentation();
     }
 
-    [[nodiscard]] rhi::SubmissionTicket SubmitGraphics(const rhi::Backend::GraphicsRecorder &record,
-                                                       std::shared_ptr<void> retained = {},
-                                                       std::shared_ptr<rhi::WorkCompletionReceipt> receipt = {}) override
+    [[nodiscard]] rhi::SubmissionTicket
+    SubmitGraphics(const rhi::Backend::GraphicsRecorder &record, std::shared_ptr<void> retained = {},
+                   std::shared_ptr<rhi::WorkCompletionReceipt> receipt = {}) override
     {
         return m_graphicsQueue ? m_graphicsQueue->Submit(record, std::move(retained), std::move(receipt))
                                : rhi::SubmissionTicket{};

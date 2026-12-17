@@ -25,6 +25,7 @@
 #include "gui/InxGUIContext.h"
 #include "gui/InxGUISemantics.h"
 #include "gui/InxScreenUIRenderer.h"
+#include "host/RendererBackendHost.h"
 #include "particle/ParticleGpuBounds.h"
 #include "particle/ParticleGpuCollisionScene.h"
 #include "particle/ParticleGpuCuller.h"
@@ -34,7 +35,6 @@
 #include "particle/ParticleGpuSorter.h"
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
-#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
@@ -339,7 +339,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             if (auditPresent)
                 SDL_Log("INFERNUX_PRESENT_GAME accepted_ns=%llu world=%llu output=%llu completed_sequence=%llu",
                         static_cast<unsigned long long>(acceptedNs), static_cast<unsigned long long>(image.worldId),
-                        static_cast<unsigned long long>(image.outputId), static_cast<unsigned long long>(image.sequence));
+                        static_cast<unsigned long long>(image.outputId),
+                        static_cast<unsigned long long>(image.sequence));
         }
         m_recordedDesktopGameImages.clear();
     };
@@ -493,9 +494,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         sceneManager.GetSceneCount() == 0 && !sceneManager.IsRuntimeWorldManagementActive();
     if (!emptyAuthoringWorld)
         m_pendingEmptyWorldDrain = true;
-    const bool isFramePaced =
-        pace && (gameFrameRate > 0.0f || GetDisplaySyncInterval() > 0 || !sceneManager.IsPlaying() ||
-                 sceneManager.IsPaused());
+    const bool isFramePaced = pace && (gameFrameRate > 0.0f || GetDisplaySyncInterval() > 0 ||
+                                       !sceneManager.IsPlaying() || sceneManager.IsPaused());
     const bool shortGraphicsWait = isFramePaced || sceneManager.HasPendingRuntimeContinuation();
     const uint64_t slotWaitNs =
         (explicitDelta || windowSuspended)
@@ -745,10 +745,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                     ScriptableRenderContext capture(m_vkCore.get(), previousGraph, m_viewRequestSerial, content, frame,
                                                     *view);
                     if (!previousGraph)
-                        capture.SetInitialFullscreenPreparation(
-                            [this, view](const auto &description) {
-                                return PrepareInitialFullscreenShaders(view->worldId, view->cameraId, description);
-                            });
+                        capture.SetInitialFullscreenPreparation([this, view](const auto &description) {
+                            return PrepareInitialFullscreenShaders(view->worldId, view->cameraId, description);
+                        });
                     m_renderPipeline->RenderSelectedView(capture, capture.GetView());
                     plan = capture.CapturePlan();
                     if (!view->renderToTexture) {
@@ -900,7 +899,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // The swapchain paces editor composition. Waiting for each scanout here
     // leaves no next image queued and can miss the following refresh.
     const auto schedule = !pace || explicitDelta ? rhi::PresentationSchedule::Inline
-                        : syncedPlayer           ? rhi::PresentationSchedule::DisplayPaced
+                          : syncedPlayer         ? rhi::PresentationSchedule::DisplayPaced
                                                  : rhi::PresentationSchedule::Queued;
     const auto drawStart =
         samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -910,8 +909,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
     const auto previousCompletionEpoch = m_vkCore->GetLastSubmittedCompletionEpoch();
     const auto windowFlags = auditPresent && presentDesktop ? SDL_GetWindowFlags(m_view->GetNativeWindow()) : 0;
-    const auto submittedPresentation = m_vkCore->DrawFrame(
-        windowOutput, samplePerformanceFrame ? &performanceSample.drawPhases : nullptr, schedule);
+    const auto submittedPresentation =
+        m_vkCore->DrawFrame(windowOutput, samplePerformanceFrame ? &performanceSample.drawPhases : nullptr, schedule);
     if (submittedPresentation.acceptedNs)
         presentation = submittedPresentation;
     const bool desktopSubmitted =
@@ -1318,4 +1317,3 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 // ============================================================================
 
 } // namespace infernux
-

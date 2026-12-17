@@ -1,14 +1,14 @@
 #pragma once
 
+#include "shader/ShaderProgram.h"
+#include <array>
+#include <atomic>
 #include <function/renderer/RendererParameterBlock.h>
 #include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiTexture.h>
 #include <function/renderer/shader/MaterialUniformLayout.h>
-#include "shader/ShaderProgram.h"
 #include <function/renderer/vk/VkDescriptorManager.h>
-#include <array>
-#include <atomic>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <functional>
 #include <glm/glm.hpp>

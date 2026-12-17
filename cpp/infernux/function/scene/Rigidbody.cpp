@@ -40,7 +40,8 @@ void ValidateArticulationCartesianCommand(const Rigidbody &body, bool poseOnly =
     if (!articulation)
         return;
     if (articulation->FindParentArticulationBody())
-        throw std::invalid_argument("Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
+        throw std::invalid_argument(
+            "Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
     if (!poseOnly && articulation->IsImmovable() && !articulation->IsKinematic())
         throw std::invalid_argument("Rigidbody motion commands require a movable ArticulationBody root");
 }
@@ -619,8 +620,8 @@ void Rigidbody::FlushPendingBodyCommands()
     const auto &store = *m_store;
     const auto handle = Data().actorHandle;
     const auto *actorWorld = store.IsValid(handle) ? store.GetActor(handle).runtimeWorld : nullptr;
-    const bool resident = GetParticipatingBodyId() == bodyId &&
-                          (!actorWorld || !store.HasPendingBroadphaseAdd(*actorWorld, bodyId));
+    const bool resident =
+        GetParticipatingBodyId() == bodyId && (!actorWorld || !store.HasPendingBroadphaseAdd(*actorWorld, bodyId));
     auto next = m_pendingBodyCommands.begin();
     try {
         for (; next != m_pendingBodyCommands.end() && (resident || !next->RequiresResidency()); ++next)
@@ -821,8 +822,7 @@ void Rigidbody::SetPosition(const glm::vec3 &position)
         transform->SetPosition(position);
         auto &d = DataMut();
         d.lastSyncedPosition = position;
-        d.lastAuthoredPoseRevision[0] =
-            transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[0];
+        d.lastAuthoredPoseRevision[0] = transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[0];
         auto &store = *m_store;
         if (store.IsValid(d.actorHandle))
             store.GetActor(d.actorHandle).lastSyncedPos = position;
@@ -873,8 +873,7 @@ void Rigidbody::SetRotation(const glm::quat &rotation)
         transform->SetWorldRotation(normalized);
         auto &d = DataMut();
         d.lastSyncedRotation = normalized;
-        d.lastAuthoredPoseRevision[1] =
-            transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[1];
+        d.lastAuthoredPoseRevision[1] = transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[1];
         auto &store = *m_store;
         if (store.IsValid(d.actorHandle))
             store.GetActor(d.actorHandle).lastSyncedRot = normalized;
@@ -1146,8 +1145,8 @@ bool Rigidbody::PublishPhysicsPose(const glm::vec3 &presentedPos, const glm::qua
                                       applyRotation ? presentedRot : worldRotation, applyRotation);
     const auto revision = tfStore.GetAuthoredPoseRevision(tf->GetECSHandle());
     if (applyPosition) {
-        d.lastSyncedPosition = (!moved || hasParent) ? (useCachedPose && !moved ? worldPosition : tf->GetWorldPosition())
-                                                     : presentedPos;
+        d.lastSyncedPosition =
+            (!moved || hasParent) ? (useCachedPose && !moved ? worldPosition : tf->GetWorldPosition()) : presentedPos;
         d.lastAuthoredPoseRevision[0] = revision[0];
     }
     if (applyRotation) {

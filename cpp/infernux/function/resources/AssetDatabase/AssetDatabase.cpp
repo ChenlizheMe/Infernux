@@ -382,8 +382,10 @@ void AssetDatabase::PublishRefreshAssetEvents(const WorkingSet &previous)
               [](const Change &left, const Change &right) { return left.guid < right.guid; });
     auto *registry = BoundRegistry();
     const auto shaderAuthor = [&](const Change &change) {
-        return change.type == ResourceType::Shader && asset_formats::FindShaderSourceKind(
-            change.event == AssetEvent::Deleted ? previous.guidToPath.at(change.guid) : m_guidToPath.at(change.guid));
+        return change.type == ResourceType::Shader &&
+               asset_formats::FindShaderSourceKind(change.event == AssetEvent::Deleted
+                                                       ? previous.guidToPath.at(change.guid)
+                                                       : m_guidToPath.at(change.guid));
     };
     // Install every CPU cache change before notifying consumers, which may load
     // other changed assets through the already-published catalog.
@@ -423,7 +425,8 @@ void AssetDatabase::PublishRefreshAssetEvents(const WorkingSet &previous)
                 const auto &path = m_guidToPath.at(change.guid);
                 const auto old = previous.guidToPath.find(change.guid);
                 // First catalog construction and newly staged built-in sources are loaded by scene preparation.
-                if (old != previous.guidToPath.end() || (!previous.metas.empty() && !IsReadOnlyPath(FilesystemPathKey(path))))
+                if (old != previous.guidToPath.end() ||
+                    (!previous.metas.empty() && !IsReadOnlyPath(FilesystemPathKey(path))))
                     m_refreshedShaderSources.push_back({change.guid, path, change.moved ? old->second : std::string{}});
             }
             continue;
@@ -522,10 +525,9 @@ std::unordered_set<std::string> AssetDatabase::PublishQuerySnapshotForPaths(cons
         UpdateModelSubAssets(owner, *previous, *snapshot, changedSubAssets);
 
     auto &raySources = catalog->m_raySurfaceSources;
-    raySources.erase(
-        std::remove_if(raySources.begin(), raySources.end(),
-                       [&touchedGuids](const auto &source) { return touchedGuids.count(source.first); }),
-        raySources.end());
+    raySources.erase(std::remove_if(raySources.begin(), raySources.end(),
+                                    [&touchedGuids](const auto &source) { return touchedGuids.count(source.first); }),
+                     raySources.end());
     for (const auto &guid : touchedGuids) {
         const auto metadata = snapshot->metas.find(guid);
         if (metadata != snapshot->metas.end() && IsRaySurfaceCandidate(*metadata->second))
@@ -908,8 +910,8 @@ size_t AssetDatabase::PrepareRuntimeCatalog(RuntimeCatalogPreparation &preparati
                     const std::filesystem::path candidate = contentBase / contentRelative;
                     if (!trustedPackage) {
                         if (!InputFileExists(candidate))
-                            throw std::runtime_error(
-                                "runtime Content asset is unavailable below the project root: " + runtimePath);
+                            throw std::runtime_error("runtime Content asset is unavailable below the project root: " +
+                                                     runtimePath);
                     }
                     resolvedAssetPath = candidate;
                     resolvedPrimaryArtifact = true;
@@ -1064,8 +1066,8 @@ void AssetDatabase::BeginRuntimeAssetCatalog(const std::string &packageRoot, con
                 // A unique id preserves an installed mount when another
                 // package at the same logical root is rejected.
                 auto mount = std::make_shared<RuntimeContentMount>();
-                mount->mountId = vfs::VfsRegistry::Instance().MountInxPack(
-                    contentRoot, package / "Content.inxpkg", 100, true);
+                mount->mountId =
+                    vfs::VfsRegistry::Instance().MountInxPack(contentRoot, package / "Content.inxpkg", 100, true);
                 const auto catalogManifest = catalog.GetManifest();
                 preparation->documents["content_identity"] = {inxpack::HashToHex(content.archiveHash),
                                                               content.archiveBytes};
@@ -1278,8 +1280,7 @@ std::vector<std::pair<std::string, std::string>> AssetDatabase::GetScriptGuidPat
             continue;
         // Source typing is published by the importer. Standalone bytecode can
         // also be a managed file rather than an imported source Script.
-        if (meta->GetResourceType() == ResourceType::Script ||
-            asset_formats::SourceExtension(path->second) == ".pyc")
+        if (meta->GetResourceType() == ResourceType::Script || asset_formats::SourceExtension(path->second) == ".pyc")
             result.emplace_back(guid, path->second);
     }
     return result;
@@ -1841,8 +1842,8 @@ std::vector<ShaderSourceMetadata> AssetDatabase::ShaderCatalog::GetSourceMetadat
     std::vector<ShaderSourceMetadata> result;
     for (const auto &[guid, meta] : m_query->metas) {
         const auto path = m_query->guidToPath.find(guid);
-        if (!meta || path == m_query->guidToPath.end() ||
-            !asset_formats::FindShaderSourceKind(path->second) || ShaderPathIndexKey(*meta).empty())
+        if (!meta || path == m_query->guidToPath.end() || !asset_formats::FindShaderSourceKind(path->second) ||
+            ShaderPathIndexKey(*meta).empty())
             continue;
         const auto id = meta->GetDataAs<std::string>("shader_id");
         // Incomplete declarations still participate in the native ID conflict

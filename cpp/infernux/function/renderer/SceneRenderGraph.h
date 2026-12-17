@@ -19,13 +19,13 @@
 #include "SceneDepthResolver.h"
 #include "SceneHiZPyramid.h"
 #include "gui/InxScreenUIRenderer.h"
+#include "host/RendererBackendHost.h"
 #include "lighting/CanonicalLightGpuBuffer.h"
 #include "lighting/ForwardPlusLightGrid.h"
 #include "lighting/ViewLighting.h"
 #include "particle/ParticleGpuViewDiagnostics.h"
 #include "raytracing/RayHistoryWorldState.h"
 #include "rhi/CameraViewportTarget.h"
-#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiRenderTexture.h"
 #include <core/config/EngineConfig.h>
@@ -792,8 +792,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
         std::shared_ptr<const void> owner;
         bool operator!=(const ImportedTextureBinding &other) const noexcept
         {
-            return texture != other.texture || view != other.view || sampler != other.sampler || format != other.format ||
-                   revision != other.revision || contentGeneration != other.contentGeneration;
+            return texture != other.texture || view != other.view || sampler != other.sampler ||
+                   format != other.format || revision != other.revision || contentGeneration != other.contentGeneration;
         }
     };
     std::unordered_map<std::string, ImportedTextureBinding> m_importedTextureBindings;
@@ -954,4 +954,3 @@ class SceneRenderGraph : public NativeLifetimeOwner
 };
 
 } // namespace infernux
-

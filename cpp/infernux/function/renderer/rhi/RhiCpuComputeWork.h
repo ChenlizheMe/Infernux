@@ -29,10 +29,16 @@ class CpuWorkRecipe final : public std::enable_shared_from_this<CpuWorkRecipe>
 {
   public:
     INFERNUX_RENDER_CORE_API CpuWorkRecipe(std::vector<CpuWorkSlot> slots, std::vector<rhi::ComputeWorkPort> ports,
-                                          std::vector<CpuRangeValueKind> kinds,
-                                          std::vector<CpuWorkOperation> operations);
-    [[nodiscard]] const auto &GetSlots() const noexcept { return m_slots; }
-    [[nodiscard]] const auto &GetPorts() const noexcept { return m_ports; }
+                                           std::vector<CpuRangeValueKind> kinds,
+                                           std::vector<CpuWorkOperation> operations);
+    [[nodiscard]] const auto &GetSlots() const noexcept
+    {
+        return m_slots;
+    }
+    [[nodiscard]] const auto &GetPorts() const noexcept
+    {
+        return m_ports;
+    }
 
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<CpuWorkInstance>
     Instantiate(const std::map<std::string, std::shared_ptr<rhi::TensorBuffer>> &inputs = {}) const;
@@ -47,13 +53,16 @@ class CpuWorkRecipe final : public std::enable_shared_from_this<CpuWorkRecipe>
 class CpuWorkInstance final
 {
   public:
-    [[nodiscard]] const auto &GetBuffers() const noexcept { return m_buffers; }
+    [[nodiscard]] const auto &GetBuffers() const noexcept
+    {
+        return m_buffers;
+    }
     INFERNUX_RENDER_CORE_API void Execute() const;
 
   private:
     friend class CpuWorkRecipe;
-    CpuWorkInstance(std::shared_ptr<const CpuWorkRecipe> recipe, std::vector<std::shared_ptr<rhi::TensorBuffer>> buffers,
-                    std::shared_ptr<CpuRangeSlice> work)
+    CpuWorkInstance(std::shared_ptr<const CpuWorkRecipe> recipe,
+                    std::vector<std::shared_ptr<rhi::TensorBuffer>> buffers, std::shared_ptr<CpuRangeSlice> work)
         : m_recipe(std::move(recipe)), m_buffers(std::move(buffers)), m_work(std::move(work))
     {
     }

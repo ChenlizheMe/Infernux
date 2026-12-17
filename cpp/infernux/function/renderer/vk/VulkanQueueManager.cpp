@@ -695,4 +695,3 @@ rhi::SubmissionSerial VulkanQueueManager::GetCompletedSerial(rhi::QueueRole role
 }
 
 } // namespace infernux::vk
-

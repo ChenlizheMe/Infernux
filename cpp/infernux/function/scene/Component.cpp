@@ -325,8 +325,7 @@ Component *Component::FindByComponentId(uint64_t id)
         return it->second;
 
     // Owner-thread cross-world lookup preserves global document ID collision detection.
-    if (SceneManager *manager = WorldStoreBundle::PublishedSceneManager();
-        manager && manager->IsOwnerThreadOrUnset()) {
+    if (SceneManager *manager = WorldStoreBundle::PublishedSceneManager(); manager && manager->IsOwnerThreadOrUnset()) {
         if (Component *found = manager->FindComponentAcrossWorlds(id))
             return found;
     }

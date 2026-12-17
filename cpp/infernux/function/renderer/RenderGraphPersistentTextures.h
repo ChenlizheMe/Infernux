@@ -9,7 +9,7 @@ namespace infernux
 {
 
 [[nodiscard]] inline bool SameGraphRenderTextureLayout(const rhi::RenderTextureGeneration &previous,
-                                                        const rhi::RenderTextureGeneration &next) noexcept
+                                                       const rhi::RenderTextureGeneration &next) noexcept
 {
     const auto &a = previous.description;
     const auto &b = next.description;
@@ -24,7 +24,7 @@ struct GraphPersistentTextureImport
     GraphTextureAttachment attachment = GraphTextureAttachment::Color;
 
     [[nodiscard]] static const rhi::TextureResource *ResolveAttachment(const rhi::RenderTextureGeneration &generation,
-                                                                      GraphTextureAttachment attachment) noexcept
+                                                                       GraphTextureAttachment attachment) noexcept
     {
         switch (attachment) {
         case GraphTextureAttachment::Color:
@@ -53,8 +53,8 @@ struct GraphPersistentTextureImport
         using rhi::PipelineStage;
         using rhi::TextureLayout;
         GraphResourceState state;
-        state.layout = rhi::RenderTextureHandoffLayout(Image()->GetFormat(), Samples(),
-                                                       generation->description.sampledDepth);
+        state.layout =
+            rhi::RenderTextureHandoffLayout(Image()->GetFormat(), Samples(), generation->description.sampledDepth);
         switch (state.layout) {
         case TextureLayout::DepthStencilAttachment:
             state.accessMask = Access::DepthRead | Access::DepthWrite;
@@ -112,7 +112,10 @@ class GraphPersistentTextureImports
         m_slots[resource] = std::move(binding);
     }
 
-    [[nodiscard]] const std::vector<uint32_t> &BoundResources() const noexcept { return m_boundResources; }
+    [[nodiscard]] const std::vector<uint32_t> &BoundResources() const noexcept
+    {
+        return m_boundResources;
+    }
 
     void CollectInitializations(const std::vector<GraphResourceLifetime> &lifetimes,
                                 rhi::RenderTextureInitializations &initializations) const

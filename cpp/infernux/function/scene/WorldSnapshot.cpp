@@ -1,5 +1,6 @@
 #include "WorldSnapshot.h"
 
+#include <Jolt/Physics/StateRecorderImpl.h>
 #include "ArticulationBody.h"
 #include "GameObject.h"
 #include "Rigidbody.h"
@@ -12,7 +13,6 @@
 #include "physics/PhysicsDomain.h"
 #include "physics/PhysicsECSStore.h"
 #include "physics/PhysicsWorld.h"
-#include <Jolt/Physics/StateRecorderImpl.h>
 
 #include <algorithm>
 #include <cstring>
@@ -94,10 +94,8 @@ class ByteReader
     }
 };
 
-void CollectSceneObjects(Scene *scene, uint32_t sceneSlot,
-                         const TransformECSStore &tfStore,
-                         const PhysicsECSStore &phyStore,
-                         const PhysicsDomain &domain,
+void CollectSceneObjects(Scene *scene, uint32_t sceneSlot, const TransformECSStore &tfStore,
+                         const PhysicsECSStore &phyStore, const PhysicsDomain &domain,
                          std::vector<WorldSnapshot::TransformEntry> &outTransforms,
                          std::vector<WorldSnapshot::RigidbodyEntry> &outRigidbodies)
 {
@@ -142,8 +140,10 @@ void CollectSceneObjects(Scene *scene, uint32_t sceneSlot,
                 WorldSnapshot::RigidbodyEntry rbEntry;
                 rbEntry.sceneSlot = sceneSlot;
                 rbEntry.objectId = objectId;
-                rbEntry.position = go->GetTransform() ? go->GetTransform()->GetWorldPosition() : rbData.currentPhysicsPosition;
-                rbEntry.rotation = go->GetTransform() ? go->GetTransform()->GetWorldRotation() : rbData.currentPhysicsRotation;
+                rbEntry.position =
+                    go->GetTransform() ? go->GetTransform()->GetWorldPosition() : rbData.currentPhysicsPosition;
+                rbEntry.rotation =
+                    go->GetTransform() ? go->GetTransform()->GetWorldRotation() : rbData.currentPhysicsRotation;
                 rbEntry.linearVelocity = rbData.linearVelocity;
                 rbEntry.angularVelocity = rbData.angularVelocity;
                 rbEntry.hasPhysicsPose = rbData.hasPhysicsPose ? 1 : 0;
@@ -153,7 +153,8 @@ void CollectSceneObjects(Scene *scene, uint32_t sceneSlot,
                     const uint32_t bodyId = phyStore.GetActor(rbData.actorHandle).bodyId;
                     if (domain.cpuScene && bodyId != UINT32_MAX && domain.cpuScene->HasBody(bodyId)) {
                         bool sleeping = false;
-                        const auto motion = domain.cpuScene->ReadMotionState(bodyId, PhysicsStateFields::All, &sleeping);
+                        const auto motion =
+                            domain.cpuScene->ReadMotionState(bodyId, PhysicsStateFields::All, &sleeping);
                         rbEntry.position = motion.position;
                         rbEntry.rotation = motion.rotation;
                         rbEntry.linearVelocity = motion.linearVelocity;
@@ -192,9 +193,9 @@ void RequireSnapshotBoundary(const RuntimeWorld &world)
         world.physics->nativeFixedAdmission || world.physics->nativeNeedsLayout ||
         world.physics->nativeBodyLayoutDirty || world.physics->gpuJointLayoutDirty ||
         !world.physics->pendingStaticMoves.empty() || !world.physics->recreateActors.empty() ||
-        store.HasDirtyColliders(world) ||
-        store.HasPendingBodyCreations(world) || store.HasPendingBroadphaseAdds(world) ||
-        store.HasPendingBroadphaseRemoves(world) || store.HasPendingJointDependencies(world))
+        store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
+        store.HasPendingBroadphaseAdds(world) || store.HasPendingBroadphaseRemoves(world) ||
+        store.HasPendingJointDependencies(world))
         throw std::logic_error("World snapshots require published physics authoring changes");
 }
 
@@ -216,14 +217,19 @@ std::vector<std::array<uint64_t, 3>> SnapshotComponents(const RuntimeWorld &worl
 {
     std::vector<std::array<uint64_t, 3>> result;
     const auto append = [&](const Scene *scene) {
-        if (!scene) return;
+        if (!scene)
+            return;
         for (const auto *object : scene->GetAllObjects()) {
-            if (!object) continue;
+            if (!object)
+                continue;
             for (const auto &component : object->GetAllComponents())
-                if (component) result.push_back({object->GetID(), component->GetComponentID(), component->GetLifetimeGeneration()});
+                if (component)
+                    result.push_back(
+                        {object->GetID(), component->GetComponentID(), component->GetLifetimeGeneration()});
         }
     };
-    for (const auto &scene : world.scenes.loaded) append(scene.get());
+    for (const auto &scene : world.scenes.loaded)
+        append(scene.get());
     append(world.scenes.persistent.get());
     std::sort(result.begin(), result.end());
     return result;
@@ -294,7 +300,8 @@ std::vector<uint8_t> SnapshotPhysicsAuthors(const PhysicsDomain &domain)
         writer.WritePod(static_cast<uint8_t>(joint.settings.index()));
         std::visit([&](const auto &settings) { writer.WritePod(settings); }, joint.settings);
         writer.WritePod(static_cast<uint8_t>(joint.poseTarget.has_value()));
-        if (joint.poseTarget) writer.WritePod(*joint.poseTarget);
+        if (joint.poseTarget)
+            writer.WritePod(*joint.poseTarget);
         writeReactionSettings(joint.reactionSettings);
     }
     if (domain.cpuScene)
@@ -384,15 +391,19 @@ WorldSnapshot WorldSnapshot::Capture(RuntimeWorld &world)
             const auto *scene = ResolveSceneSlot(world, entry.sceneSlot);
             auto *object = scene ? scene->FindByID(entry.objectId) : nullptr;
             auto *body = object ? object->GetComponent<Rigidbody>() : nullptr;
-            if (!body) continue;
+            if (!body)
+                continue;
             const auto &data = phyStore.GetRigidbody(body->GetECSHandle());
-            if (!phyStore.IsValid(data.actorHandle)) continue;
+            if (!phyStore.IsValid(data.actorHandle))
+                continue;
             const auto row = domain.nativeRuntime->BodyRow(worldRow, phyStore.GetActor(data.actorHandle).bodyId);
-            if (!row) continue;
+            if (!row)
+                continue;
             physics::inxphygpu::InxPhyGpuBodyState state;
             std::memcpy(&state, bodyBytes.data() + *row * sizeof(state), sizeof(state));
             entry.position = {state.pose.position[0], state.pose.position[1], state.pose.position[2]};
-            entry.rotation = {state.pose.rotation[0], state.pose.rotation[1], state.pose.rotation[2], state.pose.rotation[3]};
+            entry.rotation = {state.pose.rotation[0], state.pose.rotation[1], state.pose.rotation[2],
+                              state.pose.rotation[3]};
             entry.linearVelocity = {state.linearVelocity[0], state.linearVelocity[1], state.linearVelocity[2]};
             entry.angularVelocity = {state.angularVelocity[0], state.angularVelocity[1], state.angularVelocity[2]};
             entry.wasSleeping = state.centerOfMass[3] != 0.0f;
@@ -425,8 +436,7 @@ void WorldSnapshot::ValidateRestore(const RuntimeWorld &world, const WorldSnapsh
         (!snapshot.usesGpuPhysics && snapshot.joltStateBytes.empty()))
         throw std::invalid_argument("World snapshot restore requires the same live world and physics backend");
     if (world.stores.transforms->GetStructuralVersion() != snapshot.transformStructure ||
-        SnapshotActors(*world.physics) != snapshot.actors ||
-        SnapshotComponents(world) != snapshot.components ||
+        SnapshotActors(*world.physics) != snapshot.actors || SnapshotComponents(world) != snapshot.components ||
         world.physics->bodyIdentityRevision != snapshot.bodyIdentityRevision ||
         world.physics->surfaceRevision != snapshot.surfaceRevision)
         throw std::invalid_argument("World snapshot scene topology has changed");
@@ -633,7 +643,8 @@ std::vector<uint8_t> WorldSnapshot::ToBytes() const
     w.WritePod(gpuState.clockSeconds);
     w.WritePod(gpuState.fixedInput);
     w.WritePod(static_cast<uint64_t>(gpuState.state.size()));
-    for (const auto &bytes : gpuState.state) w.WriteVector(bytes);
+    for (const auto &bytes : gpuState.state)
+        w.WriteVector(bytes);
     w.WriteVector(gpuState.pendingWrenchBodies);
     w.WriteVector(gpuState.poseTargets);
     w.WritePod(static_cast<uint64_t>(participantStates.size()));
@@ -728,9 +739,11 @@ WorldSnapshot WorldSnapshot::FromBytes(const uint8_t *data, size_t size)
     snap.gpuState.clockSeconds = r.ReadPod<float>();
     snap.gpuState.fixedInput = r.ReadPod<PhysicsFixedInputs>();
     snap.gpuState.state.resize(r.ReadCount(sizeof(uint64_t)));
-    for (auto &bytes : snap.gpuState.state) bytes = r.ReadVector<uint8_t>();
+    for (auto &bytes : snap.gpuState.state)
+        bytes = r.ReadVector<uint8_t>();
     snap.gpuState.pendingWrenchBodies = r.ReadVector<uint32_t>();
-    snap.gpuState.poseTargets = r.ReadVector<physics::inxphygpu::InxPhyGpuSceneRuntime::WorldStateSnapshot::PoseTarget>();
+    snap.gpuState.poseTargets =
+        r.ReadVector<physics::inxphygpu::InxPhyGpuSceneRuntime::WorldStateSnapshot::PoseTarget>();
     snap.participantStates.resize(r.ReadCount(4 * sizeof(uint64_t) + 2 * sizeof(uint32_t)));
     for (auto &participant : snap.participantStates) {
         participant.generation = r.ReadPod<uint64_t>();

@@ -93,10 +93,9 @@ bool ParticleGpuCuller::Create(rhi::Device &device, const GpuParticleCullerDesc 
                                                                            &m_finalizePipeline};
     for (size_t index = 0; index < shaders.size(); ++index) {
         auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
-        program->AddBindings(ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_visibleIndices,
-                                                     m_drawIndirectArguments, m_sortDispatchArguments, m_bounds,
-                                                     m_simulationControl, m_sourceIndices, m_ribbonInstances,
-                                                     m_bounds}));
+        program->AddBindings(ParticleBufferBindings(
+            {m_visibility, m_sourceIndirectArguments, m_visibleIndices, m_drawIndirectArguments,
+             m_sortDispatchArguments, m_bounds, m_simulationControl, m_sourceIndices, m_ribbonInstances, m_bounds}));
         *pipelines[index] = std::move(program);
     }
     return true;
@@ -185,10 +184,9 @@ rhi::BindGroupHandle ParticleGpuCuller::ResolveHiZBindGroup(rhi::BufferHandle sc
                                     [sceneHiZ](const auto &entry) { return entry.first == sceneHiZ; });
     if (found != m_hizGroups.end())
         return found->second;
-    const auto group = m_cullPipeline->CreateBindings(
-        ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_visibleIndices, m_drawIndirectArguments,
-                                m_sortDispatchArguments, m_bounds, m_simulationControl, m_sourceIndices,
-                                m_ribbonInstances, sceneHiZ}));
+    const auto group = m_cullPipeline->CreateBindings(ParticleBufferBindings(
+        {m_visibility, m_sourceIndirectArguments, m_visibleIndices, m_drawIndirectArguments, m_sortDispatchArguments,
+         m_bounds, m_simulationControl, m_sourceIndices, m_ribbonInstances, sceneHiZ}));
     m_hizGroups.emplace_back(sceneHiZ, group);
     return group;
 }

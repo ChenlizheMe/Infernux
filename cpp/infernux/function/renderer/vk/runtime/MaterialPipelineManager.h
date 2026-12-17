@@ -1,13 +1,13 @@
 #pragma once
 
-#include <function/renderer/GpuResidency.h>
 #include "MaterialDescriptor.h"
+#include "shader/ShaderProgram.h"
+#include <array>
+#include <function/renderer/GpuResidency.h>
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/vk/VkPipelinePreparation.h>
-#include "shader/ShaderProgram.h"
 #include <function/resources/InxMaterial/InxMaterial.h>
-#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>

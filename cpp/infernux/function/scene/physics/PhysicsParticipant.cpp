@@ -8,11 +8,11 @@
 #include <array>
 #include <atomic>
 #include <core/math/Intervals.h>
-#include <cstring>
 #include <cstddef>
-#include <iterator>
+#include <cstring>
 #include <function/renderer/rhi/RhiCpuComputeWork.h>
 #include <function/renderer/rhi/RhiTensorBuffer.h>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -91,8 +91,7 @@ template <class Value> std::vector<uint8_t> Bytes(const Value &value)
     std::memcpy(result.data(), &value, sizeof(Value));
     return result;
 }
-void AppendMaskedWords(PhysicsParticipant::PreparedStage &work,
-                       const std::shared_ptr<rhi::ComputeKernel> &kernel,
+void AppendMaskedWords(PhysicsParticipant::PreparedStage &work, const std::shared_ptr<rhi::ComputeKernel> &kernel,
                        const std::shared_ptr<rhi::ComputeBuffer> &mask, uint64_t maskOffset,
                        const std::shared_ptr<rhi::ComputeBuffer> &source, uint64_t sourceOffset,
                        const std::shared_ptr<rhi::ComputeBuffer> &target, uint64_t targetOffset, uint64_t bytes)
@@ -102,10 +101,14 @@ void AppendMaskedWords(PhysicsParticipant::PreparedStage &work,
     constexpr auto RW = rhi::ComputeBufferAccess::ReadWrite;
     for (uint64_t offset = 0; offset < bytes;) {
         const auto size = std::min(maximumSliceBytes, bytes - offset);
-        const std::array<uint32_t, 8> parameters{
-            static_cast<uint32_t>(size / sizeof(uint32_t)), 1, static_cast<uint32_t>(maskOffset), 1,
-            0, static_cast<uint32_t>((sourceOffset + offset) / sizeof(uint32_t)),
-            static_cast<uint32_t>((targetOffset + offset) / sizeof(uint32_t)), 0};
+        const std::array<uint32_t, 8> parameters{static_cast<uint32_t>(size / sizeof(uint32_t)),
+                                                 1,
+                                                 static_cast<uint32_t>(maskOffset),
+                                                 1,
+                                                 0,
+                                                 static_cast<uint32_t>((sourceOffset + offset) / sizeof(uint32_t)),
+                                                 static_cast<uint32_t>((targetOffset + offset) / sizeof(uint32_t)),
+                                                 0};
         auto meta = std::make_shared<rhi::ComputeBuffer>(
             *work.host, rhi::ComputeBufferDesc{parameters.size(), rhi::ComputeScalarType::UInt32, 1});
         work.updates.push_back({meta, 0, Bytes(parameters)});
@@ -113,12 +116,15 @@ void AppendMaskedWords(PhysicsParticipant::PreparedStage &work,
         dispatch.kernel = kernel;
         dispatch.buffers = {meta, mask, source, target};
         dispatch.bufferAccesses = {R, R, R, RW};
-        dispatch.bufferSlices = {{0, sizeof(parameters)}, {0, mask->GetByteSize()},
-                                 {0, source->GetByteSize()}, {0, target->GetByteSize()}};
+        dispatch.bufferSlices = {
+            {0, sizeof(parameters)}, {0, mask->GetByteSize()}, {0, source->GetByteSize()}, {0, target->GetByteSize()}};
         dispatch.groupCountX = (parameters[0] + 63u) / 64u;
-        dispatch.proof = rhi::ComputeDispatchProof{
-            {{0, 0, sizeof(parameters)}, {1, maskOffset, sizeof(uint32_t)},
-             {2, sourceOffset + offset, size}, {3, targetOffset + offset, size}}, {}, {}};
+        dispatch.proof = rhi::ComputeDispatchProof{{{0, 0, sizeof(parameters)},
+                                                    {1, maskOffset, sizeof(uint32_t)},
+                                                    {2, sourceOffset + offset, size},
+                                                    {3, targetOffset + offset, size}},
+                                                   {},
+                                                   {}};
         work.dispatches.push_back(std::move(dispatch));
         offset += size;
     }
@@ -715,7 +721,7 @@ std::shared_ptr<PhysicsParticipantOutput> PhysicsParticipant::CaptureOutput(cons
     return result;
 }
 std::vector<std::shared_ptr<PhysicsParticipantOutput>> PhysicsParticipant::FreezeOutputs(uint64_t epoch, uint64_t step,
-                                                                                       bool isFixedStep)
+                                                                                         bool isFixedStep)
 {
     if (!IsReady())
         return {};
@@ -780,9 +786,9 @@ PhysicsGpuWork PhysicsParticipant::PrepareOutput(const std::shared_ptr<PhysicsPa
                     const auto capture = observed.lock();
                     return capture ? self->PrepareOutput(capture) : PhysicsGpuWork{};
                 }};
-    auto packet = rhi::PrepareComputeBatch(host, {}, {}, {},
-                                          {{capture->copySource, capture->storage,
-                                            {capture->sourceByteOffset, 0, capture->layout.GetByteSize()}}});
+    auto packet = rhi::PrepareComputeBatch(
+        host, {}, {}, {},
+        {{capture->copySource, capture->storage, {capture->sourceByteOffset, 0, capture->layout.GetByteSize()}}});
     return {packet, [self, observed, packet] {
                 const auto capture = observed.lock();
                 if (capture && !self->IsRetired() && !capture->IsDone()) {
@@ -1003,8 +1009,7 @@ void PhysicsParticipant::RestoreCheckpoint(const Checkpoint &checkpoint)
 
 std::vector<uint8_t> PhysicsParticipant::EncodeRestoreMetadata(uint32_t count, const ControlPayloads &pending) const
 {
-    const auto limit = std::min<uint64_t>(uint64_t{UINT32_MAX} + 1,
-                                           std::numeric_limits<size_t>::max());
+    const auto limit = std::min<uint64_t>(uint64_t{UINT32_MAX} + 1, std::numeric_limits<size_t>::max());
     uint64_t size = sizeof(count);
     for (const auto &[name, storage] : m_controlStorage) {
         if (size > limit - sizeof(uint32_t) || storage->GetByteSize() > limit - size - sizeof(uint32_t))
@@ -1049,13 +1054,14 @@ PhysicsParticipant::PrepareMaskedRestoreCheckpoint(const Checkpoint &checkpoint)
     prepared.constants = m_restoreConstants;
     if (!prepared.constants) {
         auto &host = m_recipes.at("initialize")->GetHost();
-        prepared.constants = std::make_shared<rhi::ComputeBuffer>(
-            host, rhi::ComputeBufferDesc{2, rhi::ComputeScalarType::UInt32, 1});
+        prepared.constants =
+            std::make_shared<rhi::ComputeBuffer>(host, rhi::ComputeBufferDesc{2, rhi::ComputeScalarType::UInt32, 1});
         prepared.uploads.push_back({prepared.constants, 0, Bytes(std::array<uint32_t, 2>{1, 0})});
     }
     // Preserve prior device authority, plus newer host author writes, before
     // applying the next mask. Never upload a stale complete host record.
-    prepared.ranges.push_back({prepared.metadata, 0, EncodeRestoreMetadata(checkpoint.count, checkpoint.pendingControls)});
+    prepared.ranges.push_back(
+        {prepared.metadata, 0, EncodeRestoreMetadata(checkpoint.count, checkpoint.pendingControls)});
     return prepared;
 }
 
@@ -1076,8 +1082,8 @@ void PhysicsParticipant::ConsumeMaskedRestoreMetadata()
     if (!m_maskedRestoreMetadata)
         return;
     auto &host = m_recipes.at("initialize")->GetHost();
-    const auto values = rhi::CaptureComputeRanges(
-        host, {{m_maskedRestoreMetadata, 0, m_maskedRestoreMetadata->GetByteSize()}});
+    const auto values =
+        rhi::CaptureComputeRanges(host, {{m_maskedRestoreMetadata, 0, m_maskedRestoreMetadata->GetByteSize()}});
     const auto &bytes = values.at(0);
     uint32_t count;
     std::memcpy(&count, bytes.data(), sizeof(count));
@@ -1091,8 +1097,8 @@ void PhysicsParticipant::ConsumeMaskedRestoreMetadata()
             throw std::runtime_error("Device-masked participant control metadata is invalid");
         const auto size = static_cast<size_t>(storage->GetByteSize());
         if (present)
-            pending.emplace(name, std::make_shared<const std::vector<uint8_t>>(
-                                      bytes.data() + offset, bytes.data() + offset + size));
+            pending.emplace(name, std::make_shared<const std::vector<uint8_t>>(bytes.data() + offset,
+                                                                               bytes.data() + offset + size));
         offset += size;
     }
     for (const auto &[name, payload] : m_pendingControls)
@@ -1107,9 +1113,9 @@ void PhysicsParticipant::ConsumeMaskedRestoreMetadata()
         runtime.stageIndices.reset();
 }
 
-void PhysicsParticipant::AppendRestoreMetadataUpdates(
-    const std::shared_ptr<rhi::ComputeBuffer> &target, std::optional<uint32_t> count,
-    const ControlPayloads &pending, std::vector<rhi::ComputeBufferUpdate> &updates) const
+void PhysicsParticipant::AppendRestoreMetadataUpdates(const std::shared_ptr<rhi::ComputeBuffer> &target,
+                                                      std::optional<uint32_t> count, const ControlPayloads &pending,
+                                                      std::vector<rhi::ComputeBufferUpdate> &updates) const
 {
     if (count)
         updates.push_back({target, 0, Bytes(*count)});
@@ -1282,8 +1288,8 @@ PhysicsParticipant::PrepareGpuStage(PhysicsParticipantStage stage, const Physics
         AppendRestoreMetadataUpdates(prefix.deviceMetadata, prefix.countOverride, prefix.controls, result.updates);
         uint64_t offset = sizeof(uint32_t);
         for (const auto &[name, storage] : m_controlStorage) {
-            AppendMaskedWords(prolog, metadataKernel, prefix.deviceMetadata, offset,
-                              prefix.deviceMetadata, offset + sizeof(uint32_t), storage, 0, storage->GetByteSize());
+            AppendMaskedWords(prolog, metadataKernel, prefix.deviceMetadata, offset, prefix.deviceMetadata,
+                              offset + sizeof(uint32_t), storage, 0, storage->GetByteSize());
             AppendMaskedWords(prolog, metadataKernel, m_restoreConstants, 0, m_restoreConstants, sizeof(uint32_t),
                               prefix.deviceMetadata, offset, sizeof(uint32_t));
             offset += sizeof(uint32_t) + storage->GetByteSize();
@@ -1333,8 +1339,8 @@ PhysicsParticipant::PrepareGpuStage(PhysicsParticipantStage stage, const Physics
             else
                 upload(runtime.timing, inputs.timing);
             if (indices && device)
-                AppendMaskedWords(prolog, metadataKernel, m_restoreConstants, 0, prefix.deviceMetadata, 0,
-                                  storage, offsetof(PhysicsParticipantIndices, count), sizeof(uint32_t));
+                AppendMaskedWords(prolog, metadataKernel, m_restoreConstants, 0, prefix.deviceMetadata, 0, storage,
+                                  offsetof(PhysicsParticipantIndices, count), sizeof(uint32_t));
         }
         if (!result.updates.empty())
             result.accepted = [self = shared_from_this(), runtimeSlot, runtime = std::move(runtime)]() mutable {
@@ -1364,8 +1370,7 @@ PhysicsParticipant::PrepareGpuStage(PhysicsParticipantStage stage, const Physics
 
 std::optional<PhysicsParticipant::DeviceRigidExchange>
 PhysicsParticipant::PrepareDeviceRigidExchange(const PhysicsParticipantStageInputs &inputs, const Prefix &prefix,
-                                               uint32_t runtimeSlot,
-                                               std::shared_ptr<rhi::ComputeKernel> metadataKernel)
+                                               uint32_t runtimeSlot, std::shared_ptr<rhi::ComputeKernel> metadataKernel)
 {
     constexpr auto stage = PhysicsParticipantStage::Exchange;
     if (prefix.rigidBodyIds.empty() || !(prefix.stages & PhysicsParticipantStageBit(stage)))

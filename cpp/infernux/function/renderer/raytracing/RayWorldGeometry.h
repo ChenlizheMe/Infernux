@@ -37,10 +37,8 @@ struct RayWorldGeometryBinding
 
 [[nodiscard]] rhi::SubmissionTicket
 RayGeometryProducer(const std::shared_ptr<const RayWorldGeometryPublication> &publication) noexcept;
-[[nodiscard]] bool
-IsRayGeometryReady(const std::shared_ptr<const RayWorldGeometryPublication> &publication) noexcept;
-[[nodiscard]] std::string
-RayGeometryProgress(const std::shared_ptr<const RayWorldGeometryPublication> &publication);
+[[nodiscard]] bool IsRayGeometryReady(const std::shared_ptr<const RayWorldGeometryPublication> &publication) noexcept;
+[[nodiscard]] std::string RayGeometryProgress(const std::shared_ptr<const RayWorldGeometryPublication> &publication);
 
 /// Device-local presentation of immutable World geometry requested by a view.
 /// All request, upload and publication operations run on the frame owner.

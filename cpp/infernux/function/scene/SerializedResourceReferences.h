@@ -31,8 +31,9 @@ CollectDirectSceneResourceReferences(const nlohmann::json &document);
 // A compact import product. The fingerprint is the existing AtomicFileState
 // fingerprint of the exact source bytes, so unobserved external edits cannot
 // reuse references from the previous import.
-[[nodiscard]] std::string SerializeSceneResourceReferenceIndex(
-    const std::vector<DirectSceneResourceReference> &references, uint64_t sourceFingerprint);
+[[nodiscard]] std::string
+SerializeSceneResourceReferenceIndex(const std::vector<DirectSceneResourceReference> &references,
+                                     uint64_t sourceFingerprint);
 [[nodiscard]] std::optional<std::vector<DirectSceneResourceReference>>
 ReadSceneResourceReferenceIndex(const std::string &serialized, uint64_t sourceFingerprint);
 

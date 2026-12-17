@@ -29,9 +29,15 @@ class SceneShadowCasterGroups
   public:
     static constexpr uint32_t GroupSize = 64;
 
-    void Clear() noexcept { m_groups.clear(); }
+    void Clear() noexcept
+    {
+        m_groups.clear();
+    }
 
-    [[nodiscard]] size_t GroupCount() const noexcept { return m_groups.size(); }
+    [[nodiscard]] size_t GroupCount() const noexcept
+    {
+        return m_groups.size();
+    }
 
     template <typename ReadCaster> void RefreshGroup(size_t groupIndex, ReadCaster read)
     {
@@ -188,15 +194,16 @@ class SceneShadowMeshDemand
     bool Prepare(const lighting::ShadowFrame &frame)
     {
         if (frame.views.size() == m_views.size() &&
-            std::equal(frame.views.begin(), frame.views.end(), m_views.begin(), [](const auto &shadow, const auto &view) {
-                return shadow.cullingMask == view.layers && shadow.viewProjection == view.projection &&
-                       shadow.cullingSphere == view.cullingSphere &&
-                       shadow.cullingPlaneCount == view.cullingPlaneCount &&
-                       std::equal(shadow.cullingPlanes.begin(),
-                                  shadow.cullingPlanes.begin() + shadow.cullingPlaneCount,
-                                  view.cullingPlanes.begin()) &&
-                       (shadow.type == lighting::ShadowViewType::DirectionalCascade) == view.ignoreNearPlane;
-            }))
+            std::equal(frame.views.begin(), frame.views.end(), m_views.begin(),
+                       [](const auto &shadow, const auto &view) {
+                           return shadow.cullingMask == view.layers && shadow.viewProjection == view.projection &&
+                                  shadow.cullingSphere == view.cullingSphere &&
+                                  shadow.cullingPlaneCount == view.cullingPlaneCount &&
+                                  std::equal(shadow.cullingPlanes.begin(),
+                                             shadow.cullingPlanes.begin() + shadow.cullingPlaneCount,
+                                             view.cullingPlanes.begin()) &&
+                                  (shadow.type == lighting::ShadowViewType::DirectionalCascade) == view.ignoreNearPlane;
+                       }))
             return false;
 
         m_views.clear();
@@ -204,10 +211,9 @@ class SceneShadowMeshDemand
         for (const auto &shadow : frame.views) {
             Frustum frustum;
             frustum.ExtractFromMatrix(shadow.viewProjection);
-            m_views.push_back(
-                {frustum, shadow.viewProjection, shadow.cullingSphere, shadow.cullingPlanes,
-                 shadow.cullingPlaneCount, shadow.cullingMask,
-                 shadow.type == lighting::ShadowViewType::DirectionalCascade});
+            m_views.push_back({frustum, shadow.viewProjection, shadow.cullingSphere, shadow.cullingPlanes,
+                               shadow.cullingPlaneCount, shadow.cullingMask,
+                               shadow.type == lighting::ShadowViewType::DirectionalCascade});
         }
         return true;
     }
@@ -222,9 +228,8 @@ class SceneShadowMeshDemand
                 continue;
             if (!deviceBounds && OutsideSphere(draw.worldBounds, view.cullingSphere))
                 continue;
-            if (deviceBounds ||
-                (view.frustum.IntersectsAABB(draw.worldBounds, view.ignoreNearPlane) &&
-                 IntersectsPlanes(draw.worldBounds, view.cullingPlanes.data(), view.cullingPlaneCount)))
+            if (deviceBounds || (view.frustum.IntersectsAABB(draw.worldBounds, view.ignoreNearPlane) &&
+                                 IntersectsPlanes(draw.worldBounds, view.cullingPlanes.data(), view.cullingPlaneCount)))
                 return true;
         }
         return false;
@@ -243,9 +248,8 @@ class SceneShadowMeshDemand
                 continue;
             if (!deviceBounds && OutsideSphere(draw.worldBounds, view.cullingSphere))
                 continue;
-            if (deviceBounds ||
-                (view.frustum.IntersectsAABB(draw.worldBounds, view.ignoreNearPlane) &&
-                 IntersectsPlanes(draw.worldBounds, view.cullingPlanes.data(), view.cullingPlaneCount)))
+            if (deviceBounds || (view.frustum.IntersectsAABB(draw.worldBounds, view.ignoreNearPlane) &&
+                                 IntersectsPlanes(draw.worldBounds, view.cullingPlanes.data(), view.cullingPlaneCount)))
                 mask |= uint64_t{1} << index;
         }
         return mask;
@@ -275,8 +279,9 @@ class SceneShadowMeshDemand
             const uint64_t bit = uint64_t{1} << index;
             const glm::vec4 *sphere = view.cullingSphere.w > 0.0f ? &view.cullingSphere : nullptr;
             const glm::vec4 *planes = view.cullingPlaneCount > 0 ? view.cullingPlanes.data() : nullptr;
-            groups.ForEachVisible(view.frustum, view.layers, view.ignoreNearPlane, read,
-                                  [&](uint32_t draw) { masks[draw] |= bit; }, sphere, planes, view.cullingPlaneCount);
+            groups.ForEachVisible(
+                view.frustum, view.layers, view.ignoreNearPlane, read, [&](uint32_t draw) { masks[draw] |= bit; },
+                sphere, planes, view.cullingPlaneCount);
         }
     }
 

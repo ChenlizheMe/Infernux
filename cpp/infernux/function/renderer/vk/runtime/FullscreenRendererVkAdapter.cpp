@@ -22,8 +22,7 @@ namespace
 class VulkanFullscreenRendererHost final : public FullscreenRendererHost
 {
   public:
-    explicit VulkanFullscreenRendererHost(InxVkCoreModular &core)
-        : m_core(core)
+    explicit VulkanFullscreenRendererHost(InxVkCoreModular &core) : m_core(core)
     {
     }
 

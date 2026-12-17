@@ -58,10 +58,9 @@ void RenderPoseBuffer::PublishWithProducer(const std::shared_ptr<rhi::ComputeBuf
         (m_value && !models->GetHost().SharesServicesWith(m_value->models->GetHost())))
         throw std::invalid_argument("Pose publication must use one rendering device and compute host");
 
-    std::shared_ptr<const RenderPoseValue> next = std::make_shared<RenderPoseValue>(
-        RenderPoseValue{models->Freeze(), bounds->Freeze(), m_identity, ++m_generation, m_count, firstModel,
-                        firstBounds, producer.value_or(rhi::SubmissionTicket{}), producer.has_value(),
-                        std::move(sliceLease)});
+    std::shared_ptr<const RenderPoseValue> next = std::make_shared<RenderPoseValue>(RenderPoseValue{
+        models->Freeze(), bounds->Freeze(), m_identity, ++m_generation, m_count, firstModel, firstBounds,
+        producer.value_or(rhi::SubmissionTicket{}), producer.has_value(), std::move(sliceLease)});
     std::atomic_store_explicit(&m_value, std::move(next), std::memory_order_release);
 }
 } // namespace infernux

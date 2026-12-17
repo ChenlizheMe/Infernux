@@ -3,8 +3,8 @@
 #include "SceneRenderGraph.h"
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
-#include "particle/ParticleGpuSystemManager.h"
 #include "host/RendererBackendHost.h"
+#include "particle/ParticleGpuSystemManager.h"
 #include <algorithm>
 #include <function/scene/LightingData.h>
 #include <function/scene/SceneManager.h>
@@ -199,8 +199,8 @@ void InxRenderer::RecordFramePerformanceSample(const RenderFrameResult &result, 
     auto &sample = m_framePerformanceSample;
     sample.frame = m_frameCount;
     sample.opportunity = m_frameWorkOwner->Opportunity();
-    sample.startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         m_framePerformanceStart.time_since_epoch()).count();
+    sample.startNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(m_framePerformanceStart.time_since_epoch()).count();
     sample.frameMs = std::chrono::duration<double, std::milli>(drawEnd - m_framePerformanceStart).count();
     sample.hostMs = std::chrono::duration<double, std::milli>(FrameClock::now() - m_framePerformanceStart).count();
     sample.lateWorkMs = lateWorkMs;
@@ -290,8 +290,8 @@ RendererFramePerformanceSnapshot InxRenderer::GetFramePerformanceWindow() const
             if (lower == upper)
                 return std::pair<double, size_t>{upperVal, upper};
             const double lowerVal = *std::max_element(scratch.begin(), scratch.begin() + static_cast<ptrdiff_t>(upper));
-            return std::pair<double, size_t>{
-                lowerVal + (upperVal - lowerVal) * (position - static_cast<double>(lower)), upper};
+            return std::pair<double, size_t>{lowerVal + (upperVal - lowerVal) * (position - static_cast<double>(lower)),
+                                             upper};
         };
         const auto [p99, end99] = selectFraction(0.99, count);
         const auto [p95, end95] = selectFraction(0.95, end99 + 1);
@@ -414,4 +414,3 @@ RendererUIPerformanceSnapshot InxRenderer::GetUIPerformanceSnapshot(size_t maxSa
 }
 
 } // namespace infernux
-

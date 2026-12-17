@@ -812,7 +812,8 @@ void AssetRegistry::ObserveAssetLoad()
             m_frameWork->ObserveResource(FrameWorkResource::Cpu, completed.ticket->m_executionNanoseconds,
                                          completed.frame, completed.grant);
             if (completed.grant && !completed.ticket->m_failure)
-                m_cpuPreparationNanoseconds[completed.ticket->m_resourceType] = completed.ticket->m_executionNanoseconds;
+                m_cpuPreparationNanoseconds[completed.ticket->m_resourceType] =
+                    completed.ticket->m_executionNanoseconds;
         }
         FinishPreparedAssetLoad(completed.ticket);
     }
@@ -953,10 +954,10 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
         const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
         const auto read = ticket->m_workerPlan.read;
         const auto range = cpuPreparation ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
-                           : managed ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(resource),
-                                                       m_readRates[static_cast<size_t>(read.kind)],
-                                                       m_loadControlNanoseconds[ticket->m_resourceType])
-                                     : detail::FileIoWindow{read.bytes, 0};
+                           : managed      ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(resource),
+                                                           m_readRates[static_cast<size_t>(read.kind)],
+                                                           m_loadControlNanoseconds[ticket->m_resourceType])
+                                          : detail::FileIoWindow{read.bytes, 0};
         if (managed && !m_frameWork->CanAdmitResource(resource, range.prediction, true))
             return false;
         auto claim = ticket->m_storageClaim;
@@ -1110,16 +1111,16 @@ FrameWorkSource AssetRegistry::GetAssetLoadWorkSource(FrameWorkOwner &owner)
                 continue;
             const auto read = ticket->m_workerPlan.read;
             const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
-            const auto range = cpuPreparation ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
-                                              : PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
-                                                                 m_loadControlNanoseconds[ticket->m_resourceType]);
+            const auto range = cpuPreparation
+                                   ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
+                                   : PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
+                                                    m_loadControlNanoseconds[ticket->m_resourceType]);
             if (!m_frameWork->CanAdmitResource(resource, range.prediction, true))
                 continue;
             const auto bytes = ticket->m_workerPlan.storageBytes;
             if (ticket->m_storageClaim || !bytes || m_frameWork->CanReserveCpuStorage(bytes) ||
                 bytes > m_frameWork->CpuStorageLimit() || !IsAssetLoadContentCurrent(ticket) ||
-                (!ticket->m_replaceMesh && m_loadedAssets.find(ticket->m_guid) != m_loadedAssets.end()))
-            {
+                (!ticket->m_replaceMesh && m_loadedAssets.find(ticket->m_guid) != m_loadedAssets.end())) {
                 facts.host = {ticket->m_token, 0, true, false};
                 facts.ioReady = !cpuPreparation;
             }
@@ -1186,8 +1187,7 @@ PreparedMaterialLoad AssetRegistry::GetPreparedMaterial(const std::shared_ptr<As
         throw std::invalid_argument("Prepared material requires a Material load ticket from this registry");
     const auto mutation = m_assetMutationGenerations.find(ticket->m_guid);
     if (!IsAssetLoadContentCurrent(ticket) || ticket->m_committed ||
-        ticket->m_expectedMutationGeneration !=
-            (mutation == m_assetMutationGenerations.end() ? 0 : mutation->second) ||
+        ticket->m_expectedMutationGeneration != (mutation == m_assetMutationGenerations.end() ? 0 : mutation->second) ||
         m_assetDb->IsStagingRuntimeArtifact(ticket->m_guid, ResourceType::Material))
         throw AssetLoadSuperseded("Prepared material load is no longer current: " + ticket->m_guid);
     if (!ticket->IsComplete())

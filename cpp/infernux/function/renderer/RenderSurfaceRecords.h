@@ -39,8 +39,7 @@ class RenderSurfaceRecords final
     {
         return std::equal(m_records.begin(), m_records.end(), records.begin(), records.end(),
                           [](const auto &a, const auto &b) {
-                              return a.lighting == b.lighting && a.identity == b.identity &&
-                                     a.revisions == b.revisions;
+                              return a.lighting == b.lighting && a.identity == b.identity && a.revisions == b.revisions;
                           });
     }
 

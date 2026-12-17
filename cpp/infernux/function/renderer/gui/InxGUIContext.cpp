@@ -340,7 +340,7 @@ bool DrawNumericDrag(const char *label, ImGuiDataType type, void *data, float sp
     const char *original = active ? g.InputTextState.TextToRevertTo.Data : "";
     ImStrncpy(text, original, IM_COUNTOF(text));
     const bool enter = ImGui::InputText(label, text, IM_COUNTOF(text),
-                                       ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+                                        ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
     g.LastItemData.StatusFlags &= ~ImGuiItemStatusFlags_Edited;
     if ((!enter && !ImGui::IsItemDeactivatedAfterEdit()) || !text[0] || std::strcmp(text, original) == 0)
         return false;
@@ -358,10 +358,15 @@ bool DrawNumericDrag(const char *label, ImGuiDataType type, void *data, float sp
         return true;
     };
     switch (type) {
-    case ImGuiDataType_Float: return apply(static_cast<float *>(data));
-    case ImGuiDataType_S32: return apply(static_cast<int *>(data));
-    case ImGuiDataType_S64: return apply(static_cast<int64_t *>(data));
-    default: IM_ASSERT(false); return false;
+    case ImGuiDataType_Float:
+        return apply(static_cast<float *>(data));
+    case ImGuiDataType_S32:
+        return apply(static_cast<int *>(data));
+    case ImGuiDataType_S64:
+        return apply(static_cast<int64_t *>(data));
+    default:
+        IM_ASSERT(false);
+        return false;
     }
 }
 
@@ -1102,7 +1107,6 @@ uint64_t InxGUIContext::FlagsCombo(const std::string &label, uint64_t value, con
     return value;
 }
 
-
 namespace
 {
 // ─── Unity-style popup / menu chrome ─────────────────────────────────────
@@ -1528,7 +1532,6 @@ void InxGUIContext::SetTooltip(const std::string &text)
     ImGui::SetTooltip("%s", text.c_str());
 }
 
-
 int InxGUIContext::SearchableCombo(const std::string &id, int currentItem, const std::vector<std::string> &items,
                                    float width, int maxVisibleItems, const std::string &searchHint,
                                    const std::string &emptyText)
@@ -1696,7 +1699,6 @@ int InxGUIContext::SearchableCombo(const std::string &id, int currentItem, const
     return result;
 }
 
-
 std::vector<PropertyChange> InxGUIContext::RenderPropertyBatch(const std::vector<PropertyDesc> &descriptors,
                                                                float labelWidth, int *activeIndex,
                                                                int *deactivatedAfterEditIndex)
@@ -1792,8 +1794,8 @@ std::vector<PropertyChange> InxGUIContext::RenderPropertyBatch(const std::vector
                     const ImGuiSliderFlags flags = d.hasRange ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
                     MonoValueFontScope mono(d.widgetId.c_str());
                     DrawNumericDrag(d.widgetId.c_str(), ImGuiDataType_S64, &val, d.speed,
-                                      d.hasRange ? &d.intRangeMin : nullptr, d.hasRange ? &d.intRangeMax : nullptr,
-                                      nullptr, flags);
+                                    d.hasRange ? &d.intRangeMin : nullptr, d.hasRange ? &d.intRangeMax : nullptr,
+                                    nullptr, flags);
                     HandleDragCapture();
                 }
                 if (captureSemantics)

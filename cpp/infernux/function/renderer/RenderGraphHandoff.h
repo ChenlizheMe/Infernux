@@ -25,9 +25,8 @@ struct GraphResourceHandoffs
 };
 
 /// A publication consumes the last version and declares its next layout.
-inline void DeclareGraphTextureHandoff(GraphSchedulePass &pass, GraphResourceHandle texture,
-                                       rhi::TextureLayout layout, rhi::PipelineStage shaderStages,
-                                       bool onlyIfUsed = false)
+inline void DeclareGraphTextureHandoff(GraphSchedulePass &pass, GraphResourceHandle texture, rhi::TextureLayout layout,
+                                       rhi::PipelineStage shaderStages, bool onlyIfUsed = false)
 {
     if (!texture.IsValid())
         return;
@@ -67,7 +66,7 @@ inline void DeclareGraphBufferHandoff(GraphSchedulePass &pass, GraphResourceHand
 
 template <typename ResolveTexture, typename ResolveBuffer>
 void DeclareGraphResourceHandoffs(GraphSchedulePass &pass, const GraphResourceHandoffs &handoffs,
-                                   const ResolveTexture &texture, const ResolveBuffer &buffer)
+                                  const ResolveTexture &texture, const ResolveBuffer &buffer)
 {
     for (const auto &handoff : handoffs.textures)
         DeclareGraphTextureHandoff(pass, texture(handoff.name), handoff.layout, handoff.shaderStages, true);

@@ -64,7 +64,7 @@ struct GraphPassDeclaration
 };
 
 [[nodiscard]] inline GraphScheduleAccess DescribeGraphRasterAccess(GraphResourceHandle resource,
-                                                                  GraphRasterAccess attachment) noexcept
+                                                                   GraphRasterAccess attachment) noexcept
 {
     using Access = rhi::Access;
     using Stage = rhi::PipelineStage;
@@ -116,13 +116,34 @@ struct GraphPreparedBindings
 class RhiRenderGraphProgram
 {
   public:
-    [[nodiscard]] GraphResourceVersions &ResourceVersions() noexcept { return m_versions; }
-    [[nodiscard]] const GraphResourceVersions &ResourceVersions() const noexcept { return m_versions; }
-    [[nodiscard]] GraphResourceImports &BufferImports() noexcept { return m_bufferImports; }
-    [[nodiscard]] const GraphResourceImports &BufferImports() const noexcept { return m_bufferImports; }
-    [[nodiscard]] GraphResourceImports &TextureImports() noexcept { return m_textureImports; }
-    [[nodiscard]] const GraphResourceImports &TextureImports() const noexcept { return m_textureImports; }
-    [[nodiscard]] GraphPersistentTextureImports &PersistentTextures() noexcept { return m_persistentTextures; }
+    [[nodiscard]] GraphResourceVersions &ResourceVersions() noexcept
+    {
+        return m_versions;
+    }
+    [[nodiscard]] const GraphResourceVersions &ResourceVersions() const noexcept
+    {
+        return m_versions;
+    }
+    [[nodiscard]] GraphResourceImports &BufferImports() noexcept
+    {
+        return m_bufferImports;
+    }
+    [[nodiscard]] const GraphResourceImports &BufferImports() const noexcept
+    {
+        return m_bufferImports;
+    }
+    [[nodiscard]] GraphResourceImports &TextureImports() noexcept
+    {
+        return m_textureImports;
+    }
+    [[nodiscard]] const GraphResourceImports &TextureImports() const noexcept
+    {
+        return m_textureImports;
+    }
+    [[nodiscard]] GraphPersistentTextureImports &PersistentTextures() noexcept
+    {
+        return m_persistentTextures;
+    }
     [[nodiscard]] const GraphPersistentTextureImports &PersistentTextures() const noexcept
     {
         return m_persistentTextures;
@@ -141,8 +162,14 @@ class RhiRenderGraphProgram
         m_persistentTextures.Bind(resource, std::move(binding));
     }
 
-    [[nodiscard]] GraphResourceHandle ImportBuffer(uint64_t key) { return Import(m_bufferImports, key); }
-    [[nodiscard]] GraphResourceHandle ImportTexture(uint64_t key) { return Import(m_textureImports, key); }
+    [[nodiscard]] GraphResourceHandle ImportBuffer(uint64_t key)
+    {
+        return Import(m_bufferImports, key);
+    }
+    [[nodiscard]] GraphResourceHandle ImportTexture(uint64_t key)
+    {
+        return Import(m_textureImports, key);
+    }
     [[nodiscard]] GraphResourceHandle AddPreparedResource(GraphResourceDeclaration declaration = {})
     {
         const auto resource = m_versions.Add();
@@ -158,16 +185,34 @@ class RhiRenderGraphProgram
             m_resources.resize(static_cast<size_t>(id) + 1);
         return m_resources[id];
     }
-    [[nodiscard]] GraphResourceDeclaration &Resource(uint32_t id) noexcept { return m_resources[id]; }
-    [[nodiscard]] const GraphResourceDeclaration &Resource(uint32_t id) const noexcept { return m_resources[id]; }
+    [[nodiscard]] GraphResourceDeclaration &Resource(uint32_t id) noexcept
+    {
+        return m_resources[id];
+    }
+    [[nodiscard]] const GraphResourceDeclaration &Resource(uint32_t id) const noexcept
+    {
+        return m_resources[id];
+    }
 
-    [[nodiscard]] RenderGraphStructureCompiler &StructureCompiler() noexcept { return m_structure; }
-    [[nodiscard]] const RenderGraphStructureCompiler &StructureCompiler() const noexcept { return m_structure; }
+    [[nodiscard]] RenderGraphStructureCompiler &StructureCompiler() noexcept
+    {
+        return m_structure;
+    }
+    [[nodiscard]] const RenderGraphStructureCompiler &StructureCompiler() const noexcept
+    {
+        return m_structure;
+    }
 
     // Pass ids index the versioned declarations. A recompile keeps them;
     // resetting the graph scope invalidates them and their resource handles.
-    [[nodiscard]] std::vector<GraphSchedulePass> &Declarations() noexcept { return m_declarations; }
-    [[nodiscard]] const std::vector<GraphSchedulePass> &Declarations() const noexcept { return m_declarations; }
+    [[nodiscard]] std::vector<GraphSchedulePass> &Declarations() noexcept
+    {
+        return m_declarations;
+    }
+    [[nodiscard]] const std::vector<GraphSchedulePass> &Declarations() const noexcept
+    {
+        return m_declarations;
+    }
     [[nodiscard]] GraphPassHandle AddPass(GraphPassDeclaration pass, std::optional<rhi::QueueRole> queue = {})
     {
         const GraphPassHandle handle{m_versions.Scope(), static_cast<uint32_t>(m_declarations.size())};
@@ -176,8 +221,14 @@ class RhiRenderGraphProgram
         m_passDeclarations.emplace_back(std::move(pass));
         return handle;
     }
-    [[nodiscard]] GraphPassDeclaration &Pass(uint32_t pass) noexcept { return m_passDeclarations[pass]; }
-    [[nodiscard]] const GraphPassDeclaration &Pass(uint32_t pass) const noexcept { return m_passDeclarations[pass]; }
+    [[nodiscard]] GraphPassDeclaration &Pass(uint32_t pass) noexcept
+    {
+        return m_passDeclarations[pass];
+    }
+    [[nodiscard]] const GraphPassDeclaration &Pass(uint32_t pass) const noexcept
+    {
+        return m_passDeclarations[pass];
+    }
     [[nodiscard]] uint32_t FindPass(std::string_view name) const noexcept
     {
         const auto found = std::find_if(m_passDeclarations.begin(), m_passDeclarations.end(),
@@ -215,8 +266,14 @@ class RhiRenderGraphProgram
             m_work.resize(static_cast<size_t>(pass) + 1);
         return m_work[pass];
     }
-    [[nodiscard]] GraphPassWork &PassWork(uint32_t pass) noexcept { return m_work[pass]; }
-    [[nodiscard]] const GraphPassWork &PassWork(uint32_t pass) const noexcept { return m_work[pass]; }
+    [[nodiscard]] GraphPassWork &PassWork(uint32_t pass) noexcept
+    {
+        return m_work[pass];
+    }
+    [[nodiscard]] const GraphPassWork &PassWork(uint32_t pass) const noexcept
+    {
+        return m_work[pass];
+    }
     [[nodiscard]] const GraphPassWork *FindPassWork(uint32_t pass) const noexcept
     {
         return pass < m_work.size() ? &m_work[pass] : nullptr;
@@ -224,8 +281,14 @@ class RhiRenderGraphProgram
 
     [[nodiscard]] bool CompileSubmissions(std::string &error);
 
-    [[nodiscard]] const rhi::SubmissionPlan &Plan() const noexcept { return m_plan; }
-    [[nodiscard]] const GraphRecordingRanges &RecordingRanges() const noexcept { return m_ranges; }
+    [[nodiscard]] const rhi::SubmissionPlan &Plan() const noexcept
+    {
+        return m_plan;
+    }
+    [[nodiscard]] const GraphRecordingRanges &RecordingRanges() const noexcept
+    {
+        return m_ranges;
+    }
 
     template <typename Visitor> void VisitRecordingPasses(uint32_t head, const Visitor &visit) const
     {
@@ -236,19 +299,21 @@ class RhiRenderGraphProgram
     }
 
     void RecordPassWork(uint32_t head, const rhi::CommandEncoder &encoder, const char *name, void *adapter,
-                        rhi::TransferCommandEncoder transfer,
-                        const rhi::ComputePassContext::DispatchObserver &observe,
+                        rhi::TransferCommandEncoder transfer, const rhi::ComputePassContext::DispatchObserver &observe,
                         const rhi::GraphicsCommandEncoder &graphics = {}) const
     {
         if (m_passDeclarations[head].computeScope == UINT32_MAX) {
             PassWork(head).Record(encoder, name, adapter, transfer, observe, graphics);
             return;
         }
-        rhi::RecordComputePass(encoder, name, [&](rhi::ComputePassContext &context) {
-            VisitRecordingPasses(head, [&](uint32_t pass) {
-                std::get<rhi::ComputePassExecuteCallback>(PassWork(pass).commands)(context);
-            });
-        }, transfer, observe);
+        rhi::RecordComputePass(
+            encoder, name,
+            [&](rhi::ComputePassContext &context) {
+                VisitRecordingPasses(head, [&](uint32_t pass) {
+                    std::get<rhi::ComputePassExecuteCallback>(PassWork(pass).commands)(context);
+                });
+            },
+            transfer, observe);
     }
 
     [[nodiscard]] const GraphResourceAccessSummary &ResourceAccesses(uint32_t resource) const noexcept
@@ -263,7 +328,7 @@ class RhiRenderGraphProgram
         return description;
     }
     [[nodiscard]] GraphTransientStorage DescribeTransientStorage(uint32_t id, bool preserveStorage,
-                                                                  bool keepWithoutPass = false) const
+                                                                 bool keepWithoutPass = false) const
     {
         const auto &resource = Resource(id);
         const bool buffer = resource.type == GraphResourceType::Buffer;
@@ -276,7 +341,8 @@ class RhiRenderGraphProgram
             if (!work || !work->executionGate) {
                 const auto &writes = m_declarations[pass].writes;
                 canAlias = std::any_of(writes.begin(), writes.end(), [id](const auto &write) {
-                    return write.resource.id == id && (write.usage & GraphResourceUsage::Discard) != GraphResourceUsage::None;
+                    return write.resource.id == id &&
+                           (write.usage & GraphResourceUsage::Discard) != GraphResourceUsage::None;
                 });
                 if (!buffer && !canAlias)
                     if (const auto *raster = FindRasterDeclaration(pass))
@@ -299,17 +365,26 @@ class RhiRenderGraphProgram
         }
         return CompileRenderGraphTransientStorage(m_structure.Result(), topology, m_ranges, storage);
     }
-    void BindTransientOwners(std::vector<uint32_t> owners) { m_transientOwners = std::move(owners); }
+    void BindTransientOwners(std::vector<uint32_t> owners)
+    {
+        m_transientOwners = std::move(owners);
+    }
     [[nodiscard]] uint32_t TransientOwner(uint32_t resource) const noexcept
     {
         return resource < m_transientOwners.size() ? m_transientOwners[resource] : resource;
     }
-    [[nodiscard]] GraphTransientImages &TransientImages() noexcept { return m_transientImages; }
-    [[nodiscard]] const GraphTransientImages &TransientImages() const noexcept { return m_transientImages; }
+    [[nodiscard]] GraphTransientImages &TransientImages() noexcept
+    {
+        return m_transientImages;
+    }
+    [[nodiscard]] const GraphTransientImages &TransientImages() const noexcept
+    {
+        return m_transientImages;
+    }
 
-    [[nodiscard]] const rhi::BufferResource *
-    AllocateTransientBuffer(uint32_t owner, rhi::Device &device, const rhi::BufferDesc &description,
-                            std::function<void(rhi::BufferHandle)> retire = {})
+    [[nodiscard]] const rhi::BufferResource *AllocateTransientBuffer(uint32_t owner, rhi::Device &device,
+                                                                     const rhi::BufferDesc &description,
+                                                                     std::function<void(rhi::BufferHandle)> retire = {})
     {
         if (m_transientBuffers.size() <= owner)
             m_transientBuffers.resize(static_cast<size_t>(owner) + 1);
@@ -322,8 +397,14 @@ class RhiRenderGraphProgram
     {
         return owner < m_transientBuffers.size() ? m_transientBuffers[owner].get() : nullptr;
     }
-    [[nodiscard]] const auto &TransientBuffers() const noexcept { return m_transientBuffers; }
-    void ReleaseTransientBuffers() noexcept { m_transientBuffers.clear(); }
+    [[nodiscard]] const auto &TransientBuffers() const noexcept
+    {
+        return m_transientBuffers;
+    }
+    void ReleaseTransientBuffers() noexcept
+    {
+        m_transientBuffers.clear();
+    }
 
     void RetainReusableImages()
     {
@@ -332,18 +413,18 @@ class RhiRenderGraphProgram
     }
 
     template <typename AllocateImage>
-    [[nodiscard]] const GraphTransientStorage *AllocateTransientStorage(
-        const std::vector<GraphTransientStorage> &allocations, rhi::Device &device, const AllocateImage &allocateImage,
-        const std::function<void(rhi::BufferHandle)> &retireBuffer = {})
+    [[nodiscard]] const GraphTransientStorage *
+    AllocateTransientStorage(const std::vector<GraphTransientStorage> &allocations, rhi::Device &device,
+                             const AllocateImage &allocateImage,
+                             const std::function<void(rhi::BufferHandle)> &retireBuffer = {})
     {
         std::vector<bool> usedOutsideGraphics;
         if (m_transientImages.HasReusable()) {
             usedOutsideGraphics.resize(m_versions.Size());
             for (const auto pass : m_structure.Result().schedule.order) {
                 if (PassQueue(pass) != rhi::QueueRole::Graphics)
-                    m_declarations[pass].VisitAccesses([&](const auto &use, bool) {
-                        usedOutsideGraphics[TransientOwner(use.resource.id)] = true;
-                    });
+                    m_declarations[pass].VisitAccesses(
+                        [&](const auto &use, bool) { usedOutsideGraphics[TransientOwner(use.resource.id)] = true; });
             }
         }
         for (const auto &entry : allocations) {
@@ -355,7 +436,8 @@ class RhiRenderGraphProgram
                 if (!texture)
                     return &entry;
                 m_transientImages.Bind(id, {*image, std::move(texture), {}});
-            } else if (!AllocateTransientBuffer(id, device, std::get<rhi::BufferDesc>(entry.description), retireBuffer)) {
+            } else if (!AllocateTransientBuffer(id, device, std::get<rhi::BufferDesc>(entry.description),
+                                                retireBuffer)) {
                 return &entry;
             }
         }
@@ -388,7 +470,10 @@ class RhiRenderGraphProgram
             uses.clear();
     }
 
-    [[nodiscard]] GraphRasterDeclaration &DeclareRasterPass(uint32_t pass) { return m_rasterDeclarations[pass]; }
+    [[nodiscard]] GraphRasterDeclaration &DeclareRasterPass(uint32_t pass)
+    {
+        return m_rasterDeclarations[pass];
+    }
 
     [[nodiscard]] GraphRasterTarget RasterTarget(GraphResourceHandle resource) const noexcept
     {
@@ -405,8 +490,8 @@ class RhiRenderGraphProgram
             declaration.reads.emplace_back(previous, true);
         } else {
             // The scheduler decides whether a full overwrite can drop the attachment producer.
-            declaration.reads.emplace_back(previous, Usage::Read | Usage::VersionDependency |
-                                                         Usage::AttachmentDependency);
+            declaration.reads.emplace_back(previous,
+                                           Usage::Read | Usage::VersionDependency | Usage::AttachmentDependency);
         }
         declaration.writes.push_back(DescribeGraphRasterAccess(output, attachment));
     }
@@ -437,7 +522,8 @@ class RhiRenderGraphProgram
         }
     }
 
-    void CompileDeclaredRasterPass(uint32_t pass, uint32_t position, const GraphPreparedBindings::ResolveRasterImage &resolve);
+    void CompileDeclaredRasterPass(uint32_t pass, uint32_t position,
+                                   const GraphPreparedBindings::ResolveRasterImage &resolve);
 
   private:
     void CompileRasterPass(uint32_t pass, uint32_t position, rhi::RasterPassDescription description,
@@ -524,7 +610,10 @@ class RhiRenderGraphProgram
 
     void CompileRasterPasses(size_t attachmentBindings, const GraphPreparedBindings::ResolveRasterImage &resolve);
 
-    [[nodiscard]] bool IsCompiled() const noexcept { return m_compiled; }
+    [[nodiscard]] bool IsCompiled() const noexcept
+    {
+        return m_compiled;
+    }
 
   private:
     friend class RhiRenderGraph;
@@ -535,7 +624,10 @@ class RhiRenderGraphProgram
   public:
     // Count selects the compiler's queue for each submission. A borrowed
     // recording overrides the queue for one batch without changing the plan.
-    void Begin(rhi::QueueRole queue) noexcept { m_queue = queue; }
+    void Begin(rhi::QueueRole queue) noexcept
+    {
+        m_queue = queue;
+    }
 
     void BeginFrame(rhi::QueueRole queue)
     {
@@ -553,13 +645,34 @@ class RhiRenderGraphProgram
                 m_states[i] = m_initialStates[i];
     }
 
-    [[nodiscard]] std::vector<GraphQueuePass> &SynchronizationPasses() noexcept { return m_passes; }
-    [[nodiscard]] std::vector<GraphResourceState> &States() noexcept { return m_states; }
-    [[nodiscard]] const std::vector<GraphResourceState> &States() const noexcept { return m_states; }
-    [[nodiscard]] std::vector<GraphResourceState> &InitialStates() noexcept { return m_initialStates; }
-    [[nodiscard]] const std::vector<GraphResourceState> &InitialStates() const noexcept { return m_initialStates; }
-    [[nodiscard]] const GraphQueueOwnershipPlan &Ownership() const noexcept { return m_ownership; }
-    [[nodiscard]] const GraphQueueTopology &Topology() const noexcept { return m_topology; }
+    [[nodiscard]] std::vector<GraphQueuePass> &SynchronizationPasses() noexcept
+    {
+        return m_passes;
+    }
+    [[nodiscard]] std::vector<GraphResourceState> &States() noexcept
+    {
+        return m_states;
+    }
+    [[nodiscard]] const std::vector<GraphResourceState> &States() const noexcept
+    {
+        return m_states;
+    }
+    [[nodiscard]] std::vector<GraphResourceState> &InitialStates() noexcept
+    {
+        return m_initialStates;
+    }
+    [[nodiscard]] const std::vector<GraphResourceState> &InitialStates() const noexcept
+    {
+        return m_initialStates;
+    }
+    [[nodiscard]] const GraphQueueOwnershipPlan &Ownership() const noexcept
+    {
+        return m_ownership;
+    }
+    [[nodiscard]] const GraphQueueTopology &Topology() const noexcept
+    {
+        return m_topology;
+    }
     void SetTopology(const GraphQueueTopology &topology) noexcept
     {
         if (m_topology != topology) {
@@ -581,11 +694,10 @@ class RhiRenderGraphProgram
         return &m_passes[m_synchronizationByPass[pass]];
     }
 
-    [[nodiscard]] bool CompileSynchronization(const std::vector<GraphQueueResource> &resources,
-                                              std::string &error, const GraphQueueStageSupport &supportsStages);
+    [[nodiscard]] bool CompileSynchronization(const std::vector<GraphQueueResource> &resources, std::string &error,
+                                              const GraphQueueStageSupport &supportsStages);
 
-    template <typename IsExternal>
-    void CompileBatchUploads(const IsExternal &isExternal);
+    template <typename IsExternal> void CompileBatchUploads(const IsExternal &isExternal);
 
     void RecordBatchUploads(uint32_t batch, const rhi::CommandEncoder &encoder,
                             const ResolveGraphQueueBinding &resolve) const
@@ -613,9 +725,8 @@ class RhiRenderGraphProgram
                     continue;
                 const auto id = access.resource;
                 const auto &retained = m_states[id];
-                const auto &previous = m_external[id] || retained.writerPassId == UINT32_MAX
-                                           ? m_initialStates[id]
-                                           : retained;
+                const auto &previous =
+                    m_external[id] || retained.writerPassId == UINT32_MAX ? m_initialStates[id] : retained;
                 const auto stages = ResolveGraphPreviousFrameWait(previous, target, access.stages, m_concurrent[id]);
                 if (stages == rhi::PipelineStage::None)
                     continue;
@@ -657,7 +768,7 @@ class RhiRenderGraphProgram
     }
 
     [[nodiscard]] GraphRecordingScope ScopeFor(rhi::QueueRole planned,
-                                                rhi::QueueRole borrowed = rhi::QueueRole::Count) const noexcept
+                                               rhi::QueueRole borrowed = rhi::QueueRole::Count) const noexcept
     {
         if (borrowed != rhi::QueueRole::Count)
             return {borrowed, false};

@@ -29,7 +29,7 @@ namespace rhi
 {
 class GraphicsCommandEncoder;
 class TextureResource;
-}
+} // namespace rhi
 struct RhiSceneTextureCallbacks;
 struct RenderGraphDescription;
 struct RenderViewPlan;
@@ -41,7 +41,7 @@ class RenderTexture;
 class TextureResource;
 struct RenderTextureDesc;
 struct TextureUploadRequest;
-}
+} // namespace rhi
 
 /// Backend-neutral Player renderer host.
 ///
@@ -97,10 +97,9 @@ class NeutralRenderHost final : public rhi::RenderHost
 
     /// Optional extra recording for authored commands (ray pages, particles,
     /// custom UI). Called after the shared scene renderer recorded its part.
-    using SceneRecordHook = std::function<void(const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
-                                               const rhi::RasterPassDescription &,
-                                               const MaterialPassPipelineDescriptor &,
-                                               const rhi::TextureResource *sunShadowMask)>;
+    using SceneRecordHook = std::function<void(
+        const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &, const rhi::RasterPassDescription &,
+        const MaterialPassPipelineDescriptor &, const rhi::TextureResource *sunShadowMask)>;
     void SetSceneRecordHook(SceneRecordHook hook);
 
     /// Create a persistent offscreen target on the backend device.
@@ -109,8 +108,7 @@ class NeutralRenderHost final : public rhi::RenderHost
 
     /// Upload CPU texture data with neutral RHI commands. Used as the default
     /// upload hook when the caller does not provide an asset-system uploader.
-    [[nodiscard]] std::shared_ptr<rhi::TextureResource>
-    UploadTexture(const rhi::TextureUploadRequest &request);
+    [[nodiscard]] std::shared_ptr<rhi::TextureResource> UploadTexture(const rhi::TextureUploadRequest &request);
 
     /// Submit one neutral compute recording through the backend's compute host.
     /// This is the first half of Player frame submission; graphics submission
@@ -158,17 +156,15 @@ class NeutralRenderHost final : public rhi::RenderHost
     /// Record one captured scene view through the shared RhiSceneRenderer and
     /// submit it with the neutral frame ticket. This is the Player scene path
     /// shared by desktop and Web once the host owns the frame loop.
-    [[nodiscard]] bool ExecuteSceneView(const RenderViewPlan &plan,
-                                        const std::shared_ptr<rhi::RenderTexture> &output);
+    [[nodiscard]] bool ExecuteSceneView(const RenderViewPlan &plan, const std::shared_ptr<rhi::RenderTexture> &output);
 
     /// Compose `source` into `target` with a caller-prepared fullscreen
     /// pipeline (screen blit / display encode). The pipeline and its
     /// parameters belong to the Player runtime; the host owns the recording
     /// and submission.
     [[nodiscard]] bool Composite(const std::shared_ptr<rhi::RenderTexture> &source,
-                                 const std::shared_ptr<rhi::RenderTexture> &target,
-                                 const FullscreenPipeline &pipeline, const FullscreenParameters &parameters,
-                                 const FullscreenViewResources &resources);
+                                 const std::shared_ptr<rhi::RenderTexture> &target, const FullscreenPipeline &pipeline,
+                                 const FullscreenParameters &parameters, const FullscreenViewResources &resources);
 
   private:
     rhi::Backend &m_backend;

@@ -11,4 +11,3 @@ std::unique_ptr<RendererBackendHost> Backend::CreateEditorRenderHost(int /*frame
 }
 
 } // namespace infernux::rhi
-

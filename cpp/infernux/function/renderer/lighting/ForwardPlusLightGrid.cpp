@@ -140,7 +140,7 @@ ForwardPlusLightGrid::~ForwardPlusLightGrid()
 }
 
 std::shared_ptr<ForwardPlusGridPipeline> ForwardPlusLightGrid::CreateProgram(rhi::Device &device,
-                                                                                   const ShaderTargetCode &program)
+                                                                             const ShaderTargetCode &program)
 {
     return std::make_shared<ForwardPlusGridPipeline>(device, program);
 }

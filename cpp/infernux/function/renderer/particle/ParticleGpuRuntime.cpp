@@ -582,9 +582,8 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
                 continue;
             usedSlots[tensor.bindingSlot] = true;
             externalState->tensors.push_back(tensor);
-            externalState->bufferBindings.push_back(
-                {tensor.bindingSlot, rhi::BindingType::StorageBuffer, tensor.buffer, tensor.byteOffset,
-                 tensor.byteSize});
+            externalState->bufferBindings.push_back({tensor.bindingSlot, rhi::BindingType::StorageBuffer, tensor.buffer,
+                                                     tensor.byteOffset, tensor.byteSize});
         }
         m_externalTensors = std::move(externalState);
     }

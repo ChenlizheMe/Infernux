@@ -206,13 +206,14 @@ InxPhyGpuParticleExport::Prepare(rhi::ComputeHost &host, const Source &source, c
     if (rowCountSize > UINT32_MAX / 512u || groups > host.device.GetCapabilities().limits.maxComputeWorkgroupCount[0] ||
         (count && (!poses.states || poses.firstRow + poses.bodyCount > UINT32_MAX / width)))
         throw std::invalid_argument("inxphygpu particle export source exceeds its indexed ranges");
-    const uint64_t maxInlineRefs = std::max<uint64_t>(
-        64ull, std::min<uint64_t>(particle::ParticleGpuCollisionScene::MaxGridReferenceCount,
-                                  uint64_t{std::max(1u, count)} * 512ull));
-    const uint64_t syncDefaultRefs = std::max<uint64_t>(
-        hasHistory && previous->gridRefCount ? uint64_t{previous->gridRefCount} * 16ull : 0ull,
-        uint64_t{count} * 128ull);
-    const uint32_t inlineRefCapacity = static_cast<uint32_t>(std::clamp<uint64_t>(syncDefaultRefs, 64ull, maxInlineRefs));
+    const uint64_t maxInlineRefs =
+        std::max<uint64_t>(64ull, std::min<uint64_t>(particle::ParticleGpuCollisionScene::MaxGridReferenceCount,
+                                                     uint64_t{std::max(1u, count)} * 512ull));
+    const uint64_t syncDefaultRefs =
+        std::max<uint64_t>(hasHistory && previous->gridRefCount ? uint64_t{previous->gridRefCount} * 16ull : 0ull,
+                           uint64_t{count} * 128ull);
+    const uint32_t inlineRefCapacity =
+        static_cast<uint32_t>(std::clamp<uint64_t>(syncDefaultRefs, 64ull, maxInlineRefs));
     const std::array<ModelWords, 2> parameters{
         {{count, payload->staticCount, static_cast<uint32_t>(poses.firstRow), inlineRefCapacity},
          {static_cast<uint32_t>(payload->revision), static_cast<uint32_t>(payload->revision >> 32u),
@@ -372,9 +373,9 @@ InxPhyGpuParticleExport::Work InxPhyGpuParticleExport::PrepareInline(
     if (rowCountSize > UINT32_MAX / 512u || groups > host.device.GetCapabilities().limits.maxComputeWorkgroupCount[0] ||
         (count && (!poses.states || poses.firstRow + poses.bodyCount > UINT32_MAX / width)))
         throw std::invalid_argument("inxphygpu particle export source exceeds its indexed ranges");
-    const uint64_t maxInlineRefs = std::max<uint64_t>(
-        64ull, std::min<uint64_t>(particle::ParticleGpuCollisionScene::MaxGridReferenceCount,
-                                  uint64_t{std::max(1u, count)} * 512ull));
+    const uint64_t maxInlineRefs =
+        std::max<uint64_t>(64ull, std::min<uint64_t>(particle::ParticleGpuCollisionScene::MaxGridReferenceCount,
+                                                     uint64_t{std::max(1u, count)} * 512ull));
     const uint32_t estRefs = hasHistory && previous->gridRefCount ? previous->gridRefCount : estimatedGridRefCount;
     const uint64_t requestedRefs = std::max<uint64_t>(uint64_t{estRefs} * std::max(1u, refMultiplier),
                                                       uint64_t{count} * std::max(8u, minRefsPerRow));
@@ -507,9 +508,9 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuParticleExport::Work::Prepar
         auto overflowSettings = AllocateParticleWords(host, sizeof(overflowParams));
         updates.push_back({overflowSettings, 0, ParticleBytes(&overflowParams)});
         auto &b = scatter.buffers;
-        auto dispatch =
-            ParticleDispatch(scatter.kernel, 8,
-                             {{overflowSettings, R}, {b[1], R}, {b[2], R}, {b[3], R}, {payload->gridRefs, W}, {status, RW}});
+        auto dispatch = ParticleDispatch(
+            scatter.kernel, 8,
+            {{overflowSettings, R}, {b[1], R}, {b[2], R}, {b[3], R}, {payload->gridRefs, W}, {status, RW}});
         dispatch.proof->reads.back() = {5, sizeof(uint32_t), sizeof(uint32_t)};
         dispatch.proof->writes.back() = {5, sizeof(uint32_t), sizeof(uint32_t)};
         dispatches.push_back(std::move(dispatch));

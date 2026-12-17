@@ -89,9 +89,8 @@ void RegisterSemanticCatalogBindings(py::module_ &module)
                                    std::sort(ids.begin(), ids.end());
                                    return ids;
                                })
-        .def("type_document", [](const SnapshotView &view, const std::string &guid) {
-            return JsonToPython(TypeDocument(view.Type(guid)));
-        })
+        .def("type_document", [](const SnapshotView &view,
+                                 const std::string &guid) { return JsonToPython(TypeDocument(view.Type(guid))); })
         .def("field_document", [](const SnapshotView &view, const std::string &guid, const std::string &fieldId) {
             for (const auto &field : view.Type(guid).fields) {
                 if (field.attributes.at("field_id") == fieldId)

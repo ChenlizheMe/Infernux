@@ -228,7 +228,8 @@ rhi::GraphicsPipelineDesc DescribeFullscreenPipeline(const FullscreenPipelineKey
     for (uint32_t index = 0; index < key.colorCount; ++index) {
         const auto format = key.colorFormats[index];
         if (key.alphaBlend && rhi::IsIntegerFormat(format))
-            throw std::invalid_argument("Fullscreen integer color attachments cannot enable blending: " + key.shaderName);
+            throw std::invalid_argument("Fullscreen integer color attachments cannot enable blending: " +
+                                        key.shaderName);
         desc.colorTargets[index].format = format;
         desc.colorTargets[index].blendEnabled = key.alphaBlend;
         desc.colorTargets[index].writeMask = key.colorWriteMask;

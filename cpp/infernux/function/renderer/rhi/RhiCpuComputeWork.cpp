@@ -10,7 +10,7 @@ namespace infernux
 namespace
 {
 std::vector<CpuRangeOperation> UnpackOperations(std::vector<std::shared_ptr<void>> &code,
-                                                 std::vector<CpuWorkOperation> &operations)
+                                                std::vector<CpuWorkOperation> &operations)
 {
     std::vector<CpuRangeOperation> ranges;
     ranges.reserve(operations.size());
@@ -40,14 +40,15 @@ bool CpuWorkSlot::Accepts(const rhi::TensorBuffer &buffer) const noexcept
 
 CpuWorkRecipe::CpuWorkRecipe(std::vector<CpuWorkSlot> slots, std::vector<rhi::ComputeWorkPort> ports,
                              std::vector<CpuRangeValueKind> kinds, std::vector<CpuWorkOperation> operations)
-    : m_slots(std::move(slots)), m_ports(std::move(ports)), m_ranges(std::move(kinds), UnpackOperations(m_code, operations))
+    : m_slots(std::move(slots)), m_ports(std::move(ports)),
+      m_ranges(std::move(kinds), UnpackOperations(m_code, operations))
 {
     const auto &layout = m_ranges.GetKinds();
     if (m_slots.size() != layout.size())
         throw std::invalid_argument("CPU Work requires one allocation per compiled binding");
     using DType = rhi::TensorDType;
-    constexpr std::array dtypes{DType::Float32, DType::Int32, DType::UInt32, DType::Int64,
-                                DType::Float32, DType::Int32};
+    constexpr std::array dtypes{DType::Float32, DType::Int32,   DType::UInt32,
+                                DType::Int64,   DType::Float32, DType::Int32};
     std::vector<bool> initialized(layout.size(), false);
     for (size_t i = 0; i < layout.size(); ++i) {
         const auto &slot = m_slots[i];
@@ -98,7 +99,8 @@ CpuWorkRecipe::Instantiate(const std::map<std::string, std::shared_ptr<rhi::Tens
         const auto found = inputs.find(port.name);
         const auto &slot = m_slots[port.range.slot];
         auto &bound = buffers[port.range.slot];
-        if (found == inputs.end() || !found->second || !slot.Accepts(*found->second) || (bound && bound != found->second))
+        if (found == inputs.end() || !found->second || !slot.Accepts(*found->second) ||
+            (bound && bound != found->second))
             throw std::invalid_argument("CPU Work input differs from its declared allocation: " + port.name);
         bound = found->second;
     }
@@ -117,7 +119,8 @@ CpuWorkRecipe::Instantiate(const std::map<std::string, std::shared_ptr<rhi::Tens
                             kinds[i] == CpuRangeValueKind::Int64Array ? sizeof(int64_t) : sizeof(uint32_t)});
     }
     auto work = m_ranges.Bind(bindings);
-    return std::shared_ptr<CpuWorkInstance>(new CpuWorkInstance(shared_from_this(), std::move(buffers), std::move(work)));
+    return std::shared_ptr<CpuWorkInstance>(
+        new CpuWorkInstance(shared_from_this(), std::move(buffers), std::move(work)));
 }
 
 void CpuWorkInstance::Execute() const

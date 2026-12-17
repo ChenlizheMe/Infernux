@@ -458,13 +458,26 @@ template <class T> const T &As(const Native &constraint, SubType type)
 template <class F> void VisitReaction(Native &native, F &&visit)
 {
     switch (native.GetSubType()) {
-    case SubType::Hinge: visit(static_cast<JPH::HingeConstraint &>(native)); break;
-    case SubType::Slider: visit(static_cast<JPH::SliderConstraint &>(native)); break;
-    case SubType::Fixed: visit(static_cast<JPH::FixedConstraint &>(native)); break;
-    case SubType::Distance: visit(static_cast<JPH::DistanceConstraint &>(native)); break;
-    case SubType::SwingTwist: visit(static_cast<JPH::SwingTwistConstraint &>(native)); break;
-    case SubType::SixDOF: visit(static_cast<JPH::SixDOFConstraint &>(native)); break;
-    default: throw std::logic_error("CPU joint has no reaction sampler");
+    case SubType::Hinge:
+        visit(static_cast<JPH::HingeConstraint &>(native));
+        break;
+    case SubType::Slider:
+        visit(static_cast<JPH::SliderConstraint &>(native));
+        break;
+    case SubType::Fixed:
+        visit(static_cast<JPH::FixedConstraint &>(native));
+        break;
+    case SubType::Distance:
+        visit(static_cast<JPH::DistanceConstraint &>(native));
+        break;
+    case SubType::SwingTwist:
+        visit(static_cast<JPH::SwingTwistConstraint &>(native));
+        break;
+    case SubType::SixDOF:
+        visit(static_cast<JPH::SixDOFConstraint &>(native));
+        break;
+    default:
+        throw std::logic_error("CPU joint has no reaction sampler");
     }
 }
 
@@ -834,8 +847,8 @@ bool JoltCpuConstraints::ChangeCollision(Record &joint, bool enabled)
 
 void JoltCpuConstraints::ValidateReactionSettings(const PhysicsJointReactionSettings &settings)
 {
-    if (!std::isfinite(settings.breakForce) || settings.breakForce < 0.0f ||
-        !std::isfinite(settings.breakTorque) || settings.breakTorque < 0.0f)
+    if (!std::isfinite(settings.breakForce) || settings.breakForce < 0.0f || !std::isfinite(settings.breakTorque) ||
+        settings.breakTorque < 0.0f)
         throw std::invalid_argument("Joint reaction thresholds must be finite and nonnegative");
 }
 
@@ -898,8 +911,8 @@ void JoltCpuConstraints::CaptureReactionSubstep(float substepDt, uint32_t subste
         // Consume even a disabled joint's pending sample, but never accept it.
         if (!fresh || !joint.native->GetEnabled())
             continue;
-        if (!std::isfinite(force.x) || !std::isfinite(force.y) || !std::isfinite(force.z) ||
-            !std::isfinite(torque.x) || !std::isfinite(torque.y) || !std::isfinite(torque.z))
+        if (!std::isfinite(force.x) || !std::isfinite(force.y) || !std::isfinite(force.z) || !std::isfinite(torque.x) ||
+            !std::isfinite(torque.y) || !std::isfinite(torque.z))
             throw std::runtime_error("CPU joint reaction is non-finite");
         const double forceSquared = MagnitudeSquared(force), torqueSquared = MagnitudeSquared(torque);
         if (forceSquared > MagnitudeSquared(result.force)) {

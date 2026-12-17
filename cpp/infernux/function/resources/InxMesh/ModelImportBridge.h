@@ -31,8 +31,8 @@ struct InxModelImportApi
 
     unsigned int (*getMaterialTextureCount)(const aiMaterial *mat, aiTextureType type) = nullptr;
     aiReturn (*getMaterialTexture)(const aiMaterial *mat, aiTextureType type, unsigned int index, aiString *path,
-                                   aiTextureMapping *mapping, unsigned int *uvIndex, ai_real *blend,
-                                   aiTextureOp *op, aiTextureMapMode *mapMode) = nullptr;
+                                   aiTextureMapping *mapping, unsigned int *uvIndex, ai_real *blend, aiTextureOp *op,
+                                   aiTextureMapMode *mapMode) = nullptr;
     aiReturn (*getMaterialString)(const aiMaterial *mat, const char *key, unsigned int type, unsigned int index,
                                   aiString *out) = nullptr;
     aiReturn (*getMaterialColor)(const aiMaterial *mat, const char *key, unsigned int type, unsigned int index,

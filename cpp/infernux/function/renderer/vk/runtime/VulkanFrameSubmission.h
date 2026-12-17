@@ -1,8 +1,8 @@
 #pragma once
 
+#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/rhi/RenderStatistics.h>
 #include <function/renderer/rhi/RenderSubmissionPlan.h>
-#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/vk/VulkanSubmissionWaits.h>
 #include <vulkan/vulkan_core.h>
 
@@ -69,24 +69,22 @@ class VulkanFrameSubmission final : public rhi::FrameSubmissionHost
                                          std::vector<uint32_t> dependencies, Recorder recorder,
                                          std::string diagnosticName = {});
 
-    template <typename Fn,
-              std::enable_if_t<std::is_invocable_r_v<bool, Fn, VkCommandBuffer> &&
-                                   !std::is_invocable_r_v<bool, Fn, rhi::CommandRecordingHandle>,
-                               int> = 0>
+    template <typename Fn, std::enable_if_t<std::is_invocable_r_v<bool, Fn, VkCommandBuffer> &&
+                                                !std::is_invocable_r_v<bool, Fn, rhi::CommandRecordingHandle>,
+                                            int> = 0>
     [[nodiscard]] uint32_t AddWork(rhi::DeviceId device, rhi::QueueRole queue, rhi::SubmissionDomain domain,
                                    rhi::RenderViewId view, rhi::PipelineStage waitStages,
-                                   std::vector<uint32_t> dependencies, Fn &&recorder,
-                                   std::string diagnosticName = {})
+                                   std::vector<uint32_t> dependencies, Fn &&recorder, std::string diagnosticName = {})
     {
         return AddVulkanWork(device, queue, domain, view, waitStages, std::move(dependencies),
                              Recorder(std::forward<Fn>(recorder)), std::move(diagnosticName));
     }
 
-    [[nodiscard]] rhi::ComposedSubmissionRange AppendGraphBatches(
-        const rhi::SubmissionPlan &source, const std::vector<uint32_t> &externalDependencies,
-        const std::function<GraphPreviousFrameWaits(uint32_t)> &previousFrameWait, GraphBatchHook record,
-        GraphBatchHook beforeBatch = {}, GraphCompletionHook afterGraph = {},
-        std::shared_ptr<rhi::RenderStatistics> statistics = {});
+    [[nodiscard]] rhi::ComposedSubmissionRange
+    AppendGraphBatches(const rhi::SubmissionPlan &source, const std::vector<uint32_t> &externalDependencies,
+                       const std::function<GraphPreviousFrameWaits(uint32_t)> &previousFrameWait, GraphBatchHook record,
+                       GraphBatchHook beforeBatch = {}, GraphCompletionHook afterGraph = {},
+                       std::shared_ptr<rhi::RenderStatistics> statistics = {});
 
     [[nodiscard]] rhi::ComposedSubmissionRange
     AppendSceneGraph(SceneRenderGraph &graph, const std::vector<uint32_t> &externalDependencies = {},
@@ -116,4 +114,3 @@ class VulkanFrameSubmission final : public rhi::FrameSubmissionHost
 };
 
 } // namespace infernux::vk
-

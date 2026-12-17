@@ -63,7 +63,8 @@ VulkanGraphBindings::ExecuteProfileSnapshot VulkanGraphBindings::GetExecuteProfi
     return s_executeProfile;
 }
 
-std::vector<VulkanGraphBindings::PassCallbackProfileEntry> VulkanGraphBindings::GetTopCallbackProfiles(size_t maxEntries)
+std::vector<VulkanGraphBindings::PassCallbackProfileEntry>
+VulkanGraphBindings::GetTopCallbackProfiles(size_t maxEntries)
 {
     std::vector<PassCallbackProfileEntry> result;
     result.reserve(s_callbackProfiles.size());
@@ -113,7 +114,8 @@ void VulkanGraphBindings::AccumulateGpuTimes(const rhi::GpuTimestampFrame &frame
     }
 }
 
-std::vector<VulkanGraphBindings::ParticlePassProfileEntry> VulkanGraphBindings::GetParticlePassProfiles(size_t maxEntries)
+std::vector<VulkanGraphBindings::ParticlePassProfileEntry>
+VulkanGraphBindings::GetParticlePassProfiles(size_t maxEntries)
 {
     std::vector<ParticlePassProfileEntry> result;
     result.reserve(s_particlePassProfiles.size());
@@ -141,7 +143,7 @@ void VulkanGraphBindings::ResetExecuteProfileSnapshot()
 }
 
 void VulkanGraphBindings::RecordParticleDispatch(uint32_t passId, uint32_t groupCountX, uint32_t groupCountY,
-                                         uint32_t groupCountZ, uint64_t inputCount, bool indirect)
+                                                 uint32_t groupCountZ, uint64_t inputCount, bool indirect)
 {
     if (passId >= m_passBindings.size())
         return;
@@ -179,9 +181,8 @@ VulkanGraphBindings::VulkanGraphBindings(VulkanGraphBindings &&other) noexcept
       m_deviceId(std::exchange(other.m_deviceId, rhi::InvalidDeviceId)),
       m_renderViewId(std::exchange(other.m_renderViewId, rhi::InvalidRenderViewId)),
       m_rhiDevice(std::exchange(other.m_rhiDevice, nullptr)),
-      m_deletionQueue(std::exchange(other.m_deletionQueue, nullptr)),
-      m_passBindings(std::move(other.m_passBindings)), m_resourceBindings(std::move(other.m_resourceBindings)),
-      m_program(std::exchange(other.m_program, nullptr)),
+      m_deletionQueue(std::exchange(other.m_deletionQueue, nullptr)), m_passBindings(std::move(other.m_passBindings)),
+      m_resourceBindings(std::move(other.m_resourceBindings)), m_program(std::exchange(other.m_program, nullptr)),
       m_backbuffer(other.m_backbuffer), m_output(other.m_output)
 {
     other.m_backbuffer = {};
@@ -211,7 +212,7 @@ VulkanGraphBindings &VulkanGraphBindings::operator=(VulkanGraphBindings &&other)
 }
 
 void VulkanGraphBindings::Initialize(VkDeviceContext *context, GpuRetirementQueue *deletionQueue,
-                             const VulkanQueueManager *queueManager)
+                                     const VulkanQueueManager *queueManager)
 {
     RetireReusableImages();
     if (!m_program)
@@ -269,8 +270,8 @@ void VulkanGraphBindings::SetQueueTopology(
 void VulkanGraphBindings::SetRenderView(const rhi::RenderViewContext &view)
 {
     if (view.device != rhi::InvalidDeviceId && m_deviceId != rhi::InvalidDeviceId && view.device != m_deviceId) {
-        INXLOG_ERROR("VulkanGraphBindings: render view belongs to device ", view.device, " but graph belongs to device ",
-                     m_deviceId);
+        INXLOG_ERROR("VulkanGraphBindings: render view belongs to device ", view.device,
+                     " but graph belongs to device ", m_deviceId);
         return;
     }
     m_renderViewId = view.id;
@@ -327,8 +328,8 @@ PassHandle VulkanGraphBindings::AddNativePass(const std::string &name, PassType 
 
     PassBuilder builder(this, handle.id);
     if (auto callback = setup(builder))
-        m_program->PassWork(handle.id).commands = GraphPassWork::AdapterCommands(
-            [callback = std::move(callback)](const GraphPassCommandsContext &context) {
+        m_program->PassWork(handle.id).commands =
+            GraphPassWork::AdapterCommands([callback = std::move(callback)](const GraphPassCommandsContext &context) {
                 callback(*static_cast<RenderContext *>(context.adapter));
             });
     return handle;
@@ -389,8 +390,8 @@ PassHandle VulkanGraphBindings::AddPresentPass(const std::string &name, PassSetu
 }
 
 ResourceHandle VulkanGraphBindings::SetBackbuffer(VkImage image, VkImageView view, VkFormat format, uint32_t width,
-                                          uint32_t height, VkSampleCountFlagBits samples,
-                                          rhi::TextureLayout initialLayout)
+                                                  uint32_t height, VkSampleCountFlagBits samples,
+                                                  rhi::TextureLayout initialLayout)
 {
     auto declaration = DescribeTexture("Backbuffer", width, height, format, samples);
     declaration.imported = true;
@@ -434,8 +435,8 @@ ResourceHandle VulkanGraphBindings::SetBackbuffer(VkImage image, VkImageView vie
     return handle;
 }
 
-ResourceHandle VulkanGraphBindings::ImportResolveTarget(VkImage image, VkImageView view, VkFormat format, uint32_t width,
-                                                uint32_t height)
+ResourceHandle VulkanGraphBindings::ImportResolveTarget(VkImage image, VkImageView view, VkFormat format,
+                                                        uint32_t width, uint32_t height)
 {
     auto declaration = DescribeTexture("ResolveTarget", width, height, format, VK_SAMPLE_COUNT_1_BIT);
     declaration.imported = true;
@@ -461,17 +462,17 @@ ResourceHandle VulkanGraphBindings::ImportResolveTarget(VkImage image, VkImageVi
     return handle;
 }
 
-ResourceHandle VulkanGraphBindings::ImportTexture(const std::string &name, VkImage image, VkImageView view, VkFormat format,
-                                          uint32_t width, uint32_t height, VkSampleCountFlagBits samples,
-                                          uint32_t depth, bool isVolume)
+ResourceHandle VulkanGraphBindings::ImportTexture(const std::string &name, VkImage image, VkImageView view,
+                                                  VkFormat format, uint32_t width, uint32_t height,
+                                                  VkSampleCountFlagBits samples, uint32_t depth, bool isVolume)
 {
     return ImportTextureAlias(name, image, view, format, width, height, samples, depth, isVolume, {});
 }
 
 ResourceHandle VulkanGraphBindings::ImportTextureAlias(const std::string &name, VkImage image, VkImageView view,
-                                               VkFormat format, uint32_t width, uint32_t height,
-                                               VkSampleCountFlagBits samples, uint32_t depth, bool isVolume,
-                                               rhi::TextureHandle source)
+                                                       VkFormat format, uint32_t width, uint32_t height,
+                                                       VkSampleCountFlagBits samples, uint32_t depth, bool isVolume,
+                                                       rhi::TextureHandle source)
 {
     auto declaration = DescribeTexture(name, width, height, format, samples);
     declaration.imported = true;
@@ -503,8 +504,9 @@ ResourceHandle VulkanGraphBindings::ImportTextureAlias(const std::string &name, 
 }
 
 ResourceHandle VulkanGraphBindings::ImportTexture(const std::string &name, rhi::TextureHandle texture,
-                                          rhi::TextureViewHandle view, VkFormat format, uint32_t width, uint32_t height,
-                                          VkSampleCountFlagBits samples, uint32_t depth, bool isVolume)
+                                                  rhi::TextureViewHandle view, VkFormat format, uint32_t width,
+                                                  uint32_t height, VkSampleCountFlagBits samples, uint32_t depth,
+                                                  bool isVolume)
 {
     if (!m_rhiDevice || !texture.IsValid() || !view.IsValid())
         return {};
@@ -527,7 +529,7 @@ ResourceHandle VulkanGraphBindings::ImportTexture(const std::string &name, rhi::
 
 VulkanGraphBindings::RenderTextureResources
 VulkanGraphBindings::ImportRenderTexture(const std::string &name,
-                                 const std::shared_ptr<const rhi::RenderTextureGeneration> &generation)
+                                         const std::shared_ptr<const rhi::RenderTextureGeneration> &generation)
 {
     if (!generation || !generation->color || !generation->color->IsValid() ||
         generation->color->GetTexture().Device() != m_deviceId)
@@ -643,8 +645,9 @@ void VulkanGraphBindings::UpdateImportedRenderTextureColor(
         BindRenderTextureAttachment(handle.id, std::move(next));
 }
 
-void VulkanGraphBindings::RebindRenderTextureGeneration(const std::shared_ptr<const rhi::RenderTextureGeneration> &previous,
-                                                const std::shared_ptr<const rhi::RenderTextureGeneration> &next)
+void VulkanGraphBindings::RebindRenderTextureGeneration(
+    const std::shared_ptr<const rhi::RenderTextureGeneration> &previous,
+    const std::shared_ptr<const rhi::RenderTextureGeneration> &next)
 {
     if (!previous || !next || !SameGraphRenderTextureLayout(*previous, *next) ||
         next->color->GetTexture().Device() != m_deviceId)
@@ -669,8 +672,9 @@ ResourceHandle VulkanGraphBindings::ImportRendererList(const std::string &name, 
     return AppendResource(std::move(declaration), std::move(binding));
 }
 
-void VulkanGraphBindings::SetResourceInitialState(ResourceHandle handle, rhi::TextureLayout layout, rhi::Access accessMask,
-                                          rhi::PipelineStage stages, rhi::QueueRole ownerQueue)
+void VulkanGraphBindings::SetResourceInitialState(ResourceHandle handle, rhi::TextureLayout layout,
+                                                  rhi::Access accessMask, rhi::PipelineStage stages,
+                                                  rhi::QueueRole ownerQueue)
 {
     if (!Owns(handle)) {
         return;
@@ -682,8 +686,8 @@ void VulkanGraphBindings::SetResourceInitialState(ResourceHandle handle, rhi::Te
 
     ResourceState state{};
     state.layout = layout;
-    const bool hostPublished = m_program->Resource(handle.id).type == ResourceType::Buffer &&
-                               stages == rhi::PipelineStage::Host;
+    const bool hostPublished =
+        m_program->Resource(handle.id).type == ResourceType::Buffer && stages == rhi::PipelineStage::Host;
     // Submission makes flushed host writes visible. They are not part of a device queue's release scope.
     if (!hostPublished) {
         state.accessMask = accessMask;
@@ -706,14 +710,16 @@ void VulkanGraphBindings::SetOutput(ResourceHandle handle)
 }
 
 ResourceHandle VulkanGraphBindings::RegisterTransientTexture(const std::string &name, uint32_t width, uint32_t height,
-                                                     VkFormat format, VkSampleCountFlagBits samples, bool isTransient)
+                                                             VkFormat format, VkSampleCountFlagBits samples,
+                                                             bool isTransient)
 {
     auto declaration = DescribeTexture(name, width, height, format, samples);
     declaration.transientAttachment = isTransient;
     return AppendResource(std::move(declaration));
 }
 
-ResourceHandle VulkanGraphBindings::RegisterTransientBuffer(const std::string &name, uint64_t size, rhi::BufferUsageFlags usage)
+ResourceHandle VulkanGraphBindings::RegisterTransientBuffer(const std::string &name, uint64_t size,
+                                                            rhi::BufferUsageFlags usage)
 {
     GraphResourceDeclaration declaration{name, ResourceType::Buffer, m_deviceId};
     declaration.buffer = {size, usage};
@@ -761,7 +767,8 @@ bool VulkanGraphBindings::UpdatePassClearDepth(const std::string &passName, floa
     return true;
 }
 
-ResourceHandle VulkanGraphBindings::AppendResource(GraphResourceDeclaration declaration, VulkanGraphResourceBinding binding)
+ResourceHandle VulkanGraphBindings::AppendResource(GraphResourceDeclaration declaration,
+                                                   VulkanGraphResourceBinding binding)
 {
     declaration.observableWrites = declaration.imported;
     m_resourceBindings.push_back(std::move(binding));
@@ -769,16 +776,15 @@ ResourceHandle VulkanGraphBindings::AppendResource(GraphResourceDeclaration decl
 }
 
 GraphResourceDeclaration VulkanGraphBindings::DescribeTexture(const std::string &name, uint32_t width, uint32_t height,
-                                                       VkFormat format, VkSampleCountFlagBits samples) const
+                                                              VkFormat format, VkSampleCountFlagBits samples) const
 {
     GraphResourceDeclaration result{name, ResourceType::Texture2D, m_deviceId};
     result.texture.width = width;
     result.texture.height = height;
     result.texture.format = rhi::FromVkFormat(format);
     result.texture.usage = rhi::TextureUsageFlags::Sampled |
-                           (rhi::IsDepthFormat(result.texture.format)
-                                ? rhi::TextureUsageFlags::DepthStencilAttachment
-                                : rhi::TextureUsageFlags::ColorAttachment);
+                           (rhi::IsDepthFormat(result.texture.format) ? rhi::TextureUsageFlags::DepthStencilAttachment
+                                                                      : rhi::TextureUsageFlags::ColorAttachment);
     // Keep invalid counts distinct so compilation can reject them explicitly.
     const auto count = static_cast<uint32_t>(samples);
     result.texture.samples = static_cast<rhi::SampleCount>(count <= 64 ? count : 0);
@@ -803,8 +809,8 @@ ResourceHandle VulkanGraphBindings::AdvanceResourceVersion(ResourceHandle handle
         return next;
     const auto latest = versions.Latest(handle.id).version;
     if (handle.version != latest) {
-        INXLOG_ERROR("VulkanGraphBindings: resource '", m_program->Resource(handle.id).name, "' write uses stale version ",
-                     handle.version, " while latest is ", latest);
+        INXLOG_ERROR("VulkanGraphBindings: resource '", m_program->Resource(handle.id).name,
+                     "' write uses stale version ", handle.version, " while latest is ", latest);
     } else {
         INXLOG_ERROR("VulkanGraphBindings: resource version overflow for '", m_program->Resource(handle.id).name, "'");
     }
@@ -824,9 +830,8 @@ bool VulkanGraphBindings::HasExternalQueueOwnershipReleases(rhi::QueueRole sourc
 }
 
 GraphRecording::GraphRecording(VulkanGraphBindings &graph, rhi::CommandRecordingHandle command, bool startsFrame)
-    : m_graph(graph),
-      m_context(static_cast<VkCommandBuffer>(command.native),
-                graph.m_program && graph.m_program->IsCompiled() && command ? &graph : nullptr)
+    : m_graph(graph), m_context(static_cast<VkCommandBuffer>(command.native),
+                                graph.m_program && graph.m_program->IsCompiled() && command ? &graph : nullptr)
 {
     if (!m_context.m_graph)
         return;
@@ -861,13 +866,13 @@ GraphBatchPhaseObserver GraphRecording::ObserveBatchPhases(uint32_t batchIndex) 
         return {};
     auto *queries = GpuTimestampQueries::CurrentRecording();
     const auto &batches = m_graph.m_program->Plan().batches;
-    if (!queries || batchIndex >= batches.size() ||
-        batches[batchIndex].queue != rhi::QueueRole::Graphics || batches[batchIndex].workItems.empty())
+    if (!queries || batchIndex >= batches.size() || batches[batchIndex].queue != rhi::QueueRole::Graphics ||
+        batches[batchIndex].workItems.empty())
         return {};
 
     const auto prefix = "V" + std::to_string(m_graph.m_renderViewId) + "/B" + std::to_string(batchIndex) + "/";
-    return [this, queries, prefix, region = rhi::TimestampRegionHandle{}](
-               GraphBatchPhase phase, uint32_t pass, bool entering) mutable {
+    return [this, queries, prefix, region = rhi::TimestampRegionHandle{}](GraphBatchPhase phase, uint32_t pass,
+                                                                          bool entering) mutable {
         constexpr auto stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
         const auto commands = m_context.m_cmdBuffer;
         if (!entering) {
@@ -939,7 +944,7 @@ GraphPassBinding::GraphPassBinding(GraphRecording &recording, const GraphPassRec
 #else
     if (m_queries)
         m_region = m_queries->BeginRegion(command, "V" + std::to_string(view) + "/" + m_pass.name,
-                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
 #endif
 }
 
@@ -954,19 +959,20 @@ GraphPassBinding::~GraphPassBinding()
     if (m_queries)
         m_queries->EndRegion(m_recording.m_context.m_cmdBuffer, m_region, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 #if INFERNUX_FRAME_PROFILE
-    m_profile->recordMs += m_barrierMs +
-                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_recordStart)
-                               .count();
+    m_profile->recordMs +=
+        m_barrierMs +
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_recordStart).count();
 #endif
 }
 
 bool GraphPassBinding::HasDraws() const
 {
     return !m_binding.skipCallbackWhenRendererListsEmpty ||
-           std::any_of(m_binding.rendererListInputs.begin(), m_binding.rendererListInputs.end(), [&](ResourceHandle handle) {
-               const auto *list = m_recording.m_graph.ResolveRendererList(handle);
-               return list && !list->Empty();
-           });
+           std::any_of(m_binding.rendererListInputs.begin(), m_binding.rendererListInputs.end(),
+                       [&](ResourceHandle handle) {
+                           const auto *list = m_recording.m_graph.ResolveRendererList(handle);
+                           return list && !list->Empty();
+                       });
 }
 
 void GraphPassBinding::BeginReplay(const GraphPassReplay &replay)
@@ -987,9 +993,12 @@ void GraphPassBinding::BeginReplay(const GraphPassReplay &replay)
 #endif
     if (m_raster) {
         const auto &area = m_binding.rasterPass.info.renderArea;
-        m_recording.m_context.m_viewport = {static_cast<float>(area.offset.x), static_cast<float>(area.offset.y),
-                                          static_cast<float>(area.extent.width), static_cast<float>(area.extent.height),
-                                          0.0f, 1.0f};
+        m_recording.m_context.m_viewport = {static_cast<float>(area.offset.x),
+                                            static_cast<float>(area.offset.y),
+                                            static_cast<float>(area.extent.width),
+                                            static_cast<float>(area.extent.height),
+                                            0.0f,
+                                            1.0f};
         m_recording.m_context.m_scissor = area;
         m_recording.m_encoding.preparedRaster = &m_binding.rasterPass;
 #if INFERNUX_FRAME_PROFILE
@@ -1035,7 +1044,7 @@ void GraphPassBinding::EndBody(bool hasCommands)
 }
 
 rhi::PipelineStage VulkanGraphBindings::GetImportedBufferAccessStages(rhi::BufferHandle buffer,
-                                                              rhi::QueueRole queue) const noexcept
+                                                                      rhi::QueueRole queue) const noexcept
 {
     if (!m_rhiDevice)
         return rhi::PipelineStage::None;
@@ -1048,7 +1057,7 @@ rhi::PipelineStage VulkanGraphBindings::GetImportedBufferAccessStages(rhi::Buffe
 }
 
 rhi::PipelineStage VulkanGraphBindings::GetImportedBufferBatchAccessStages(rhi::BufferHandle buffer,
-                                                                          uint32_t batchIndex) const noexcept
+                                                                           uint32_t batchIndex) const noexcept
 {
     const auto storage = GraphBufferStorageIdentity(m_rhiDevice->Resolve(buffer));
     const auto id = m_program->BufferImports().Find(storage);
@@ -1131,4 +1140,3 @@ const RendererList *VulkanGraphBindings::ResolveRendererList(ResourceHandle hand
 
 } // namespace vk
 } // namespace infernux
-

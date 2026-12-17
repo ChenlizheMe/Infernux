@@ -1,6 +1,6 @@
-#include "VulkanGraphBindings.h"
 #include "RenderStatisticsScope.h"
 #include "RhiVulkanTypes.h"
+#include "VulkanGraphBindings.h"
 #include <algorithm>
 #include <core/error/InxError.h>
 #include <function/renderer/ProfileConfig.h>
@@ -9,7 +9,8 @@
 
 namespace infernux::vk
 {
-RenderContext::RenderContext(VkCommandBuffer cmdBuffer, VulkanGraphBindings *graph) : m_cmdBuffer(cmdBuffer), m_graph(graph)
+RenderContext::RenderContext(VkCommandBuffer cmdBuffer, VulkanGraphBindings *graph)
+    : m_cmdBuffer(cmdBuffer), m_graph(graph)
 {
     if (m_graph && m_graph->m_rhiDevice) {
         m_graphicsEncoder = m_graph->m_rhiDevice->MakeGraphicsCommandEncoder(m_graphicsCommandContext, cmdBuffer);
@@ -169,7 +170,7 @@ ResourceHandle PassBuilder::ImportBuffer(const std::string &name, rhi::BufferHan
 }
 
 ResourceHandle VulkanGraphBindings::ImportBuffer(const std::string &name, rhi::BufferHandle buffer, uint64_t size,
-                                         bool graphLocal)
+                                                 bool graphLocal)
 {
     if (!buffer.IsValid() || size == 0 || !m_rhiDevice)
         return {};
@@ -177,7 +178,7 @@ ResourceHandle VulkanGraphBindings::ImportBuffer(const std::string &name, rhi::B
 }
 
 ResourceHandle VulkanGraphBindings::ImportBufferAlias(const std::string &name, VkBuffer buffer, VkDeviceSize size,
-                                              rhi::BufferHandle source, bool graphLocal)
+                                                      rhi::BufferHandle source, bool graphLocal)
 {
     rhi::BufferDesc sourceDesc;
     if (source.IsValid() &&
@@ -549,8 +550,8 @@ void PassBuilder::SetDrawCondition(std::function<bool()> condition)
 void PassBuilder::SetExecutionGate(std::function<bool()> gate)
 {
     auto &executionGate = m_graph->m_program->PassWork(m_passId).executionGate;
-    executionGate = gate ? [gate = std::move(gate)](const void *) { return gate(); }
-                         : std::function<bool(const void *)>{};
+    executionGate =
+        gate ? [gate = std::move(gate)](const void *) { return gate(); } : std::function<bool(const void *)>{};
 }
 
 ResourceHandle PassBuilder::TransferRead(ResourceHandle handle)
@@ -629,8 +630,8 @@ ResourceHandle PassBuilder::PresentRead(ResourceHandle handle)
         return handle;
     }
 
-    AddRead({handle, ResourceUsage::Read | ResourceUsage::Present, rhi::PipelineStage::Bottom,
-             rhi::Access::MemoryRead, rhi::TextureLayout::Present});
+    AddRead({handle, ResourceUsage::Read | ResourceUsage::Present, rhi::PipelineStage::Bottom, rhi::Access::MemoryRead,
+             rhi::TextureLayout::Present});
     SetSideEffect();
     return handle;
 }

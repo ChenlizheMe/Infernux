@@ -1,12 +1,12 @@
 // Jolt types hidden behind opaque headers — no Jolt include needed
-#include "SceneManager.h"
-#include "SceneManagerInternal.h"
 #include "Collider.h"
 #include "GameObject.h"
 #include "Light.h"
 #include "MeshCollider.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "SceneManager.h"
+#include "SceneManagerInternal.h"
 #include "SkeletonInstance.h"
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
@@ -23,8 +23,8 @@
 #include <function/resources/AssetDependencyGraph.h>
 #include <limits>
 #include <optional>
-#include <utility>
 #include <platform/input/InputManager.h>
+#include <utility>
 
 namespace infernux
 {
@@ -425,7 +425,7 @@ bool SceneManager::AdvanceRuntimeWorldRetirement(uint64_t worldId)
 {
     Scene::RequireNoWorldRetirement();
     const auto it = std::find_if(m_retiringWorlds.begin(), m_retiringWorlds.end(),
-                                [worldId](const auto &world) { return world->id == worldId; });
+                                 [worldId](const auto &world) { return world->id == worldId; });
     if (it == m_retiringWorlds.end() || (*it)->executionScopes || (*it)->lifecycle.runtimeLifecycleFrameOpen)
         return false;
     if ((*it)->retirementScenesComplete)

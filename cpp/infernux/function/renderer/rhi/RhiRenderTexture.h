@@ -18,11 +18,11 @@ enum class RenderTextureSizeMode : uint8_t
 inline constexpr PipelineStage RenderTextureSampleStages = PipelineStage::VertexShader | PipelineStage::FragmentShader;
 
 [[nodiscard]] constexpr TextureLayout RenderTextureHandoffLayout(PixelFormat format, SampleCount samples,
-                                                                  bool sampledDepth) noexcept
+                                                                 bool sampledDepth) noexcept
 {
     if (IsDepthFormat(format))
         return sampledDepth && samples == SampleCount::One ? TextureLayout::DepthStencilReadOnly
-                                                            : TextureLayout::DepthStencilAttachment;
+                                                           : TextureLayout::DepthStencilAttachment;
     return samples == SampleCount::One ? TextureLayout::ShaderReadOnly : TextureLayout::ColorAttachment;
 }
 
@@ -82,8 +82,9 @@ struct RenderTextureGeneration final
 
 using RenderTextureInitializations = std::vector<std::shared_ptr<const RenderTextureGeneration>>;
 
-INFERNUX_RENDER_CORE_API void CollectRenderTextureInitialization(
-    RenderTextureInitializations &pending, const std::shared_ptr<const RenderTextureGeneration> &generation);
+INFERNUX_RENDER_CORE_API void
+CollectRenderTextureInitialization(RenderTextureInitializations &pending,
+                                   const std::shared_ptr<const RenderTextureGeneration> &generation);
 INFERNUX_RENDER_CORE_API void RecordRenderTextureInitialization(const CommandEncoder &commands,
                                                                 const RenderTextureGeneration &generation);
 INFERNUX_RENDER_CORE_API void RecordRenderTextureInitializations(const CommandEncoder &commands,

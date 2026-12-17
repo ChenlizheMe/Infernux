@@ -53,8 +53,8 @@ AssetMutationResult AssetDatabase::ImportAsset(const std::string &requestedPath,
     auto *textureSource = type == ResourceType::Texture ? &capture : nullptr;
     const auto writeScope = PathWriteScope::BeginWrite({path, InxResourceMeta::GetMetaFilePath(path)}, parentScope);
     const auto &authorization = parentScope.IsOpen() ? parentScope : writeScope;
-    std::string guid = CreateOrLoadMetadata(result, readOnly, normalizedPath, &expectedMetadata, authorization,
-                                            textureSource);
+    std::string guid =
+        CreateOrLoadMetadata(result, readOnly, normalizedPath, &expectedMetadata, authorization, textureSource);
     if (guid.empty()) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         if (result.error.empty())
@@ -288,8 +288,9 @@ bool AssetDatabase::BeginWatcherImport(const std::string &requestedPath, Watcher
     result.path = ResolveFilesystemPath(requestedPath);
     const auto path = ToFsPath(result.path);
     result.resourceType = GetResourceTypeForPath(result.path);
-    pending->retrySourceFailure = retrySourceFailure && !metadataOnly &&
-                                  (result.resourceType == ResourceType::Mesh || result.resourceType == ResourceType::Texture);
+    pending->retrySourceFailure =
+        retrySourceFailure && !metadataOnly &&
+        (result.resourceType == ResourceType::Mesh || result.resourceType == ResourceType::Texture);
     metadata.file.path = result.path;
     metadata.file.normalizedPath = FilesystemPathKey(result.path);
     metadata.file.identityKey = metadata.file.normalizedPath;

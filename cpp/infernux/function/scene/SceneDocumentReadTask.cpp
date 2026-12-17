@@ -1,15 +1,15 @@
 #include "SceneDocumentReadTask.h"
 #include "SceneDocumentReadCache.h"
 
-#include <core/threading/JobSystem.h>
 #include <algorithm>
 #include <chrono>
 #include <core/log/InxLog.h>
+#include <core/threading/JobSystem.h>
 #include <cstdlib>
-#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetImporter/SceneDocumentArtifact.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/scene/ComponentFactory.h>
 #include <function/scene/ComponentRecord.h>
 #include <function/scene/GameObject.h>
@@ -17,8 +17,8 @@
 #include <functional>
 #include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/InxPath.h>
-#include <stdexcept>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -199,9 +199,8 @@ void ValidateObject(const json &object, const std::function<std::string()> &make
     const auto &children = object["children"];
     for (size_t index = 0; index < children.size(); ++index) {
         ValidateObject(
-            children[index],
-            [&makePath, index]() { return makePath() + ".children[" + std::to_string(index) + "]"; }, objectIds,
-            componentIds, componentTypes);
+            children[index], [&makePath, index]() { return makePath() + ".children[" + std::to_string(index) + "]"; },
+            objectIds, componentIds, componentTypes);
     }
 }
 
@@ -471,11 +470,10 @@ ScenePrebuiltObjectIndex BuildPrebuiltObjectIndex(const nlohmann::json &document
                             }
                         }
                     } else if (hasValidObjectId && typeId.rfind("python:", 0) == 0) {
-                        index.pythonDescriptors.push_back(
-                            {objectId,
-                             "snapshot.objects[id=" + std::to_string(objectId) + "].components[" +
-                                 std::to_string(componentIndex) + "]",
-                             component});
+                        index.pythonDescriptors.push_back({objectId,
+                                                           "snapshot.objects[id=" + std::to_string(objectId) +
+                                                               "].components[" + std::to_string(componentIndex) + "]",
+                                                           component});
                     }
                 }
                 ++componentIndex;
@@ -595,8 +593,8 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
                 ValidateResolvedSceneDocument(document);
             measure("validation");
             auto importedReferences = ReadSceneResourceReferenceIndex(serializedReferences, fileState.contentHash);
-            auto rawDirectRefs = importedReferences ? std::move(*importedReferences)
-                                                    : CollectDirectSceneResourceReferences(document);
+            auto rawDirectRefs =
+                importedReferences ? std::move(*importedReferences) : CollectDirectSceneResourceReferences(document);
             std::vector<DirectSceneResourceReference> directRefs;
             directRefs.reserve(std::min<size_t>(rawDirectRefs.size(), 128u));
             std::unordered_set<std::string> seenRefKeys;

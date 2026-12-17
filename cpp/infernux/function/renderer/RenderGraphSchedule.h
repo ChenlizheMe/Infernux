@@ -22,8 +22,14 @@ namespace infernux
 class GraphResourceVersions
 {
   public:
-    [[nodiscard]] RenderGraphScopeId Scope() const noexcept { return m_identity.Current(); }
-    [[nodiscard]] size_t Size() const noexcept { return m_versions.size(); }
+    [[nodiscard]] RenderGraphScopeId Scope() const noexcept
+    {
+        return m_identity.Current();
+    }
+    [[nodiscard]] size_t Size() const noexcept
+    {
+        return m_versions.size();
+    }
 
     [[nodiscard]] GraphResourceHandle Add()
     {
@@ -32,7 +38,10 @@ class GraphResourceVersions
         return {Scope(), id, 0};
     }
 
-    [[nodiscard]] GraphResourceHandle Latest(uint32_t id) const noexcept { return {Scope(), id, m_versions[id]}; }
+    [[nodiscard]] GraphResourceHandle Latest(uint32_t id) const noexcept
+    {
+        return {Scope(), id, m_versions[id]};
+    }
 
     [[nodiscard]] GraphResourceHandle Latest(GraphResourceHandle handle) const noexcept
     {
@@ -140,7 +149,10 @@ struct GraphSchedulePass
     bool submissionBoundary = false;
     bool writesObservableResource = false;
 
-    [[nodiscard]] bool HasExternalWrite() const noexcept { return externalWrite || writesObservableResource; }
+    [[nodiscard]] bool HasExternalWrite() const noexcept
+    {
+        return externalWrite || writesObservableResource;
+    }
 
     template <typename Visitor> void VisitAccesses(Visitor visit) const
     {
@@ -151,8 +163,9 @@ struct GraphSchedulePass
     }
 };
 
-[[nodiscard]] inline GraphScheduleAccess DescribeGraphSampledRead(
-    GraphResourceHandle resource, bool depth, rhi::PipelineStage stages = rhi::PipelineStage::FragmentShader) noexcept
+[[nodiscard]] inline GraphScheduleAccess
+DescribeGraphSampledRead(GraphResourceHandle resource, bool depth,
+                         rhi::PipelineStage stages = rhi::PipelineStage::FragmentShader) noexcept
 {
     using Usage = GraphResourceUsage;
     const auto usage = Usage::Read | Usage::ShaderRead | (depth ? Usage::DepthRead : Usage::None);
@@ -161,7 +174,8 @@ struct GraphSchedulePass
 }
 
 [[nodiscard]] inline GraphScheduleAccess DescribeGraphBufferAccess(GraphResourceHandle resource, rhi::Access access,
-                                                                   rhi::PipelineStage stages, bool write = false) noexcept
+                                                                   rhi::PipelineStage stages,
+                                                                   bool write = false) noexcept
 {
     using Usage = GraphResourceUsage;
     using rhi::Access;
@@ -253,15 +267,16 @@ struct GraphResourceAccessSummary
 };
 
 INFERNUX_RENDER_CORE_API void SummarizeRenderGraphAccesses(const std::vector<GraphSchedulePass> &passes,
-                                                         const RenderGraphSchedule &schedule,
-                                                         const rhi::SubmissionPlan &plan,
-                                                         const GraphRecordingRanges &ranges, size_t resourceCount,
-                                                         std::vector<GraphResourceAccessSummary> &summary);
+                                                           const RenderGraphSchedule &schedule,
+                                                           const rhi::SubmissionPlan &plan,
+                                                           const GraphRecordingRanges &ranges, size_t resourceCount,
+                                                           std::vector<GraphResourceAccessSummary> &summary);
 
-[[nodiscard]] INFERNUX_RENDER_CORE_API bool CompileRenderGraphSubmissions(
-    const RenderGraphSchedule &schedule, size_t resourceCount, const std::vector<GraphSubmissionPass> &passes,
-    const std::vector<GraphSchedulePass> *accesses, GraphRecordingRanges &ranges, rhi::SubmissionPlan &output,
-    std::string &error);
+[[nodiscard]] INFERNUX_RENDER_CORE_API bool
+CompileRenderGraphSubmissions(const RenderGraphSchedule &schedule, size_t resourceCount,
+                              const std::vector<GraphSubmissionPass> &passes,
+                              const std::vector<GraphSchedulePass> *accesses, GraphRecordingRanges &ranges,
+                              rhi::SubmissionPlan &output, std::string &error);
 
 /// Retains dependency analysis and lifetimes across rebuilds of the same
 /// graph topology. Allocation handles and drawing commands are supplied by
@@ -277,10 +292,22 @@ class RenderGraphStructureCompiler
         static const RenderGraphStructure empty;
         return m_result ? *m_result : empty;
     }
-    void Reset() noexcept { m_result.reset(); }
-    [[nodiscard]] uint64_t Hits() const noexcept { return m_hits; }
-    [[nodiscard]] uint64_t Misses() const noexcept { return m_misses; }
-    [[nodiscard]] size_t CacheSize() const noexcept { return m_cache.size(); }
+    void Reset() noexcept
+    {
+        m_result.reset();
+    }
+    [[nodiscard]] uint64_t Hits() const noexcept
+    {
+        return m_hits;
+    }
+    [[nodiscard]] uint64_t Misses() const noexcept
+    {
+        return m_misses;
+    }
+    [[nodiscard]] size_t CacheSize() const noexcept
+    {
+        return m_cache.size();
+    }
 
   private:
     struct Entry

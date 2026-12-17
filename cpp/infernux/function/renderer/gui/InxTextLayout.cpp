@@ -492,9 +492,8 @@ TextLayoutResult LayoutText(const TextLayoutParams &params)
 TextLayoutResult LayoutTextIncremental(const TextLayoutParams &params, const TextLayoutResult *previous)
 {
     if (previous == nullptr || !previous->GlyphsReady() || params.richText ||
-        (!previous->styles.empty() && previous->styles.size() > 1) ||
-        previous->text != previous->displayText || previous->lines.size() < 2 ||
-        params.text.size() < previous->text.size() ||
+        (!previous->styles.empty() && previous->styles.size() > 1) || previous->text != previous->displayText ||
+        previous->lines.size() < 2 || params.text.size() < previous->text.size() ||
         params.text.compare(0, previous->text.size(), previous->text) != 0) {
         return LayoutText(params);
     }
@@ -614,10 +613,9 @@ TextLayoutResult LayoutTextIncremental(const TextLayoutParams &params, const Tex
         merged.inkMaxY = std::max(merged.inkMaxY, tail.inkMaxY + tailYOffset);
     }
 
-    const size_t wordOffset =
-        frozenCharCount > 0 && previous->characters[frozenCharCount - 1].word != text::NoWord
-            ? previous->characters[frozenCharCount - 1].word + 1
-            : 0;
+    const size_t wordOffset = frozenCharCount > 0 && previous->characters[frozenCharCount - 1].word != text::NoWord
+                                  ? previous->characters[frozenCharCount - 1].word + 1
+                                  : 0;
     for (auto ch : tail.characters) {
         ch.startOffset += tailByteOffset;
         ch.endOffset += tailByteOffset;
@@ -648,8 +646,8 @@ std::shared_ptr<TextLayoutResult> CreateTextLayout(const TextLayoutParams &param
 
 GlyphDrawScope::GlyphDrawScope(ImDrawList &draw, const TextGlyph &glyph, float size)
     : m_draw(draw), m_font(*glyph.font), m_size(size),
-      m_codepoint(static_cast<ImWchar>(
-          glyph.codepoint <= IM_UNICODE_CODEPOINT_MAX ? glyph.codepoint : IM_UNICODE_CODEPOINT_INVALID)),
+      m_codepoint(static_cast<ImWchar>(glyph.codepoint <= IM_UNICODE_CODEPOINT_MAX ? glyph.codepoint
+                                                                                   : IM_UNICODE_CODEPOINT_INVALID)),
       m_drawable(false), m_rebind(false)
 {
     auto *baked = m_font.GetFontBaked(size);

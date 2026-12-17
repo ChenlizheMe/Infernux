@@ -2,11 +2,11 @@
 
 #include "core/math/RectLayout.h"
 #include <array>
-#include <memory>
-#include <utility>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
+#include <memory>
+#include <utility>
 
 namespace infernux
 {

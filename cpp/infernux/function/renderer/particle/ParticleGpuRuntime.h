@@ -389,9 +389,10 @@ class ParticleGpuRuntime
 
   private:
     friend class ParticleGpuSystemManager;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RefreshCollisionBuffers(
-        rhi::BufferHandle colliders, rhi::BufferHandle gridReferences, rhi::BufferHandle geometry,
-        rhi::BindGroupHandle &retired);
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RefreshCollisionBuffers(rhi::BufferHandle colliders,
+                                                                             rhi::BufferHandle gridReferences,
+                                                                             rhi::BufferHandle geometry,
+                                                                             rhi::BindGroupHandle &retired);
     struct ResidentState;
     struct DataInterfaceState;
     struct VectorFieldState;

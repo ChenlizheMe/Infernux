@@ -86,8 +86,8 @@ class InxPhyGpuParticleExport
                                      uint64_t revision, uint32_t estimatedGridRefCount,
                                      std::vector<rhi::ComputeBufferUpdate> &updates,
                                      std::vector<rhi::ComputeDispatchDesc> &dispatches,
-                                     std::vector<rhi::ComputeBufferRead> &reads,
-                                     uint32_t minRefsPerRow = 32u, uint32_t refMultiplier = 4u) const;
+                                     std::vector<rhi::ComputeBufferRead> &reads, uint32_t minRefsPerRow = 32u,
+                                     uint32_t refMultiplier = 4u) const;
 
   private:
     static constexpr size_t InputCacheSlots = 4;

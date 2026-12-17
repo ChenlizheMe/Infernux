@@ -4,7 +4,7 @@ namespace infernux
 {
 
 bool RhiRenderGraphProgram::CompilePrepared(rhi::DeviceId device, GraphResourceHandle output,
-                                             const GraphPreparedBindings &bindings, std::string &error)
+                                            const GraphPreparedBindings &bindings, std::string &error)
 {
     m_compiled = false;
     error.clear();
@@ -80,8 +80,8 @@ bool RhiRenderGraphProgram::ValidatePreparedDevice(rhi::DeviceId device, std::st
             if (attachment && attachment->attachment == GraphTextureAttachment::Depth &&
                 (read.usage & GraphResourceUsage::ShaderRead) != GraphResourceUsage::None &&
                 !attachment->generation->description.sampledDepth) {
-                error = "RenderTexture depth sampling requires sampled_depth=True: " +
-                        m_resources[read.resource.id].name;
+                error =
+                    "RenderTexture depth sampling requires sampled_depth=True: " + m_resources[read.resource.id].name;
                 return false;
             }
         }
@@ -146,8 +146,14 @@ bool RhiRenderGraphProgram::CompileSubmissions(std::string &error)
             if (waitStages == rhi::PipelineStage::None)
                 waitStages = DefaultWaitStages(declaration.type);
         }
-        passes[pass] = {declaration.name, declaration.device, PassQueue(pass), declaration.domain, declaration.view,
-                        waitStages, accesses.submissionBoundary, declaration.computeScope};
+        passes[pass] = {declaration.name,
+                        declaration.device,
+                        PassQueue(pass),
+                        declaration.domain,
+                        declaration.view,
+                        waitStages,
+                        accesses.submissionBoundary,
+                        declaration.computeScope};
         groupComputeScopes |= declaration.computeScope != UINT32_MAX;
     }
     if (!CompileRenderGraphSubmissions(schedule, m_versions.Size(), passes,
@@ -160,7 +166,7 @@ bool RhiRenderGraphProgram::CompileSubmissions(std::string &error)
 }
 
 void RhiRenderGraphProgram::CompileRasterPasses(size_t attachmentBindings,
-                                               const GraphPreparedBindings::ResolveRasterImage &resolve)
+                                                const GraphPreparedBindings::ResolveRasterImage &resolve)
 {
     ResetRasterPasses(m_declarations.size(), attachmentBindings);
     const auto &order = m_structure.Result().schedule.order;
@@ -206,15 +212,18 @@ void RhiRenderGraphProgram::CompileDeclaredRasterPass(uint32_t pass, uint32_t po
                       hasResolve ? &resolveImage : nullptr);
 }
 
-void RhiRenderGraphProgram::CompileRasterPass(uint32_t pass, uint32_t position, rhi::RasterPassDescription description,
-                                              const std::array<GraphRasterImage, rhi::RasterPassDescription::MaxColorTargets> &colors,
-                                              const GraphRasterImage *depth, const GraphRasterImage *resolve)
+void RhiRenderGraphProgram::CompileRasterPass(
+    uint32_t pass, uint32_t position, rhi::RasterPassDescription description,
+    const std::array<GraphRasterImage, rhi::RasterPassDescription::MaxColorTargets> &colors,
+    const GraphRasterImage *depth, const GraphRasterImage *resolve)
 {
     if (!description.colorCount && !depth && !resolve)
         return;
     rhi::GraphicsRenderingSignature signature;
     signature.colorFormatCount = description.colorCount;
-    signature.samples = description.colorCount ? colors.front().samples : depth ? depth->samples : rhi::SampleCount::One;
+    signature.samples = description.colorCount ? colors.front().samples
+                        : depth                ? depth->samples
+                                               : rhi::SampleCount::One;
     if (description.colorCount > colors.size())
         throw std::invalid_argument("Too many raster color attachments");
     const auto checkAttachment = [&](const GraphRasterImage &image) {
@@ -225,11 +234,10 @@ void RhiRenderGraphProgram::CompileRasterPass(uint32_t pass, uint32_t position, 
     };
     const auto store = [&](const GraphRasterImage &image, bool replacesContents) {
         const auto &lifetime = m_structure.Result().lifetimes[image.resource];
-        const bool overwritten = GraphOverwritesAttachment(replacesContents,
-                                                            {description.width, description.height},
-                                                            {image.width, image.height});
+        const bool overwritten = GraphOverwritesAttachment(replacesContents, {description.width, description.height},
+                                                           {image.width, image.height});
         return GraphCanDiscardAttachmentStore(lifetime.first, lifetime.last, position, overwritten,
-                                               image.transient && !lifetime.firstUseReadsContents)
+                                              image.transient && !lifetime.firstUseReadsContents)
                    ? rhi::AttachmentStore::Discard
                    : rhi::AttachmentStore::Store;
     };
@@ -291,8 +299,7 @@ void RhiRenderGraphProgram::PrepareDeclaredSynchronization(const std::function<u
         sync.name = m_passDeclarations[head].name;
         if (end == position + 1) {
             const auto *raster = FindRasterDeclaration(head);
-            const auto depth = raster && raster->DepthReadOnly() ? raster->depthInput.resource
-                                                                 : GraphResourceHandle{};
+            const auto depth = raster && raster->DepthReadOnly() ? raster->depthInput.resource : GraphResourceHandle{};
             LowerGraphQueuePass(sync, m_declarations[head], resolveStorage, depth, structure.lifetimes);
         } else {
             group.queue = m_declarations[head].queue;
@@ -316,8 +323,8 @@ void RhiRenderGraphProgram::IndexSynchronizationPasses()
         m_synchronizationByPass[m_passes[index].id] = index;
 }
 
-bool RhiRenderGraphProgram::CompileSynchronization(const std::vector<GraphQueueResource> &resources,
-                                                   std::string &error, const GraphQueueStageSupport &supportsStages)
+bool RhiRenderGraphProgram::CompileSynchronization(const std::vector<GraphQueueResource> &resources, std::string &error,
+                                                   const GraphQueueStageSupport &supportsStages)
 {
     m_external.clear();
     m_external.reserve(resources.size());
@@ -334,8 +341,7 @@ bool RhiRenderGraphProgram::CompileSynchronization(const std::vector<GraphQueueR
     return CompileGraphQueueOwnership(m_passes, resources, m_topology, m_plan, m_ownership, error, supportsStages);
 }
 
-template <typename IsExternal>
-void RhiRenderGraphProgram::CompileBatchUploads(const IsExternal &isExternal)
+template <typename IsExternal> void RhiRenderGraphProgram::CompileBatchUploads(const IsExternal &isExternal)
 {
     m_batchUploads.clear();
     m_batchUploads.resize(m_plan.batches.size());

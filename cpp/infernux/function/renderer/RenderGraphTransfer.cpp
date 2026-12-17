@@ -5,8 +5,8 @@ namespace infernux
 {
 
 GraphResourceHandle DeclareGraphTransfer(RhiRenderGraphProgram &program, uint32_t passId,
-                                          const GraphTransferPlan &transfer, GraphResourceHandle source,
-                                          GraphResourceHandle destination, GraphTransferEncoding encoding)
+                                         const GraphTransferPlan &transfer, GraphResourceHandle source,
+                                         GraphResourceHandle destination, GraphTransferEncoding encoding)
 {
     using Usage = GraphResourceUsage;
     using rhi::Access;
@@ -46,8 +46,8 @@ std::function<void(const rhi::CommandEncoder &)>
 MakeGraphTransferCommands(GraphTransferPlan transfer, GraphResourceHandle source, GraphResourceHandle destination,
                           ResolveGraphTransferResource resolve, std::function<rhi::TextureCopyRegion()> currentRegion)
 {
-    return [transfer = std::move(transfer), source, destination,
-            resolve = std::move(resolve), currentRegion = std::move(currentRegion)](const rhi::CommandEncoder &encoder) {
+    return [transfer = std::move(transfer), source, destination, resolve = std::move(resolve),
+            currentRegion = std::move(currentRegion)](const rhi::CommandEncoder &encoder) {
         const auto from = resolve(source, transfer.ReadsTexture());
         const auto to = resolve(destination, transfer.WritesTexture());
         encoder.Transfer([&](const rhi::TransferCommandEncoder &commands) {

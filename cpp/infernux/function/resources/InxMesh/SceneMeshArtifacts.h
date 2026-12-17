@@ -31,7 +31,8 @@ class SceneMeshArtifacts final
     [[nodiscard]] static PreloadPlan InspectForPreload(const nlohmann::json &document);
     [[nodiscard]] static std::shared_ptr<InxMesh> Load(const std::string &key);
     [[nodiscard]] static std::vector<std::shared_ptr<InxMesh>> Preload(const nlohmann::json &document);
-    [[nodiscard]] static std::vector<std::shared_ptr<InxMesh>> PreloadKeys(const std::vector<std::string> &artifactKeys);
+    [[nodiscard]] static std::vector<std::shared_ptr<InxMesh>>
+    PreloadKeys(const std::vector<std::string> &artifactKeys);
     [[nodiscard]] static std::string RelativePath(const std::string &key);
 
     // A Play snapshot is an in-process runtime document, not an author file.

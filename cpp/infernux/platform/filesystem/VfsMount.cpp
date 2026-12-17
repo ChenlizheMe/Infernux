@@ -312,17 +312,17 @@ InxPackVfsMount::InxPackVfsMount(std::string mountId, std::string mountPoint, co
         m_entryIndex.emplace(m_manifest.entries[i].path, i);
     }
 
-    if (m_impl->input->IsVirtual() || !enableMemoryMap ||
-        m_impl->fileBytes > std::numeric_limits<size_t>::max())
+    if (m_impl->input->IsVirtual() || !enableMemoryMap || m_impl->fileBytes > std::numeric_limits<size_t>::max())
         return;
 
 #ifdef _WIN32
     m_impl->mappingHandle = ::CreateFileMappingW(m_impl->input->NativeHandle(), nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (m_impl->mappingHandle != nullptr)
-        m_impl->mappedBase = static_cast<const uint8_t *>(::MapViewOfFile(m_impl->mappingHandle, FILE_MAP_READ, 0, 0, 0));
+        m_impl->mappedBase =
+            static_cast<const uint8_t *>(::MapViewOfFile(m_impl->mappingHandle, FILE_MAP_READ, 0, 0, 0));
 #else
-    void *view = ::mmap(nullptr, static_cast<size_t>(m_impl->fileBytes), PROT_READ, MAP_PRIVATE,
-                        m_impl->input->Descriptor(), 0);
+    void *view =
+        ::mmap(nullptr, static_cast<size_t>(m_impl->fileBytes), PROT_READ, MAP_PRIVATE, m_impl->input->Descriptor(), 0);
     if (view != MAP_FAILED)
         m_impl->mappedBase = static_cast<const uint8_t *>(view);
 #endif
@@ -427,7 +427,7 @@ size_t InxPackVfsMount::ReadRange(const std::string &relativePath, uint64_t offs
 }
 
 size_t InxPackVfsMount::ReadCompressedRange(const inxpack::Entry &entry, uint64_t offset, size_t length,
-                                           const std::function<void(const uint8_t *, size_t)> &consume) const
+                                            const std::function<void(const uint8_t *, size_t)> &consume) const
 {
     constexpr size_t kChunk = 64u * 1024u;
     const uint64_t entryAbsStart = m_absolutePayloadOffset + entry.offset;
@@ -489,8 +489,8 @@ size_t InxPackVfsMount::ReadCompressedRange(const inxpack::Entry &entry, uint64_
                 break;
             if (zin.pos == previousInput && !decoded)
                 throw std::runtime_error("InxPackVfsMount compressed stream made no progress: " + entry.path);
-        } while ((dstWritten < length || readToEnd) && (zin.pos < zin.size ||
-                 (compRead == entry.storedBytes && decoded == scratchOut.size())));
+        } while ((dstWritten < length || readToEnd) &&
+                 (zin.pos < zin.size || (compRead == entry.storedBytes && decoded == scratchOut.size())));
         if (complete)
             break;
     }

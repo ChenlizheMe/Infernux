@@ -127,4 +127,3 @@ class ParticleGpuSystemManager
 
 } // namespace particle
 } // namespace infernux
-

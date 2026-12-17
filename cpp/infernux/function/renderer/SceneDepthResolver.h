@@ -70,7 +70,10 @@ class SceneDepthResolveCache
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<const SceneDepthResolveProgram>
     TryAcquire(rhi::Device &device, ShaderTargetCode (*load)());
 
-    void Reset() noexcept { m_program.reset(); }
+    void Reset() noexcept
+    {
+        m_program.reset();
+    }
 
   private:
     std::shared_ptr<SceneDepthResolveProgram> m_program;

@@ -54,8 +54,7 @@ struct MaterialRevision
     {
         if (worldId != world.WorldId() || epoch != world.SimulationEpoch() || textures != textureGeneration)
             return false;
-        if (structuralRevision == world.StructuralRevision() &&
-            meshMaterialRevision == world.MeshMaterialRevision() &&
+        if (structuralRevision == world.StructuralRevision() && meshMaterialRevision == world.MeshMaterialRevision() &&
             contentRevision == world.ContentRevision()) {
             return true;
         }
@@ -234,13 +233,19 @@ class RayWorldMaterialAtlas final
     const uint64_t bytes;
 
   private:
-    using TextureIdentity = std::tuple<RayTexturePageClass, std::string, uint64_t, uint64_t,
-                                       uint32_t, uint32_t, uint32_t, rhi::PixelFormat>;
+    using TextureIdentity = std::tuple<RayTexturePageClass, std::string, uint64_t, uint64_t, uint32_t, uint32_t,
+                                       uint32_t, rhi::PixelFormat>;
     static TextureIdentity Identity(const RayTexturePageSource &source)
     {
         const auto &view = source.view->GetViewDesc();
-        return {source.pageClass, std::string(source.view->GetSourceId()), source.view->GetRevision(),
-                source.contentGeneration, view.baseLayer, view.baseMip, view.mipCount, view.format};
+        return {source.pageClass,
+                std::string(source.view->GetSourceId()),
+                source.view->GetRevision(),
+                source.contentGeneration,
+                view.baseLayer,
+                view.baseMip,
+                view.mipCount,
+                view.format};
     }
 
     std::map<TextureIdentity, RayTexturePageSlot> layers;
@@ -363,21 +368,22 @@ RayWorldMaterialBinding RayWorldMaterials::Acquire(const std::shared_ptr<const R
             layout = std::make_shared<RayLitMaterialLayout>(*program);
         m_layouts.push_back({program, layout});
     }
-    if (!request || !request->revision.Matches(*world, textureContentGeneration, *layout) || request->layout != layout) {
+    if (!request || !request->revision.Matches(*world, textureContentGeneration, *layout) ||
+        request->layout != layout) {
         request.reset();
         m_requests.erase(
             std::remove_if(m_requests.begin(), m_requests.end(), [](const auto &entry) { return entry.expired(); }),
             m_requests.end());
         for (const auto &entry : m_requests) {
-            if (auto item = entry.lock(); item && item->layout == layout &&
-                                                item->revision.Matches(*world, textureContentGeneration, *layout)) {
+            if (auto item = entry.lock();
+                item && item->layout == layout && item->revision.Matches(*world, textureContentGeneration, *layout)) {
                 request = std::move(item);
                 break;
             }
         }
         if (!request) {
-            auto item = std::make_shared<RayWorldMaterialRequest>(
-                world, layout, MaterialRevision(*world, textureContentGeneration));
+            auto item = std::make_shared<RayWorldMaterialRequest>(world, layout,
+                                                                  MaterialRevision(*world, textureContentGeneration));
             m_requests.emplace_back(item);
             if (!TryPublishInline(item)) {
                 m_waiting.emplace_back(item);
@@ -396,17 +402,17 @@ bool RayWorldMaterials::TryPublishInline(const std::shared_ptr<RayWorldMaterialR
     try {
         std::map<RayWorldMaterialBuild::TextureKey, std::optional<RayLitTexture>> capturedTextures;
         const std::shared_ptr<RaySourceTextureLease> noLease;
-        auto input = request->layout->Capture(
-            request->world->DrawCalls(),
-            [&](const InxMaterial &material, const RendererParameterBlock *parameters, std::string_view property)
-                -> std::optional<RayLitTexture> {
-                const RayWorldMaterialBuild::TextureKey key{reinterpret_cast<uintptr_t>(&material),
-                                                           reinterpret_cast<uintptr_t>(parameters), property};
-                auto [it, inserted] = capturedTextures.try_emplace(key);
-                if (inserted)
-                    it->second = m_resolve(material, parameters, property, noLease);
-                return it->second;
-            });
+        auto input = request->layout->Capture(request->world->DrawCalls(),
+                                              [&](const InxMaterial &material, const RendererParameterBlock *parameters,
+                                                  std::string_view property) -> std::optional<RayLitTexture> {
+                                                  const RayWorldMaterialBuild::TextureKey key{
+                                                      reinterpret_cast<uintptr_t>(&material),
+                                                      reinterpret_cast<uintptr_t>(parameters), property};
+                                                  auto [it, inserted] = capturedTextures.try_emplace(key);
+                                                  if (inserted)
+                                                      it->second = m_resolve(material, parameters, property, noLease);
+                                                  return it->second;
+                                              });
         if (!input || input->materials.empty() || input->materials.size() > InlineTableByteLimit)
             return false;
         auto prepared =
@@ -446,8 +452,7 @@ bool RayWorldMaterials::TryPublishInline(const std::shared_ptr<RayWorldMaterialR
     }
 }
 
-std::string RayWorldMaterials::DescribePreparation(
-    const std::shared_ptr<const RayWorldMaterialRequest> &request) const
+std::string RayWorldMaterials::DescribePreparation(const std::shared_ptr<const RayWorldMaterialRequest> &request) const
 {
     if (!request)
         return {};
@@ -480,14 +485,14 @@ std::shared_ptr<RayTexturePageBatch> RayWorldMaterials::PreparePageBatch()
         m_owner.IsGpuForegroundBlocked())
         return {};
     const auto maximum = m_hasPageTiming ? MeasuredRasterWriteWindow : RasterWriteWindow;
-    const auto pixels = std::min(double(maximum / 4),
-                                 double(m_owner.ResourceRemaining(resource)) / m_pageNanosecondsPerPixel);
+    const auto pixels =
+        std::min(double(maximum / 4), double(m_owner.ResourceRemaining(resource)) / m_pageNanosecondsPerPixel);
     const auto bytes = static_cast<uint64_t>(pixels) * 4;
     if (!bytes || !m_owner.CanAdmitResource(resource, PageCost(bytes, m_pageNanosecondsPerPixel)))
         return {};
     try {
         return m_active->candidate->PrepareBatch(m_pageRenderer, bytes,
-                                                m_hasPageTiming ? MeasuredStripeLimit : StripeLimit);
+                                                 m_hasPageTiming ? MeasuredStripeLimit : StripeLimit);
     } catch (...) {
         m_active->failure = std::current_exception();
         FailPageBatch();
@@ -503,8 +508,8 @@ bool RayWorldMaterials::AcceptPageBatch(const RayTexturePageBatch &batch, Collec
     m_active->collectTiming = std::move(timing);
     m_active->timedBytes = batch.ByteSize();
     m_active->timingOpportunity = m_owner.Opportunity();
-    m_active->timingGrant = m_owner.RecordAcceptedResource(
-        FrameWorkResource::Gpu, PageCost(batch.ByteSize(), m_pageNanosecondsPerPixel));
+    m_active->timingGrant =
+        m_owner.RecordAcceptedResource(FrameWorkResource::Gpu, PageCost(batch.ByteSize(), m_pageNanosecondsPerPixel));
     return true;
 }
 
@@ -530,8 +535,8 @@ void RayWorldMaterials::Observe()
                 // Slow samples raise the estimate immediately within the bounded update.
                 // Faster samples converge gradually rather than trusting one short batch.
                 const auto sample = std::clamp(double(*elapsed) / double(build.timedBytes / 4),
-                                                std::max(0.05, m_pageNanosecondsPerPixel / 4.0),
-                                                std::min(1024.0, m_pageNanosecondsPerPixel * 4.0));
+                                               std::max(0.05, m_pageNanosecondsPerPixel / 4.0),
+                                               std::min(1024.0, m_pageNanosecondsPerPixel * 4.0));
                 m_pageNanosecondsPerPixel = std::max(sample, m_pageNanosecondsPerPixel * 0.25 + sample * 0.75);
                 m_hasPageTiming = true;
             }
@@ -618,10 +623,10 @@ bool RayWorldMaterials::AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest
             build.preparation = "Resolve source textures";
             auto input = request->layout->Capture(
                 request->world->DrawCalls(),
-                [&](const InxMaterial &material, const RendererParameterBlock *parameters, std::string_view property)
-                    -> std::optional<RayLitTexture> {
+                [&](const InxMaterial &material, const RendererParameterBlock *parameters,
+                    std::string_view property) -> std::optional<RayLitTexture> {
                     const RayWorldMaterialBuild::TextureKey key{reinterpret_cast<uintptr_t>(&material),
-                                                               reinterpret_cast<uintptr_t>(parameters), property};
+                                                                reinterpret_cast<uintptr_t>(parameters), property};
                     auto &capture = build.capturedTextures[key];
                     if (capture.value)
                         return capture.value;
@@ -720,13 +725,13 @@ uint64_t RayWorldMaterials::AvailableAtlasBytes()
 {
     uint64_t available = m_atlasByteBudget;
     m_atlases.erase(std::remove_if(m_atlases.begin(), m_atlases.end(),
-                                     [&](const auto &entry) {
-                                         const auto value = entry.lock();
-                                         if (!value)
-                                             return true;
-                                         available -= (std::min)(available, value->bytes);
-                                         return false;
-                                     }),
+                                   [&](const auto &entry) {
+                                       const auto value = entry.lock();
+                                       if (!value)
+                                           return true;
+                                       available -= (std::min)(available, value->bytes);
+                                       return false;
+                                   }),
                     m_atlases.end());
     return available;
 }

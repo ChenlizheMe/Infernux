@@ -210,8 +210,8 @@ std::set<std::string> MeshLoader::ScanExternalTexturePaths(const std::string &fi
     // resolved to authoritative GUIDs.  Keep runtime loaders GUID-only.
     ScopedModelImporter importer;
     const auto &api = importer.Api();
-    const aiScene *scene = importer.ReadFile(
-        filePath, aiProcess_Triangulate | aiProcess_JoinIdenticalVertices | aiProcess_SortByPType);
+    const aiScene *scene =
+        importer.ReadFile(filePath, aiProcess_Triangulate | aiProcess_JoinIdenticalVertices | aiProcess_SortByPType);
     if (!scene || !scene->mMaterials)
         return paths;
 

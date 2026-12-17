@@ -39,8 +39,7 @@ struct UIScissorRect
     return maxRgb;
 }
 
-template <typename TexId = ImTextureID>
-[[nodiscard]] inline TexId MakeUIImTextureId(uint64_t textureId) noexcept
+template <typename TexId = ImTextureID> [[nodiscard]] inline TexId MakeUIImTextureId(uint64_t textureId) noexcept
 {
     if constexpr (std::is_pointer_v<TexId>)
         return reinterpret_cast<TexId>(static_cast<uintptr_t>(textureId));
@@ -48,8 +47,7 @@ template <typename TexId = ImTextureID>
         return static_cast<TexId>(textureId);
 }
 
-template <typename TexId = ImTextureID>
-[[nodiscard]] inline uint64_t UnpackUIImTextureId(TexId textureId) noexcept
+template <typename TexId = ImTextureID> [[nodiscard]] inline uint64_t UnpackUIImTextureId(TexId textureId) noexcept
 {
     if constexpr (std::is_pointer_v<TexId>)
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(textureId));
@@ -57,8 +55,7 @@ template <typename TexId = ImTextureID>
         return static_cast<uint64_t>(textureId);
 }
 
-inline void ResetUIDrawListForFrame(ImDrawList &drawList, uint32_t width, uint32_t height,
-                                    bool screenBounded = true)
+inline void ResetUIDrawListForFrame(ImDrawList &drawList, uint32_t width, uint32_t height, bool screenBounded = true)
 {
     drawList._ResetForNewFrame();
     drawList.PushTextureID(ImGui::GetIO().Fonts->TexRef);

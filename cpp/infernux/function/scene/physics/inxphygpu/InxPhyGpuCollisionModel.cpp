@@ -422,8 +422,8 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
             const auto &owners = pairs[index].suppressionJoints;
             if (owners.empty())
                 continue;
-            result.pairRules[metadata + index] =
-                {static_cast<uint32_t>(result.pairRules.size()), static_cast<uint32_t>(owners.size()), 0, 0};
+            result.pairRules[metadata + index] = {static_cast<uint32_t>(result.pairRules.size()),
+                                                  static_cast<uint32_t>(owners.size()), 0, 0};
             for (const auto owner : owners)
                 result.pairRules.push_back({owner, 0, 0, 0});
         }

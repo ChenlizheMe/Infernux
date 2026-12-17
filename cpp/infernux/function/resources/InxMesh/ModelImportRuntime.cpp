@@ -128,8 +128,7 @@ aiReturn GetMaterialColorImpl(const aiMaterial *mat, const char *key, unsigned i
     return mat->Get(key, type, index, *out);
 }
 
-aiReturn GetMaterialFloatImpl(const aiMaterial *mat, const char *key, unsigned int type, unsigned int index,
-                              float *out)
+aiReturn GetMaterialFloatImpl(const aiMaterial *mat, const char *key, unsigned int type, unsigned int index, float *out)
 {
     if (!mat || !key || !out)
         return AI_FAILURE;

@@ -188,11 +188,13 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
     for (const auto &passDesc : normalizedDesc.passes) {
         const GraphCommandDesc *command = passDesc.PrimaryCommand();
         if (!command) {
-            m_backend->pythonCallbacks[passDesc.name] = [](vk::RenderContext &, uint32_t, uint32_t, rhi::BindGroupHandle) {};
+            m_backend->pythonCallbacks[passDesc.name] = [](vk::RenderContext &, uint32_t, uint32_t,
+                                                           rhi::BindGroupHandle) {};
             continue;
         }
         if (passDesc.type != GraphPassType::Raster) {
-            m_backend->pythonCallbacks[passDesc.name] = [](vk::RenderContext &, uint32_t, uint32_t, rhi::BindGroupHandle) {};
+            m_backend->pythonCallbacks[passDesc.name] = [](vk::RenderContext &, uint32_t, uint32_t,
+                                                           rhi::BindGroupHandle) {};
             continue;
         }
         const auto commandType = command->type;
@@ -214,14 +216,16 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
         }
 
         m_backend->pythonCallbacks[passDesc.name] = [this, vkCore, commandType, queueMin, queueMax, screenUIListIndex,
-                                            worldUILayerMask, lightIndex, sortMode, overrideMaterial, command, passTag,
-                                            materialFilter, materialPass](vk::RenderContext &ctx, uint32_t w,
-                                                                          uint32_t h, rhi::BindGroupHandle viewGroup) {
+                                                     worldUILayerMask, lightIndex, sortMode, overrideMaterial, command,
+                                                     passTag, materialFilter,
+                                                     materialPass](vk::RenderContext &ctx, uint32_t w, uint32_t h,
+                                                                   rhi::BindGroupHandle viewGroup) {
             switch (commandType) {
             case GraphCommandType::DrawRenderers:
-                vkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, viewGroup, m_backend->GetViewGlobalsBinding(), m_drawView,
-                                          RenderDrawSet::Scene, queueMin, queueMax, sortMode, overrideMaterial, passTag,
-                                          &materialPass, materialFilter, command->rendererSelection.get(), 0, false,
+                vkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, viewGroup, m_backend->GetViewGlobalsBinding(),
+                                          m_drawView, RenderDrawSet::Scene, queueMin, queueMax, sortMode,
+                                          overrideMaterial, passTag, &materialPass, materialFilter,
+                                          command->rendererSelection.get(), 0, false,
                                           UsesInstanceMotion(materialPass.target) ? &m_motionHistory : nullptr,
                                           command->overrideMaterialValue,
                                           UsesUnorderedSceneMeshBatches(*command) && m_backend->meshVisibility &&
@@ -231,15 +235,15 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
                 break;
             case GraphCommandType::DrawSkybox: {
                 const int32_t skyboxQueue = EngineConfig::Get().skyboxQueue;
-                vkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, GetPerViewBindGroup(), m_backend->GetViewGlobalsBinding(),
-                                          m_drawView, RenderDrawSet::Skybox, skyboxQueue, skyboxQueue, "", "", "",
-                                          &materialPass);
+                vkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, GetPerViewBindGroup(),
+                                          m_backend->GetViewGlobalsBinding(), m_drawView, RenderDrawSet::Skybox,
+                                          skyboxQueue, skyboxQueue, "", "", "", &materialPass);
                 break;
             }
             case GraphCommandType::DrawShadowCasters:
                 vkCore->DrawShadowCasters(ctx.GetCommandBuffer(), w, h, queueMin, queueMax, m_shadowCameraResourceId,
-                                          m_backend->GetViewGlobalsBinding().buffer, m_viewLighting.Lights().GetShadowFrame(),
-                                          lightIndex);
+                                          m_backend->GetViewGlobalsBinding().buffer,
+                                          m_viewLighting.Lights().GetShadowFrame(), lightIndex);
                 break;
             case GraphCommandType::DrawWorldUI:
                 // World text is composited after temporal resolve. Sample offsets
@@ -247,11 +251,11 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
                 if (m_screenUIRenderer)
                     m_screenUIRenderer->RenderWorld(
                         rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h, m_cachedUnjitteredProj * m_drawView,
-                        materialPass.RenderingSignature(),
-                        vkCore->GetCurrentFrameSlot(), worldUILayerMask & (m_cachedCameraView.cullingMask),
-                        {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(m_backend->GetViewGlobalsBinding())}, m_drawView,
-                        m_cachedUnjitteredProj, m_hasBillboardView ? m_billboardView : m_drawView, 0, 0xffffffffu,
-                        m_worldUISnapshot);
+                        materialPass.RenderingSignature(), vkCore->GetCurrentFrameSlot(),
+                        worldUILayerMask & (m_cachedCameraView.cullingMask),
+                        {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(m_backend->GetViewGlobalsBinding())},
+                        m_drawView, m_cachedUnjitteredProj, m_hasBillboardView ? m_billboardView : m_drawView, 0,
+                        0xffffffffu, m_worldUISnapshot);
                 break;
             case GraphCommandType::DrawScreenUI:
                 if (m_screenUIRenderer && m_screenUIOutput && m_renderView.kind != rhi::RenderViewKind::Scene) {
@@ -351,8 +355,8 @@ void SceneRenderGraph::CaptureParameterBlocksForSubmission()
 
 bool SceneRenderGraph::IsPythonGraphCurrent(uint64_t sourceRevision) const
 {
-    return sourceRevision != 0 && m_pythonGraphValid && m_pythonGraphSourceRevision == sourceRevision && m_backend->vkCore &&
-           m_pythonCallbackTarget.colorFormats[0] == m_renderView.colorFormat &&
+    return sourceRevision != 0 && m_pythonGraphValid && m_pythonGraphSourceRevision == sourceRevision &&
+           m_backend->vkCore && m_pythonCallbackTarget.colorFormats[0] == m_renderView.colorFormat &&
            m_pythonCallbackTarget.depthFormat == m_renderView.depthFormat &&
            m_pythonCallbackTarget.samples == m_renderView.samples &&
            m_pythonCallbackInvertCulling == m_cameraInvertCulling && m_pythonGraphDesc.RenderTextureLayoutsCurrent();

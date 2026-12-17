@@ -99,16 +99,17 @@ struct RhiParticleViewExecutor::Impl
         if (!entry.renderer || !entry.cullProgram || !entry.cullProgram->IsValid())
             return nullptr;
         const uint32_t vertexCount = entry.renderer->VertexCount();
-        const bool wantsSort = entry.semantics.sortMode != ParticleSortMode::None && entry.sortProgram &&
-                               entry.sortProgram->IsValid();
+        const bool wantsSort =
+            entry.semantics.sortMode != ParticleSortMode::None && entry.sortProgram && entry.sortProgram->IsValid();
 
         auto &workspace = workspaces[entry.id];
         const bool cullerMatches =
             workspace.culler && workspace.culler->IsValid() && workspace.culler->Capacity() == entry.capacity &&
-            workspace.culler->VertexCount() == vertexCount && workspace.culler->VisibilityBuffer() == entry.visibility &&
+            workspace.culler->VertexCount() == vertexCount &&
+            workspace.culler->VisibilityBuffer() == entry.visibility &&
             workspace.culler->SourceIndirectBuffer() == entry.indirectArguments &&
-            workspace.culler->SourceIndexBuffer() == entry.renderIndices && workspace.culler->Mode() == entry.cullMode &&
-            workspace.culler->BoundsBuffer() == entry.bounds &&
+            workspace.culler->SourceIndexBuffer() == entry.renderIndices &&
+            workspace.culler->Mode() == entry.cullMode && workspace.culler->BoundsBuffer() == entry.bounds &&
             workspace.culler->SimulationControlBuffer() == entry.simulationControl;
         if (!cullerMatches) {
             workspace.ReleaseBindings();
@@ -142,12 +143,12 @@ struct RhiParticleViewExecutor::Impl
             return &workspace;
         }
 
-        const bool sorterMatches =
-            workspace.sorter && workspace.sorter->IsValid() && workspace.sorter->Capacity() == entry.capacity &&
-            workspace.sorter->VisibilityBuffer() == entry.visibility &&
-            workspace.sorter->IndirectBuffer() == workspace.culler->DrawIndirectBuffer() &&
-            workspace.sorter->SourceIndexBuffer() == workspace.culler->VisibleIndexBuffer() &&
-            workspace.sorter->DispatchBuffer() == workspace.culler->SortDispatchBuffer();
+        const bool sorterMatches = workspace.sorter && workspace.sorter->IsValid() &&
+                                   workspace.sorter->Capacity() == entry.capacity &&
+                                   workspace.sorter->VisibilityBuffer() == entry.visibility &&
+                                   workspace.sorter->IndirectBuffer() == workspace.culler->DrawIndirectBuffer() &&
+                                   workspace.sorter->SourceIndexBuffer() == workspace.culler->VisibleIndexBuffer() &&
+                                   workspace.sorter->DispatchBuffer() == workspace.culler->SortDispatchBuffer();
         if (!sorterMatches) {
             if (workspace.sorter && workspace.sorter->SortedIndices().IsValid())
                 entry.renderer->ReleaseViewBinding(workspace.sorter->SortedIndices());
@@ -249,7 +250,7 @@ std::shared_ptr<const ParticleViewGraphEmitters> RhiParticleViewExecutor::Prepar
                  (!entry.sortProgram || entry.semantics.sortMode == ParticleSortMode::None ||
                   (workspace && workspace->sorter));
         work->push_back(MakeParticleViewGraphEmitter(entry, workspace ? workspace->culler : nullptr,
-                                                   workspace ? workspace->sorter : nullptr));
+                                                     workspace ? workspace->sorter : nullptr));
     }
     state.workEntries = ready ? entries : nullptr;
     state.graphEmitters = std::move(work);
@@ -290,8 +291,7 @@ bool RhiParticleViewExecutor::RecordDraw(const rhi::GraphicsCommandEncoder &enco
     const auto &projection = view.projection;
     constants.depthReconstruct = {projection[2][2], projection[3][2], projection[2][3], projection[3][3]};
     constants.alignmentReference = {view.position.x, view.position.y, view.position.z, 0.0f};
-    const uint32_t baseMotionFlags =
-        motion && !hasPreviousViewSample ? GpuParticleViewConstants::MotionReset : 0u;
+    const uint32_t baseMotionFlags = motion && !hasPreviousViewSample ? GpuParticleViewConstants::MotionReset : 0u;
 
     bool drew = false;
     std::unordered_set<uint64_t> activeEmitters;

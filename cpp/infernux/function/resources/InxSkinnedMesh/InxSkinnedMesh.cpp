@@ -248,10 +248,10 @@ float SkinnedRuntimeAnimation::DurationSeconds() const
 
 const std::vector<SkinnedNodePose> &Skeleton::GetBindLocalPoses() const
 {
-    const bool valid = m_bindPoseNodesData == nodes.data() && m_bindPoseNodesCount == nodes.size() &&
-                       m_bindLocalPoses.size() == nodes.size() &&
-                       (nodes.empty() ||
-                        (m_firstBindLocal == nodes.front().bindLocal && m_lastBindLocal == nodes.back().bindLocal));
+    const bool valid =
+        m_bindPoseNodesData == nodes.data() && m_bindPoseNodesCount == nodes.size() &&
+        m_bindLocalPoses.size() == nodes.size() &&
+        (nodes.empty() || (m_firstBindLocal == nodes.front().bindLocal && m_lastBindLocal == nodes.back().bindLocal));
     if (!valid) {
         m_bindLocalPoses.resize(nodes.size());
         for (size_t index = 0; index < nodes.size(); ++index)
@@ -748,7 +748,8 @@ InxSkinnedMesh::PaletteCacheKey InxSkinnedMesh::MakePaletteCacheKey(const Skinne
     key.blendTakeName = request.blendTakeName;
     if (animationSource) {
         key.animationSourcePtr = reinterpret_cast<uintptr_t>(animationSource);
-        key.animationSourceIdentity = !animationSource->guid.empty() ? animationSource->guid : animationSource->sourcePath;
+        key.animationSourceIdentity =
+            !animationSource->guid.empty() ? animationSource->guid : animationSource->sourcePath;
     }
     if (blendAnimationSource) {
         key.blendAnimationSourcePtr = reinterpret_cast<uintptr_t>(blendAnimationSource);
@@ -1510,7 +1511,8 @@ bool InxSkinnedMesh::ComputeSkinnedBounds(const std::vector<glm::mat4> &palette,
         m_boundsSubmeshCount = subMeshes.size();
     }
     auto found = std::find_if(m_boundsSlices.begin(), m_boundsSlices.end(), [&](const auto &slice) {
-        return slice.nodeGroup == nodeGroup && slice.submeshIndex == submeshIndex && slice.paletteSize == palette.size();
+        return slice.nodeGroup == nodeGroup && slice.submeshIndex == submeshIndex &&
+               slice.paletteSize == palette.size();
     });
     if (found == m_boundsSlices.end()) {
         // Bound derived storage even for callers cycling arbitrary slice keys.
@@ -1581,16 +1583,16 @@ bool InxSkinnedMesh::ComputeSkinnedBounds(const std::vector<glm::mat4> &palette,
         // differences between CPU bounds and GPU skinning. Compute intervals
         // in double and round their final conversion outwards.
         const glm::dvec3 error = magnitude * (32.0 * std::numeric_limits<float>::epsilon()) +
-                                glm::dvec3(64.0 * std::numeric_limits<float>::denorm_min());
+                                 glm::dvec3(64.0 * std::numeric_limits<float>::denorm_min());
         for (size_t axis = 0; axis < 3; ++axis) {
             if (!std::isfinite(minimum[axis]) || !std::isfinite(maximum[axis])) {
                 outMin[axis] = -std::numeric_limits<float>::infinity();
                 outMax[axis] = std::numeric_limits<float>::infinity();
             } else {
                 outMin[axis] = (std::min)(outMin[axis], std::nextafter(static_cast<float>(minimum[axis] - error[axis]),
-                                                                   -std::numeric_limits<float>::infinity()));
+                                                                       -std::numeric_limits<float>::infinity()));
                 outMax[axis] = (std::max)(outMax[axis], std::nextafter(static_cast<float>(maximum[axis] + error[axis]),
-                                                                   std::numeric_limits<float>::infinity()));
+                                                                       std::numeric_limits<float>::infinity()));
             }
         }
     };

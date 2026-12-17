@@ -99,8 +99,8 @@ class RayEmissiveBuild
                                           m_spatialBounds.minimum.y <= m_spatialBounds.maximum.y &&
                                           m_spatialBounds.minimum.z <= m_spatialBounds.maximum.z;
                 if (finiteBounds) {
-                    const float fluxScale = static_cast<float>(
-                        std::min(m_worldTotal, double((std::numeric_limits<float>::max)())));
+                    const float fluxScale =
+                        static_cast<float>(std::min(m_worldTotal, double((std::numeric_limits<float>::max)())));
                     m_page.emissiveBounds[0] = {Bits(m_spatialBounds.minimum.x), Bits(m_spatialBounds.minimum.y),
                                                 Bits(m_spatialBounds.minimum.z), Bits(fluxScale)};
                     m_page.emissiveBounds[1] = {Bits(m_spatialBounds.maximum.x), Bits(m_spatialBounds.maximum.y),

@@ -234,24 +234,24 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def_readonly("presentation_revision", &GameScreenSample::presentationRevision)
         .def_readonly("base_completed_world_frame", &GameScreenSample::baseCompletedWorldFrame)
         .def_readonly("simulation_epoch", &GameScreenSample::simulationEpoch)
-        .def_property_readonly("active_scene_id", [](const GameScreenSample &sample) {
-            return sample.source->ActiveSceneId();
-        })
-        .def_property_readonly("active_scene_revision", [](const GameScreenSample &sample) {
-            return sample.source->ActiveSceneRevision();
-        })
-        .def_property_readonly("has_screen_view", [](const GameScreenSample &sample) {
-            const auto &publication = sample.admission->publication;
-            return publication && publication->HasScreenViews();
-        })
-        .def_property_readonly("fullscreen_shader_guids", [](const GameScreenSample &sample) {
-            std::vector<std::string> guids;
-            for (const auto &camera : sample.cameraShaderGuids)
-                guids.insert(guids.end(), camera->begin(), camera->end());
-            std::sort(guids.begin(), guids.end());
-            guids.erase(std::unique(guids.begin(), guids.end()), guids.end());
-            return guids;
-        })
+        .def_property_readonly("active_scene_id",
+                               [](const GameScreenSample &sample) { return sample.source->ActiveSceneId(); })
+        .def_property_readonly("active_scene_revision",
+                               [](const GameScreenSample &sample) { return sample.source->ActiveSceneRevision(); })
+        .def_property_readonly("has_screen_view",
+                               [](const GameScreenSample &sample) {
+                                   const auto &publication = sample.admission->publication;
+                                   return publication && publication->HasScreenViews();
+                               })
+        .def_property_readonly("fullscreen_shader_guids",
+                               [](const GameScreenSample &sample) {
+                                   std::vector<std::string> guids;
+                                   for (const auto &camera : sample.cameraShaderGuids)
+                                       guids.insert(guids.end(), camera->begin(), camera->end());
+                                   std::sort(guids.begin(), guids.end());
+                                   guids.erase(std::unique(guids.begin(), guids.end()), guids.end());
+                                   return guids;
+                               })
         .def_readonly("display_encoded", &GameScreenSample::displayEncoded)
         .def_property_readonly("width", [](const GameScreenSample &s) { return s.image->width; })
         .def_property_readonly("height", [](const GameScreenSample &s) { return s.image->height; });

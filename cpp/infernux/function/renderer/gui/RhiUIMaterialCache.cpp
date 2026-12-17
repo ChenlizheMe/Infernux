@@ -206,9 +206,8 @@ RhiUIMaterialCache::Group RhiUIMaterialCache::CreateSampledGroup(const rhi::Text
 void RhiUIMaterialCache::StageFrame(const EngineGlobalsUBO &frame, uint32_t width, uint32_t height)
 {
     m_frameGlobals = frame;
-    m_frameGlobals.screenParams =
-        glm::vec4(static_cast<float>(width), static_cast<float>(height), 1.0f / static_cast<float>(width),
-                  1.0f / static_cast<float>(height));
+    m_frameGlobals.screenParams = glm::vec4(static_cast<float>(width), static_cast<float>(height),
+                                            1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
     m_device->WriteBuffer(m_globalsBuffer->GetBuffer(), 0, &m_frameGlobals, sizeof(m_frameGlobals));
     UniformBufferObject viewport{};
     viewport.viewProj = viewport.view = viewport.proj = viewport.previousViewProj = viewport.inverseViewProj =
@@ -357,7 +356,7 @@ RhiUIMaterialCache::Material RhiUIMaterialCache::Resolve(const UIShaderMaterialB
 }
 
 bool RhiUIMaterialCache::PreparePipeline(Prepared &prepared, bool alwaysOnTop,
-                                        const MaterialPassPipelineDescriptor &target)
+                                         const MaterialPassPipelineDescriptor &target)
 {
     auto &program = *prepared.program;
     auto &pipeline = program.pipelines[target][alwaysOnTop ? 1 : 0];

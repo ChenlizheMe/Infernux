@@ -4,9 +4,9 @@
 // Rigidbody and Collider registration, shape rebinding, force/impulse/velocity commands,
 // kinematic and static boundary motion, sleep control, and collider pair filtering.
 
-#include "PhysicsWorldInternal.h"
 #include "../ArticulationBody.h"
 #include "../Joint.h"
+#include "PhysicsWorldInternal.h"
 
 namespace infernux
 {
@@ -18,7 +18,8 @@ void ValidateArticulationCartesianCommand(const PhysicsActorData &actor, bool po
     if (!body)
         return;
     if (body->FindParentArticulationBody())
-        throw std::invalid_argument("Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
+        throw std::invalid_argument(
+            "Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
     if (!poseOnly && body->IsImmovable() && !body->IsKinematic())
         throw std::invalid_argument("Rigidbody motion commands require a movable ArticulationBody root");
 }
@@ -126,7 +127,8 @@ uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorH
     else
         EnsureCpuReady(domain);
     if (!domain.UsesGpu()) {
-        cpu = PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+        cpu =
+            PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
         cpu->reservedCreation = actor.reservedCpuCreation;
     }
 
@@ -225,7 +227,8 @@ bool PhysicsWorld::RebindBody(PhysicsActorData &actor)
     if (domain.UsesGpu()) {
         native = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
     } else {
-        cpu = PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+        cpu =
+            PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
         cpu->publication.sharedGeometryRevision = revision;
         if (stage)
             EnsureCpuReady(domain);
@@ -318,8 +321,8 @@ void PhysicsWorld::StageActorModel(PhysicsActorData &actor, const PhysicsActorDa
     if (domain.UsesGpu()) {
         entry.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
     } else {
-        auto prepared = PrepareJoltCpuActor(std::move(*authoring),
-                                            SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+        auto prepared =
+            PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
         prepared.publication.sharedGeometryRevision = revision;
         if (entry.staticModel)
             entry.staticModel->ApplyPose(prepared);
@@ -371,9 +374,9 @@ void PhysicsWorld::QueueBodyPose(uint32_t id, const glm::vec3 *position, const g
                                                           cancelMove});
     if (entry.HasGpuBody()) {
         const auto normRot = rotation ? std::make_optional(glm::quat(q.w, q.x, q.y, q.z)) : std::nullopt;
-        QueueGpuBodyCommand(
-            domain, {id, PhysicsBodyCommand::Pose{position ? std::make_optional(*position) : std::nullopt, normRot,
-                                                  cancelMove}});
+        QueueGpuBodyCommand(domain,
+                            {id, PhysicsBodyCommand::Pose{position ? std::make_optional(*position) : std::nullopt,
+                                                          normRot, cancelMove}});
         domain.MarkGpuPoseDiscontinuity(id);
     }
 }
@@ -693,8 +696,8 @@ void PhysicsWorld::ResetBodyMotionStates(const std::vector<PhysicsBodyMotionStat
         }
         const auto q = Rotation(s.rotation);
         const glm::quat normRot(q.w, q.x, q.y, q.z);
-        QueueGpuBodyCommand(
-            domain, {s.bodyId, PhysicsBodyCommand::ResetMotion{s.position, normRot, s.linearVelocity, s.angularVelocity}});
+        QueueGpuBodyCommand(domain, {s.bodyId, PhysicsBodyCommand::ResetMotion{s.position, normRot, s.linearVelocity,
+                                                                               s.angularVelocity}});
         domain.MarkGpuPoseDiscontinuity(s.bodyId);
     }
 }
@@ -773,8 +776,8 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
             prepared.actor.rotation = binding.staticModel->rotation;
         }
         auto bodyTarget = author->body ? author->body->target : PhysicsTargetReference{};
-        bodies.push_back({id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces),
-                          std::move(bodyTarget)});
+        bodies.push_back(
+            {id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), std::move(bodyTarget)});
         actors.push_back(std::move(prepared.actor));
     }
 
@@ -795,11 +798,11 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         const auto *connected = residentTransform(joint.connectedBody);
         if (!owner || (joint.connectedBody != NoModelIndex && !connected))
             continue;
-        auto &candidate = joints.emplace_back(InxPhyGpuTopologyJoint{
-            id, joint.ownerBody, joint.connectedBody, bakeAnchor(owner, joint.ownerLocalAnchor), joint.ownerLocalAnchor,
-            joint.enableCollision, joint.settings, joint.poseTarget, joint.reactionSettings.breakForce,
-            joint.reactionSettings.breakTorque, joint.reactionSettings.reportReaction,
-            joint.owner->OwningJoint().IsBroken()});
+        auto &candidate = joints.emplace_back(
+            InxPhyGpuTopologyJoint{id, joint.ownerBody, joint.connectedBody, bakeAnchor(owner, joint.ownerLocalAnchor),
+                                   joint.ownerLocalAnchor, joint.enableCollision, joint.settings, joint.poseTarget,
+                                   joint.reactionSettings.breakForce, joint.reactionSettings.breakTorque,
+                                   joint.reactionSettings.reportReaction, joint.owner->OwningJoint().IsBroken()});
         if (auto *distance = std::get_if<InxPhyGpuSceneDistance>(&candidate.settings); distance && connected)
             distance->connectedAnchor = bakeAnchor(connected, distance->localAnchor);
     }
@@ -1041,8 +1044,8 @@ PhysicsTargetSource PhysicsWorld::QueueGpuBodyCommand(PhysicsDomain &domain, con
 {
     RequireGpuCommandOwner(domain);
     const auto *move = std::get_if<PhysicsBodyCommand::KinematicMove>(&command.operation);
-    const bool poseOnly = std::holds_alternative<PhysicsBodyCommand::Pose>(command.operation) ||
-                          (move && move->temporaryStatic);
+    const bool poseOnly =
+        std::holds_alternative<PhysicsBodyCommand::Pose>(command.operation) || (move && move->temporaryStatic);
     ValidateArticulationCartesianCommand(ActorForBody(command.bodyId), poseOnly);
     PhysicsTargetSource source;
     if (author) {

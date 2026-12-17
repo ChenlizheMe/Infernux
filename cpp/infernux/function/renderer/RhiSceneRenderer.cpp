@@ -323,8 +323,10 @@ RhiSceneRenderer::CollectMaterialTextureReads(const RenderViewPlan &plan, const 
                 if (shadow) {
                     const auto &program = material->GetSelectedShaderArtifact();
                     const auto target = m_impl->device->GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV
-                                            ? ShaderCodeTarget::SpirV : ShaderCodeTarget::Wgsl;
-                    if (!program || !SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow, target, name))
+                                            ? ShaderCodeTarget::SpirV
+                                            : ShaderCodeTarget::Wgsl;
+                    if (!program ||
+                        !SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow, target, name))
                         continue;
                 }
                 auto generation = material->GetRenderTextureGeneration(name);
@@ -446,9 +448,8 @@ bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
         const auto &draw = worldDraws[index];
         if (!draw.material)
             continue;
-        const bool gpuVisibility =
-            useVisibility && !draw.skinBoneMatrices && !draw.isLineGeometry &&
-            IsSceneMeshVisibilityMaterial(*draw.material);
+        const bool gpuVisibility = useVisibility && !draw.skinBoneMatrices && !draw.isLineGeometry &&
+                                   IsSceneMeshVisibilityMaterial(*draw.material);
         const bool cameraVisible =
             directWorldVisibleList ? draw.frustumVisible : (visibleDraws.find(draw.identity) != visibleDraws.end());
         const auto shadowMask = shadowFrame.views.empty() ? uint64_t{0} : resources.shadowWorldMasks[index];
@@ -499,9 +500,8 @@ bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
                       const auto keyA = std::make_tuple(
                           matA.GetRenderQueue(), stateA.alphaClipEnabled, !a.gpuVisibility,
                           matA.GetSelectedShaderArtifact().get(), static_cast<uint32_t>(stateA.cullMode),
-                          stateA.depthWriteEnable, stateA.depthTestEnable,
-                          static_cast<uint32_t>(stateA.depthCompareOp), a.source.material.get(),
-                          a.source.parameterBlock.get(), SceneMeshBufferKey(poseA.models),
+                          stateA.depthWriteEnable, stateA.depthTestEnable, static_cast<uint32_t>(stateA.depthCompareOp),
+                          a.source.material.get(), a.source.parameterBlock.get(), SceneMeshBufferKey(poseA.models),
                           SceneMeshBufferKey(poseA.previousModels), SceneMeshBufferKey(poseA.bounds),
                           SceneMeshBufferKey(a.vertexBuffer),
                           a.indices ? SceneMeshBufferKey(a.indices->GetBuffer()) : uint64_t{0},
@@ -510,9 +510,8 @@ bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
                       const auto keyB = std::make_tuple(
                           matB.GetRenderQueue(), stateB.alphaClipEnabled, !b.gpuVisibility,
                           matB.GetSelectedShaderArtifact().get(), static_cast<uint32_t>(stateB.cullMode),
-                          stateB.depthWriteEnable, stateB.depthTestEnable,
-                          static_cast<uint32_t>(stateB.depthCompareOp), b.source.material.get(),
-                          b.source.parameterBlock.get(), SceneMeshBufferKey(poseB.models),
+                          stateB.depthWriteEnable, stateB.depthTestEnable, static_cast<uint32_t>(stateB.depthCompareOp),
+                          b.source.material.get(), b.source.parameterBlock.get(), SceneMeshBufferKey(poseB.models),
                           SceneMeshBufferKey(poseB.previousModels), SceneMeshBufferKey(poseB.bounds),
                           SceneMeshBufferKey(b.vertexBuffer),
                           b.indices ? SceneMeshBufferKey(b.indices->GetBuffer()) : uint64_t{0},
@@ -695,11 +694,10 @@ FullscreenViewResources RhiSceneRenderer::FullscreenView() const noexcept
     return {
         {0, rhi::BindingType::UniformBuffer, view.globals->GetBuffer(), 0, sizeof(EngineGlobalsUBO)},
         &view.fullscreenBindings,
-        {1, rhi::BindingType::StorageBuffer, view.canonicalLights->GetBuffer(), 0,
-         view.canonicalLights->GetByteSize()},
-        surfaces ? rhi::BufferBinding{0, rhi::BindingType::StorageBuffer, surfaces->GetBuffer(), 0,
-                                      surfaces->GetByteSize()}
-                 : rhi::BufferBinding{}};
+        {1, rhi::BindingType::StorageBuffer, view.canonicalLights->GetBuffer(), 0, view.canonicalLights->GetByteSize()},
+        surfaces
+            ? rhi::BufferBinding{0, rhi::BindingType::StorageBuffer, surfaces->GetBuffer(), 0, surfaces->GetByteSize()}
+            : rhi::BufferBinding{}};
 }
 
 GraphWorkViewBuffers RhiSceneRenderer::CaptureGraphWorkViewBuffers() const noexcept

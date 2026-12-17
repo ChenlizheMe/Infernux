@@ -7,7 +7,7 @@ namespace infernux
 {
 
 GraphResourceHandle RhiRenderGraph::ComputePassBuilder::ImportBuffer(std::string_view name, rhi::BufferHandle buffer,
-                                                                    uint64_t bytes)
+                                                                     uint64_t bytes)
 {
     auto &g = *m_graph.m_computeGraph;
     if (!buffer.IsValid() || buffer.Device() != g.device || bytes == 0 || name.empty()) {
@@ -28,7 +28,7 @@ GraphResourceHandle RhiRenderGraph::ComputePassBuilder::ImportBuffer(std::string
 }
 
 void RhiRenderGraph::ComputePassBuilder::Read(GraphResourceHandle resource, rhi::Access access,
-                                                            rhi::PipelineStage stages)
+                                              rhi::PipelineStage stages)
 {
     auto &g = *m_graph.m_computeGraph;
     if (!m_graph.m_program->ResourceVersions().Owns(resource)) {
@@ -73,7 +73,8 @@ GraphResourceHandle RhiRenderGraph::ComputePassBuilder::WriteStorageBuffer(Graph
     return Write(resource, rhi::PipelineStage::ComputeShader);
 }
 
-GraphResourceHandle RhiRenderGraph::ComputePassBuilder::ReadWrite(GraphResourceHandle resource, rhi::PipelineStage stages)
+GraphResourceHandle RhiRenderGraph::ComputePassBuilder::ReadWrite(GraphResourceHandle resource,
+                                                                  rhi::PipelineStage stages)
 {
     Read(resource, rhi::Access::ShaderRead, stages);
     return Write(resource, stages);
@@ -107,9 +108,8 @@ bool RhiRenderGraph::CompileComputePasses()
         if (!g.validPasses[index] || !m_program->PassWork(index).HasCommands())
             return false;
         auto stages = rhi::PipelineStage::None;
-        m_program->Declarations()[index].VisitAccesses([&](const auto &access, bool) {
-            stages = stages | access.stages;
-        });
+        m_program->Declarations()[index].VisitAccesses(
+            [&](const auto &access, bool) { stages = stages | access.stages; });
         m_program->Pass(index).waitStages = stages;
     }
     GraphPreparedBindings bindings;
@@ -133,8 +133,7 @@ void RhiRenderGraph::RecordComputeBatch(const rhi::CommandEncoder &encoder, uint
         [&](const GraphPassRecording &recording) {
             RecordPassWork(recording.pass, encoder, PassName(recording.pass), nullptr, {}, {}, {});
         },
-        [&](uint32_t resource) { return g.Resolve(resource); },
-        rhi::QueueRole::Compute);
+        [&](uint32_t resource) { return g.Resolve(resource); }, rhi::QueueRole::Compute);
 }
 
 } // namespace infernux

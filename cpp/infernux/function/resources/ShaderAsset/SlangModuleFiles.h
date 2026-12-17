@@ -27,10 +27,10 @@ namespace infernux
 inline const auto &SlangBuiltinModules()
 {
     static const std::array modules{
-        &GetSlangGeometryModule(),     &GetSlangMathModule(),           &GetSlangNeuralCoopVecModule(),
-        &GetSlangCameraModule(),       &GetSlangLitScatteringModule(),  &GetSlangLightingModule(),
-        &GetSlangFrameModule(),        &GetSlangParticleModule(),       &GetSlangParticleLightingModule(),
-        &GetSlangUIContextModule(),    &GetSlangRayLayoutModule(),      &GetSlangRayTraversalModule(),
+        &GetSlangGeometryModule(),     &GetSlangMathModule(),          &GetSlangNeuralCoopVecModule(),
+        &GetSlangCameraModule(),       &GetSlangLitScatteringModule(), &GetSlangLightingModule(),
+        &GetSlangFrameModule(),        &GetSlangParticleModule(),      &GetSlangParticleLightingModule(),
+        &GetSlangUIContextModule(),    &GetSlangRayLayoutModule(),     &GetSlangRayTraversalModule(),
         &GetSlangRayTransportModule(), &GetSlangRayBsdfModule()};
     return modules;
 }

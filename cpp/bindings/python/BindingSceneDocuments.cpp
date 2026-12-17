@@ -6,8 +6,8 @@
 #include "function/resources/AssetRegistry/AssetRegistry.h"
 #include "function/resources/InxMesh/InxMesh.h"
 #include "function/resources/InxMesh/SceneMeshArtifacts.h"
-#include "function/scene/GameObject.h"
 #include "function/scene/ComponentFactory.h"
+#include "function/scene/GameObject.h"
 #include "function/scene/Scene.h"
 #include "function/scene/SceneAssetSavePreparation.h"
 #include "function/scene/SceneDocumentReadTask.h"
@@ -160,10 +160,11 @@ class ScenePlayModeSnapshot
         return CheckModelReconciliationRootsNoGil(assetDatabase, *objectsIt, nullptr, 0, true, 0, 0, modelCache);
     }
 
-    [[nodiscard]] bool CheckModelReconciliationRootsNoGil(
-        AssetDatabase *assetDatabase, const nlohmann::json &objectsArray, const size_t *subsetIndices,
-        size_t subsetCount, bool validateDocumentNextIds, uint64_t initialHighestObject,
-        uint64_t initialHighestComponent, std::unordered_map<std::string, ModelCacheEntry> &modelCache) const
+    [[nodiscard]] bool
+    CheckModelReconciliationRootsNoGil(AssetDatabase *assetDatabase, const nlohmann::json &objectsArray,
+                                       const size_t *subsetIndices, size_t subsetCount, bool validateDocumentNextIds,
+                                       uint64_t initialHighestObject, uint64_t initialHighestComponent,
+                                       std::unordered_map<std::string, ModelCacheEntry> &modelCache) const
     {
         auto &registry = AssetRegistry::Instance();
 
@@ -256,8 +257,8 @@ class ScenePlayModeSnapshot
             if (entry.identityLoaded)
                 return true;
             const auto mesh = registry.GetAsset<InxMesh>(guid);
-            const auto meta = (mesh && mesh->GetImportMetadata()) ? mesh->GetImportMetadata()
-                                                                  : assetDatabase->GetMetaByGuid(guid);
+            const auto meta =
+                (mesh && mesh->GetImportMetadata()) ? mesh->GetImportMetadata() : assetDatabase->GetMetaByGuid(guid);
             if (!meta || !meta->HasKey("model_meshes")) {
                 entry.identityLoaded = true;
                 entry.hasIdentityMap = false;
@@ -308,7 +309,8 @@ class ScenePlayModeSnapshot
             auto mesh = registry.LoadAsset<InxMesh>(guid, ResourceType::Mesh);
             if (!mesh)
                 return false;
-            const auto meta = mesh->GetImportMetadata() ? mesh->GetImportMetadata() : assetDatabase->GetMetaByGuid(guid);
+            const auto meta =
+                mesh->GetImportMetadata() ? mesh->GetImportMetadata() : assetDatabase->GetMetaByGuid(guid);
             if (!meta)
                 return false;
             const auto &nodes = mesh->GetModelNodes();
@@ -448,8 +450,8 @@ class ScenePlayModeSnapshot
             return true;
 
         if (validateDocumentNextIds) {
-            for (const auto &[key, highest] : {std::pair{"nextObjectId", highestObject},
-                                               std::pair{"nextComponentId", highestComponent}}) {
+            for (const auto &[key, highest] :
+                 {std::pair{"nextObjectId", highestObject}, std::pair{"nextComponentId", highestComponent}}) {
                 if (const auto it = m_document.find(key); it != m_document.end()) {
                     uint64_t nextId = 0;
                     if (!tryGetUint64(*it, nextId) || nextId <= highest)
@@ -529,7 +531,8 @@ class ScenePlayModeSnapshot
             for (auto &item : sourceNodes) {
                 const uint32_t nodeId = resolvePathNodeId(entry, item.pathArr, item.validPathLen);
                 const nlohmann::json *renderer = nullptr;
-                if (const auto compIt = item.node->find("components"); compIt != item.node->end() && compIt->is_array()) {
+                if (const auto compIt = item.node->find("components");
+                    compIt != item.node->end() && compIt->is_array()) {
                     for (const auto &comp : *compIt) {
                         if (isModelRenderer(comp)) {
                             renderer = &comp;
@@ -582,8 +585,9 @@ class ScenePlayModeSnapshot
 
             for (const auto &item : sourceNodes) {
                 const uint32_t expectedParentId = entry.nodeParentId[item.resolvedNodeId];
-                const uint32_t oldParentId =
-                    item.parentSourceIdx >= 0 ? sourceNodes[static_cast<size_t>(item.parentSourceIdx)].resolvedNodeId : 0u;
+                const uint32_t oldParentId = item.parentSourceIdx >= 0
+                                                 ? sourceNodes[static_cast<size_t>(item.parentSourceIdx)].resolvedNodeId
+                                                 : 0u;
                 if (oldParentId != expectedParentId)
                     continue;
                 if (nodeStamp[expectedParentId] != stamp || item.parent != currentByNodeId[expectedParentId])
@@ -669,8 +673,8 @@ class ScenePlayModeSnapshot
                     if (scanIds(scanIds, (*objectsIt)[i]))
                         candidateIndices.push_back(i);
             }
-            for (const auto &[key, highest] : {std::pair{"nextObjectId", highestObject},
-                                               std::pair{"nextComponentId", highestComponent}}) {
+            for (const auto &[key, highest] :
+                 {std::pair{"nextObjectId", highestObject}, std::pair{"nextComponentId", highestComponent}}) {
                 if (const auto it = m_document.find(key); it != m_document.end()) {
                     uint64_t nextId = 0;
                     if (!TryParseUint64(*it, nextId) || nextId <= highest)
@@ -821,8 +825,7 @@ class ScenePlayModeSnapshot
                         if (typeIt == comp.end() || !typeIt->is_string())
                             continue;
                         const std::string &typeId = typeIt->get_ref<const std::string &>();
-                        if (typeId != "native:infernux.MeshRenderer" &&
-                            typeId != "native:infernux.SkinnedMeshRenderer")
+                        if (typeId != "native:infernux.MeshRenderer" && typeId != "native:infernux.SkinnedMeshRenderer")
                             continue;
                         const auto dataIt = comp.find("data");
                         if (dataIt == comp.end() || !dataIt->is_object())
@@ -835,8 +838,7 @@ class ScenePlayModeSnapshot
                                 return !it->get_ref<const std::string &>().empty();
                             return it->is_array() && !it->empty();
                         };
-                        if (hasField("modelNodePath") || hasField("model_node_path") ||
-                            hasField("modelSubresourceId"))
+                        if (hasField("modelNodePath") || hasField("model_node_path") || hasField("modelSubresourceId"))
                             hasCandidate = true;
                     }
                 }
@@ -921,7 +923,8 @@ class ScenePlayModeSnapshot
         SceneAuthoringIdentity newIdentities = m_identities;
         if (deltaIdentity.is_object()) {
             if (m_hasExplicitIdentities && !newDocument.contains("authoring_identity")) {
-                if (const auto objIt = deltaIdentity.find("objects"); objIt != deltaIdentity.end() && objIt->is_object()) {
+                if (const auto objIt = deltaIdentity.find("objects");
+                    objIt != deltaIdentity.end() && objIt->is_object()) {
                     for (const auto &[k, v] : objIt->items()) {
                         uint64_t id = std::stoull(k);
                         newIdentities.objects[id] = v.get<std::string>();
@@ -937,7 +940,8 @@ class ScenePlayModeSnapshot
             } else if (newDocument.contains("authoring_identity") && newDocument["authoring_identity"].is_object()) {
                 auto &dstAuth = newDocument["authoring_identity"];
                 for (const char *table : {"objects", "components"}) {
-                    if (const auto srcIt = deltaIdentity.find(table); srcIt != deltaIdentity.end() && srcIt->is_object()) {
+                    if (const auto srcIt = deltaIdentity.find(table);
+                        srcIt != deltaIdentity.end() && srcIt->is_object()) {
                         auto &dstTable = dstAuth[table];
                         for (const auto &[k, v] : srcIt->items())
                             dstTable[k] = v;
@@ -951,9 +955,9 @@ class ScenePlayModeSnapshot
         for (auto &mesh : extraMeshes)
             newMeshAssets.push_back(std::move(mesh));
 
-        return std::make_shared<ScenePlayModeSnapshot>(
-            std::move(newDocument), std::move(newIdentities), m_hasExplicitIdentities, m_prevalidatedSchema,
-            std::move(newMeshAssets));
+        return std::make_shared<ScenePlayModeSnapshot>(std::move(newDocument), std::move(newIdentities),
+                                                       m_hasExplicitIdentities, m_prevalidatedSchema,
+                                                       std::move(newMeshAssets));
     }
 
     [[nodiscard]] bool HasObjectId(uint64_t objectId) const
@@ -1079,7 +1083,8 @@ class ScenePlayModeSnapshot
                     const auto &type = component.at("type_id").get_ref<const std::string &>();
                     constexpr std::string_view prefix = "native:infernux.";
                     if (type.compare(0, prefix.size(), prefix) == 0) {
-                        const auto &types = ComponentFactory::GetTypeConstraints(type.substr(prefix.size())).satisfiedTypes;
+                        const auto &types =
+                            ComponentFactory::GetTypeConstraints(type.substr(prefix.size())).satisfiedTypes;
                         if (std::find(types.begin(), types.end(), "Collider") != types.end())
                             hasCollider = true;
                         if (type == "native:infernux.HeightfieldCollider" ||
@@ -1100,8 +1105,8 @@ class ScenePlayModeSnapshot
                             motion.angularDamping = data.at("angular_drag").get<float>();
                             motion.maxLinearVelocity = data.at("max_linear_velocity").get<float>();
                             motion.maxAngularVelocity = data.at("max_angular_velocity").get<float>();
-                            sceneDynamics |= motion.HasSettings() ||
-                                             ((data.at("constraints").get<uint32_t>() >> 1) & 63u) != 0;
+                            sceneDynamics |=
+                                motion.HasSettings() || ((data.at("constraints").get<uint32_t>() >> 1) & 63u) != 0;
                         }
                     }
                 }
@@ -1111,8 +1116,8 @@ class ScenePlayModeSnapshot
         inspect(inspect, m_document.at("objects"));
         // Build only fuses the undamped variant for at most 512 velocity DOFs.
         // Collider-backed free rigid bodies have six each; damping removes that limit.
-        const bool independentDynamics = hasDynamicBody && !hasArticulation &&
-                                         (sceneDynamics || dynamicBodies <= 512u / 6u);
+        const bool independentDynamics =
+            hasDynamicBody && !hasArticulation && (sceneDynamics || dynamicBodies <= 512u / 6u);
         return hasCollider
                    ? PhysicsWorld::Instance().PrepareCoreScenePrograms(
                          independentDynamics, sceneDynamics, (hasDynamicBody || hasArticulation) && triangleMeshes)
@@ -1196,11 +1201,11 @@ class ScenePlayModeSnapshot
                         if (typeId.rfind(kNativeTypePrefix, 0) == 0) {
                             vec.push_back(typeId.substr(kNativeTypePrefix.size()));
                         } else if (typeId.rfind("python:", 0) == 0) {
-                            m_prebuiltPythonDescriptors.push_back(
-                                {objectId,
-                                 "snapshot.objects[id=" + std::to_string(objectId) + "].components[" +
-                                     std::to_string(componentIndex) + "]",
-                                 component});
+                            m_prebuiltPythonDescriptors.push_back({objectId,
+                                                                   "snapshot.objects[id=" + std::to_string(objectId) +
+                                                                       "].components[" +
+                                                                       std::to_string(componentIndex) + "]",
+                                                                   component});
                         }
                     }
                     ++componentIndex;
@@ -1312,15 +1317,18 @@ void BindSceneDocumentTypes(py::module_ &m)
         "_validate_resolved_scene_document",
         [](py::handle document) { ValidateResolvedSceneDocument(PythonToJson(document)); }, py::arg("document"),
         "Validate a resolved Scene before publishing its cooked artifact");
-    m.def("_cook_scene_document_artifact", [](const py::bytes &value) {
-        const std::string source = value;
-        CookedSceneDocumentArtifact cooked;
-        {
-            py::gil_scoped_release release;
-            cooked = PrepareCookedSceneDocumentArtifact(source);
-        }
-        return py::make_tuple(py::bytes(cooked.bytes), std::move(cooked.resourceReferences));
-    }, py::arg("source"), "Compact resolved runtime scene JSON and index its exact serialized resource references");
+    m.def(
+        "_cook_scene_document_artifact",
+        [](const py::bytes &value) {
+            const std::string source = value;
+            CookedSceneDocumentArtifact cooked;
+            {
+                py::gil_scoped_release release;
+                cooked = PrepareCookedSceneDocumentArtifact(source);
+            }
+            return py::make_tuple(py::bytes(cooked.bytes), std::move(cooked.resourceReferences));
+        },
+        py::arg("source"), "Compact resolved runtime scene JSON and index its exact serialized resource references");
     m.def(
         "_encode_scene_authoring_document",
         [](py::handle document) {
@@ -1378,8 +1386,7 @@ void BindSceneDocumentTypes(py::module_ &m)
         .def("_unreconciled_model_candidate_root_indices",
              &ScenePlayModeSnapshot::FilterUnreconciledModelCandidateRoots)
         .def("_extract_model_candidate_document", &ScenePlayModeSnapshot::ExtractModelCandidateDocument)
-        .def("_extract_model_candidate_document_subset",
-             &ScenePlayModeSnapshot::ExtractModelCandidateDocumentSubset)
+        .def("_extract_model_candidate_document_subset", &ScenePlayModeSnapshot::ExtractModelCandidateDocumentSubset)
         .def("_with_reconciled_model_candidates", &ScenePlayModeSnapshot::WithReconciledModelCandidates);
 }
 

@@ -403,8 +403,7 @@ std::shared_ptr<TensorBuffer> TensorBuffer::FromComputeBuffer(std::shared_ptr<Co
     const bool effectiveReadOnly = readOnly || buffer->IsFrozen();
     return std::shared_ptr<TensorBuffer>(
         new TensorBuffer(TensorDevice::Gpu, dtype, std::move(shape), std::move(resolvedStrides), storageOffset,
-                         baseByteOffset, effectiveReadOnly, nullptr, std::move(buffer),
-                         std::move(quantSpec)));
+                         baseByteOffset, effectiveReadOnly, nullptr, std::move(buffer), std::move(quantSpec)));
 }
 
 uint64_t TensorBuffer::GetEffectiveByteOffset() const noexcept

@@ -94,7 +94,7 @@ std::vector<std::string> ReloadRoots(const AssetRegistry &registry, const AssetD
 
 using MaterialBindings = std::map<std::shared_ptr<InxMaterial>, ShaderStagePair>;
 MaterialBindings ReloadBindings(AssetRegistry &registry, const AssetDatabase &database,
-                                 const std::vector<std::string> &roots)
+                                const std::vector<std::string> &roots)
 {
     MaterialBindings bindings;
     for (const auto &material : registry.GetAllMaterials()) {
@@ -258,7 +258,8 @@ struct ShaderAuthorReloadTicket::State
             Remember(*linked);
         }
         const bool compiled = linked && linked->Compile();
-        pair.prepared = ShaderLoader::LinkAuthorMaterial(fragment, vertex, pair.stages, linked ? &linked->record : nullptr);
+        pair.prepared =
+            ShaderLoader::LinkAuthorMaterial(fragment, vertex, pair.stages, linked ? &linked->record : nullptr);
         if (compiled)
             linked->Store(cacheDirectory);
     }
@@ -303,8 +304,8 @@ struct ShaderAuthorReloadTicket::State
         if (!consistent)
             return false;
         if (!guid.empty()) {
-            const bool sourceCurrent = removedSurface ? database->GetPathFromGuid(guid).empty()
-                                                      : database->GetGuidFromPath(path) == guid;
+            const bool sourceCurrent =
+                removedSurface ? database->GetPathFromGuid(guid).empty() : database->GetGuidFromPath(path) == guid;
             if (!sourceCurrent || ResolveRoots(registry) != roots ||
                 ReloadBindings(registry, *database, roots) != bindings)
                 return false;
@@ -332,8 +333,7 @@ bool ShaderAuthorReloadTicket::IsSuperseded() const noexcept
     return m_state->superseded.load(std::memory_order_acquire);
 }
 
-std::vector<std::vector<std::string>>
-Infernux::GroupRefreshedShaderSources(const std::vector<std::string> &guids) const
+std::vector<std::vector<std::string>> Infernux::GroupRefreshedShaderSources(const std::vector<std::string> &guids) const
 {
     auto &registry = AssetRegistry::Instance();
     const auto &database = *registry.GetAssetDatabase();
@@ -371,9 +371,9 @@ Infernux::GroupRefreshedShaderSources(const std::vector<std::string> &guids) con
     return result;
 }
 
-std::shared_ptr<ShaderAuthorReloadTicket> Infernux::BeginShaderAuthorReload(const std::string &path,
-                                                                          const std::string &removedSurface,
-                                                                          const std::vector<std::string> &refreshedSources)
+std::shared_ptr<ShaderAuthorReloadTicket>
+Infernux::BeginShaderAuthorReload(const std::string &path, const std::string &removedSurface,
+                                  const std::vector<std::string> &refreshedSources)
 {
     auto ticket = std::make_shared<ShaderAuthorReloadTicket>();
     auto state = std::make_shared<ShaderAuthorReloadTicket::State>();
@@ -417,8 +417,8 @@ std::shared_ptr<ShaderAuthorReloadTicket> Infernux::BeginShaderAuthorReload(cons
                 pair.vertex = &state->Freeze(registry, stages.vertexKey, false);
         }
         if (JobSystem::IsAvailable() && !JobSystem::Get().IsInline())
-            state->job = JobSystem::Get().Schedule([state] { state->Compile(); }, JobDomain::Asset,
-                                                  JobPriority::Normal, JobAffinity::WorkerOnly);
+            state->job = JobSystem::Get().Schedule([state] { state->Compile(); }, JobDomain::Asset, JobPriority::Normal,
+                                                   JobAffinity::WorkerOnly);
         else
             state->Compile();
     } catch (...) {
@@ -444,7 +444,8 @@ Infernux::TryCommitShaderAuthorReload(const std::shared_ptr<ShaderAuthorReloadTi
     if (!state.job.IsComplete())
         return std::nullopt;
     auto &registry = AssetRegistry::Instance();
-    if (state.database != registry.GetAssetDatabase() || m_isCleaningUp || m_isCleanedUp || !state.IsCurrent(registry)) {
+    if (state.database != registry.GetAssetDatabase() || m_isCleaningUp || m_isCleanedUp ||
+        !state.IsCurrent(registry)) {
         ticket->Cancel();
         return std::string{};
     }
@@ -459,7 +460,8 @@ Infernux::TryCommitShaderAuthorReload(const std::shared_ptr<ShaderAuthorReloadTi
             if (const auto &program = state.assets.at(key).asset->materialProgram)
                 programs.push_back(*program);
         for (const auto &[stages, pair] : state.materials)
-            if (std::none_of(programs.begin(), programs.end(), [&](const auto &program) { return program.key.stages == stages; }))
+            if (std::none_of(programs.begin(), programs.end(),
+                             [&](const auto &program) { return program.key.stages == stages; }))
                 programs.push_back(*pair.prepared->program);
         if (m_renderer && !programs.empty() && !m_renderer->PublishShaderProgramArtifacts(programs))
             throw std::runtime_error("Mesh author candidate programs could not be published");
@@ -476,9 +478,9 @@ Infernux::TryCommitShaderAuthorReload(const std::shared_ptr<ShaderAuthorReloadTi
             const bool fullscreen = stage.asset->programDomain == ShaderProgramDomain::Fullscreen;
             if (m_renderer && stage.asset->materialProgram) {
                 const auto &meta = stage.asset->renderMeta;
-                m_renderer->StoreShaderRenderMeta(stage.asset->materialProgram->key.stages.fragmentKey,
-                                                  meta.cullMode, meta.depthWrite, meta.depthTest, meta.blend,
-                                                  meta.queue, meta.passTag, meta.stencil, meta.alphaClip);
+                m_renderer->StoreShaderRenderMeta(stage.asset->materialProgram->key.stages.fragmentKey, meta.cullMode,
+                                                  meta.depthWrite, meta.depthTest, meta.blend, meta.queue, meta.passTag,
+                                                  meta.stencil, meta.alphaClip);
             }
             registry.PublishShader(key, std::move(stage.asset));
             if (m_renderer && fullscreen)

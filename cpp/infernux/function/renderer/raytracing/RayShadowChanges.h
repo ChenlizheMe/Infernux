@@ -123,8 +123,7 @@ class RayShadowChanges
                 break;
             case Phase::Query:
                 if (m_changedCasters.size() >= kBatchCasterThreshold) {
-                    if (m_receivers.front().layers == 0 ||
-                        (m_batchStack.empty() && m_nextLight == m_lights.size())) {
+                    if (m_receivers.front().layers == 0 || (m_batchStack.empty() && m_nextLight == m_lights.size())) {
                         m_phase = Phase::Done;
                         break;
                     }
@@ -138,8 +137,7 @@ class RayShadowChanges
                     --budget;
                     break;
                 }
-                if (m_receivers.front().layers == 0 ||
-                    (m_stackSize == 0 && m_nextCaster == m_changedCasters.size())) {
+                if (m_receivers.front().layers == 0 || (m_stackSize == 0 && m_nextCaster == m_changedCasters.size())) {
                     m_phase = Phase::Done;
                     break;
                 }

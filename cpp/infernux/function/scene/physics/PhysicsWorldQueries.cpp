@@ -450,8 +450,8 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                     const auto id = body.pose.id;
                     auto state = index < span ? begin + index : end;
                     if (state == end || state->bodyId != id) {
-                        state = std::lower_bound(
-                            begin, end, id, [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
+                        state = std::lower_bound(begin, end, id,
+                                                 [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
                     }
                     if (state != end && state->bodyId == id) {
                         rows.states.push_back(*state);
@@ -936,11 +936,11 @@ PhysicsBodyMotionState PhysicsWorld::ReadMotionState(PhysicsDomain &domain, uint
         return state;
     }
     EnrollHotTrackedBody(domain, id);
-    constexpr uint32_t kFastMotionCacheFields =
-        static_cast<uint32_t>(PhysicsStateFields::Position) | static_cast<uint32_t>(PhysicsStateFields::Rotation) |
-        static_cast<uint32_t>(PhysicsStateFields::CenterOfMass) |
-        static_cast<uint32_t>(PhysicsStateFields::LinearVelocity) |
-        static_cast<uint32_t>(PhysicsStateFields::AngularVelocity);
+    constexpr uint32_t kFastMotionCacheFields = static_cast<uint32_t>(PhysicsStateFields::Position) |
+                                                static_cast<uint32_t>(PhysicsStateFields::Rotation) |
+                                                static_cast<uint32_t>(PhysicsStateFields::CenterOfMass) |
+                                                static_cast<uint32_t>(PhysicsStateFields::LinearVelocity) |
+                                                static_cast<uint32_t>(PhysicsStateFields::AngularVelocity);
     auto readFields = static_cast<uint32_t>(fields);
     if (!sleeping)
         readFields |= kFastMotionCacheFields;
@@ -1600,8 +1600,8 @@ std::shared_ptr<particle::GpuParticleCollisionDevicePayload> PhysicsWorld::Prepa
     using namespace physics::inxphygpu;
     (void)ReadInxPhyGpuQueryPublication(domain);
     const auto publication = domain.nativeFixedPublication;
-    const auto *priorSource = static_cast<const InxPhyGpuFixedPublication *>(
-        previous ? previous->sourcePublication.get() : nullptr);
+    const auto *priorSource =
+        static_cast<const InxPhyGpuFixedPublication *>(previous ? previous->sourcePublication.get() : nullptr);
     const bool matchesQuiescentSource =
         publication && priorSource &&
         (priorSource == publication.get() ||

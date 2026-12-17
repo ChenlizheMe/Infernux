@@ -27,13 +27,13 @@ namespace rhi
 class GraphicsCommandEncoder;
 class TextureResource;
 struct RasterPassDescription;
-}
+} // namespace rhi
 
 namespace rhi
 {
 class Presentation;
 class RenderTexture;
-}
+} // namespace rhi
 
 /// Player-side frame orchestration on top of NeutralRenderHost.
 ///
@@ -97,10 +97,9 @@ class PlayerRenderRuntime final
 
     /// Extend authored scene recording (ray pages, particles, custom UI) after
     /// the shared scene renderer recorded its part.
-    using SceneRecordHook = std::function<void(const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
-                                               const rhi::RasterPassDescription &,
-                                               const MaterialPassPipelineDescriptor &,
-                                               const rhi::TextureResource *sunShadowMask)>;
+    using SceneRecordHook = std::function<void(
+        const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &, const rhi::RasterPassDescription &,
+        const MaterialPassPipelineDescriptor &, const rhi::TextureResource *sunShadowMask)>;
     void SetSceneRecordHook(SceneRecordHook hook);
     [[nodiscard]] bool HasScreenComposition() const noexcept
     {

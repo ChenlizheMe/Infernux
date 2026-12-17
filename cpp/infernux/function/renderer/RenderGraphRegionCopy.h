@@ -17,7 +17,11 @@
 namespace infernux
 {
 
-enum class GraphViewportCopyDirection { Restore, Publish };
+enum class GraphViewportCopyDirection
+{
+    Restore,
+    Publish
+};
 
 struct GraphViewportCopyPlan
 {
@@ -94,10 +98,13 @@ class RenderGraphRegionCopier final
                                                                     const rhi::TextureDesc &destination)
 {
     const auto region = GraphViewportCopyRegion(viewport, aspect, direction);
-    const bool complete = region.destinationX == 0 && region.destinationY == 0 &&
-                          region.width == destination.width && region.height == destination.height &&
-                          !rhi::IsStencilFormat(destination.format);
-    return {GraphCommandType::CopyTexture, "CameraViewport", "CameraViewportDestination", region, complete,
+    const bool complete = region.destinationX == 0 && region.destinationY == 0 && region.width == destination.width &&
+                          region.height == destination.height && !rhi::IsStencilFormat(destination.format);
+    return {GraphCommandType::CopyTexture,
+            "CameraViewport",
+            "CameraViewportDestination",
+            region,
+            complete,
             destination.samples};
 }
 

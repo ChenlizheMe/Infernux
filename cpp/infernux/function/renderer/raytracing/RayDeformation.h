@@ -71,9 +71,9 @@ inline RayRefitRange AppendRayRefitIndices(std::vector<uint32_t> &words, const s
     return {start, static_cast<uint32_t>(indices.size())};
 }
 
-inline std::shared_ptr<rhi::BufferResource> AllocateRayRefitBuffer(
-    rhi::Device &device, uint64_t bytes, rhi::BufferMemory memory,
-    rhi::BufferUsageFlags extraUsage = rhi::BufferUsageFlags::None)
+inline std::shared_ptr<rhi::BufferResource>
+AllocateRayRefitBuffer(rhi::Device &device, uint64_t bytes, rhi::BufferMemory memory,
+                       rhi::BufferUsageFlags extraUsage = rhi::BufferUsageFlags::None)
 {
     rhi::BufferDesc desc;
     desc.byteSize = bytes;
@@ -93,8 +93,7 @@ inline std::shared_ptr<rhi::BufferResource> AllocateRayRefitOutput(rhi::Device &
 {
     // The render graph rebinds successive deformation outputs in place.
     // Full and pose-only refits share the same import layout.
-    return AllocateRayRefitBuffer(device, bytes, rhi::BufferMemory::DeviceLocal,
-                                  rhi::BufferUsageFlags::TransferSource);
+    return AllocateRayRefitBuffer(device, bytes, rhi::BufferMemory::DeviceLocal, rhi::BufferUsageFlags::TransferSource);
 }
 
 inline RayRefitPlan UploadRayRefitPlan(rhi::Device &device, std::vector<RayDeformedMesh> meshes)
@@ -155,8 +154,14 @@ class RayDeformationProgram final
         m_pipeline.emplace(device, desc);
     }
 
-    [[nodiscard]] bool CanPublish() const { return m_pipeline->CanPublish(); }
-    [[nodiscard]] bool TryPublish() { return m_pipeline->TryPublish(); }
+    [[nodiscard]] bool CanPublish() const
+    {
+        return m_pipeline->CanPublish();
+    }
+    [[nodiscard]] bool TryPublish()
+    {
+        return m_pipeline->TryPublish();
+    }
 
     struct Constants
     {
@@ -272,21 +277,23 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
         const uint64_t bytes = std::min<uint64_t>(tpl.windowBytes, models.GetByteSize() - offset);
 
         m_dispatchStages.resize(1u + tpl.ranges.size());
-        m_dispatchStages[0].push_back({0u, {{6u, tpl.poseRowCount, 0u, tpl.poseRowOffset},
-                                            {windowFirstModel, poseValue->firstModel, 0u, 0u},
-                                            {0u, tpl.tlasNodes, tpl.instanceOffset, 0u}}});
+        m_dispatchStages[0].push_back({0u,
+                                       {{6u, tpl.poseRowCount, 0u, tpl.poseRowOffset},
+                                        {windowFirstModel, poseValue->firstModel, 0u, 0u},
+                                        {0u, tpl.tlasNodes, tpl.instanceOffset, 0u}}});
         for (size_t i = 0; i < tpl.ranges.size(); ++i)
             m_dispatchStages[1u + i].push_back({UINT32_MAX,
-                 {{i == 0 ? 3u : 4u, tpl.ranges[i].count, 0u, tpl.ranges[i].offset}, {},
-                  {0u, tpl.tlasNodes, tpl.instanceOffset, 0u}}});
+                                                {{i == 0 ? 3u : 4u, tpl.ranges[i].count, 0u, tpl.ranges[i].offset},
+                                                 {},
+                                                 {0u, tpl.tlasNodes, tpl.instanceOffset, 0u}}});
 
         const auto topPlan = m_topPlan->GetBuffer();
         m_groups.reserve(2);
         try {
             m_groups.push_back(m_program->Bind(models.GetBuffer(), topPlan, m_meshes->GetBuffer(),
                                                m_output->GetBuffer(), topPlan, offset, bytes));
-            m_groups.push_back(m_program->Bind(topPlan, topPlan, m_meshes->GetBuffer(),
-                                               m_output->GetBuffer(), topPlan));
+            m_groups.push_back(
+                m_program->Bind(topPlan, topPlan, m_meshes->GetBuffer(), m_output->GetBuffer(), topPlan));
         } catch (...) {
             ReleaseGroups();
             throw;
@@ -294,10 +301,10 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
     }
 
     RayDeformation(rhi::Device &device, rhi::ComputeQueue &queue, std::shared_ptr<RayDeformationProgram> program,
-                   const RayRefitPlan &plan,
-                   const RayInstancePage &instances, const std::vector<DrawCall> &draws, const RayPageUpload &prefix,
-                   std::shared_ptr<const rhi::BufferResource> meshes)
-        : m_device(device), m_queue(queue), m_program(std::move(program)), m_meshes(std::move(meshes)), m_plan(plan.buffer)
+                   const RayRefitPlan &plan, const RayInstancePage &instances, const std::vector<DrawCall> &draws,
+                   const RayPageUpload &prefix, std::shared_ptr<const rhi::BufferResource> meshes)
+        : m_device(device), m_queue(queue), m_program(std::move(program)), m_meshes(std::move(meshes)),
+          m_plan(plan.buffer)
     {
         std::map<uint32_t, const DrawCall *> sources;
         for (const auto &draw : draws)
@@ -374,12 +381,12 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
         std::map<const RenderPoseValue *, std::map<uint32_t, size_t>> poseGroupIndices;
         std::vector<PoseGroup> poseGroups;
         const auto &caps = device.GetCapabilities();
-        const auto alignment = std::lcm<uint64_t>(std::max<uint64_t>(caps.limits.minStorageBufferOffsetAlignment, 1),
-                                                  sizeof(glm::mat4));
+        const auto alignment =
+            std::lcm<uint64_t>(std::max<uint64_t>(caps.limits.minStorageBufferOffsetAlignment, 1), sizeof(glm::mat4));
         // The shader indexes a descriptor with uint addresses measured in four-byte words.
         const auto addressableBytes = (uint64_t{UINT32_MAX} + 1u) * sizeof(uint32_t);
-        const auto windowBytes = std::min<uint64_t>(caps.portable.maxStorageBufferBinding, addressableBytes) /
-                                 alignment * alignment;
+        const auto windowBytes =
+            std::min<uint64_t>(caps.portable.maxStorageBufferBinding, addressableBytes) / alignment * alignment;
         const RenderPoseValue *uniformPoseValue = nullptr;
         bool canBuildPoseTemplate = plan.meshes.empty() && windowBytes > 0 && templateWords.size() >= 3u;
         uint32_t maxPoseElement = 0;
@@ -425,8 +432,8 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
             const auto firstModel = static_cast<uint32_t>(offset / sizeof(glm::mat4));
             const auto [group, firstWindow] = windows->second.try_emplace(firstModel, poseGroups.size());
             if (firstWindow)
-                poseGroups.push_back({pose.value.get(), firstModel,
-                                      canBuildPoseTemplate ? pose.value->firstModel : 0u, {}});
+                poseGroups.push_back(
+                    {pose.value.get(), firstModel, canBuildPoseTemplate ? pose.value->firstModel : 0u, {}});
             auto &pairs = poseGroups[group->second].pairs;
             pairs.push_back(canBuildPoseTemplate ? pose.element : static_cast<uint32_t>(model));
             pairs.push_back(static_cast<uint32_t>(i));
@@ -458,33 +465,35 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
             if (i == 0)
                 singlePoseRows = rows;
             const auto source = static_cast<uint32_t>(vertexBuffers.size() + i);
-            m_dispatchStages.front().push_back({source, {{6u, rows.count / 2u, 0u, rows.offset},
-                                                       {group.firstModel, group.modelBias, 0u, 0u},
-                                                       {0u, tlasNodes, instanceOffset, 0u}}});
+            m_dispatchStages.front().push_back({source,
+                                                {{6u, rows.count / 2u, 0u, rows.offset},
+                                                 {group.firstModel, group.modelBias, 0u, 0u},
+                                                 {0u, tlasNodes, instanceOffset, 0u}}});
         }
         m_topPlan = AllocateRayRefitBuffer(device, topIndices.size() * 4u, rhi::BufferMemory::Upload);
         if (!device.WriteBuffer(m_topPlan->GetBuffer(), 0, topIndices.data(), m_topPlan->GetByteSize()))
             throw std::runtime_error("Could not upload the ray instance refit order");
         for (size_t i = 0; i < ranges.size(); ++i)
             m_dispatchStages.push_back({{UINT32_MAX,
-                 {{i == 0 ? 3u : 4u, ranges[i].count, 0u, ranges[i].offset}, {}, {0u, tlasNodes, instanceOffset, 0u}}}});
+                                         {{i == 0 ? 3u : 4u, ranges[i].count, 0u, ranges[i].offset},
+                                          {},
+                                          {0u, tlasNodes, instanceOffset, 0u}}}});
         m_output = AllocateRayRefitOutput(device, uint64_t{nextWord} * 16u);
         if (canBuildPoseTemplate && poseGroups.size() == 1) {
             auto tpl = std::make_shared<RayDevicePoseTemplate>();
             tpl->program = m_program;
             tpl->meshes = m_meshes;
-            tpl->templateBuffer = AllocateRayRefitBuffer(
-                device, templateWords.size() * sizeof(RayGeometryWord), rhi::BufferMemory::DeviceLocal,
-                rhi::BufferUsageFlags::TransferSource);
+            tpl->templateBuffer =
+                AllocateRayRefitBuffer(device, templateWords.size() * sizeof(RayGeometryWord),
+                                       rhi::BufferMemory::DeviceLocal, rhi::BufferUsageFlags::TransferSource);
             tpl->topPlan = m_topPlan;
             tpl->sourceIdentity = uniformPoseValue->sourceIdentity;
             tpl->headerWords = {templateWords[0], templateWords[1], templateWords[2]};
             tpl->prefixBytes = templateWords.size() * sizeof(RayGeometryWord);
             tpl->shadowOffsetBytes = uint64_t{templateWords[1][0]} * sizeof(RayGeometryWord);
             const uint64_t emissiveOffsetBytes = uint64_t{templateWords[2][0]} * sizeof(RayGeometryWord);
-            tpl->shadowStampBytes = emissiveOffsetBytes >= tpl->shadowOffsetBytes
-                                        ? (emissiveOffsetBytes - tpl->shadowOffsetBytes)
-                                        : 0u;
+            tpl->shadowStampBytes =
+                emissiveOffsetBytes >= tpl->shadowOffsetBytes ? (emissiveOffsetBytes - tpl->shadowOffsetBytes) : 0u;
             tpl->outputBytes = uint64_t{nextWord} * 16u;
             tpl->alignment = alignment;
             tpl->windowBytes = windowBytes;
@@ -498,7 +507,8 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
         }
         m_prefix = std::move(templateWords);
         if (!paletteData.empty()) {
-            m_palette = AllocateRayRefitBuffer(device, paletteData.size() * sizeof(glm::mat4), rhi::BufferMemory::Upload);
+            m_palette =
+                AllocateRayRefitBuffer(device, paletteData.size() * sizeof(glm::mat4), rhi::BufferMemory::Upload);
             if (!device.WriteBuffer(m_palette->GetBuffer(), 0, paletteData.data(), m_palette->GetByteSize()))
                 throw std::runtime_error("Could not upload the ray bone palettes");
         }
@@ -516,7 +526,8 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
                 m_groups.push_back(m_program->Bind(models.GetBuffer(), topPlan, m_meshes->GetBuffer(),
                                                    m_output->GetBuffer(), palette, offset, bytes));
             }
-            m_groups.push_back(m_program->Bind(topPlan, topPlan, m_meshes->GetBuffer(), m_output->GetBuffer(), palette));
+            m_groups.push_back(
+                m_program->Bind(topPlan, topPlan, m_meshes->GetBuffer(), m_output->GetBuffer(), palette));
         } catch (...) {
             ReleaseGroups();
             throw;
@@ -558,9 +569,9 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
                     if (!transfer.UpdateBuffer(outBuf, 0, headerWords.data(), sizeof(headerWords)))
                         throw std::runtime_error("Could not update the fast ray instance header");
                     if (tpl.shadowOffsetBytes > sizeof(headerWords))
-                        transfer.CopyBuffer(tplBuf, outBuf,
-                                            {sizeof(headerWords), sizeof(headerWords),
-                                             tpl.shadowOffsetBytes - sizeof(headerWords)});
+                        transfer.CopyBuffer(
+                            tplBuf, outBuf,
+                            {sizeof(headerWords), sizeof(headerWords), tpl.shadowOffsetBytes - sizeof(headerWords)});
                     if (tpl.shadowStampBytes > 0) {
                         if (!transfer.FillBuffer(outBuf, tpl.shadowOffsetBytes, tpl.shadowStampBytes,
                                                  m_visibilitySerial))

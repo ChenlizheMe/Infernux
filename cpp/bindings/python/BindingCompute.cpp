@@ -1,6 +1,7 @@
 #include "BindingRegistration.h"
 #include "BufferPyView.h"
 #include "SpirvPyBridge.h"
+#include <cstring>
 #include <function/renderer/RenderPoseBuffer.h>
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/renderer/rhi/RhiTensorBuffer.h>
@@ -8,7 +9,6 @@
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxNeural/NeuralForwardPlan.h>
-#include <cstring>
 #include <map>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
@@ -315,8 +315,9 @@ std::shared_ptr<rhi::TensorBuffer> ImportTensorBufferDLPack(py::handle source)
     }
 
     if (dl.device.device_type != kInxDLCPU)
-        throw py::buffer_error("Infernux DLPack import accepts kDLCPU, kDLVulkan, or kDLWebGPU capsules (got device_type=" +
-                               std::to_string(dl.device.device_type) + ")");
+        throw py::buffer_error(
+            "Infernux DLPack import accepts kDLCPU, kDLVulkan, or kDLWebGPU capsules (got device_type=" +
+            std::to_string(dl.device.device_type) + ")");
 
     uint64_t numel = 1;
     uint64_t maxSpanElems = 0;
@@ -338,8 +339,7 @@ std::shared_ptr<rhi::TensorBuffer> ImportTensorBufferDLPack(py::handle source)
             m->deleter(m);
     });
 
-    auto *effectivePtr =
-        dl.data ? static_cast<void *>(static_cast<uint8_t *>(dl.data) + dl.byte_offset) : nullptr;
+    auto *effectivePtr = dl.data ? static_cast<void *>(static_cast<uint8_t *>(dl.data) + dl.byte_offset) : nullptr;
     return rhi::TensorBuffer::BorrowCpu(effectivePtr, logicalStorageBytes, std::move(shape), std::move(strides), 0,
                                         dtype, false, std::move(owner));
 }
@@ -550,10 +550,12 @@ std::vector<rhi::ComputeWorkDispatch> DecodeComputeWorkDispatches(py::iterable v
         for (const auto bindingValue : dispatch[1].cast<py::iterable>()) {
             const auto binding = py::cast<py::tuple>(bindingValue);
             if (binding.size() != 4 && binding.size() != 5)
-                throw py::value_error("Compute work binding must contain slot, offset, bytes, access and optional slice flag");
+                throw py::value_error(
+                    "Compute work binding must contain slot, offset, bytes, access and optional slice flag");
             item.bindings.push_back(
                 {{binding[0].cast<uint32_t>(), binding[1].cast<uint64_t>(), binding[2].cast<uint64_t>()},
-                 DecodeComputeAccess(binding[3].cast<std::string>()), binding.size() == 5 && binding[4].cast<bool>()});
+                 DecodeComputeAccess(binding[3].cast<std::string>()),
+                 binding.size() == 5 && binding[4].cast<bool>()});
         }
         item.completeWrites = DecodeComputeRanges(dispatch[2].cast<py::iterable>());
         item.pushConstants = DecodeComputeBytes(dispatch[3]);
@@ -672,8 +674,8 @@ void infernux::RegisterComputeBindings(py::module_ &m)
             std::vector<Field> columns;
             for (const auto &value : fields) {
                 auto row = py::cast<py::tuple>(value);
-                columns.push_back({row[0].cast<std::string>(), row[1].cast<std::string>(),
-                                   row[2].cast<py::array_t<float, 0>>()});
+                columns.push_back(
+                    {row[0].cast<std::string>(), row[1].cast<std::string>(), row[2].cast<py::array_t<float, 0>>()});
                 const auto &column = columns.back();
                 const auto width = column.kind == "float"     ? 1
                                    : column.kind == "vector2" ? 2
@@ -892,14 +894,15 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                                })
         .def_property_readonly("dispatch_count",
                                [](const rhi::ComputeWorkRecipe &work) { return work.GetDispatches().size(); })
-        .def("instantiate", [](const rhi::ComputeWorkRecipe &work,
-                               const std::map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &values) {
-            work.GetHost().Queue().RecordNativeBoundary();
-            std::vector<rhi::ComputeWorkInput> inputs;
-            for (const auto &[name, buffer] : values)
-                inputs.push_back({name, buffer});
-            return work.Instantiate(std::move(inputs));
-        })
+        .def("instantiate",
+             [](const rhi::ComputeWorkRecipe &work,
+                const std::map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &values) {
+                 work.GetHost().Queue().RecordNativeBoundary();
+                 std::vector<rhi::ComputeWorkInput> inputs;
+                 for (const auto &[name, buffer] : values)
+                     inputs.push_back({name, buffer});
+                 return work.Instantiate(std::move(inputs));
+             })
         .def("instantiate_indexed",
              [](const rhi::ComputeWorkRecipe &work,
                 const std::vector<std::pair<uint32_t, std::shared_ptr<rhi::ComputeBuffer>>> &portInputs) {
@@ -937,29 +940,31 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                          std::vector<NeuralForwardPlan::InputPort> inputs,
                          std::vector<NeuralForwardPlan::Binding> resident,
                          const std::vector<std::tuple<uint32_t, py::bytes, std::array<uint32_t, 4>>> &uniforms) {
-                 std::vector<NeuralForwardPlan::RandomUniform> decoded;
-                 decoded.reserve(uniforms.size());
-                 for (const auto &[slot, data, offsets] : uniforms) {
-                     const std::string bytes = data;
-                     decoded.push_back({slot, std::vector<uint8_t>(bytes.begin(), bytes.end()), offsets});
-                 }
-                 return std::make_unique<NeuralForwardPlan>(std::move(recipe), std::move(inputs),
-                                                            std::move(resident), std::move(decoded));
-             }))
-        .def("bind", [](const NeuralForwardPlan &plan, const std::vector<NeuralForwardPlan::Buffer> &inputs) {
-            plan.Recipe().GetHost().Queue().RecordNativeBoundary();
-            return plan.Bind(inputs);
-        })
-        .def("prepare", [](const NeuralForwardPlan &plan, const rhi::ComputeWorkInstance &instance,
-                           const std::vector<NeuralForwardPlan::RandomKey> &keys) {
-            plan.Recipe().GetHost().Queue().RecordNativeBoundary();
-            return plan.Prepare(instance, keys);
-        })
-        .def("prepare_invocation", [](const NeuralForwardPlan &plan,
-                                       const std::vector<NeuralForwardPlan::Buffer> &inputs) {
-            plan.Recipe().GetHost().Queue().RecordNativeBoundary();
-            return plan.PrepareInvocation(inputs);
-        });
+            std::vector<NeuralForwardPlan::RandomUniform> decoded;
+            decoded.reserve(uniforms.size());
+            for (const auto &[slot, data, offsets] : uniforms) {
+                const std::string bytes = data;
+                decoded.push_back({slot, std::vector<uint8_t>(bytes.begin(), bytes.end()), offsets});
+            }
+            return std::make_unique<NeuralForwardPlan>(std::move(recipe), std::move(inputs), std::move(resident),
+                                                       std::move(decoded));
+        }))
+        .def("bind",
+             [](const NeuralForwardPlan &plan, const std::vector<NeuralForwardPlan::Buffer> &inputs) {
+                 plan.Recipe().GetHost().Queue().RecordNativeBoundary();
+                 return plan.Bind(inputs);
+             })
+        .def("prepare",
+             [](const NeuralForwardPlan &plan, const rhi::ComputeWorkInstance &instance,
+                const std::vector<NeuralForwardPlan::RandomKey> &keys) {
+                 plan.Recipe().GetHost().Queue().RecordNativeBoundary();
+                 return plan.Prepare(instance, keys);
+             })
+        .def("prepare_invocation",
+             [](const NeuralForwardPlan &plan, const std::vector<NeuralForwardPlan::Buffer> &inputs) {
+                 plan.Recipe().GetHost().Queue().RecordNativeBoundary();
+                 return plan.PrepareInvocation(inputs);
+             });
 
     py::class_<rhi::ComputeCompletion>(m, "_ComputeCompletion")
         .def_property_readonly(
@@ -1119,77 +1124,77 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                                    host.RequireAlive();
                                    return host.device.GetCapabilities().portable.subgroupSize;
                                })
-        .def_property_readonly("device_capabilities",
-                               [](rhi::ComputeHost &host) {
-                                   host.RequireAlive();
-                                   const auto &caps = host.device.GetCapabilities();
-                                   const auto &p = caps.portable;
-                                   py::dict d;
-                                   d["backend"] = std::string(caps.BackendName());
-                                   d["adapter_name"] = std::string(caps.AdapterName());
-                                   d["vendor_id"] = caps.vendorId;
-                                   d["device_id"] = caps.deviceId;
-                                   d["driver_version"] = caps.driverVersion;
-                                   d["shader_float16"] = p.shaderFloat16;
-                                   d["shader_int8"] = p.shaderInt8;
-                                   d["shader_int16"] = p.shaderInt16;
-                                   d["shader_int64"] = p.shaderInt64;
-                                   d["shader_float64"] = p.shaderFloat64;
-                                   d["shader_float32_preserve"] = p.shaderFloat32Preserve;
-                                   d["storage_buffer_16bit"] = p.storageBuffer16BitAccess;
-                                   d["uniform_and_storage_buffer_16bit"] = p.uniformAndStorageBuffer16BitAccess;
-                                   d["storage_buffer_8bit"] = p.storageBuffer8BitAccess;
-                                   d["vulkan_memory_model"] = p.vulkanMemoryModel;
-                                   d["vulkan_memory_model_device_scope"] = p.vulkanMemoryModelDeviceScope;
-                                   d["shader_buffer_float32_atomics"] = p.shaderBufferFloat32Atomics;
-                                   d["shader_buffer_float32_atomic_add"] = p.shaderBufferFloat32AtomicAdd;
-                                   d["shader_shared_float32_atomic_add"] = p.shaderSharedFloat32AtomicAdd;
-                                   d["cooperative_matrix"] = p.cooperativeMatrix;
-                                   d["cooperative_matrix_fp16_acc_fp32_16x16x16"] = p.cooperativeMatrixFp16AccFp32_16x16x16;
-                                   d["cooperative_matrix_fp16_acc_fp16_16x16x16"] = p.cooperativeMatrixFp16AccFp16_16x16x16;
-                                   d["cooperative_vector"] = p.cooperativeVector;
-                                   d["cooperative_vector_fp16"] = p.cooperativeVectorFp16;
-                                   d["cooperative_vector_training"] = p.cooperativeVectorTraining;
-                                   d["subgroup_size"] = p.subgroupSize;
-                                   d["min_subgroup_size"] = p.minSubgroupSize;
-                                   d["max_subgroup_size"] = p.maxSubgroupSize;
-                                   d["subgroup_compute_arithmetic"] = p.subgroupComputeArithmetic;
-                                   d["subgroup_compute_shuffle"] = p.subgroupComputeShuffle;
-                                   d["subgroup_compute_ballot"] = p.subgroupComputeBallot;
-                                   d["max_workgroup_storage_bytes"] = caps.limits.maxComputeWorkgroupStorageSize;
-                                   d["max_workgroup_invocations"] = caps.limits.maxComputeWorkgroupInvocations;
-                                   d["max_workgroup_size"] =
-                                       py::make_tuple(caps.limits.maxComputeWorkgroupSize[0],
-                                                      caps.limits.maxComputeWorkgroupSize[1],
-                                                      caps.limits.maxComputeWorkgroupSize[2]);
-                                   d["max_storage_buffers_per_stage"] = caps.limits.maxStorageBuffersPerStage;
-                                   d["max_sampled_textures_per_stage"] = caps.limits.maxSampledTexturesPerStage;
-                                   d["min_storage_buffer_offset_alignment"] =
-                                       caps.limits.minStorageBufferOffsetAlignment;
-                                   d["max_storage_buffer_binding_bytes"] = p.maxStorageBufferBinding;
-                                   d["max_buffer_bytes"] = p.maxBufferSize;
-                                   d["max_push_constant_bytes"] =
-                                       caps.limits.maxPushConstantBytes > 0 ? caps.limits.maxPushConstantBytes
-                                                                            : p.pushConstantBytes;
-                                   return d;
-                               })
-        .def("is_serial_complete",
-             [](rhi::ComputeHost &host, uint64_t serial) {
-                 host.RequireAlive();
-                 if (serial == 0)
-                     return true;
-                 return host.queue.IsComplete({host.GetDeviceId(), rhi::QueueRole::Compute, serial});
-             },
-             py::arg("serial"))
-        .def("wait_serial",
-             [](rhi::ComputeHost &host, uint64_t serial) {
-                 host.RequireAlive();
-                 if (serial == 0)
-                     return;
-                 py::gil_scoped_release release;
-                 host.queue.Wait({host.GetDeviceId(), rhi::QueueRole::Compute, serial});
-             },
-             py::arg("serial"))
+        .def_property_readonly(
+            "device_capabilities",
+            [](rhi::ComputeHost &host) {
+                host.RequireAlive();
+                const auto &caps = host.device.GetCapabilities();
+                const auto &p = caps.portable;
+                py::dict d;
+                d["backend"] = std::string(caps.BackendName());
+                d["adapter_name"] = std::string(caps.AdapterName());
+                d["vendor_id"] = caps.vendorId;
+                d["device_id"] = caps.deviceId;
+                d["driver_version"] = caps.driverVersion;
+                d["shader_float16"] = p.shaderFloat16;
+                d["shader_int8"] = p.shaderInt8;
+                d["shader_int16"] = p.shaderInt16;
+                d["shader_int64"] = p.shaderInt64;
+                d["shader_float64"] = p.shaderFloat64;
+                d["shader_float32_preserve"] = p.shaderFloat32Preserve;
+                d["storage_buffer_16bit"] = p.storageBuffer16BitAccess;
+                d["uniform_and_storage_buffer_16bit"] = p.uniformAndStorageBuffer16BitAccess;
+                d["storage_buffer_8bit"] = p.storageBuffer8BitAccess;
+                d["vulkan_memory_model"] = p.vulkanMemoryModel;
+                d["vulkan_memory_model_device_scope"] = p.vulkanMemoryModelDeviceScope;
+                d["shader_buffer_float32_atomics"] = p.shaderBufferFloat32Atomics;
+                d["shader_buffer_float32_atomic_add"] = p.shaderBufferFloat32AtomicAdd;
+                d["shader_shared_float32_atomic_add"] = p.shaderSharedFloat32AtomicAdd;
+                d["cooperative_matrix"] = p.cooperativeMatrix;
+                d["cooperative_matrix_fp16_acc_fp32_16x16x16"] = p.cooperativeMatrixFp16AccFp32_16x16x16;
+                d["cooperative_matrix_fp16_acc_fp16_16x16x16"] = p.cooperativeMatrixFp16AccFp16_16x16x16;
+                d["cooperative_vector"] = p.cooperativeVector;
+                d["cooperative_vector_fp16"] = p.cooperativeVectorFp16;
+                d["cooperative_vector_training"] = p.cooperativeVectorTraining;
+                d["subgroup_size"] = p.subgroupSize;
+                d["min_subgroup_size"] = p.minSubgroupSize;
+                d["max_subgroup_size"] = p.maxSubgroupSize;
+                d["subgroup_compute_arithmetic"] = p.subgroupComputeArithmetic;
+                d["subgroup_compute_shuffle"] = p.subgroupComputeShuffle;
+                d["subgroup_compute_ballot"] = p.subgroupComputeBallot;
+                d["max_workgroup_storage_bytes"] = caps.limits.maxComputeWorkgroupStorageSize;
+                d["max_workgroup_invocations"] = caps.limits.maxComputeWorkgroupInvocations;
+                d["max_workgroup_size"] =
+                    py::make_tuple(caps.limits.maxComputeWorkgroupSize[0], caps.limits.maxComputeWorkgroupSize[1],
+                                   caps.limits.maxComputeWorkgroupSize[2]);
+                d["max_storage_buffers_per_stage"] = caps.limits.maxStorageBuffersPerStage;
+                d["max_sampled_textures_per_stage"] = caps.limits.maxSampledTexturesPerStage;
+                d["min_storage_buffer_offset_alignment"] = caps.limits.minStorageBufferOffsetAlignment;
+                d["max_storage_buffer_binding_bytes"] = p.maxStorageBufferBinding;
+                d["max_buffer_bytes"] = p.maxBufferSize;
+                d["max_push_constant_bytes"] =
+                    caps.limits.maxPushConstantBytes > 0 ? caps.limits.maxPushConstantBytes : p.pushConstantBytes;
+                return d;
+            })
+        .def(
+            "is_serial_complete",
+            [](rhi::ComputeHost &host, uint64_t serial) {
+                host.RequireAlive();
+                if (serial == 0)
+                    return true;
+                return host.queue.IsComplete({host.GetDeviceId(), rhi::QueueRole::Compute, serial});
+            },
+            py::arg("serial"))
+        .def(
+            "wait_serial",
+            [](rhi::ComputeHost &host, uint64_t serial) {
+                host.RequireAlive();
+                if (serial == 0)
+                    return;
+                py::gil_scoped_release release;
+                host.queue.Wait({host.GetDeviceId(), rhi::QueueRole::Compute, serial});
+            },
+            py::arg("serial"))
         .def_property_readonly("max_dispatch_groups_x",
                                [](const rhi::ComputeHost &host) {
                                    host.RequireAlive();
@@ -1297,16 +1302,14 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                     const auto words = bindings::DecodeSpirvBytes(code, "compiled compute kernel");
                     return std::make_shared<rhi::ComputeKernel>(
                         host, rhi::ShaderModuleDesc::FromSpirV(words.data(), words.size()), entryPoint,
-                        std::move(bufferBindings), pushConstantBytes, creation,
-                        std::move(program));
+                        std::move(bufferBindings), pushConstantBytes, creation, std::move(program));
                 }
                 if (target != "wgsl")
                     throw py::value_error("Compiler target must be spirv or wgsl");
                 const std::string text = code;
                 return std::make_shared<rhi::ComputeKernel>(
                     host, rhi::ShaderModuleDesc::FromWgsl(text.data(), text.size()), entryPoint,
-                    std::move(bufferBindings), pushConstantBytes, creation,
-                    std::move(program));
+                    std::move(bufferBindings), pushConstantBytes, creation, std::move(program));
             },
             py::arg("code"), py::arg("bindings"), py::arg("push_constant_bytes") = 0, py::arg("entry_point") = "main",
             py::arg("target") = "spirv", py::arg("graph_metadata") = py::none(), py::keep_alive<0, 1>())
@@ -1420,13 +1423,12 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                 if (!initialBytes)
                     return rhi::TensorBuffer::CreateCpu(std::move(shape), dtype, nullptr);
                 const std::string raw = *initialBytes;
-                const uint64_t expected = rhi::TensorDTypeStorageBytes(
-                    dtype, [&] {
-                        uint64_t n = 1;
-                        for (int64_t d : shape)
-                            n *= static_cast<uint64_t>(std::max<int64_t>(0, d));
-                        return n;
-                    }());
+                const uint64_t expected = rhi::TensorDTypeStorageBytes(dtype, [&] {
+                    uint64_t n = 1;
+                    for (int64_t d : shape)
+                        n *= static_cast<uint64_t>(std::max<int64_t>(0, d));
+                    return n;
+                }());
                 if (raw.size() < expected)
                     throw py::value_error("Initial byte payload is smaller than logical TensorBuffer byte size");
                 return rhi::TensorBuffer::CreateCpu(std::move(shape), dtype, expected ? raw.data() : nullptr);
@@ -1484,7 +1486,8 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                 int ownType = kInxDLCPU;
                 if (tb->GetDevice() == rhi::TensorDevice::Gpu) {
                     const auto &gpuBuf = tb->GetGpuBuffer();
-                    ownType = (gpuBuf && gpuBuf->GetHost().device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl)
+                    ownType = (gpuBuf &&
+                               gpuBuf->GetHost().device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl)
                                   ? kInxDLWebGPU
                                   : kInxDLVulkan;
                 }
@@ -1504,7 +1507,8 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                         throw py::buffer_error("Cannot export _TensorBuffer across devices with copy=False");
                     if (reqType == kInxDLCPU && tb->GetDevice() == rhi::TensorDevice::Gpu) {
                         if (!tb->IsContiguous() || !tb->GetGpuBuffer())
-                            throw py::buffer_error("Cross-device GPU->CPU DLPack export requires a contiguous GPU _TensorBuffer");
+                            throw py::buffer_error(
+                                "Cross-device GPU->CPU DLPack export requires a contiguous GPU _TensorBuffer");
                         const uint64_t logicalBytes = tb->GetLogicalByteSize();
                         const uint64_t alignedBytes = ((std::max<uint64_t>(4u, logicalBytes) + 3u) / 4u) * 4u;
                         const uint64_t off = tb->GetEffectiveByteOffset();
@@ -1512,22 +1516,23 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                             throw py::buffer_error("GPU _TensorBuffer range exceeds ComputeBuffer allocation");
                         auto &host = tb->GetGpuBuffer()->GetHost();
                         auto batches = rhi::ReadComputeBatch(host, {{tb->GetGpuBuffer(), off, alignedBytes}});
-                        auto cpuCopy = rhi::TensorBuffer::CreateCpu(
-                            tb->GetShape(), tb->GetDType(), logicalBytes ? batches[0].data() : nullptr, tb->GetQuantSpec());
+                        auto cpuCopy = rhi::TensorBuffer::CreateCpu(tb->GetShape(), tb->GetDType(),
+                                                                    logicalBytes ? batches[0].data() : nullptr,
+                                                                    tb->GetQuantSpec());
                         return ExportTensorBufferDLPack(cpuCopy);
                     }
                     throw py::buffer_error("Direct CPU->GPU _TensorBuffer DLPack export requires explicit host upload");
                 }
                 if (explicitCopy && tb->GetDevice() == rhi::TensorDevice::Cpu && tb->IsContiguous()) {
-                    auto cloned = rhi::TensorBuffer::CreateCpu(
-                        tb->GetShape(), tb->GetDType(),
-                        tb->GetLogicalByteSize() ? tb->GetCpuDataPtr() : nullptr, tb->GetQuantSpec());
+                    auto cloned = rhi::TensorBuffer::CreateCpu(tb->GetShape(), tb->GetDType(),
+                                                               tb->GetLogicalByteSize() ? tb->GetCpuDataPtr() : nullptr,
+                                                               tb->GetQuantSpec());
                     return ExportTensorBufferDLPack(cloned);
                 }
                 return ExportTensorBufferDLPack(tb);
             },
-            py::arg("stream") = py::none(), py::arg("max_version") = py::none(),
-            py::arg("dl_device") = py::none(), py::arg("copy") = py::none())
+            py::arg("stream") = py::none(), py::arg("max_version") = py::none(), py::arg("dl_device") = py::none(),
+            py::arg("copy") = py::none())
         .def_property_readonly(
             "device",
             [](const rhi::TensorBuffer &tb) { return tb.GetDevice() == rhi::TensorDevice::Gpu ? "gpu" : "cpu"; })
@@ -1574,8 +1579,7 @@ void infernux::RegisterComputeBindings(py::module_ &m)
         .def("transpose", &rhi::TensorBuffer::Transpose, py::arg("dim0"), py::arg("dim1"))
         .def("permute", &rhi::TensorBuffer::Permute, py::arg("dims"))
         .def("expand", &rhi::TensorBuffer::Expand, py::arg("sizes"))
-        .def("slice", &rhi::TensorBuffer::Slice, py::arg("dim"), py::arg("start"), py::arg("stop"),
-             py::arg("step") = 1)
+        .def("slice", &rhi::TensorBuffer::Slice, py::arg("dim"), py::arg("start"), py::arg("stop"), py::arg("step") = 1)
         .def(
             "copy_from_texture",
             [](const std::shared_ptr<rhi::TensorBuffer> &tb, rhi::ComputeHost &host, const rhi::RenderTexture &texture,
@@ -1591,15 +1595,15 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                     return false;
                 host.Queue().RecordNativeBoundary();
                 rhi::ComputeSubmissionResources resources{};
-                resources.retained = std::make_shared<std::pair<std::shared_ptr<rhi::TensorBuffer>,
-                                                                std::shared_ptr<const rhi::RenderTextureGeneration>>>(
+                resources.retained = std::make_shared<
+                    std::pair<std::shared_ptr<rhi::TensorBuffer>, std::shared_ptr<const rhi::RenderTextureGeneration>>>(
                     tb, gen);
                 const auto handoffLayout =
                     rhi::RenderTextureHandoffLayout(gen->color->GetFormat(), rhi::SampleCount::One, false);
-                const auto oldLayout =
-                    gen->graphLayoutsInitialized ? handoffLayout : rhi::TextureLayout::Undefined;
+                const auto oldLayout = gen->graphLayoutsInitialized ? handoffLayout : rhi::TextureLayout::Undefined;
                 const auto ticket = host.Queue().Submit(
-                    [tb, &texture, gen, oldLayout, handoffLayout, mipLevel, arrayLayer](rhi::ComputeRecordingContext &ctx) {
+                    [tb, &texture, gen, oldLayout, handoffLayout, mipLevel,
+                     arrayLayer](rhi::ComputeRecordingContext &ctx) {
                         rhi::TextureAccessBarrier toSrc{};
                         toSrc.texture = gen->color->GetTexture();
                         toSrc.aspect = rhi::TextureAspect::Color;
@@ -1632,9 +1636,9 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                 if (ticket.IsValid()) {
                     gen->graphLayoutsInitialized = true;
                     const uint64_t off = tb->GetEffectiveByteOffset();
-                    const uint64_t end = std::min<uint64_t>(
-                        tb->GetGpuBuffer()->GetByteSize(),
-                        off + ((std::max<uint64_t>(4u, tb->GetLogicalByteSize()) + 3u) / 4u) * 4u);
+                    const uint64_t end =
+                        std::min<uint64_t>(tb->GetGpuBuffer()->GetByteSize(),
+                                           off + ((std::max<uint64_t>(4u, tb->GetLogicalByteSize()) + 3u) / 4u) * 4u);
                     intervals::Set covered;
                     if (end > off)
                         intervals::Add(covered, off, end);
@@ -1662,16 +1666,16 @@ void infernux::RegisterComputeBindings(py::module_ &m)
                     return false;
                 host.Queue().RecordNativeBoundary();
                 rhi::ComputeSubmissionResources resources{};
-                resources.retained = std::make_shared<std::pair<std::shared_ptr<rhi::TensorBuffer>,
-                                                                std::shared_ptr<const rhi::RenderTextureGeneration>>>(
+                resources.retained = std::make_shared<
+                    std::pair<std::shared_ptr<rhi::TensorBuffer>, std::shared_ptr<const rhi::RenderTextureGeneration>>>(
                     tb, gen);
                 const auto producer = tb->GetGpuBuffer()->GetLastWriteSubmission();
                 const auto handoffLayout =
                     rhi::RenderTextureHandoffLayout(gen->color->GetFormat(), rhi::SampleCount::One, false);
-                const auto oldLayout =
-                    gen->graphLayoutsInitialized ? handoffLayout : rhi::TextureLayout::Undefined;
+                const auto oldLayout = gen->graphLayoutsInitialized ? handoffLayout : rhi::TextureLayout::Undefined;
                 const auto ticket = host.Queue().Submit(
-                    [tb, &texture, gen, oldLayout, handoffLayout, mipLevel, arrayLayer, producer](rhi::ComputeRecordingContext &ctx) {
+                    [tb, &texture, gen, oldLayout, handoffLayout, mipLevel, arrayLayer,
+                     producer](rhi::ComputeRecordingContext &ctx) {
                         if (producer.IsValid())
                             ctx.Require(producer);
                         ctx.PipelineBarrier(rhi::PipelineStage::ComputeShader, rhi::Access::ShaderWrite,

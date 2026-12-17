@@ -8,10 +8,10 @@
 #include "../PhysicsContactPublication.h"
 #include "../PhysicsECSStore.h"
 #include "../PhysicsGpuRenderBindings.h"
+#include "../PhysicsJointReaction.h"
 #include "../PhysicsRaycastHit.h"
 #include "../PhysicsShapeState.h"
 #include "../PhysicsTargetReference.h"
-#include "../PhysicsJointReaction.h"
 #include "InxPhyGpuParticleExport.h"
 #include "InxPhyGpuSceneModel.h"
 #include "InxPhyGpuStep.h"
@@ -94,10 +94,11 @@ struct InxPhyGpuScenePredecessor
 
 /// Prepare a device layout from a complete candidate graph. Endpoint identity
 /// is translated to model rows without touching registered actors or joints.
-[[nodiscard]] InxPhyGpuSceneSetup BuildInxPhyGpuSceneSetup(
-    ContactStreamIdentity identity, std::vector<InxPhyGpuRegisteredBody> bodies,
-    const std::vector<InxPhyGpuSceneActor> &actors, std::vector<InxPhyGpuTopologyJoint> joints,
-    const PhysicsColliderPairs &ignoredColliders, float contactDistance, const InxPhyGpuFixedPublication *previous);
+[[nodiscard]] InxPhyGpuSceneSetup
+BuildInxPhyGpuSceneSetup(ContactStreamIdentity identity, std::vector<InxPhyGpuRegisteredBody> bodies,
+                         const std::vector<InxPhyGpuSceneActor> &actors, std::vector<InxPhyGpuTopologyJoint> joints,
+                         const PhysicsColliderPairs &ignoredColliders, float contactDistance,
+                         const InxPhyGpuFixedPublication *previous);
 
 struct InxPhyGpuSceneParticipants
 {
@@ -198,7 +199,10 @@ struct InxPhyGpuFixedPublication
     [[nodiscard]] std::optional<JointMotionRange> ObservedJointMotion(uint64_t worldId) const;
     using JointReactionRange = std::pair<const PhysicsJointReaction *, const PhysicsJointReaction *>;
     [[nodiscard]] std::optional<JointReactionRange> ObservedJointReactions(uint64_t worldId) const;
-    [[nodiscard]] bool HasRestoredJointState() const noexcept { return m_hasUnreadRestoredJoints; }
+    [[nodiscard]] bool HasRestoredJointState() const noexcept
+    {
+        return m_hasUnreadRestoredJoints;
+    }
     [[nodiscard]] bool IsJointBroken(uint64_t worldId, uint64_t jointId) const;
     [[nodiscard]] const InxPhyGpuFixedWorld &WorldState(uint64_t worldId) const
     {
@@ -370,7 +374,11 @@ class InxPhyGpuSceneRuntime final
 
     struct WorldStateSnapshot
     {
-        struct PoseTarget { uint64_t jointId; glm::quat rotation; };
+        struct PoseTarget
+        {
+            uint64_t jointId;
+            glm::quat rotation;
+        };
         uint64_t snapshotId = 0;
         uint64_t topologyGeneration = 0;
         SnapshotSolverLayout solverLayout;
@@ -384,8 +392,7 @@ class InxPhyGpuSceneRuntime final
     /// Queued authored movement must first be consumed by an accepted fixed step.
     [[nodiscard]] WorldStateSnapshot CaptureWorldSnapshot(uint64_t worldId);
     void ValidateWorldSnapshot(uint64_t worldId, const WorldStateSnapshot &snapshot) const;
-    [[nodiscard]] InxPhyGpuFixedPublication RestoreWorldSnapshot(uint64_t worldId,
-                                                                const WorldStateSnapshot &snapshot);
+    [[nodiscard]] InxPhyGpuFixedPublication RestoreWorldSnapshot(uint64_t worldId, const WorldStateSnapshot &snapshot);
     struct WorldSnapshotRestoreItem
     {
         uint64_t worldId = 0;
@@ -455,12 +462,10 @@ class InxPhyGpuSceneRuntime final
         return m_initialPublication.has_value();
     }
     [[nodiscard]] std::optional<InxPhyGpuFixedPublication> TakeInitial();
-    [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime> Rebuild(const InxPhyGpuSceneSetup &setup,
-                                                                 const InxPhyGpuFixedPublication &previous,
-                                                                 PhysicsFixedInputs input, uint32_t substeps,
-                                                                 InxPhyGpuCollisionCapacity collision,
-                                                                 const InxPhyGpuContactSolver &solver,
-                                                                 const std::vector<rhi::ComputeBufferRead> &capacityState = {}) const;
+    [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime>
+    Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpuFixedPublication &previous, PhysicsFixedInputs input,
+            uint32_t substeps, InxPhyGpuCollisionCapacity collision, const InxPhyGpuContactSolver &solver,
+            const std::vector<rhi::ComputeBufferRead> &capacityState = {}) const;
 
     struct PublicationWork
     {

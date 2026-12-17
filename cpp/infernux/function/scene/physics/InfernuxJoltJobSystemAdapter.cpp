@@ -504,10 +504,10 @@ void InfernuxJoltJobSystemAdapter::QueueJobs(JPH::JobSystem::Job **rawJobs, uint
         const uint32_t validCount = static_cast<uint32_t>(validRefs.size());
         if (validCount > 0) {
             try {
-                m_jobSystem->ScheduleBatchDetached(
-                    *group, validCount, [&validRefs](uint32_t index) -> infernux::JobSystem::JobFn {
-                        return infernux::JobSystem::JobFn(WrapperTask(validRefs[index]));
-                    });
+                m_jobSystem->ScheduleBatchDetached(*group, validCount,
+                                                   [&validRefs](uint32_t index) -> infernux::JobSystem::JobFn {
+                                                       return infernux::JobSystem::JobFn(WrapperTask(validRefs[index]));
+                                                   });
                 if (m_barrierWaiters.load(std::memory_order_acquire) != 0)
                     NotifyProgress();
                 return;
@@ -586,8 +586,7 @@ void InfernuxJoltJobSystemAdapter::QueueOne(AdapterJob *job, bool notifyWaiters)
             if (notifyWaiters && m_barrierWaiters.load(std::memory_order_acquire) != 0)
                 NotifyProgress();
         } else {
-            auto execution =
-                m_jobSystem->Schedule(WrapperTask(reference), JobDomain::Physics, JobPriority::Critical);
+            auto execution = m_jobSystem->Schedule(WrapperTask(reference), JobDomain::Physics, JobPriority::Critical);
             job->PublishStandaloneExecution(std::move(execution));
             NotifyProgress();
         }

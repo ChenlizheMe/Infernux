@@ -19,12 +19,12 @@ SceneMaterialPipeline::SceneMaterialPipeline(rhi::Device &device, std::shared_pt
     if (!m_artifact)
         throw ShaderProgramSelectionError("Scene material must be prepared before device publication");
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl ? ShaderCodeTarget::Wgsl
-                                                                                             : ShaderCodeTarget::SpirV;
+                                                                                            : ShaderCodeTarget::SpirV;
     const auto resolvedState = ResolveMaterialPassState(state, pass);
-    const bool includeFragment = target == ShaderCodeTarget::Wgsl ||
-                                 !((pass.target == ShaderCompileTarget::Depth ||
-                                    pass.target == ShaderCompileTarget::Shadow) &&
-                                   pass.colorFormats.empty() && !state.alphaClipEnabled);
+    const bool includeFragment =
+        target == ShaderCodeTarget::Wgsl ||
+        !((pass.target == ShaderCompileTarget::Depth || pass.target == ShaderCompileTarget::Shadow) &&
+          pass.colorFormats.empty() && !state.alphaClipEnabled);
     const bool forceEarlyFragmentTests = includeFragment &&
                                          (!state.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
                                          !resolvedState.stencilTestEnable && pass.target != ShaderCompileTarget::Shadow;

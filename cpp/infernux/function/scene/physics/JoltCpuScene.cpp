@@ -88,8 +88,9 @@ JPH::EPhysicsUpdateError JoltCpuExecution::Step(JPH::PhysicsSystem &system, floa
 
     JPH::EPhysicsUpdateError result = JPH::EPhysicsUpdateError::None;
     if (inlineStep) {
-        jobs.RunInDomain(JobDomain::Physics,
-                         [&] { result = system.Update(deltaTime, collisionSteps, &active.scratch, &active.inlineJobs); });
+        jobs.RunInDomain(JobDomain::Physics, [&] {
+            result = system.Update(deltaTime, collisionSteps, &active.scratch, &active.inlineJobs);
+        });
     } else {
         if (!active.sharedAdapter) {
             active.sharedAdapter = std::make_unique<InfernuxJoltJobSystemAdapter>(
@@ -154,9 +155,8 @@ void JoltCpuScene::StepListenerScope::OnStep(const JPH::PhysicsStepListenerConte
 JPH::Body &JoltCpuScene::ParticipantBody(uint32_t bodyId) const
 {
     const auto found = m_bodies.find(bodyId);
-    auto *body = found == m_bodies.end()
-                     ? nullptr
-                     : m_system.GetBodyLockInterfaceNoLock().TryGetBody(found->second.native);
+    auto *body =
+        found == m_bodies.end() ? nullptr : m_system.GetBodyLockInterfaceNoLock().TryGetBody(found->second.native);
     if (!body || !body->IsInBroadPhase() || !found->second.authoredDynamic)
         throw std::invalid_argument("CPU participant rigid binding requires a resident dynamic Rigidbody");
     return *body;
@@ -252,8 +252,7 @@ JoltCpuScene::JoltCpuScene(const EngineConfig &config, const JPH::BroadPhaseLaye
 {
     constexpr uint32_t initialBodyCapacity = 128;
     m_system.Init(std::min(initialBodyCapacity, m_bodyLimit), 0, config.physicsMaxBodyPairs,
-                  config.physicsMaxContactConstraints, layers,
-                  broadphaseFilter, pairFilter);
+                  config.physicsMaxContactConstraints, layers, broadphaseFilter, pairFilter);
     m_system.SetPhysicsSettings(CaptureSettings(config));
     const auto gravity = config.physicsGravity;
     m_system.SetGravity(JPH::Vec3(gravity.x, gravity.y, gravity.z));

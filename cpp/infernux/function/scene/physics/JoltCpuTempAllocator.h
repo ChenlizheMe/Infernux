@@ -4,11 +4,11 @@
 #include <Jolt/Core/TempAllocator.h>
 
 #include <algorithm>
+#include <core/log/InxLog.h>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
 #include <memory>
-#include <core/log/InxLog.h>
 #include <new>
 #include <vector>
 

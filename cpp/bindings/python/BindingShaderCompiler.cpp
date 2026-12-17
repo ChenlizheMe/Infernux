@@ -413,9 +413,8 @@ void RegisterShaderCompilerBindings(py::module_ &m)
                 source.source, source.path, source.name, py::cpp_function(reader),
                 py::arg("ray_surfaces") = surfaces ? py::object(py::cpp_function(surfaces)) : py::object(py::tuple()),
                 py::arg("metadata_only") = phase == ShaderAuthorPhase::Metadata,
-                py::arg("vertex_source") = vertex.path.empty()
-                                               ? py::object(py::none())
-                                               : py::object(py::make_tuple(vertex.path, vertex.source)),
+                py::arg("vertex_source") = vertex.path.empty() ? py::object(py::none())
+                                                               : py::object(py::make_tuple(vertex.path, vertex.source)),
                 py::arg("resolve_id") = resolveId ? py::object(py::cpp_function(resolveId)) : py::object(py::none()));
             const auto fields = py::cast<py::tuple>(prepared);
             ShaderAuthorSource result;
@@ -448,8 +447,8 @@ void RegisterShaderCompilerBindings(py::module_ &m)
                 auto [author, vertex] = std::move(selections.back());
                 selections.pop_back();
                 // Runtime dependency publication loads these sources as standalone assets.
-                for (auto &dependency : ShaderLoader::CookAuthorProgram(database, author, vertex, target, buildCache,
-                                                                       library)) {
+                for (auto &dependency :
+                     ShaderLoader::CookAuthorProgram(database, author, vertex, target, buildCache, library)) {
                     if (scheduled.emplace(dependency, "").second)
                         selections.emplace_back(std::move(dependency), "");
                 }

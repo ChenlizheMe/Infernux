@@ -155,8 +155,8 @@ bool PhysicsWorld::HasRagdollAssembly(uint64_t id) const
             return false;
         if (member.jointId) {
             auto *joint = dynamic_cast<Joint *>(member.joint.GetComponent());
-            if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed() ||
-                joint->GetPhysicsConstraintId() != member.jointId)
+            if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() ||
+                joint->IsBeingDestroyed() || joint->GetPhysicsConstraintId() != member.jointId)
                 return false;
         }
     }
@@ -263,7 +263,8 @@ void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
                 if (!registered)
                     view.ready = false;
                 auto *joint = body->GetGameObject()->GetComponent<Joint>();
-                if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed())
+                if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() ||
+                    joint->IsBeingDestroyed())
                     continue;
                 auto *parent = joint->GetConnectedBody();
                 const auto parentIndex = indices.find(parent);

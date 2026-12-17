@@ -1,6 +1,6 @@
-#include "VulkanRhiDevice.h"
 #include "GraphicsPipelineStateVulkan.h"
 #include "VulkanCommandUploads.h"
+#include "VulkanRhiDevice.h"
 #include "VulkanSubmissionWaits.h"
 #include <core/types/ShaderBuildStatistics.h>
 
@@ -34,7 +34,6 @@
 
 namespace infernux::vk
 {
-
 
 namespace
 {
@@ -103,13 +102,17 @@ struct VulkanRhiDevice::NativePipelineResult
         retainedProgram.reset();
     }
 
-    ~NativePipelineResult() { Release(); }
+    ~NativePipelineResult()
+    {
+        Release();
+    }
 };
 
 void VulkanRhiDevice::CollectPipelinePreparations() noexcept
 {
     m_pipelinePreparations.erase(std::remove_if(m_pipelinePreparations.begin(), m_pipelinePreparations.end(),
-        [](const auto &item) { return item.use_count() == 1; }), m_pipelinePreparations.end());
+                                                [](const auto &item) { return item.use_count() == 1; }),
+                                 m_pipelinePreparations.end());
 }
 
 void VulkanRhiDevice::DrainPipelinePreparations() noexcept
@@ -139,7 +142,7 @@ struct VulkanRhiDevice::NativeComputePipeline : NativePipelineResult
         const auto traceBegin = std::chrono::steady_clock::now();
         if (traceCompile)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD pipeline_begin attempt=%llu entry=%s",
-                                static_cast<unsigned long long>(traceAttempt), entryPoint.c_str());
+                        static_cast<unsigned long long>(traceAttempt), entryPoint.c_str());
 #endif
         VkComputePipelineCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -156,10 +159,13 @@ struct VulkanRhiDevice::NativeComputePipeline : NativePipelineResult
             return vkCreateComputePipelines(device, cache, 1, &info, nullptr, &pipeline);
         });
 #if defined(__ANDROID__)
-        const auto traceMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceBegin).count();
+        const auto traceMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceBegin).count();
         if (traceCompile || traceMs >= 1000.0 || result != VK_SUCCESS)
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD pipeline_end attempt=%llu entry=%s result=%d elapsed_ms=%.3f",
-                                static_cast<unsigned long long>(traceAttempt), entryPoint.c_str(), static_cast<int>(result), traceMs);
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "InfernuxCCD pipeline_end attempt=%llu entry=%s result=%d elapsed_ms=%.3f",
+                        static_cast<unsigned long long>(traceAttempt), entryPoint.c_str(), static_cast<int>(result),
+                        traceMs);
 #endif
         if (result != VK_SUCCESS) {
             if (pipeline != VK_NULL_HANDLE)
@@ -251,7 +257,7 @@ rhi::ComputePipelinePreparation VulkanRhiDevice::PrepareComputePipeline(const rh
     };
     if (JobSystem::IsAvailable() && !JobSystem::Get().IsInline()) {
         preparation.completion = JobSystem::Get().Schedule([native] { native->Compile(); }, JobDomain::Render,
-                                                            JobPriority::High, JobAffinity::WorkerOnly);
+                                                           JobPriority::High, JobAffinity::WorkerOnly);
     } else {
         native->Compile();
     }
@@ -292,10 +298,9 @@ struct VulkanRhiDevice::NativeGraphicsPipeline : NativePipelineResult
     std::string fragmentEntryPoint;
     std::vector<char> earlyZFragmentSpirv;
 
-
-    void UseBorrowedProgram(const rhi::GraphicsPipelineDesc &description, VkDevice target, VkPipelineCache pipelineCache,
-                            VkShaderModule vs, VkShaderModule fs, VkPipelineLayout programLayout,
-                            std::vector<char> earlyZSpirv = {})
+    void UseBorrowedProgram(const rhi::GraphicsPipelineDesc &description, VkDevice target,
+                            VkPipelineCache pipelineCache, VkShaderModule vs, VkShaderModule fs,
+                            VkPipelineLayout programLayout, std::vector<char> earlyZSpirv = {})
     {
         desc = description;
         device = target;
@@ -462,11 +467,9 @@ bool VulkanRhiDevice::CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDe
     return true;
 }
 
-NativeGraphicsPipelinePreparation
-VulkanRhiDevice::PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex,
-                                               VkShaderModule fragment, VkPipelineLayout layout,
-                                               std::shared_ptr<const void> program,
-                                               std::vector<char> earlyZFragmentSpirv)
+NativeGraphicsPipelinePreparation VulkanRhiDevice::PrepareNativeGraphicsPipeline(
+    const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment, VkPipelineLayout layout,
+    std::shared_ptr<const void> program, std::vector<char> earlyZFragmentSpirv)
 {
     auto native = std::make_shared<NativeGraphicsPipeline>();
     native->cacheAccess = &m_pipelineCacheAccess;
@@ -607,9 +610,9 @@ void VulkanRhiDevice::Release(rhi::BufferHandle handle, GpuRetirementQueue *comp
             if (payload->submissionOwned) {
                 RecyclePrivateReadbackBuffer(std::move(entry));
             } else {
-                RetireNativeResource([this, entry = std::move(entry)]() mutable {
-                    RecyclePrivateReadbackBuffer(std::move(entry));
-                }, completionDomain);
+                RetireNativeResource(
+                    [this, entry = std::move(entry)]() mutable { RecyclePrivateReadbackBuffer(std::move(entry)); },
+                    completionDomain);
             }
         } else {
             const VmaAllocator allocator = m_allocator;
@@ -618,8 +621,9 @@ void VulkanRhiDevice::Release(rhi::BufferHandle handle, GpuRetirementQueue *comp
             if (payload->submissionOwned)
                 vmaDestroyBuffer(allocator, buffer, allocation);
             else
-                RetireNativeResource([allocator, buffer, allocation] { vmaDestroyBuffer(allocator, buffer, allocation); },
-                                     completionDomain);
+                RetireNativeResource(
+                    [allocator, buffer, allocation] { vmaDestroyBuffer(allocator, buffer, allocation); },
+                    completionDomain);
         }
     }
     Release(m_buffers, m_freeBuffer, handle);
@@ -630,7 +634,8 @@ void VulkanRhiDevice::Release(rhi::TextureHandle handle) noexcept
     Release({handle, {}}, nullptr);
 }
 
-void VulkanRhiDevice::Release(rhi::TextureAllocation storage, GpuRetirementQueue *completionDomain, bool deviceIdle) noexcept
+void VulkanRhiDevice::Release(rhi::TextureAllocation storage, GpuRetirementQueue *completionDomain,
+                              bool deviceIdle) noexcept
 {
     const auto *imagePayload = Resolve(m_textures, storage.texture);
     const auto *viewPayload = Resolve(m_textureViews, storage.view);
@@ -1036,9 +1041,12 @@ void VulkanRhiDevice::BeginRasterPass(void *raw, const rhi::RasterPassDescriptio
     command.device->m_dynamicRenderingCommands.begin(command.commandBuffer, &native->info);
     const auto &scissor = native->info.renderArea;
     if (scissor.extent.width > 0 && scissor.extent.height > 0) {
-        const VkViewport viewport{static_cast<float>(scissor.offset.x), static_cast<float>(scissor.offset.y),
-                                  static_cast<float>(scissor.extent.width), static_cast<float>(scissor.extent.height),
-                                  0.0f, 1.0f};
+        const VkViewport viewport{static_cast<float>(scissor.offset.x),
+                                  static_cast<float>(scissor.offset.y),
+                                  static_cast<float>(scissor.extent.width),
+                                  static_cast<float>(scissor.extent.height),
+                                  0.0f,
+                                  1.0f};
         vkCmdSetViewport(command.commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(command.commandBuffer, 0, 1, &scissor);
     }
@@ -1064,16 +1072,16 @@ void VulkanRhiDevice::BeginRasterPass(void *raw, const rhi::RasterPassDescriptio
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
                             VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
-    vkCmdPipelineBarrier(
-        command.commandBuffer,
-        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0, 1, &barrier, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(command.commandBuffer,
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
 void VulkanRhiDevice::BeginComputePass(void *raw, const char *, void *callbackContext,
@@ -1157,16 +1165,25 @@ void VulkanRhiDevice::TransitionResources(void *raw, const rhi::ResourceBarrierB
 
     const auto layout = [](rhi::TextureLayout value) {
         switch (value) {
-        case rhi::TextureLayout::General: return VK_IMAGE_LAYOUT_GENERAL;
-        case rhi::TextureLayout::ColorAttachment: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        case rhi::TextureLayout::DepthStencilAttachment: return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        case rhi::TextureLayout::DepthStencilReadOnly: return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        case rhi::TextureLayout::ShaderReadOnly: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        case rhi::TextureLayout::TransferSource: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        case rhi::TextureLayout::TransferDestination: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        case rhi::TextureLayout::Present: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        case rhi::TextureLayout::General:
+            return VK_IMAGE_LAYOUT_GENERAL;
+        case rhi::TextureLayout::ColorAttachment:
+            return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        case rhi::TextureLayout::DepthStencilAttachment:
+            return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        case rhi::TextureLayout::DepthStencilReadOnly:
+            return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        case rhi::TextureLayout::ShaderReadOnly:
+            return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        case rhi::TextureLayout::TransferSource:
+            return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        case rhi::TextureLayout::TransferDestination:
+            return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        case rhi::TextureLayout::Present:
+            return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         case rhi::TextureLayout::Automatic:
-        case rhi::TextureLayout::Undefined: return VK_IMAGE_LAYOUT_UNDEFINED;
+        case rhi::TextureLayout::Undefined:
+            return VK_IMAGE_LAYOUT_UNDEFINED;
         }
         std::terminate();
     };
@@ -1247,7 +1264,8 @@ void VulkanRhiDevice::TransitionTextures(void *raw, const rhi::TextureBarrier *b
         PipelineStage stages;
     };
     const auto scope = [](TextureLayout layout, bool source) noexcept -> Scope {
-        constexpr auto shader = PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader;
+        constexpr auto shader =
+            PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader;
         constexpr auto depth = PipelineStage::EarlyDepth | PipelineStage::LateDepth;
         switch (layout) {
         case TextureLayout::General:
@@ -1257,8 +1275,8 @@ void VulkanRhiDevice::TransitionTextures(void *raw, const rhi::TextureBarrier *b
         case TextureLayout::DepthStencilAttachment:
             return {Access::DepthRead | Access::DepthWrite, depth};
         case TextureLayout::DepthStencilReadOnly:
-            return {Access::DepthRead | Access::ShaderRead, depth | PipelineStage::FragmentShader |
-                                                              PipelineStage::ComputeShader};
+            return {Access::DepthRead | Access::ShaderRead,
+                    depth | PipelineStage::FragmentShader | PipelineStage::ComputeShader};
         case TextureLayout::ShaderReadOnly:
             return {Access::ShaderRead, shader};
         case TextureLayout::TransferSource:
@@ -1297,11 +1315,19 @@ void VulkanRhiDevice::TransitionTextures(void *raw, const rhi::TextureBarrier *b
         }
         const auto source = scope(input.oldLayout, true);
         const auto destination = scope(input.newLayout, false);
-        const uint32_t layers = desc.dimension == rhi::TextureDimension::Texture3D ? 1u : std::max(1u, desc.depthOrLayers);
-        explicitBarriers[validCount++] = {input.texture, aspect, std::max(1u, desc.mipLevels), layers, input.oldLayout,
-                                          input.newLayout, source.access, destination.access,
+        const uint32_t layers =
+            desc.dimension == rhi::TextureDimension::Texture3D ? 1u : std::max(1u, desc.depthOrLayers);
+        explicitBarriers[validCount++] = {input.texture,
+                                          aspect,
+                                          std::max(1u, desc.mipLevels),
+                                          layers,
+                                          input.oldLayout,
+                                          input.newLayout,
+                                          source.access,
+                                          destination.access,
                                           input.srcStage == PipelineStage::None ? source.stages : input.srcStage,
-                                          destination.stages, {}};
+                                          destination.stages,
+                                          {}};
     }
     if (validCount)
         TransitionResources(raw, {explicitBarriers, validCount});

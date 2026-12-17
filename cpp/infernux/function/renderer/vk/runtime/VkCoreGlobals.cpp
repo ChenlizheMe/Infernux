@@ -140,7 +140,7 @@ void InxVkCoreModular::DestroyGlobalsDescriptorResources()
 void InxVkCoreModular::RequireInstanceStreams(uint32_t frameIndex, const InstanceStreams::Counts &counts)
 {
     constexpr InstanceStreams::Counts strides{sizeof(glm::mat4), sizeof(GPUSkinInstanceData), sizeof(glm::mat4),
-                                               sizeof(GPUInstanceAuxData)};
+                                              sizeof(GPUInstanceAuxData)};
     m_instanceStreams[frameIndex].Require(
         counts, strides, [this](size_t bytes) { return m_resourceManager.CreateStorageBuffer(bytes, false); },
         [this, frameIndex](const auto &previous, const auto &next) {

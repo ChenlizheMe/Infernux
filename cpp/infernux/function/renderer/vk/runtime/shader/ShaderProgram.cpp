@@ -1,8 +1,8 @@
 #include "ShaderProgram.h"
 #include "DeviceShaderProgram.h"
 #include <algorithm>
-#include <cstring>
 #include <core/log/InxLog.h>
+#include <cstring>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <platform/filesystem/InxPath.h>
 #include <stdexcept>
@@ -141,8 +141,7 @@ ShaderProgram::~ShaderProgram()
 ShaderProgram::ShaderProgram(ShaderProgram &&other) noexcept
     : m_device(other.m_device), m_shaderId(std::move(other.m_shaderId)), m_variantKey(std::move(other.m_variantKey)),
       m_vertModule(other.m_vertModule), m_fragModule(other.m_fragModule), m_ownsVertModule(other.m_ownsVertModule),
-      m_fragSpirv(std::move(other.m_fragSpirv)),
-      m_vertexEntryPoint(std::move(other.m_vertexEntryPoint)),
+      m_fragSpirv(std::move(other.m_fragSpirv)), m_vertexEntryPoint(std::move(other.m_vertexEntryPoint)),
       m_fragmentEntryPoint(std::move(other.m_fragmentEntryPoint)), m_domain(other.m_domain),
       m_vertReflection(std::move(other.m_vertReflection)), m_fragReflection(std::move(other.m_fragReflection)),
       m_descriptorBindings(std::move(other.m_descriptorBindings)),
@@ -741,11 +740,10 @@ ShaderProgramPublication ShaderProgramCache::GetOrCreateProgram(const ShaderProg
     return publication;
 }
 
-std::shared_ptr<ShaderProgram>
-ShaderProgramCache::CreateDetachedProgram(const ShaderProgramVariantKey &variantKey,
-                                          const std::vector<char> &vertSpirv,
-                                          const std::vector<char> &fragSpirv,
-                                          const ShaderProgramMetadata &metadata) const
+std::shared_ptr<ShaderProgram> ShaderProgramCache::CreateDetachedProgram(const ShaderProgramVariantKey &variantKey,
+                                                                         const std::vector<char> &vertSpirv,
+                                                                         const std::vector<char> &fragSpirv,
+                                                                         const ShaderProgramMetadata &metadata) const
 {
     if (m_device == VK_NULL_HANDLE)
         return nullptr;
@@ -760,7 +758,8 @@ ShaderProgramPublication ShaderProgramCache::AdoptPreparedProgram(const ShaderPr
                                                                   std::shared_ptr<ShaderProgram> prepared)
 {
     const ShaderProgramVariantKey canonicalKey = CanonicalKey(variantKey);
-    const ProgramCacheKey cacheKey{canonicalKey, prepared ? prepared->GetMaterialLayoutOwner() : ShaderProgramPublication{}};
+    const ProgramCacheKey cacheKey{canonicalKey,
+                                   prepared ? prepared->GetMaterialLayoutOwner() : ShaderProgramPublication{}};
     auto it = m_programs.find(cacheKey);
     if (it != m_programs.end())
         return it->second;

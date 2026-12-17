@@ -1,31 +1,31 @@
 #pragma once
 
 #include "InstanceStreamStorage.h"
+#include "MaterialPipelineManager.h"
+#include "VkShaderCache.h"
+#include "VkTextureCache.h"
+#include "VulkanFrameSubmission.h"
+#include <core/threading/JobSystem.h>
+#include <core/types/InxApplication.h>
 #include <function/renderer/EngineGlobals.h>
 #include <function/renderer/GpuResidency.h>
 #include <function/renderer/InxRenderStruct.h>
-#include "MaterialPipelineManager.h"
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/RenderGraphDescription.h>
 #include <function/renderer/RenderInstanceHistory.h>
 #include <function/renderer/SceneDepthResolver.h>
 #include <function/renderer/SceneHiZPyramid.h>
 #include <function/renderer/SceneShadowMeshDemand.h>
-#include "VkShaderCache.h"
-#include "VkTextureCache.h"
-#include "VulkanFrameSubmission.h"
-#include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/host/RendererBackendHost.h>
+#include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
+#include <function/renderer/shader/ShaderViewBindings.h>
 #include <function/renderer/vk/GpuTimestampQueries.h>
 #include <function/renderer/vk/ViewGlobalsBinding.h>
 #include <function/renderer/vk/VkCore.h>
 #include <function/renderer/vk/VulkanBindlessTextureTable.h>
 #include <function/renderer/vk/VulkanComputeQueue.h>
 #include <function/renderer/vk/VulkanSubmissionExecutor.h>
-#include <core/threading/JobSystem.h>
-#include <core/types/InxApplication.h>
-#include <function/renderer/shader/ShaderViewBindings.h>
 #include <function/scene/LightingData.h>
 
 #include <array>
@@ -67,8 +67,6 @@ namespace lighting
 struct ForwardPlusGridPipeline;
 }
 
-
-
 class AssetLoadTicket;
 class TextureReadTask;
 struct FrameWorkSource;
@@ -92,12 +90,12 @@ struct RenderState;
  * the new modular Vulkan architecture internally.
  */
 class InxVkCoreModular final : public rhi::RendererBackendHost,
-                              private rhi::BackendShaderPrograms,
-                              private rhi::BackendResidency,
-                              private rhi::BackendEditorPreviews,
-                              private rhi::BackendWindowPresentation,
-                              private rhi::BackendMaterialAssets,
-                              private rhi::BackendSceneExecution
+                               private rhi::BackendShaderPrograms,
+                               private rhi::BackendResidency,
+                               private rhi::BackendEditorPreviews,
+                               private rhi::BackendWindowPresentation,
+                               private rhi::BackendMaterialAssets,
+                               private rhi::BackendSceneExecution
 {
   public:
     friend class InxGUI;
@@ -299,8 +297,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     PresentationTiming DrawFrame(WindowOutput output = WindowOutput::Display,
                                  std::array<double, 6> *phaseTimings = nullptr,
                                  rhi::PresentationSchedule schedule = rhi::PresentationSchedule::Inline);
-    rhi::PresentationTimingReceipt DrawFrame(rhi::PresentationWindowOutput output,
-                                             std::array<double, 6> *phaseTimings,
+    rhi::PresentationTimingReceipt DrawFrame(rhi::PresentationWindowOutput output, std::array<double, 6> *phaseTimings,
                                              rhi::PresentationSchedule schedule) override;
     PresentationTiming PollQueuedPresentation() override;
     void WaitForPresentation() override;
@@ -941,7 +938,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     void ReleaseGpuPreviews();
 
     [[nodiscard]] bool PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
-                                                   VkFormat depthFormat);
+                                                    VkFormat depthFormat);
     void WaitPreparedScenePipelines();
 
     /// @brief Resolve the shadow pipeline and the published Material set 0.
@@ -1374,17 +1371,17 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     /// @brief Shared texture resolution logic (used by TextureResolver lambda).
     /// Resolves an asset GUID to a GPU image using GUID-based cache keys.
-    TextureResolveResult ResolveTextureForMaterial(const std::string &textureRef, const std::string &bindingName,
-                                                   const MaterialTextureSampler *sampler = nullptr,
-                                                   bool waitForPreparation = false,
-                                                   const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease = {});
+    TextureResolveResult
+    ResolveTextureForMaterial(const std::string &textureRef, const std::string &bindingName,
+                              const MaterialTextureSampler *sampler = nullptr, bool waitForPreparation = false,
+                              const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease = {});
     TextureResolveResult ResolveTextureForVectorField(const std::string &textureGuid, bool linearFiltering, bool repeat,
                                                       bool waitForPreparation = false);
-    TextureResolveResult ResolveTextureAsset(const std::string &textureGuid, const std::string &bindingName,
-                                             TextureDimension expectedDimension, const char *filterOverride,
-                                             const char *wrapOverride, const MaterialTextureSampler *sampler,
-                                             bool &progressed, bool waitForPreparation = false,
-                                             const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease = {});
+    TextureResolveResult
+    ResolveTextureAsset(const std::string &textureGuid, const std::string &bindingName,
+                        TextureDimension expectedDimension, const char *filterOverride, const char *wrapOverride,
+                        const MaterialTextureSampler *sampler, bool &progressed, bool waitForPreparation = false,
+                        const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease = {});
 
     // ========================================================================
     // Per-object GPU buffers
@@ -1922,12 +1919,10 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         vk::NativeGraphicsPipelinePreparation preparation;
     };
     std::unordered_map<ShadowPipelineKey, ShadowPipelineEntry, ShadowPipelineKeyHash> m_shadowPipelineCache;
-    [[nodiscard]] ShaderProgramPublication ResolveMaterialShadowProgram(MaterialRenderData &forward,
-                                                                        bool alphaClipEnabled,
-                                                                        bool rigidGeometry = false);
-    [[nodiscard]] bool PrepareMaterialShadowPipeline(const ShaderProgramPublication &program,
-                                                     MaterialCullMode cullMode, VkFormat depthFormat,
-                                                     bool alphaClipEnabled);
+    [[nodiscard]] ShaderProgramPublication
+    ResolveMaterialShadowProgram(MaterialRenderData &forward, bool alphaClipEnabled, bool rigidGeometry = false);
+    [[nodiscard]] bool PrepareMaterialShadowPipeline(const ShaderProgramPublication &program, MaterialCullMode cullMode,
+                                                     VkFormat depthFormat, bool alphaClipEnabled);
     static void DiscardShadowPipelinePreparation(ShadowPipelineEntry &entry);
 
     uint64_t m_shaderHotReloadRetirementCount = 0;
@@ -2018,15 +2013,42 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     // ========================================================================
     // rhi::RendererBackendHost overrides
-    [[nodiscard]] rhi::BackendShaderPrograms &ShaderPrograms() noexcept override { return *this; }
-    [[nodiscard]] rhi::BackendResidency &Residency() noexcept override { return *this; }
-    [[nodiscard]] rhi::BackendEditorPreviews &EditorPreviews() noexcept override { return *this; }
-    [[nodiscard]] rhi::BackendWindowPresentation &WindowPresentation() noexcept override { return *this; }
-    [[nodiscard]] const rhi::BackendWindowPresentation &WindowPresentation() const noexcept override { return *this; }
-    [[nodiscard]] rhi::BackendMaterialAssets &MaterialAssets() noexcept override { return *this; }
-    [[nodiscard]] const rhi::BackendMaterialAssets &MaterialAssets() const noexcept override { return *this; }
-    [[nodiscard]] rhi::BackendSceneExecution &SceneExecution() noexcept override { return *this; }
-    [[nodiscard]] const rhi::BackendSceneExecution &SceneExecution() const noexcept override { return *this; }
+    [[nodiscard]] rhi::BackendShaderPrograms &ShaderPrograms() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] rhi::BackendResidency &Residency() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] rhi::BackendEditorPreviews &EditorPreviews() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] rhi::BackendWindowPresentation &WindowPresentation() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] const rhi::BackendWindowPresentation &WindowPresentation() const noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] rhi::BackendMaterialAssets &MaterialAssets() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] const rhi::BackendMaterialAssets &MaterialAssets() const noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] rhi::BackendSceneExecution &SceneExecution() noexcept override
+    {
+        return *this;
+    }
+    [[nodiscard]] const rhi::BackendSceneExecution &SceneExecution() const noexcept override
+    {
+        return *this;
+    }
     // ========================================================================
     [[nodiscard]] bool HasValidDevice() const noexcept override
     {
@@ -2066,8 +2088,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     {
         return m_backend.Queues().GetLastReservedCompletionEpoch();
     }
-    void WatchWorkCompletion(rhi::SubmissionTicket ticket,
-                             std::shared_ptr<rhi::WorkCompletionReceipt> receipt) override
+    void WatchWorkCompletion(rhi::SubmissionTicket ticket, std::shared_ptr<rhi::WorkCompletionReceipt> receipt) override
     {
         m_backend.Queues().WatchWorkCompletion(ticket, std::move(receipt));
     }
@@ -2081,22 +2102,25 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     }
     [[nodiscard]] rhi::SampleCount GetMaterialSampleCount() const noexcept override;
     [[nodiscard]] bool CommitMaterialPipelineGeneration(rhi::SampleCount newSampleCount) override;
-    [[nodiscard]] rhi::MaterialTextureResolution ResolveMaterialTexture(
-        const std::string &textureGuid, const std::string &bindingName,
-        const MaterialTextureSampler *sampler = nullptr, bool waitForPreparation = false) override;
+    [[nodiscard]] rhi::MaterialTextureResolution ResolveMaterialTexture(const std::string &textureGuid,
+                                                                        const std::string &bindingName,
+                                                                        const MaterialTextureSampler *sampler = nullptr,
+                                                                        bool waitForPreparation = false) override;
     [[nodiscard]] rhi::MaterialTextureResolution
     ResolveBuiltinUITexture(const std::string &builtinKey, const MaterialTextureSampler *sampler = nullptr) override;
     [[nodiscard]] rhi::MaterialTextureResolution ResolveVectorFieldTexture(const std::string &textureGuid,
-                                                                          bool linearFiltering, bool repeat,
-                                                                          bool waitForPreparation = false) override;
+                                                                           bool linearFiltering, bool repeat,
+                                                                           bool waitForPreparation = false) override;
     [[nodiscard]] rhi::BackendTransferResidencyStats GetTransferResidencyStats() const noexcept override;
-    [[nodiscard]] uint32_t AppendPersistentTextureInitializations(
-        rhi::FrameSubmissionHost &submission, InxGUI &gui, const std::vector<SceneRenderGraph *> &graphs) override;
-    [[nodiscard]] uint32_t AppendScreenPreserveCopy(
-        rhi::FrameSubmissionHost &submission, rhi::RenderViewId outputId,
-        const std::shared_ptr<const rhi::RenderTextureGeneration> &source,
-        const std::shared_ptr<const rhi::RenderTextureGeneration> &destination,
-        const std::vector<uint32_t> &dependencies, bool preserveColor, bool preserveDepth) override;
+    [[nodiscard]] uint32_t
+    AppendPersistentTextureInitializations(rhi::FrameSubmissionHost &submission, InxGUI &gui,
+                                           const std::vector<SceneRenderGraph *> &graphs) override;
+    [[nodiscard]] uint32_t
+    AppendScreenPreserveCopy(rhi::FrameSubmissionHost &submission, rhi::RenderViewId outputId,
+                             const std::shared_ptr<const rhi::RenderTextureGeneration> &source,
+                             const std::shared_ptr<const rhi::RenderTextureGeneration> &destination,
+                             const std::vector<uint32_t> &dependencies, bool preserveColor,
+                             bool preserveDepth) override;
     void InitializeSceneRenderTargetAttachments(const rhi::RenderTextureGeneration &attachments,
                                                 const rhi::RenderTextureGeneration &outlineAttachments) override;
     [[nodiscard]] uint64_t RegisterImGuiSceneTargetTexture(const rhi::TextureGpuView &color) override;
@@ -2130,4 +2154,3 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 };
 
 } // namespace infernux
-

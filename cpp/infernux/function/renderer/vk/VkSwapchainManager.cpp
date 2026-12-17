@@ -339,7 +339,7 @@ SwapchainResult VkSwapchainManager::AcquireNextImage(uint32_t frameSlot, uint32_
 }
 
 SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t imageIndex, bool paceDisplay,
-                                           rhi::PresentationCallTiming *timing)
+                                            rhi::PresentationCallTiming *timing)
 {
     if (imageIndex >= m_generation.renderFinishedSemaphores.size()) {
         INXLOG_ERROR("Present received invalid image index ", imageIndex, " for ",

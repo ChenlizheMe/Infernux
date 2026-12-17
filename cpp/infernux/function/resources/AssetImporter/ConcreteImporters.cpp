@@ -15,8 +15,8 @@
 #include <function/resources/InxTexture/TextureArtifact.h>
 #include <function/resources/InxTexture/TextureDecoder.h>
 #include <function/resources/RenderTexture/RenderTextureArtifact.h>
-#include <function/scene/SerializedResourceReferences.h>
 #include <function/scene/SceneAuthoringIdentity.h>
+#include <function/scene/SerializedResourceReferences.h>
 #include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/AtomicFile.h>
 #include <platform/filesystem/FileFingerprint.h>
@@ -338,7 +338,8 @@ ImportArtifact SceneImporter::Import(const ImportRequest &request) const
     // Keep GUIDs in the disk projection. Each additive load owns its runtime identities.
     artifact.runtimeCpuArtifacts.push_back({ImportArtifact::RuntimeArtifactKind::SceneDocument,
                                             ResourceType::DefaultText,
-                                            scene_document_artifact::Encode(document, sourceFingerprint), {}});
+                                            scene_document_artifact::Encode(document, sourceFingerprint),
+                                            {}});
     SceneAuthoringIdentity identities;
     document = document.value("identity_format", nlohmann::json{}) == "runtime-v1"
                    ? DecodeSceneRuntimeArtifactForRuntime(std::move(document), identities)
@@ -353,8 +354,8 @@ ImportArtifact SceneImporter::Import(const ImportRequest &request) const
     }
     artifact.metadata.AddMetadata("scene_physics_backend", physicsBackend);
     const auto references = CollectDirectSceneResourceReferences(document);
-    artifact.metadata.AddMetadata("scene_resource_references", SerializeSceneResourceReferenceIndex(
-        references, sourceFingerprint));
+    artifact.metadata.AddMetadata("scene_resource_references",
+                                  SerializeSceneResourceReferenceIndex(references, sourceFingerprint));
     std::unordered_set<std::string> dependencies;
     for (const auto &reference : references)
         if (!reference.guid.empty())
@@ -759,10 +760,9 @@ std::vector<std::string> ParticleGraphImporter::ScanDependencies(const ImportReq
                     interfaceLocation);
                 readReference(dataInterface["texture"], interfaceLocation + ".texture");
             } else if (kind == "external_tensor") {
-                requireExactKeys(
-                    dataInterface,
-                    {"kind", "stable_id", "name", "binding_slot", "hidden_dim", "mode", "space"},
-                    interfaceLocation);
+                requireExactKeys(dataInterface,
+                                 {"kind", "stable_id", "name", "binding_slot", "hidden_dim", "mode", "space"},
+                                 interfaceLocation);
             } else {
                 throw std::runtime_error(interfaceLocation + " has unsupported kind '" + kind + "'");
             }

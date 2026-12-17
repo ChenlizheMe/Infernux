@@ -10,8 +10,8 @@
 #include "RenderGraphSchedule.h"
 #include "RenderViewSchedule.h"
 #include "rhi/ComputePassContext.h"
-#include "rhi/RenderViewContext.h"
 #include "rhi/RenderSubmissionPlan.h"
+#include "rhi/RenderViewContext.h"
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiDevice.h"
 #include "rhi/RhiRasterPass.h"
@@ -80,7 +80,7 @@ namespace particle
 struct ParticleViewGraphEmitter;
 using ParticleViewGraphEmitters = std::vector<ParticleViewGraphEmitter>;
 struct ParticleViewFrame;
-}
+} // namespace particle
 
 /// Backend-neutral RHI RenderGraph compiler and executor. Shares identical
 /// schedule compilation, transient aliasing, temporal history, raytracing read
@@ -100,27 +100,39 @@ class RhiRenderGraph final
     };
 
     using ImportTexture = std::function<Texture(const GraphTextureDesc &)>;
-    using RecordRaster =
-        std::function<void(const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
-                           const rhi::RasterPassDescription &, const MaterialPassPipelineDescriptor &,
-                           const rhi::TextureResource *, const rhi::TextureResource *)>;
+    using RecordRaster = std::function<void(const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
+                                            const rhi::RasterPassDescription &, const MaterialPassPipelineDescriptor &,
+                                            const rhi::TextureResource *, const rhi::TextureResource *)>;
 
     /// Engine renderers can lower a view into the same program used by
     /// authored render graphs. The caller supplies backend bindings and draw commands.
     RhiRenderGraph();
-    [[nodiscard]] static GraphRasterPassPlan PrepareRasterPass(
-        const RenderGraphDescription &graph, const GraphPassDesc &pass, uint32_t width, uint32_t height,
-        const GraphTextureDesc *viewShadow, std::string sunShadowMask);
-    [[nodiscard]] RhiRenderGraphProgram &PreparedProgram() noexcept { return *m_program; }
+    [[nodiscard]] static GraphRasterPassPlan PrepareRasterPass(const RenderGraphDescription &graph,
+                                                               const GraphPassDesc &pass, uint32_t width,
+                                                               uint32_t height, const GraphTextureDesc *viewShadow,
+                                                               std::string sunShadowMask);
+    [[nodiscard]] RhiRenderGraphProgram &PreparedProgram() noexcept
+    {
+        return *m_program;
+    }
     [[nodiscard]] bool CompilePrepared(rhi::DeviceId device, GraphResourceHandle output,
                                        const GraphPreparedBindings &bindings, std::string &error);
-    [[nodiscard]] GraphTemporalHistories &TemporalHistories() noexcept { return *m_histories; }
-    [[nodiscard]] const GraphTemporalHistories &TemporalHistories() const noexcept { return *m_histories; }
+    [[nodiscard]] GraphTemporalHistories &TemporalHistories() noexcept
+    {
+        return *m_histories;
+    }
+    [[nodiscard]] const GraphTemporalHistories &TemporalHistories() const noexcept
+    {
+        return *m_histories;
+    }
     void ConfigureScreenDirectionalShadow(const RenderGraphDescription &graph);
     /// Returns the shader's one-based directional light override, or zero for the first light.
     [[nodiscard]] uint32_t UpdateScreenDirectionalShadow(const std::vector<CanonicalLightData> &directional);
     void PrepareResourceHandoffs(const RenderGraphDescription &graph);
-    [[nodiscard]] const GraphResourceHandoffs &ResourceHandoffs() const noexcept { return m_handoffs; }
+    [[nodiscard]] const GraphResourceHandoffs &ResourceHandoffs() const noexcept
+    {
+        return m_handoffs;
+    }
     [[nodiscard]] const rhi::SubmissionPlan &SubmissionPlan() const noexcept;
     [[nodiscard]] const std::vector<uint32_t> &CompiledPassOrder() const noexcept;
     [[nodiscard]] std::vector<std::string> CompiledPassNames() const;
@@ -131,7 +143,7 @@ class RhiRenderGraph final
     [[nodiscard]] GraphPreviousFrameWaits PreviousFrameWaits(uint32_t batch) const noexcept;
     [[nodiscard]] bool HasExternalReleases(rhi::QueueRole queue) const noexcept;
     bool RecordExternalReleases(const rhi::CommandEncoder &encoder, rhi::QueueRole queue,
-                                 const ResolveGraphQueueBinding &resolve);
+                                const ResolveGraphQueueBinding &resolve);
     /// Visit scheduled passes in order. Prepared bindings supply their concrete
     /// resources so the graph records transitions before invoking each pass.
     bool RecordCompiledBatch(uint32_t batch, const rhi::CommandEncoder &encoder, const GraphPassRecorder &record,
@@ -147,8 +159,7 @@ class RhiRenderGraph final
     /// supplies attachments and observation hooks. The graph opens the pass,
     /// chooses the work to record, and advances through the compiled batch.
     template <typename Recording>
-    bool RecordPreparedBatch(uint32_t batch, Recording &recording,
-                             rhi::QueueRole borrowed = rhi::QueueRole::Count,
+    bool RecordPreparedBatch(uint32_t batch, Recording &recording, rhi::QueueRole borrowed = rhi::QueueRole::Count,
                              const GraphBatchPhaseObserver &observePhase = {}) const
     {
         const auto &encoder = recording.Encoder();
@@ -163,8 +174,7 @@ class RhiRenderGraph final
 
     /// Replay the compiled batches in a single borrowed encoder when the host
     /// presents one queue to the graph, as in WebGPU.
-    template <typename Recording>
-    void RecordPreparedOnQueue(Recording &recording, rhi::QueueRole queue) const
+    template <typename Recording> void RecordPreparedOnQueue(Recording &recording, rhi::QueueRole queue) const
     {
         if (queue == rhi::QueueRole::Count)
             throw std::invalid_argument("Serial graph recording needs the encoder queue");
@@ -175,8 +185,7 @@ class RhiRenderGraph final
     class ComputePassBuilder
     {
       public:
-        [[nodiscard]] GraphResourceHandle ImportBuffer(std::string_view name, rhi::BufferHandle buffer,
-                                                       uint64_t bytes);
+        [[nodiscard]] GraphResourceHandle ImportBuffer(std::string_view name, rhi::BufferHandle buffer, uint64_t bytes);
         void ReadStorageBuffer(GraphResourceHandle buffer);
         void ReadUniformBuffer(GraphResourceHandle buffer);
         void ReadIndirectBuffer(GraphResourceHandle buffer);
@@ -185,7 +194,9 @@ class RhiRenderGraph final
 
       private:
         friend class RhiRenderGraph;
-        ComputePassBuilder(RhiRenderGraph &graph, uint32_t pass) : m_graph(graph), m_pass(pass) {}
+        ComputePassBuilder(RhiRenderGraph &graph, uint32_t pass) : m_graph(graph), m_pass(pass)
+        {
+        }
         void Read(GraphResourceHandle buffer, rhi::Access access, rhi::PipelineStage stages);
         [[nodiscard]] GraphResourceHandle Write(GraphResourceHandle buffer, rhi::PipelineStage stages);
 
@@ -279,8 +290,7 @@ class RhiRenderGraph final
 
     [[nodiscard]] const char *PassName(uint32_t pass) const noexcept;
     void RecordPassWork(uint32_t head, const rhi::CommandEncoder &encoder, const char *name, void *adapter,
-                        rhi::TransferCommandEncoder transfer,
-                        const rhi::ComputePassContext::DispatchObserver &observe,
+                        rhi::TransferCommandEncoder transfer, const rhi::ComputePassContext::DispatchObserver &observe,
                         const rhi::GraphicsCommandEncoder &graphics) const;
 
     struct ComputeGraph;

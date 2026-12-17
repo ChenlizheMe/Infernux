@@ -8,9 +8,10 @@
 namespace infernux::physics::inxphygpu
 {
 
-PreparedConstraintAdjoint
-PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &tape, uint32_t world, uint32_t substep,
-                         const std::shared_ptr<rhi::ComputeBuffer> &seed, uint32_t iterations, float tolerance)
+PreparedConstraintAdjoint PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &tape,
+                                                   uint32_t world, uint32_t substep,
+                                                   const std::shared_ptr<rhi::ComputeBuffer> &seed, uint32_t iterations,
+                                                   float tolerance)
 {
     using namespace detail;
     using Usage = rhi::BufferUsageFlags;
@@ -27,7 +28,9 @@ PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &
         throw std::invalid_argument("Constraint adjoint seed requires one f32 value per DOF on the recording device");
 
     const auto &record = tape.substeps[substep];
-    const auto get = [&record](ConstraintTapeBuffer field) -> const Buffer & { return record[static_cast<size_t>(field)]; };
+    const auto get = [&record](ConstraintTapeBuffer field) -> const Buffer & {
+        return record[static_cast<size_t>(field)];
+    };
     const auto &settings = get(ConstraintTapeBuffer::Settings);
     if (!host.SharesServicesWith(settings->GetHost()))
         throw std::invalid_argument("Constraint adjoint tape belongs to a different compute device");
@@ -40,7 +43,8 @@ PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &
         return builder.Kernel("constraint_kkt", entry, bindings);
     };
     const auto makeBuffer = [&host](uint64_t words, Scalar scalar = Scalar::Float32, Usage use = Usage::None) {
-        return std::make_shared<rhi::ComputeBuffer>(host, rhi::ComputeBufferDesc{words, scalar, 1, Usage::Storage | use});
+        return std::make_shared<rhi::ComputeBuffer>(host,
+                                                    rhi::ComputeBufferDesc{words, scalar, 1, Usage::Storage | use});
     };
     const auto bind = [](std::shared_ptr<rhi::ComputeKernel> shader, uint32_t groups,
                          std::initializer_list<Binding> bindings) {
@@ -91,15 +95,21 @@ PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &
         bind(kernel("project_rows", {0, 1, 2, 3, 9, 14, 15}), rowGroups,
              {{parameters, R}, {counts, R}, {rows, R}, {columns, R}, {laws, R}, {physical, R}, {rowWork, W}}),
         bind(kernel("apply_momentum", {0, 5, 6, 7, 8, 14, 15, 16}), groups(tape.dofs),
-             {{parameters, R}, {topology, R}, {mass, R}, {get(ConstraintTapeBuffer::TransposeOffsets), R},
-              {get(ConstraintTapeBuffer::TransposeEntries), R}, {physical, R}, {rowWork, R}, {product, W}}),
+             {{parameters, R},
+              {topology, R},
+              {mass, R},
+              {get(ConstraintTapeBuffer::TransposeOffsets), R},
+              {get(ConstraintTapeBuffer::TransposeEntries), R},
+              {physical, R},
+              {rowWork, R},
+              {product, W}}),
         bind(kernel("apply_constitutive_law", {0, 1, 9, 14, 15, 16}), rowGroups,
              {{parameters, R}, {counts, R}, {laws, R}, {physical, R}, {rowWork, R}, {product, RW}}),
     };
     auto iteration = matvec;
-    iteration.push_back(bind(kernel("advance_minres", {0, 1, 10, 12, 13, 14, 16}), 1,
-                             {{parameters, R}, {counts, R}, {scaling, R}, {vectors, RW},
-                              {control, RW}, {physical, W}, {product, R}}));
+    iteration.push_back(
+        bind(kernel("advance_minres", {0, 1, 10, 12, 13, 14, 16}), 1,
+             {{parameters, R}, {counts, R}, {scaling, R}, {vectors, RW}, {control, RW}, {physical, W}, {product, R}}));
     auto block = rhi::PrepareComputeDispatchBlock(host, std::move(iteration));
     std::vector dispatches{
         bind(kernel("freeze_row_law", {0, 1, 2, 4, 9}), rowGroups,
@@ -110,16 +120,17 @@ PrepareConstraintAdjoint(rhi::ComputeHost &host, const InxPhyGpuConstraintTape &
              {{parameters, R}, {counts, R}, {scaling, R}, {seed, R}, {vectors, W}, {control, W}, {physical, W}}),
     };
     const auto afterInitialization = static_cast<uint32_t>(dispatches.size());
-    dispatches.push_back(bind(kernel("unpack_solution", {0, 1, 10, 12, 14, 17}), groups(extent),
-                              {{parameters, R}, {counts, R}, {scaling, R}, {vectors, R}, {physical, W}, {forceGradient, W}}));
+    dispatches.push_back(
+        bind(kernel("unpack_solution", {0, 1, 10, 12, 14, 17}), groups(extent),
+             {{parameters, R}, {counts, R}, {scaling, R}, {vectors, R}, {physical, W}, {forceGradient, W}}));
     dispatches.insert(dispatches.end(), matvec.begin(), matvec.end());
     dispatches.push_back(bind(kernel("write_reference_gradient", {0, 1, 15, 18}), rowGroups,
                               {{parameters, R}, {counts, R}, {rowWork, R}, {referenceGradient, W}}));
     dispatches.push_back(bind(kernel("verify_residual", {0, 1, 11, 13, 16, 19}), 1,
                               {{parameters, R}, {counts, R}, {seed, R}, {control, R}, {product, R}, {diagnostics, W}}));
-    auto batch = rhi::PrepareComputeBatch(host, {{parameters, 0, {bytes, bytes + sizeof(options)}}},
-                                          std::move(dispatches), {}, {}, {{std::move(block), iterations, afterInitialization}},
-                                          rhi::ComputeBatchSignature::Omit);
+    auto batch = rhi::PrepareComputeBatch(
+        host, {{parameters, 0, {bytes, bytes + sizeof(options)}}}, std::move(dispatches), {}, {},
+        {{std::move(block), iterations, afterInitialization}}, rhi::ComputeBatchSignature::Omit);
     return {std::move(batch), std::move(forceGradient), std::move(referenceGradient), std::move(diagnostics)};
 }
 

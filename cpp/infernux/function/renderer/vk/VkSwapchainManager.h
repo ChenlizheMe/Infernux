@@ -159,7 +159,8 @@ class VkSwapchainManager
      * @return SwapchainResult indicating success or need for recreation
      */
     INFERNUX_VULKAN_BACKEND_API SwapchainResult Present(VulkanQueueManager &queues, uint32_t imageIndex,
-                                                        bool paceDisplay, rhi::PresentationCallTiming *timing = nullptr);
+                                                        bool paceDisplay,
+                                                        rhi::PresentationCallTiming *timing = nullptr);
 
     /// Wait for the last paced FIFO image to leave the display queue.
     INFERNUX_VULKAN_BACKEND_API SwapchainResult WaitForDisplaySlot(uint64_t timeoutNanoseconds);

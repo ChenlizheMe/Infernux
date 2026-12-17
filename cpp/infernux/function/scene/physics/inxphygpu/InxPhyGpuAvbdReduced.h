@@ -25,7 +25,7 @@ struct AvbdReducedTopology
 // Independent of the RHI so the actual model/layout contract can be tested on CPU.
 // This consumes the original model.massAdjacency, never a compact mass-factor sentinel.
 inline AvbdReducedTopology BuildAvbdReducedTopology(const InxPhyGpuModel &model, uint32_t worlds,
-                                                   uint32_t columnCapacity)
+                                                    uint32_t columnCapacity)
 {
     const uint32_t nv = model.dimensions.state[1];
     if (worlds == 0 || nv == 0 || model.dofs.size() != nv || model.joints.empty())
@@ -53,8 +53,9 @@ inline AvbdReducedTopology BuildAvbdReducedTopology(const InxPhyGpuModel &model,
         const uint32_t kind = joint.indices[0];
         if (kind > static_cast<uint32_t>(ModelJointType::Hinge))
             throw std::invalid_argument("AVBD reduced layout has an unsupported joint coordinate chart");
-        const uint32_t width = kind == static_cast<uint32_t>(ModelJointType::Free) ? 6u :
-                               kind == static_cast<uint32_t>(ModelJointType::Ball) ? 3u : 1u;
+        const uint32_t width = kind == static_cast<uint32_t>(ModelJointType::Free)   ? 6u
+                               : kind == static_cast<uint32_t>(ModelJointType::Ball) ? 3u
+                                                                                     : 1u;
         if (joint.indices[2] != covered || width > nv - covered)
             throw std::invalid_argument("AVBD reduced joint spans do not partition generalized coordinates");
         covered += width;
@@ -73,8 +74,9 @@ inline AvbdReducedTopology BuildAvbdReducedTopology(const InxPhyGpuModel &model,
     result.csrWorldStride = checked(5ull * result.jointCount + columnCapacity);
     result.words = checked(uint64_t{result.csrOffset} + uint64_t{worlds} * result.csrWorldStride);
     result.prefix.resize(result.csrOffset);
-    const std::array<uint32_t, 8> header{result.jointCount, massOffset, jointOffset, result.statusOffset,
-                                         result.csrWorldStride, result.csrOffset, nv, model.dimensions.layout[3]};
+    const std::array<uint32_t, 8> header{
+        result.jointCount,     massOffset,       jointOffset, result.statusOffset,
+        result.csrWorldStride, result.csrOffset, nv,          model.dimensions.layout[3]};
     std::copy(header.begin(), header.end(), result.prefix.begin());
     for (uint32_t joint = 0; joint < result.jointCount; ++joint) {
         std::copy(model.joints[joint].indices.begin(), model.joints[joint].indices.end(),
@@ -123,9 +125,12 @@ inline std::vector<uint32_t> BuildAvbdReducedFactorTopology(const InxPhyGpuModel
     const uint64_t ownersOffset = sparseOffset + factor.sparseTopology.size();
     if (ownersOffset + nv > UINT32_MAX)
         throw std::length_error("AVBD reduced factor topology exceeds the shader address range");
-    std::vector<uint32_t> factorTopology{
-        factor.layout[0], factor.layout[1], nv,
-        static_cast<uint32_t>(dofOffset), static_cast<uint32_t>(sparseOffset), static_cast<uint32_t>(ownersOffset)};
+    std::vector<uint32_t> factorTopology{factor.layout[0],
+                                         factor.layout[1],
+                                         nv,
+                                         static_cast<uint32_t>(dofOffset),
+                                         static_cast<uint32_t>(sparseOffset),
+                                         static_cast<uint32_t>(ownersOffset)};
     for (const auto &blocks : {&factor.smallBlocks, &factor.tiledBlocks})
         for (const auto &block : *blocks)
             factorTopology.insert(factorTopology.end(), block.begin(), block.end());
@@ -168,7 +173,7 @@ struct AvbdReducedInputs
     uint32_t velocity = NoModelIndex;
     uint32_t smoothAcceleration = NoModelIndex;
     uint32_t acceleration = NoModelIndex;
-    uint32_t stepStatus = NoModelIndex; // Existing per-world rejection flags; initialized by the owner.
+    uint32_t stepStatus = NoModelIndex;     // Existing per-world rejection flags; initialized by the owner.
     uint32_t worldSelection = NoModelIndex; // NoModelIndex explicitly means all configured worlds.
     uint32_t columnCapacity = 0;
     uint32_t rowCapacity = 0;
@@ -192,7 +197,7 @@ struct AvbdReducedWork
 // (PrimalSweep, common dual update). Finish runs before the existing integration.
 // acceptedRows is the common dual's worldRows input, including rejection markers.
 AvbdReducedWork PrepareAvbdReducedWork(StepBuilder &builder, const InxPhyGpuModel &model,
-                                      const AvbdReducedInputs &input);
+                                       const AvbdReducedInputs &input);
 void AppendAvbdReducedBegin(StepBuilder &builder, const AvbdReducedWork &work);
 void AppendAvbdReducedPreparePenalties(StepBuilder &builder, const AvbdReducedWork &work);
 void AppendAvbdReducedPrimalSweep(StepBuilder &builder, const AvbdReducedWork &work);

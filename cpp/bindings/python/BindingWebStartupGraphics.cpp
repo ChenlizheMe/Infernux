@@ -23,12 +23,35 @@ namespace
 {
 using Json = nlohmann::json;
 
-constexpr std::array<const char *, rhi::kPixelFormatCount> Formats{
-    nullptr, "r8unorm", "rg8unorm", "rgba8unorm", "rgba8unorm-srgb", "bgra8unorm", "bgra8unorm-srgb",
-    "r16float", "rg16float", "rgba16float", nullptr, "r32float", "rg32uint", "rgba32float",
-    "rgb10a2unorm", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    "depth32float", "depth24plus-stencil8", "rgba32uint", nullptr
-};
+constexpr std::array<const char *, rhi::kPixelFormatCount> Formats{nullptr,
+                                                                   "r8unorm",
+                                                                   "rg8unorm",
+                                                                   "rgba8unorm",
+                                                                   "rgba8unorm-srgb",
+                                                                   "bgra8unorm",
+                                                                   "bgra8unorm-srgb",
+                                                                   "r16float",
+                                                                   "rg16float",
+                                                                   "rgba16float",
+                                                                   nullptr,
+                                                                   "r32float",
+                                                                   "rg32uint",
+                                                                   "rgba32float",
+                                                                   "rgb10a2unorm",
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   nullptr,
+                                                                   "depth32float",
+                                                                   "depth24plus-stencil8",
+                                                                   "rgba32uint",
+                                                                   nullptr};
 
 Json Binding(const rhi::BindingLayoutEntry &source)
 {
@@ -42,7 +65,8 @@ Json Binding(const rhi::BindingLayoutEntry &source)
     case rhi::BindingType::StorageBuffer: {
         const bool uniform = source.type == rhi::BindingType::UniformBuffer;
         const char *type = uniform ? "uniform" : (source.readOnlyStorage ? "read-only-storage" : "storage");
-        result["buffer"] = {{"type", type}, {"hasDynamicOffset", false}, {"minBindingSize", source.minBufferBindingSize}};
+        result["buffer"] = {
+            {"type", type}, {"hasDynamicOffset", false}, {"minBindingSize", source.minBufferBindingSize}};
         break;
     }
     case rhi::BindingType::SampledTexture:
@@ -102,11 +126,12 @@ struct StartupGraphicsArchive
                 bindings.push_back(Binding(layout.entries[index]));
             groups.push_back(Append("createBindGroupLayout", {{"entries", std::move(bindings)}}));
         }
-        Json desc = {{"layout", Append("createPipelineLayout", {{"bindGroupLayouts", std::move(groups)}})},
-                     {"primitive", {{"cullMode", "none"}, {"frontFace", "cw"}, {"topology", "triangle-list"},
-                                     {"unclippedDepth", false}}},
-                     {"multisample", {{"count", uint32_t(state.samples)}, {"mask", UINT32_MAX},
-                                       {"alphaToCoverageEnabled", false}}}};
+        Json desc = {
+            {"layout", Append("createPipelineLayout", {{"bindGroupLayouts", std::move(groups)}})},
+            {"primitive",
+             {{"cullMode", "none"}, {"frontFace", "cw"}, {"topology", "triangle-list"}, {"unclippedDepth", false}}},
+            {"multisample",
+             {{"count", uint32_t(state.samples)}, {"mask", UINT32_MAX}, {"alphaToCoverageEnabled", false}}}};
         for (const auto &stage : stages) {
             const auto &entry = stage.program.entries[stage.entry];
             std::string code(reinterpret_cast<const char *>(entry.code.data()), entry.code.size());
@@ -135,9 +160,18 @@ class CookedFullscreenPrograms : public FullscreenRendererHost
         m_database.InstallRuntimeAssetCatalog(catalog, true);
     }
 
-    rhi::Device &GetRhiDevice() noexcept override { return *m_device; }
-    uint32_t GetFrameCount() const noexcept override { return 1; }
-    uint32_t GetCurrentFrame() const noexcept override { return 0; }
+    rhi::Device &GetRhiDevice() noexcept override
+    {
+        return *m_device;
+    }
+    uint32_t GetFrameCount() const noexcept override
+    {
+        return 1;
+    }
+    uint32_t GetCurrentFrame() const noexcept override
+    {
+        return 0;
+    }
 
     std::shared_ptr<const FullscreenProgram> AcquireProgram(const std::string &name) override
     {
@@ -154,9 +188,8 @@ class CookedFullscreenPrograms : public FullscreenRendererHost
         if (!record)
             return {};
         const auto &targets = record->compilation->targets;
-        const auto target = std::find_if(targets.begin(), targets.end(), [this](const auto &code) {
-            return code.target == m_target;
-        });
+        const auto target =
+            std::find_if(targets.begin(), targets.end(), [this](const auto &code) { return code.target == m_target; });
         if (target == targets.end())
             return {};
         auto program = std::make_shared<FullscreenProgram>();
@@ -179,9 +212,7 @@ std::string CookGraphics(const RenderGraphDescription &source, const std::string
                          const std::string &resourceRoot, const std::string &catalog)
 {
     CookedFullscreenPrograms programs(contentRoot, resourceRoot, catalog, ShaderCodeTarget::Wgsl);
-    const auto acquire = [&](const std::string &name) {
-        return programs.AcquireProgram(name);
-    };
+    const auto acquire = [&](const std::string &name) { return programs.AcquireProgram(name); };
     rhi::RenderViewContext view;
     view.colorFormat = rhi::PixelFormat::RGBA16SFloat;
     view.depthFormat = rhi::PixelFormat::D32SFloat;
@@ -218,8 +249,9 @@ std::string CookVulkanGraphics(const std::vector<RenderGraphDescription> &graphs
             const auto *command = pass.PrimaryCommand();
             if (pass.type != GraphPassType::Raster || !command || command->type != GraphCommandType::FullscreenQuad)
                 continue;
-            const bool readsWorldRays = std::any_of(command->inputBindings.begin(), command->inputBindings.end(),
-                                                    [](const auto &input) { return input.first == "ray_lit_materials"; });
+            const bool readsWorldRays =
+                std::any_of(command->inputBindings.begin(), command->inputBindings.end(),
+                            [](const auto &input) { return input.first == "ray_lit_materials"; });
             if (!readsWorldRays || pass.writeColors.empty())
                 continue;
             const auto attachments = ResolveMaterialPass(graph, pass, view);
@@ -230,10 +262,15 @@ std::string CookVulkanGraphics(const std::vector<RenderGraphDescription> &graphs
                 for (const auto &entry : program->code->entries)
                     cost += entry.code.size();
             }
-            Json entry = {{"shader", key.shaderName}, {"samples", key.samples}, {"colors", attachments.colorFormats},
-                          {"depth", key.depthFormat}, {"depth_test", key.depth.testEnabled},
-                          {"depth_write", key.depth.writeEnabled}, {"compare", key.depth.compare},
-                          {"blend", key.alphaBlend}, {"write_mask", key.colorWriteMask},
+            Json entry = {{"shader", key.shaderName},
+                          {"samples", key.samples},
+                          {"colors", attachments.colorFormats},
+                          {"depth", key.depthFormat},
+                          {"depth_test", key.depth.testEnabled},
+                          {"depth_write", key.depth.writeEnabled},
+                          {"compare", key.depth.compare},
+                          {"blend", key.alphaBlend},
+                          {"write_mask", key.colorWriteMask},
                           {"cost", cost}};
             if (signatures.insert(entry.dump()).second)
                 pipelines.push_back(std::move(entry));
@@ -246,9 +283,16 @@ std::string CompileVulkanGraphicsCache(const std::string &document, const std::s
                                        const std::string &resourceRoot, const std::string &catalog,
                                        const std::string &directory, uint32_t workers)
 {
-    struct WorkerJobs {
-        explicit WorkerJobs(uint32_t count) { JobSystem::Initialize(count); }
-        ~WorkerJobs() { JobSystem::Shutdown(); }
+    struct WorkerJobs
+    {
+        explicit WorkerJobs(uint32_t count)
+        {
+            JobSystem::Initialize(count);
+        }
+        ~WorkerJobs()
+        {
+            JobSystem::Shutdown();
+        }
     } jobs(workers);
     vk::VkDeviceContext context;
     vk::DeviceConfig config;

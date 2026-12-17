@@ -423,16 +423,14 @@ bool AssetDatabase::SubmitCatalogWork(CatalogWork &work, bool managed, bool drai
             if (importFrontier && smallest->first) {
                 // Give the largest available cook a head start without evicting resident assets for it.
                 const auto available = limit - std::min(limit, m_frameWork->CpuStorageBytes());
-                const auto fit = std::lower_bound(work.waiting.begin(), work.waiting.end(), available,
-                                                  [](const auto &claim, uint64_t bytes) {
-                                                      return claim.first > bytes;
-                                                  });
+                const auto fit =
+                    std::lower_bound(work.waiting.begin(), work.waiting.end(), available,
+                                     [](const auto &claim, uint64_t bytes) { return claim.first > bytes; });
                 if (fit != work.waiting.end()) {
                     // Equal claims are sorted by descending index; admit the earliest item.
-                    selected = std::prev(std::upper_bound(fit, work.waiting.end(), fit->first,
-                                                         [](uint64_t bytes, const auto &claim) {
-                                                             return bytes > claim.first;
-                                                         }));
+                    selected = std::prev(
+                        std::upper_bound(fit, work.waiting.end(), fit->first,
+                                         [](uint64_t bytes, const auto &claim) { return bytes > claim.first; }));
                 }
             }
             const auto bytes = selected->first;
@@ -537,8 +535,8 @@ FrameWorkSource AssetDatabase::GetCatalogWorkSource(FrameWorkOwner &owner)
             m_pendingRefreshCommit->phase == PendingRefreshCommit::Phase::MetadataOutputStage)
             advanceRefresh = AreMetadataOutputsComplete(*m_pendingRefreshCommit);
         const bool advanceApply = (!early || m_applyWork.Complete()) && CanAdvanceModelReimport();
-        const bool advanceWatcher = (!early || m_watcherWork.Complete() || IsWatcherMetadataWaiting()) &&
-                                    CanAdvanceWatcherImport();
+        const bool advanceWatcher =
+            (!early || m_watcherWork.Complete() || IsWatcherMetadataWaiting()) && CanAdvanceWatcherImport();
         const bool advanceRuntimeCatalog = !early && CanSubmitCatalogWork(m_runtimeCatalogWork);
         facts.pending = refresh || !m_refreshWork.Complete() || IsModelReimportPending() || IsWatcherImportPending() ||
                         !m_runtimeCatalogWork.Complete();
@@ -648,8 +646,8 @@ bool AssetDatabase::AdvanceRefresh(bool managed, bool drain)
 {
     ObserveCatalogWork(m_refreshWork);
     if (!m_refreshWork.Complete()) {
-        const bool importing = m_pendingRefreshCommit &&
-                               m_pendingRefreshCommit->phase == PendingRefreshCommit::Phase::Import;
+        const bool importing =
+            m_pendingRefreshCommit && m_pendingRefreshCommit->phase == PendingRefreshCommit::Phase::Import;
         try {
             if (!managed && m_pendingRefreshCommit) {
                 if (importing)
@@ -1250,10 +1248,9 @@ bool AssetDatabase::CommitScanArtifact(AssetScanArtifact artifact, uint64_t expe
         const auto pathMapping = m_pathToGuid.find(file.normalizedPath);
         const auto fileState = m_fileStates.find(file.normalizedPath);
         if (!file.reusableIndexEntry || indexed->resourceType != GetResourceTypeForPath(file.path) ||
-            pathMapping == m_pathToGuid.end() ||
-            pathMapping->second != indexed->guid || fileState == m_fileStates.end() ||
-            fileState->second.source != file.source || fileState->second.meta != file.meta ||
-            fileState->second.readOnly != file.readOnly) {
+            pathMapping == m_pathToGuid.end() || pathMapping->second != indexed->guid ||
+            fileState == m_fileStates.end() || fileState->second.source != file.source ||
+            fileState->second.meta != file.meta || fileState->second.readOnly != file.readOnly) {
             unchanged = false;
             break;
         }
@@ -1277,8 +1274,8 @@ bool AssetDatabase::CommitScanArtifact(AssetScanArtifact artifact, uint64_t expe
         return true;
     }
 
-    const bool coldModelStaging = artifact.index.Size() == 0 && m_guidToPath.empty() && m_frameWork &&
-                                  !JobSystem::Get().IsInline();
+    const bool coldModelStaging =
+        artifact.index.Size() == 0 && m_guidToPath.empty() && m_frameWork && !JobSystem::Get().IsInline();
     WorkingSet previousWorkingSet = TakeWorkingSet();
     auto restorePreviousWorkingSet = MakeScopeExit([this, &previousWorkingSet] {
         (void)TakeWorkingSet();
@@ -1811,9 +1808,9 @@ void AssetDatabase::StageColdModelTextures(PendingRefreshCommit &state)
                     })) {
                     try {
                         // Dependent cooks retain the producer's skeleton pointer. Move only product bytes.
-                        item.coldModelWrites = TakeRuntimeArtifactWrites(item.artifact->runtimeCpuArtifacts,
-                                                                       item.request.guid, item.request.resourceType,
-                                                                       state.projectRoot);
+                        item.coldModelWrites =
+                            TakeRuntimeArtifactWrites(item.artifact->runtimeCpuArtifacts, item.request.guid,
+                                                      item.request.resourceType, state.projectRoot);
                     } catch (...) {
                         item.coldModelPreparationFailure = std::current_exception();
                     }
@@ -1872,8 +1869,9 @@ bool AssetDatabase::FinishImportWave(PendingRefreshCommit &state, bool managed, 
         }
         item.complete = true;
         if (item.profile)
-            item.profile->completionObservedMilliseconds = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - state.importStarted).count();
+            item.profile->completionObservedMilliseconds =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - state.importStarted)
+                    .count();
     }
     state.importWave.clear();
     return true;
@@ -1915,134 +1913,134 @@ bool AssetDatabase::BeginNextImportWave(const std::shared_ptr<PendingRefreshComm
     // A wave is a dependency frontier, not a memory-sized batch. Claims are
     // admitted by CatalogWork immediately before real submission, and released
     // by the existing cook/output-write owners while the frontier is in flight.
-    QueueCatalogWork(m_refreshWork, CatalogIoStage::Cook, static_cast<uint32_t>(state->importWave.size()),
-                     [state, wave](uint32_t waveIndex, auto storage) {
-                         const auto index = state->importWave[waveIndex];
-                         auto &item = state->workerImports[index];
-                         const auto bytes = state->workerMetadata[item.assetIndex].textureWorkingBytes;
-                         if (bytes && !storage && item.error.empty())
-                             throw std::runtime_error("texture import is waiting for " + std::to_string(bytes) +
-                                                      " CPU bytes; retry when capacity is available");
-                         if (state->profileImports) {
-                             item.profile = std::make_unique<ImportProfile>();
-                             item.profile->path = item.request.sourcePath;
-                             item.profile->resourceType = item.request.resourceType;
-                             item.profile->sourceBytes = item.expectedSource.size;
-                             item.profile->storageBytes = bytes;
-                             item.profile->wave = wave;
-                             item.profile->admittedMilliseconds = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - state->importStarted).count();
-                         }
-                         return [state, index, storage = std::move(storage)]() mutable {
-                             const auto publishCompletion = MakeScopeExit([&] {
-                                 {
-                                     std::lock_guard lock(state->importCompletionMutex);
-                                     state->importWorkerFinished[index] = 1;
-                                     ++state->importCompletedCount;
-                                 }
-                                 state->importCompletionChanged.notify_one();
-                             });
-                             auto &item = state->workerImports[index];
-                             auto *profile = item.profile.get();
-                             using Clock = std::chrono::steady_clock;
-                             auto segment = profile ? Clock::now() : Clock::time_point{};
-                             double *segmentDuration = profile ? &profile->sourceMilliseconds : nullptr;
-                             if (profile)
-                                 profile->workerStartMilliseconds =
-                                     std::chrono::duration<double, std::milli>(segment - state->importStarted).count();
-                             const auto finishProfile = MakeScopeExit([&] {
-                                 if (profile) {
-                                     const auto now = Clock::now();
-                                     if (segmentDuration)
-                                         *segmentDuration =
-                                             std::chrono::duration<double, std::milli>(now - segment).count();
-                                     profile->workerEndMilliseconds = std::chrono::duration<double, std::milli>(
-                                         now - state->importStarted).count();
-                                 }
-                             });
-                             auto claim = std::move(storage);
-                             item.producerThread = std::this_thread::get_id();
-                             try {
-                                 if (!item.error.empty())
-                                     return;
-                                 if (item.skeletonDependency) {
-                                     const auto &dependency = state->workerImports[*item.skeletonDependency];
-                                     if (!dependency.error.empty() || !dependency.artifact ||
-                                         !dependency.artifact->skeletonDefinition)
-                                         throw std::invalid_argument("copied skeleton definition import failed: " +
-                                                                     dependency.request.guid);
-                                     item.request.skeletonDefinition =
-                                         [definition = dependency.artifact->skeletonDefinition] { return definition; };
-                                 }
-                                 // Metadata and pending imports are merged in the same order.
-                                 const auto &revision = state->workerMetadata[item.assetIndex].textureRevision;
-                                 TextureSourceSnapshot capture;
-                                 if (item.request.resourceType == ResourceType::Texture) {
-                                     if (!revision)
-                                         throw std::logic_error("texture importer has no prepared source revision");
-                                     capture.Capture(item.request.sourcePath, &*revision, nullptr,
-                                                     claim ? claim->Bytes() : 0);
-                                     item.request.source = capture.source.get();
-                                 }
-                                 const auto releaseSource = MakeScopeExit([&item] { item.request.source = nullptr; });
-                                 if (profile) {
-                                     const auto now = Clock::now();
-                                     profile->sourceMilliseconds =
-                                         std::chrono::duration<double, std::milli>(now - segment).count();
-                                     segment = now;
-                                     segmentDuration = &profile->importerMilliseconds;
-                                 }
-                                 item.artifact = item.importer->Import(item.request);
-                                 if (profile) {
-                                     const auto now = Clock::now();
-                                     profile->importerMilliseconds =
-                                         std::chrono::duration<double, std::milli>(now - segment).count();
-                                     segment = now;
-                                     segmentDuration = &profile->validationMilliseconds;
-                                 }
-                                 ValidateImportedDependencyIdentities(*item.artifact, item.request.sourcePath);
-                                 RequireUnchangedFingerprint(item.request.sourcePath, item.expectedSource);
-                                 if (capture.revision)
-                                     capture.RequireCurrent(item.request.sourcePath);
-                                 if (profile) {
-                                     profile->validationMilliseconds =
-                                         std::chrono::duration<double, std::milli>(Clock::now() - segment).count();
-                                     segmentDuration = nullptr;
-                                 }
-                             } catch (const std::exception &exception) {
-                                 item.error = Utf8Diagnostic(exception.what());
-                             } catch (...) {
-                                 item.error = "Importer raised a non-standard exception";
-                             }
-                             item.request.skeletonDefinition = {};
-                             if (!claim)
-                                 return;
-                             if (!item.error.empty()) {
-                                 item.artifact.reset();
-                                 return;
-                             }
-                             try {
-                                 if (profile) {
-                                     segment = Clock::now();
-                                     segmentDuration = &profile->stageSubmitMilliseconds;
-                                 }
-                                 StageTextureArtifact(item, std::move(claim));
-                                 if (profile) {
-                                     profile->stageSubmitMilliseconds =
-                                         std::chrono::duration<double, std::milli>(Clock::now() - segment).count();
-                                     segmentDuration = nullptr;
-                                 }
-                             } catch (...) {
-                                 item.stagedTexture.reset();
-                                 item.artifact.reset();
-                                 item.stageFailure = std::current_exception();
-                             }
-                         };
-                     },
-                     [state](uint32_t waveIndex) {
-                         const auto &item = state->workerImports[state->importWave[waveIndex]];
-                         return item.error.empty() ? state->workerMetadata[item.assetIndex].textureWorkingBytes : 0;
-                     });
+    QueueCatalogWork(
+        m_refreshWork, CatalogIoStage::Cook, static_cast<uint32_t>(state->importWave.size()),
+        [state, wave](uint32_t waveIndex, auto storage) {
+            const auto index = state->importWave[waveIndex];
+            auto &item = state->workerImports[index];
+            const auto bytes = state->workerMetadata[item.assetIndex].textureWorkingBytes;
+            if (bytes && !storage && item.error.empty())
+                throw std::runtime_error("texture import is waiting for " + std::to_string(bytes) +
+                                         " CPU bytes; retry when capacity is available");
+            if (state->profileImports) {
+                item.profile = std::make_unique<ImportProfile>();
+                item.profile->path = item.request.sourcePath;
+                item.profile->resourceType = item.request.resourceType;
+                item.profile->sourceBytes = item.expectedSource.size;
+                item.profile->storageBytes = bytes;
+                item.profile->wave = wave;
+                item.profile->admittedMilliseconds =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - state->importStarted)
+                        .count();
+            }
+            return [state, index, storage = std::move(storage)]() mutable {
+                const auto publishCompletion = MakeScopeExit([&] {
+                    {
+                        std::lock_guard lock(state->importCompletionMutex);
+                        state->importWorkerFinished[index] = 1;
+                        ++state->importCompletedCount;
+                    }
+                    state->importCompletionChanged.notify_one();
+                });
+                auto &item = state->workerImports[index];
+                auto *profile = item.profile.get();
+                using Clock = std::chrono::steady_clock;
+                auto segment = profile ? Clock::now() : Clock::time_point{};
+                double *segmentDuration = profile ? &profile->sourceMilliseconds : nullptr;
+                if (profile)
+                    profile->workerStartMilliseconds =
+                        std::chrono::duration<double, std::milli>(segment - state->importStarted).count();
+                const auto finishProfile = MakeScopeExit([&] {
+                    if (profile) {
+                        const auto now = Clock::now();
+                        if (segmentDuration)
+                            *segmentDuration = std::chrono::duration<double, std::milli>(now - segment).count();
+                        profile->workerEndMilliseconds =
+                            std::chrono::duration<double, std::milli>(now - state->importStarted).count();
+                    }
+                });
+                auto claim = std::move(storage);
+                item.producerThread = std::this_thread::get_id();
+                try {
+                    if (!item.error.empty())
+                        return;
+                    if (item.skeletonDependency) {
+                        const auto &dependency = state->workerImports[*item.skeletonDependency];
+                        if (!dependency.error.empty() || !dependency.artifact ||
+                            !dependency.artifact->skeletonDefinition)
+                            throw std::invalid_argument("copied skeleton definition import failed: " +
+                                                        dependency.request.guid);
+                        item.request.skeletonDefinition = [definition = dependency.artifact->skeletonDefinition] {
+                            return definition;
+                        };
+                    }
+                    // Metadata and pending imports are merged in the same order.
+                    const auto &revision = state->workerMetadata[item.assetIndex].textureRevision;
+                    TextureSourceSnapshot capture;
+                    if (item.request.resourceType == ResourceType::Texture) {
+                        if (!revision)
+                            throw std::logic_error("texture importer has no prepared source revision");
+                        capture.Capture(item.request.sourcePath, &*revision, nullptr, claim ? claim->Bytes() : 0);
+                        item.request.source = capture.source.get();
+                    }
+                    const auto releaseSource = MakeScopeExit([&item] { item.request.source = nullptr; });
+                    if (profile) {
+                        const auto now = Clock::now();
+                        profile->sourceMilliseconds = std::chrono::duration<double, std::milli>(now - segment).count();
+                        segment = now;
+                        segmentDuration = &profile->importerMilliseconds;
+                    }
+                    item.artifact = item.importer->Import(item.request);
+                    if (profile) {
+                        const auto now = Clock::now();
+                        profile->importerMilliseconds =
+                            std::chrono::duration<double, std::milli>(now - segment).count();
+                        segment = now;
+                        segmentDuration = &profile->validationMilliseconds;
+                    }
+                    ValidateImportedDependencyIdentities(*item.artifact, item.request.sourcePath);
+                    RequireUnchangedFingerprint(item.request.sourcePath, item.expectedSource);
+                    if (capture.revision)
+                        capture.RequireCurrent(item.request.sourcePath);
+                    if (profile) {
+                        profile->validationMilliseconds =
+                            std::chrono::duration<double, std::milli>(Clock::now() - segment).count();
+                        segmentDuration = nullptr;
+                    }
+                } catch (const std::exception &exception) {
+                    item.error = Utf8Diagnostic(exception.what());
+                } catch (...) {
+                    item.error = "Importer raised a non-standard exception";
+                }
+                item.request.skeletonDefinition = {};
+                if (!claim)
+                    return;
+                if (!item.error.empty()) {
+                    item.artifact.reset();
+                    return;
+                }
+                try {
+                    if (profile) {
+                        segment = Clock::now();
+                        segmentDuration = &profile->stageSubmitMilliseconds;
+                    }
+                    StageTextureArtifact(item, std::move(claim));
+                    if (profile) {
+                        profile->stageSubmitMilliseconds =
+                            std::chrono::duration<double, std::milli>(Clock::now() - segment).count();
+                        segmentDuration = nullptr;
+                    }
+                } catch (...) {
+                    item.stagedTexture.reset();
+                    item.artifact.reset();
+                    item.stageFailure = std::current_exception();
+                }
+            };
+        },
+        [state](uint32_t waveIndex) {
+            const auto &item = state->workerImports[state->importWave[waveIndex]];
+            return item.error.empty() ? state->workerMetadata[item.assetIndex].textureWorkingBytes : 0;
+        });
     return true;
 }
 

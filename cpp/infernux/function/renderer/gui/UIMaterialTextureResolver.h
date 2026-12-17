@@ -10,9 +10,9 @@ namespace infernux
 // Builtin UI textures have no asset GUID to resolve through the ordinary
 // material texture path. Keep an overridden sampler alive with the image view
 // retained by the UI descriptor, including while an old descriptor retires.
-inline rhi::MaterialTextureResolution ResolveBuiltinUIMaterialTexture(
-    const std::shared_ptr<rhi::TextureGpuViewSlot> &slot, rhi::Device &device,
-    const MaterialTextureSampler *samplerOverride)
+inline rhi::MaterialTextureResolution
+ResolveBuiltinUIMaterialTexture(const std::shared_ptr<rhi::TextureGpuViewSlot> &slot, rhi::Device &device,
+                                const MaterialTextureSampler *samplerOverride)
 {
     const auto source = slot ? slot->Acquire() : nullptr;
     if (!source || !source->IsValid())

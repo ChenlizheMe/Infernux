@@ -1612,5 +1612,4 @@ bool ProjectPanel::RequestAssetLocation(const std::string &path, const std::stri
     return ExecuteEditorCommand("project.locate_asset", path, source);
 }
 
-
 } // namespace infernux

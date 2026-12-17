@@ -68,8 +68,8 @@ namespace
 
 bool ChangesLane(const GraphResourceState &state, GraphQueueBinding target) noexcept
 {
-    return state.queueFamily != UINT32_MAX && state.nativeQueueLane != UINT32_MAX &&
-           target.IsValid() && state.nativeQueueLane != target.lane;
+    return state.queueFamily != UINT32_MAX && state.nativeQueueLane != UINT32_MAX && target.IsValid() &&
+           state.nativeQueueLane != target.lane;
 }
 
 bool HasReadVisibility(const GraphResourceState &state, rhi::Access access, rhi::PipelineStage stages) noexcept
@@ -96,9 +96,8 @@ void AddReadVisibility(GraphResourceState &state, rhi::Access access, rhi::Pipel
 
 void AddBatchWait(rhi::SubmissionBatch &batch, uint32_t source, rhi::PipelineStage stages)
 {
-    const auto existing = std::find_if(batch.waitsFor.begin(), batch.waitsFor.end(), [&](const auto &wait) {
-        return wait.sourceBatch == source;
-    });
+    const auto existing = std::find_if(batch.waitsFor.begin(), batch.waitsFor.end(),
+                                       [&](const auto &wait) { return wait.sourceBatch == source; });
     if (existing == batch.waitsFor.end())
         batch.waitsFor.push_back({source, stages});
     else
@@ -163,7 +162,7 @@ void FlushBarriers(const rhi::CommandEncoder &commands, GraphQueueBarrierStorage
 }
 
 void RequireGraphUpload(const rhi::CommandEncoder &commands, const GraphQueueResourceBinding &binding,
-                      rhi::PipelineStage stages)
+                        rhi::PipelineStage stages)
 {
     if (binding.buffer.IsValid())
         commands.RequireBufferUpload(binding.buffer, stages);
@@ -228,8 +227,8 @@ uint32_t GraphFrameTransitions::FindTexture(rhi::TextureHandle texture)
         binding.mipLevels = desc.mipLevels;
         binding.arrayLayers = desc.dimension == rhi::TextureDimension::Texture3D ? 1u : desc.depthOrLayers;
         if (rhi::IsDepthFormat(desc.format))
-            binding.aspect = rhi::IsStencilFormat(desc.format) ? rhi::TextureAspect::DepthStencil
-                                                               : rhi::TextureAspect::Depth;
+            binding.aspect =
+                rhi::IsStencilFormat(desc.format) ? rhi::TextureAspect::DepthStencil : rhi::TextureAspect::Depth;
     }
     return m_textures.emplace(texture, AddResource(binding)).first->second;
 }
@@ -310,8 +309,7 @@ void GraphFrameTransitions::Require(const GraphQueuePass &pass, const std::vecto
     }
 }
 
-void GraphFrameTransitions::Seed(const std::shared_ptr<const rhi::TextureResource> &texture,
-                                 rhi::TextureLayout initial)
+void GraphFrameTransitions::Seed(const std::shared_ptr<const rhi::TextureResource> &texture, rhi::TextureLayout initial)
 {
     if (m_explicit && texture && texture->IsValid())
         Seed(texture->GetTexture(), initial);
@@ -360,8 +358,9 @@ void GraphFrameTransitions::Flush(const rhi::CommandEncoder &encoder)
                 m_pass.accesses.push_back(access);
         // This entire recording borrows one encoder. A Present transition
         // changes the layout but has no independently scheduled queue here.
-        RecordGraphQueuePassBarriers(encoder, m_pass, {}, rhi::QueueRole::Graphics, false,
-                                     [&](uint32_t id) { return m_bindings[id]; }, m_states, m_barriers);
+        RecordGraphQueuePassBarriers(
+            encoder, m_pass, {}, rhi::QueueRole::Graphics, false, [&](uint32_t id) { return m_bindings[id]; }, m_states,
+            m_barriers);
     }
     m_pending.clear();
 }
@@ -378,8 +377,8 @@ void LowerGraphQueuePass(GraphQueuePass &pass, const GraphSchedulePass &declarat
     declaration.VisitAccesses([&](const auto &use, bool writes) {
         if ((use.usage & Usage::VersionDependency) != Usage::None)
             return;
-        if ((use.usage & Usage::HandoffIfUsed) != Usage::None &&
-            !lifetimes.empty() && lifetimes[use.resource.id].first == UINT32_MAX)
+        if ((use.usage & Usage::HandoffIfUsed) != Usage::None && !lifetimes.empty() &&
+            lifetimes[use.resource.id].first == UINT32_MAX)
             return;
         const bool present = (use.usage & Usage::Present) != Usage::None;
         if (use.access == rhi::Access::None && use.layout == rhi::TextureLayout::Undefined && !present)
@@ -388,8 +387,8 @@ void LowerGraphQueuePass(GraphQueuePass &pass, const GraphSchedulePass &declarat
         const auto storage = resolveStorage(binding);
         if (storage == UINT32_MAX)
             return;
-        pass.accesses.push_back({storage, use.layout, use.access, use.stages, writes,
-                                 present, (use.usage & Usage::Discard) != Usage::None, binding});
+        pass.accesses.push_back({storage, use.layout, use.access, use.stages, writes, present,
+                                 (use.usage & Usage::Discard) != Usage::None, binding});
         pass.readCount += !writes;
     });
     pass.readOnlyDepth = readOnlyDepth.IsValid() ? resolveStorage(readOnlyDepth.id) : UINT32_MAX;
@@ -417,7 +416,6 @@ void PrepareGraphQueuePass(GraphQueuePass &pass)
             existing->present |= read.present;
         }
     }
-
 }
 
 template <typename Flush>
@@ -528,9 +526,8 @@ void CompileBorrowedComputeBarriers(GraphQueuePass &pass, const ResolveGraphQueu
     // Its barrier precedes the dispatch, so both accesses share one destination scope.
     auto end = pass.accesses.begin();
     for (const auto access : pass.accesses) {
-        const auto existing = std::find_if(pass.accesses.begin(), end, [&](const auto &other) {
-            return other.resource == access.resource;
-        });
+        const auto existing = std::find_if(pass.accesses.begin(), end,
+                                           [&](const auto &other) { return other.resource == access.resource; });
         if (existing == end) {
             *end++ = access;
         } else {
@@ -560,7 +557,7 @@ void CompileBorrowedComputeBarriers(GraphQueuePass &pass, const ResolveGraphQueu
 }
 
 rhi::PipelineStage ResolveGraphPreviousFrameWait(const GraphResourceState &previous, GraphQueueBinding target,
-                                                  rhi::PipelineStage consumer, bool concurrent) noexcept
+                                                 rhi::PipelineStage consumer, bool concurrent) noexcept
 {
     using rhi::PipelineStage;
     if (!target.IsValid() || previous.nativeQueueLane == UINT32_MAX || previous.nativeQueueLane == target.lane)
@@ -584,7 +581,7 @@ bool GraphQueueOwnershipPlan::NeedsRelease(uint32_t index, const std::vector<Gra
 }
 
 bool GraphQueueOwnershipPlan::HasExternalReleases(rhi::QueueRole queue,
-                                                 const std::vector<GraphResourceState> &states) const noexcept
+                                                  const std::vector<GraphResourceState> &states) const noexcept
 {
     if (queue == rhi::QueueRole::Count)
         return false;
@@ -592,8 +589,7 @@ bool GraphQueueOwnershipPlan::HasExternalReleases(rhi::QueueRole queue,
     return std::any_of(outgoing.begin(), outgoing.end(), [&](uint32_t index) { return NeedsRelease(index, states); });
 }
 
-void GraphQueueOwnershipPlan::RecordReleases(const rhi::CommandEncoder &commands,
-                                             const std::vector<uint32_t> &indices,
+void GraphQueueOwnershipPlan::RecordReleases(const rhi::CommandEncoder &commands, const std::vector<uint32_t> &indices,
                                              const std::vector<GraphResourceState> &states,
                                              const ResolveGraphQueueBinding &resolve,
                                              GraphQueueBarrierStorage &scratch) const
@@ -623,9 +619,9 @@ void GraphQueueOwnershipPlan::RecordReleases(const rhi::CommandEncoder &commands
 }
 
 bool CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes,
-                               const std::vector<GraphQueueResource> &resources, const GraphQueueTopology &topology,
-                               rhi::SubmissionPlan &submission, GraphQueueOwnershipPlan &out, std::string &error,
-                               const GraphQueueStageSupport &supportsStages)
+                                const std::vector<GraphQueueResource> &resources, const GraphQueueTopology &topology,
+                                rhi::SubmissionPlan &submission, GraphQueueOwnershipPlan &out, std::string &error,
+                                const GraphQueueStageSupport &supportsStages)
 {
     out = {};
     error.clear();
@@ -650,8 +646,8 @@ bool CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes,
                                 uint32_t sourceBatch, const GraphResourceState &state, rhi::TextureLayout layout,
                                 bool replay) {
         const auto index = static_cast<uint32_t>(out.transfers.size());
-        out.transfers.push_back({resource, state.writerPassId, pass, sourceBatch, targetBatch, state.queueFamily,
-                                 target.family});
+        out.transfers.push_back(
+            {resource, state.writerPassId, pass, sourceBatch, targetBatch, state.queueFamily, target.family});
         out.releases.push_back({state, layout, replay});
         if (sourceBatch != rhi::InvalidSubmissionBatchIndex)
             out.batchReleases[sourceBatch].push_back(index);
@@ -674,14 +670,15 @@ bool CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes,
                 first = {pass.id, pass.queue, access.layout};
 
             const auto targetQueue = access.present ? rhi::QueueRole::Present : pass.queue;
-            const auto target = targetQueue == rhi::QueueRole::Count ? GraphQueueBinding{}
-                                                                    : topology[static_cast<size_t>(targetQueue)];
+            const auto target =
+                targetQueue == rhi::QueueRole::Count ? GraphQueueBinding{} : topology[static_cast<size_t>(targetQueue)];
             if (!target.IsValid()) {
                 error = "Pass '" + std::string(pass.name) + "' targets an unavailable queue";
                 return false;
             }
-            if (state.queueFamily != UINT32_MAX && state.nativeQueueLane != UINT32_MAX && state.writerPassId == UINT32_MAX &&
-                supportsStages && !supportsStages(state.queueFamily, state.stages)) {
+            if (state.queueFamily != UINT32_MAX && state.nativeQueueLane != UINT32_MAX &&
+                state.writerPassId == UINT32_MAX && supportsStages &&
+                !supportsStages(state.queueFamily, state.stages)) {
                 error = "Resource '" + std::string(resource.name) + "' has stages unsupported by its initial owner";
                 return false;
             }
@@ -689,7 +686,7 @@ bool CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes,
             const bool laneChange = ChangesLane(state, target);
             const bool transfersOwnership = laneChange && state.queueFamily != target.family && !resource.concurrent;
             const uint32_t sourceBatch = state.writerPassId < passToBatch.size() ? passToBatch[state.writerPassId]
-                                                                               : rhi::InvalidSubmissionBatchIndex;
+                                                                                 : rhi::InvalidSubmissionBatchIndex;
             if (resource.external && resource.concurrent && !access.present &&
                 access.layout != rhi::TextureLayout::Undefined) {
                 first.writesImage |= access.write || state.layout != access.layout;

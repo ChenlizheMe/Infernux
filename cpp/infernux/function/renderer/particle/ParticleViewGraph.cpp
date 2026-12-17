@@ -33,12 +33,13 @@ ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry
                               A access = A::ShaderWrite) {
         result.buffers[static_cast<size_t>(slot)] = {name, handle, bytes, access, S::ComputeShader, Q::Compute, false};
     };
-    const auto local = [&](B slot, const char *name, rhi::BufferHandle handle, uint64_t bytes,
-                           A access = A::ShaderRead, S stage = S::ComputeShader, Q queue = Q::Count) {
+    const auto local = [&](B slot, const char *name, rhi::BufferHandle handle, uint64_t bytes, A access = A::ShaderRead,
+                           S stage = S::ComputeShader, Q queue = Q::Count) {
         result.buffers[static_cast<size_t>(slot)] = {name, handle, bytes, access, stage, queue, true};
     };
     constexpr auto bit = ParticleViewBit;
-    external(B::Instances, "Instances", entry.instances, uint64_t(entry.capacity) * ParticleGpuRuntime::RenderInstanceStride);
+    external(B::Instances, "Instances", entry.instances,
+             uint64_t(entry.capacity) * ParticleGpuRuntime::RenderInstanceStride);
     external(B::SourceIndices, "SourceIndices", entry.renderIndices, elementBytes);
     external(B::SourceIndirect, "SourceIndirect", entry.indirectArguments, 16);
     if (!result.culler)
@@ -60,9 +61,10 @@ ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry
     result.stages = {
         {Op::Reset, cullPrefix + "/Reset", bit(B::SourceIndirect) | bit(B::Bounds) | bit(B::SimulationControl),
          bit(B::SimulationControl) | drawOutputs},
-        {Op::Cull, cullPrefix + "/Cull", bit(B::Visibility) | bit(B::Instances) | bit(B::SourceIndirect) |
-         bit(B::SourceIndices) | bit(B::SortDispatch) | bit(B::DrawIndirect), bit(B::VisibleIndices) | bit(B::DrawIndirect),
-         bit(B::SortDispatch)},
+        {Op::Cull, cullPrefix + "/Cull",
+         bit(B::Visibility) | bit(B::Instances) | bit(B::SourceIndirect) | bit(B::SourceIndices) |
+             bit(B::SortDispatch) | bit(B::DrawIndirect),
+         bit(B::VisibleIndices) | bit(B::DrawIndirect), bit(B::SortDispatch)},
         {Op::Finalize, cullPrefix + "/Finalize", bit(B::DrawIndirect), drawOutputs},
     };
     if (!result.sorter)
@@ -85,8 +87,8 @@ ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry
     local(B::Histogram, "Histogram", sort.HistogramBuffer(), blockBytes);
     local(B::BlockOffsets, "BlockOffsets", sort.BlockOffsetBuffer(), blockBytes);
     local(B::GlobalOffsets, "GlobalOffsets", sort.GlobalOffsetBuffer(), ParticleGpuSorter::Radix * sizeof(uint32_t));
-    result.stages.push_back({Op::Generate, sortPrefix + "/Generate", sortInputs, bit(B::Key0) | bit(B::Index0),
-                             bit(B::SortDispatch)});
+    result.stages.push_back(
+        {Op::Generate, sortPrefix + "/Generate", sortInputs, bit(B::Key0) | bit(B::Index0), bit(B::SortDispatch)});
     constexpr std::array keys{B::Key0, B::Key1};
     constexpr std::array indices{B::Index0, B::Index1};
     const uint32_t offsets = bit(B::BlockOffsets) | bit(B::GlobalOffsets);
@@ -94,9 +96,10 @@ ParticleViewGraphEmitter MakeParticleViewGraphEmitter(const GpuParticleDrawEntry
         const auto prefix = sortPrefix + "/Radix" + std::to_string(pass);
         const uint32_t input = pass % 2u;
         const uint32_t histogramInputs = bit(B::DrawIndirect) | bit(keys[input]);
-        result.stages.push_back({Op::Histogram, prefix + "/Histogram", histogramInputs, bit(B::Histogram),
-                                 bit(B::SortDispatch), pass});
-        result.stages.push_back({Op::Scan, prefix + "/Scan", bit(B::Histogram) | bit(B::SortDispatch), offsets, 0, pass});
+        result.stages.push_back(
+            {Op::Histogram, prefix + "/Histogram", histogramInputs, bit(B::Histogram), bit(B::SortDispatch), pass});
+        result.stages.push_back(
+            {Op::Scan, prefix + "/Scan", bit(B::Histogram) | bit(B::SortDispatch), offsets, 0, pass});
         result.stages.push_back({Op::Scatter, prefix + "/Scatter", histogramInputs | bit(indices[input]) | offsets,
                                  bit(keys[1 - input]) | bit(indices[1 - input]), bit(B::SortDispatch), pass});
     }

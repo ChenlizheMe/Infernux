@@ -1,13 +1,13 @@
 #pragma once
 
-#include <function/renderer/particle/ParticleGpuSystemManager.h>
-#include <function/renderer/RhiRenderGraph.h>
 #include "ParticleRenderGraph.h"
+#include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/particle/ParticleComputePipeline.h>
 #include <function/renderer/particle/ParticleGpuCollisionScene.h>
 #include <function/renderer/particle/ParticleGpuDrawRegistry.h>
 #include <function/renderer/particle/ParticleGpuGraphicsProgram.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
+#include <function/renderer/particle/ParticleGpuSystemManager.h>
 
 #include "../VulkanFrameSubmission.h"
 #include <core/log/InxLog.h>
@@ -445,8 +445,8 @@ struct ParticleGpuSystemManager::Impl
             return false;
         try {
             if (computePrograms->Prepare(stateGatherShader, false)) {
-                stateGatherProgram = std::make_unique<StateGatherProgram>(context->GetRhiDevice(), stateGatherShader,
-                                                                          *computePrograms);
+                stateGatherProgram =
+                    std::make_unique<StateGatherProgram>(context->GetRhiDevice(), stateGatherShader, *computePrograms);
                 return true;
             }
         } catch (const std::exception &error) {

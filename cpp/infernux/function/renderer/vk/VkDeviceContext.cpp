@@ -270,11 +270,10 @@ VkDeviceContext::VkDeviceContext(VkDeviceContext &&other) noexcept
       m_presentQueue(other.m_presentQueue), m_transferQueue(other.m_transferQueue),
       m_hasDedicatedTransferQueue(other.m_hasDedicatedTransferQueue),
       m_hasIndependentComputeQueue(other.m_hasIndependentComputeQueue), m_queueIndices(other.m_queueIndices),
-      m_queueFamilies(std::move(other.m_queueFamilies)),
-      m_deviceProperties(other.m_deviceProperties), m_deviceFeatures(other.m_deviceFeatures),
-      m_instanceApiVersion(other.m_instanceApiVersion), m_capabilities(other.m_capabilities),
-      m_vulkanFeatures(other.m_vulkanFeatures), m_rhiDevice(std::move(other.m_rhiDevice)),
-      m_descriptorIndexingEnabled(other.m_descriptorIndexingEnabled),
+      m_queueFamilies(std::move(other.m_queueFamilies)), m_deviceProperties(other.m_deviceProperties),
+      m_deviceFeatures(other.m_deviceFeatures), m_instanceApiVersion(other.m_instanceApiVersion),
+      m_capabilities(other.m_capabilities), m_vulkanFeatures(other.m_vulkanFeatures),
+      m_rhiDevice(std::move(other.m_rhiDevice)), m_descriptorIndexingEnabled(other.m_descriptorIndexingEnabled),
       m_timelineSemaphoreEnabled(other.m_timelineSemaphoreEnabled), m_validationEnabled(other.m_validationEnabled),
       m_shuttingDown(other.m_shuttingDown), m_waitIdleCount(other.m_waitIdleCount)
 {
@@ -860,7 +859,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     // Build the production VkDevice from the same capability contract exposed
     // through the RHI. This keeps feature discovery, device pNext state, and
     // renderer-visible enabled flags in lockstep.
-    const auto capabilityProbe = VulkanCapabilitySnapshot::QueryProbe(m_physicalDevice, m_instanceApiVersion, m_instance);
+    const auto capabilityProbe =
+        VulkanCapabilitySnapshot::QueryProbe(m_physicalDevice, m_instanceApiVersion, m_instance);
     const auto capabilitySnapshot = VulkanCapabilitySnapshot::FromProbe(capabilityProbe);
     VulkanDeviceFeatureChain featureChain(capabilitySnapshot);
     vk::DeviceCapabilityRequest capabilityRequest{};
@@ -921,14 +921,16 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
             deviceExtensions.push_back(extension);
     };
 #ifdef _WIN32
-    if (config.presentation && CheckDeviceExtensionSupport(m_physicalDevice, {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})) {
+    if (config.presentation &&
+        CheckDeviceExtensionSupport(m_physicalDevice, {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})) {
         const auto queryDomains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT>(
             vkGetInstanceProcAddr(GetInstance(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
         uint32_t domainCount = 0;
         if (queryDomains && queryDomains(m_physicalDevice, &domainCount, nullptr) == VK_SUCCESS && domainCount) {
             std::vector<VkTimeDomainEXT> domains(domainCount);
             if (queryDomains(m_physicalDevice, &domainCount, domains.data()) == VK_SUCCESS &&
-                std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) != domains.end())
+                std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) !=
+                    domains.end())
                 appendExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         }
     }
@@ -1192,7 +1194,7 @@ rhi::SampleCountMask VkDeviceContext::GetImageSampleCountMask(VkFormat format, V
 }
 
 QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device,
-                                                     const std::vector<VkQueueFamilyProperties> &queueFamilies) const
+                                                      const std::vector<VkQueueFamilyProperties> &queueFamilies) const
 {
     QueueFamilyIndices indices;
     const auto queueFamilyCount = static_cast<uint32_t>(queueFamilies.size());

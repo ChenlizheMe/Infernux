@@ -506,10 +506,9 @@ class InxRenderer
                                                   rhi::FilterMode filter = rhi::FilterMode::Linear,
                                                   bool pinned = false);
     uint64_t PublishComputeBufferTextureForImGui(const std::string &name,
-                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer,
-                                                 uint64_t byteOffset, int width, int height,
-                                                 rhi::FilterMode filter = rhi::FilterMode::Linear,
-                                                 bool pinned = false);
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer, uint64_t byteOffset,
+                                                 int width, int height,
+                                                 rhi::FilterMode filter = rhi::FilterMode::Linear, bool pinned = false);
     uint64_t QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid, bool &progressed,
                                           bool &pending);
     uint64_t SubmitDocumentTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
@@ -1104,8 +1103,8 @@ class InxRenderer
     /// @brief Per-frame camera stack and per-camera RenderGraph ownership.
     const std::vector<const RenderViewData *> &FindGameCamerasCached();
     SceneRenderGraph *EnsureGameRenderGraph(const RenderViewData *camera);
-    void SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewData &view,
-                            const EditorGizmosContext &content, const std::shared_ptr<const RenderViewPlan> &plan);
+    void SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewData &view, const EditorGizmosContext &content,
+                            const std::shared_ptr<const RenderViewPlan> &plan);
     [[nodiscard]] bool HasPendingGameLightingTransition(uint64_t cameraId) const;
     bool HasActiveGameViews(bool allowScreen = true);
     void PrepareWorldRenderInputs();

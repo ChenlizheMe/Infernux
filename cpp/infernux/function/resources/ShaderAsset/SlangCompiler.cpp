@@ -203,15 +203,15 @@ void ReadSourceCapabilities(std::string_view source, SourceCapabilities &capabil
             const auto token = source.substr(start, pos - start);
             if (token.substr(0, 4) == "half") {
                 const auto suffix = token.substr(4);
-                capabilities.float16 |= suffix.empty() || (suffix.size() == 1 && dimension(suffix[0])) ||
-                                        (suffix.size() == 3 && dimension(suffix[0]) && suffix[1] == 'x' &&
-                                         dimension(suffix[2]));
+                capabilities.float16 |=
+                    suffix.empty() || (suffix.size() == 1 && dimension(suffix[0])) ||
+                    (suffix.size() == 3 && dimension(suffix[0]) && suffix[1] == 'x' && dimension(suffix[2]));
             }
             capabilities.float16 |= token == "float16_t";
             capabilities.atomicFloat32 |= token == "spvAtomicFloat32AddEXT" || token == "INX_ENABLE_FLOAT32_ATOMIC_ADD";
             capabilities.cooperativeMatrix |= token == "cooperative_matrix" || token == "CoopMat";
-            capabilities.cooperativeVector |= token == "cooperative_vector" || token == "CoopVec" ||
-                                              token == "inx_neural_coopvec";
+            capabilities.cooperativeVector |=
+                token == "cooperative_vector" || token == "CoopVec" || token == "inx_neural_coopvec";
         } else {
             ++pos;
         }
@@ -361,7 +361,9 @@ struct ProgramInputs
 
 struct ProgramArtifacts
 {
-    explicit ProgramArtifacts(std::shared_ptr<const ProgramInputs> inputs) : input(std::move(inputs)) {}
+    explicit ProgramArtifacts(std::shared_ptr<const ProgramInputs> inputs) : input(std::move(inputs))
+    {
+    }
 
     std::shared_ptr<const ProgramInputs> input;
     std::mutex mutex;
@@ -369,9 +371,8 @@ struct ProgramArtifacts
 
     std::shared_ptr<const ShaderCompilation> FindProgram(std::optional<std::string_view> entryPoint)
     {
-        const auto match = std::find_if(programs.begin(), programs.end(), [&](const auto &program) {
-            return program.first == entryPoint;
-        });
+        const auto match = std::find_if(programs.begin(), programs.end(),
+                                        [&](const auto &program) { return program.first == entryPoint; });
         if (match == programs.end())
             return {};
         programs.splice(programs.begin(), programs, match);
@@ -420,10 +421,12 @@ struct SlangCompiler::Impl
                                               const std::vector<ShaderCodeTarget> &targets, bool precise)
     {
         std::lock_guard lock(programCacheMutex);
-        requests.erase(std::remove_if(requests.begin(), requests.end(),
-                                      [](const auto &candidate) { return candidate.expired(); }), requests.end());
+        requests.erase(
+            std::remove_if(requests.begin(), requests.end(), [](const auto &candidate) { return candidate.expired(); }),
+            requests.end());
         for (const auto &candidate : requests)
-            if (auto existing = candidate.lock(); existing && existing->input->Matches(source, libraries, targets, precise))
+            if (auto existing = candidate.lock();
+                existing && existing->input->Matches(source, libraries, targets, precise))
                 return existing;
         auto input = std::make_shared<const ProgramInputs>(ProgramInputs{source, libraries, targets, precise});
         auto request = std::make_shared<ProgramArtifacts>(std::move(input));
@@ -636,8 +639,8 @@ try {
     auto &builtinIR = worker.builtinModules[{targets, precise}];
     std::optional<ProgramModule> pending;
     if (!reused) {
-        pending.emplace(ProgramModule{input, LoadModule(worker.global.get(), input->source, input->libraries,
-                                                       targets, precise, builtinIR)});
+        pending.emplace(ProgramModule{
+            input, LoadModule(worker.global.get(), input->source, input->libraries, targets, precise, builtinIR)});
     }
     const auto *frontend = reused ? &moduleIt->frontend : &pending->frontend;
 
@@ -755,9 +758,8 @@ try {
             }
             const auto *bytes = static_cast<const char *>(code->getBufferPointer());
             artifact.code.assign(bytes, bytes + code->getBufferSize());
-            const bool isCoopKernel =
-                source.source.find("CoopMat<") != std::string::npos ||
-                source.source.find("CoopVec<") != std::string::npos;
+            const bool isCoopKernel = source.source.find("CoopMat<") != std::string::npos ||
+                                      source.source.find("CoopVec<") != std::string::npos;
             if (precise && !isCoopKernel && target.target == ShaderCodeTarget::SpirV)
                 PreserveNumericalFloat32(artifact.code);
             target.entries.push_back(std::move(artifact));

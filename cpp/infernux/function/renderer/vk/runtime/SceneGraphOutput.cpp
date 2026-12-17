@@ -15,8 +15,8 @@ namespace infernux
 {
 
 vk::ResourceHandle SceneRenderGraph::BackendState::AppendGizmoPass(const char *name, vk::ResourceHandle colorTarget,
-                                                     vk::ResourceHandle depthTarget, int queueMin, int queueMax,
-                                                     const char *sortMode)
+                                                                   vk::ResourceHandle depthTarget, int queueMin,
+                                                                   int queueMax, const char *sortMode)
 {
     const auto pipeline = owner.GetEditorOverlayMaterialPass();
     const auto width = owner.m_width;
@@ -55,8 +55,8 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendGizmoPass(const char *n
     return writtenColor.IsValid() ? writtenColor : colorTarget;
 }
 
-vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOverlayDepth(vk::ResourceHandle sceneDepth, uint32_t width,
-                                                              uint32_t height)
+vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOverlayDepth(vk::ResourceHandle sceneDepth,
+                                                                            uint32_t width, uint32_t height)
 {
     if (!owner.m_pythonGraphDesc.temporalJitter || !sceneDepth.IsValid())
         return sceneDepth;
@@ -127,10 +127,10 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOverlayDepth(vk::
                 vkCore->SetDrawCalls(draws);
             for (const auto &draw : commands) {
                 vkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), width, height, owner.GetEditorOverlayBindGroup(),
-                                            GetViewGlobalsBinding(), owner.m_drawView, RenderDrawSet::Scene, draw.queueMin,
-                                            draw.queueMax, draw.sortMode, draw.overrideMaterial, draw.passTag,
-                                            &pipeline, draw.materialFilter, draw.rendererSelection.get(), 0, true,
-                                            nullptr, draw.overrideMaterialValue);
+                                          GetViewGlobalsBinding(), owner.m_drawView, RenderDrawSet::Scene,
+                                          draw.queueMin, draw.queueMax, draw.sortMode, draw.overrideMaterial,
+                                          draw.passTag, &pipeline, draw.materialFilter, draw.rendererSelection.get(), 0,
+                                          true, nullptr, draw.overrideMaterialValue);
             }
         };
     });
@@ -139,8 +139,8 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOverlayDepth(vk::
 
 vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOutline(vk::ResourceHandle displayTarget)
 {
-    if (!owner.m_outlinePassesEnabled || !owner.m_outlineRenderer || !displayTarget.IsValid() || !visibleRendererList.IsValid() ||
-        !owner.m_sceneTarget || !owner.m_sceneTarget->IsReady()) {
+    if (!owner.m_outlinePassesEnabled || !owner.m_outlineRenderer || !displayTarget.IsValid() ||
+        !visibleRendererList.IsValid() || !owner.m_sceneTarget || !owner.m_sceneTarget->IsReady()) {
         return displayTarget;
     }
 
@@ -149,57 +149,58 @@ vk::ResourceHandle SceneRenderGraph::BackendState::AppendEditorOutline(vk::Resou
     const vk::ResourceHandle rendererList = visibleRendererList;
     vk::ResourceHandle mask;
     vk::ResourceHandle writtenMask;
-    graphBindings->AddPass("__EditorOutlineMask", [this, width, height, rendererList, &mask,
-                                                   &writtenMask](vk::PassBuilder &builder) {
-        DeclareMaterialBufferReads(builder, "__EditorOutlineMask");
-        const auto &outlineAttachments = owner.m_sceneTarget->GetOutlineAttachments();
-        if (outlineAttachments && outlineAttachments->color) {
-            auto &rhiDevice = vkCore->GetDeviceContext().GetRhiDevice();
-            mask = builder.ImportTexture("__EditorOutlineMaskTexture",
-                                         rhiDevice.Resolve(outlineAttachments->color->GetTexture()),
-                                         rhiDevice.Resolve(outlineAttachments->color->GetView()),
-                                         VK_FORMAT_R8G8B8A8_UNORM, width, height);
-        }
-        if (mask.IsValid()) {
-            graphBindings->SetResourceInitialState(mask, rhi::TextureLayout::ShaderReadOnly, rhi::Access::ShaderRead,
-                                                   rhi::PipelineStage::FragmentShader);
-            writtenMask = builder.WriteColor(mask, 0);
-            builder.SetClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-        builder.ReadRendererList(rendererList);
-        builder.SetRenderArea(width, height);
-        return [this, rendererList](vk::RenderContext &context) {
-            if (!owner.m_outlineRenderer)
-                return;
-            const RendererList *list = context.GetRendererList(rendererList);
-            if (list)
-                owner.m_outlineRenderer->RecordMaskDraws(
-                    rhi::CommandRecordingHandle{context.GetCommandBuffer()}, list->DrawCalls(),
-                    owner.GetEditorOverlayBindGroup(), GetViewGlobalsBinding().buffer);
-        };
-    });
+    graphBindings->AddPass(
+        "__EditorOutlineMask", [this, width, height, rendererList, &mask, &writtenMask](vk::PassBuilder &builder) {
+            DeclareMaterialBufferReads(builder, "__EditorOutlineMask");
+            const auto &outlineAttachments = owner.m_sceneTarget->GetOutlineAttachments();
+            if (outlineAttachments && outlineAttachments->color) {
+                auto &rhiDevice = vkCore->GetDeviceContext().GetRhiDevice();
+                mask = builder.ImportTexture(
+                    "__EditorOutlineMaskTexture", rhiDevice.Resolve(outlineAttachments->color->GetTexture()),
+                    rhiDevice.Resolve(outlineAttachments->color->GetView()), VK_FORMAT_R8G8B8A8_UNORM, width, height);
+            }
+            if (mask.IsValid()) {
+                graphBindings->SetResourceInitialState(mask, rhi::TextureLayout::ShaderReadOnly,
+                                                       rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader);
+                writtenMask = builder.WriteColor(mask, 0);
+                builder.SetClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            builder.ReadRendererList(rendererList);
+            builder.SetRenderArea(width, height);
+            return [this, rendererList](vk::RenderContext &context) {
+                if (!owner.m_outlineRenderer)
+                    return;
+                const RendererList *list = context.GetRendererList(rendererList);
+                if (list)
+                    owner.m_outlineRenderer->RecordMaskDraws(rhi::CommandRecordingHandle{context.GetCommandBuffer()},
+                                                             list->DrawCalls(), owner.GetEditorOverlayBindGroup(),
+                                                             GetViewGlobalsBinding().buffer);
+            };
+        });
 
     if (!writtenMask.IsValid())
         return displayTarget;
 
     vk::ResourceHandle composited;
-    graphBindings->AddPass("__EditorOutlineComposite", [this, width, height, displayTarget, writtenMask,
-                                                        &composited](vk::PassBuilder &builder) {
-        builder.Read(writtenMask, rhi::PipelineStage::FragmentShader);
-        composited = builder.WriteColor(displayTarget, 0);
-        builder.SetRenderArea(width, height);
-        return [this](vk::RenderContext &context) {
-            if (owner.m_outlineRenderer)
-                owner.m_outlineRenderer->RecordCompositeDraw(rhi::CommandRecordingHandle{context.GetCommandBuffer()},
-                                                       ViewWritesDisplayRgb(owner.m_renderView, owner.OutputDisplayEncoded()));
-        };
-    });
+    graphBindings->AddPass("__EditorOutlineComposite",
+                           [this, width, height, displayTarget, writtenMask, &composited](vk::PassBuilder &builder) {
+                               builder.Read(writtenMask, rhi::PipelineStage::FragmentShader);
+                               composited = builder.WriteColor(displayTarget, 0);
+                               builder.SetRenderArea(width, height);
+                               return [this](vk::RenderContext &context) {
+                                   if (owner.m_outlineRenderer)
+                                       owner.m_outlineRenderer->RecordCompositeDraw(
+                                           rhi::CommandRecordingHandle{context.GetCommandBuffer()},
+                                           ViewWritesDisplayRgb(owner.m_renderView, owner.OutputDisplayEncoded()));
+                               };
+                           });
     return composited.IsValid() ? composited : displayTarget;
 }
 
-GraphResolvedSample SceneRenderGraph::BackendState::AddSampleResolve(
-    const std::string &name, GraphResolveEncoding encoding, vk::ResourceHandle source, vk::ResourceHandle target,
-    std::pair<uint32_t, uint32_t> extent, uint32_t samples)
+GraphResolvedSample
+SceneRenderGraph::BackendState::AddSampleResolve(const std::string &name, GraphResolveEncoding encoding,
+                                                 vk::ResourceHandle source, vk::ResourceHandle target,
+                                                 std::pair<uint32_t, uint32_t> extent, uint32_t samples)
 {
     // vkCmdResolveImage needs the graphics queue even though its accesses are transfer operations.
     auto *bindings = graphBindings.get();
@@ -207,15 +208,16 @@ GraphResolvedSample SceneRenderGraph::BackendState::AddSampleResolve(
     const bool depth = encoding == GraphResolveEncoding::DepthCompute;
     const auto pass = depth ? bindings->AddComputePass(name, {}) : bindings->AddTransferPass(name, {});
     program.Declarations()[pass.id].queue = static_cast<uint8_t>(rhi::QueueRole::Graphics);
-    return DeclareGraphSampleResolve(program, pass.id, encoding, {source, UINT32_MAX, extent},
-                                     {target, UINT32_MAX, extent}, samples, owner.m_sceneDepthResolver,
-        [bindings, depth](GraphResourceHandle image, bool) {
+    return DeclareGraphSampleResolve(
+        program, pass.id, encoding, {source, UINT32_MAX, extent}, {target, UINT32_MAX, extent}, samples,
+        owner.m_sceneDepthResolver, [bindings, depth](GraphResourceHandle image, bool) {
             return depth ? GraphSampleResolveImage{{}, bindings->ResolveRhiTextureView(image)}
                          : GraphSampleResolveImage{bindings->ResolveRhiTexture(image), {}};
         });
 }
 
-void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_map<std::string, vk::ResourceHandle> &customRTHandles)
+void SceneRenderGraph::BackendState::FinalizeGraphOutput(
+    const std::unordered_map<std::string, vk::ResourceHandle> &customRTHandles)
 {
     const auto &versions = viewGraph.PreparedProgram().ResourceVersions();
     importedColorTarget = versions.Latest(importedColorTarget);
@@ -223,8 +225,9 @@ void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_ma
     importedDepthTarget = versions.Latest(importedDepthTarget);
     vk::ResourceHandle graphOutput;
     if (owner.m_hasPythonGraph && !owner.m_pythonGraphDesc.outputTexture.empty()) {
-        auto texIt = std::find_if(owner.m_pythonGraphDesc.textures.begin(), owner.m_pythonGraphDesc.textures.end(),
-                                  [&](const GraphTextureDesc &t) { return t.name == owner.m_pythonGraphDesc.outputTexture; });
+        auto texIt =
+            std::find_if(owner.m_pythonGraphDesc.textures.begin(), owner.m_pythonGraphDesc.textures.end(),
+                         [&](const GraphTextureDesc &t) { return t.name == owner.m_pythonGraphDesc.outputTexture; });
         if (texIt != owner.m_pythonGraphDesc.textures.end()) {
             if (!texIt->IsViewColor() && !texIt->IsDepth()) {
                 auto rtIt = customRTHandles.find(owner.m_pythonGraphDesc.outputTexture);
@@ -239,13 +242,16 @@ void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_ma
     vk::ResourceHandle exportDepth = importedDepthTarget;
     if (owner.m_backbufferDirtySinceResolve && owner.m_sceneTarget->IsMsaaEnabled() && msaaSource.IsValid() &&
         importedResolveTarget.IsValid()) {
-        const uint32_t width = owner.m_viewportColorPublished ? owner.m_viewport.Output()->description.width : owner.m_width;
-        const uint32_t height = owner.m_viewportColorPublished ? owner.m_viewport.Output()->description.height : owner.m_height;
-        const auto resolve = AddSampleResolve("__SceneFinalMsaaResolve", GraphResolveEncoding::ColorTransfer,
-                                              msaaSource, importedResolveTarget, {width, height},
-                                              static_cast<uint32_t>(owner.m_renderView.samples));
+        const uint32_t width =
+            owner.m_viewportColorPublished ? owner.m_viewport.Output()->description.width : owner.m_width;
+        const uint32_t height =
+            owner.m_viewportColorPublished ? owner.m_viewport.Output()->description.height : owner.m_height;
+        const auto resolve =
+            AddSampleResolve("__SceneFinalMsaaResolve", GraphResolveEncoding::ColorTransfer, msaaSource,
+                             importedResolveTarget, {width, height}, static_cast<uint32_t>(owner.m_renderView.samples));
         importedResolveTarget = displayTarget = resolve.output.resource;
-    } else if (!owner.m_backbufferDirtySinceResolve && owner.m_sceneTarget->IsMsaaEnabled() && importedResolveTarget.IsValid()) {
+    } else if (!owner.m_backbufferDirtySinceResolve && owner.m_sceneTarget->IsMsaaEnabled() &&
+               importedResolveTarget.IsValid()) {
         displayTarget = importedResolveTarget;
     }
 
@@ -270,7 +276,8 @@ void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_ma
         const auto viewportWork = owner.m_viewportGeneration
                                       ? graphBindings->ImportRenderTexture("ViewportWork", owner.m_viewportGeneration)
                                       : vk::VulkanGraphBindings::RenderTextureResources{};
-        const bool sampledViewportDepth = owner.m_viewportGeneration && owner.m_viewportGeneration->description.sampledDepth &&
+        const bool sampledViewportDepth = owner.m_viewportGeneration &&
+                                          owner.m_viewportGeneration->description.sampledDepth &&
                                           owner.m_viewportGeneration->description.samples == rhi::SampleCount::One;
         using Layout = rhi::TextureLayout;
         const auto id = graphBindings->AddPresentPass("__SceneOutputExport", {}).id;
@@ -286,7 +293,8 @@ void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_ma
         if (preserveMsaaAttachment)
             publish(msaaSource, Layout::ColorAttachment);
         if (exportDepth.IsValid()) {
-            const auto &exported = owner.m_outputGeneration ? owner.m_outputGeneration : owner.m_sceneTarget->GetAttachments();
+            const auto &exported =
+                owner.m_outputGeneration ? owner.m_outputGeneration : owner.m_sceneTarget->GetAttachments();
             const bool sampled = exported && exported->description.sampledDepth &&
                                  exported->description.samples == rhi::SampleCount::One;
             publish(exportDepth, sampled ? Layout::DepthStencilReadOnly : Layout::DepthStencilAttachment);
@@ -298,7 +306,8 @@ void SceneRenderGraph::BackendState::FinalizeGraphOutput(const std::unordered_ma
         } else {
             publish(viewportWork.color, Layout::ShaderReadOnly);
         }
-        publish(viewportWork.depth, sampledViewportDepth ? Layout::DepthStencilReadOnly : Layout::DepthStencilAttachment);
+        publish(viewportWork.depth,
+                sampledViewportDepth ? Layout::DepthStencilReadOnly : Layout::DepthStencilAttachment);
         pass.sideEffect = true;
     }
 

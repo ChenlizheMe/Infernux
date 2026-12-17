@@ -55,10 +55,9 @@ enum class ShaderAuthorPhase
 using ShaderAuthorSurfaceSources = std::vector<std::pair<std::string, std::string>>;
 using ShaderAuthorSurfaceReader = std::function<const ShaderAuthorSurfaceSources &()>;
 using ShaderAuthorIdResolver = std::function<std::string(const std::string &, const std::string &)>;
-using ShaderAuthorFrontend =
-    std::function<ShaderAuthorSource(const ShaderSourceModule &, const ShaderTextReader &, ShaderAuthorPhase,
-                                     const ShaderSourceModule &, const ShaderAuthorSurfaceReader &,
-                                     const ShaderAuthorIdResolver &)>;
+using ShaderAuthorFrontend = std::function<ShaderAuthorSource(
+    const ShaderSourceModule &, const ShaderTextReader &, ShaderAuthorPhase, const ShaderSourceModule &,
+    const ShaderAuthorSurfaceReader &, const ShaderAuthorIdResolver &)>;
 
 /// The process owns one compiler and its loaded standard library. Each
 /// accepted source revision gets a separate module session, so editing a
@@ -68,10 +67,10 @@ class SlangCompiler
   public:
     static INFERNUX_SHADER_COMPILER_API SlangCompiler &Get();
     INFERNUX_SHADER_COMPILER_API void SetAuthorFrontend(ShaderAuthorFrontend frontend);
-    [[nodiscard]] INFERNUX_SHADER_COMPILER_API ShaderAuthorSource
-    PrepareAuthorSource(const ShaderSourceModule &source, const ShaderTextReader &reader,
-                        ShaderAuthorPhase phase = ShaderAuthorPhase::Program, const ShaderSourceModule &vertex = {},
-                        const ShaderAuthorSurfaceReader &raySurfaces = {}, const ShaderAuthorIdResolver &resolveId = {});
+    [[nodiscard]] INFERNUX_SHADER_COMPILER_API ShaderAuthorSource PrepareAuthorSource(
+        const ShaderSourceModule &source, const ShaderTextReader &reader,
+        ShaderAuthorPhase phase = ShaderAuthorPhase::Program, const ShaderSourceModule &vertex = {},
+        const ShaderAuthorSurfaceReader &raySurfaces = {}, const ShaderAuthorIdResolver &resolveId = {});
     /// Compile a frozen author snapshot for the targets its consumer will use.
     [[nodiscard]] INFERNUX_SHADER_COMPILER_API ShaderCompilation
     CompileAuthorProgram(const ShaderAuthorSource &source, const std::vector<ShaderCodeTarget> &targets);

@@ -14,8 +14,8 @@ inline void ActivityProgress(float fraction, float height, float dpi, const char
 {
     const double time = ImGui::GetTime();
     const bool indeterminate = fraction < 0.0f;
-    const float progress = indeterminate ? -1.0f - static_cast<float>(std::fmod(time * 0.8, 1.0))
-                                         : std::clamp(fraction, 0.0f, 1.0f);
+    const float progress =
+        indeterminate ? -1.0f - static_cast<float>(std::fmod(time * 0.8, 1.0)) : std::clamp(fraction, 0.0f, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_PlotHistogram, EditorThemeRegistry::Color("ROLE_ACCENT"));
     ImGui::ProgressBar(progress, ImVec2(-1.0f, height * dpi), overlay);
     ImGui::PopStyleColor();
@@ -51,8 +51,8 @@ inline void ActivityStatus(const char *status, float dpi)
     ImVec4 accent = EditorThemeRegistry::Color("ROLE_ACCENT");
     const float pulse = std::sin(static_cast<float>(ImGui::GetTime() * 3.0));
     accent.w = 0.45f + 0.55f * pulse * pulse;
-    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(origin.x + 4.0f * dpi, origin.y + rowHeight * 0.5f),
-                                                3.0f * dpi, ImGui::GetColorU32(accent));
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(origin.x + 4.0f * dpi, origin.y + rowHeight * 0.5f), 3.0f * dpi,
+                                                ImGui::GetColorU32(accent));
     ImGui::SameLine(0.0f, 4.0f * dpi);
     ImGui::TextWrapped("%s", status);
 }

@@ -45,8 +45,7 @@ std::optional<TextureCpuData> DecodeBcTextureToRgba8(const TextureCpuData &sourc
     return decoded;
 }
 
-const TextureCpuData *ResolveCompatibleTextureCpuData(const TextureCpuData &source,
-                                                      const rhi::DeviceCaps &capabilities,
+const TextureCpuData *ResolveCompatibleTextureCpuData(const TextureCpuData &source, const rhi::DeviceCaps &capabilities,
                                                       std::optional<TextureCpuData> &decodedStorage)
 {
     decodedStorage.reset();

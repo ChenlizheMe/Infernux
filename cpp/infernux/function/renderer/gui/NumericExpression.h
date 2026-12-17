@@ -20,10 +20,18 @@ struct NumericExpression
     {
         double result = operand;
         switch (operation) {
-        case '+': result = value + operand; break;
-        case '-': result = value - operand; break;
-        case '*': result = value * operand; break;
-        case '/': result = value / operand; break;
+        case '+':
+            result = value + operand;
+            break;
+        case '-':
+            result = value - operand;
+            break;
+        case '*':
+            result = value * operand;
+            break;
+        case '/':
+            result = value / operand;
+            break;
         }
         if (!std::isfinite(result))
             return false;
@@ -48,7 +56,9 @@ namespace detail
 class NumericParser
 {
   public:
-    explicit NumericParser(std::string_view input) : m_text(input) {}
+    explicit NumericParser(std::string_view input) : m_text(input)
+    {
+    }
 
     std::optional<NumericExpression> Parse()
     {
@@ -67,7 +77,10 @@ class NumericParser
   private:
     std::string_view m_text;
 
-    static bool IsOperator(char c) { return c == '+' || c == '-' || c == '*' || c == '/'; }
+    static bool IsOperator(char c)
+    {
+        return c == '+' || c == '-' || c == '*' || c == '/';
+    }
 
     void SkipSpaces()
     {
@@ -111,10 +124,18 @@ class NumericParser
             if (!Read(rhs, precedence + 1, depth + 1) || (op == '/' && rhs == 0))
                 return false;
             switch (op) {
-            case '+': value += rhs; break;
-            case '-': value -= rhs; break;
-            case '*': value *= rhs; break;
-            case '/': value /= rhs; break;
+            case '+':
+                value += rhs;
+                break;
+            case '-':
+                value -= rhs;
+                break;
+            case '*':
+                value *= rhs;
+                break;
+            case '/':
+                value /= rhs;
+                break;
             }
             if (!std::isfinite(value))
                 return false;

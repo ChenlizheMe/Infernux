@@ -289,7 +289,10 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     {
         return m_capabilities;
     }
-    [[nodiscard]] bool SupportsExplicitResourceBarriers() const noexcept { return m_cmdPipelineBarrier2 != nullptr; }
+    [[nodiscard]] bool SupportsExplicitResourceBarriers() const noexcept
+    {
+        return m_cmdPipelineBarrier2 != nullptr;
+    }
     [[nodiscard]] bool SupportsDynamicRendering() const noexcept
     {
         return m_capabilityState.dynamicRendering.IsEnabled() && m_dynamicRenderingCommands.IsValid();
@@ -429,14 +432,13 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     INFERNUX_VULKAN_BACKEND_API VkResult CreateNativeGraphicsPipeline(const VkGraphicsPipelineCreateInfo &info,
                                                                       VkPipeline &pipeline) const noexcept;
     // UI still owns native descriptor sets and their shared pipeline layout.
-    INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc,
-                                                                  VkShaderModule vertex, VkShaderModule fragment,
-                                                                  VkPipelineLayout layout, VkPipeline &pipeline,
-                                                                  const std::vector<char> *earlyZFragmentSpirv = nullptr) const;
-    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API NativeGraphicsPipelinePreparation
-    PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
-                                  VkPipelineLayout layout, std::shared_ptr<const void> program,
-                                  std::vector<char> earlyZFragmentSpirv = {});
+    INFERNUX_VULKAN_BACKEND_API bool
+    CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
+                                 VkPipelineLayout layout, VkPipeline &pipeline,
+                                 const std::vector<char> *earlyZFragmentSpirv = nullptr) const;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API NativeGraphicsPipelinePreparation PrepareNativeGraphicsPipeline(
+        const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment, VkPipelineLayout layout,
+        std::shared_ptr<const void> program, std::vector<char> earlyZFragmentSpirv = {});
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc) override;
@@ -518,7 +520,10 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
                                                        VulkanRasterPass &result) const;
     INFERNUX_VULKAN_BACKEND_API void CheckpointPipelineCache();
     INFERNUX_VULKAN_BACKEND_API void FlushPipelineCache() noexcept override;
-    [[nodiscard]] const std::string &PipelineCachePath() const noexcept { return m_pipelineCachePath; }
+    [[nodiscard]] const std::string &PipelineCachePath() const noexcept
+    {
+        return m_pipelineCachePath;
+    }
     [[nodiscard]] bool IsPipelineCachePersisted() const noexcept
     {
         return m_pipelineCacheRevision.load(std::memory_order_relaxed) ==
@@ -748,8 +753,7 @@ class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Devic
     static void DrawIndexedIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset, uint32_t drawCount,
                                     uint32_t stride);
     static void SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
-    static void SetViewport(void *context, float x, float y, float width, float height, float minDepth,
-                            float maxDepth);
+    static void SetViewport(void *context, float x, float y, float width, float height, float minDepth, float maxDepth);
 
     static void BeginRasterPass(void *context, const rhi::RasterPassDescription &description, const char *label,
                                 void *callbackContext, rhi::CommandEncoder::RasterCallback callback);

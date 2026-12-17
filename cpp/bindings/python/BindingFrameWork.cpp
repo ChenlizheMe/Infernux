@@ -187,8 +187,7 @@ void infernux::RegisterFrameWorkBindings(py::module_ &module)
         py::arg("path"));
     module.def(
         "_document_store_has_in_flight_write",
-        [](const std::string &path) { return DocumentStore::Instance().HasInFlightWrite(path); },
-        py::arg("path"));
+        [](const std::string &path) { return DocumentStore::Instance().HasInFlightWrite(path); }, py::arg("path"));
     module.def(
         "_document_store_record_self_write",
         [](const std::string &path, const DocumentFileState &state) {
@@ -197,6 +196,5 @@ void infernux::RegisterFrameWorkBindings(py::module_ &module)
         py::arg("path"), py::arg("state"));
     module.def(
         "_document_store_clear_self_writes",
-        [](const std::string &path) { DocumentStore::Instance().ClearSelfWriteHistory(path); },
-        py::arg("path"));
+        [](const std::string &path) { DocumentStore::Instance().ClearSelfWriteHistory(path); }, py::arg("path"));
 }

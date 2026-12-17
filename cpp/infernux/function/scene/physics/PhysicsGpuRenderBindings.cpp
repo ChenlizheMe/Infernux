@@ -150,7 +150,8 @@ void PhysicsGpuMotionRead::ReadWords(const rhi::PreparedComputeBatch *source, st
         const size_t words = m_transferWords[receipt];
         const auto readback = source->Readback(receipt);
         (void)readback->IsComplete();
-        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word) + (m_packsFixedStatus ? 2 * sizeof(uint32_t) : 0));
+        readback->ReadInto(raw[wordsRead].data(),
+                           words * sizeof(Word) + (m_packsFixedStatus ? 2 * sizeof(uint32_t) : 0));
         wordsRead += words;
     }
 }

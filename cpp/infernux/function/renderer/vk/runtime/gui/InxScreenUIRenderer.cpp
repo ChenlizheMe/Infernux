@@ -10,19 +10,19 @@
  * pass.
  */
 
-#include <function/renderer/gui/InxScreenUIRenderer.h>
-#include <function/renderer/gui/BuiltinUIProgram.h>
-#include <function/renderer/gui/ImageFillDraw.h>
-#include <function/renderer/gui/InxTextGeometry.h>
-#include <function/renderer/gui/InxTextLayout.h>
-#include <function/renderer/gui/UIGeometryHelpers.h>
-#include <function/renderer/gui/UIMaterialValues.h>
-#include <function/renderer/gui/WorldUIDrawOrder.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <core/log/InxLog.h>
 #include <cstring>
+#include <function/renderer/gui/BuiltinUIProgram.h>
+#include <function/renderer/gui/ImageFillDraw.h>
+#include <function/renderer/gui/InxScreenUIRenderer.h>
+#include <function/renderer/gui/InxTextGeometry.h>
+#include <function/renderer/gui/InxTextLayout.h>
+#include <function/renderer/gui/UIGeometryHelpers.h>
+#include <function/renderer/gui/UIMaterialValues.h>
+#include <function/renderer/gui/WorldUIDrawOrder.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 #include <function/renderer/shader/MaterialUniformLayout.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
@@ -421,8 +421,9 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
     return snapshot;
 }
 
-InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureEmptyWorldCommands(
-    std::shared_ptr<const RenderWorldFrame> world, uint32_t width, uint32_t height)
+InxScreenUIRenderer::Snapshot
+InxScreenUIRenderer::CaptureEmptyWorldCommands(std::shared_ptr<const RenderWorldFrame> world, uint32_t width,
+                                               uint32_t height)
 {
     if (!world || !m_initialized || m_recordingPacket || m_worldElementStart >= 0 || m_selectedSnapshot)
         throw std::logic_error("Completed UI capture requires a sealed native command submission");
@@ -512,15 +513,15 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
                         const ShaderProgramKey staleKey =
                             found->second.artifact ? found->second.artifact->key : ShaderProgramKey{};
                         m_resolvedMaterialPrograms.erase(found);
-                        const bool stillReferenced = std::any_of(
-                            m_resolvedMaterialPrograms.begin(), m_resolvedMaterialPrograms.end(),
-                            [&](const auto &entry) {
-                                return entry.second.artifact && entry.second.artifact->key == staleKey;
-                            });
+                        const bool stillReferenced =
+                            std::any_of(m_resolvedMaterialPrograms.begin(), m_resolvedMaterialPrograms.end(),
+                                        [&](const auto &entry) {
+                                            return entry.second.artifact && entry.second.artifact->key == staleKey;
+                                        });
                         if (staleKey.IsValid() && !stillReferenced)
                             RetireMaterialPipelineVariants(staleKey);
-                        throw UIShaderMaterialError("UI material GUID is missing or its retained generation is stale: " +
-                                                    binding.materialGuid);
+                        throw UIShaderMaterialError(
+                            "UI material GUID is missing or its retained generation is stale: " + binding.materialGuid);
                     }
                     found->second.validatedRender = m_materialRenderSerial;
                 }
@@ -534,8 +535,8 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
                                          ResolvedMaterialProgram{binding.generation, m_materialRenderSerial,
                                                                  std::move(artifact)})
                                 .first;
-                    if (found->second.artifact &&
-                        m_ownedMaterialPrograms.insert(found->second.artifact->key).second && m_materialProgramAcquire) {
+                    if (found->second.artifact && m_ownedMaterialPrograms.insert(found->second.artifact->key).second &&
+                        m_materialProgramAcquire) {
                         try {
                             m_materialProgramAcquire(found->second.artifact->key);
                         } catch (...) {
@@ -644,7 +645,7 @@ bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::G
 }
 
 bool InxScreenUIRenderer::PrepareMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                                 const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop)
+                                                  const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop)
 {
     const size_t domainIndex = domain == ShaderProgramDomain::ScreenUI ? 0 : 1;
     const auto rejected = m_rejectedMaterialGenerations.find(binding.materialGuid);
@@ -2334,7 +2335,8 @@ rhi::BindGroupHandle InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMa
             for (size_t slot = 0; slot < textures.size(); ++slot) {
                 const auto &a = resource.textures[slot].gpuView;
                 const auto &b = textures[slot].gpuView;
-                sameTextures = sameTextures && a == b && (!a || (a->GetView() == b->GetView() && a->GetSampler() == b->GetSampler()));
+                sameTextures = sameTextures && a == b &&
+                               (!a || (a->GetView() == b->GetView() && a->GetSampler() == b->GetSampler()));
             }
         if (resource.generation == binding.generation && resource.program == artifact.key && sameTextures) {
             resource.textureVersions = std::move(textureVersions);
@@ -2470,11 +2472,11 @@ InxScreenUIRenderer::GetWorldDepthRuns(const glm::mat4 &view, uint32_t cullingMa
 }
 
 bool InxScreenUIRenderer::PrepareWorldPipelines(const rhi::GraphicsRenderingSignature &target, const glm::mat4 &view,
-                                               uint32_t cullingMask, uint32_t firstOrdinal, uint32_t endOrdinal,
-                                               const Snapshot &snapshot)
+                                                uint32_t cullingMask, uint32_t firstOrdinal, uint32_t endOrdinal,
+                                                const Snapshot &snapshot)
 {
-    const auto &worldElements = snapshot ? static_cast<const CompletedSnapshot &>(*snapshot).m_data->worlds
-                                         : m_worldElementSpans;
+    const auto &worldElements =
+        snapshot ? static_cast<const CompletedSnapshot &>(*snapshot).m_data->worlds : m_worldElementSpans;
     if (!m_initialized || worldElements.empty())
         return true;
     if (!snapshot && m_fontTexturePublisher)
@@ -2496,9 +2498,10 @@ bool InxScreenUIRenderer::PrepareWorldPipelines(const rhi::GraphicsRenderingSign
             if (static_cast<size_t>(index) >= bindings.size())
                 continue;
             const auto &command = m_worldDrawList->CmdBuffer[index];
-            if (!bindings[index].materialGuid.empty() && !command.UserCallback && command.ElemCount && command.GetTexID())
-                ready &= PrepareMaterialPipeline(bindings[index], ShaderProgramDomain::WorldUI, target,
-                                                 element.alwaysOnTop);
+            if (!bindings[index].materialGuid.empty() && !command.UserCallback && command.ElemCount &&
+                command.GetTexID())
+                ready &=
+                    PrepareMaterialPipeline(bindings[index], ShaderProgramDomain::WorldUI, target, element.alwaysOnTop);
         }
     }
     return ready;

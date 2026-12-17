@@ -192,7 +192,6 @@ void InxVkCoreModular::PrepareSceneAssets(const std::vector<const DrawCall *> &d
     // Graphics pipelines belong to the captured view graph. Its compiled live
     // pass contracts prepare only the required targets and keep the first
     // output pending until every demanded pipeline is published.
-
 }
 
 void InxVkCoreModular::PumpPendingMeshUploads()
@@ -545,9 +544,9 @@ bool InxVkCoreModular::PrepareObjectBuffers(const DrawCall &draw)
     return true;
 }
 
-void InxVkCoreModular::CaptureResidentPoseValues(
-    const std::vector<std::shared_ptr<const RenderPoseValue>> &poseValues, const std::vector<DrawCall> &draws,
-    const std::vector<DrawCall> &shadowDraws)
+void InxVkCoreModular::CaptureResidentPoseValues(const std::vector<std::shared_ptr<const RenderPoseValue>> &poseValues,
+                                                 const std::vector<DrawCall> &draws,
+                                                 const std::vector<DrawCall> &shadowDraws)
 {
     if (!m_residentVertexObjects.empty()) {
         CaptureResidentGeometryReads(draws, shadowDraws);

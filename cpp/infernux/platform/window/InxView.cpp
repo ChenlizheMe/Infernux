@@ -584,7 +584,7 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
 
     if (event.type == SDL_EVENT_QUIT && !m_closeRequested) {
         INXLOG_FILE_ONLY(LOG_INFO, syntheticScreenCoordinates ? "Editor received a synthetic quit event"
-                                                               : "Window received SDL_EVENT_QUIT");
+                                                              : "Window received SDL_EVENT_QUIT");
         m_closeRequested = true;
     }
 
@@ -950,16 +950,17 @@ bool InxView::PumpStartupEvents()
     SDL_PumpEvents();
 
     if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
-        SDL_FilterEvents([](void *data, SDL_Event *event) {
-            auto &view = *static_cast<InxView *>(data);
-            if (event->type != SDL_EVENT_QUIT &&
-                !(event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                  event->window.windowID == SDL_GetWindowID(view.m_window)))
-                return true;
-            INXLOG_FILE_ONLY(LOG_INFO, "Startup received window close event ", event->type);
-            view.m_closeRequested = true;
-            return false;
-        }, this);
+        SDL_FilterEvents(
+            [](void *data, SDL_Event *event) {
+                auto &view = *static_cast<InxView *>(data);
+                if (event->type != SDL_EVENT_QUIT && !(event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                                                       event->window.windowID == SDL_GetWindowID(view.m_window)))
+                    return true;
+                INXLOG_FILE_ONLY(LOG_INFO, "Startup received window close event ", event->type);
+                view.m_closeRequested = true;
+                return false;
+            },
+            this);
     }
     return !m_closeRequested;
 }
@@ -1261,4 +1262,3 @@ void InxView::SetAppMetadata(InxAppMetadata appMetaData)
     INXLOG_DEBUG("Set InxView application metadata: ", m_appMetadata.appName);
 }
 } // namespace infernux
-

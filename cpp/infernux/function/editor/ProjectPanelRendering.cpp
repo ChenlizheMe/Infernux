@@ -36,7 +36,8 @@ void ProjectPanel::BeginRename(const std::string &path)
     auto name = infernux::FromFsPath(fs::u8path(path).filename());
     std::error_code ec;
     if (fs::is_regular_file(fs::u8path(path), ec)) {
-        if (const auto *shader = asset_formats::FindShaderSourceKind(name); shader && name.size() > shader->suffix.size())
+        if (const auto *shader = asset_formats::FindShaderSourceKind(name);
+            shader && name.size() > shader->suffix.size())
             name.resize(name.size() - shader->suffix.size());
         else if (auto stem = infernux::FromFsPath(fs::u8path(path).stem()); !stem.empty())
             name = std::move(stem);

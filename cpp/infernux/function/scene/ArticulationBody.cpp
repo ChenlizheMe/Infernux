@@ -48,8 +48,8 @@ SemanticTypeDescriptor DescribeArticulationBody()
     };
     add("mass", "FLOAT", 1.0)["range"] = {1e-7, 1e9};
     add("use_gravity", "BOOL", true);
-    auto &jt = add("joint_type", "ENUM", {{"$type", "enum"}, {"enum_type", "ArticulationJointType"},
-                                          {"name", "Revolute"}});
+    auto &jt =
+        add("joint_type", "ENUM", {{"$type", "enum"}, {"enum_type", "ArticulationJointType"}, {"name", "Revolute"}});
     nlohmann::json members = nlohmann::json::array();
     for (const auto *name : {"Fixed", "Revolute", "Prismatic", "Spherical"})
         members.push_back({{"name", name}, {"value", members.size()}});

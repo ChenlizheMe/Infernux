@@ -63,10 +63,12 @@ struct RhiSceneRenderer::Impl
         {
             size_t seed = std::hash<const void *>{}(key.material);
             seed ^= std::hash<const void *>{}(key.parameters) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
-            seed ^= std::hash<uint64_t>{}(SceneMeshBufferKey(key.pose.models)) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+            seed ^=
+                std::hash<uint64_t>{}(SceneMeshBufferKey(key.pose.models)) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
             seed ^= std::hash<uint64_t>{}(SceneMeshBufferKey(key.pose.previousModels)) + 0x9e3779b9u + (seed << 6) +
                     (seed >> 2);
-            seed ^= std::hash<uint64_t>{}(SceneMeshBufferKey(key.pose.bounds)) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+            seed ^=
+                std::hash<uint64_t>{}(SceneMeshBufferKey(key.pose.bounds)) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
             return seed;
         }
     };
@@ -109,9 +111,7 @@ struct RhiSceneRenderer::Impl
         size_t operator()(const MaterialPipelineKey &key) const noexcept
         {
             size_t seed = std::hash<const ShaderProgramArtifact *>{}(key.artifact);
-            const auto combine = [&seed](size_t value) {
-                seed ^= value + 0x9e3779b9u + (seed << 6) + (seed >> 2);
-            };
+            const auto combine = [&seed](size_t value) { seed ^= value + 0x9e3779b9u + (seed << 6) + (seed >> 2); };
             combine(key.state.Hash());
             combine(MaterialPassPipelineDescriptorHash{}(key.pass));
             combine(key.visibleInstances);
@@ -291,9 +291,9 @@ struct RhiSceneRenderer::Impl
     Geometry &ResolveGeometry(const DrawCall &draw);
     Material &ResolveMaterial(const InxMaterial &material, const RendererParameterBlock *parameters,
                               const RenderPoseAllocations &pose);
-    std::shared_ptr<SceneMaterialPipeline> ResolveMaterialPipeline(
-        const std::shared_ptr<const ShaderProgramArtifact> &artifact, const RenderState &state,
-        const MaterialPassPipelineDescriptor &pass, bool visibleInstances);
+    std::shared_ptr<SceneMaterialPipeline>
+    ResolveMaterialPipeline(const std::shared_ptr<const ShaderProgramArtifact> &artifact, const RenderState &state,
+                            const MaterialPassPipelineDescriptor &pass, bool visibleInstances);
     void AddDraw(const DrawCall &source, bool sky, bool cameraVisible, bool gpuVisibility, uint64_t shadowMask);
     void PrepareDirectInstance(Draw &draw);
     void PrepareVisibilityInputs(ViewResources &resources);
@@ -318,8 +318,8 @@ struct RhiSceneRenderer::Impl
     [[nodiscard]] bool BindResources(const Draw &draw, uint32_t shadowView, bool visibleInstances,
                                      const rhi::TextureResource *sunShadowMask, const ShaderResourceLayout &resource,
                                      rhi::BindGroupDesc &group);
-    void RecordDraw(const rhi::GraphicsCommandEncoder &commands, const OrderedDraw &selected, ShaderCompileTarget target,
-                    const rhi::TextureResource *sunShadowMask, DrawBindState &bindState,
+    void RecordDraw(const rhi::GraphicsCommandEncoder &commands, const OrderedDraw &selected,
+                    ShaderCompileTarget target, const rhi::TextureResource *sunShadowMask, DrawBindState &bindState,
                     uint32_t shadowView = UINT32_MAX, uint32_t instanceCount = 1);
 };
 

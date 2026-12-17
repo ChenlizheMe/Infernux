@@ -361,15 +361,15 @@ inline void SubmitManagedAtlasUpload(RhiDeviceT &rhiDevice, ResourceManagerT &re
                          nullptr, 1, &toSampled);
 
     auto lifetime = rhiDevice.GetLifetime();
-    auto submission = resMgr.EndSingleTimeCommandsAsync(
-        cmd, [rhiPtr = &rhiDevice, lifetime = std::move(lifetime), staging = std::move(staging),
-              lease = std::move(retainLease)]() mutable {
-            if (lifetime) {
-                std::shared_lock lock(lifetime->gate);
-                if (lifetime->alive.load(std::memory_order_relaxed))
-                    rhiPtr->RecycleStagingBuffer(std::move(staging));
-            }
-        });
+    auto submission = resMgr.EndSingleTimeCommandsAsync(cmd, [rhiPtr = &rhiDevice, lifetime = std::move(lifetime),
+                                                              staging = std::move(staging),
+                                                              lease = std::move(retainLease)]() mutable {
+        if (lifetime) {
+            std::shared_lock lock(lifetime->gate);
+            if (lifetime->alive.load(std::memory_order_relaxed))
+                rhiPtr->RecycleStagingBuffer(std::move(staging));
+        }
+    });
     const auto ticket = submission->GetSubmissionTicket();
     texResource.SetUploadSubmission(ticket);
     rhiDevice.SetUploadSubmission(texResource.GetTexture(), ticket);

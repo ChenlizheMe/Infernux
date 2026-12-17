@@ -178,9 +178,8 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
     for (const auto &draw : world.drawCalls) {
         if (!draw.indexCount || !draw.surfaceId || !draw.material)
             continue;
-        const auto [record, inserted] = records.try_emplace(
-            std::pair{reinterpret_cast<uintptr_t>(draw.material.get()),
-                      reinterpret_cast<uintptr_t>(draw.parameterBlock.get())});
+        const auto [record, inserted] = records.try_emplace(std::pair{
+            reinterpret_cast<uintptr_t>(draw.material.get()), reinterpret_cast<uintptr_t>(draw.parameterBlock.get())});
         auto &header = record->second;
         const auto headerOffset = draw.surfaceId * headerStride;
         if (!inserted) {
@@ -197,9 +196,8 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
         const auto *payload = authored ? &custom->second : &layout.builtin;
         const float alpha =
             material.GetRenderState().alphaClipEnabled ? material.GetRenderState().alphaClipThreshold : 0.0f;
-        header = {
-            static_cast<uint32_t>(participation), 0,
-            authored ? payload->entry : uint32_t(participation == RayMaterialParticipation::Unlit), 0};
+        header = {static_cast<uint32_t>(participation), 0,
+                  authored ? payload->entry : uint32_t(participation == RayMaterialParticipation::Unlit), 0};
         std::memcpy(&header[3], &alpha, sizeof(alpha));
         if (participation == RayMaterialParticipation::Lit || participation == RayMaterialParticipation::Unlit) {
             const auto offset = (input.materials.size() + 15u) & ~size_t{15u};

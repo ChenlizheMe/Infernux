@@ -12,8 +12,7 @@ using ForwardPlusGraphResources = std::array<GraphResourceHandle, ForwardPlusGra
 // frame ring or supply a single set of slots resolved when the view is recorded.
 template <size_t FrameCount, typename ResolveWork>
 void DeclareForwardPlusBuild(RhiRenderGraphProgram &program, uint32_t pass,
-                             std::array<ForwardPlusGraphResources, FrameCount> &frames,
-                             const ResolveWork &resolveWork)
+                             std::array<ForwardPlusGraphResources, FrameCount> &frames, const ResolveWork &resolveWork)
 {
     auto &node = program.Declarations()[pass];
     auto &versions = program.ResourceVersions();
@@ -29,16 +28,16 @@ void DeclareForwardPlusBuild(RhiRenderGraphProgram &program, uint32_t pass,
             if (use.writes) {
                 node.reads.emplace_back(buffer, Usage::Read | Usage::VersionDependency);
                 buffer = versions.Advance(buffer);
-                node.writes.push_back(DescribeGraphBufferAccess(buffer, use.computeAccess, PipelineStage::ComputeShader,
-                                                                true));
+                node.writes.push_back(
+                    DescribeGraphBufferAccess(buffer, use.computeAccess, PipelineStage::ComputeShader, true));
             } else {
-                DeclareGraphBufferRead(node, DescribeGraphBufferAccess(buffer, use.computeAccess,
-                                                                      PipelineStage::ComputeShader));
+                DeclareGraphBufferRead(
+                    node, DescribeGraphBufferAccess(buffer, use.computeAccess, PipelineStage::ComputeShader));
             }
         }
     }
-    program.DeclarePassWork(pass).commands = GraphPassWork::AdapterComputeCommands(
-        [resolveWork](rhi::ComputePassContext &commands, const void *adapter) {
+    program.DeclarePassWork(pass).commands =
+        GraphPassWork::AdapterComputeCommands([resolveWork](rhi::ComputePassContext &commands, const void *adapter) {
             const auto work = resolveWork(adapter);
             if (!work.grid)
                 throw std::logic_error("Forward+ graph pass requires the current view's light grid");
@@ -53,7 +52,7 @@ void DeclareForwardPlusRead(GraphSchedulePass &pass, const std::array<ForwardPlu
         for (size_t index = 0; index < frame.size(); ++index)
             if (ForwardPlusGraphBuffers[index].rasterReads && frame[index].IsValid())
                 DeclareGraphBufferRead(pass, DescribeGraphBufferAccess(frame[index], rhi::Access::ShaderRead,
-                                                                      rhi::PipelineStage::FragmentShader));
+                                                                       rhi::PipelineStage::FragmentShader));
 }
 
 } // namespace infernux::lighting

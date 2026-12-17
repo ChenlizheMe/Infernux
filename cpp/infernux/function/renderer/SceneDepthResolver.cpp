@@ -49,7 +49,7 @@ SceneDepthResolver::~SceneDepthResolver()
 }
 
 std::shared_ptr<SceneDepthResolveProgram> SceneDepthResolver::CreateProgram(rhi::Device &device,
-                                                                                  const ShaderTargetCode &code)
+                                                                            const ShaderTargetCode &code)
 {
     return std::make_shared<SceneDepthResolveProgram>(device, code);
 }
@@ -60,7 +60,7 @@ bool SceneDepthResolver::TryPublishProgram(SceneDepthResolveProgram &program)
 }
 
 std::shared_ptr<const SceneDepthResolveProgram> SceneDepthResolveCache::TryAcquire(rhi::Device &device,
-                                                                                 ShaderTargetCode (*load)())
+                                                                                   ShaderTargetCode (*load)())
 {
     if (!m_program)
         m_program = SceneDepthResolver::CreateProgram(device, load());

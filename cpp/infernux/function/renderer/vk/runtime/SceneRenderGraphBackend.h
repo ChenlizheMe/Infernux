@@ -1,14 +1,14 @@
 #pragma once
 
-#include <function/renderer/SceneRenderGraph.h>
+#include "VkSceneMeshVisibility.h"
 #include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/particle/ParticleGpuDrawRegistry.h>
-#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/ViewGlobalsBinding.h>
 #include <function/renderer/vk/VkDescriptorManager.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VkPipelineManager.h>
-#include "VkSceneMeshVisibility.h"
+#include <function/renderer/vk/VulkanGraphBindings.h>
 
 namespace infernux
 {
@@ -23,12 +23,13 @@ using ScenePassRenderCallback =
 struct SceneRenderGraph::BackendState
 {
     [[nodiscard]] const char *FullscreenSpecialization(const RenderGraphDescription &description,
-                                                        const GraphPassDesc &pass) const;
+                                                       const GraphPassDesc &pass) const;
 
     SceneRenderGraph &owner;
     InxVkCoreModular *vkCore = nullptr;
     RhiRenderGraph viewGraph;
-    std::unique_ptr<vk::VulkanGraphBindings> graphBindings = std::make_unique<vk::VulkanGraphBindings>(viewGraph.PreparedProgram());
+    std::unique_ptr<vk::VulkanGraphBindings> graphBindings =
+        std::make_unique<vk::VulkanGraphBindings>(viewGraph.PreparedProgram());
     vk::ResourceHandle viewportOutputColor;
     vk::ResourceHandle viewportOutputRaster;
     vk::ResourceHandle viewportOutputDepth;
@@ -131,7 +132,9 @@ struct SceneRenderGraph::BackendState
     std::array<PerViewFrameState, EngineConfig::kFrameSlotCapacity> perViewFrames{};
     vk::ResourceHandle shadowMapInputHandle;
 
-    explicit BackendState(SceneRenderGraph &graphOwner) : owner(graphOwner) {}
+    explicit BackendState(SceneRenderGraph &graphOwner) : owner(graphOwner)
+    {
+    }
 
     [[nodiscard]] VkDescriptorSet GetPerViewDescriptorSet() const;
     [[nodiscard]] vk::ViewGlobalsBinding &GetViewGlobalsBinding();

@@ -336,16 +336,16 @@ GpuParticlePublicationStatus ParticleGpuSystemManager::ApplyGraphs(const std::ve
     // Keep the live graph intact while mesh uploads and Slang pipeline preparations advance.
     bool waitingForMesh = false;
     bool computeReady = true;
-    const ParticleBuiltinComputePrograms builtins{*m_impl->spawnProgram, *m_impl->boundsProgram,
-                                                   *m_impl->migrationProgram, m_impl->cullProgram.get(),
-                                                   m_impl->sortProgram.get(), m_impl->ribbonTopologyProgram.get()};
+    const ParticleBuiltinComputePrograms builtins{*m_impl->spawnProgram,     *m_impl->boundsProgram,
+                                                  *m_impl->migrationProgram, m_impl->cullProgram.get(),
+                                                  m_impl->sortProgram.get(), m_impl->ribbonTopologyProgram.get()};
     try {
         for (const auto &program : programs) {
             for (const auto &emitterProgram : program.emitters) {
                 if (!m_impl->PrepareMeshUploads(emitterProgram, waitingForMesh, error))
                     return GpuParticlePublicationStatus::Failed;
-                computeReady &= PrepareParticleEmitterCompute(*m_impl->computePrograms, emitterProgram, builtins,
-                                                               true, emitterProgram.supportsFusedUpdateRendering);
+                computeReady &= PrepareParticleEmitterCompute(*m_impl->computePrograms, emitterProgram, builtins, true,
+                                                              emitterProgram.supportsFusedUpdateRendering);
             }
         }
         // Explicit callers with a stopped frame driver have no future tick to
@@ -354,9 +354,9 @@ GpuParticlePublicationStatus ParticleGpuSystemManager::ApplyGraphs(const std::ve
             computeReady = true;
             for (const auto &program : programs)
                 for (const auto &emitterProgram : program.emitters)
-                    computeReady &= PrepareParticleEmitterCompute(*m_impl->computePrograms, emitterProgram, builtins,
-                                                                   true, emitterProgram.supportsFusedUpdateRendering,
-                                                                   true);
+                    computeReady &=
+                        PrepareParticleEmitterCompute(*m_impl->computePrograms, emitterProgram, builtins, true,
+                                                      emitterProgram.supportsFusedUpdateRendering, true);
         }
     } catch (const std::exception &exception) {
         SetError(error, exception.what());

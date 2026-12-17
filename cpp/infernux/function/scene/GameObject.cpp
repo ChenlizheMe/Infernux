@@ -1689,9 +1689,9 @@ void GameObject::ValidateHierarchy() const
 bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &ids, bool preserveDocumentIds)
 {
     const WorldExecutionScope worldScope(
-        m_scene ? (m_scene->GetRuntimeWorld() ? m_scene->GetRuntimeWorld()
-                                              : (m_scene->IsPreview() ? &SceneManager::Instance().AuthoringWorld()
-                                                                      : nullptr))
+        m_scene ? (m_scene->GetRuntimeWorld()
+                       ? m_scene->GetRuntimeWorld()
+                       : (m_scene->IsPreview() ? &SceneManager::Instance().AuthoringWorld() : nullptr))
                 : nullptr);
     RequireWritableStructure();
     try {
@@ -1855,7 +1855,8 @@ bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &
             targetScene->m_objectsById.reserve(targetScene->m_objectsById.size() + objectIds.size());
             targetScene->m_pendingPyComponents.reserve(targetScene->m_pendingPyComponents.size() +
                                                        stagingScene.m_pendingPyComponents.size());
-            preparedPhysics = targetScene->PrepareObjectGraphPhysics({stagedRoot.get()}, {targetParent}, currentObjects);
+            preparedPhysics =
+                targetScene->PrepareObjectGraphPhysics({stagedRoot.get()}, {targetParent}, currentObjects);
             if (auto rootAllocation = preparedPhysics.allocations.extract(stagedRoot.get())) {
                 rootAllocation.key() = this;
                 preparedPhysics.allocations.insert(std::move(rootAllocation));
@@ -1888,11 +1889,12 @@ bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &
                                    }),
                     targetScene->m_pendingDestroy.end());
                 targetScene->m_pendingStartComponentIds.erase(
-                    std::remove_if(
-                        targetScene->m_pendingStartComponentIds.begin(), targetScene->m_pendingStartComponentIds.end(),
-                        [&](uint64_t id) {
-                            return currentComponentSet.find(Component::FindByComponentId(id)) != currentComponentSet.end();
-                        }),
+                    std::remove_if(targetScene->m_pendingStartComponentIds.begin(),
+                                   targetScene->m_pendingStartComponentIds.end(),
+                                   [&](uint64_t id) {
+                                       return currentComponentSet.find(Component::FindByComponentId(id)) !=
+                                              currentComponentSet.end();
+                                   }),
                     targetScene->m_pendingStartComponentIds.end());
                 if (targetScene->m_mainCamera &&
                     currentObjectSet.find(targetScene->m_mainCamera->GetGameObject()) != currentObjectSet.end()) {
@@ -1977,9 +1979,9 @@ bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &
                 }
             }
         };
-        if (targetScene && targetScene->TryCommitGpuObjectReplacement(
-                               *this, stagedRoot, currentObjects, currentComponentSet, rootTransformId,
-                               preparedPhysics, assignComponentIds, commit))
+        if (targetScene &&
+            targetScene->TryCommitGpuObjectReplacement(*this, stagedRoot, currentObjects, currentComponentSet,
+                                                       rootTransformId, preparedPhysics, assignComponentIds, commit))
             return true;
         commit(false);
         return true;
@@ -2001,9 +2003,9 @@ std::unique_ptr<GameObject> GameObject::Clone(Scene *scene, InstantiationIds &id
 {
     Scene *ownerScene = scene ? scene : m_scene;
     const WorldExecutionScope worldScope(
-        ownerScene ? (ownerScene->GetRuntimeWorld() ? ownerScene->GetRuntimeWorld()
-                                                    : (ownerScene->IsPreview() ? &SceneManager::Instance().AuthoringWorld()
-                                                                               : nullptr))
+        ownerScene ? (ownerScene->GetRuntimeWorld()
+                          ? ownerScene->GetRuntimeWorld()
+                          : (ownerScene->IsPreview() ? &SceneManager::Instance().AuthoringWorld() : nullptr))
                    : nullptr);
     std::unordered_map<uint64_t, uint64_t> componentIdRemap;
     std::vector<Component *> clonedComponents;

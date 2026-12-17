@@ -75,7 +75,11 @@ inline bool GraphCopyOverwritesBuffer(const rhi::TextureBufferCopyRegion &region
 using GraphTransferResource = std::variant<rhi::BufferHandle, rhi::TextureHandle>;
 using ResolveGraphTransferResource = std::function<GraphTransferResource(GraphResourceHandle, bool)>;
 
-enum class GraphTransferEncoding { Copy, RasterRegion };
+enum class GraphTransferEncoding
+{
+    Copy,
+    RasterRegion
+};
 
 struct GraphTransferPlan
 {
@@ -124,9 +128,10 @@ struct GraphTransferPlan
 
 /// The encoding determines the resource states. Both encodings advance the
 /// same destination version and preserve pixels outside the copy rectangle.
-[[nodiscard]] GraphResourceHandle DeclareGraphTransfer(
-    RhiRenderGraphProgram &program, uint32_t passId, const GraphTransferPlan &transfer, GraphResourceHandle source,
-    GraphResourceHandle destination, GraphTransferEncoding encoding = GraphTransferEncoding::Copy);
+[[nodiscard]] GraphResourceHandle DeclareGraphTransfer(RhiRenderGraphProgram &program, uint32_t passId,
+                                                       const GraphTransferPlan &transfer, GraphResourceHandle source,
+                                                       GraphResourceHandle destination,
+                                                       GraphTransferEncoding encoding = GraphTransferEncoding::Copy);
 
 [[nodiscard]] std::function<void(const rhi::CommandEncoder &)>
 MakeGraphTransferCommands(GraphTransferPlan transfer, GraphResourceHandle source, GraphResourceHandle destination,
@@ -153,7 +158,11 @@ inline GraphTransferPlan PrepareGraphTransfer(const RenderGraphDescription &grap
         const auto &from = resource(graph.textures, command.sourceResource);
         const auto &to = resource(graph.textures, command.destinationResource);
         const auto region = GraphTextureCopyRegion(from, to, view);
-        return {command.type, from.name, to.name, region, GraphCopyOverwritesTexture(region, to, view),
+        return {command.type,
+                from.name,
+                to.name,
+                region,
+                GraphCopyOverwritesTexture(region, to, view),
                 static_cast<rhi::SampleCount>(from.EffectiveSamples(static_cast<uint32_t>(view.samples)))};
     }
     case GraphCommandType::CopyTextureToBuffer:

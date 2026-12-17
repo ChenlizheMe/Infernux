@@ -16,11 +16,23 @@ class HeightfieldCollider final : public Collider
         constraints.incompatibleTypes = {"Rigidbody"};
         return constraints;
     }
-    [[nodiscard]] const char *GetTypeName() const override { return "HeightfieldCollider"; }
-    [[nodiscard]] glm::vec3 GetSize() const { return m_size; }
+    [[nodiscard]] const char *GetTypeName() const override
+    {
+        return "HeightfieldCollider";
+    }
+    [[nodiscard]] glm::vec3 GetSize() const
+    {
+        return m_size;
+    }
     void SetSize(const glm::vec3 &size);
-    [[nodiscard]] uint32_t GetSampleCount() const { return m_sampleCount; }
-    [[nodiscard]] const std::vector<float> &GetHeights() const { return m_heights; }
+    [[nodiscard]] uint32_t GetSampleCount() const
+    {
+        return m_sampleCount;
+    }
+    [[nodiscard]] const std::vector<float> &GetHeights() const
+    {
+        return m_heights;
+    }
     void SetHeights(const std::vector<float> &heights, uint32_t sampleCount);
     void SetHeightSamples(const std::vector<float> &heights);
     [[nodiscard]] JPH::RefConst<JPH::Shape> CreateJoltShape() const override;

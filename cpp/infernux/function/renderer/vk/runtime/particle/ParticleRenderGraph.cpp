@@ -1,7 +1,7 @@
 #include "ParticleRenderGraph.h"
+#include "ParticleComputePipeline.h"
 #include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/vk/VulkanGraphBindings.h>
-#include "ParticleComputePipeline.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,8 +29,8 @@ bool ParticleSpawnGraphResources::IsValid() const noexcept
 }
 
 template <typename Graph>
-bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &domain, Graph &graph,
-                               const std::string &namePrefix, ParticleSpawnGraphResources &resources)
+bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &domain, Graph &graph, const std::string &namePrefix,
+                               ParticleSpawnGraphResources &resources)
 {
     if (!domain.IsValid() || namePrefix.empty() || resources.burstRequests.IsValid())
         return false;
@@ -45,9 +45,8 @@ bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &domain, Graph &graph
                                                              domain.BurstRequestAcceptanceBuffer(), countBytes);
         resources.metadata = builder.ImportBuffer(StageName(namePrefix, "SpawnMetadata"), domain.MetadataBuffer(),
                                                   domain.MetadataOffset(slotCount));
-        resources.parameters =
-            builder.ImportBuffer(StageName(namePrefix, "GraphParameters"), domain.ParameterBuffer(),
-                                 uint64_t(domain.ParameterWordCount()) * sizeof(uint32_t));
+        resources.parameters = builder.ImportBuffer(StageName(namePrefix, "GraphParameters"), domain.ParameterBuffer(),
+                                                    uint64_t(domain.ParameterWordCount()) * sizeof(uint32_t));
         resources.playingRequests = builder.ImportBuffer(StageName(namePrefix, "EmitterPlayingRequests"),
                                                          domain.EmitterPlayingRequestBuffer(), countBytes);
         resources.playingStates = builder.ImportBuffer(StageName(namePrefix, "EmitterPlayingStates"),
@@ -70,16 +69,14 @@ bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &domain, Graph &graph
     return resources.IsValid();
 }
 
-template <typename Builder>
-void ParticleSpawnGraphResources::DeclarePrepare(Builder &builder)
+template <typename Builder> void ParticleSpawnGraphResources::DeclarePrepare(Builder &builder)
 {
     consuming = builder.ReadWrite(consuming, rhi::PipelineStage::ComputeShader);
     metadata = builder.ReadWrite(metadata, rhi::PipelineStage::ComputeShader);
     builder.ReadStorageBuffer(playingStates);
 }
 
-template <typename Builder>
-void ParticleSpawnGraphResources::DeclareKernelWrite(Builder &builder)
+template <typename Builder> void ParticleSpawnGraphResources::DeclareKernelWrite(Builder &builder)
 {
     burstRequests = builder.ReadWrite(burstRequests, rhi::PipelineStage::ComputeShader);
     parameters = builder.ReadWrite(parameters, rhi::PipelineStage::ComputeShader);
@@ -87,15 +84,13 @@ void ParticleSpawnGraphResources::DeclareKernelWrite(Builder &builder)
     builder.ReadStorageBuffer(playingStates);
 }
 
-template <typename Builder>
-void ParticleSpawnGraphResources::DeclareExportRead(Builder &builder)
+template <typename Builder> void ParticleSpawnGraphResources::DeclareExportRead(Builder &builder)
 {
     builder.ReadStorageBuffer(parameters);
     builder.ReadStorageBuffer(playingStates);
 }
 
-template <typename Builder>
-void ParticleSpawnGraphResources::DeclareInitRead(Builder &builder)
+template <typename Builder> void ParticleSpawnGraphResources::DeclareInitRead(Builder &builder)
 {
     builder.ReadStorageBuffer(metadata);
     builder.ReadIndirectBuffer(metadata);
@@ -222,9 +217,9 @@ bool ParticleRenderGraph::AttachSimulation(Graph &graph, ParticleGpuRuntime &run
                 meshBuffers.push_back(buffer);
         }
         for (const auto &binding : runtime.ExternalTensorBindings()) {
-            const auto buffer = builder.ImportBuffer(
-                StageName(namePrefix, "ExternalTensor/") + std::to_string(binding.binding), binding.buffer,
-                binding.offset + binding.byteSize);
+            const auto buffer =
+                builder.ImportBuffer(StageName(namePrefix, "ExternalTensor/") + std::to_string(binding.binding),
+                                     binding.buffer, binding.offset + binding.byteSize);
             if (!buffer.IsValid())
                 return rhi::ComputePassExecuteCallback{};
             if (std::none_of(meshBuffers.begin(), meshBuffers.end(),
@@ -610,54 +605,50 @@ bool ParticleRenderGraph::AttachSimulation(Graph &graph, ParticleGpuRuntime &run
         };
     });
 
-    GraphPassHandle simulationTail =
-        graph.AddComputeWorkPass(StageName(namePrefix, "Update"), [&](auto &builder) {
-            readMeshBuffers(builder);
-            spawnResources.DeclareKernelWrite(builder);
-            states = builder.ReadWrite(states, rhi::PipelineStage::ComputeShader);
-            freeList = builder.ReadWrite(freeList, rhi::PipelineStage::ComputeShader);
-            counters = builder.ReadWrite(counters, rhi::PipelineStage::ComputeShader);
-            aliveIndices[0] = builder.ReadWrite(aliveIndices[0], rhi::PipelineStage::ComputeShader);
-            aliveIndices[1] = builder.ReadWrite(aliveIndices[1], rhi::PipelineStage::ComputeShader);
-            builder.ReadIndirectBuffer(aliveDispatch);
-            aliveControl = builder.ReadWrite(aliveControl, rhi::PipelineStage::ComputeShader);
-            builder.ReadUniformBuffer(transforms);
-            builder.ReadStorageBuffer(simulationControl);
-            if (runtime.HasContinuations()) {
-                continuationRecords = builder.ReadWrite(continuationRecords, rhi::PipelineStage::ComputeShader);
-                continuationFreeList = builder.ReadWrite(continuationFreeList, rhi::PipelineStage::ComputeShader);
-                continuationActiveQueueA =
-                    builder.ReadWrite(continuationActiveQueueA, rhi::PipelineStage::ComputeShader);
-                continuationActiveQueueB =
-                    builder.ReadWrite(continuationActiveQueueB, rhi::PipelineStage::ComputeShader);
-                continuationCounters = builder.ReadWrite(continuationCounters, rhi::PipelineStage::ComputeShader);
-                continuationLaneSlots = builder.ReadWrite(continuationLaneSlots, rhi::PipelineStage::ComputeShader);
-                continuationJoinStates = builder.ReadWrite(continuationJoinStates, rhi::PipelineStage::ComputeShader);
-            }
-            if (runtime.HasContactRuntime()) {
-                contactRecords = builder.ReadWrite(contactRecords, rhi::PipelineStage::ComputeShader);
-                contactParticleRecordIndices =
-                    builder.ReadWrite(contactParticleRecordIndices, rhi::PipelineStage::ComputeShader);
-                contactParticleStates = builder.ReadWrite(contactParticleStates, rhi::PipelineStage::ComputeShader);
-                contactCounters = builder.ReadWrite(contactCounters, rhi::PipelineStage::ComputeShader);
-            }
-            return [this](rhi::ComputePassContext &context) {
-                if (!m_framePending || !m_request.simulate || !m_runtime ||
-                    ShouldUseFusedUpdateRendering(m_request, *m_runtime))
-                    return;
-                const bool indirectDispatch = m_runtime->IsAliveListReady();
-                const bool recorded = m_runtime->RecordUpdate(context.GetComputeCommandEncoder(), m_request.systemSeed,
-                                                              m_request.simulationStep, m_request.deltaTime,
-                                                              m_spawnDomain->RuntimeGroup(m_graphEmitterIndex),
-                                                              m_request.collectCollisionDiagnostics);
-                if (!recorded)
-                    return;
-                context.RecordComputeDispatch(
-                    indirectDispatch ? 0u : 1u + (m_runtime->Capacity() - 1u) / ParticleGpuRuntime::WorkgroupSize,
-                    indirectDispatch ? 0u : 1u, indirectDispatch ? 0u : 1u, m_runtime->Capacity(), indirectDispatch);
-                m_runtime->PublishAliveWrite();
-            };
-        });
+    GraphPassHandle simulationTail = graph.AddComputeWorkPass(StageName(namePrefix, "Update"), [&](auto &builder) {
+        readMeshBuffers(builder);
+        spawnResources.DeclareKernelWrite(builder);
+        states = builder.ReadWrite(states, rhi::PipelineStage::ComputeShader);
+        freeList = builder.ReadWrite(freeList, rhi::PipelineStage::ComputeShader);
+        counters = builder.ReadWrite(counters, rhi::PipelineStage::ComputeShader);
+        aliveIndices[0] = builder.ReadWrite(aliveIndices[0], rhi::PipelineStage::ComputeShader);
+        aliveIndices[1] = builder.ReadWrite(aliveIndices[1], rhi::PipelineStage::ComputeShader);
+        builder.ReadIndirectBuffer(aliveDispatch);
+        aliveControl = builder.ReadWrite(aliveControl, rhi::PipelineStage::ComputeShader);
+        builder.ReadUniformBuffer(transforms);
+        builder.ReadStorageBuffer(simulationControl);
+        if (runtime.HasContinuations()) {
+            continuationRecords = builder.ReadWrite(continuationRecords, rhi::PipelineStage::ComputeShader);
+            continuationFreeList = builder.ReadWrite(continuationFreeList, rhi::PipelineStage::ComputeShader);
+            continuationActiveQueueA = builder.ReadWrite(continuationActiveQueueA, rhi::PipelineStage::ComputeShader);
+            continuationActiveQueueB = builder.ReadWrite(continuationActiveQueueB, rhi::PipelineStage::ComputeShader);
+            continuationCounters = builder.ReadWrite(continuationCounters, rhi::PipelineStage::ComputeShader);
+            continuationLaneSlots = builder.ReadWrite(continuationLaneSlots, rhi::PipelineStage::ComputeShader);
+            continuationJoinStates = builder.ReadWrite(continuationJoinStates, rhi::PipelineStage::ComputeShader);
+        }
+        if (runtime.HasContactRuntime()) {
+            contactRecords = builder.ReadWrite(contactRecords, rhi::PipelineStage::ComputeShader);
+            contactParticleRecordIndices =
+                builder.ReadWrite(contactParticleRecordIndices, rhi::PipelineStage::ComputeShader);
+            contactParticleStates = builder.ReadWrite(contactParticleStates, rhi::PipelineStage::ComputeShader);
+            contactCounters = builder.ReadWrite(contactCounters, rhi::PipelineStage::ComputeShader);
+        }
+        return [this](rhi::ComputePassContext &context) {
+            if (!m_framePending || !m_request.simulate || !m_runtime ||
+                ShouldUseFusedUpdateRendering(m_request, *m_runtime))
+                return;
+            const bool indirectDispatch = m_runtime->IsAliveListReady();
+            const bool recorded = m_runtime->RecordUpdate(
+                context.GetComputeCommandEncoder(), m_request.systemSeed, m_request.simulationStep, m_request.deltaTime,
+                m_spawnDomain->RuntimeGroup(m_graphEmitterIndex), m_request.collectCollisionDiagnostics);
+            if (!recorded)
+                return;
+            context.RecordComputeDispatch(
+                indirectDispatch ? 0u : 1u + (m_runtime->Capacity() - 1u) / ParticleGpuRuntime::WorkgroupSize,
+                indirectDispatch ? 0u : 1u, indirectDispatch ? 0u : 1u, m_runtime->Capacity(), indirectDispatch);
+            m_runtime->PublishAliveWrite();
+        };
+    });
 
     if (runtime.HasContactRuntime()) {
         graph.AddComputeWorkPass(StageName(namePrefix, "ContactSolve"), [&](auto &builder) {
@@ -1043,10 +1034,9 @@ bool ParticleRenderGraph::AttachRenderExport(Graph &graph, ParticleSpawnGraphRes
 
 template <typename Graph>
 bool ParticleRenderGraph::Attach(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
-                                 ParticleGpuGraphSpawnDomain &spawnDomain,
-                                 ParticleSpawnGraphResources &spawnResources, uint32_t graphEmitterIndex,
-                                 const std::string &namePrefix, ParticleGpuMigrator *migration,
-                                 ParticleGpuRibbonTopology *ribbonTopology)
+                                 ParticleGpuGraphSpawnDomain &spawnDomain, ParticleSpawnGraphResources &spawnResources,
+                                 uint32_t graphEmitterIndex, const std::string &namePrefix,
+                                 ParticleGpuMigrator *migration, ParticleGpuRibbonTopology *ribbonTopology)
 {
     return AttachSimulation(graph, runtime, bounds, spawnDomain, spawnResources, graphEmitterIndex, namePrefix,
                             migration, ribbonTopology) &&
@@ -1069,10 +1059,10 @@ template bool ParticleRenderGraph::Attach(RhiRenderGraph &, ParticleGpuRuntime &
 using VulkanFixtureGraph = vk::VulkanGraphBindings;
 template bool AttachParticleSpawnDomain(ParticleGpuGraphSpawnDomain &, VulkanFixtureGraph &, const std::string &,
                                         ParticleSpawnGraphResources &);
-template bool ParticleRenderGraph::AttachSimulation(VulkanFixtureGraph &, ParticleGpuRuntime &,
-                                                    ParticleGpuBounds &, ParticleGpuGraphSpawnDomain &,
-                                                    ParticleSpawnGraphResources &, uint32_t, const std::string &,
-                                                    ParticleGpuMigrator *, ParticleGpuRibbonTopology *);
+template bool ParticleRenderGraph::AttachSimulation(VulkanFixtureGraph &, ParticleGpuRuntime &, ParticleGpuBounds &,
+                                                    ParticleGpuGraphSpawnDomain &, ParticleSpawnGraphResources &,
+                                                    uint32_t, const std::string &, ParticleGpuMigrator *,
+                                                    ParticleGpuRibbonTopology *);
 template bool ParticleRenderGraph::AttachRenderExport(VulkanFixtureGraph &, ParticleSpawnGraphResources &,
                                                       const std::string &, bool);
 template bool ParticleRenderGraph::Attach(VulkanFixtureGraph &, ParticleGpuRuntime &, ParticleGpuBounds &,

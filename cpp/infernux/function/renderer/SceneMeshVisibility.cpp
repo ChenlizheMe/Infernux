@@ -601,8 +601,8 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
     frame.Reserve(IndirectArguments, batches.size() * ArgumentStride,
                   Usage::Storage | Usage::Indirect | Usage::TransferSource, Memory::DeviceLocal);
     const uint64_t count = seeds.size();
-    frame.instanceGrid = count ? DispatchGrid(CeilDivide(static_cast<uint32_t>(count), TileSize), caps)
-                               : std::array<uint32_t, 2>{};
+    frame.instanceGrid =
+        count ? DispatchGrid(CeilDivide(static_cast<uint32_t>(count), TileSize), caps) : std::array<uint32_t, 2>{};
     view.instanceCount = static_cast<uint32_t>(count);
     view.instanceGroupsX = frame.instanceGrid[0];
     if (count) {

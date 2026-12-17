@@ -75,8 +75,9 @@ void RhiScreenUIRenderer::Initialize(rhi::Device &device, RhiUIMaterialCache::Te
                                      TextureUploader uploader)
 {
     m_device = &device;
-    m_uploader = uploader ? std::move(uploader)
-                          : [&device](const rhi::TextureUploadRequest &request) { return device.UploadTexture(request); };
+    m_uploader = uploader ? std::move(uploader) : [&device](const rhi::TextureUploadRequest &request) {
+        return device.UploadTexture(request);
+    };
     m_materials = std::make_unique<RhiUIMaterialCache>();
     m_materials->Initialize(device, std::move(textures));
     m_context = ImGui::GetCurrentContext();
@@ -346,7 +347,8 @@ void RhiScreenUIRenderer::AddFilledRect(int list, float minX, float minY, float 
     const float hdrScale = ExtractUIHdrScale(r, g, b);
     const int firstVertex = draw->VtxBuffer.Size;
     draw->AddRectFilled({minX, minY}, {maxX, maxY}, ImGui::ColorConvertFloat4ToU32({r, g, b, a}), rounding);
-    ApplyUIVertexTransform(*draw, firstVertex, MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
+    ApplyUIVertexTransform(*draw, firstVertex,
+                           MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
     RecordHdrRange(list, firstVertex, draw->VtxBuffer.Size, hdrScale);
 }
 
@@ -366,7 +368,8 @@ void RhiScreenUIRenderer::AddImage(int list, uint64_t textureId, float minX, flo
     } else {
         draw->AddImage(MakeUIImTextureId(textureId), {minX, minY}, {maxX, maxY}, {uv0X, uv0Y}, {uv1X, uv1Y}, tint);
     }
-    ApplyUIVertexTransform(*draw, firstVertex, MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
+    ApplyUIVertexTransform(*draw, firstVertex,
+                           MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
     RecordHdrRange(list, firstVertex, draw->VtxBuffer.Size, hdrScale);
 }
 
@@ -414,7 +417,8 @@ void RhiScreenUIRenderer::AddText(int list, float minX, float minY, float maxX, 
     draw->PopTextureID();
     if (clip)
         draw->PopClipRect();
-    ApplyUIVertexTransform(*draw, firstVertex, MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
+    ApplyUIVertexTransform(*draw, firstVertex,
+                           MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV));
     RecordHdrRange(list, firstVertex, draw->VtxBuffer.Size, hdrScale);
 }
 
@@ -472,16 +476,17 @@ uint64_t RhiScreenUIRenderer::UploadTexture(const TextureCpuData &source, uint64
     const TextureCpuData *texture = ResolveCompatibleTextureCpuData(source, m_device->GetCapabilities(), decoded);
     if (!texture)
         return 0;
-    const auto sampler = MaterialSamplerDescription(
-        filterMode, wrapMode, anisoLevel, static_cast<uint32_t>(texture->mipLevels.size()), m_device->GetCapabilities());
+    const auto sampler =
+        MaterialSamplerDescription(filterMode, wrapMode, anisoLevel, static_cast<uint32_t>(texture->mipLevels.size()),
+                                   m_device->GetCapabilities());
     TextureUploadBatch batch(*texture, sampler);
     auto resource = m_uploader(batch.GetRequest());
     if (!resource)
         return 0;
     const uint64_t id = replaceTextureId > kFontTextureId ? replaceTextureId : m_nextTextureId++;
     GPUTexture gpu;
-    gpu.resource =
-        std::make_shared<const rhi::TextureGpuView>("ui:" + std::to_string(id), ++m_textureRevision, std::move(resource));
+    gpu.resource = std::make_shared<const rhi::TextureGpuView>("ui:" + std::to_string(id), ++m_textureRevision,
+                                                               std::move(resource));
     gpu.filterMode = filterMode;
     gpu.wrapMode = wrapMode;
     gpu.anisoLevel = anisoLevel;
@@ -612,8 +617,8 @@ RhiScreenUIRenderer::PublishGeometry(int list, const void *vertices, size_t vert
     return geometry;
 }
 
-std::shared_ptr<const RhiScreenUIRenderer::Geometry>
-RhiScreenUIRenderer::CaptureGeometry(int list, const ImDrawList &source)
+std::shared_ptr<const RhiScreenUIRenderer::Geometry> RhiScreenUIRenderer::CaptureGeometry(int list,
+                                                                                          const ImDrawList &source)
 {
     const ImDrawIdx *indices = source.IdxBuffer.Data;
     std::vector<ImDrawIdx> paddedIndices;
@@ -679,8 +684,9 @@ RhiScreenUIRenderer::Commands RhiScreenUIRenderer::RecordCommands()
         return {};
     auto result = std::make_shared<CommandLists>();
     for (const auto &span : m_worldElements) {
-        result->worldElements.push_back(
-            {{glm::vec3(span.localToWorld[3]), 1u << span.layer, span.alwaysOnTop}, span.commandStart, span.commandEnd});
+        result->worldElements.push_back({{glm::vec3(span.localToWorld[3]), 1u << span.layer, span.alwaysOnTop},
+                                         span.commandStart,
+                                         span.commandEnd});
     }
     for (int list = 0; list < 3; ++list) {
         const auto *source = DrawList(list);
@@ -703,8 +709,8 @@ RhiScreenUIRenderer::Commands RhiScreenUIRenderer::RecordCommands()
                 ++binding;
             const auto &command = source->CmdBuffer[index];
             if (command.ElemCount && !command.UserCallback) {
-                draws[index] = {command.ClipRect, command.IdxOffset, command.ElemCount, command.VtxOffset, binding,
-                                UnpackUIImTextureId(command.GetTexID())};
+                draws[index] = {command.ClipRect,  command.IdxOffset, command.ElemCount,
+                                command.VtxOffset, binding,           UnpackUIImTextureId(command.GetTexID())};
             }
         }
     }
@@ -761,8 +767,12 @@ CompletedUIFrame RhiScreenUIRenderer::CaptureCommands(std::shared_ptr<const Rend
                 }
                 sampled = textures.emplace(key, SampledTexture{std::move(group), !font && found->second.srgb}).first;
             }
-            commands[index] = {glm::make_vec4(binding.baseColor.data()), binding.alphaClipThreshold,
-                               binding.alphaClipEnabled, sampled->second.srgb, material->second, sampled->second.group};
+            commands[index] = {glm::make_vec4(binding.baseColor.data()),
+                               binding.alphaClipThreshold,
+                               binding.alphaClipEnabled,
+                               sampled->second.srgb,
+                               material->second,
+                               sampled->second.group};
         }
     }
     return snapshot;

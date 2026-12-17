@@ -3,7 +3,6 @@
  * @brief Post-process selection outline renderer implementation
  */
 
-#include <function/renderer/OutlineRenderer.h>
 #include "InxVkCoreModular.h"
 #include "MaterialDescriptor.h"
 #include "MaterialPipelineManager.h"
@@ -12,6 +11,7 @@
 #include "shader/ShaderReflection.h"
 #include <core/error/InxError.h>
 #include <core/types/ColorSpace.h>
+#include <function/renderer/OutlineRenderer.h>
 #include <function/renderer/SceneRenderTarget.h>
 #include <function/renderer/gui/BuiltinUIProgram.h>
 #include <function/renderer/vk/DescriptorBindTrace.h>
@@ -382,8 +382,7 @@ struct OutlineRenderer::Impl
                 }
             }
             if (i < outlineInstanceAuxBufs.size() && outlineInstanceAuxBufs[i].buffer != VK_NULL_HANDLE) {
-                VkDescriptorBufferInfo instanceAuxInfo{outlineInstanceAuxBufs[i].buffer, 0,
-                                                       sizeof(GPUInstanceAuxData)};
+                VkDescriptorBufferInfo instanceAuxInfo{outlineInstanceAuxBufs[i].buffer, 0, sizeof(GPUInstanceAuxData)};
                 vkrender::UpdateDescriptorSetWithBuffer(device, outlineGlobalsDescSets[i], 4,
                                                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, instanceAuxInfo);
             }

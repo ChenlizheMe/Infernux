@@ -27,7 +27,7 @@ namespace infernux::rhi
 
 template <typename CreateImage>
 [[nodiscard]] TextureAllocation CreateTextureWithView(Device &device, const TextureDesc &desc, TextureViewDesc &view,
-                                                       const CreateImage &createImage)
+                                                      const CreateImage &createImage)
 {
     view.texture = createImage(desc);
     if (!view.texture.IsValid())
@@ -62,9 +62,9 @@ class TextureResource final
 
     /// Adopt a graph attachment whose backend owns the submission retirement policy.
     template <typename Retire>
-    [[nodiscard]] static std::shared_ptr<TextureResource>
-    AdoptAttachment(Device &device, TextureAllocation allocation, uint64_t residentBytes,
-                    TextureViewDesc viewDesc, Retire retire)
+    [[nodiscard]] static std::shared_ptr<TextureResource> AdoptAttachment(Device &device, TextureAllocation allocation,
+                                                                          uint64_t residentBytes,
+                                                                          TextureViewDesc viewDesc, Retire retire)
     {
         auto release = [retire](TextureResource *resource) {
             const std::unique_ptr<TextureResource> owned(resource);

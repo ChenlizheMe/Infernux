@@ -22,8 +22,8 @@ class BufferResource final
     }
 
     /// Allocate an owned buffer, optionally retiring it in an external submission domain.
-    [[nodiscard]] static std::shared_ptr<BufferResource>
-    Allocate(Device &device, const BufferDesc &description, std::function<void(BufferHandle)> retire = {})
+    [[nodiscard]] static std::shared_ptr<BufferResource> Allocate(Device &device, const BufferDesc &description,
+                                                                  std::function<void(BufferHandle)> retire = {})
     {
         std::shared_ptr<BufferResource> resource;
         if (retire) {

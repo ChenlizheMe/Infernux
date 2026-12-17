@@ -321,10 +321,9 @@ class InxSkinnedMesh
     [[nodiscard]] EvaluatedSkinPose
     EvaluatePoseStack(const std::vector<PoseStackLayer> &layers,
                       const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources = {}) const;
-    void EvaluatePoseStackLocalPoses(
-        const std::vector<PoseStackLayer> &layers,
-        const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources,
-        std::vector<SkinnedNodePose> &outLocalPoses) const;
+    void EvaluatePoseStackLocalPoses(const std::vector<PoseStackLayer> &layers,
+                                     const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources,
+                                     std::vector<SkinnedNodePose> &outLocalPoses) const;
 
     void NormalizeInfluences();
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;

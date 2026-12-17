@@ -86,8 +86,7 @@ void SetFrameTraceEnabled(bool enabled) noexcept
     s_frameTraceEnabled.store(enabled, std::memory_order_relaxed);
 }
 
-void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame,
-                          const rhi::TimestampQueryCapabilities &capabilities,
+void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame, const rhi::TimestampQueryCapabilities &capabilities,
                           VkDevice device, uint64_t completionEpoch, uint64_t computeSerial)
 {
 #ifdef _WIN32
@@ -95,8 +94,8 @@ void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame,
         return;
     using namespace std::chrono;
     const auto observed = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-    const auto calibrate = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
-        vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsEXT"));
+    const auto calibrate =
+        reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsEXT"));
     if (!calibrate)
         return;
     const std::array<VkCalibratedTimestampInfoEXT, 2> domains{{
@@ -106,8 +105,8 @@ void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame,
     std::array<uint64_t, 2> clocks{};
     uint64_t deviation = 0;
     LARGE_INTEGER frequency;
-    if (!QueryPerformanceFrequency(&frequency) ||
-        calibrate(device, static_cast<uint32_t>(domains.size()), domains.data(), clocks.data(), &deviation) != VK_SUCCESS)
+    if (!QueryPerformanceFrequency(&frequency) || calibrate(device, static_cast<uint32_t>(domains.size()),
+                                                            domains.data(), clocks.data(), &deviation) != VK_SUCCESS)
         return;
     const uint64_t hostNs = static_cast<uint64_t>(static_cast<double>(clocks[1]) * 1.0e9 / frequency.QuadPart);
     FrameTrace trace{completionEpoch, static_cast<uint64_t>(observed), deviation, computeSerial};
@@ -116,13 +115,14 @@ void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame,
         const auto name = sample.Name();
         if (name != "Frame" && name != "Frame/Present" && name != "compute_submission" && name.find("GraphBatch/") != 0)
             continue;
-        const double elapsed = static_cast<double>(rhi::TimestampTickDelta(
-                                   sample.beginTick, clocks[0], capabilities.validBits)) * capabilities.nanosecondsPerTick;
+        const double elapsed =
+            static_cast<double>(rhi::TimestampTickDelta(sample.beginTick, clocks[0], capabilities.validBits)) *
+            capabilities.nanosecondsPerTick;
         if (elapsed > static_cast<double>(hostNs))
             continue;
         const uint64_t beginNs = hostNs - static_cast<uint64_t>(elapsed);
-        trace.regions.push_back({std::string(name), beginNs,
-                                 beginNs + static_cast<uint64_t>(sample.milliseconds * 1.0e6)});
+        trace.regions.push_back(
+            {std::string(name), beginNs, beginNs + static_cast<uint64_t>(sample.milliseconds * 1.0e6)});
     }
     std::lock_guard lock(s_frameTraceMutex);
     if (!trace.regions.empty() && s_frameTrace.size() < 4096)

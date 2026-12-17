@@ -68,10 +68,10 @@ bool ViewLighting::Prepare(const std::shared_ptr<const RenderLightingSource> &so
                            uint32_t shadowResolution, std::initializer_list<ReceiverList> receivers,
                            uint64_t receiverSignature)
 {
-    const bool reuseVisibleDepth =
-        receiverSignature != 0 && receiverSignature == m_receiverSignature && m_valid == camera.valid &&
-        m_shadowResolution == shadowResolution && std::memcmp(&m_view, &camera.view, sizeof(glm::mat4)) == 0;
-    const auto depth = reuseVisibleDepth ? m_visibleDepth
+    const bool reuseVisibleDepth = receiverSignature != 0 && receiverSignature == m_receiverSignature &&
+                                   m_valid == camera.valid && m_shadowResolution == shadowResolution &&
+                                   std::memcmp(&m_view, &camera.view, sizeof(glm::mat4)) == 0;
+    const auto depth = reuseVisibleDepth  ? m_visibleDepth
                        : shadowResolution ? VisibleShadowDepthRange(camera, receivers)
                                           : ShadowDepthRange{};
     m_receiverSignature = receiverSignature;

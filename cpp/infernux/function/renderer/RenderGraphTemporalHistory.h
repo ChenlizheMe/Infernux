@@ -67,8 +67,14 @@ struct GraphTemporalHistory
 class GraphTemporalHistories
 {
   public:
-    [[nodiscard]] auto &Entries() noexcept { return m_entries; }
-    [[nodiscard]] const auto &Entries() const noexcept { return m_entries; }
+    [[nodiscard]] auto &Entries() noexcept
+    {
+        return m_entries;
+    }
+    [[nodiscard]] const auto &Entries() const noexcept
+    {
+        return m_entries;
+    }
 
     void Prepare(rhi::Device &device, const RenderGraphDescription &graph, uint32_t width, uint32_t height,
                  std::string_view omittedHistory = {});
@@ -98,7 +104,7 @@ struct GraphWorkReadLayout
 
 template <class Histories>
 GraphWorkReadLayout MakeGraphWorkReadLayout(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
-                                           const GraphWorkSchedule &live, const Histories &histories)
+                                            const GraphWorkSchedule &live, const Histories &histories)
 {
     GraphWorkReadLayout layout;
     const auto used = CollectGraphWorkResources(graph, storage, live);
@@ -176,7 +182,10 @@ template <class Snapshot> class GraphWorkReadCache
         GraphWorkViewBuffers view;
     };
     // Two temporal sides for each of the two frame slots when lights are live.
-    auto End() noexcept { return m_entries.begin() + (layout->usesViewLights ? 4 : 2); }
+    auto End() noexcept
+    {
+        return m_entries.begin() + (layout->usesViewLights ? 4 : 2);
+    }
 
     std::array<Entry, 4> m_entries{};
     std::vector<uint32_t> m_indices;
@@ -185,8 +194,8 @@ template <class Snapshot> class GraphWorkReadCache
 
 /// Both devices retain the logical pair across graph rebuilds. The encoder
 /// binds the selected generation and initializes invalid history to zero.
-inline void GraphTemporalHistories::Prepare(rhi::Device &device, const RenderGraphDescription &graph,
-                                            uint32_t width, uint32_t height, std::string_view omittedHistory)
+inline void GraphTemporalHistories::Prepare(rhi::Device &device, const RenderGraphDescription &graph, uint32_t width,
+                                            uint32_t height, std::string_view omittedHistory)
 {
     struct Pair
     {
@@ -235,8 +244,8 @@ inline void GraphTemporalHistories::Prepare(rhi::Device &device, const RenderGra
             history.storage = storage;
             history.Invalidate();
         }
-        const bool compute = !graph.workBindings.empty() &&
-            std::any_of(graph.passes.begin(), graph.passes.end(), [&](const auto &pass) {
+        const bool compute =
+            !graph.workBindings.empty() && std::any_of(graph.passes.begin(), graph.passes.end(), [&](const auto &pass) {
                 return pass.type == GraphPassType::Compute &&
                        (pass.ReadsTexture(pair.read->name) || pass.ReadsTexture(pair.write->name) ||
                         pass.WritesTexture(pair.write->name));

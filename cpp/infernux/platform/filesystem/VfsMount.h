@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/FoundationApi.h"
 #include "InxPack.h"
+#include "core/FoundationApi.h"
 
 #include <cstddef>
 #include <cstdint>

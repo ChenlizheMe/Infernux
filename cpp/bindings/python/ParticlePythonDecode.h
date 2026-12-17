@@ -11,8 +11,8 @@ namespace infernux::infernux_binding
 
 [[nodiscard]] const char *ParticleSortModeName(particle::ParticleSortMode value) noexcept;
 
-[[nodiscard]] particle::GpuParticleEmitterProgram
-DecodeGpuParticleEmitterProgram(const pybind11::dict &value, ShaderCodeTarget shaderTarget);
+[[nodiscard]] particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const pybind11::dict &value,
+                                                                                  ShaderCodeTarget shaderTarget);
 
 [[nodiscard]] std::vector<particle::GpuParticleEmitterProgram>
 DecodeGpuParticleEmitterPrograms(const pybind11::sequence &encodedPrograms, ShaderCodeTarget shaderTarget);

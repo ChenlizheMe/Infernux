@@ -70,8 +70,9 @@ class Scene::InstantiationScope
 {
   public:
     explicit InstantiationScope(Scene &scene, size_t roots = 1)
-        : m_scene(scene), m_pendingStart(scene.m_pendingPyComponents.size()), m_structureVersion(scene.m_structureVersion),
-          m_nextObjectId(scene.m_nextDocumentObjectId), m_nextComponentId(scene.m_nextDocumentComponentId)
+        : m_scene(scene), m_pendingStart(scene.m_pendingPyComponents.size()),
+          m_structureVersion(scene.m_structureVersion), m_nextObjectId(scene.m_nextDocumentObjectId),
+          m_nextComponentId(scene.m_nextDocumentComponentId)
     {
         if (roots > 1)
             m_otherRoots.reserve(roots - 1);
@@ -112,11 +113,10 @@ class Scene::InstantiationScope
         auto &domain = *world.physics;
         const auto &simulation = world.simulation;
         const bool publishingFixed = simulation.fixedPhase == RuntimeWorld::FixedPhase::Publication;
-        const bool canPrepare = simulation.fixedPhase == RuntimeWorld::FixedPhase::Idle ||
-                                simulation.fixedPhase == RuntimeWorld::FixedPhase::PostStep ||
-                                publishingFixed ||
-                                (simulation.fixedExecuting &&
-                                 simulation.fixedPhase == RuntimeWorld::FixedPhase::SceneScripts);
+        const bool canPrepare =
+            simulation.fixedPhase == RuntimeWorld::FixedPhase::Idle ||
+            simulation.fixedPhase == RuntimeWorld::FixedPhase::PostStep || publishingFixed ||
+            (simulation.fixedExecuting && simulation.fixedPhase == RuntimeWorld::FixedPhase::SceneScripts);
         // A sealed step and an enclosing scene replacement own their layouts.
         if (!canPrepare || domain.stepPending || domain.retainingSceneTopology)
             return false;
@@ -418,8 +418,8 @@ SceneCommitToken::SceneCommitToken(Scene &scene, PhysicsBackend incomingBackend)
     const WorldExecutionScope worldScope(world);
     if (scene.m_retainedCommit)
         throw std::logic_error("The Scene already has an unsettled retained-world commit");
-    const bool retainGpu = world && world->simulation.isPlaying && world->physics->UsesGpu() &&
-                           incomingBackend == PhysicsBackend::GPU;
+    const bool retainGpu =
+        world && world->simulation.isPlaying && world->physics->UsesGpu() && incomingBackend == PhysicsBackend::GPU;
     if (retainGpu && (world->physics->retainingSceneTopology || world->physics->stepPending ||
                       world->simulation.fixedExecuting || world->frame.phase != RuntimeWorld::FramePhase::Idle))
         throw std::logic_error("A retained GPU scene replacement requires an idle world boundary");
@@ -1203,8 +1203,7 @@ GameObject *Scene::Find(const std::string &name) const
 {
     const GameObject *rootAnchor = m_rootObjects.empty() ? nullptr : m_rootObjects.front().get();
     if (m_firstObjectByNameStructureVersion != m_structureVersion ||
-        m_firstObjectByNameRevision != m_objectNameRevision ||
-        m_firstObjectByNameRootAnchor != rootAnchor ||
+        m_firstObjectByNameRevision != m_objectNameRevision || m_firstObjectByNameRootAnchor != rootAnchor ||
         m_firstObjectByNameRootCount != m_rootObjects.size()) {
         m_firstObjectByName.clear();
         m_firstObjectByName.reserve(m_objectsById.size());
@@ -1525,8 +1524,7 @@ void Scene::EditorUpdateObject(GameObject *obj, float dt)
 {
     // Retain the original live traversal when callbacks change the hierarchy
     // or receiver set. A stale summary must never hide a newly added receiver.
-    if (obj && m_lifecycleObjectCacheVersion == m_structureVersion &&
-        !obj->m_hasEditorUpdateSubtreeReceivers)
+    if (obj && m_lifecycleObjectCacheVersion == m_structureVersion && !obj->m_hasEditorUpdateSubtreeReceivers)
         return;
     if (!obj || !obj->IsActiveInHierarchy() || IsPendingDestroy(obj))
         return;
@@ -1910,10 +1908,10 @@ std::unique_ptr<GameObject> Scene::BuildGameObjectFromJson(const std::string &js
 
 void Scene::RegisterObjectSubtree(GameObject *root)
 {
-    const WorldExecutionScope worldScope(
-        m_runtimeWorld ? m_runtimeWorld
-                       : (WorldExecutionScope::Current() ? WorldExecutionScope::Current()
-                                                         : &SceneManager::Instance().AuthoringWorld()));
+    const WorldExecutionScope worldScope(m_runtimeWorld ? m_runtimeWorld
+                                                        : (WorldExecutionScope::Current()
+                                                               ? WorldExecutionScope::Current()
+                                                               : &SceneManager::Instance().AuthoringWorld()));
     const auto registerSubtree = [&](const auto &self, GameObject *object) -> void {
         if (!object)
             return;
@@ -2188,9 +2186,8 @@ std::vector<GameObject *> Scene::InstantiateGameObjects(GameObject &source, Game
 // Instantiate from JSON (prefab) — clone from raw JSON string (prefab file)
 // ============================================================================
 
-std::unique_ptr<GameObject>
-Scene::BuildInstantiatedDocument(const nlohmann::json &document, InstantiationIds &ids,
-                                 std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
+std::unique_ptr<GameObject> Scene::BuildInstantiatedDocument(const nlohmann::json &document, InstantiationIds &ids,
+                                                             std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
 {
     const size_t firstPending = m_pendingPyComponents.size();
     auto clone = BuildGameObjectFromJsonImpl(document, /*preserveIds=*/false);
@@ -2246,7 +2243,7 @@ Scene::BuildInstantiatedDocument(const nlohmann::json &document, InstantiationId
 }
 
 void Scene::RemapInstantiatedReferences(GameObject &root,
-                                         const std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
+                                        const std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
 {
     const auto applyRemap = [&](const auto &self, GameObject *object) -> void {
         object->m_transform.RemapComponentReferences(componentIdRemap);
@@ -2267,7 +2264,8 @@ PreparedObjectGraphPhysics Scene::PrepareObjectGraphPhysics(const std::vector<Ga
     if (!playing && placements.empty())
         return {};
     if (playing && ((!replaced.empty() && IsPendingDestroy(replaced.front())) ||
-        std::any_of(parents.begin(), parents.end(), [&](const GameObject *parent) { return IsPendingDestroy(parent); })))
+                    std::any_of(parents.begin(), parents.end(),
+                                [&](const GameObject *parent) { return IsPendingDestroy(parent); })))
         throw std::invalid_argument("ObjectGraph contains a retiring physics parent or root");
 
     // Evaluate detached roots in their prospective hierarchy without inserting
@@ -2349,8 +2347,8 @@ bool Scene::TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<
         }
     }
     const bool oldActive = std::exchange(original.m_active, false);
-    const PhysicsTargetReference::RetainedOwnerScope retainedOwner(
-        proposed->m_transform, original.m_transform, rootTransformId);
+    const PhysicsTargetReference::RetainedOwnerScope retainedOwner(proposed->m_transform, original.m_transform,
+                                                                   rootTransformId);
     struct ParentGeometry
     {
         PhysicsActorHandle actor;
@@ -2410,8 +2408,8 @@ bool Scene::TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<
             const auto bodyId = store.GetActor(parentActor).bodyId;
             if (const auto *registration = PhysicsWorld::Instance().FindBodyRegistration(bodyId);
                 registration && registration->nativeAuthor) {
-                parentGeometry.emplace(ParentGeometry{
-                    parentActor, bodyId, registration->stagedShapeRevision, registration->nativeAuthor});
+                parentGeometry.emplace(
+                    ParentGeometry{parentActor, bodyId, registration->stagedShapeRevision, registration->nativeAuthor});
             }
         }
     } catch (...) {
@@ -2672,10 +2670,10 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
                                 const SceneAuthoringIdentity *predecodedIdentity, bool prevalidatedSchema)
 {
     (void)prevalidatedSchema;
-    const WorldExecutionScope worldScope(
-        m_runtimeWorld ? m_runtimeWorld
-                       : (WorldExecutionScope::Current() ? WorldExecutionScope::Current()
-                                                         : &SceneManager::Instance().AuthoringWorld()));
+    const WorldExecutionScope worldScope(m_runtimeWorld ? m_runtimeWorld
+                                                        : (WorldExecutionScope::Current()
+                                                               ? WorldExecutionScope::Current()
+                                                               : &SceneManager::Instance().AuthoringWorld()));
     RequireWritableWorld();
     try {
         using ProfileClock = std::chrono::steady_clock;

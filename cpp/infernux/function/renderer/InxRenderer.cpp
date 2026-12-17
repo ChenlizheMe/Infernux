@@ -20,6 +20,7 @@
 #include "gui/InxGUIContext.h"
 #include "gui/InxGUISemantics.h"
 #include "gui/InxScreenUIRenderer.h"
+#include "host/RendererBackendHost.h"
 #include "particle/BuiltinParticleProgram.h"
 #include "particle/ParticleGpuBounds.h"
 #include "particle/ParticleGpuCollisionScene.h"
@@ -31,7 +32,6 @@
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
 #include "rhi/RhiBackend.h"
-#include "host/RendererBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
@@ -107,8 +107,8 @@ std::shared_ptr<rhi::RenderTexture> InxRenderer::CreateRenderTexture(const rhi::
         throw std::runtime_error("RenderTexture requires an initialized graphical engine");
     const auto worldId = SceneManager::Instance().CurrentWorld().id;
     const auto reference = m_gameScreenOutputs ? m_gameScreenOutputs->Config(worldId) : m_defaultGameOutput;
-    return m_renderTextures.Create(m_vkCore->GetRhiDevice(), description, worldId, reference.width,
-                                   reference.height, assetGuid);
+    return m_renderTextures.Create(m_vkCore->GetRhiDevice(), description, worldId, reference.width, reference.height,
+                                   assetGuid);
 }
 
 std::shared_ptr<rhi::RenderTexture> InxRenderer::LoadRenderTexture(const std::string &guid)
@@ -118,8 +118,8 @@ std::shared_ptr<rhi::RenderTexture> InxRenderer::LoadRenderTexture(const std::st
         throw std::invalid_argument("RenderTexture requires an imported asset GUID: " + guid);
     const auto worldId = SceneManager::Instance().CurrentWorld().id;
     const auto reference = m_gameScreenOutputs ? m_gameScreenOutputs->Config(worldId) : m_defaultGameOutput;
-    return m_renderTextures.Load(m_vkCore->GetRhiDevice(), guid, std::move(description), worldId,
-                                 reference.width, reference.height);
+    return m_renderTextures.Load(m_vkCore->GetRhiDevice(), guid, std::move(description), worldId, reference.width,
+                                 reference.height);
 }
 
 void InxRenderer::ReconfigureImportedRenderTexture(const std::string &guid, const rhi::RenderTextureDesc &description)
@@ -394,9 +394,8 @@ void InxRenderer::PreparePipeline()
                 // wait on finalGraphics.
                 constexpr uint32_t kAsyncParticleCapacityThreshold = 4096;
                 Scene *activeScene = SceneManager::Instance().GetActiveScene();
-                const bool gpuPhysicsActive =
-                    activeScene && activeScene->GetRuntimeWorld() &&
-                    activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
+                const bool gpuPhysicsActive = activeScene && activeScene->GetRuntimeWorld() &&
+                                              activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
                 return !gpuPhysicsActive && m_particleGpuSystemManager &&
                        m_particleGpuSystemManager->CanExecuteAsync() &&
                        m_particleGpuSystemManager->TelemetrySnapshot().totalCapacity >= kAsyncParticleCapacityThreshold;
@@ -405,9 +404,8 @@ void InxRenderer::PreparePipeline()
             [this] {
                 constexpr uint32_t kAsyncParticleCapacityThreshold = 4096;
                 Scene *activeScene = SceneManager::Instance().GetActiveScene();
-                const bool gpuPhysicsActive =
-                    activeScene && activeScene->GetRuntimeWorld() &&
-                    activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
+                const bool gpuPhysicsActive = activeScene && activeScene->GetRuntimeWorld() &&
+                                              activeScene->GetRuntimeWorld()->HasGpuPhysicsComputeWork();
                 return !gpuPhysicsActive && m_particleGpuSystemManager &&
                        m_particleGpuSystemManager->CanRecordPartitioned() &&
                        m_particleGpuSystemManager->TelemetrySnapshot().totalCapacity >= kAsyncParticleCapacityThreshold;
@@ -702,8 +700,8 @@ void InxRenderer::StoreShaderRenderMeta(const std::string &shaderId, const std::
                                         const std::string &blend, int queue, const std::string &passTag,
                                         const std::string &stencil, const std::string &alphaClip)
 {
-    m_vkCore->ShaderPrograms().StoreShaderRenderMeta(shaderId, cullMode, depthWrite, depthTest, blend, queue, passTag, stencil,
-                                    alphaClip);
+    m_vkCore->ShaderPrograms().StoreShaderRenderMeta(shaderId, cullMode, depthWrite, depthTest, blend, queue, passTag,
+                                                     stencil, alphaClip);
 }
 
 bool InxRenderer::HasShader(const std::string &name, const std::string &type) const
@@ -904,8 +902,7 @@ uint64_t InxRenderer::SubmitTextureForImGui(const std::string &name, const unsig
 {
     if (!m_gui)
         throw std::logic_error("ImGui texture submission requires an initialized GUI");
-    return m_gui->SubmitTextureForImGui(name, pixels, byteCount, width, height, filter, pinned,
-                                        std::move(canPublish));
+    return m_gui->SubmitTextureForImGui(name, pixels, byteCount, width, height, filter, pinned, std::move(canPublish));
 }
 
 uint64_t InxRenderer::SubmitTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
@@ -1979,7 +1976,8 @@ InxRenderer::BeginMeshPreviewGPU(const InxMesh &mesh, const std::vector<std::sha
                                  int size, std::shared_ptr<PreviewGeometryUpload> &geometry, bool &progressed,
                                  bool &materialsChanged)
 {
-    return m_vkCore ? m_vkCore->EditorPreviews().BeginMeshPreviewGPU(mesh, materials, size, geometry, progressed, materialsChanged)
+    return m_vkCore ? m_vkCore->EditorPreviews().BeginMeshPreviewGPU(mesh, materials, size, geometry, progressed,
+                                                                     materialsChanged)
                     : nullptr;
 }
 
@@ -1999,8 +1997,8 @@ uint64_t InxRenderer::RenderMeshPreviewGPUImGuiCamera(const InxMesh &mesh,
 {
     if (!m_vkCore)
         return 0;
-    return m_vkCore->EditorPreviews().RenderMeshPreviewGPUImGuiCamera(mesh, materials, size, view, proj, cameraPos, geometry, progressed,
-                                                     cloneMaterials);
+    return m_vkCore->EditorPreviews().RenderMeshPreviewGPUImGuiCamera(mesh, materials, size, view, proj, cameraPos,
+                                                                      geometry, progressed, cloneMaterials);
 }
 
 uint64_t InxRenderer::GetMeshPreviewDisplayTextureId() const
@@ -2011,7 +2009,9 @@ uint64_t InxRenderer::GetMeshPreviewDisplayTextureId() const
 uint64_t InxRenderer::RenderModelAnimationPreview(const std::shared_ptr<InxMesh> &mesh, const std::string &take,
                                                   float seconds, int size, uint64_t dependencyRevision)
 {
-    return m_vkCore ? m_vkCore->EditorPreviews().RenderModelAnimationPreview(mesh, take, seconds, size, dependencyRevision) : 0;
+    return m_vkCore
+               ? m_vkCore->EditorPreviews().RenderModelAnimationPreview(mesh, take, seconds, size, dependencyRevision)
+               : 0;
 }
 
 void InxRenderer::InvalidateShaderCache(const std::string &shaderId, const std::string &shaderType)
@@ -2721,4 +2721,3 @@ void InxRenderer::RequestExternalWake()
 }
 
 } // namespace infernux
-

@@ -81,7 +81,8 @@ void Joint::DescribeReactionFields(SemanticTypeDescriptor &type)
 {
     AddJointField(type, kBreakForce, "FLOAT", 0.0)["tooltip"] = "Break force in N. Zero disables this limit.";
     AddJointField(type, kBreakTorque, "FLOAT", 0.0)["tooltip"] = "Break torque in N·m. Zero disables this limit.";
-    AddJointField(type, kReportReaction, "BOOL", false)["tooltip"] = "Publish peak joint reaction after each fixed step.";
+    AddJointField(type, kReportReaction, "BOOL", false)["tooltip"] =
+        "Publish peak joint reaction after each fixed step.";
 }
 
 Joint::~Joint()
@@ -239,7 +240,8 @@ void Joint::SetReportReaction(bool report)
 
 void Joint::SetReactionSettings(const PhysicsJointReactionSettings &settings)
 {
-    if (m_reactionSettings.breakForce == settings.breakForce && m_reactionSettings.breakTorque == settings.breakTorque &&
+    if (m_reactionSettings.breakForce == settings.breakForce &&
+        m_reactionSettings.breakTorque == settings.breakTorque &&
         m_reactionSettings.reportReaction == settings.reportReaction)
         return;
     if (m_constraintId)

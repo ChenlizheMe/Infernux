@@ -451,8 +451,7 @@ struct ReadTask::State : IoStepState
 #ifdef INX_PLATFORM_WINDOWS
         // Pin the same file revision for async ranges before its pathname can
         // be replaced while the caller is using the parsed archive directory.
-        if (!cooperative && !rangeReader && cursor.GetState() == ReadState::Opening &&
-            !cursor.OpenedFile().IsVirtual())
+        if (!cooperative && !rangeReader && cursor.GetState() == ReadState::Opening && !cursor.OpenedFile().IsVirtual())
             rangeReader = std::make_shared<OverlappedFile>(cursor.OpenedFile());
 #endif
     }

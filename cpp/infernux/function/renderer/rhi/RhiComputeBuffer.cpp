@@ -275,8 +275,7 @@ void TransferCheckpointBatches(const std::vector<ComputeBufferRead> &ranges, Add
 }
 } // namespace
 
-std::vector<std::vector<uint8_t>> CaptureComputeRanges(ComputeHost &host,
-                                                      const std::vector<ComputeBufferRead> &ranges)
+std::vector<std::vector<uint8_t>> CaptureComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges)
 {
     std::vector<std::vector<uint8_t>> result;
     result.reserve(ranges.size());
@@ -301,7 +300,7 @@ std::vector<std::vector<uint8_t>> CaptureComputeRanges(ComputeHost &host,
 }
 
 SubmissionTicket RestoreComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges,
-                                       const std::vector<std::vector<uint8_t>> &bytes)
+                                      const std::vector<std::vector<uint8_t>> &bytes)
 {
     if (bytes.size() != ranges.size())
         throw std::invalid_argument("Compute checkpoint range count does not match its data");

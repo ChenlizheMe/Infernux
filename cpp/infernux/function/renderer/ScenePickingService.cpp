@@ -173,8 +173,8 @@ bool ScenePickingService::EnsureTarget(uint32_t width, uint32_t height)
     rhi::TextureViewDesc depthViewDesc;
     depthViewDesc.texture = candidate->depth;
     depthViewDesc.format = candidate->depthFormat;
-    depthViewDesc.aspect = rhi::IsStencilFormat(candidate->depthFormat) ? rhi::TextureAspect::DepthStencil
-                                                                        : rhi::TextureAspect::Depth;
+    depthViewDesc.aspect =
+        rhi::IsStencilFormat(candidate->depthFormat) ? rhi::TextureAspect::DepthStencil : rhi::TextureAspect::Depth;
     candidate->depthView = device.CreateTextureView(depthViewDesc);
     if (!candidate->colorView.IsValid() || !candidate->depthView.IsValid())
         return false;

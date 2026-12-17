@@ -380,8 +380,8 @@ bool ParticleGpuCollisionScene::GrowDeviceUploadCapacity(uint32_t rows)
 
     rhi::BufferDesc desc;
     desc.memory = rhi::BufferMemory::DeviceLocal;
-    desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute |
-                       rhi::QueueAccessFlags::Transfer;
+    desc.queueAccess =
+        rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute | rhi::QueueAccessFlags::Transfer;
     desc.usage = rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination;
     desc.byteSize = capacity * sizeof(GpuParticleColliderRecord);
     const auto colliders = m_device->CreateBuffer(desc);
@@ -417,8 +417,8 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
         const auto &value = *snapshot.device;
         if (!snapshot.staticColliders.empty() || !snapshot.dynamicColliders.empty() ||
             !snapshot.meshGeometries.empty() || snapshot.replaceMeshTopology || value.revision != snapshot.revision ||
-            value.topologyRevision != snapshot.topologyRevision ||
-            value.staticCount > value.rowCount || value.rows.size() != value.rowCount || !value.retained ||
+            value.topologyRevision != snapshot.topologyRevision || value.staticCount > value.rowCount ||
+            value.rows.size() != value.rowCount || !value.retained ||
             uint64_t(value.gridRefCount) > uint64_t(value.rowCount) * MaxGridCellCount) {
             SetError(error, "GPU particle device publication differs from its prepared table");
             return false;

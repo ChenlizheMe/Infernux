@@ -89,8 +89,7 @@ struct GraphRasterDeclaration
             visit(target, DepthReadOnly() ? GraphRasterAccess::ReadOnlyDepth : GraphRasterAccess::Depth);
     }
 
-    template <typename Matches>
-    [[nodiscard]] bool OverwritesContents(const Matches &matches, bool includeResolve) const
+    template <typename Matches> [[nodiscard]] bool OverwritesContents(const Matches &matches, bool includeResolve) const
     {
         bool found = false;
         bool full = true;
@@ -167,13 +166,13 @@ struct GraphPassReplay
 
 /// An attachment operation can keep a raster scope live even when its draw list is empty.
 [[nodiscard]] inline GraphPassReplay PrepareGraphPassReplay(const char *name, const rhi::RasterPassDescription *raster,
-                                                           bool enabled, bool hasCommands) noexcept
+                                                            bool enabled, bool hasCommands) noexcept
 {
     if (!enabled)
         return {name};
     if (raster && !hasCommands) {
-        bool writesAttachment = raster->depth.view.IsValid() && !raster->depth.readOnly &&
-                                raster->depth.load == rhi::AttachmentLoad::Clear;
+        bool writesAttachment =
+            raster->depth.view.IsValid() && !raster->depth.readOnly && raster->depth.load == rhi::AttachmentLoad::Clear;
         for (uint32_t index = 0; index < raster->colorCount && !writesAttachment; ++index) {
             const auto &color = raster->colors[index];
             writesAttachment = color.load == rhi::AttachmentLoad::Clear || color.resolve.IsValid();
@@ -189,9 +188,8 @@ template <typename Record>
 void ReplayGraphPass(const rhi::CommandEncoder &encoder, const GraphPassReplay &pass, const Record &record)
 {
     if (pass.raster) {
-        encoder.RasterPass(*pass.raster, pass.name, [&](const rhi::GraphicsCommandEncoder &commands) {
-            record(commands, pass.recordCommands);
-        });
+        encoder.RasterPass(*pass.raster, pass.name,
+                           [&](const rhi::GraphicsCommandEncoder &commands) { record(commands, pass.recordCommands); });
     } else if (pass.recordCommands) {
         record({}, true);
     }
@@ -216,7 +214,10 @@ struct GraphPassWork
     std::function<bool(const void *)> executionGate;
     std::function<bool()> drawCondition;
 
-    [[nodiscard]] bool Enabled(const void *adapter = nullptr) const { return !executionGate || executionGate(adapter); }
+    [[nodiscard]] bool Enabled(const void *adapter = nullptr) const
+    {
+        return !executionGate || executionGate(adapter);
+    }
     [[nodiscard]] bool HasCommands() const
     {
         return std::visit([](const auto &callback) { return bool(callback); }, commands);
@@ -240,9 +241,9 @@ struct GraphPassWork
         else if (const auto *compute = std::get_if<rhi::ComputePassExecuteCallback>(&commands))
             rhi::RecordComputePass(encoder, name, *compute, transfer, observe);
         else if (const auto *adaptedCompute = std::get_if<AdapterComputeCommands>(&commands))
-            rhi::RecordComputePass(encoder, name,
-                                   [&](rhi::ComputePassContext &context) { (*adaptedCompute)(context, adapter); },
-                                   transfer, observe);
+            rhi::RecordComputePass(
+                encoder, name, [&](rhi::ComputePassContext &context) { (*adaptedCompute)(context, adapter); }, transfer,
+                observe);
         else
             std::get<Commands>(commands)(encoder);
     }

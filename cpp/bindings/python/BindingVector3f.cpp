@@ -449,7 +449,6 @@ void RegisterVector3Bindings(py::module_ &m)
             Vec result = vec3_util::SmoothDamp(current, target, currentVelocity, smoothTime, maxSpeed, deltaTime);
             return py::make_tuple(result, currentVelocity);
         });
-
 }
 
 } // namespace infernux

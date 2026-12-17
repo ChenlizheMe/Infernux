@@ -36,8 +36,14 @@ struct GraphWorkAccess
     rhi::PipelineStage readStages = rhi::PipelineStage::None;
     bool writes = false;
 
-    [[nodiscard]] bool IsTexture() const noexcept { return layout != rhi::TextureLayout::Undefined; }
-    [[nodiscard]] bool Reads() const noexcept { return readAccess != rhi::Access::None; }
+    [[nodiscard]] bool IsTexture() const noexcept
+    {
+        return layout != rhi::TextureLayout::Undefined;
+    }
+    [[nodiscard]] bool Reads() const noexcept
+    {
+        return readAccess != rhi::Access::None;
+    }
 };
 
 using GraphWorkDispatchUse = std::vector<GraphWorkAccess>;
@@ -140,9 +146,9 @@ void DeclareAuthoredGraphWork(RhiRenderGraphProgram &program, const RenderGraphD
 /// another set of Work outputs.
 [[nodiscard]] bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWorkStorage &storage,
                                             const rhi::ComputeGraphReads &publications, const GraphWorkSchedule &live);
-[[nodiscard]] std::unordered_set<std::string_view>
-CollectGraphWorkResources(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
-                          const GraphWorkSchedule &live);
+[[nodiscard]] std::unordered_set<std::string_view> CollectGraphWorkResources(const RenderGraphDescription &graph,
+                                                                             const RenderGraphWorkStorage &storage,
+                                                                             const GraphWorkSchedule &live);
 
 struct GraphWorkViewBuffers
 {

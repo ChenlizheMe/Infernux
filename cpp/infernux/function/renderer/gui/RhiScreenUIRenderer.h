@@ -46,8 +46,7 @@ class RhiScreenUIRenderer final
     RhiScreenUIRenderer(const RhiScreenUIRenderer &) = delete;
     RhiScreenUIRenderer &operator=(const RhiScreenUIRenderer &) = delete;
 
-    void Initialize(rhi::Device &device, RhiUIMaterialCache::TextureResolver textures,
-                    TextureUploader uploader = {});
+    void Initialize(rhi::Device &device, RhiUIMaterialCache::TextureResolver textures, TextureUploader uploader = {});
     void Initialize(rhi::Device &device, RhiSceneRenderer &scene);
 
     bool SetDefaultFont(const std::string &path, const std::string &cjkPath);

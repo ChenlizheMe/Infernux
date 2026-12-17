@@ -19,9 +19,9 @@ struct ParticleBuiltinComputePrograms
     const GpuParticleRibbonProgramStorage *ribbon;
 };
 
-[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool PrepareParticleEmitterCompute(
-    ParticleComputeProgramCache &cache, const GpuParticleEmitterProgram &program,
-    const ParticleBuiltinComputePrograms &builtins, bool usesGraphSpawnLayout, bool supportsFusedUpdate,
-    bool wait = false);
+[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool
+PrepareParticleEmitterCompute(ParticleComputeProgramCache &cache, const GpuParticleEmitterProgram &program,
+                              const ParticleBuiltinComputePrograms &builtins, bool usesGraphSpawnLayout,
+                              bool supportsFusedUpdate, bool wait = false);
 
 } // namespace infernux::particle

@@ -3,8 +3,8 @@
  * @brief Vulkan resource and queue bindings for the shared RHI graph compiler.
  */
 
-#include "VulkanGraphBindings.h"
 #include "VkDeviceContext.h"
+#include "VulkanGraphBindings.h"
 
 namespace infernux
 {
@@ -17,8 +17,14 @@ GraphQueueResourceBinding VulkanGraphBindings::ResolveQueueResourceBinding(uint3
     const auto &declaration = m_program->Resource(id);
     const auto &texture = declaration.texture;
     const uint32_t layers = texture.dimension == rhi::TextureDimension::Texture3D ? 1 : texture.depthOrLayers;
-    return {resource.rhiBuffer, declaration.buffer.byteSize, resource.rhiTexture, declaration.aspect,
-            texture.mipLevels, layers, declaration.concurrentQueueSharing, declaration.imported};
+    return {resource.rhiBuffer,
+            declaration.buffer.byteSize,
+            resource.rhiTexture,
+            declaration.aspect,
+            texture.mipLevels,
+            layers,
+            declaration.concurrentQueueSharing,
+            declaration.imported};
 }
 
 GraphPreparedBindings VulkanGraphBindings::PrepareCompilation()
@@ -31,8 +37,14 @@ GraphPreparedBindings VulkanGraphBindings::PrepareCompilation()
         const auto &resource = m_program->Resource(id);
         const auto &texture = resource.texture;
         const bool owned = !resource.imported && id != m_output.id && id != m_backbuffer.id;
-        return GraphRasterImage{id, m_resourceBindings[id].rhiView, texture.format, texture.samples, texture.width,
-                                texture.height, owned && resource.transientAttachment, resource.imported ? id : UINT32_MAX};
+        return GraphRasterImage{id,
+                                m_resourceBindings[id].rhiView,
+                                texture.format,
+                                texture.samples,
+                                texture.width,
+                                texture.height,
+                                owned && resource.transientAttachment,
+                                resource.imported ? id : UINT32_MAX};
     };
     bindings.bindRaster = [this](uint32_t pass, const GraphCompiledRasterPass &raster) {
         if (!m_rhiDevice || !m_rhiDevice->SupportsDynamicRendering())

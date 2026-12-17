@@ -111,9 +111,9 @@ class ParticleRenderGraph
                                           const std::string &namePrefix, bool setSubmissionBoundary = true);
     template <typename Graph>
     [[nodiscard]] bool Attach(Graph &graph, ParticleGpuRuntime &runtime, ParticleGpuBounds &bounds,
-                              ParticleGpuGraphSpawnDomain &spawnDomain,
-                              ParticleSpawnGraphResources &spawnResources, uint32_t graphEmitterIndex,
-                              const std::string &namePrefix, ParticleGpuMigrator *migration = nullptr,
+                              ParticleGpuGraphSpawnDomain &spawnDomain, ParticleSpawnGraphResources &spawnResources,
+                              uint32_t graphEmitterIndex, const std::string &namePrefix,
+                              ParticleGpuMigrator *migration = nullptr,
                               ParticleGpuRibbonTopology *ribbonTopology = nullptr);
     [[nodiscard]] static bool IsFrameRequestValid(const GpuParticleFrameRequest &request) noexcept;
     [[nodiscard]] static bool ShouldUseFusedUpdateRendering(const GpuParticleFrameRequest &request,

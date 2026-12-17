@@ -704,10 +704,11 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     Clock::time_point pacingDeadline;
     // An earlier Game submission can finish while this Host has no graphics slot.
     const bool interactiveRun = m_renderer && m_runLoopActive.load(std::memory_order_relaxed) && foregroundReady;
-    const bool canWaitWithoutGraphics = !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps() &&
-                                                       !(interactiveRun && m_renderer->HasPendingGameScreenCompletion()));
-    if (interactiveRun && !canWaitWithoutGraphics &&
-        sceneManager.HasPendingRuntimeContinuation() && (sceneManager.IsRuntimeFramePaced() || !result.submitted)) {
+    const bool canWaitWithoutGraphics =
+        !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps() &&
+                        !(interactiveRun && m_renderer->HasPendingGameScreenCompletion()));
+    if (interactiveRun && !canWaitWithoutGraphics && sceneManager.HasPendingRuntimeContinuation() &&
+        (sceneManager.IsRuntimeFramePaced() || !result.submitted)) {
         // Give a submitted Fixed packet a short wait after input and drawing.
         // The next Host can poll it again independently of the game deadline.
         pacingDeadline = Clock::now() + std::chrono::microseconds(500);
@@ -737,7 +738,8 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     // Callbacks can reset the measurement window. Start that window on the next DrawFrame.
     if (samplePerformanceFrame && m_renderer->HasFramePerformanceSample())
         m_renderer->RecordFramePerformanceSample(
-            result, drawEnd, lateWorkMs, std::chrono::duration<double, std::milli>(continuationEnd - lateStart).count());
+            result, drawEnd, lateWorkMs,
+            std::chrono::duration<double, std::milli>(continuationEnd - lateStart).count());
 }
 
 void Infernux::SetPreSceneUpdateCallback(std::function<void(float)> callback)
@@ -891,7 +893,8 @@ bool Infernux::HasActiveFrameDriver() const
 void Infernux::RequireOwnerThread() const
 {
     if (std::this_thread::get_id() != m_ownerThread)
-        throw std::logic_error("Engine operation requires its owner thread; dispatch it through the Host command queue");
+        throw std::logic_error(
+            "Engine operation requires its owner thread; dispatch it through the Host command queue");
 }
 
 void Infernux::RequireFrameInactive() const
@@ -1081,7 +1084,7 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
 
     auto phaseBegin = StartupClock::now();
     m_renderer->Init(width, height, m_metadata, ProjectCacheDirectory(projectPath),
-                    [this](const char *name, double milliseconds) { m_startupPhaseTimingsMs[name] = milliseconds; });
+                     [this](const char *name, double milliseconds) { m_startupPhaseTimingsMs[name] = milliseconds; });
     m_textureWorkSource = m_renderer->RegisterFrameWork(m_frameWork);
     startupPhase("renderer_init", phaseBegin);
     if (!m_renderer->PumpStartupEvents())

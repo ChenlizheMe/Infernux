@@ -12,7 +12,7 @@ class ComputeBuffer;
 class ComputeWorkInstance;
 class ComputeWorkRecipe;
 class PreparedComputeBatch;
-}
+} // namespace infernux::rhi
 
 namespace infernux
 {
@@ -39,11 +39,14 @@ class NeuralForwardPlan final
                       std::vector<Binding> resident, std::vector<RandomUniform> uniforms);
 
     [[nodiscard]] std::shared_ptr<rhi::ComputeWorkInstance> Bind(const std::vector<Buffer> &inputs) const;
-    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
-    Prepare(const rhi::ComputeWorkInstance &instance, const std::vector<RandomKey> &keys) const;
+    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch> Prepare(const rhi::ComputeWorkInstance &instance,
+                                                                     const std::vector<RandomKey> &keys) const;
     [[nodiscard]] std::pair<std::shared_ptr<rhi::PreparedComputeBatch>, std::shared_ptr<rhi::ComputeWorkInstance>>
     PrepareInvocation(const std::vector<Buffer> &inputs) const;
-    [[nodiscard]] const rhi::ComputeWorkRecipe &Recipe() const noexcept { return *m_recipe; }
+    [[nodiscard]] const rhi::ComputeWorkRecipe &Recipe() const noexcept
+    {
+        return *m_recipe;
+    }
 
   private:
     std::shared_ptr<const rhi::ComputeWorkRecipe> m_recipe;

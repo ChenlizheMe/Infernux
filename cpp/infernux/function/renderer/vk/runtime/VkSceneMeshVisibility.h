@@ -1,9 +1,9 @@
 #pragma once
 
 #include "InxVkCoreModular.h"
+#include <core/config/EngineConfig.h>
 #include <function/renderer/SceneMeshVisibility.h>
 #include <function/renderer/vk/VulkanGraphBindings.h>
-#include <core/config/EngineConfig.h>
 
 namespace infernux
 {
@@ -104,7 +104,7 @@ struct VkSceneMeshVisibility
             const size_t mask = cap - 1;
             for (const size_t idx : excludedDrawIndices) {
                 const auto &id = sourceIdentities[idx];
-                size_t slot = RenderDrawIdentityHash{}(id) & mask;
+                size_t slot = RenderDrawIdentityHash{}(id)&mask;
                 while (excludedSlotUsed[slot] != 0u) {
                     if (excludedSlots[slot] == id)
                         break;
@@ -139,7 +139,7 @@ struct VkSceneMeshVisibility
             return includedBySourceIndex[index] != 0u;
         if (!excludedSlots.empty()) {
             const size_t mask = excludedSlots.size() - 1;
-            size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+            size_t slot = RenderDrawIdentityHash{}(identity)&mask;
             while (excludedSlotUsed[slot] != 0u) {
                 if (excludedSlots[slot] == identity)
                     return false;

@@ -120,19 +120,20 @@ bool ParticleComputeProgramCache::Prepare(const ShaderTargetCode &code,
     return GetProgram(code, publishedLayouts, true)->TryPublish(wait);
 }
 
-const std::shared_ptr<ParticleComputeProgram> &ParticleComputeProgramCache::GetProgram(
-    const CompiledParticleShader &code, bool prepare)
+const std::shared_ptr<ParticleComputeProgram> &
+ParticleComputeProgramCache::GetProgram(const CompiledParticleShader &code, bool prepare)
 {
     const auto existing = m_programs.find(code);
     if (existing != m_programs.end())
         return existing->second;
-    auto program = std::make_shared<ParticleComputeProgram>(m_device, *code,
-                                                            std::vector<rhi::BindingLayoutHandle>{}, prepare);
+    auto program =
+        std::make_shared<ParticleComputeProgram>(m_device, *code, std::vector<rhi::BindingLayoutHandle>{}, prepare);
     return m_programs.emplace(code, std::move(program)).first->second;
 }
 
-std::shared_ptr<ParticleComputeProgram> ParticleComputeProgramCache::GetProgram(
-    const ShaderTargetCode &code, const std::vector<rhi::BindingLayoutHandle> &publishedLayouts, bool prepare)
+std::shared_ptr<ParticleComputeProgram>
+ParticleComputeProgramCache::GetProgram(const ShaderTargetCode &code,
+                                        const std::vector<rhi::BindingLayoutHandle> &publishedLayouts, bool prepare)
 {
     const auto &binary = code.entries.front().code;
     const auto hash = std::hash<std::string_view>{}({binary.data(), binary.size()});
@@ -162,9 +163,8 @@ void ParticleComputeProgramCache::Prune()
         if (it->second.program.use_count() == 1 && it->second.program->pipeline.IsValid())
             unused.push_back(it);
     }
-    std::sort(unused.begin(), unused.end(), [](const auto &a, const auto &b) {
-        return a->second.lastUse < b->second.lastUse;
-    });
+    std::sort(unused.begin(), unused.end(),
+              [](const auto &a, const auto &b) { return a->second.lastUse < b->second.lastUse; });
     const auto removeCount = std::min(unused.size(), m_reflected.size() - retainedProgramCount);
     for (size_t index = 0; index < removeCount; ++index)
         m_reflected.erase(unused[index]);
@@ -205,9 +205,8 @@ bool PrepareParticleEmitterCompute(ParticleComputeProgramCache &cache, const Gpu
         prepareBuiltins(std::array{builtins.migration.reset, builtins.migration.migrate});
     if (!program.outputs.empty() && builtins.cull)
         prepareBuiltins(builtins.cull->shaders);
-    const bool hasRibbon = std::any_of(program.outputs.begin(), program.outputs.end(), [](const auto &output) {
-        return output.type == GpuParticleOutputType::Ribbon;
-    });
+    const bool hasRibbon = std::any_of(program.outputs.begin(), program.outputs.end(),
+                                       [](const auto &output) { return output.type == GpuParticleOutputType::Ribbon; });
     if (hasRibbon && builtins.ribbon)
         prepareBuiltins(builtins.ribbon->shaders);
     const bool usesSorting = std::any_of(program.outputs.begin(), program.outputs.end(), [](const auto &output) {
@@ -221,10 +220,9 @@ bool PrepareParticleEmitterCompute(ParticleComputeProgramCache &cache, const Gpu
     const auto layout = [&](bool enabled, uint32_t bindings) {
         return enabled ? cache.AcquireStorageLayout(bindings) : rhi::BindingLayoutHandle{};
     };
-    const auto layouts = ParticleSimulationLayouts(layout(usesGraphSpawnLayout, ParticleSpawnBindingCount),
-                                                   layout(continuation, ParticleContinuationBindingCount),
-                                                   layout(collision, ParticleCollisionSceneBindingCount),
-                                                   layout(collision, ParticleContactBindingCount));
+    const auto layouts = ParticleSimulationLayouts(
+        layout(usesGraphSpawnLayout, ParticleSpawnBindingCount), layout(continuation, ParticleContinuationBindingCount),
+        layout(collision, ParticleCollisionSceneBindingCount), layout(collision, ParticleContactBindingCount));
     const auto &targets = *program.shaderTargets;
     for (size_t index = 0; index < targets.size(); ++index) {
         if (static_cast<GpuKernelStage>(index) != GpuKernelStage::UpdateRenderingFused || supportsFusedUpdate)

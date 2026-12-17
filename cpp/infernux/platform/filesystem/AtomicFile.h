@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/FoundationApi.h"
 #include "FileRevision.h"
+#include "core/FoundationApi.h"
 
 #include <cstdint>
 #include <filesystem>

@@ -129,7 +129,8 @@ bool PlayerRenderRuntime::RunPublishedFrame(uint64_t worldId, RenderPipelineCall
 }
 
 bool PlayerRenderRuntime::SubmitFrame(RenderWorldPublication &publication, const RenderWorldPublication *previous)
-{    if (m_capture && !m_capture(publication, previous))
+{
+    if (m_capture && !m_capture(publication, previous))
         return false;
 
     if (m_screenUI && m_screenTarget) {
@@ -142,10 +143,9 @@ bool PlayerRenderRuntime::SubmitFrame(RenderWorldPublication &publication, const
         (void)cameraId;
         if (!plan || plan->state == RenderViewPlanState::Skipped)
             continue;
-        const std::shared_ptr<rhi::RenderTexture> output =
-            plan->view && plan->view->outputTexture
-                ? plan->view->outputTexture
-                : (m_sceneTarget ? m_sceneTarget : m_screenTarget);
+        const std::shared_ptr<rhi::RenderTexture> output = plan->view && plan->view->outputTexture
+                                                               ? plan->view->outputTexture
+                                                               : (m_sceneTarget ? m_sceneTarget : m_screenTarget);
         if (!output)
             continue;
         submitted |= m_host.ExecuteSceneView(*plan, output);

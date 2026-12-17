@@ -105,13 +105,12 @@ void RhiSceneRenderer::Impl::PrepareFullscreenView()
     const std::array<uint32_t, 6> bindings{1, 2, 3, 4, 5, 7};
     for (size_t index = 0; index < buffers.size(); ++index) {
         const auto &buffer = buffers[index];
-        group.buffers[group.bufferCount++] = {bindings[index],
-                                              index < 3 ? rhi::BindingType::StorageBuffer
-                                                        : rhi::BindingType::UniformBuffer,
-                                              handles[index], 0, buffer->GetByteSize()};
+        group.buffers[group.bufferCount++] = {
+            bindings[index], index < 3 ? rhi::BindingType::StorageBuffer : rhi::BindingType::UniformBuffer,
+            handles[index], 0, buffer->GetByteSize()};
         if (current->usesGrid && (index == 1 || index == 2)) {
-            group.buffers[group.bufferCount - 1].byteSize = index == 1 ? current->grid->Frame(0).headerCapacityBytes
-                                                                       : current->grid->Frame(0).maskCapacityBytes;
+            group.buffers[group.bufferCount - 1].byteSize =
+                index == 1 ? current->grid->Frame(0).headerCapacityBytes : current->grid->Frame(0).maskCapacityBytes;
         }
     }
     for (uint32_t index = 0; index < group.bufferCount; ++index) {
@@ -146,12 +145,11 @@ RhiSceneRenderer::Impl::Geometry &RhiSceneRenderer::Impl::ResolveGeometry(const 
         return *lastResolvedGeometry;
     }
     auto &result = privateInline ? ownedGeometry[draw.identity] : geometry[draw.meshVertices];
-    const bool changed = !result.indices || result.owner != draw.meshDataOwner || result.revision != revision ||
-                         result.sourceVertices != draw.meshVertices || result.sourceIndices != draw.meshIndices ||
-                         result.sourceFormat != draw.meshIndexFormat ||
-                         result.vertexCount != draw.meshVertices->size() ||
-                         result.indexCount != draw.meshIndices->size() ||
-                         (draw.forceBufferUpdate && result.lastFrame != frameIndex);
+    const bool changed =
+        !result.indices || result.owner != draw.meshDataOwner || result.revision != revision ||
+        result.sourceVertices != draw.meshVertices || result.sourceIndices != draw.meshIndices ||
+        result.sourceFormat != draw.meshIndexFormat || result.vertexCount != draw.meshVertices->size() ||
+        result.indexCount != draw.meshIndices->size() || (draw.forceBufferUpdate && result.lastFrame != frameIndex);
     if (changed) {
         if (result.vertices && result.vertices.use_count() > 1)
             result.vertices.reset();
@@ -165,9 +163,8 @@ RhiSceneRenderer::Impl::Geometry &RhiSceneRenderer::Impl::ResolveGeometry(const 
         result.vertexCount = draw.meshVertices->size();
         result.indexCount = draw.meshIndices->size();
         PackedMeshIndexStreams packed;
-        const auto range =
-            PackMeshIndexRange(packed, draw.meshIndexFormat, 0, result.vertexCount, *draw.meshIndices, 0,
-                               result.indexCount);
+        const auto range = PackMeshIndexRange(packed, draw.meshIndexFormat, 0, result.vertexCount, *draw.meshIndices, 0,
+                                              result.indexCount);
         result.format = range.format;
         if (range.format == MeshIndexFormat::UInt16) {
             Upload(result.indices, packed.uint16Indices.data(), packed.uint16Indices.size() * sizeof(uint16_t),
@@ -207,7 +204,7 @@ RhiSceneRenderer::Impl::Material &RhiSceneRenderer::Impl::ResolveMaterial(const 
 }
 
 void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool cameraVisible, bool gpuVisibility,
-                                    uint64_t shadowMask)
+                                     uint64_t shadowMask)
 {
     if (!source.meshVertices || !source.meshIndices || !source.indexCount || !source.material)
         return;
@@ -231,8 +228,7 @@ void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool came
     auto &draws = current->draws;
     draw.instance = static_cast<uint32_t>(draws.size());
     if (current->useMotion) {
-        if (const auto *previous =
-                current->motion.Previous(source.identity, source.skinContinuity, source.devicePose))
+        if (const auto *previous = current->motion.Previous(source.identity, source.skinContinuity, source.devicePose))
             draw.previousPose = previous->devicePose.value;
     }
     draws.push_back(std::move(draw));
@@ -258,18 +254,27 @@ void RhiSceneRenderer::Impl::PrepareVisibilityInputs(ViewResources &resources)
 {
     // Reuse packed candidates only while the world, accepted motion history,
     // batch membership and physical geometry bindings describe the same input.
-    const std::array revision{frame->WorldId(), frame->StructuralRevision(), frame->ContentRevision(),
-                              frame->TransformRevision(), frame->PoseRevision(), frame->PoseBindingRevision(),
+    const std::array revision{frame->WorldId(),
+                              frame->StructuralRevision(),
+                              frame->ContentRevision(),
+                              frame->TransformRevision(),
+                              frame->PoseRevision(),
+                              frame->PoseBindingRevision(),
                               resources.useMotion ? resources.motion.AcceptedRevision() : uint64_t{0},
                               InxMaterial::GetRoutingPublicationRevision()};
     const auto batchKey = [](const Draw &draw) -> std::optional<SceneMeshBatchKey> {
         if (!draw.gpuVisibility)
             return std::nullopt;
         const auto &source = draw.source;
-        return SceneMeshBatchKey{source.material.get(), source.parameterBlock.get(),
-                                 PoseAllocations(source.devicePose, {draw.previousPose}), SceneMeshBufferKey(draw.vertexBuffer),
-                                 SceneMeshBufferKey(draw.indices->GetBuffer()), draw.indexFormat, source.indexCount,
-                                 source.indexStart, source.vertexStart};
+        return SceneMeshBatchKey{source.material.get(),
+                                 source.parameterBlock.get(),
+                                 PoseAllocations(source.devicePose, {draw.previousPose}),
+                                 SceneMeshBufferKey(draw.vertexBuffer),
+                                 SceneMeshBufferKey(draw.indices->GetBuffer()),
+                                 draw.indexFormat,
+                                 source.indexCount,
+                                 source.indexStart,
+                                 source.vertexStart};
     };
     auto &cache = resources.visibilityInputs;
     const auto &draws = resources.draws;
@@ -434,8 +439,7 @@ bool RhiSceneRenderer::Impl::BindResources(const Draw &draw, uint32_t shadowView
     }
 
     if (resource.set == 2) {
-        const auto &pose =
-            binding.binding == 5 && draw.previousPose ? draw.previousPose : draw.source.devicePose.value;
+        const auto &pose = binding.binding == 5 && draw.previousPose ? draw.previousPose : draw.source.devicePose.value;
         switch (binding.binding) {
         case 0:
             addOwned(current->globals);
@@ -479,9 +483,10 @@ bool RhiSceneRenderer::Impl::BindResources(const Draw &draw, uint32_t shadowView
     throw std::invalid_argument("Unsupported scene resource: " + resource.name);
 }
 
-std::shared_ptr<SceneMaterialPipeline> RhiSceneRenderer::Impl::ResolveMaterialPipeline(
-    const std::shared_ptr<const ShaderProgramArtifact> &artifact, const RenderState &state,
-    const MaterialPassPipelineDescriptor &pass, bool visibleInstances)
+std::shared_ptr<SceneMaterialPipeline>
+RhiSceneRenderer::Impl::ResolveMaterialPipeline(const std::shared_ptr<const ShaderProgramArtifact> &artifact,
+                                                const RenderState &state, const MaterialPassPipelineDescriptor &pass,
+                                                bool visibleInstances)
 {
     MaterialPipelineKey key{artifact.get(), state, pass, visibleInstances};
     // Threshold and sort queue affect uniform values and draw order; alphaClipEnabled
@@ -562,11 +567,10 @@ bool RhiSceneRenderer::Impl::PrepareDrawPass(const GraphCommandDesc &command, Ma
                        (*binding.material)->GetVertShaderName() == kStandardVertexShaderId &&
                        SceneDrawMatchesMaterial(GraphMaterialFilter::DeferredCompatible,
                                                 (*binding.material)->GetSelectedShaderArtifact().get())) {
-                const auto *prev =
-                    current->useMotion
-                        ? current->motion.Previous(draw.source.identity, draw.source.skinContinuity,
-                                                   draw.source.devicePose)
-                        : nullptr;
+                const auto *prev = current->useMotion
+                                       ? current->motion.Previous(draw.source.identity, draw.source.skinContinuity,
+                                                                  draw.source.devicePose)
+                                       : nullptr;
                 if (prev && !prev->devicePose.value && prev->model == draw.source.worldMatrix)
                     continue;
             }
@@ -684,8 +688,8 @@ void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &comma
             visibleInstances ? current->visibilityBatchInstanceCounts[draw.visibilityBatch] : instanceCount;
         for (uint32_t index = draw.instance; index < draw.instance + count; ++index) {
             const auto &source = draws[index].source;
-            current->motion.Record(source.identity, source.worldMatrix, source.skinBoneMatrices,
-                                   source.skinContinuity, source.devicePose);
+            current->motion.Record(source.identity, source.worldMatrix, source.skinBoneMatrices, source.skinContinuity,
+                                   source.devicePose);
         }
     }
 }
@@ -711,9 +715,8 @@ void RhiSceneRenderer::Record(const rhi::GraphicsCommandEncoder &commands, const
     const auto &draws = s.current->draws;
     const auto &drawPasses = s.current->drawPasses;
     const auto end = drawPasses.begin() + s.current->drawPassCount;
-    const auto prepared = std::find_if(drawPasses.begin(), end, [&](const auto &pass) {
-        return pass.command == &command;
-    });
+    const auto prepared =
+        std::find_if(drawPasses.begin(), end, [&](const auto &pass) { return pass.command == &command; });
     if (prepared == end)
         throw std::logic_error("Scene draw command has no prepared view");
     const auto &orderedDraws = prepared->draws;

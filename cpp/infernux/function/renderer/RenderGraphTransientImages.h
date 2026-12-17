@@ -58,8 +58,8 @@ struct GraphTransientImage
             throw std::runtime_error("Could not create a graph sampler for '" + name + "'");
         }
 
-        const auto release = [&device, lifetime = device.GetLifetime(), separateDepthView](
-                                 const SampledTransientTexture *publication) {
+        const auto release = [&device, lifetime = device.GetLifetime(),
+                              separateDepthView](const SampledTransientTexture *publication) {
             const std::unique_ptr<const SampledTransientTexture> owned(publication);
             const auto releaseHandles = [&] {
                 device.Release(publication->sampler);
@@ -76,8 +76,10 @@ struct GraphTransientImage
             // The publication drops the image owner after releasing the lifetime lock.
         };
         const auto usage = separateDepthView ? rhi::TextureUsageFlags::Sampled : description.usage;
-        sampled = {new SampledTransientTexture{view, sampler, format, description.samples, usage,
-                                                {description.width, description.height, 1}, texture}, release};
+        sampled = {
+            new SampledTransientTexture{
+                view, sampler, format, description.samples, usage, {description.width, description.height, 1}, texture},
+            release};
         return sampled;
     }
 };
@@ -123,7 +125,8 @@ class GraphTransientImages
             return entry.lane == lane && previous.dimension == description.dimension &&
                    previous.mipLevels == description.mipLevels && previous.depthOrLayers == description.depthOrLayers &&
                    previous.cubeCompatible == description.cubeCompatible &&
-                   previous.mutableFormat == description.mutableFormat && rhi::Texture2DAliasClass(previous) == storageClass;
+                   previous.mutableFormat == description.mutableFormat &&
+                   rhi::Texture2DAliasClass(previous) == storageClass;
         });
         if (match == m_reusable.end())
             return false;
@@ -134,16 +137,31 @@ class GraphTransientImages
         return true;
     }
 
-    void TakeReusableFrom(GraphTransientImages &previous) noexcept { m_reusable.swap(previous.m_reusable); }
-    void ClearLive() noexcept { m_live.clear(); }
-    void ClearReusable() noexcept { m_reusable.clear(); }
-    [[nodiscard]] bool HasReusable() const noexcept { return !m_reusable.empty(); }
+    void TakeReusableFrom(GraphTransientImages &previous) noexcept
+    {
+        m_reusable.swap(previous.m_reusable);
+    }
+    void ClearLive() noexcept
+    {
+        m_live.clear();
+    }
+    void ClearReusable() noexcept
+    {
+        m_reusable.clear();
+    }
+    [[nodiscard]] bool HasReusable() const noexcept
+    {
+        return !m_reusable.empty();
+    }
 
     [[nodiscard]] size_t LiveCount() const noexcept
     {
         return std::count_if(m_live.begin(), m_live.end(), [](const auto &image) { return image.texture != nullptr; });
     }
-    [[nodiscard]] size_t Count() const noexcept { return LiveCount() + m_reusable.size(); }
+    [[nodiscard]] size_t Count() const noexcept
+    {
+        return LiveCount() + m_reusable.size();
+    }
 
     [[nodiscard]] uint64_t ResidentBytes() const noexcept
     {

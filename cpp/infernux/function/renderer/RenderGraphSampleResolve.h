@@ -18,9 +18,12 @@ enum class GraphResolveEncoding
 [[nodiscard]] constexpr GraphPassType ResolvePassType(GraphResolveEncoding encoding) noexcept
 {
     switch (encoding) {
-    case GraphResolveEncoding::ColorAttachment: return GraphPassType::Raster;
-    case GraphResolveEncoding::ColorTransfer: return GraphPassType::Copy;
-    case GraphResolveEncoding::DepthCompute: return GraphPassType::Compute;
+    case GraphResolveEncoding::ColorAttachment:
+        return GraphPassType::Raster;
+    case GraphResolveEncoding::ColorTransfer:
+        return GraphPassType::Copy;
+    case GraphResolveEncoding::DepthCompute:
+        return GraphPassType::Compute;
     }
     std::terminate();
 }
@@ -39,7 +42,7 @@ struct GraphResolvedSample
 
 /// Attach a late color resolve to its producing raster scope when it can write the entire target.
 inline std::optional<GraphResolvedSample> FoldGraphColorResolve(RhiRenderGraphProgram &program, uint32_t producer,
-                                                               GraphRasterTarget source, GraphRasterTarget target)
+                                                                GraphRasterTarget source, GraphRasterTarget target)
 {
     const auto *raster = program.FindRasterDeclaration(producer);
     if (!raster || raster->colors.size() != 1 || raster->colors.front().resource != source.resource ||
@@ -119,17 +122,16 @@ GraphResolvedSample DeclareGraphSampleResolve(RhiRenderGraphProgram &program, ui
     case GraphResolveEncoding::DepthCompute:
         program.Pass(pass).sceneDepthResolve = true;
         node.reads.push_back(DescribeGraphSampledRead(source.resource, true, Stage::ComputeShader));
-        node.writes.emplace_back(target.resource, Usage::Write | Usage::Storage | Usage::Discard,
-                                 Stage::ComputeShader, Access::ShaderWrite, Layout::General);
-        work.commands = rhi::ComputePassExecuteCallback(
-            [=, &depthResolver](rhi::ComputePassContext &context) {
-                depthResolver.Record(context.GetComputeCommandEncoder(), resolveImage(source.resource, false).view,
-                                     resolveImage(target.resource, true).view, width, height, samples);
-            });
+        node.writes.emplace_back(target.resource, Usage::Write | Usage::Storage | Usage::Discard, Stage::ComputeShader,
+                                 Access::ShaderWrite, Layout::General);
+        work.commands = rhi::ComputePassExecuteCallback([=, &depthResolver](rhi::ComputePassContext &context) {
+            depthResolver.Record(context.GetComputeCommandEncoder(), resolveImage(source.resource, false).view,
+                                 resolveImage(target.resource, true).view, width, height, samples);
+        });
         break;
     case GraphResolveEncoding::ColorTransfer:
-        node.reads.emplace_back(source.resource, Usage::Read | Usage::Transfer, Stage::Transfer,
-                                Access::TransferRead, Layout::TransferSource);
+        node.reads.emplace_back(source.resource, Usage::Read | Usage::Transfer, Stage::Transfer, Access::TransferRead,
+                                Layout::TransferSource);
         node.writes.emplace_back(target.resource, Usage::Write | Usage::Transfer | Usage::Discard, Stage::Transfer,
                                  Access::TransferWrite, Layout::TransferDestination);
         work.commands = GraphPassWork::Commands([=](const rhi::CommandEncoder &encoder) {

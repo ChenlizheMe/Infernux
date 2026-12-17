@@ -16,7 +16,6 @@
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetFormatRegistry.h>
-#include <platform/filesystem/AssetDocument.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
 #include <function/resources/ShaderAsset/ShaderAsset.h>
@@ -24,6 +23,7 @@
 #include <function/scene/MeshRenderer.h>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/DocumentStore.h>
 #include <platform/filesystem/InxPath.h>
 #include <sstream>

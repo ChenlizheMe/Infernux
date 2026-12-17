@@ -124,8 +124,7 @@ struct EntityHandle64
     {
         if (generation == 0)
             return EntityHandle64{0ull};
-        return EntityHandle64{(static_cast<uint64_t>(worldId) << 48u) |
-                              (static_cast<uint64_t>(generation) << 32u) |
+        return EntityHandle64{(static_cast<uint64_t>(worldId) << 48u) | (static_cast<uint64_t>(generation) << 32u) |
                               static_cast<uint64_t>(slot)};
     }
 

@@ -53,8 +53,9 @@ struct RaySourceTextureLease
     std::shared_ptr<const rhi::TextureGpuViewSlot> slot;
 };
 
-using ResolveRayWorldTexture = std::function<std::optional<RayLitTexture>(
-    const InxMaterial &, const RendererParameterBlock *, std::string_view, const std::shared_ptr<RaySourceTextureLease> &)>;
+using ResolveRayWorldTexture =
+    std::function<std::optional<RayLitTexture>(const InxMaterial &, const RendererParameterBlock *, std::string_view,
+                                               const std::shared_ptr<RaySourceTextureLease> &)>;
 
 /// A reusable one-texel array for a class used only by constant descriptors.
 [[nodiscard]] rhi::TextureUploadRequest RayPlaceholderTextureUpload(RayTexturePageClass pageClass) noexcept;
@@ -75,8 +76,7 @@ class RayWorldMaterials final
                                                   const std::shared_ptr<const ShaderTargetCode> &program,
                                                   uint64_t textureContentGeneration,
                                                   std::shared_ptr<const RayWorldMaterialRequest> &request);
-    [[nodiscard]] std::string
-    DescribePreparation(const std::shared_ptr<const RayWorldMaterialRequest> &request) const;
+    [[nodiscard]] std::string DescribePreparation(const std::shared_ptr<const RayWorldMaterialRequest> &request) const;
     [[nodiscard]] std::shared_ptr<RayTexturePageBatch> PreparePageBatch();
     /// Submitters retain the batch through its accepted GPU work and give its receipt the real queue ticket.
     [[nodiscard]] bool AcceptPageBatch(const RayTexturePageBatch &batch, CollectRayPageTiming timing = {}) noexcept;

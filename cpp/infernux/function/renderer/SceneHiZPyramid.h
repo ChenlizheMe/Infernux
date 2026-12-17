@@ -45,9 +45,18 @@ class SceneHiZPyramid
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool IsValid() const noexcept;
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool EnsureBuffer(rhi::Device &device, GpuRetirementQueue &retirement,
                                                              uint32_t width, uint32_t height);
-    [[nodiscard]] rhi::BufferHandle Buffer() const noexcept { return m_buffer; }
-    [[nodiscard]] uint64_t BufferByteSize() const noexcept { return m_bufferByteSize; }
-    [[nodiscard]] uint32_t LevelCount() const noexcept { return m_levelCount; }
+    [[nodiscard]] rhi::BufferHandle Buffer() const noexcept
+    {
+        return m_buffer;
+    }
+    [[nodiscard]] uint64_t BufferByteSize() const noexcept
+    {
+        return m_bufferByteSize;
+    }
+    [[nodiscard]] uint32_t LevelCount() const noexcept
+    {
+        return m_levelCount;
+    }
 
     INFERNUX_RENDER_CORE_API void RecordBase(const rhi::ComputeCommandEncoder &encoder,
                                              rhi::TextureViewHandle sourceDepth, uint32_t width, uint32_t height,
@@ -85,7 +94,10 @@ class SceneHiZPyramidCache
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<const SceneHiZProgram>
     TryAcquire(rhi::Device &device, ShaderTargetCode (*load)());
 
-    void Reset() noexcept { m_program.reset(); }
+    void Reset() noexcept
+    {
+        m_program.reset();
+    }
 
   private:
     std::shared_ptr<SceneHiZProgram> m_program;

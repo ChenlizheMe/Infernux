@@ -280,14 +280,16 @@ std::optional<glm::vec3> ClosestPointOnShape(const JPH::TransformedShape &shape,
                 for (int axis = 0; axis < 3; ++axis) {
                     const double difference = double(nearest[axis]) - double(local[axis]);
                     distanceSq += difference * difference;
-                    magnitude = std::max(
-                        magnitude, std::max(std::abs(double(nearest[axis])), std::abs(double(local[axis]))));
+                    magnitude =
+                        std::max(magnitude, std::max(std::abs(double(nearest[axis])), std::abs(double(local[axis]))));
                 }
                 // Round the sphere and its box outward, including interpolation
                 // and scale rounding, so pruning cannot exclude a closer face.
                 const float infinity = std::numeric_limits<float>::infinity();
-                const float radius = std::nextafter(static_cast<float>(std::sqrt(distanceSq) +
-                    16.0 * std::numeric_limits<float>::epsilon() * magnitude), infinity);
+                const float radius =
+                    std::nextafter(static_cast<float>(std::sqrt(distanceSq) +
+                                                      16.0 * std::numeric_limits<float>::epsilon() * magnitude),
+                                   infinity);
                 if (std::isfinite(radius)) {
                     JPH::Vec3 minimum, maximum;
                     for (int axis = 0; axis < 3; ++axis) {
@@ -307,8 +309,8 @@ std::optional<glm::vec3> ClosestPointOnShape(const JPH::TransformedShape &shape,
                 const auto first = triangle * 3;
                 const JPH::Vec3 a(vertices[first]), b(vertices[first + 1]), c(vertices[first + 2]);
                 JPH::uint32 feature;
-                const auto delta = JPH::ClosestPoint::GetClosestPointOnTriangle(a - local, b - local, c - local,
-                                                                                feature);
+                const auto delta =
+                    JPH::ClosestPoint::GetClosestPointOnTriangle(a - local, b - local, c - local, feature);
                 const float distanceSq = delta.LengthSq();
                 if (!std::isfinite(distanceSq))
                     throw std::runtime_error("Closest-point query exceeds native numerical range");

@@ -48,9 +48,8 @@ INFERNUX_RENDER_CORE_API std::vector<std::vector<uint8_t>> ReadComputeBatch(Comp
 CaptureComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges);
 /// Restore the same logical buffer owners and wait for every upload to complete.
 /// Returns the last completed submission, or an empty ticket for no data.
-[[nodiscard]] INFERNUX_RENDER_CORE_API SubmissionTicket
-RestoreComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges,
-                     const std::vector<std::vector<uint8_t>> &bytes);
+[[nodiscard]] INFERNUX_RENDER_CORE_API SubmissionTicket RestoreComputeRanges(
+    ComputeHost &host, const std::vector<ComputeBufferRead> &ranges, const std::vector<std::vector<uint8_t>> &bytes);
 
 /// One physical allocation and its accepted value facts. Prepared work retains
 /// this identity, independently of the logical buffer used to author the work.
@@ -197,9 +196,8 @@ class ComputeBuffer final : public std::enable_shared_from_this<ComputeBuffer>
     void ReleasePythonView() const noexcept
     {
         uint32_t current = m_pythonViewRefs.load(std::memory_order_relaxed);
-        while (current > 0u &&
-               !m_pythonViewRefs.compare_exchange_weak(current, current - 1u, std::memory_order_release,
-                                                       std::memory_order_relaxed)) {
+        while (current > 0u && !m_pythonViewRefs.compare_exchange_weak(current, current - 1u, std::memory_order_release,
+                                                                       std::memory_order_relaxed)) {
         }
     }
     [[nodiscard]] uint32_t GetPythonViewCount() const noexcept

@@ -13,7 +13,7 @@ namespace infernux::rhi
 {
 
 void CollectRenderTextureInitialization(RenderTextureInitializations &pending,
-                                         const std::shared_ptr<const RenderTextureGeneration> &generation)
+                                        const std::shared_ptr<const RenderTextureGeneration> &generation)
 {
     if (generation && !generation->graphLayoutsInitialized &&
         std::find(pending.begin(), pending.end(), generation) == pending.end())

@@ -28,29 +28,27 @@ const char *IndependentDynamicsEntry(bool fuseKinematics, bool sceneDynamics)
     return fuseKinematics
                ? (sceneDynamics ? "prepare_fused_kinematics_damped_independent_dynamics"
                                 : "prepare_fused_kinematics_independent_dynamics")
-               : (sceneDynamics ? "prepare_fused_damped_independent_dynamics"
-                                : "prepare_fused_independent_dynamics");
+               : (sceneDynamics ? "prepare_fused_damped_independent_dynamics" : "prepare_fused_independent_dynamics");
 }
 } // namespace
 
-std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PreparePrograms(
-    rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model,
-    const InxPhyGpuWorldInitialState &initial, PhysicsFixedInputs input,
-    const InxPhyGpuCollisionModel &collision, InxPhyGpuCollisionCapacity capacity,
-    const InxPhyGpuContactSolver &solver, uint32_t substeps)
+std::shared_ptr<rhi::PreparedComputeBatch>
+InxPhyGpuStep::PreparePrograms(rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model,
+                               const InxPhyGpuWorldInitialState &initial, PhysicsFixedInputs input,
+                               const InxPhyGpuCollisionModel &collision, InxPhyGpuCollisionCapacity capacity,
+                               const InxPhyGpuContactSolver &solver, uint32_t substeps)
 {
     std::vector<std::shared_ptr<rhi::ComputeKernel>> programs;
-    (void)Build(host, target, model, 1, input.duration,
-                ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, &collision, capacity, &solver,
-                {1, true}, 16, true, substeps, {}, {}, {{&initial, &model}}, &programs);
+    (void)Build(host, target, model, 1, input.duration, ModelVector{input.gravity.x, input.gravity.y, input.gravity.z},
+                &collision, capacity, &solver, {1, true}, 16, true, substeps, {}, {}, {{&initial, &model}}, &programs);
     auto result = rhi::PreparedComputeBatch::CreatePipelinePreparation(host, programs);
     (void)result->PreparePipelines();
     return result;
 }
 
-std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>> InxPhyGpuStep::PrepareCoreScenePrograms(
-    rhi::ComputeHost &host, ShaderCodeTarget target, uint32_t substeps,
-    bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes)
+std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
+InxPhyGpuStep::PrepareCoreScenePrograms(rhi::ComputeHost &host, ShaderCodeTarget target, uint32_t substeps,
+                                        bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes)
 {
     if (substeps == 0)
         throw std::invalid_argument("inxphygpu fixed substeps must be positive");
@@ -87,8 +85,8 @@ std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>> InxPhyGpuStep::P
     return {static_cast<uint32_t>(programs.size()), std::move(result)};
 }
 
-std::shared_ptr<rhi::PreparedComputeBatch>
-InxPhyGpuStep::PrepareStartupPrograms(rhi::ComputeHost &host, ShaderCodeTarget target)
+std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareStartupPrograms(rhi::ComputeHost &host,
+                                                                                 ShaderCodeTarget target)
 {
     const auto &limits = host.device.GetCapabilities().limits;
     std::vector<std::shared_ptr<rhi::ComputeKernel>> kernels;
@@ -181,11 +179,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             throw std::invalid_argument("Scene joint reactions require a controlled scene layout");
         b.sceneJointCount = model.sceneJoints[0][0];
         b.sceneJointState = b.SeedWorlds("sceneJointState", b.sceneJointCount, model.initial,
-                                        &InxPhyGpuWorldInitialState::sceneJointState);
+                                         &InxPhyGpuWorldInitialState::sceneJointState);
         b.sceneJointWatch = b.SeedWorlds("sceneJointWatch", b.sceneJointCount, model.initial,
-                                        &InxPhyGpuWorldInitialState::sceneJointWatch);
-        b.sceneJointReaction = b.Zero("sceneJointReaction", 8 * uint64_t{b.sceneJointCount} * worlds,
-                                      BufferUsageFlags::TransferSource);
+                                         &InxPhyGpuWorldInitialState::sceneJointWatch);
+        b.sceneJointReaction =
+            b.Zero("sceneJointReaction", 8 * uint64_t{b.sceneJointCount} * worlds, BufferUsageFlags::TransferSource);
     }
     const bool multiple = substeps > 1;
     const float substepDt = timestep / static_cast<float>(substeps);
@@ -208,10 +206,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     bool hasArticulatedBodies = false;
     for (uint32_t index = 1; index < nb; ++index) {
         const auto &body = model.bodies[index];
-        const auto independentJoint =
-            body.dofs[1] == 0 ? body.hierarchy[2] == 0
-                              : body.hierarchy[2] == 1 && model.joints[body.hierarchy[1]].indices[0] ==
-                                                              static_cast<uint32_t>(ModelJointType::Free);
+        const auto independentJoint = body.dofs[1] == 0
+                                          ? body.hierarchy[2] == 0
+                                          : body.hierarchy[2] == 1 && model.joints[body.hierarchy[1]].indices[0] ==
+                                                                          static_cast<uint32_t>(ModelJointType::Free);
         if (body.hierarchy[0] != 0 || !independentJoint)
             hasArticulatedBodies = true;
     }
@@ -242,13 +240,14 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     // The scene topology already rules out collision pairs, joints and locked axes.
     // Such a step has no constraint capacity to reject or roll back.
     const bool hasJointOrAxisConstraints = sceneJointDescriptors != NoModelIndex || !model.jointConstraints.empty() ||
-        std::any_of(model.bodies.begin(), model.bodies.end(), [](const auto &body) {
-            return body.dofs[1] != 0 && body.subtree[3] != 0;
-        });
+                                           std::any_of(model.bodies.begin(), model.bodies.end(), [](const auto &body) {
+                                               return body.dofs[1] != 0 && body.subtree[3] != 0;
+                                           });
     const bool needsConstraintResponse = !independentScene || detectContacts || hasJointOrAxisConstraints;
-    const uint32_t ccdImpactCapacity = detectContacts && solver && controlSlots
-                                          ? InxPhyGpuCollisionCapacity::SceneImpactCapacity(model, capacity.ccdImpactScale)
-                                          : 0u;
+    const uint32_t ccdImpactCapacity =
+        detectContacts && solver && controlSlots
+            ? InxPhyGpuCollisionCapacity::SceneImpactCapacity(model, capacity.ccdImpactScale)
+            : 0u;
     const bool traceRays = rayLayout.raysPerWorld != 0;
     if (traceRays && model.dimensions.layout[0] != 0 && !collision)
         throw std::invalid_argument("inxphygpu rays require the compiled collision geometry");
@@ -275,17 +274,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     const auto preparationStorage = [&](std::string name, uint64_t words) {
         return compactPreparation ? b.Zero(std::move(name), worldWords(words)) : b.Slot(worldWords(words));
     };
-    const bool hasPassiveGravity = controlSlots.has_value() ||
-                                   std::any_of(model.bodies.begin(), model.bodies.end(),
-                                               [](const auto &body) { return body.subtreeMass[1] != 0.0f; });
+    const bool hasPassiveGravity =
+        controlSlots.has_value() || std::any_of(model.bodies.begin(), model.bodies.end(),
+                                                [](const auto &body) { return body.subtreeMass[1] != 0.0f; });
     const bool hasArticulationDrive = model.articulationDriveOffset != NoModelIndex;
     const bool hasJointPassive = hasArticulationDrive || !model.jointSpring.empty() || !model.dofDamping.empty();
     const uint32_t maxStageStorageBuffers = host.device.GetCapabilities().limits.maxStorageBuffersPerStage;
     const bool canFuseIndependentDynamics =
-        nv != 0 && allIndependentBodies && independentScene && !hasJointPassive &&
-        (sceneDynamics || nv <= 512) && !model.massFactors.smallBlocks.empty() &&
-        model.massFactors.tiledBlocks.empty() && model.massFactors.sparseBlockCount == 0 &&
-        maxStageStorageBuffers >= (20u + compactPreparation);
+        nv != 0 && allIndependentBodies && independentScene && !hasJointPassive && (sceneDynamics || nv <= 512) &&
+        !model.massFactors.smallBlocks.empty() && model.massFactors.tiledBlocks.empty() &&
+        model.massFactors.sparseBlockCount == 0 && maxStageStorageBuffers >= (20u + compactPreparation);
     const bool fuseKinematicsIntoDynamics =
         canFuseIndependentDynamics && !hasGeometry && nm == 0 && ns == 0 && branches <= nb;
     const auto kinematicsPass = b.dispatches.size();
@@ -295,8 +293,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     } kinematics{};
     if (nv != 0 || hasGeometry || controlSlots) {
         auto &[bodies, joints, leaves, pose, jointPose, mocap, staticPoses] = kinematics;
-        bodies = b.BindWorldTable("bodies", model, &InxPhyGpuModel::bodies, &b.worldBodiesVary,
-                                  controlSlots.has_value());
+        bodies =
+            b.BindWorldTable("bodies", model, &InxPhyGpuModel::bodies, &b.worldBodiesVary, controlSlots.has_value());
         joints = b.Shared("joints", model.joints);
         leaves = b.Shared("branches", model.branches);
         mocap = nm == 0
@@ -370,8 +368,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 }
             }
             const auto prediction = solver && allIndependentBodies && nv != 0 && collision->triangleMeshes
-                                        ? CollisionPredictionInputs{bodies, velocities, stepSizes, controlSlots->prescribed,
-                                                                    controlSlots->fixedSteps}
+                                        ? CollisionPredictionInputs{bodies, velocities, stepSizes,
+                                                                    controlSlots->prescribed, controlSlots->fixedSteps}
                                         : CollisionPredictionInputs{};
             contactSlots = detectContacts ? AddCollision(b, model, *collision, dimensions, pose, geometry, capacity,
                                                          solver ? solver->minimumRestitutionSpeed : 0.0f, prediction)
@@ -399,19 +397,17 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto zeroForce = b.Seed("zeroForce", nv, nullptr, worlds);
         const auto inertialFrame = preparationStorage("inertialFrames", uint64_t{16} * nb);
         const auto subtreeCom = b.Seed("subtreeCom", uint64_t{4} * nb, nullptr, worlds);
-        const auto inertia = canFuseIndependentDynamics ? NoModelIndex
-                                                        : preparationStorage("bodyInertia", uint64_t{12} * nb);
+        const auto inertia =
+            canFuseIndependentDynamics ? NoModelIndex : preparationStorage("bodyInertia", uint64_t{12} * nb);
         const auto centeredDof = preparationStorage("centeredDof", uint64_t{8} * nv);
         const auto mass = preparationStorage("massMatrix", packedMass);
         const auto bodyVelocity = preparationStorage("bodyVelocity", uint64_t{8} * nb);
-        const auto centeredDofDot = canFuseIndependentDynamics
-                                        ? NoModelIndex
-                                        : preparationStorage("centeredDofDerivative", uint64_t{8} * nv);
+        const auto centeredDofDot =
+            canFuseIndependentDynamics ? NoModelIndex : preparationStorage("centeredDofDerivative", uint64_t{8} * nv);
         const auto force = preparationStorage("smoothForce", nv);
         const auto solved = b.Seed("acceleration", nv, nullptr, worlds);
-        previousAcceleration = (contactSlots && solver) || controlSlots
-                                   ? b.Zero("previousAcceleration", worldWords(nv))
-                                   : b.Slot(worldWords(nv));
+        previousAcceleration = (contactSlots && solver) || controlSlots ? b.Zero("previousAcceleration", worldWords(nv))
+                                                                        : b.Slot(worldWords(nv));
 
         const auto &factor = model.massFactors;
         const auto layout = b.Seed("factorLayout", 4, &factor.layout);
@@ -530,7 +526,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                     springs.resize(nj);
                     std::vector<ModelVector> dampings = model.dofDamping;
                     dampings.resize(nv);
-                    std::vector<float> refs = model.springReference.empty() ? model.initial.positions : model.springReference;
+                    std::vector<float> refs =
+                        model.springReference.empty() ? model.initial.positions : model.springReference;
                     refs.resize(std::max(1u, nq));
                     const auto springSlot = b.Shared("jointSpring", springs);
                     const auto dampSlot = b.Shared("dofDamping", dampings);
@@ -654,8 +651,15 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                          {12, inverse, W}},
                         true);
                 prepare("mass_solve", "solve_sparse_mass", factor.sparseBlockCount,
-                        {{0, dimensions, R}, {1, layout, R}, {5, sparse, R}, {9, dofs, R},
-                         {11, factors, R}, {12, inverse, R}, {13, force, R}, {14, solved, W}}, true);
+                        {{0, dimensions, R},
+                         {1, layout, R},
+                         {5, sparse, R},
+                         {9, dofs, R},
+                         {11, factors, R},
+                         {12, inverse, R},
+                         {13, force, R},
+                         {14, solved, W}},
+                        true);
             }
             if (sceneDynamics && !fuseSceneMass)
                 prepare("acceleration", "damp_scene_free_motion", nb,
@@ -698,18 +702,21 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 swept = {b.Zero("sweptContactReports", worldWords(24 * records)), ccdImpactCapacity};
             }
             response = AddContactResponse(b, model, *contactSlots, capacity, *solver, substepDt, dynamics, factors,
-                                          inverse, contactReports, substeps,
-                                          host.device.GetCapabilities().limits, wake,
-                                          sceneJointDescriptors, sceneJointParameters, swept, independentScene, hasArticulatedBodies);
+                                          inverse, contactReports, substeps, host.device.GetCapabilities().limits, wake,
+                                          sceneJointDescriptors, sceneJointParameters, swept, independentScene,
+                                          hasArticulatedBodies);
         } else if (controlSlots) {
             AddSceneWakeWork(b, model, dynamics, wake);
         }
         const auto acceleration = response ? response->acceleration : solved;
         const bool useSceneFreeAdvance = sceneDynamics && !hasArticulatedBodies;
         if (!useSceneFreeAdvance) {
-            std::vector<Use> integrateVelocity{{0, dimensions, R},           {2, stepSizes, R},
-                                               {3, acceleration, R},         {4, velocities, RW},
-                                               {6, previousAcceleration, W, !response}, {8, acceleration, R}};
+            std::vector<Use> integrateVelocity{{0, dimensions, R},
+                                               {2, stepSizes, R},
+                                               {3, acceleration, R},
+                                               {4, velocities, RW},
+                                               {6, previousAcceleration, W, !response},
+                                               {8, acceleration, R}};
             if (response)
                 integrateVelocity.push_back({15, response->status, R});
             if (controlSlots) {
@@ -748,16 +755,18 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 integratePosition.push_back({19, controlSlots->activity, R});
             if (response)
                 integratePosition.push_back({15, response->status, R});
-            const auto *entry = response && response->solvedSceneDisplacement != NoModelIndex
-                ? (controlSlots ? "advance_controlled_avbd_scene_contact_position" : "advance_avbd_scene_contact_position")
-                : positionEntries[2 * controlSlots.has_value() + useSceneFreeAdvance][response.has_value()];
+            const auto *entry =
+                response && response->solvedSceneDisplacement != NoModelIndex
+                    ? (controlSlots ? "advance_controlled_avbd_scene_contact_position"
+                                    : "advance_avbd_scene_contact_position")
+                    : positionEntries[2 * controlSlots.has_value() + useSceneFreeAdvance][response.has_value()];
             b.dispatches.push_back(controlSlots ? b.BindSelected("euler", entry, nj, std::move(integratePosition))
                                                 : b.Bind("euler", entry, nj, integratePosition));
         }
         if (ccd)
-            AddSceneContinuousCollision(b, model, *collision, *particleGeometry, *contactSlots,
-                                        stepSizes, *ccd, bodies, pose, positions, velocities, previousAcceleration,
-                                        response->status, *controlSlots, swept.slot);
+            AddSceneContinuousCollision(b, model, *collision, *particleGeometry, *contactSlots, stepSizes, *ccd, bodies,
+                                        pose, positions, velocities, previousAcceleration, response->status,
+                                        *controlSlots, swept.slot);
         // The current substep, including CCD, uses the intact joint's filter.
         // Accept its reaction and break only after its final status is known;
         // subsequent substeps observe the new numerical lifetime.
@@ -767,7 +776,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             auto &history = response->historyPublication;
             if (ccd)
                 b.Add("contact_avbd_dual", "avbd_gate_history_after_ccd", 1,
-                      {{15,history.acceptedRows,RW},{16,response->status,R}});
+                      {{15, history.acceptedRows, RW}, {16, response->status, R}});
             b.dispatches.push_back(std::move(history.rows));
             b.dispatches.push_back(std::move(history.header));
         }
@@ -820,8 +829,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                         SetContactWorkGrid(pass, response->contactWakeWork, ContactWakeWork);
                         b.dispatches.push_back(std::move(pass));
                     } else {
-                        b.dispatches.push_back(
-                            b.BindSelected("sleep", "veto_scene_contact_sleep", capacity.contactsPerWorld, std::move(veto)));
+                        b.dispatches.push_back(b.BindSelected("sleep", "veto_scene_contact_sleep",
+                                                              capacity.contactsPerWorld, std::move(veto)));
                     }
                     if (gravitySlot != NoModelIndex) {
                         std::vector<Use> upward{{2, groups, RW},
@@ -842,13 +851,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                             }
                         } else {
                             for (uint32_t pass = 0; pass < 3; ++pass)
-                                b.dispatches.push_back(b.BindSelected(
-                                    "sleep", "propagate_scene_upward_sleep_veto", capacity.contactsPerWorld, upward));
+                                b.dispatches.push_back(b.BindSelected("sleep", "propagate_scene_upward_sleep_veto",
+                                                                      capacity.contactsPerWorld, upward));
                         }
                     }
                 }
-                std::vector<Use> finish{{2, groups, RW},     {3, velocities, RW},   {22, previousAcceleration, RW},
-                                        {27, dimensions, R}, {28, bodies, R},       {34, controlSlots->activity, RW},
+                std::vector<Use> finish{{2, groups, RW},     {3, velocities, RW}, {22, previousAcceleration, RW},
+                                        {27, dimensions, R}, {28, bodies, R},     {34, controlSlots->activity, RW},
                                         {35, settings, R}};
                 if (response)
                     finish.push_back({33, response->status, R});
@@ -871,7 +880,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
 
     std::vector<ComputeWorkDispatch> begin;
     ComputeWorkDispatch advance, restore, continuingCheckpoint, drive, advanceKinematics, restoreKinematics,
-                        jointCheckpoint, restoreJointReactions;
+        jointCheckpoint, restoreJointReactions;
     if (multiple) {
         const auto place = controlSlots->fixedSteps;
         begin.push_back(b.Dispatch("fixed_substeps", "begin_substeps", 1, {{5, place, RW}}));
@@ -928,11 +937,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto activity = controlSlots->activity;
         fixedStatusSlot = b.Slot(3, BufferUsageFlags::TransferSource);
         fixedWindowStarts = b.Slot(worlds);
-        std::vector<Use> checkpoint{{0, dimensions, R}, {9, activity, R}, {10, previousActivity, W, true},
-                                     {13, sleepSpheres, R}, {14, previousSleepSpheres, W, true}};
-        std::vector<Use> rollback{
-            {0, dimensions, R}, {6, response->status, R}, {9, activity, RW}, {10, previousActivity, R},
-            {13, sleepSpheres, W}, {14, previousSleepSpheres, R}};
+        std::vector<Use> checkpoint{{0, dimensions, R},
+                                    {9, activity, R},
+                                    {10, previousActivity, W, true},
+                                    {13, sleepSpheres, R},
+                                    {14, previousSleepSpheres, W, true}};
+        std::vector<Use> rollback{{0, dimensions, R},        {6, response->status, R}, {9, activity, RW},
+                                  {10, previousActivity, R}, {13, sleepSpheres, W},    {14, previousSleepSpheres, R}};
         const bool includeMotion = multiple || ccdImpactCapacity != 0;
         uint32_t rows = nb;
         if (includeMotion) {
@@ -941,11 +952,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 throw std::length_error("inxphygpu fixed step checkpoint exceeds the device address range");
             const auto previousMotion = b.AdmittedScratch("fixedStepCheckpoint", worldWords(width));
             rows = std::max(nb, static_cast<uint32_t>(width));
-            checkpoint.insert(
-                checkpoint.end(),
-                {{1, positions, R}, {2, velocities, R}, {3, previousAcceleration, R}, {4, previousMotion, W, worlds == 1}});
-            rollback.insert(rollback.end(),
-                            {{1, positions, W}, {2, velocities, W}, {3, previousAcceleration, W}, {4, previousMotion, R}});
+            checkpoint.insert(checkpoint.end(), {{1, positions, R},
+                                                 {2, velocities, R},
+                                                 {3, previousAcceleration, R},
+                                                 {4, previousMotion, W, worlds == 1}});
+            rollback.insert(
+                rollback.end(),
+                {{1, positions, W}, {2, velocities, W}, {3, previousAcceleration, W}, {4, previousMotion, R}});
         }
         continuingCheckpoint = b.BindAdmitted("fixed_substeps",
                                               includeMotion ? "checkpoint_next_scene_fixed_motion"
@@ -972,11 +985,19 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const ModelWords layout{b.sceneJointCount, 0u, worlds, substeps};
         const auto config = b.Seed("sceneJointCheckpointLayout", 4, &layout, 1, BufferUsageFlags::Uniform);
         jointCheckpoint = b.BindAdmitted("scene_joint_reactions", "checkpoint_scene_joint_reactions", b.sceneJointCount,
-            {{4, savedState, W}, {5, savedReaction, W}, {6, config, R},
-             {50, b.sceneJointState, RW}, {54, b.sceneJointReaction, RW}});
-        restoreJointReactions = b.BindAdmitted("scene_joint_reactions", "restore_scene_joint_reactions", b.sceneJointCount,
-            {{2, response->status, R}, {4, savedState, R}, {5, savedReaction, R}, {6, config, R},
-             {50, b.sceneJointState, W}, {54, b.sceneJointReaction, W}});
+                                         {{4, savedState, W},
+                                          {5, savedReaction, W},
+                                          {6, config, R},
+                                          {50, b.sceneJointState, RW},
+                                          {54, b.sceneJointReaction, RW}});
+        restoreJointReactions =
+            b.BindAdmitted("scene_joint_reactions", "restore_scene_joint_reactions", b.sceneJointCount,
+                           {{2, response->status, R},
+                            {4, savedState, R},
+                            {5, savedReaction, R},
+                            {6, config, R},
+                            {50, b.sceneJointState, W},
+                            {54, b.sceneJointReaction, W}});
         // Keep the existing final body checkpoint in place for continuing windows.
         begin.insert(begin.end() - 1, jointCheckpoint);
     }
@@ -999,9 +1020,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         applyCommands = b.Bind("body_controls", sceneDynamics ? "apply_scene_body_commands" : "apply_body_commands",
                                bodyCommandCapacity, commandBindings);
         if (nv != 0)
-            clearResetWarmstart =
-                b.Dispatch("body_controls", "clear_reset_warmstart", bodyCommandCapacity,
-                           {{0, dimensions, R}, {1, bodies, R}, {3, spans, R}, {4, commands, R}, {28, previousAcceleration, RW}});
+            clearResetWarmstart = b.Dispatch(
+                "body_controls", "clear_reset_warmstart", bodyCommandCapacity,
+                {{0, dimensions, R}, {1, bodies, R}, {3, spans, R}, {4, commands, R}, {28, previousAcceleration, RW}});
         deviceImpulse = b.Dispatch("body_controls", "apply_device_body_impulses", 1,
                                    {{0, dimensions, R},
                                     {1, bodies, R},
@@ -1055,11 +1076,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                 {8, force, RW},
                                                 {11, saved, R},
                                                 {24, pending, W}});
-        std::vector<Use> stateBindings{{0, dimensions, R},    {1, bodies, R},      {2, joints, R},
-                                       {5, positions, R},     {6, velocities, R},  {7, mocap, R},
-                                       {9, clocks, R},        {12, prescribed, R}, {13, leaves, R},
-                                       {14, states, W, true}, {15, fixedSteps, R}, {16, staticPoses, R},
-                                       {23, activity, R}};
+        std::vector<Use> stateBindings{
+            {0, dimensions, R},  {1, bodies, R},       {2, joints, R},      {5, positions, R}, {6, velocities, R},
+            {7, mocap, R},       {9, clocks, R},       {12, prescribed, R}, {13, leaves, R},   {14, states, W, true},
+            {15, fixedSteps, R}, {16, staticPoses, R}, {23, activity, R}};
         publishBodies = b.Bind("body_controls", "publish_body_states", nb, stateBindings);
         b.initialize.push_back(publishBodies);
         if (response) {
@@ -1131,8 +1151,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto copies = b.Shared("generalizedStateHandoff", source.generalizedCopies);
         auto import = b.Dispatch("state_snapshot", "import_generalized_state",
                                  static_cast<uint32_t>(source.generalizedCopies.size()),
-                                 {{11, copies, R}, {12, positions, R}, {13, velocities, R}, {14, applied, R},
-                                  {15, positions, RW}, {16, velocities, RW}, {17, applied, RW}});
+                                 {{11, copies, R},
+                                  {12, positions, R},
+                                  {13, velocities, R},
+                                  {14, applied, R},
+                                  {15, positions, RW},
+                                  {16, velocities, RW},
+                                  {17, applied, RW}});
         import.groupCountY = 1;
         LinearGrid(import);
         handoffPasses.push_back(std::move(import));
@@ -1160,7 +1185,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         }
     }
     const auto firstAnchorImport = b.initialize.size() - anchorInputs.size();
-    struct JointImport { size_t pass; std::shared_ptr<rhi::ComputeBuffer> state, reaction; };
+    struct JointImport
+    {
+        size_t pass;
+        std::shared_ptr<rhi::ComputeBuffer> state, reaction;
+    };
     std::vector<JointImport> jointImports;
     if (b.sceneJointState != NoModelIndex) {
         for (const auto &source : handoff.sources) {
@@ -1169,9 +1198,12 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             const auto copies = b.Shared("sceneJointStateCopies", source.jointStateCopies);
             jointImports.push_back({b.initialize.size(), source.jointState, source.jointReaction});
             auto pass = b.Dispatch("scene_joint_reactions", "import_scene_joint_reactions",
-                static_cast<uint32_t>(source.jointStateCopies.size()),
-                {{50, b.sceneJointState, RW}, {54, b.sceneJointReaction, RW}, {7, copies, R},
-                 {8, b.sceneJointState, R}, {9, b.sceneJointReaction, R}});
+                                   static_cast<uint32_t>(source.jointStateCopies.size()),
+                                   {{50, b.sceneJointState, RW},
+                                    {54, b.sceneJointReaction, RW},
+                                    {7, copies, R},
+                                    {8, b.sceneJointState, R},
+                                    {9, b.sceneJointReaction, R}});
             pass.groupCountY = 1;
             LinearGrid(pass);
             b.initialize.push_back(std::move(pass));
@@ -1246,8 +1278,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         pass.buffers[3] = source.state;
         pass.buffers[4] = source.reaction;
         for (auto &read : pass.proof->reads) {
-            if (read.binding == 3) read.byteSize = source.state->GetByteSize();
-            if (read.binding == 4) read.byteSize = source.reaction->GetByteSize();
+            if (read.binding == 3)
+                read.byteSize = source.state->GetByteSize();
+            if (read.binding == 4)
+                read.byteSize = source.reaction->GetByteSize();
         }
     }
     auto initialize = rhi::PrepareComputeBatch(host, std::move(initial), std::move(initialDispatches));

@@ -428,14 +428,16 @@ struct JoltCpuControl::State
             }
             flushGravityBatch();
             flushRetireBatch();
-            std::visit([&](const auto &value) {
-                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Model>) {
-                    if (value.create)
-                        scene.InstallPreparedCreation(creations.records.extract(entry.body),
-                                                      creations.allocations[nextCreation++], *value.prepared);
-                }
-                Apply(entry.body, value, retired);
-            }, entry.data);
+            std::visit(
+                [&](const auto &value) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Model>) {
+                        if (value.create)
+                            scene.InstallPreparedCreation(creations.records.extract(entry.body),
+                                                          creations.allocations[nextCreation++], *value.prepared);
+                    }
+                    Apply(entry.body, value, retired);
+                },
+                entry.data);
         }
         flushGravityBatch();
         flushRetireBatch();

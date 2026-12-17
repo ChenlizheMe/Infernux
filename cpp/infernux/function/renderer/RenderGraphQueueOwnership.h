@@ -49,7 +49,10 @@ struct GraphQueueBinding
     uint32_t family = UINT32_MAX;
     uint32_t lane = UINT32_MAX;
 
-    [[nodiscard]] bool IsValid() const noexcept { return family != UINT32_MAX && lane != UINT32_MAX; }
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return family != UINT32_MAX && lane != UINT32_MAX;
+    }
 
     friend bool operator==(GraphQueueBinding left, GraphQueueBinding right) noexcept
     {
@@ -83,17 +86,17 @@ struct GraphTransientPlan;
 PlanRenderGraphTransientStorage(const RenderGraphStructure &structure, const GraphQueueTopology &topology,
                                 const GraphRecordingRanges &ranges, const std::vector<GraphTransientStorage> &storage);
 
-[[nodiscard]] INFERNUX_RENDER_CORE_API GraphTransientPlan
-CompileRenderGraphTransientStorage(const RenderGraphStructure &structure, const GraphQueueTopology &topology,
-                                   const GraphRecordingRanges &ranges, const std::vector<GraphTransientStorage> &storage);
+[[nodiscard]] INFERNUX_RENDER_CORE_API GraphTransientPlan CompileRenderGraphTransientStorage(
+    const RenderGraphStructure &structure, const GraphQueueTopology &topology, const GraphRecordingRanges &ranges,
+    const std::vector<GraphTransientStorage> &storage);
 
 /// Proves storage reuse against dependencies and ordering on the same native queue.
 class GraphQueueLifetimeOrder
 {
   public:
     INFERNUX_RENDER_CORE_API GraphQueueLifetimeOrder(const RenderGraphSchedule &schedule,
-                                                    const std::vector<rhi::QueueRole> &queues,
-                                                    const GraphQueueTopology &topology, size_t resourceCount);
+                                                     const std::vector<rhi::QueueRole> &queues,
+                                                     const GraphQueueTopology &topology, size_t resourceCount);
     INFERNUX_RENDER_CORE_API void RecordUse(uint32_t position, uint32_t resource) noexcept;
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool EndsAt(uint32_t resource, uint32_t position) const noexcept;
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool Precedes(uint32_t before, uint32_t after) const noexcept;
@@ -136,8 +139,9 @@ struct GraphQueueResourceAccess
     uint32_t binding = UINT32_MAX;
 };
 
-[[nodiscard]] INFERNUX_RENDER_CORE_API GraphQueueResourceAccess
-DescribeGraphTextureAccess(uint32_t resource, rhi::TextureLayout layout, bool storageWrite = false);
+[[nodiscard]] INFERNUX_RENDER_CORE_API GraphQueueResourceAccess DescribeGraphTextureAccess(uint32_t resource,
+                                                                                           rhi::TextureLayout layout,
+                                                                                           bool storageWrite = false);
 
 struct GraphQueueResource
 {
@@ -168,9 +172,9 @@ struct GraphQueuePass
 /// Lower logical pass uses once the backend has selected physical storage.
 /// The resolver maps GPU bindings to storage ids and omits CPU-only inputs.
 INFERNUX_RENDER_CORE_API void LowerGraphQueuePass(GraphQueuePass &pass, const GraphSchedulePass &declaration,
-                                                 const std::function<uint32_t(uint32_t)> &resolveStorage,
-                                                 GraphResourceHandle readOnlyDepth = {},
-                                                 const std::vector<GraphResourceLifetime> &lifetimes = {});
+                                                  const std::function<uint32_t(uint32_t)> &resolveStorage,
+                                                  GraphResourceHandle readOnlyDepth = {},
+                                                  const std::vector<GraphResourceLifetime> &lifetimes = {});
 
 struct GraphQueueOwnershipTransferInfo
 {
@@ -225,20 +229,23 @@ class GraphFrameTransitions
 
     INFERNUX_RENDER_CORE_API void Seed(rhi::TextureHandle texture, rhi::TextureLayout initial);
     INFERNUX_RENDER_CORE_API void Seed(const std::shared_ptr<const rhi::TextureResource> &texture,
-                                      rhi::TextureLayout initial);
-    [[nodiscard]] bool TracksResources() const noexcept { return m_explicit || m_uploads; }
+                                       rhi::TextureLayout initial);
+    [[nodiscard]] bool TracksResources() const noexcept
+    {
+        return m_explicit || m_uploads;
+    }
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t Bind(rhi::TextureHandle texture);
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t Bind(rhi::BufferHandle buffer);
     /// Bind one logical read slot to the current frame's physical buffers.
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t BindBufferGroup(std::vector<uint32_t> members);
     INFERNUX_RENDER_CORE_API void Require(const GraphQueuePass &pass, const std::vector<uint32_t> &bindings);
     INFERNUX_RENDER_CORE_API void Require(const std::shared_ptr<const rhi::TextureResource> &texture,
-                                         rhi::TextureLayout layout, bool storageWrite = false);
+                                          rhi::TextureLayout layout, bool storageWrite = false);
     INFERNUX_RENDER_CORE_API void Require(const std::shared_ptr<const rhi::TextureResource> &texture,
-                                         rhi::TextureLayout layout, rhi::Access access, rhi::PipelineStage stages,
-                                         bool write);
+                                          rhi::TextureLayout layout, rhi::Access access, rhi::PipelineStage stages,
+                                          bool write);
     INFERNUX_RENDER_CORE_API void Require(rhi::BufferHandle buffer, rhi::Access access, rhi::PipelineStage stages,
-                                         bool write);
+                                          bool write);
     INFERNUX_RENDER_CORE_API void Flush(const rhi::CommandEncoder &encoder);
 
   private:
@@ -274,10 +281,10 @@ struct GraphQueueOwnershipPlan
     HasExternalReleases(rhi::QueueRole queue, const std::vector<GraphResourceState> &states) const noexcept;
 
     INFERNUX_RENDER_CORE_API void RecordReleases(const rhi::CommandEncoder &commands,
-                                                const std::vector<uint32_t> &indices,
-                                                const std::vector<GraphResourceState> &states,
-                                                const ResolveGraphQueueBinding &resolve,
-                                                GraphQueueBarrierStorage &scratch) const;
+                                                 const std::vector<uint32_t> &indices,
+                                                 const std::vector<GraphResourceState> &states,
+                                                 const ResolveGraphQueueBinding &resolve,
+                                                 GraphQueueBarrierStorage &scratch) const;
 
   private:
     [[nodiscard]] bool NeedsRelease(uint32_t index, const std::vector<GraphResourceState> &states) const noexcept;
@@ -288,28 +295,30 @@ using GraphQueueStageSupport = std::function<bool(uint32_t, rhi::PipelineStage)>
 /// Adds waits and release operations for the physical queue lanes used by the
 /// compiled passes. Resource indices refer to the underlying allocations.
 [[nodiscard]] INFERNUX_RENDER_CORE_API bool
-CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes,
-                           const std::vector<GraphQueueResource> &resources, const GraphQueueTopology &topology,
-                           rhi::SubmissionPlan &submission, GraphQueueOwnershipPlan &out, std::string &error,
+CompileGraphQueueOwnership(const std::vector<GraphQueuePass> &passes, const std::vector<GraphQueueResource> &resources,
+                           const GraphQueueTopology &topology, rhi::SubmissionPlan &submission,
+                           GraphQueueOwnershipPlan &out, std::string &error,
                            const GraphQueueStageSupport &supportsStages = {});
 
 INFERNUX_RENDER_CORE_API void PrepareGraphQueuePass(GraphQueuePass &pass);
 
 INFERNUX_RENDER_CORE_API void RecordGraphQueueUploads(const rhi::CommandEncoder &commands,
-                                                       const std::vector<GraphQueueUploadUse> &uploads,
-                                                       const ResolveGraphQueueBinding &resolve);
+                                                      const std::vector<GraphQueueUploadUse> &uploads,
+                                                      const ResolveGraphQueueBinding &resolve);
 
-INFERNUX_RENDER_CORE_API void RecordGraphQueuePassBarriers(
-    const rhi::CommandEncoder &commands, const GraphQueuePass &pass, const GraphQueueTopology &topology,
-    rhi::QueueRole recordingQueue, bool recordOwnership, const ResolveGraphQueueBinding &resolve,
-    std::vector<GraphResourceState> &states, GraphQueueBarrierStorage &scratch);
+INFERNUX_RENDER_CORE_API void
+RecordGraphQueuePassBarriers(const rhi::CommandEncoder &commands, const GraphQueuePass &pass,
+                             const GraphQueueTopology &topology, rhi::QueueRole recordingQueue, bool recordOwnership,
+                             const ResolveGraphQueueBinding &resolve, std::vector<GraphResourceState> &states,
+                             GraphQueueBarrierStorage &scratch);
 
-INFERNUX_RENDER_CORE_API void CompileBorrowedComputeBarriers(
-    GraphQueuePass &pass, const ResolveGraphQueueBinding &resolve, std::vector<GraphResourceState> &states,
-    std::vector<rhi::BufferBarrier> &buffers);
+INFERNUX_RENDER_CORE_API void CompileBorrowedComputeBarriers(GraphQueuePass &pass,
+                                                             const ResolveGraphQueueBinding &resolve,
+                                                             std::vector<GraphResourceState> &states,
+                                                             std::vector<rhi::BufferBarrier> &buffers);
 
 [[nodiscard]] INFERNUX_RENDER_CORE_API rhi::PipelineStage
-ResolveGraphPreviousFrameWait(const GraphResourceState &previous, GraphQueueBinding target,
-                              rhi::PipelineStage consumer, bool concurrent) noexcept;
+ResolveGraphPreviousFrameWait(const GraphResourceState &previous, GraphQueueBinding target, rhi::PipelineStage consumer,
+                              bool concurrent) noexcept;
 
 } // namespace infernux

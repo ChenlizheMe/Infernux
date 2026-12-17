@@ -23,8 +23,8 @@ raytracing::RayWorldMaterials &InxVkCoreModular::GetWorldRayMaterials()
         m_worldRayMaterials = std::make_unique<RayWorldMaterials>(
             *m_frameWorkOwner, device,
             [this, &device](const InxMaterial &material, const RendererParameterBlock *parameters,
-                            std::string_view property, const std::shared_ptr<RaySourceTextureLease> &lease)
-                -> std::optional<RayLitTexture> {
+                            std::string_view property,
+                            const std::shared_ptr<RaySourceTextureLease> &lease) -> std::optional<RayLitTexture> {
                 auto reference = ResolveRayLitTextureReference(material, parameters, property);
                 if (const auto *constant = std::get_if<RayLitSolidTexture>(&reference))
                     return *constant;
@@ -356,11 +356,10 @@ void InxVkCoreModular::PumpPendingTextureLoads()
         m_materialPipelineManager.RefreshMaterialsUsingTexture(guid);
 }
 
-TextureResolveResult InxVkCoreModular::ResolveTextureForMaterial(const std::string &textureRef,
-                                                                 const std::string &bindingName,
-                                                                 const MaterialTextureSampler *sampler,
-                                                                 bool waitForPreparation,
-                                                                 const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease)
+TextureResolveResult
+InxVkCoreModular::ResolveTextureForMaterial(const std::string &textureRef, const std::string &bindingName,
+                                            const MaterialTextureSampler *sampler, bool waitForPreparation,
+                                            const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease)
 {
     bool progressed = false;
     auto resolved = ResolveTextureAsset(textureRef, bindingName, TextureDimension::Texture2D, nullptr, nullptr, sampler,
@@ -395,13 +394,10 @@ TextureResolveResult InxVkCoreModular::ResolveTextureForGraph(const std::string 
     return resolved;
 }
 
-TextureResolveResult InxVkCoreModular::ResolveTextureAsset(const std::string &textureGuid,
-                                                           const std::string &bindingName,
-                                                           TextureDimension expectedDimension,
-                                                           const char *filterOverride, const char *wrapOverride,
-                                                           const MaterialTextureSampler *samplerOverride,
-                                                           bool &progressed, bool waitForPreparation,
-                                                           const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease)
+TextureResolveResult InxVkCoreModular::ResolveTextureAsset(
+    const std::string &textureGuid, const std::string &bindingName, TextureDimension expectedDimension,
+    const char *filterOverride, const char *wrapOverride, const MaterialTextureSampler *samplerOverride,
+    bool &progressed, bool waitForPreparation, const std::shared_ptr<raytracing::RaySourceTextureLease> &raySourceLease)
 {
     // Material texture properties store asset GUIDs. Path normalization belongs
     // at the public material/asset boundary, never in the renderer.

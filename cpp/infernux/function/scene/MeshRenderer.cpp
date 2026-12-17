@@ -616,7 +616,7 @@ void MeshRenderer::SetModelMeshAsset(const std::string &guid, std::shared_ptr<In
 }
 
 void MeshRenderer::ApplyMeshAsset(AssetRef<InxMesh> asset, std::vector<std::string> path, std::string identity,
-                                   int32_t group)
+                                  int32_t group)
 {
     auto &graph = AssetDependencyGraph::Instance();
     if (m_meshAsset.HasGuid() && m_meshAsset.GetGuid() != asset.GetGuid())

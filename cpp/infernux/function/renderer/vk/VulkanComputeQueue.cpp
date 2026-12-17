@@ -63,10 +63,10 @@ void TraceAndroidCcdFence(uint32_t slot, uint64_t serial, VkResult result)
         if (poll > 4 && (poll & (poll - 1)) != 0)
             return;
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD fence_pending slot=%u serial=%llu poll=%llu", slot,
-                            static_cast<unsigned long long>(serial), static_cast<unsigned long long>(poll));
+                    static_cast<unsigned long long>(serial), static_cast<unsigned long long>(poll));
     } else if (serial <= 16 || result != VK_SUCCESS) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD fence_result slot=%u serial=%llu result=%d", slot,
-                            static_cast<unsigned long long>(serial), static_cast<int>(result));
+                    static_cast<unsigned long long>(serial), static_cast<int>(result));
     }
 }
 #endif
@@ -180,17 +180,18 @@ class RecordingContext final : public rhi::ComputeRecordingContext
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = image;
-        barrier.subresourceRange.aspectMask =
-            transition.aspect == rhi::TextureAspect::Depth ? VK_IMAGE_ASPECT_DEPTH_BIT
-            : transition.aspect == rhi::TextureAspect::Stencil ? VK_IMAGE_ASPECT_STENCIL_BIT
-            : transition.aspect == rhi::TextureAspect::DepthStencil
-                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                : VK_IMAGE_ASPECT_COLOR_BIT;
+        barrier.subresourceRange.aspectMask = transition.aspect == rhi::TextureAspect::Depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                              : transition.aspect == rhi::TextureAspect::Stencil
+                                                  ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                              : transition.aspect == rhi::TextureAspect::DepthStencil
+                                                  ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                  : VK_IMAGE_ASPECT_COLOR_BIT;
         barrier.subresourceRange.baseMipLevel = 0;
         barrier.subresourceRange.levelCount = (std::max)(1u, transition.mipLevels);
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = (std::max)(1u, transition.arrayLayers);
-        vkCmdPipelineBarrier(m_commands, rhi::ToVkPipelineStages(transition.srcStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+        vkCmdPipelineBarrier(m_commands,
+                             rhi::ToVkPipelineStages(transition.srcStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
                              rhi::ToVkPipelineStages(transition.dstStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT), 0, 0,
                              nullptr, 0, nullptr, 1, &barrier);
     }
@@ -335,12 +336,12 @@ void VulkanComputeQueue::Complete(uint32_t index)
     const auto traceSerial = slot.ticket.serial;
     if (traceSerial <= 16)
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD complete_begin slot=%u serial=%llu", index,
-                            static_cast<unsigned long long>(traceSerial));
+                    static_cast<unsigned long long>(traceSerial));
 #endif
     const auto timing = m_timestamps ? m_timestamps->CollectCompletedFrame(index) : std::nullopt;
     if (timing)
-        gpu_pass_timing::AccumulateFrameTrace(*timing, m_timestamps->Capabilities(), m_context->GetDevice(),
-                                              slot.epoch, slot.ticket.serial);
+        gpu_pass_timing::AccumulateFrameTrace(*timing, m_timestamps->Capabilities(), m_context->GetDevice(), slot.epoch,
+                                              slot.ticket.serial);
     CollectKernelTimestamps(slot);
     m_executor.CompleteFrame(index);
     m_queues->CompleteCompletionEpoch(slot.epoch);
@@ -361,7 +362,7 @@ void VulkanComputeQueue::Complete(uint32_t index)
 #if defined(__ANDROID__)
     if (traceSerial <= 16)
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD complete_end slot=%u serial=%llu", index,
-                            static_cast<unsigned long long>(traceSerial));
+                    static_cast<unsigned long long>(traceSerial));
 #endif
 }
 
@@ -535,7 +536,7 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::TrySubmit(const Recorde
         const auto poll = androidCcdNoSlotPolls.fetch_add(1, std::memory_order_relaxed) + 1;
         if (poll <= 4 || (poll & (poll - 1)) == 0)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_no_slot poll=%llu slots=%u",
-                                static_cast<unsigned long long>(poll), static_cast<unsigned int>(m_slots.size()));
+                        static_cast<unsigned long long>(poll), static_cast<unsigned int>(m_slots.size()));
 #endif
         return std::nullopt;
     }
@@ -562,9 +563,10 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
     const auto traceAttempt = androidCcdSubmitAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
     const bool traceSubmit = traceAttempt <= 16;
     if (traceSubmit)
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_prepare_begin attempt=%llu slot=%u bytes=%llu managed=%d",
-                            static_cast<unsigned long long>(traceAttempt), index,
-                            static_cast<unsigned long long>(resources.uploadStagingBytes), static_cast<int>(managed));
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "InfernuxCCD submit_prepare_begin attempt=%llu slot=%u bytes=%llu managed=%d",
+                    static_cast<unsigned long long>(traceAttempt), index,
+                    static_cast<unsigned long long>(resources.uploadStagingBytes), static_cast<int>(managed));
 #endif
     auto &uploads = m_executor.CommandUploads(index, rhi::QueueRole::Compute);
     auto &slot = m_slots[index];
@@ -589,7 +591,7 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
 #if defined(__ANDROID__)
         if (traceSubmit)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_upload_refused attempt=%llu slot=%u",
-                                static_cast<unsigned long long>(traceAttempt), index);
+                        static_cast<unsigned long long>(traceAttempt), index);
 #endif
         if (managed)
             return std::nullopt;
@@ -599,7 +601,7 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
 #if defined(__ANDROID__)
         if (traceSubmit)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_readback_refused attempt=%llu slot=%u",
-                                static_cast<unsigned long long>(traceAttempt), index);
+                        static_cast<unsigned long long>(traceAttempt), index);
 #endif
         return std::nullopt;
     }
@@ -614,7 +616,7 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
 #if defined(__ANDROID__)
         if (traceSubmit)
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD record_begin attempt=%llu slot=%u",
-                                static_cast<unsigned long long>(traceAttempt), index);
+                        static_cast<unsigned long long>(traceAttempt), index);
 #endif
         rhi::TimestampRegionHandle region;
         if (m_timestamps) {
@@ -653,9 +655,10 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
         }
 #if defined(__ANDROID__)
         if (traceSubmit)
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD record_end attempt=%llu slot=%u recorded=%d exception=%d",
-                                static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(recorded),
-                                static_cast<int>(static_cast<bool>(recordingError)));
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "InfernuxCCD record_end attempt=%llu slot=%u recorded=%d exception=%d",
+                        static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(recorded),
+                        static_cast<int>(static_cast<bool>(recordingError)));
 #endif
         return recorded;
     };
@@ -663,15 +666,17 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
 #if defined(__ANDROID__)
     if (traceSubmit)
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD execute_begin attempt=%llu slot=%u epoch=%llu",
-                            static_cast<unsigned long long>(traceAttempt), index, static_cast<unsigned long long>(slot.epoch));
+                    static_cast<unsigned long long>(traceAttempt), index, static_cast<unsigned long long>(slot.epoch));
 #endif
     const auto result = m_executor.Execute(index, m_plan, recorder, sync);
 #if defined(__ANDROID__)
     if (traceSubmit || !result.Succeeded())
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD execute_end attempt=%llu slot=%u result=%d accepted_batches=%zu serial=%llu elapsed_ms=%.3f",
-                            static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(result.result),
-                            result.submittedBatchCount, static_cast<unsigned long long>(result.completionTicket.serial),
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitBegin).count());
+        SDL_LogWarn(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "InfernuxCCD execute_end attempt=%llu slot=%u result=%d accepted_batches=%zu serial=%llu elapsed_ms=%.3f",
+            static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(result.result),
+            result.submittedBatchCount, static_cast<unsigned long long>(result.completionTicket.serial),
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitBegin).count());
 #endif
     pending.submitted = result.submittedBatchCount != 0;
     if (!result.Succeeded()) {

@@ -144,8 +144,7 @@ inline std::vector<std::string> GetVulkanWindowInstanceExtensions()
         names.emplace_back(extension);
         INXLOG_DEBUG("  Enabled Vulkan instance extension: ", extension);
     }
-    INXLOG_INFO("SDL/Vulkan window backend contract accepted: backend=", videoDriver,
-                ", extensions=", names.size());
+    INXLOG_INFO("SDL/Vulkan window backend contract accepted: backend=", videoDriver, ", extensions=", names.size());
     return names;
 }
 

@@ -17,11 +17,11 @@ namespace infernux
 
 /// SoA data store for Python InxComponent numeric fields.
 ///
-    /// Schemas (class IDs and field layouts) are shared process-wide, while live
-    /// slot storage is sharded into per-RuntimeWorld Arenas encoded in the upper
-    /// 14 bits of SlotHandle::index (`(arenaId << 18) | localSlot`). This gives
-    /// up to 16,382 concurrent RuntimeWorlds with up to 262,143 slots per class
-    /// per world and zero cross-world contention during multi-world stepping.
+/// Schemas (class IDs and field layouts) are shared process-wide, while live
+/// slot storage is sharded into per-RuntimeWorld Arenas encoded in the upper
+/// 14 bits of SlotHandle::index (`(arenaId << 18) | localSlot`). This gives
+/// up to 16,382 concurrent RuntimeWorlds with up to 262,143 slots per class
+/// per world and zero cross-world contention during multi-world stepping.
 class ComponentDataStore
 {
   public:
@@ -47,23 +47,23 @@ class ComponentDataStore
 
     enum class DataType : uint8_t
     {
-        Float64 = 0,  // explicit inx.float64 -> double
-        Int64 = 1,    // explicit inx.int64   -> int64_t
-        Bool = 2,     // Python bool          -> uint8_t
-        Vec2 = 3,     // Vector2              -> 2 × float
-        Vec3 = 4,     // Vector3              -> 3 × float
-        Vec4 = 5,     // vec4f / Quat / Color -> 4 × float
-        Float32 = 6,  // Unity-default float  -> float (IEEE-754 binary32)
-        Int32 = 7,    // Unity-default int    -> int32_t
-        UInt32 = 8,   // inx.uint32           -> uint32_t
-        UInt64 = 9,   // inx.uint64           -> uint64_t
-        Float16 = 10, // inx.float16          -> uint16_t (IEEE-754 binary16)
-        BFloat16 = 11,// inx.bfloat16         -> uint16_t (bfloat16)
-        Int16 = 12,   // inx.int16            -> int16_t
-        UInt16 = 13,  // inx.uint16           -> uint16_t
-        Int8 = 14,    // inx.int8             -> int8_t
-        UInt8 = 15,   // inx.uint8            -> uint8_t
-        Mat4 = 16,    // Matrix4x4            -> 16 × float
+        Float64 = 0,   // explicit inx.float64 -> double
+        Int64 = 1,     // explicit inx.int64   -> int64_t
+        Bool = 2,      // Python bool          -> uint8_t
+        Vec2 = 3,      // Vector2              -> 2 × float
+        Vec3 = 4,      // Vector3              -> 3 × float
+        Vec4 = 5,      // vec4f / Quat / Color -> 4 × float
+        Float32 = 6,   // Unity-default float  -> float (IEEE-754 binary32)
+        Int32 = 7,     // Unity-default int    -> int32_t
+        UInt32 = 8,    // inx.uint32           -> uint32_t
+        UInt64 = 9,    // inx.uint64           -> uint64_t
+        Float16 = 10,  // inx.float16          -> uint16_t (IEEE-754 binary16)
+        BFloat16 = 11, // inx.bfloat16         -> uint16_t (bfloat16)
+        Int16 = 12,    // inx.int16            -> int16_t
+        UInt16 = 13,   // inx.uint16           -> uint16_t
+        Int8 = 14,     // inx.int8             -> int8_t
+        UInt8 = 15,    // inx.uint8            -> uint8_t
+        Mat4 = 16,     // Matrix4x4            -> 16 × float
     };
 
     [[nodiscard]] static float SafeDoubleToFloat32(double value) noexcept;
@@ -346,11 +346,15 @@ class ComponentDataStore
     void GatherUInt64(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, uint64_t *out) const;
     void ScatterUInt64(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, const uint64_t *in);
 
-    void GatherFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, uint16_t *out) const;
-    void ScatterFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, const uint16_t *in);
+    void GatherFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count,
+                       uint16_t *out) const;
+    void ScatterFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count,
+                        const uint16_t *in);
 
-    void GatherBFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, uint16_t *out) const;
-    void ScatterBFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, const uint16_t *in);
+    void GatherBFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count,
+                        uint16_t *out) const;
+    void ScatterBFloat16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count,
+                         const uint16_t *in);
 
     void GatherInt16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, int16_t *out) const;
     void ScatterInt16(uint32_t classId, uint32_t fieldId, const SlotHandle *handles, size_t count, const int16_t *in);
@@ -481,8 +485,7 @@ class ComponentDataStore
         size_t slotCount = 0;
         size_t aliveCount = 0;
 
-        void SyncSchema(const std::vector<DataType> &fieldTypes,
-                        const std::vector<uint32_t> *fixedLengths = nullptr);
+        void SyncSchema(const std::vector<DataType> &fieldTypes, const std::vector<uint32_t> *fixedLengths = nullptr);
         void GrowTo(size_t newCapacity);
         void ReleaseStorage() noexcept;
 

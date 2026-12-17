@@ -122,10 +122,9 @@ class InxGUI
                                                   rhi::FilterMode filter = rhi::FilterMode::Linear,
                                                   bool pinned = false);
     uint64_t PublishComputeBufferTextureForImGui(const std::string &name,
-                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer,
-                                                 uint64_t byteOffset, int width, int height,
-                                                 rhi::FilterMode filter = rhi::FilterMode::Linear,
-                                                 bool pinned = false);
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer, uint64_t byteOffset,
+                                                 int width, int height,
+                                                 rhi::FilterMode filter = rhi::FilterMode::Linear, bool pinned = false);
 
     uint64_t PublishTextureViewForImGui(const std::string &name, std::shared_ptr<const rhi::TextureGpuView> texture,
                                         bool pinned = false, uint64_t ownedBytes = 0, bool displayEncoded = false);
@@ -342,4 +341,3 @@ class InxGUI
 };
 
 } // namespace infernux
-

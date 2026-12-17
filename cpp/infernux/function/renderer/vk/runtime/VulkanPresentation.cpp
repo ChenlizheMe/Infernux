@@ -172,8 +172,8 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     prepare[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     prepare[1].image = destinationImage;
     prepare[1].subresourceRange = range;
-    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                         nullptr, 0, nullptr, 2, prepare);
+    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 2, prepare);
 
     VkImageCopy copy{};
     copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -191,8 +191,8 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     presentBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     presentBarrier.image = destinationImage;
     presentBarrier.subresourceRange = range;
-    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                         nullptr, 0, nullptr, 1, &presentBarrier);
+    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &presentBarrier);
 
     if (vkEndCommandBuffer(commands) != VK_SUCCESS)
         return false;
@@ -227,4 +227,3 @@ void VulkanPresentation::Suspend()
 }
 
 } // namespace infernux::vk
-

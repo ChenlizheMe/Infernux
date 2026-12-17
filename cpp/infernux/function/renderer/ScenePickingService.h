@@ -80,4 +80,3 @@ class ScenePickingService
 };
 
 } // namespace infernux
-

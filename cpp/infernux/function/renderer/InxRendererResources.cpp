@@ -8,8 +8,8 @@
 #include "SceneShadowMeshDemand.h"
 #include "SceneSkyboxDraw.h"
 #include "gui/InxGUI.h"
-#include "particle/ParticleGpuSystemManager.h"
 #include "host/RendererBackendHost.h"
+#include "particle/ParticleGpuSystemManager.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -44,12 +44,14 @@ std::vector<uint32_t> InxRenderer::PollStartupGraphics()
 {
     std::vector<uint32_t> ready;
     auto &pipelines = m_startupGraphicsPipelines;
-    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(), [&ready](const auto &entry) {
-                        if (!entry.second->TryPublish())
-                            return false;
-                        ready.push_back(entry.first);
-                        return true;
-                    }), pipelines.end());
+    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(),
+                                   [&ready](const auto &entry) {
+                                       if (!entry.second->TryPublish())
+                                           return false;
+                                       ready.push_back(entry.first);
+                                       return true;
+                                   }),
+                    pipelines.end());
     return ready;
 }
 
@@ -222,8 +224,8 @@ void InxRenderer::WarmUIMaterials(const std::vector<UIShaderMaterialBinding> &sc
             const auto &guid = std::get<std::string>(property.value);
             if (guid.empty() || guid == "white" || guid == "black" || guid == "normal")
                 continue;
-            if (!database ||
-                (database->GetMetaByGuid(guid) && database->GetMetaByGuid(guid)->GetResourceType() == ResourceType::Texture)) {
+            if (!database || (database->GetMetaByGuid(guid) &&
+                              database->GetMetaByGuid(guid)->GetResourceType() == ResourceType::Texture)) {
                 (void)m_vkCore->ResolveMaterialTexture(guid, name, material->GetTextureSampler(name), true);
             }
         }
@@ -636,9 +638,11 @@ size_t InxRenderer::TrimGpuResidencyBudget()
             break;
 
         const bool evictTexture =
-            texture.valid && (!mesh.valid || texture.lastUsedFrame < mesh.lastUsedFrame ||
-                              (texture.lastUsedFrame == mesh.lastUsedFrame && texture.residentBytes > mesh.residentBytes));
-        const uint64_t releasedBytes = evictTexture ? residency.EvictOldestTextureGpu() : residency.EvictOldestMeshGpu();
+            texture.valid &&
+            (!mesh.valid || texture.lastUsedFrame < mesh.lastUsedFrame ||
+             (texture.lastUsedFrame == mesh.lastUsedFrame && texture.residentBytes > mesh.residentBytes));
+        const uint64_t releasedBytes =
+            evictTexture ? residency.EvictOldestTextureGpu() : residency.EvictOldestMeshGpu();
         if (releasedBytes == 0)
             break;
         bytesToRetire -= (std::min)(bytesToRetire, releasedBytes);
@@ -653,4 +657,3 @@ std::vector<GpuAssetResidencyRecord> InxRenderer::GetAssetGpuResidency() const
 }
 
 } // namespace infernux
-

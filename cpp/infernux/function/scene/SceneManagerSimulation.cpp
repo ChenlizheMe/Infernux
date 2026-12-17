@@ -1,12 +1,12 @@
 // Jolt types hidden behind opaque headers — no Jolt include needed
-#include "SceneManager.h"
-#include "SceneManagerInternal.h"
 #include "Collider.h"
 #include "GameObject.h"
 #include "Light.h"
 #include "MeshCollider.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "SceneManager.h"
+#include "SceneManagerInternal.h"
 #include "SkeletonInstance.h"
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
@@ -317,9 +317,8 @@ void SceneManager::RecordHostFrame(RuntimeWorld &world, float deltaTime, bool au
             auto &pending = world.frame.pending.back();
             const double previous = pending.deltaTime;
             pending.AppendAutomatic(admission, simulation.maxFixedDeltaTime);
-            world.queuedAutomaticSeconds =
-                (std::min)(world.queuedAutomaticSeconds + (pending.deltaTime - previous),
-                           static_cast<double>(simulation.maxFixedDeltaTime));
+            world.queuedAutomaticSeconds = (std::min)(world.queuedAutomaticSeconds + (pending.deltaTime - previous),
+                                                      static_cast<double>(simulation.maxFixedDeltaTime));
             return;
         }
         world.queuedAutomaticSeconds =
@@ -360,9 +359,8 @@ void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
     auto &world = CurrentWorld();
     if (admission.automaticHost) {
         const double maxCatchup =
-            (std::max)(world.simulation.fixedTimeAccumulator,
-                       static_cast<double>(world.simulation.maxFixedDeltaTime) +
-                           static_cast<double>(world.simulation.fixedTimeStep));
+            (std::max)(world.simulation.fixedTimeAccumulator, static_cast<double>(world.simulation.maxFixedDeltaTime) +
+                                                                  static_cast<double>(world.simulation.fixedTimeStep));
         if (world.simulation.fixedTimeAccumulator + admission.deltaTime > maxCatchup)
             admission.deltaTime = (std::max)(0.0, maxCatchup - world.simulation.fixedTimeAccumulator);
     }
@@ -1190,9 +1188,8 @@ bool SceneManager::CanBatchResidentFixedTicks(RuntimeWorld &world)
 {
     const auto &lifecycle = world.lifecycle;
     if (!world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
-        world.physics->gpuObservedJointCount != 0 ||
-        lifecycle.runtimeLifecycleFixedUpdateCount > 0 || lifecycle.runtimePhysicsPreparationPending ||
-        lifecycle.runtimeResultConsumersPresent ||
+        world.physics->gpuObservedJointCount != 0 || lifecycle.runtimeLifecycleFixedUpdateCount > 0 ||
+        lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
         (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
         (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || lifecycle.HasTransformConsumers())))
         return false;
@@ -1729,9 +1726,9 @@ size_t SceneManager::ResetWorldsGpuPhysicsMasked(const std::vector<uint64_t> &wo
             auto &item = items.back();
             for (const auto &participant : cand.participants) {
                 item.participantRanges.insert(item.participantRanges.end(), participant.prepared.ranges.begin(),
-                                               participant.prepared.ranges.end());
+                                              participant.prepared.ranges.end());
                 item.participantUploads.insert(item.participantUploads.end(), participant.prepared.uploads.begin(),
-                                                participant.prepared.uploads.end());
+                                               participant.prepared.uploads.end());
             }
         }
         auto pub = runtime->RestoreWorldSnapshotsDeviceMask(maskBuffer, maskByteOffset, maskMode, items);
@@ -1778,8 +1775,8 @@ size_t SceneManager::StepWorldsParallel(const std::vector<uint64_t> &worldIds, f
         if (w->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed)
             throw std::runtime_error("StepWorldsParallel: physical step previously failed on target world");
         if (w->frame.phase != RuntimeWorld::FramePhase::Idle || w->simulation.fixedExecuting ||
-            w->physics->retainingSceneTopology ||
-            w->simulation.fixedPhase != RuntimeWorld::FixedPhase::Idle || w->physics->stepPending)
+            w->physics->retainingSceneTopology || w->simulation.fixedPhase != RuntimeWorld::FixedPhase::Idle ||
+            w->physics->stepPending)
             throw std::logic_error("StepWorldsParallel requires worlds at an idle frame boundary");
         worlds.push_back(w);
     }

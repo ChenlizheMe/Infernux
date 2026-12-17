@@ -352,8 +352,7 @@ VulkanCapabilityProbeData VulkanCapabilitySnapshot::QueryProbe(VkPhysicalDevice 
                         for (const auto &mp : matProps) {
                             if (mp.MSize == 16 && mp.NSize == 16 && mp.KSize == 16 &&
                                 mp.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                                mp.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                                mp.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                mp.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && mp.scope == VK_SCOPE_SUBGROUP_KHR) {
                                 if (mp.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                     mp.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
                                     probe.coopMatFp16AccFp32_16x16x16 = true;
@@ -456,36 +455,33 @@ VulkanCapabilitySnapshot VulkanCapabilitySnapshot::FromProbe(const VulkanCapabil
         probe.cooperativeVectorExtension && probe.cooperativeVectorFeaturesNV.cooperativeVector == VK_TRUE &&
             result.supported.shaderFloat16.supported && result.supported.storageBuffer16BitAccess.supported,
         false};
-    result.supported.cooperativeVectorTraining = {
-        result.supported.cooperativeVector.supported &&
-            probe.cooperativeVectorFeaturesNV.cooperativeVectorTraining == VK_TRUE,
-        false};
+    result.supported.cooperativeVectorTraining = {result.supported.cooperativeVector.supported &&
+                                                      probe.cooperativeVectorFeaturesNV.cooperativeVectorTraining ==
+                                                          VK_TRUE,
+                                                  false};
 #endif
     result.supported.coopMatFp16AccFp32_16x16x16 = probe.coopMatFp16AccFp32_16x16x16;
     result.supported.coopMatFp16AccFp16_16x16x16 = probe.coopMatFp16AccFp16_16x16x16;
     result.supported.coopVecFp16 = probe.coopVecFp16;
     result.supported.subgroupSize = probe.subgroupProperties.subgroupSize;
-    result.supported.minSubgroupSize =
-        core13 && probe.vulkan13Properties.minSubgroupSize != 0 ? probe.vulkan13Properties.minSubgroupSize
-                                                                : probe.subgroupProperties.subgroupSize;
-    result.supported.maxSubgroupSize =
-        core13 && probe.vulkan13Properties.maxSubgroupSize != 0 ? probe.vulkan13Properties.maxSubgroupSize
-                                                                : probe.subgroupProperties.subgroupSize;
-    const bool computeSubgroupStage =
-        (probe.subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
-        probe.subgroupProperties.subgroupSize > 0;
-    result.supported.subgroupComputeArithmetic =
-        computeSubgroupStage &&
-        (probe.subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    result.supported.minSubgroupSize = core13 && probe.vulkan13Properties.minSubgroupSize != 0
+                                           ? probe.vulkan13Properties.minSubgroupSize
+                                           : probe.subgroupProperties.subgroupSize;
+    result.supported.maxSubgroupSize = core13 && probe.vulkan13Properties.maxSubgroupSize != 0
+                                           ? probe.vulkan13Properties.maxSubgroupSize
+                                           : probe.subgroupProperties.subgroupSize;
+    const bool computeSubgroupStage = (probe.subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                      probe.subgroupProperties.subgroupSize > 0;
+    result.supported.subgroupComputeArithmetic = computeSubgroupStage && (probe.subgroupProperties.supportedOperations &
+                                                                          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
     result.supported.subgroupComputeShuffle =
-        computeSubgroupStage &&
-        (probe.subgroupProperties.supportedOperations &
-         (VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT)) != 0;
+        computeSubgroupStage && (probe.subgroupProperties.supportedOperations &
+                                 (VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT)) != 0;
     result.supported.subgroupComputeBallot =
-        computeSubgroupStage &&
-        (probe.subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+        computeSubgroupStage && (probe.subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     constexpr VkSubgroupFeatureFlags fragmentQuadOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
-    result.supported.subgroupFragmentQuad = probe.subgroupProperties.subgroupSize >= 4 &&
+    result.supported.subgroupFragmentQuad =
+        probe.subgroupProperties.subgroupSize >= 4 &&
         (probe.subgroupProperties.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0 &&
         (probe.subgroupProperties.supportedOperations & fragmentQuadOps) == fragmentQuadOps;
     result.supported.hostQueryReset = {core12 && v12.hostQueryReset == VK_TRUE, false};
@@ -861,8 +857,8 @@ bool VulkanDeviceFeatureChain::Enable(const vk::DeviceCapabilityRequest &request
     if (request.enableOptionalComputeAccelerators) {
         const bool core11 = IsCoreVersionAtLeast(m_supported.apiVersion, 1, 1);
         const bool core12 = IsCoreVersionAtLeast(m_supported.apiVersion, 1, 2);
-        if (core11 && (m_enabled.storageBuffer16BitAccess.supported ||
-                       m_enabled.uniformAndStorageBuffer16BitAccess.supported)) {
+        if (core11 &&
+            (m_enabled.storageBuffer16BitAccess.supported || m_enabled.uniformAndStorageBuffer16BitAccess.supported)) {
             if (m_enabled.storageBuffer16BitAccess.supported) {
                 m_storage16Bit.storageBuffer16BitAccess = VK_TRUE;
                 m_enabled.storageBuffer16BitAccess.enabled = true;
@@ -988,14 +984,10 @@ const rhi::TransferCommandEncoder::DispatchTable VulkanRhiDevice::s_transferDisp
 };
 
 const rhi::CommandEncoder::DispatchTable VulkanRhiDevice::s_commandDispatch = {
-    &VulkanRhiDevice::BeginRasterPass,
-    &VulkanRhiDevice::BeginComputePass,
-    &VulkanRhiDevice::RecordTransfer,
-    &VulkanRhiDevice::TransitionTextures,
-    &VulkanRhiDevice::TransitionBuffers,
-    &VulkanRhiDevice::RequireBufferUpload,
-    &VulkanRhiDevice::TransitionResources,
-    &VulkanRhiDevice::RequireTextureUpload,
+    &VulkanRhiDevice::BeginRasterPass,     &VulkanRhiDevice::BeginComputePass,
+    &VulkanRhiDevice::RecordTransfer,      &VulkanRhiDevice::TransitionTextures,
+    &VulkanRhiDevice::TransitionBuffers,   &VulkanRhiDevice::RequireBufferUpload,
+    &VulkanRhiDevice::TransitionResources, &VulkanRhiDevice::RequireTextureUpload,
 };
 
 VulkanRhiDevice::VulkanRhiDevice() : m_deviceId(rhi::AllocateDeviceId())
@@ -1064,9 +1056,8 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
     m_capabilities = capabilities;
     m_capabilityState = capabilityState;
     m_dynamicRenderingCommands = rhi::ResolveDynamicRenderingCommands(device);
-    m_cmdPipelineBarrier2 = capabilityState.synchronization2.IsEnabled()
-                                ? rhi::ResolveSynchronization2Commands(device).barrier
-                                : nullptr;
+    m_cmdPipelineBarrier2 =
+        capabilityState.synchronization2.IsEnabled() ? rhi::ResolveSynchronization2Commands(device).barrier : nullptr;
     m_graphicsQueueFamily = graphicsQueueFamily;
     m_computeQueueFamily = computeQueueFamily;
     m_transferQueueFamily = transferQueueFamily;
@@ -1797,9 +1788,16 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
             if (found->second.empty())
                 m_privateReadbackPool.erase(found);
             m_privateReadbackPoolBytes -= allocationBytes;
-            BufferPayload payload{reused.buffer, reused.allocation, reused.mappedData, desc.byteSize,
-                                  true,          desc.memory,       reused.concurrentQueueSharing, desc.usage,
-                                  true,          submissionOwned};
+            BufferPayload payload{reused.buffer,
+                                  reused.allocation,
+                                  reused.mappedData,
+                                  desc.byteSize,
+                                  true,
+                                  desc.memory,
+                                  reused.concurrentQueueSharing,
+                                  desc.usage,
+                                  true,
+                                  submissionOwned};
             payload.concurrentFamilies = std::move(reused.concurrentFamilies);
             payload.pooledReadbackBytes = allocationBytes;
             return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
@@ -1916,8 +1914,8 @@ rhi::TextureHandle VulkanRhiDevice::CreateExclusiveGraphTexture(const rhi::Textu
     vmaGetAllocatorInfo(m_allocator, &allocatorInfo);
     VkImageFormatProperties limits{};
     if (info.format == VK_FORMAT_UNDEFINED || !info.usage ||
-        vkGetPhysicalDeviceImageFormatProperties(allocatorInfo.physicalDevice, info.format, info.imageType,
-                                                 info.tiling, info.usage, info.flags, &limits) != VK_SUCCESS ||
+        vkGetPhysicalDeviceImageFormatProperties(allocatorInfo.physicalDevice, info.format, info.imageType, info.tiling,
+                                                 info.usage, info.flags, &limits) != VK_SUCCESS ||
         (limits.sampleCounts & info.samples) == 0 || desc.width == 0 || desc.width > limits.maxExtent.width ||
         desc.height == 0 || desc.height > limits.maxExtent.height || desc.mipLevels == 0 ||
         desc.mipLevels > limits.maxMipLevels || desc.depthOrLayers == 0 || desc.depthOrLayers > limits.maxArrayLayers)
@@ -2328,6 +2326,5 @@ bool VulkanRhiDevice::UnmapBuffer(rhi::BufferHandle handle, uint64_t offset, uin
         return false;
     }
 }
-
 
 } // namespace infernux::vk

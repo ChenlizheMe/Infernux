@@ -1,7 +1,7 @@
 #pragma once
 
-#include <function/renderer/InxRenderStruct.h>
 #include "shader/ShaderReflection.h"
+#include <function/renderer/InxRenderStruct.h>
 #include <function/renderer/vk/VertexInputVulkan.h>
 
 #include <vector>

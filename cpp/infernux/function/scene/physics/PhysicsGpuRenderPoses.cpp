@@ -342,9 +342,8 @@ PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &source,
     const uint64_t maxRingRecords =
         bindingLimit ? bindingLimit / sizeof(Float4) : std::numeric_limits<uint64_t>::max() / sizeof(Float4);
     const uint64_t paddedSlotCount = (uint64_t(count) + 3ull) & ~3ull;
-    const bool canUseSharedRing =
-        paddedSlotCount <= UINT32_MAX / (kOutputRingSlots * 4u) &&
-        paddedSlotCount * 4u * kOutputRingSlots <= maxRingRecords;
+    const bool canUseSharedRing = paddedSlotCount <= UINT32_MAX / (kOutputRingSlots * 4u) &&
+                                  paddedSlotCount * 4u * kOutputRingSlots <= maxRingRecords;
     OutputSlot *selectedSlot = nullptr;
     size_t selectedSlotIndex = 0;
     std::shared_ptr<const void> sliceLease;
@@ -375,15 +374,16 @@ PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &source,
         }
         return *cache;
     };
-    const uint32_t slotFirstOutput =
-        selectedSlot ? static_cast<uint32_t>(selectedSlotIndex * paddedSlotCount) : 0u;
+    const uint32_t slotFirstOutput = selectedSlot ? static_cast<uint32_t>(selectedSlotIndex * paddedSlotCount) : 0u;
     const uint64_t slotCapacity = selectedSlot ? paddedSlotCount : uint64_t(count);
     const uint64_t ringFactor = selectedSlot ? kOutputRingSlots : 1u;
     buffers[NodeModels] =
         outputBuffer(selectedSlot ? &selectedSlot->nodeModels : nullptr, uint64_t(nodeCount) * 8, false);
     buffers[NodeModelsRead] = buffers[NodeModels];
-    buffers[Models] = outputBuffer(selectedSlot ? &m_models : nullptr, slotCapacity * 4 * ringFactor, selectedSlot != nullptr);
-    buffers[Bounds] = outputBuffer(selectedSlot ? &m_bounds : nullptr, slotCapacity * 2 * ringFactor, selectedSlot != nullptr);
+    buffers[Models] =
+        outputBuffer(selectedSlot ? &m_models : nullptr, slotCapacity * 4 * ringFactor, selectedSlot != nullptr);
+    buffers[Bounds] =
+        outputBuffer(selectedSlot ? &m_bounds : nullptr, slotCapacity * 2 * ringFactor, selectedSlot != nullptr);
 
     const auto dispatch = [&](const Entry &entry, uint32_t workCount, uint32_t first, bool nodeLevel) {
         rhi::ComputeDispatchDesc result;

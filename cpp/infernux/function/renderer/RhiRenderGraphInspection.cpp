@@ -31,8 +31,8 @@ std::vector<GraphPassCompileInfo> RhiRenderGraph::PassCompileInfos() const
     infos.reserve(m_program->Declarations().size());
     for (uint32_t id = 0; id < m_program->Declarations().size(); ++id) {
         const auto &pass = m_program->Pass(id);
-        infos.push_back({pass.name, pass.type, m_program->IsPassCulled(id), m_program->PassRetention(id),
-                         pass.device, m_program->PassQueue(id), pass.domain, pass.view});
+        infos.push_back({pass.name, pass.type, m_program->IsPassCulled(id), m_program->PassRetention(id), pass.device,
+                         m_program->PassQueue(id), pass.domain, pass.view});
     }
     return infos;
 }
@@ -58,8 +58,8 @@ GraphPassRenderingContract RhiRenderGraph::PassRenderingContract(std::string_vie
 std::string RhiRenderGraph::DescribeCompiledGraph() const
 {
     std::ostringstream oss;
-    oss << "RhiRenderGraph (" << m_program->Declarations().size() << " passes, "
-        << m_program->ResourceVersions().Size() << " resources)\n";
+    oss << "RhiRenderGraph (" << m_program->Declarations().size() << " passes, " << m_program->ResourceVersions().Size()
+        << " resources)\n";
 
     const auto &structure = m_program->StructureCompiler();
     oss << "Structural cache: " << structure.Hits() << " hits, " << structure.Misses() << " misses, "

@@ -215,9 +215,10 @@ bool ParticleGpuGraphicsProgram::Publish(Pipeline &pipeline)
     return true;
 }
 
-ParticleGpuGraphicsProgram::Pipeline *ParticleGpuGraphicsProgram::Acquire(
-    const MaterialPassPipelineDescriptor &pass, const GpuBillboardMaterialState &materialState,
-    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind, bool prepareAsync)
+ParticleGpuGraphicsProgram::Pipeline *
+ParticleGpuGraphicsProgram::Acquire(const MaterialPassPipelineDescriptor &pass,
+                                    const GpuBillboardMaterialState &materialState,
+                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind, bool prepareAsync)
 {
     const auto state = PassState(pass.target, materialState);
     const auto signature = StateSignature(state);

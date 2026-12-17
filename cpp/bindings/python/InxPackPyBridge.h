@@ -219,20 +219,22 @@ inline void BindPackFunctions(py::module_ &m)
                     py::gil_scoped_release release;
                     return reg.MountInxPack(mountPoint, ToFsPath(archivePath), priority, enableMmap, mountId);
                 },
-                py::arg("mount_point"), py::arg("archive_path"), py::arg("priority") = 0,
-                py::arg("enable_mmap") = true, py::arg("mount_id") = "")
+                py::arg("mount_point"), py::arg("archive_path"), py::arg("priority") = 0, py::arg("enable_mmap") = true,
+                py::arg("mount_id") = "")
             .def("unmount", &vfs::VfsRegistry::Unmount, py::arg("mount_id"))
             .def("clear", &vfs::VfsRegistry::Clear)
             .def("exists", &vfs::VfsRegistry::Exists, py::arg("virtual_path"))
-            .def("stat", [](const vfs::VfsRegistry &reg, const std::string &vp) -> py::object {
-                const auto opened = reg.Open(vp);
-                if (!opened)
-                    return py::none();
-                auto result = py::cast<py::dict>(VfsStatToPython(opened->stat));
-                result["generation"] = opened->generation;
-                return result;
-            },
-                 py::arg("virtual_path"))
+            .def(
+                "stat",
+                [](const vfs::VfsRegistry &reg, const std::string &vp) -> py::object {
+                    const auto opened = reg.Open(vp);
+                    if (!opened)
+                        return py::none();
+                    auto result = py::cast<py::dict>(VfsStatToPython(opened->stat));
+                    result["generation"] = opened->generation;
+                    return result;
+                },
+                py::arg("virtual_path"))
             .def("list_entries", &vfs::VfsRegistry::ListEntries, py::arg("prefix") = "")
             .def(
                 "read_range",

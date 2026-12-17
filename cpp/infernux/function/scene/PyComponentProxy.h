@@ -154,7 +154,10 @@ class PyComponentProxy : public Component
     {
         return m_overridesTriggerExit;
     }
-    [[nodiscard]] bool WantsJointBreakCallbacks() const override { return m_overridesJointBreak; }
+    [[nodiscard]] bool WantsJointBreakCallbacks() const override
+    {
+        return m_overridesJointBreak;
+    }
 
     /// Bridge Python @require_component decorator to C++ RequireComponent system.
     [[nodiscard]] std::vector<std::string> GetRequiredComponentTypes() const override;

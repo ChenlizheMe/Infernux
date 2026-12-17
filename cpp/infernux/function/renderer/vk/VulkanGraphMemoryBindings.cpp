@@ -1,6 +1,6 @@
-#include "VulkanGraphBindings.h"
 #include "RhiVulkanTypes.h"
 #include "VkDeviceContext.h"
+#include "VulkanGraphBindings.h"
 
 #include <SDL3/SDL.h>
 #include <core/error/InxError.h>
@@ -28,7 +28,8 @@ GraphTransientPlan VulkanGraphBindings::PlanTransientResources() const
     for (uint32_t id = 0; id < m_resourceBindings.size(); ++id) {
         const auto &declaration = m_program->Resource(id);
         const bool buffer = declaration.type == ResourceType::Buffer;
-        const bool image = declaration.type == ResourceType::Texture2D || declaration.type == ResourceType::DepthStencil;
+        const bool image =
+            declaration.type == ResourceType::Texture2D || declaration.type == ResourceType::DepthStencil;
         if (declaration.imported || (!buffer && !image))
             continue;
         storage.push_back(m_program->DescribeTransientStorage(id, id == m_output.id || id == m_backbuffer.id));
@@ -55,7 +56,8 @@ bool VulkanGraphBindings::AllocateResources()
         }
     }
     m_program->BindTransientOwners(std::move(plan.owners));
-    const auto allocateImage = [&](uint32_t id, const rhi::TextureDesc &image) -> std::shared_ptr<const rhi::TextureResource> {
+    const auto allocateImage = [&](uint32_t id,
+                                   const rhi::TextureDesc &image) -> std::shared_ptr<const rhi::TextureResource> {
         const auto &declaration = m_program->Resource(id);
         if (static_cast<uint32_t>(rhi::ToVkSampleCount(image.samples)) != static_cast<uint32_t>(image.samples)) {
             INXLOG_ERROR("Unsupported sample count for graph texture '", declaration.name,
@@ -63,15 +65,18 @@ bool VulkanGraphBindings::AllocateResources()
             return {};
         }
         const auto aspect = rhi::IsStencilFormat(image.format) ? rhi::TextureAspect::DepthStencil
-                            : rhi::IsDepthFormat(image.format) ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
+                            : rhi::IsDepthFormat(image.format) ? rhi::TextureAspect::Depth
+                                                               : rhi::TextureAspect::Color;
         auto view = rhi::WholeTexture2DView(image, aspect);
-        const auto allocation = rhi::CreateTextureWithView(
-            *m_rhiDevice, image, view,
-            [&](const rhi::TextureDesc &desc) { return m_rhiDevice->CreateExclusiveGraphTexture(desc); });
+        const auto allocation =
+            rhi::CreateTextureWithView(*m_rhiDevice, image, view, [&](const rhi::TextureDesc &desc) {
+                return m_rhiDevice->CreateExclusiveGraphTexture(desc);
+            });
         if (!allocation.texture.IsValid()) {
-            INXLOG_ERROR("Failed to allocate graph texture '", declaration.name, "' (format=",
-                         static_cast<uint32_t>(image.format), ", samples=", static_cast<uint32_t>(image.samples),
-                         ", extent=", image.width, "x", image.height, ")");
+            INXLOG_ERROR("Failed to allocate graph texture '", declaration.name,
+                         "' (format=", static_cast<uint32_t>(image.format),
+                         ", samples=", static_cast<uint32_t>(image.samples), ", extent=", image.width, "x",
+                         image.height, ")");
             return {};
         }
         const auto retire = [device = m_rhiDevice, domain = m_deletionQueue](rhi::TextureAllocation storage) {
@@ -83,7 +88,8 @@ bool VulkanGraphBindings::AllocateResources()
     const auto retireBuffer = [device = m_rhiDevice, domain = m_deletionQueue](rhi::BufferHandle buffer) {
         device->Release(buffer, domain);
     };
-    if (const auto *failed = m_program->AllocateTransientStorage(plan.allocations, *m_rhiDevice, allocateImage, retireBuffer)) {
+    if (const auto *failed =
+            m_program->AllocateTransientStorage(plan.allocations, *m_rhiDevice, allocateImage, retireBuffer)) {
         INXLOG_ERROR("Could not allocate graph resource '", m_program->Resource(failed->resource).name, "'");
         return false;
     }
@@ -124,7 +130,8 @@ void VulkanGraphBindings::FreeResources()
     for (uint32_t id = 0; id < m_resourceBindings.size(); ++id) {
         auto &resource = m_resourceBindings[id];
         if (!m_program->PersistentTextures().Find(id))
-            m_rhiDevice->Release({std::exchange(resource.rhiTexture, {}), std::exchange(resource.rhiView, {})}, nullptr);
+            m_rhiDevice->Release({std::exchange(resource.rhiTexture, {}), std::exchange(resource.rhiView, {})},
+                                 nullptr);
         ownsBuffers |= m_program->FindTransientBuffer(id) != nullptr;
     }
     auto *completionDomain = PrepareResourceRetirement(images.LiveCount() != 0, ownsBuffers);
@@ -181,7 +188,8 @@ void VulkanGraphBindings::RetireReusableImages()
     m_program->TransientImages().ClearReusable();
 }
 
-std::shared_ptr<const SampledTransientTexture> VulkanGraphBindings::AcquireSampledTransientTexture(ResourceHandle handle)
+std::shared_ptr<const SampledTransientTexture>
+VulkanGraphBindings::AcquireSampledTransientTexture(ResourceHandle handle)
 {
     const auto owner = ResourceStateIndex(handle.id);
     auto &image = *m_program->TransientImages().Find(owner);

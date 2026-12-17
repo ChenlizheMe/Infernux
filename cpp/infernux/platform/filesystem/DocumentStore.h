@@ -171,7 +171,8 @@ class DocumentStore final
     INFERNUX_FOUNDATION_API bool Cancel(const std::shared_ptr<DocumentWriteTicket> &ticket);
     [[nodiscard]] INFERNUX_FOUNDATION_API DocumentPathMetrics GetMetrics(const std::string &path) const;
     [[nodiscard]] INFERNUX_FOUNDATION_API DocumentFileState CaptureFileState(const std::string &path) const;
-    /// Per-path 16-commit self-write fingerprint ring & in-flight write queries for zero-false-positive OS watcher echo suppression.
+    /// Per-path 16-commit self-write fingerprint ring & in-flight write queries for zero-false-positive OS watcher echo
+    /// suppression.
     [[nodiscard]] INFERNUX_FOUNDATION_API bool MatchesRecentSelfWrite(const std::string &path,
                                                                       const DocumentFileState &state) const;
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsCurrentDiskSelfWrite(const std::string &path) const;

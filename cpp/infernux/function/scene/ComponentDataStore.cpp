@@ -829,9 +829,8 @@ void ComponentDataStore::ValidateArenaSnapshot(uint32_t arenaId, const ArenaSnap
         require(entry != snapshot.classes.end() && entry->classId == classId);
         const auto &source = *entry++;
         const auto slots = dst.slotCount;
-        require(!m_schemas[classId].retired && source.slotCount == slots &&
-                source.aliveCount == dst.aliveCount && source.alive.size() >= slots &&
-                source.fields.size() == dst.fields.size());
+        require(!m_schemas[classId].retired && source.slotCount == slots && source.aliveCount == dst.aliveCount &&
+                source.alive.size() >= slots && source.fields.size() == dst.fields.size());
         require(std::equal(source.alive.begin(), source.alive.begin() + slots, dst.alive.begin()));
         for (size_t index = 0; index < dst.fields.size(); ++index) {
             const auto &field = dst.fields[index];
@@ -878,8 +877,8 @@ uint32_t ComponentDataStore::GetFieldId(uint32_t classId, const std::string &fie
 
 size_t ComponentDataStore::GetPublishedClassCount() const noexcept
 {
-    return static_cast<size_t>(std::count_if(m_schemas.begin(), m_schemas.end(),
-                                             [](const ClassSchema &schema) { return !schema.retired; }));
+    return static_cast<size_t>(
+        std::count_if(m_schemas.begin(), m_schemas.end(), [](const ClassSchema &schema) { return !schema.retired; }));
 }
 
 ComponentDataStore::SchemaTransaction &ComponentDataStore::RequireSchemaTransaction(SchemaTransactionId transactionId)
@@ -931,9 +930,10 @@ ComponentDataStore::FieldStorage &ComponentDataStore::RequirePreparedField(Schem
     return prepared.EnsureArena(arenaId).fields[fieldId];
 }
 
-const ComponentDataStore::FieldStorage &
-ComponentDataStore::RequirePreparedField(SchemaTransactionId transactionId, PreparedClassId preparedClassId,
-                                         uint32_t arenaId, uint32_t fieldId, DataType expectedType) const
+const ComponentDataStore::FieldStorage &ComponentDataStore::RequirePreparedField(SchemaTransactionId transactionId,
+                                                                                 PreparedClassId preparedClassId,
+                                                                                 uint32_t arenaId, uint32_t fieldId,
+                                                                                 DataType expectedType) const
 {
     const auto &prepared = RequirePreparedClass(transactionId, preparedClassId);
     if (fieldId >= prepared.schema.fieldTypes.size())
@@ -1387,9 +1387,9 @@ void ComponentDataStore::SetPreparedBool(SchemaTransactionId transactionId, Prep
         if (!storage)                                                                                                  \
             throw std::runtime_error("ComponentDataStore: stale or invalid slot handle");                              \
         RequireAlive(*storage, UnpackSlot(handle), handle.generation);                                                 \
-        const float *source = RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId,                   \
-                                                   DataType::StoreType)                                                \
-                                  .FloatsAt(UnpackSlot(handle));                                                       \
+        const float *source =                                                                                          \
+            RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::StoreType)                \
+                .FloatsAt(UnpackSlot(handle));                                                                         \
         std::copy_n(source, Dim, out);                                                                                 \
     }                                                                                                                  \
     void ComponentDataStore::SetPreparedVec##Dim(SchemaTransactionId transactionId, PreparedClassId preparedClassId,   \
@@ -1401,9 +1401,9 @@ void ComponentDataStore::SetPreparedBool(SchemaTransactionId transactionId, Prep
         (void)RequireArena(arenaId);                                                                                   \
         auto &storage = RequirePreparedClass(transactionId, preparedClassId, true).EnsureArena(arenaId);               \
         RequireAlive(storage, UnpackSlot(handle), handle.generation);                                                  \
-        float *destination = RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId,                    \
-                                                  DataType::StoreType, true)                                           \
-                                 .FloatsAt(UnpackSlot(handle));                                                        \
+        float *destination =                                                                                           \
+            RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::StoreType, true)          \
+                .FloatsAt(UnpackSlot(handle));                                                                         \
         std::copy_n(in, Dim, destination);                                                                             \
     }
 
@@ -1423,8 +1423,8 @@ void ComponentDataStore::GetPreparedMat4(SchemaTransactionId transactionId, Prep
     if (!storage)
         throw std::runtime_error("ComponentDataStore: stale or invalid slot handle");
     RequireAlive(*storage, UnpackSlot(handle), handle.generation);
-    const float *source =
-        RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::Mat4).FloatsAt(UnpackSlot(handle));
+    const float *source = RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::Mat4)
+                              .FloatsAt(UnpackSlot(handle));
     std::copy_n(source, 16, out);
 }
 
@@ -1437,8 +1437,8 @@ void ComponentDataStore::SetPreparedMat4(SchemaTransactionId transactionId, Prep
     (void)RequireArena(arenaId);
     auto &storage = RequirePreparedClass(transactionId, preparedClassId, true).EnsureArena(arenaId);
     RequireAlive(storage, UnpackSlot(handle), handle.generation);
-    float *destination =
-        RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::Mat4, true).FloatsAt(UnpackSlot(handle));
+    float *destination = RequirePreparedField(transactionId, preparedClassId, arenaId, fieldId, DataType::Mat4, true)
+                             .FloatsAt(UnpackSlot(handle));
     std::copy_n(in, 16, destination);
 }
 
@@ -1595,8 +1595,7 @@ bool ComponentDataStore::RollbackSchemaTransaction(SchemaTransactionId transacti
                 return false;
             auto &prepared = transaction.classes[preparedClassId];
             for (size_t arenaId = 0; arenaId < m_arenas.size(); ++arenaId) {
-                if (!m_arenas[arenaId] || !m_arenas[arenaId]->active ||
-                    classId >= m_arenas[arenaId]->classes.size())
+                if (!m_arenas[arenaId] || !m_arenas[arenaId]->active || classId >= m_arenas[arenaId]->classes.size())
                     continue;
                 if (arenaId < prepared.arenaStorages.size())
                     m_arenas[arenaId]->classes[classId] = std::move(prepared.arenaStorages[arenaId]);

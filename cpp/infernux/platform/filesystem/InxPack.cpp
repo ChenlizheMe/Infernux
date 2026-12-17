@@ -1289,7 +1289,8 @@ DirectoryLayout InspectDirectory(const HeaderDisk &header, const std::vector<uin
         // extent. It must agree with the payload range validated above.
         if (disk.codec == static_cast<uint8_t>(Codec::Store) && disk.rawBytes != disk.storedBytes)
             throw std::runtime_error("InxPack stored entry byte counts disagree: " + FromFsPath(path));
-        if ((disk.alignment != kAlignment && disk.alignment != kPageAlignment) || disk.payloadOffset % disk.alignment != 0)
+        if ((disk.alignment != kAlignment && disk.alignment != kPageAlignment) ||
+            disk.payloadOffset % disk.alignment != 0)
             throw std::runtime_error("InxPack entry alignment is invalid: " + FromFsPath(path));
         layout.pathBytes = CheckedAdd(layout.pathBytes, disk.pathBytes, "parsed path bytes");
         layout.largestPath = std::max<uint64_t>(layout.largestPath, disk.pathBytes);
@@ -1695,10 +1696,10 @@ struct Writer::Impl
                           ext == ".fp8" || ext == ".i8" || ext == ".u8" || ext == ".i4" || ext == ".u4" ||
                           ext == ".nf4" || ext == ".i16" || ext == ".u16" || ext == ".i32" || ext == ".u32" ||
                           ext == ".i64" || ext == ".u64" || ext == ".f64" || ext == ".c64" || ext == ".bin");
-            entry.codec = options.forceStore || source.store || !source.bytes || tensor ||
-                                  RequiresRangeAddressableStorage(ext)
-                              ? Codec::Store
-                              : Codec::Zstandard;
+            entry.codec =
+                options.forceStore || source.store || !source.bytes || tensor || RequiresRangeAddressableStorage(ext)
+                    ? Codec::Store
+                    : Codec::Zstandard;
             entry.alignment = entryAlignment;
             manifest.entries.push_back(std::move(entry));
             if (resident)

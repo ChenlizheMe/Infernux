@@ -155,19 +155,22 @@ struct GraphStage
     return 1u << buffer;
 }
 
-inline constexpr uint32_t InstanceStreams = BufferBit(InstanceModels) | BufferBit(InstanceSkins) | BufferBit(InstanceAux);
+inline constexpr uint32_t InstanceStreams =
+    BufferBit(InstanceModels) | BufferBit(InstanceSkins) | BufferBit(InstanceAux);
 inline constexpr uint32_t DrawInputs = InstanceStreams | BufferBit(Visible) | BufferBit(IndirectArguments);
 inline constexpr std::array GraphStages{
     GraphStage{SceneVisibilityStage::InitializeInstances, "MeshVisibility/InitializeInstances",
                BufferBit(View) | BufferBit(InstanceSeeds), InstanceStreams},
     GraphStage{SceneVisibilityStage::Classify, "MeshVisibility/Classify",
-               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(PoseRanges) | BufferBit(PoseBounds),
+               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(PoseRanges) |
+                   BufferBit(PoseBounds),
                BufferBit(Ranks) | BufferBit(TileVisibility)},
     GraphStage{SceneVisibilityStage::PrepareDraws, "MeshVisibility/PrepareDraws",
                BufferBit(View) | BufferBit(Batches) | BufferBit(TileVisibility),
                BufferBit(TileVisibility) | BufferBit(IndirectArguments)},
     GraphStage{SceneVisibilityStage::Scatter, "MeshVisibility/Scatter",
-               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(Ranks) | BufferBit(TileVisibility),
+               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(Ranks) |
+                   BufferBit(TileVisibility),
                BufferBit(Visible)},
 };
 

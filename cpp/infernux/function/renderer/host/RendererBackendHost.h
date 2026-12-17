@@ -180,11 +180,20 @@ class BackendShaderPrograms
     [[nodiscard]] virtual bool HasShaderProgramArtifact(const ShaderProgramKey &programKey) const = 0;
     [[nodiscard]] virtual std::shared_ptr<const ShaderProgramArtifact>
     ShareShaderProgramArtifact(const ShaderStagePair &stages) const = 0;
-    virtual bool ReleaseUIShaderProgramArtifact(const ShaderProgramKey &) { return false; }
+    virtual bool ReleaseUIShaderProgramArtifact(const ShaderProgramKey &)
+    {
+        return false;
+    }
     virtual void RetireShaderProgramArtifact(const ShaderProgramKey &key) = 0;
-    virtual void AcquireUIShaderProgramOwner(const ShaderProgramKey &) {}
-    virtual void ReleaseUIShaderProgramOwner(const ShaderProgramKey &) {}
-    virtual void SweepReleasedUIShaderProgramArtifacts() {}
+    virtual void AcquireUIShaderProgramOwner(const ShaderProgramKey &)
+    {
+    }
+    virtual void ReleaseUIShaderProgramOwner(const ShaderProgramKey &)
+    {
+    }
+    virtual void SweepReleasedUIShaderProgramArtifacts()
+    {
+    }
     virtual void SetShaderProgramArtifactResolver(
         std::function<void(const std::shared_ptr<InxMaterial> &, std::optional<ShaderProgramDomain>)> resolver) = 0;
     [[nodiscard]] virtual bool HasShader(const std::string &name, const std::string &type) const = 0;
@@ -294,13 +303,18 @@ class BackendEditorPreviews
         progressed = false;
         return 0;
     }
-    [[nodiscard]] virtual uint64_t GetMeshPreviewDisplayTextureId() const { return 0; }
+    [[nodiscard]] virtual uint64_t GetMeshPreviewDisplayTextureId() const
+    {
+        return 0;
+    }
     virtual uint64_t RenderModelAnimationPreview(const std::shared_ptr<InxMesh> &, const std::string &, float, int,
                                                  uint64_t)
     {
         return 0;
     }
-    virtual void ReleaseGpuPreviews() {}
+    virtual void ReleaseGpuPreviews()
+    {
+    }
 };
 
 class BackendWindowPresentation
@@ -358,11 +372,11 @@ class BackendMaterialAssets
     [[nodiscard]] virtual SampleCount GetMaterialSampleCount() const noexcept = 0;
     [[nodiscard]] virtual bool CommitMaterialPipelineGeneration(SampleCount newSampleCount) = 0;
 
-    [[nodiscard]] virtual MaterialTextureResolution ResolveMaterialTexture(
-        const std::string &textureGuid, const std::string &bindingName,
-        const MaterialTextureSampler *sampler = nullptr, bool waitForPreparation = false) = 0;
     [[nodiscard]] virtual MaterialTextureResolution
-    ResolveBuiltinUITexture(const std::string &, const MaterialTextureSampler * = nullptr)
+    ResolveMaterialTexture(const std::string &textureGuid, const std::string &bindingName,
+                           const MaterialTextureSampler *sampler = nullptr, bool waitForPreparation = false) = 0;
+    [[nodiscard]] virtual MaterialTextureResolution ResolveBuiltinUITexture(const std::string &,
+                                                                            const MaterialTextureSampler * = nullptr)
     {
         return {};
     }
@@ -379,9 +393,8 @@ class BackendSceneExecution
     using FrameSubmissionBuildCallback =
         std::function<bool(FrameSubmissionHost &submission, const std::vector<uint32_t> &frameDependencies,
                            uint32_t particleComputeWorkItem, std::vector<uint32_t> &presentationDependencies)>;
-    using FramePreSetupCallback =
-        std::function<bool(FrameSubmissionHost &submission, std::vector<uint32_t> &extraSetupDependencies,
-                           bool particleComputeScheduled)>;
+    using FramePreSetupCallback = std::function<bool(
+        FrameSubmissionHost &submission, std::vector<uint32_t> &extraSetupDependencies, bool particleComputeScheduled)>;
 
     virtual ~BackendSceneExecution() = default;
 
@@ -407,8 +420,7 @@ class BackendSceneExecution
     virtual void CaptureResidentGeometryReads(const std::vector<DrawCall> &draws,
                                               const std::vector<DrawCall> &shadowDraws) = 0;
     virtual void CaptureResidentPoseValues(const std::vector<std::shared_ptr<const RenderPoseValue>> &poseValues,
-                                           const std::vector<DrawCall> &draws,
-                                           const std::vector<DrawCall> &shadowDraws)
+                                           const std::vector<DrawCall> &draws, const std::vector<DrawCall> &shadowDraws)
     {
         (void)poseValues;
         CaptureResidentGeometryReads(draws, shadowDraws);
@@ -416,7 +428,9 @@ class BackendSceneExecution
     virtual void RegisterFrameBufferReadDependency(SubmissionTicket ticket, PipelineStage stages,
                                                    QueueRole consumer = QueueRole::Graphics) = 0;
     [[nodiscard]] virtual SceneLightCollector &GetLightCollector() noexcept = 0;
-    virtual void SetEditorGizmos(EditorGizmos *) {}
+    virtual void SetEditorGizmos(EditorGizmos *)
+    {
+    }
 
     virtual void SetFrameSubmissionBuilder(FrameSubmissionBuildCallback builder) = 0;
     virtual void SetFramePreSetupBuilder(FramePreSetupCallback builder) = 0;
@@ -429,21 +443,31 @@ class BackendSceneExecution
                                                std::function<uint64_t()>, std::function<bool()> = {})
     {
     }
-    virtual void SetGuiCommandRecorder(std::function<void(CommandRecordingHandle)>) {}
+    virtual void SetGuiCommandRecorder(std::function<void(CommandRecordingHandle)>)
+    {
+    }
 
-    [[nodiscard]] virtual uint32_t AppendPersistentTextureInitializations(
-        FrameSubmissionHost &submission, InxGUI &gui, const std::vector<SceneRenderGraph *> &graphs) = 0;
-    [[nodiscard]] virtual uint32_t AppendScreenPreserveCopy(
-        FrameSubmissionHost &submission, RenderViewId outputId,
-        const std::shared_ptr<const RenderTextureGeneration> &source,
-        const std::shared_ptr<const RenderTextureGeneration> &destination,
-        const std::vector<uint32_t> &dependencies, bool preserveColor, bool preserveDepth) = 0;
+    [[nodiscard]] virtual uint32_t
+    AppendPersistentTextureInitializations(FrameSubmissionHost &submission, InxGUI &gui,
+                                           const std::vector<SceneRenderGraph *> &graphs) = 0;
+    [[nodiscard]] virtual uint32_t
+    AppendScreenPreserveCopy(FrameSubmissionHost &submission, RenderViewId outputId,
+                             const std::shared_ptr<const RenderTextureGeneration> &source,
+                             const std::shared_ptr<const RenderTextureGeneration> &destination,
+                             const std::vector<uint32_t> &dependencies, bool preserveColor, bool preserveDepth) = 0;
 
     virtual void InitializeSceneRenderTargetAttachments(const RenderTextureGeneration &attachments,
                                                         const RenderTextureGeneration &outlineAttachments) = 0;
-    [[nodiscard]] virtual uint64_t RegisterImGuiSceneTargetTexture(const TextureGpuView &) { return 0; }
-    virtual void SetImGuiSceneTargetLinearColor(uint64_t, bool) {}
-    virtual void UnregisterImGuiSceneTargetTexture(uint64_t) {}
+    [[nodiscard]] virtual uint64_t RegisterImGuiSceneTargetTexture(const TextureGpuView &)
+    {
+        return 0;
+    }
+    virtual void SetImGuiSceneTargetLinearColor(uint64_t, bool)
+    {
+    }
+    virtual void UnregisterImGuiSceneTargetTexture(uint64_t)
+    {
+    }
     [[nodiscard]] virtual std::shared_ptr<TextureReadbackTicket>
     BeginSceneTargetReadback(const SceneRenderTarget &target, TextureReadbackOutput output) = 0;
 
@@ -470,8 +494,12 @@ class BackendSceneExecution
     {
     }
 
-    virtual void AppendBackendFrameProfileSummary(std::ostream &) {}
-    virtual void ResetBackendFrameProfileSummary() {}
+    virtual void AppendBackendFrameProfileSummary(std::ostream &)
+    {
+    }
+    virtual void ResetBackendFrameProfileSummary()
+    {
+    }
 };
 
 /// Backend-neutral renderer execution host owned by InxRenderer.
@@ -532,16 +560,24 @@ class RendererBackendHost : public RenderHost
     [[nodiscard]] virtual uint32_t GetMaxFramesInFlight() const noexcept = 0;
     [[nodiscard]] virtual SubmissionSerial GetLastSubmittedCompletionEpoch() const noexcept = 0;
     [[nodiscard]] virtual SubmissionSerial GetLastReservedCompletionEpoch() const noexcept = 0;
-    virtual void WatchWorkCompletion(SubmissionTicket ticket,
-                                     std::shared_ptr<WorkCompletionReceipt> receipt) = 0;
+    virtual void WatchWorkCompletion(SubmissionTicket ticket, std::shared_ptr<WorkCompletionReceipt> receipt) = 0;
     virtual void ObserveWorkCompletions(uint64_t opportunity) = 0;
     virtual bool WaitWorkCompletion(SubmissionTicket ticket, uint64_t timeoutNanoseconds) = 0;
 
     // ---- Neutral RenderHost contract ----
 
-    [[nodiscard]] bool IsInitialized() const noexcept override { return HasValidDevice(); }
-    void WaitIdle() override { WaitDeviceIdle(); }
-    void SuspendPresentation() override { WindowPresentation().SuspendPresentationSurface(); }
+    [[nodiscard]] bool IsInitialized() const noexcept override
+    {
+        return HasValidDevice();
+    }
+    void WaitIdle() override
+    {
+        WaitDeviceIdle();
+    }
+    void SuspendPresentation() override
+    {
+        WindowPresentation().SuspendPresentationSurface();
+    }
 
     // ---- Non-virtual domain forwarders ----
 
@@ -553,8 +589,14 @@ class RendererBackendHost : public RenderHost
     {
         return WindowPresentation().RecreateWindowPresentationSurface(view);
     }
-    void SuspendPresentationSurface() { WindowPresentation().SuspendPresentationSurface(); }
-    void PreparePipeline() { WindowPresentation().PreparePipeline(); }
+    void SuspendPresentationSurface()
+    {
+        WindowPresentation().SuspendPresentationSurface();
+    }
+    void PreparePipeline()
+    {
+        WindowPresentation().PreparePipeline();
+    }
     void SetWindowSize(uint32_t width, uint32_t height) override
     {
         WindowPresentation().SetWindowSize(width, height);
@@ -567,16 +609,28 @@ class RendererBackendHost : public RenderHost
     {
         return WindowPresentation().HasDisplayCompletionFeedback();
     }
-    void SetPresentMode(int mode) { WindowPresentation().SetPresentMode(mode); }
-    [[nodiscard]] int GetPresentMode() const { return WindowPresentation().GetPresentMode(); }
+    void SetPresentMode(int mode)
+    {
+        WindowPresentation().SetPresentMode(mode);
+    }
+    [[nodiscard]] int GetPresentMode() const
+    {
+        return WindowPresentation().GetPresentMode();
+    }
     PresentationTimingReceipt DrawFrame(PresentationWindowOutput output = PresentationWindowOutput::Display,
                                         std::array<double, 6> *phaseTimings = nullptr,
                                         PresentationSchedule schedule = PresentationSchedule::Inline)
     {
         return WindowPresentation().DrawFrame(output, phaseTimings, schedule);
     }
-    PresentationTimingReceipt PollQueuedPresentation() { return WindowPresentation().PollQueuedPresentation(); }
-    void WaitForPresentation() { WindowPresentation().WaitForPresentation(); }
+    PresentationTimingReceipt PollQueuedPresentation()
+    {
+        return WindowPresentation().PollQueuedPresentation();
+    }
+    void WaitForPresentation()
+    {
+        WindowPresentation().WaitForPresentation();
+    }
     void WaitForPresentationDisplay(uint64_t timeoutNanoseconds)
     {
         WindowPresentation().WaitForPresentationDisplay(timeoutNanoseconds);
@@ -585,7 +639,10 @@ class RendererBackendHost : public RenderHost
     {
         WindowPresentation().SetNextPresentDeadline(deadline);
     }
-    [[nodiscard]] bool HasQueuedPresentation() const noexcept { return WindowPresentation().HasQueuedPresentation(); }
+    [[nodiscard]] bool HasQueuedPresentation() const noexcept
+    {
+        return WindowPresentation().HasQueuedPresentation();
+    }
     [[nodiscard]] bool ConsumePresentationSurfaceLost() noexcept
     {
         return WindowPresentation().ConsumePresentationSurfaceLost();
@@ -615,7 +672,10 @@ class RendererBackendHost : public RenderHost
     {
         MaterialAssets().InvalidateTextureCache(textureIdentifier);
     }
-    void InvalidateMeshCache(const std::string &meshGuid) { MaterialAssets().InvalidateMeshCache(meshGuid); }
+    void InvalidateMeshCache(const std::string &meshGuid)
+    {
+        MaterialAssets().InvalidateMeshCache(meshGuid);
+    }
     void RemoveMaterialPipeline(const std::string &materialName)
     {
         MaterialAssets().RemoveMaterialPipeline(materialName);
@@ -648,14 +708,15 @@ class RendererBackendHost : public RenderHost
     {
         return MaterialAssets().CommitMaterialPipelineGeneration(newSampleCount);
     }
-    [[nodiscard]] MaterialTextureResolution ResolveMaterialTexture(
-        const std::string &textureGuid, const std::string &bindingName,
-        const MaterialTextureSampler *sampler = nullptr, bool waitForPreparation = false)
+    [[nodiscard]] MaterialTextureResolution ResolveMaterialTexture(const std::string &textureGuid,
+                                                                   const std::string &bindingName,
+                                                                   const MaterialTextureSampler *sampler = nullptr,
+                                                                   bool waitForPreparation = false)
     {
         return MaterialAssets().ResolveMaterialTexture(textureGuid, bindingName, sampler, waitForPreparation);
     }
-    [[nodiscard]] MaterialTextureResolution
-    ResolveBuiltinUITexture(const std::string &builtinKey, const MaterialTextureSampler *sampler = nullptr)
+    [[nodiscard]] MaterialTextureResolution ResolveBuiltinUITexture(const std::string &builtinKey,
+                                                                    const MaterialTextureSampler *sampler = nullptr)
     {
         return MaterialAssets().ResolveBuiltinUITexture(builtinKey, sampler);
     }
@@ -666,12 +727,18 @@ class RendererBackendHost : public RenderHost
         return MaterialAssets().ResolveVectorFieldTexture(textureGuid, linearFiltering, repeat, waitForPreparation);
     }
 
-    [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw) { return SceneExecution().PrepareObjectBuffers(draw); }
+    [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw)
+    {
+        return SceneExecution().PrepareObjectBuffers(draw);
+    }
     void PrepareSceneAssets(const std::vector<const DrawCall *> &draws, bool waitForMeshUploads)
     {
         SceneExecution().PrepareSceneAssets(draws, waitForMeshUploads);
     }
-    void AdvanceEnsureFrame() { SceneExecution().AdvanceEnsureFrame(); }
+    void AdvanceEnsureFrame()
+    {
+        SceneExecution().AdvanceEnsureFrame();
+    }
     void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false, uint64_t bufferIdentity = 0)
     {
         SceneExecution().SetDrawCalls(drawCalls, forceRefresh, bufferIdentity);
@@ -693,7 +760,10 @@ class RendererBackendHost : public RenderHost
     {
         return SceneExecution().UsesShadowDrawCalls(drawCalls);
     }
-    void ReleaseActiveDrawLists() noexcept { SceneExecution().ReleaseActiveDrawLists(); }
+    void ReleaseActiveDrawLists() noexcept
+    {
+        SceneExecution().ReleaseActiveDrawLists();
+    }
     void KeepObjectBuffers(const std::vector<DrawCall> &drawCalls, const SceneShadowMeshDemand *shadows = nullptr)
     {
         SceneExecution().KeepObjectBuffers(drawCalls, shadows);
@@ -714,8 +784,14 @@ class RendererBackendHost : public RenderHost
     {
         return SceneExecution().GetObjectIndexBufferBytes(objectId);
     }
-    void StageGlobals(const EngineGlobalsUBO &globals) { SceneExecution().StageGlobals(globals); }
-    void PreallocateInstances(size_t requiredInstances) { SceneExecution().PreallocateInstances(requiredInstances); }
+    void StageGlobals(const EngineGlobalsUBO &globals)
+    {
+        SceneExecution().StageGlobals(globals);
+    }
+    void PreallocateInstances(size_t requiredInstances)
+    {
+        SceneExecution().PreallocateInstances(requiredInstances);
+    }
     void CaptureResidentGeometryReads(const std::vector<DrawCall> &draws, const std::vector<DrawCall> &shadowDraws)
     {
         SceneExecution().CaptureResidentGeometryReads(draws, shadowDraws);
@@ -730,8 +806,14 @@ class RendererBackendHost : public RenderHost
     {
         SceneExecution().RegisterFrameBufferReadDependency(ticket, stages, consumer);
     }
-    [[nodiscard]] SceneLightCollector &GetLightCollector() noexcept { return SceneExecution().GetLightCollector(); }
-    void SetEditorGizmos(EditorGizmos *gizmos) { SceneExecution().SetEditorGizmos(gizmos); }
+    [[nodiscard]] SceneLightCollector &GetLightCollector() noexcept
+    {
+        return SceneExecution().GetLightCollector();
+    }
+    void SetEditorGizmos(EditorGizmos *gizmos)
+    {
+        SceneExecution().SetEditorGizmos(gizmos);
+    }
     void SetFrameSubmissionBuilder(FrameSubmissionBuildCallback builder)
     {
         SceneExecution().SetFrameSubmissionBuilder(std::move(builder));
@@ -768,16 +850,16 @@ class RendererBackendHost : public RenderHost
     {
         SceneExecution().SetGuiCommandRecorder(std::move(callback));
     }
-    [[nodiscard]] uint32_t AppendPersistentTextureInitializations(
-        FrameSubmissionHost &submission, InxGUI &gui, const std::vector<SceneRenderGraph *> &graphs)
+    [[nodiscard]] uint32_t AppendPersistentTextureInitializations(FrameSubmissionHost &submission, InxGUI &gui,
+                                                                  const std::vector<SceneRenderGraph *> &graphs)
     {
         return SceneExecution().AppendPersistentTextureInitializations(submission, gui, graphs);
     }
-    [[nodiscard]] uint32_t AppendScreenPreserveCopy(
-        FrameSubmissionHost &submission, RenderViewId outputId,
-        const std::shared_ptr<const RenderTextureGeneration> &source,
-        const std::shared_ptr<const RenderTextureGeneration> &destination,
-        const std::vector<uint32_t> &dependencies, bool preserveColor, bool preserveDepth)
+    [[nodiscard]] uint32_t AppendScreenPreserveCopy(FrameSubmissionHost &submission, RenderViewId outputId,
+                                                    const std::shared_ptr<const RenderTextureGeneration> &source,
+                                                    const std::shared_ptr<const RenderTextureGeneration> &destination,
+                                                    const std::vector<uint32_t> &dependencies, bool preserveColor,
+                                                    bool preserveDepth)
     {
         return SceneExecution().AppendScreenPreserveCopy(submission, outputId, source, destination, dependencies,
                                                          preserveColor, preserveDepth);
@@ -799,8 +881,8 @@ class RendererBackendHost : public RenderHost
     {
         SceneExecution().UnregisterImGuiSceneTargetTexture(textureId);
     }
-    [[nodiscard]] std::shared_ptr<TextureReadbackTicket>
-    BeginSceneTargetReadback(const SceneRenderTarget &target, TextureReadbackOutput output)
+    [[nodiscard]] std::shared_ptr<TextureReadbackTicket> BeginSceneTargetReadback(const SceneRenderTarget &target,
+                                                                                  TextureReadbackOutput output)
     {
         return SceneExecution().BeginSceneTargetReadback(target, output);
     }
@@ -835,17 +917,18 @@ class RendererBackendHost : public RenderHost
                                  particle::ParticleGpuDrawRegistry *particleRegistry)
     {
         SceneExecution().RecordScenePickingDraws(command, width, height, colorTexture, colorView, colorInitialized,
-                                                 depthTexture, depthView, depthFormat, depthInitialized,
-                                                 readbackBuffer, pixelX, pixelY, sceneGraph, viewMatrix,
-                                                 particleRegistry);
+                                                 depthTexture, depthView, depthFormat, depthInitialized, readbackBuffer,
+                                                 pixelX, pixelY, sceneGraph, viewMatrix, particleRegistry);
     }
     void AppendBackendFrameProfileSummary(std::ostream &oss)
     {
         SceneExecution().AppendBackendFrameProfileSummary(oss);
     }
-    void ResetBackendFrameProfileSummary() { SceneExecution().ResetBackendFrameProfileSummary(); }
+    void ResetBackendFrameProfileSummary()
+    {
+        SceneExecution().ResetBackendFrameProfileSummary();
+    }
 };
 
 } // namespace rhi
 } // namespace infernux
-

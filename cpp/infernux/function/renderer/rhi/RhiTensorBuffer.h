@@ -210,13 +210,14 @@ class TensorBuffer final : public std::enable_shared_from_this<TensorBuffer>
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<TensorBuffer>
     Expand(const std::vector<int64_t> &sizes) const;
 
-    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<TensorBuffer>
-    Slice(int64_t dim, int64_t start, int64_t stop, int64_t step = 1) const;
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<TensorBuffer> Slice(int64_t dim, int64_t start, int64_t stop,
+                                                                               int64_t step = 1) const;
 
     // GPU render texture access
-    [[nodiscard]] INFERNUX_RENDER_CORE_API bool
-    RecordCopyFromTexture(const TransferCommandEncoder &encoder, const RenderTexture &texture, uint32_t mipLevel = 0,
-                          uint32_t arrayLayer = 0) const;
+    [[nodiscard]] INFERNUX_RENDER_CORE_API bool RecordCopyFromTexture(const TransferCommandEncoder &encoder,
+                                                                      const RenderTexture &texture,
+                                                                      uint32_t mipLevel = 0,
+                                                                      uint32_t arrayLayer = 0) const;
 
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool RecordCopyToTexture(const TransferCommandEncoder &encoder,
                                                                     const RenderTexture &texture, uint32_t mipLevel = 0,

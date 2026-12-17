@@ -147,7 +147,8 @@ void BindComponent(py::module_ &m)
                 ComponentFactory::ValidateDocument(component.GetTypeName(), document);
             },
             py::arg("serialized_name"), py::arg("encoded_value"),
-            "Validate a single candidate property against the native component document in C++ without Python JSON roundtrip")
+            "Validate a single candidate property against the native component document in C++ without Python JSON "
+            "roundtrip")
         .def(
             "deserialize_document",
             [](Component &component, const PythonDocument &document) {
@@ -177,10 +178,9 @@ void BindTransform(py::module_ &m)
     BindRectLayout(m);
     NativeClass<Transform, Component>(m, "Transform")
         .def_property_readonly("_rect_layout", [](Transform *owner) { return RectTransformLayout(owner); })
-        .def_property_readonly("_has_rect_layout",
-                               [](Transform *owner) {
-                                   return owner->Store().GetRectLayout(owner->GetECSHandle()) != nullptr;
-                               })
+        .def_property_readonly(
+            "_has_rect_layout",
+            [](Transform *owner) { return owner->Store().GetRectLayout(owner->GetECSHandle()) != nullptr; })
         .def("_capture_rect_state",
              [](Transform *owner) -> std::optional<ui::RectTransformState> {
                  const auto *state = owner->Store().GetRectLayout(owner->GetECSHandle());

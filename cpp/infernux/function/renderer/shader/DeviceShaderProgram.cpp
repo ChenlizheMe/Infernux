@@ -238,8 +238,7 @@ std::vector<ShaderStageSelection> SelectMaterialShaderEntries(const ShaderProgra
 }
 
 const ShaderEntryPointCode *SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass,
-                                                      bool visibleInstances, bool alphaClipEnabled,
-                                                      bool rigidGeometry)
+                                                      bool visibleInstances, bool alphaClipEnabled, bool rigidGeometry)
 {
     if (!pass.vertex)
         return nullptr;

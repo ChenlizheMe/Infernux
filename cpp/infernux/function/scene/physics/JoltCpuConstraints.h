@@ -86,7 +86,10 @@ class JoltCpuConstraints final
     [[nodiscard]] glm::vec3 ReadSixDOFPosition(uint64_t id) const;
 
     void SetReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings);
-    [[nodiscard]] bool HasReactionCapture() const noexcept { return !m_reactionSettings.empty(); }
+    [[nodiscard]] bool HasReactionCapture() const noexcept
+    {
+        return !m_reactionSettings.empty();
+    }
     void BeginReactionStep();
     void DiscardReactionStep();
     /// Runs at Jolt's completed-substep barrier, before the next substep starts.

@@ -206,8 +206,8 @@ inline std::string FoldCaseOrdinalUpper(const std::string &utf8Text)
     std::wstring folded;
     if (mappedLen > 0) {
         folded.resize(static_cast<size_t>(mappedLen));
-        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), static_cast<int>(wide.size()),
-                      folded.data(), mappedLen, nullptr, nullptr, 0);
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), static_cast<int>(wide.size()), folded.data(),
+                      mappedLen, nullptr, nullptr, 0);
     } else {
         folded = std::move(wide);
         CharUpperBuffW(folded.data(), static_cast<DWORD>(folded.size()));
@@ -439,7 +439,8 @@ class FileInput
         std::lock_guard lock(mutex_);
         if (virtualFile_)
             return {{virtualFile_->stat.rawBytes, {0, 0}},
-                    {virtualFile_->generation, virtualFile_->stat.archiveFileOffset}, {0, 0}};
+                    {virtualFile_->generation, virtualFile_->stat.archiveFileOffset},
+                    {0, 0}};
 #ifdef INX_PLATFORM_WINDOWS
         BY_HANDLE_FILE_INFORMATION info{};
         FILE_BASIC_INFO basic{};

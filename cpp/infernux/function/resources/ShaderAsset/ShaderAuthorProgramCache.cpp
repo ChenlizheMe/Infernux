@@ -1,12 +1,12 @@
 #include "ShaderAuthorProgramCache.h"
 #include "SlangCompiler.h"
 #include <algorithm>
+#include <chrono>
 #include <core/serialization/BinaryCodec.h>
+#include <filesystem>
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetFormatRegistry.h>
-#include <chrono>
-#include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <platform/filesystem/InxPath.h>
@@ -421,8 +421,8 @@ std::vector<std::string> ShaderAuthorDependencies(const AssetDatabase::ShaderCat
 
 std::optional<ShaderAuthorProgramRecord>
 FindProgram(const AssetDatabase::ShaderCatalog &database, std::string_view selection,
-                        const ShaderAuthorSurfaceReader &surfaces, const std::vector<ShaderCacheInput> &loadedInputs,
-                        std::vector<ShaderCacheInput> *matchedInputs, const std::string &buildCache)
+            const ShaderAuthorSurfaceReader &surfaces, const std::vector<ShaderCacheInput> &loadedInputs,
+            std::vector<ShaderCacheInput> *matchedInputs, const std::string &buildCache)
 {
     const auto &project = database.GetProjectRoot();
     if (project.empty())
@@ -488,10 +488,9 @@ FindProgram(const AssetDatabase::ShaderCatalog &database, std::string_view selec
     return std::nullopt;
 }
 
-FrozenShaderAuthorProgram PrepareProgram(const AssetDatabase::ShaderCatalog &database,
-                                         const ShaderSourceModule &source, const ShaderSourceModule &vertex,
-                                         ShaderCodeTarget target, const std::string &buildCache,
-                                         ShaderAuthorObservations *observed)
+FrozenShaderAuthorProgram PrepareProgram(const AssetDatabase::ShaderCatalog &database, const ShaderSourceModule &source,
+                                         const ShaderSourceModule &vertex, ShaderCodeTarget target,
+                                         const std::string &buildCache, ShaderAuthorObservations *observed)
 {
     FrozenShaderAuthorProgram program;
     program.target = target;
@@ -539,8 +538,8 @@ FrozenShaderAuthorProgram PrepareProgram(const AssetDatabase::ShaderCatalog &dat
             observed->ids.emplace_back(id, stage, path);
         return path;
     };
-    program.generated = SlangCompiler::Get().PrepareAuthorSource(source, read, ShaderAuthorPhase::Program, vertex,
-                                                                 surfaces, resolveId);
+    program.generated =
+        SlangCompiler::Get().PrepareAuthorSource(source, read, ShaderAuthorPhase::Program, vertex, surfaces, resolveId);
     program.record.schema = program.generated.schema;
     program.record.dependencies = ShaderAuthorDependencies(database, program.inputs);
     return program;

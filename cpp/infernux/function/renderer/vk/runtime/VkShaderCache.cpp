@@ -320,21 +320,21 @@ VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgr
     }
     const auto &vertex = *SelectMaterialVertexEntry(*variant, visibleInstances, alphaClipEnabled, rigidGeometry);
     const bool usesOpaqueSelection =
-        !alphaClipEnabled &&
-        (fragment != variant->fragment ||
-         &vertex != SelectMaterialVertexEntry(*variant, visibleInstances, true, rigidGeometry));
+        !alphaClipEnabled && (fragment != variant->fragment ||
+                              &vertex != SelectMaterialVertexEntry(*variant, visibleInstances, true, rigidGeometry));
     const bool usesRigidSelection =
         rigidGeometry && !visibleInstances &&
         &vertex != SelectMaterialVertexEntry(*variant, visibleInstances, alphaClipEnabled, false);
-    const ShaderProgramVariantKey key{artifact->key, target,
+    const ShaderProgramVariantKey key{artifact->key,
+                                      target,
                                       forwardLayoutOwner ? forwardLayoutOwner->GetVariantKey().deviceContract : 0,
-                                      visibleInstances, usesOpaqueSelection ? false : true, usesRigidSelection};
-    ShaderProgramMetadata metadata{artifact->domain, vertex.name, fragment->name, *variant->module,
-                                   *variant->module};
+                                      visibleInstances,
+                                      usesOpaqueSelection ? false : true,
+                                      usesRigidSelection};
+    ShaderProgramMetadata metadata{artifact->domain, vertex.name, fragment->name, *variant->module, *variant->module};
     if (borrowsForward)
         metadata.materialLayoutOwner = forwardLayoutOwner;
-    ShaderProgramPublication program =
-        m_programCache.GetOrCreateProgram(key, vertex.code, fragment->code, metadata);
+    ShaderProgramPublication program = m_programCache.GetOrCreateProgram(key, vertex.code, fragment->code, metadata);
     if (!program || !program->IsValid() || program->GetVariantKey().program != artifact->key ||
         program->GetCompileTarget() != target) {
         INXLOG_ERROR("VkShaderCache: failed to materialize committed shader variant '", key.ToString(), "'");

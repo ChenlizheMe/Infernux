@@ -55,9 +55,9 @@ struct FrameTrace
 /// Calibrated host-clock times for frame and view batches on supported devices.
 INFERNUX_VULKAN_BACKEND_API void SetFrameTraceEnabled(bool enabled) noexcept;
 INFERNUX_VULKAN_BACKEND_API void AccumulateFrameTrace(const rhi::GpuTimestampFrame &frame,
-                                                     const rhi::TimestampQueryCapabilities &capabilities,
-                                                     VkDevice device, uint64_t completionEpoch,
-                                                     uint64_t computeSerial = 0);
+                                                      const rhi::TimestampQueryCapabilities &capabilities,
+                                                      VkDevice device, uint64_t completionEpoch,
+                                                      uint64_t computeSerial = 0);
 [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::vector<FrameTrace> TakeFrameTrace();
 
 /// Runtime switch for a timestamp after every background compute dispatch.

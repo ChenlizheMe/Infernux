@@ -434,10 +434,12 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 });
                 if (writer != desc.passes.end() &&
                     (!writer->PrimaryCommand() || !writer->PrimaryCommand()->CopiesToTexture()) &&
-                    std::none_of(aliases.begin(), aliases.end(), [&](const auto &name) {
-                        return std::find(writer->workTextureWrites.begin(), writer->workTextureWrites.end(), name) !=
-                               writer->workTextureWrites.end();
-                    }) &&
+                    std::none_of(aliases.begin(), aliases.end(),
+                                 [&](const auto &name) {
+                                     return std::find(writer->workTextureWrites.begin(),
+                                                      writer->workTextureWrites.end(),
+                                                      name) != writer->workTextureWrites.end();
+                                 }) &&
                     (tex.IsDepth()
                          ? !writer->clearDepth
                          : (!writer->clearColor &&

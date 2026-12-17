@@ -762,10 +762,11 @@ PhysicsWorld::RegisterParticipant(const Component &component, PhysicsParticipant
     domain.participants.push_back(participant);
     return participant;
 }
-std::shared_ptr<PhysicsParticipant> PhysicsWorld::RegisterCpuParticipant(
-    const Component &component, PhysicsParticipant::CpuRecipes recipes, PhysicsParticipant::CpuControls controls,
-    uint32_t count, const std::vector<Rigidbody *> &rigidbodies,
-    const PhysicsParticipant::ExchangeStates &exchangeStates)
+std::shared_ptr<PhysicsParticipant>
+PhysicsWorld::RegisterCpuParticipant(const Component &component, PhysicsParticipant::CpuRecipes recipes,
+                                     PhysicsParticipant::CpuControls controls, uint32_t count,
+                                     const std::vector<Rigidbody *> &rigidbodies,
+                                     const PhysicsParticipant::ExchangeStates &exchangeStates)
 {
     RequireOwnerThread();
     auto &domain = DomainForComponent(component);
@@ -775,7 +776,7 @@ std::shared_ptr<PhysicsParticipant> PhysicsWorld::RegisterCpuParticipant(
     if (domain.retiring)
         throw std::logic_error("CPU physics participant owner is retiring");
     auto participant = std::make_shared<PhysicsParticipant>(component, std::move(recipes), std::move(controls), count,
-                                                          rigidbodies, exchangeStates);
+                                                            rigidbodies, exchangeStates);
     EnsureCpuReady(domain);
     domain.participants.push_back(participant);
     return participant;
@@ -797,10 +798,12 @@ bool PhysicsWorld::ServiceParticipantPreparation()
     RequireHealthyStep(domain);
     if (!domain.UsesGpu()) {
         auto &participants = domain.participants;
-        participants.erase(std::remove_if(participants.begin(), participants.end(), [](const auto &entry) {
-            const auto owner = entry.lock();
-            return !owner || owner->IsRetired();
-        }), participants.end());
+        participants.erase(std::remove_if(participants.begin(), participants.end(),
+                                          [](const auto &entry) {
+                                              const auto owner = entry.lock();
+                                              return !owner || owner->IsRetired();
+                                          }),
+                           participants.end());
         for (const auto &entry : participants)
             if (const auto owner = entry.lock(); owner && !owner->IsReady())
                 owner->InitializeCpu();
@@ -878,10 +881,13 @@ void PhysicsWorld::FreezeParticipantOutputs(PhysicsDomain &domain)
         if (const auto owner = entry.lock())
             for (const auto &output : owner->FreezeOutputs(epoch, step, fixed)) {
                 const std::weak_ptr<PhysicsParticipantOutput> observation = output;
-                (void)EnsureGpuPublicationReader().Enqueue({nullptr, [owner, observation] {
-                    const auto output = observation.lock();
-                    return output ? owner->PrepareOutput(output) : PhysicsGpuWork{};
-                }}, output);
+                (void)EnsureGpuPublicationReader().Enqueue({nullptr,
+                                                            [owner, observation] {
+                                                                const auto output = observation.lock();
+                                                                return output ? owner->PrepareOutput(output)
+                                                                              : PhysicsGpuWork{};
+                                                            }},
+                                                           output);
             }
 }
 bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requestedFixedTicks)
@@ -1054,8 +1060,8 @@ PhysicsWorld::StepDomainsParallel(const std::vector<PhysicsDomain *> &domains, f
             }
         };
         if (solves.size() > 1 && JobSystem::IsAvailable()) {
-            JobSystem::Get().ParallelFor(static_cast<uint32_t>(solves.size()), solve,
-                                         JobDomain::Physics, JobPriority::Critical);
+            JobSystem::Get().ParallelFor(static_cast<uint32_t>(solves.size()), solve, JobDomain::Physics,
+                                         JobPriority::Critical);
         } else {
             for (uint32_t i = 0; i < static_cast<uint32_t>(solves.size()); ++i)
                 solve(i);
@@ -1752,8 +1758,7 @@ bool PhysicsWorld::CanRetireDomain(const RuntimeWorld &world) const noexcept
     const auto &native = world.physics->nativeRuntime;
     const auto &topology = world.physics->nativeTopology;
     const auto candidate = world.physics->retiringFixedCandidate.lock();
-    return (!native || native->CanRetire()) &&
-           (!candidate || candidate->CanRetire()) &&
+    return (!native || native->CanRetire()) && (!candidate || candidate->CanRetire()) &&
            (!topology || !topology->batch->runtime || topology->batch->runtime->CanRetire());
 }
 void PhysicsWorld::RetireDomain(PhysicsDomain &domain) noexcept

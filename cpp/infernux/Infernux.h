@@ -186,9 +186,8 @@ class Infernux
     /// on the engine JobSystem, then publish them explicitly on the owner
     /// thread before a scene becomes live.
     [[nodiscard]] std::shared_ptr<LinkedShaderProgramLoadTicket>
-    BeginPrepareLinkedShaderPrograms(
-        const std::vector<std::string> &materialGuids,
-        const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
+    BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids,
+                                     const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
     bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket,
                                        size_t maxPrograms = 0);
 
@@ -579,7 +578,7 @@ class Infernux
         std::string resourceKey;
         std::string matFilePath;
         uint64_t generation = 0;
-        std::string materialJson; ///< Live document when the asset is being edited via JSON.
+        std::string materialJson;                        ///< Live document when the asset is being edited via JSON.
         std::shared_ptr<InxMaterial> sourceLiveMaterial; ///< Direct zero-JSON live InxMaterial snapshot.
         std::shared_ptr<AssetLoadTicket> loadTicket;
         std::shared_ptr<InxMaterial> material;

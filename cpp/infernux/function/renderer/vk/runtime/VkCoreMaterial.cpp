@@ -604,9 +604,8 @@ ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(Material
     auto &cachedShadow = forward.shadowShaderPrograms[slot];
     if (!cachedShadow || cachedShadow->GetVariantKey().program != forward.programKey ||
         cachedShadow->GetDescriptorSetLayout(0) != forwardProgram->GetDescriptorSetLayout(0)) {
-        auto publication = m_shaderCache.MaterializeProgramVariant(artifact, ShaderCompileTarget::Shadow,
-                                                                   forwardProgram, false, alphaClipEnabled,
-                                                                   rigidGeometry);
+        auto publication = m_shaderCache.MaterializeProgramVariant(
+            artifact, ShaderCompileTarget::Shadow, forwardProgram, false, alphaClipEnabled, rigidGeometry);
         if (!publication) {
             INXLOG_ERROR("Failed to materialize committed Shadow variant for '", stagePair.ToString(), "'");
             return {};
@@ -616,9 +615,8 @@ ShaderProgramPublication InxVkCoreModular::ResolveMaterialShadowProgram(Material
     return cachedShadow;
 }
 
-bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublication &program,
-                                                         MaterialCullMode cullMode, VkFormat depthFormat,
-                                                         bool alphaClipEnabled)
+bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublication &program, MaterialCullMode cullMode,
+                                                     VkFormat depthFormat, bool alphaClipEnabled)
 {
     const ShadowPipelineKey key{program, vk::ToVkCullMode(cullMode), depthFormat, alphaClipEnabled};
     auto entry = m_shadowPipelineCache.find(key);
@@ -655,8 +653,7 @@ bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublicat
     try {
         const VkShaderModule fragmentModule = alphaClipEnabled ? program->GetFragmentModule() : VK_NULL_HANDLE;
         inserted->second.preparation = device.PrepareNativeGraphicsPipeline(
-            description, program->GetVertexModule(), fragmentModule, program->GetPipelineLayout(),
-            program);
+            description, program->GetVertexModule(), fragmentModule, program->GetPipelineLayout(), program);
     } catch (...) {
         m_shadowPipelineCache.erase(inserted);
         throw;
@@ -665,8 +662,8 @@ bool InxVkCoreModular::PrepareMaterialShadowPipeline(const ShaderProgramPublicat
         inserted->second.pipeline = inserted->second.preparation.publish();
         inserted->second.preparation = {};
         if (!inserted->second.pipeline)
-            INXLOG_WARN("Failed to prepare linked Shadow pipeline for '",
-                        program->GetProgramKey().stages.ToString(), "'");
+            INXLOG_WARN("Failed to prepare linked Shadow pipeline for '", program->GetProgramKey().stages.ToString(),
+                        "'");
         return true;
     }
     return false;
@@ -717,8 +714,8 @@ VkDescriptorSet InxVkCoreModular::EnsureMaterialShadowPipeline(const std::shared
         cached.operator->()->second.pipeline = cached->second.preparation.publish();
         cached->second.preparation = {};
         if (!cached->second.pipeline)
-            INXLOG_WARN("Failed to prepare linked Shadow pipeline for '",
-                        program->GetProgramKey().stages.ToString(), "'");
+            INXLOG_WARN("Failed to prepare linked Shadow pipeline for '", program->GetProgramKey().stages.ToString(),
+                        "'");
     }
     if (cached == m_shadowPipelineCache.end() || !cached->second.pipeline)
         return {};
@@ -726,7 +723,7 @@ VkDescriptorSet InxVkCoreModular::EnsureMaterialShadowPipeline(const std::shared
     const auto *descriptor = forward->materialDescSet;
     if (program->UsesBindlessTextureABI())
         m_backend.Device().GetRhiDevice().MarkBindlessTexturesUsed(descriptor->bindlessTextureIndices.data(),
-                                                                  descriptor->bindlessTextureIndices.size());
+                                                                   descriptor->bindlessTextureIndices.size());
     outProgram = program.get();
     outPipeline = cached->second.pipeline;
     return descriptor->descriptorSet;

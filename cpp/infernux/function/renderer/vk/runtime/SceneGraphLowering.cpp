@@ -63,9 +63,9 @@ void SceneRenderGraph::ValidateFullscreenHistories(const FullscreenProgram &prog
 // BuildRenderGraph helpers
 // ---------------------------------------------------------------------------
 
-bool SceneRenderGraph::BackendState::RegisterGraphTextures(uint32_t width, uint32_t height,
-                                             const std::vector<GraphAssetTexture> &assetTextures,
-                                             std::unordered_map<std::string, vk::ResourceHandle> &customRTHandles)
+bool SceneRenderGraph::BackendState::RegisterGraphTextures(
+    uint32_t width, uint32_t height, const std::vector<GraphAssetTexture> &assetTextures,
+    std::unordered_map<std::string, vk::ResourceHandle> &customRTHandles)
 {
     // Camera post processing uses viewport-local images. Overlay UI and its
     // following display-space effects operate on the composited full output.
@@ -176,8 +176,8 @@ bool SceneRenderGraph::BackendState::RegisterGraphTextures(uint32_t width, uint3
     return true;
 }
 
-const char *SceneRenderGraph::BackendState::FullscreenSpecialization(
-    const RenderGraphDescription &description, const GraphPassDesc &pass) const
+const char *SceneRenderGraph::BackendState::FullscreenSpecialization(const RenderGraphDescription &description,
+                                                                     const GraphPassDesc &pass) const
 {
     const auto *command = pass.PrimaryCommand();
     if (pass.type != GraphPassType::Raster || !command || command->type != GraphCommandType::FullscreenQuad ||
@@ -210,8 +210,10 @@ const char *SceneRenderGraph::BackendState::FullscreenSpecialization(
         const auto binding = std::find_if(command->inputBindings.begin(), command->inputBindings.end(),
                                           [&](const auto &item) { return item.first == input; });
         const auto *source = binding == command->inputBindings.end() ? nullptr : texture(binding->second);
-        if (!source || (source->role != GraphTextureRole::Camera && source->role != GraphTextureRole::Transient &&
-                        source->role != GraphTextureRole::TemporalWrite) || source->ResolveExtent(width, height) != extent)
+        if (!source ||
+            (source->role != GraphTextureRole::Camera && source->role != GraphTextureRole::Transient &&
+             source->role != GraphTextureRole::TemporalWrite) ||
+            source->ResolveExtent(width, height) != extent)
             return nullptr;
     }
     return "infernux/internal/temporal_aa_quad";
@@ -268,8 +270,7 @@ struct SceneRenderGraph::BackendState::LoweringSession
         GraphRes handle;
         bool depth;
 
-        template <typename Builder>
-        void Declare(Builder &builder) const
+        template <typename Builder> void Declare(Builder &builder) const
         {
             if (depth)
                 builder.ReadSampledDepth(handle);
@@ -371,7 +372,7 @@ struct SceneRenderGraph::BackendState::LoweringSession
     GraphRasterPassPlan PrepareRaster(const GraphPassDesc &pass, size_t index) const
     {
         auto plan = RhiRenderGraph::PrepareRasterPass(owner.m_pythonGraphDesc, pass, width, height,
-                                                     owner.m_viewShadowAtlas, sunMasks[index]);
+                                                      owner.m_viewShadowAtlas, sunMasks[index]);
         if (sunShadowElision && plan.sunShadowMask == sunShadowElision->mask) {
             const auto mask = sunShadowElision->mask;
             plan.sunShadowMask.clear();
@@ -382,8 +383,7 @@ struct SceneRenderGraph::BackendState::LoweringSession
         return plan;
     }
 
-    template <typename Builder>
-    void DeclareRasterBuffers(Builder &builder, const GraphRasterPassPlan &plan)
+    template <typename Builder> void DeclareRasterBuffers(Builder &builder, const GraphRasterPassPlan &plan)
     {
         struct Write
         {
@@ -396,9 +396,8 @@ struct SceneRenderGraph::BackendState::LoweringSession
         for (const auto &use : plan.bufferAccesses) {
             const auto handle = ResolveBufferHandle(use.name);
             if (use.write) {
-                const auto previous = std::find_if(writes.begin(), writes.end(), [&](const auto &write) {
-                    return write.handle.id == handle.id;
-                });
+                const auto previous = std::find_if(writes.begin(), writes.end(),
+                                                   [&](const auto &write) { return write.handle.id == handle.id; });
                 if (previous == writes.end()) {
                     writes.push_back({handle, use.access, use.stages});
                 } else {
@@ -425,17 +424,17 @@ struct SceneRenderGraph::BackendState::LoweringSession
     GraphRes ResolveSampledTexture(GraphRes source, GraphRes output, std::pair<uint32_t, uint32_t> extent,
                                    uint32_t samples, rhi::PixelFormat format, GraphResolveEncoding encoding)
     {
-        const auto result = sampledResolves.Get(source.id, source, {output, UINT32_MAX, extent},
-                                                [&](GraphRasterTarget target) {
-            const bool depth = encoding == GraphResolveEncoding::DepthCompute;
-            if (!target.resource.IsValid())
-                target.resource = backend.graphBindings->RegisterTransientTexture(
-                    depth ? "SceneDepthResolved" : "FullscreenColorResolved", extent.first, extent.second,
-                    rhi::ToVkFormat(format));
-            const auto name = depth ? "_SceneDepthResolve/" + std::to_string(depthResolvePassCounter++)
-                                    : "__MSAA_resolve_pre_fs_" + std::to_string(msaaResolvePassCounter++);
-            return backend.AddSampleResolve(name, encoding, source, target.resource, extent, samples);
-        });
+        const auto result =
+            sampledResolves.Get(source.id, source, {output, UINT32_MAX, extent}, [&](GraphRasterTarget target) {
+                const bool depth = encoding == GraphResolveEncoding::DepthCompute;
+                if (!target.resource.IsValid())
+                    target.resource = backend.graphBindings->RegisterTransientTexture(
+                        depth ? "SceneDepthResolved" : "FullscreenColorResolved", extent.first, extent.second,
+                        rhi::ToVkFormat(format));
+                const auto name = depth ? "_SceneDepthResolve/" + std::to_string(depthResolvePassCounter++)
+                                        : "__MSAA_resolve_pre_fs_" + std::to_string(msaaResolvePassCounter++);
+                return backend.AddSampleResolve(name, encoding, source, target.resource, extent, samples);
+            });
         return result.output.resource;
     }
 
@@ -472,13 +471,15 @@ struct SceneRenderGraph::BackendState::LoweringSession
                               const GraphRasterPassPlan &plan) const;
     size_t FirstDeferredContinuation(size_t lightingIndex, const GraphPassDesc &lighting) const;
     std::optional<DeferredSkybox> FindDeferredSkybox(size_t lightingIndex, const GraphPassDesc &lighting,
-                                                   const GraphCommandDesc &command, const RasterPassState &rt,
-                                                   const GraphRasterPassPlan &plan) const;
-    std::optional<DeferredTransparent> FindDeferredTransparent(
-        size_t lightingIndex, const GraphPassDesc &lighting, const GraphCommandDesc &command, const RasterPassState &rt,
-        const GraphRasterPassPlan &plan, const std::optional<DeferredSkybox> &sky) const;
+                                                     const GraphCommandDesc &command, const RasterPassState &rt,
+                                                     const GraphRasterPassPlan &plan) const;
+    std::optional<DeferredTransparent> FindDeferredTransparent(size_t lightingIndex, const GraphPassDesc &lighting,
+                                                               const GraphCommandDesc &command,
+                                                               const RasterPassState &rt,
+                                                               const GraphRasterPassPlan &plan,
+                                                               const std::optional<DeferredSkybox> &sky) const;
     bool CanOmitSkybox(size_t passIndex, const GraphPassDesc &pass, const GraphCommandDesc *command,
-                      GraphRes earlierColorWrite = {}) const;
+                       GraphRes earlierColorWrite = {}) const;
     bool CanOmitEmptyCameraContent(size_t passIndex, const GraphPassDesc &pass, const GraphCommandDesc *command) const;
     bool LowerSelectiveWorldUIPasses(size_t passIndex, const GraphPassDesc &passDesc, const GraphCommandDesc &command,
                                      const WorldUIDepthReplay &worldUIOpaqueSource, bool writesPersistent,
@@ -720,7 +721,7 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
         const auto handle = backend.graphBindings->ImportBuffer(name, buffer, byteSize);
         binding.handles[frameIndex] = handle;
         backend.graphBindings->SetResourceInitialState(handle, rhi::TextureLayout::Undefined, rhi::Access::HostWrite,
-                                                     rhi::PipelineStage::Host);
+                                                       rhi::PipelineStage::Host);
     };
     owner.m_worldSurfaceBuffer.reset();
     backend.worldSurfaceHandle = {};
@@ -795,17 +796,16 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
             }
             const bool graphLocal = allocation->IsGraphWritable() && !bufOwner->IsFrozen();
             const auto handle = backend.graphBindings->ImportBuffer(buffer.name, allocation->GetBuffer(),
-                                                                  allocation->GetByteSize(), graphLocal);
+                                                                    allocation->GetByteSize(), graphLocal);
             if (!handle.IsValid()) {
                 INXLOG_ERROR("SceneRenderGraph: imported buffer '", buffer.name, "' is unavailable");
                 return false;
             }
             bufferHandles[buffer.name] = handle;
             backend.graphBufferImports.emplace_back(handle, index);
-            backend.graphBindings->SetResourceInitialState(handle, rhi::TextureLayout::Undefined,
-                                                         rhi::Access::MemoryRead | rhi::Access::MemoryWrite,
-                                                         rhi::PipelineStage::AllCommands,
-                                                         GraphBufferWriter(*allocation));
+            backend.graphBindings->SetResourceInitialState(
+                handle, rhi::TextureLayout::Undefined, rhi::Access::MemoryRead | rhi::Access::MemoryWrite,
+                rhi::PipelineStage::AllCommands, GraphBufferWriter(*allocation));
         } else {
             bufferHandles[buffer.name] = backend.graphBindings->RegisterTransientBuffer(
                 buffer.name, buffer.byteSize, static_cast<GraphBufferUsage>(buffer.usage));
@@ -835,22 +835,25 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectParticleComputePasse
         const auto versions = particle::DeclareParticleViewGraph(
             backend.viewGraph.PreparedProgram(), work,
             [&](const std::string &prefix, Slot, const particle::ParticleViewBufferBinding &binding) {
-                const auto resource = rg.ImportBuffer(prefix + binding.name, binding.handle, binding.bytes,
-                                                      binding.graphLocal);
+                const auto resource =
+                    rg.ImportBuffer(prefix + binding.name, binding.handle, binding.bytes, binding.graphLocal);
                 rg.SetResourceInitialState(resource, rhi::TextureLayout::Undefined, binding.initialAccess,
                                            binding.initialStage, binding.initialQueue);
                 return resource;
             },
             [&](const std::string &name) {
-                return rg.AddComputePass(name, [](auto &builder) {
-                    builder.SetQueueRole(rhi::QueueRole::Graphics);
-                    return vk::PassExecuteCallback{};
-                }).id;
+                return rg
+                    .AddComputePass(name,
+                                    [](auto &builder) {
+                                        builder.SetQueueRole(rhi::QueueRole::Graphics);
+                                        return vk::PassExecuteCallback{};
+                                    })
+                    .id;
             },
             [graph](const void *) { return graph->m_cachedCameraView.cullingMask; },
             [graph, sceneHiZBuffer](const void *, Stage::Operation operation) {
-                particle::ParticleViewFrame frame{graph->m_particleFrustumPlanes, {},
-                                                  graph->m_cachedCameraView.cullingMask, sceneHiZBuffer};
+                particle::ParticleViewFrame frame{
+                    graph->m_particleFrustumPlanes, {}, graph->m_cachedCameraView.cullingMask, sceneHiZBuffer};
                 if (operation == Stage::Operation::Small || operation == Stage::Operation::Generate)
                     std::memcpy(frame.view.data(), &graph->m_cachedView[0][0], sizeof(graph->m_cachedView));
                 return frame;
@@ -859,9 +862,12 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectParticleComputePasse
         const auto version = [&](Slot buffer) { return versions[static_cast<size_t>(buffer)]; };
         const auto indices = work->RenderIndices(true);
         particleGraphResources.emplace(entry.id, ParticleGraphResources{
-            version(Slot::Instances), version(Slot::SourceIndices), version(indices),
-            version(work->IndirectArguments(true)), work->buffers[static_cast<size_t>(indices)].handle,
-        });
+                                                     version(Slot::Instances),
+                                                     version(Slot::SourceIndices),
+                                                     version(indices),
+                                                     version(work->IndirectArguments(true)),
+                                                     work->buffers[static_cast<size_t>(indices)].handle,
+                                                 });
     }
 }
 
@@ -882,8 +888,8 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectForwardPlusPasses()
             for (size_t index = 0; index < bindings.size(); ++index) {
                 const auto &use = lighting::ForwardPlusGraphBuffers[index];
                 const auto &binding = bindings[index];
-                const auto handle = rg.ImportBuffer(framePrefix + use.name, binding.buffer, binding.byteSize,
-                                                    use.writes);
+                const auto handle =
+                    rg.ImportBuffer(framePrefix + use.name, binding.buffer, binding.byteSize, use.writes);
                 rg.SetResourceInitialState(handle, rhi::TextureLayout::Undefined, use.initialAccess, use.initialStages);
                 frames[frameIndex][index] = handle;
             }
@@ -894,16 +900,16 @@ void SceneRenderGraph::BackendState::LoweringSession::InjectForwardPlusPasses()
             builder.SetQueueRole(rhi::QueueRole::Graphics);
             return vk::PassExecuteCallback{};
         });
-        lighting::DeclareForwardPlusBuild(program, pass.id, frames,
-            [graph, particles](const void *) {
-                const uint32_t activeFrame =
-                    graph->m_backend->vkCore->GetCurrentFrameSlot() % EngineConfig::kFrameSlotCapacity;
-                const glm::mat4 viewProjection = graph->m_cachedProj * graph->m_cachedView;
-                return lighting::ForwardPlusGraphWork{
-                    particles ? &graph->m_forwardPlusParticleGrid : &graph->m_forwardPlusGeometryGrid,
-                    activeFrame, lighting::MakeForwardPlusGridConstants(graph->m_cachedProj, viewProjection),
-                };
-            });
+        lighting::DeclareForwardPlusBuild(program, pass.id, frames, [graph, particles](const void *) {
+            const uint32_t activeFrame =
+                graph->m_backend->vkCore->GetCurrentFrameSlot() % EngineConfig::kFrameSlotCapacity;
+            const glm::mat4 viewProjection = graph->m_cachedProj * graph->m_cachedView;
+            return lighting::ForwardPlusGraphWork{
+                particles ? &graph->m_forwardPlusParticleGrid : &graph->m_forwardPlusGeometryGrid,
+                activeFrame,
+                lighting::MakeForwardPlusGridConstants(graph->m_cachedProj, viewProjection),
+            };
+        });
     };
     addGridBuild(false, "ForwardPlus/Geometry");
     if (owner.m_forwardPlusParticlesRequired)
@@ -928,8 +934,8 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerCopyPass(size_t passI
     auto &program = backend.viewGraph.PreparedProgram();
     program.Declarations()[pass.id].sideEffect = passDesc.sideEffect || writesPersistent;
     const auto written = DeclareGraphTransfer(program, pass.id, transfer, source, destination);
-    program.PassWork(pass.id).commands = MakeGraphTransferCommands(transfer, source, written,
-        [bindings](GraphRes handle, bool texture) -> GraphTransferResource {
+    program.PassWork(pass.id).commands = MakeGraphTransferCommands(
+        transfer, source, written, [bindings](GraphRes handle, bool texture) -> GraphTransferResource {
             if (texture)
                 return bindings->ResolveRhiTexture(handle);
             return bindings->ResolveRhiBuffer(handle);
@@ -946,65 +952,67 @@ void SceneRenderGraph::BackendState::LoweringSession::BindWorkPass(size_t passIn
     dispatchView.width = width;
     dispatchView.height = height;
     auto &program = backend.viewGraph.PreparedProgram();
-    DeclareAuthoredGraphWork(program, owner.m_pythonGraphDesc, passDesc, dispatchView,
-                            static_cast<uint32_t>(passIndex), {
-        [&](const std::string &name, uint32_t dispatch) {
-            const auto pass = backend.graphBindings->AddComputePass(name, {});
-            TrackAuthorPass(passIndex, passDesc, pass, dispatch);
-            return pass.id;
-        },
-        [&](const auto &access) {
-            if (!access.IsTexture())
-                return ResolveBufferHandle(access.resource);
-            const auto handle = ResolveTextureHandle(access.resource);
-            if (texDescMap.at(access.resource)->role == GraphTextureRole::Transient)
-                backend.graphWorkTransientTextures.try_emplace(access.resource, handle);
-            return handle;
-        },
-        [graph]() -> const RenderGraphWorkStorage & { return graph->m_graphWork; },
-        [&](uint32_t pass) {
-            // View-internal compute passes sit on the serial dependency chain between
-            // raster passes of the same camera view; keep them on Graphics to eliminate
-            // per-view cross-queue submissions and leave Compute free for simulation.
-            program.Declarations()[pass].queue = static_cast<uint8_t>(rhi::QueueRole::Graphics);
-            const auto &slots = frameBufferBindings[static_cast<size_t>(GraphFrameBuffer::ViewLights)].handles;
-            if (!slots.front().IsValid())
-                return;
-            auto &declaration = program.Declarations()[pass];
-            const auto found = std::find_if(declaration.reads.begin(), declaration.reads.end(), [&](const auto &access) {
-                return access.resource.id == slots.front().id;
-            });
-            if (found == declaration.reads.end())
-                return;
-            // Descriptors choose the active slot; the compiled plan covers all slot imports.
-            auto read = *found;
-            for (size_t slot = 1; slot < slots.size(); ++slot) {
-                read.resource = CurrentVersion(slots[slot]);
-                DeclareGraphBufferRead(declaration, read);
-            }
-        },
-    });
+    DeclareAuthoredGraphWork(
+        program, owner.m_pythonGraphDesc, passDesc, dispatchView, static_cast<uint32_t>(passIndex),
+        {
+            [&](const std::string &name, uint32_t dispatch) {
+                const auto pass = backend.graphBindings->AddComputePass(name, {});
+                TrackAuthorPass(passIndex, passDesc, pass, dispatch);
+                return pass.id;
+            },
+            [&](const auto &access) {
+                if (!access.IsTexture())
+                    return ResolveBufferHandle(access.resource);
+                const auto handle = ResolveTextureHandle(access.resource);
+                if (texDescMap.at(access.resource)->role == GraphTextureRole::Transient)
+                    backend.graphWorkTransientTextures.try_emplace(access.resource, handle);
+                return handle;
+            },
+            [graph]() -> const RenderGraphWorkStorage & { return graph->m_graphWork; },
+            [&](uint32_t pass) {
+                // View-internal compute passes sit on the serial dependency chain between
+                // raster passes of the same camera view; keep them on Graphics to eliminate
+                // per-view cross-queue submissions and leave Compute free for simulation.
+                program.Declarations()[pass].queue = static_cast<uint8_t>(rhi::QueueRole::Graphics);
+                const auto &slots = frameBufferBindings[static_cast<size_t>(GraphFrameBuffer::ViewLights)].handles;
+                if (!slots.front().IsValid())
+                    return;
+                auto &declaration = program.Declarations()[pass];
+                const auto found =
+                    std::find_if(declaration.reads.begin(), declaration.reads.end(),
+                                 [&](const auto &access) { return access.resource.id == slots.front().id; });
+                if (found == declaration.reads.end())
+                    return;
+                // Descriptors choose the active slot; the compiled plan covers all slot imports.
+                auto read = *found;
+                for (size_t slot = 1; slot < slots.size(); ++slot) {
+                    read.resource = CurrentVersion(slots[slot]);
+                    DeclareGraphBufferRead(declaration, read);
+                }
+            },
+        });
 }
 
-bool SceneRenderGraph::BackendState::LoweringSession::CanFuseDeferredColor(
-    const GraphPassDesc &lighting, const GraphCommandDesc &command, const RasterPassState &rt,
-    const GraphRasterPassPlan &plan) const
+bool SceneRenderGraph::BackendState::LoweringSession::CanFuseDeferredColor(const GraphPassDesc &lighting,
+                                                                           const GraphCommandDesc &command,
+                                                                           const RasterPassState &rt,
+                                                                           const GraphRasterPassPlan &plan) const
 {
     return lighting.name == "DeferredLightingPass" && command.shaderName == "infernux/internal/deferred_lighting" &&
            !lighting.sideEffect && lighting.events.empty() && !command.depthTest && !command.depthWrite &&
            msaaSamplesRhi == rhi::SampleCount::One && rt.writesBackbuffer && rt.colorTargets.size() == 1 &&
            plan.depth.empty() && plan.colorResolve.empty() &&
-           std::none_of(plan.bufferAccesses.begin(), plan.bufferAccesses.end(), [](const auto &use) { return use.write; });
+           std::none_of(plan.bufferAccesses.begin(), plan.bufferAccesses.end(),
+                        [](const auto &use) { return use.write; });
 }
 
-size_t SceneRenderGraph::BackendState::LoweringSession::FirstDeferredContinuation(
-    size_t lightingIndex, const GraphPassDesc &lighting) const
+size_t SceneRenderGraph::BackendState::LoweringSession::FirstDeferredContinuation(size_t lightingIndex,
+                                                                                  const GraphPassDesc &lighting) const
 {
     const auto &passes = owner.m_pythonGraphDesc.passes;
     const size_t next = lightingIndex + 1;
-    if (next == passes.size() ||
-        !std::binary_search(owner.m_emptyDeferredFallbackPasses.begin(), owner.m_emptyDeferredFallbackPasses.end(),
-                            next))
+    if (next == passes.size() || !std::binary_search(owner.m_emptyDeferredFallbackPasses.begin(),
+                                                     owner.m_emptyDeferredFallbackPasses.end(), next))
         return next;
     const auto &fallback = passes[next];
     return fallback.writeColors == lighting.writeColors &&
@@ -1014,9 +1022,10 @@ size_t SceneRenderGraph::BackendState::LoweringSession::FirstDeferredContinuatio
 }
 
 std::optional<SceneRenderGraph::BackendState::LoweringSession::DeferredSkybox>
-SceneRenderGraph::BackendState::LoweringSession::FindDeferredSkybox(
-    size_t lightingIndex, const GraphPassDesc &lighting, const GraphCommandDesc &command, const RasterPassState &rt,
-    const GraphRasterPassPlan &plan) const
+SceneRenderGraph::BackendState::LoweringSession::FindDeferredSkybox(size_t lightingIndex, const GraphPassDesc &lighting,
+                                                                    const GraphCommandDesc &command,
+                                                                    const RasterPassState &rt,
+                                                                    const GraphRasterPassPlan &plan) const
 {
     if (!backend.hasSkyboxDraws || !CanFuseDeferredColor(lighting, command, rt, plan))
         return std::nullopt;
@@ -1044,8 +1053,8 @@ SceneRenderGraph::BackendState::LoweringSession::FindDeferredSkybox(
     const auto material = owner.m_pythonMaterialPasses.find(sky.name);
     if (texture == texDescMap.end() || !texture->second->IsViewDepth() ||
         (skyIndex > lightingIndex + 1 && passes[lightingIndex + 1].writeDepth != depthName) ||
-        material == owner.m_pythonMaterialPasses.end() ||
-        !material->second.depthReadOnly || material->second.depthFormat != rhi::PixelFormat::D32SFloat)
+        material == owner.m_pythonMaterialPasses.end() || !material->second.depthReadOnly ||
+        material->second.depthFormat != rhi::PixelFormat::D32SFloat)
         return std::nullopt;
 
     const auto depth = ResolveTextureHandle(depthName);
@@ -1054,14 +1063,15 @@ SceneRenderGraph::BackendState::LoweringSession::FindDeferredSkybox(
     return DeferredSkybox{skyIndex, depth};
 }
 
-bool SceneRenderGraph::BackendState::LoweringSession::CanOmitSkybox(
-    size_t passIndex, const GraphPassDesc &pass, const GraphCommandDesc *command, GraphRes earlierColorWrite) const
+bool SceneRenderGraph::BackendState::LoweringSession::CanOmitSkybox(size_t passIndex, const GraphPassDesc &pass,
+                                                                    const GraphCommandDesc *command,
+                                                                    GraphRes earlierColorWrite) const
 {
     if (backend.hasSkyboxDraws || !command || command->type != GraphCommandType::DrawSkybox ||
-        pass.type != GraphPassType::Raster || pass.commands.size() != 1 || pass.sideEffect ||
-        !pass.events.empty() || !pass.bufferAccesses.empty() || !pass.writeDepth.empty() ||
-        !pass.resolveColor.empty() || pass.clearColor || pass.clearDepth ||
-        (cameraClearOverride && cameraClearOverride->name == pass.name) || lastBackbufferWriterPassIndex == passIndex)
+        pass.type != GraphPassType::Raster || pass.commands.size() != 1 || pass.sideEffect || !pass.events.empty() ||
+        !pass.bufferAccesses.empty() || !pass.writeDepth.empty() || !pass.resolveColor.empty() || pass.clearColor ||
+        pass.clearDepth || (cameraClearOverride && cameraClearOverride->name == pass.name) ||
+        lastBackbufferWriterPassIndex == passIndex)
         return false;
 
     // A load-only write can reuse the previous camera color version. A sky
@@ -1075,11 +1085,12 @@ bool SceneRenderGraph::BackendState::LoweringSession::CanOmitSkybox(
            (color.version != 0 || (earlierColorWrite.IsValid() && color == earlierColorWrite));
 }
 
-bool SceneRenderGraph::BackendState::LoweringSession::CanOmitEmptyCameraContent(
-    size_t passIndex, const GraphPassDesc &pass, const GraphCommandDesc *command) const
+bool SceneRenderGraph::BackendState::LoweringSession::CanOmitEmptyCameraContent(size_t passIndex,
+                                                                                const GraphPassDesc &pass,
+                                                                                const GraphCommandDesc *command) const
 {
-    if (!command || pass.type != GraphPassType::Raster || pass.commands.size() != 1 ||
-        pass.sideEffect || !pass.events.empty() || !pass.bufferAccesses.empty() || !pass.readTextures.empty() ||
+    if (!command || pass.type != GraphPassType::Raster || pass.commands.size() != 1 || pass.sideEffect ||
+        !pass.events.empty() || !pass.bufferAccesses.empty() || !pass.readTextures.empty() ||
         !pass.resolveColor.empty() || pass.clearColor || pass.clearDepth ||
         (cameraClearOverride && cameraClearOverride->name == pass.name) || lastBackbufferWriterPassIndex == passIndex)
         return false;
@@ -1138,8 +1149,8 @@ SceneRenderGraph::BackendState::LoweringSession::FindDeferredTransparent(
         !depth.IsValid() || depth.version == 0 || !texDescMap.at(nextPlan.depth)->IsViewDepth() ||
         (first > lightingIndex + 1 && graph.passes[lightingIndex + 1].writeDepth != nextPlan.depth) ||
         material == owner.m_pythonMaterialPasses.end() || !material->second.depthReadOnly ||
-        material->second.depthFormat != rhi::PixelFormat::D32SFloat ||
-        material->second.samples != msaaSamplesRhi || material->second.colorFormats.size() != 1 ||
+        material->second.depthFormat != rhi::PixelFormat::D32SFloat || material->second.samples != msaaSamplesRhi ||
+        material->second.colorFormats.size() != 1 ||
         material->second.colorFormats.front() !=
             texDescMap.at(nextPlan.colorOutputs[0])->EffectiveFormat(owner.m_renderView) ||
         (sky && (sky->depth != depth ||
@@ -1150,8 +1161,8 @@ SceneRenderGraph::BackendState::LoweringSession::FindDeferredTransparent(
     const auto &bindings = *backend.graphBindings;
     const auto outputImage = bindings.ResolveRhiTexture(rt.primaryColorTarget);
     const auto depthImage = bindings.ResolveRhiTexture(depth);
-    DeferredTransparent result{index, depth, ResolveTextureHandle(nextPlan.viewShadow),
-                               ResolveTextureHandle(nextPlan.sunShadowMask), {}};
+    DeferredTransparent result{
+        index, depth, ResolveTextureHandle(nextPlan.viewShadow), ResolveTextureHandle(nextPlan.sunShadowMask), {}};
     for (const auto &read : nextPlan.textureReads) {
         const auto handle = ResolveTextureHandle(read.name);
         if (!handle.IsValid())
@@ -1189,8 +1200,7 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
     }
     GraphFullscreenBindings fullscreenBindings;
     try {
-        fullscreenBindings = PrepareGraphFullscreenBindings(owner.m_pythonGraphDesc, passDesc, command,
-                                                           *authorProgram);
+        fullscreenBindings = PrepareGraphFullscreenBindings(owner.m_pythonGraphDesc, passDesc, command, *authorProgram);
     } catch (const std::invalid_argument &error) {
         INXLOG_ERROR("SceneRenderGraph: fullscreen program rejected: ", error.what());
         owner.m_rejectedGraphSourceRevision = owner.m_pythonGraphSourceRevision;
@@ -1287,8 +1297,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
         const bool viewColor = texture.IsViewColor();
         auto resolved = viewColor ? CurrentVersion(backend.importedResolveTarget) : GraphRes{};
         if (!viewColor || backbufferDirtySinceResolve || !resolved.IsValid()) {
-            resolved = ResolveSampledTexture(source, resolved, extent, use.sourceSamples,
-                                             use.sampledFormat, GraphResolveEncoding::ColorTransfer);
+            resolved = ResolveSampledTexture(source, resolved, extent, use.sourceSamples, use.sampledFormat,
+                                             GraphResolveEncoding::ColorTransfer);
             if (viewColor)
                 backbufferDirtySinceResolve = false;
         }
@@ -1310,8 +1320,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
     GraphRes resolveTarget = rt.resolveTarget;
     bool fusedFinalBackbufferResolve = false;
     if (!resolveTarget.IsValid() && lastBackbufferWriterPassIndex == passIndex && rt.writesBackbuffer &&
-        rt.colorTargets.size() == 1 && rt.colorTargets.count(0) == 1 && fsPassWidth == width && fsPassHeight == height &&
-        backend.importedResolveTarget.IsValid() &&
+        rt.colorTargets.size() == 1 && rt.colorTargets.count(0) == 1 && fsPassWidth == width &&
+        fsPassHeight == height && backend.importedResolveTarget.IsValid() &&
         std::none_of(fsReadInputs.begin(), fsReadInputs.end(), [&](const auto &input) {
             return !input.storageBuffer && input.handle.id == backend.importedResolveTarget.id;
         })) {
@@ -1472,8 +1482,10 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
                         if (liveByteSize > 0) {
                             const auto &capabilities =
                                 graph->m_backend->vkCore->GetDeviceContext().GetRhiDevice().GetCapabilities();
-                            byteSize = input.bufferLayout.BindRange(
-                                input.bufferSource->Resolve(graph->m_pythonGraphDesc), liveByteSize, capabilities).size;
+                            byteSize = input.bufferLayout
+                                           .BindRange(input.bufferSource->Resolve(graph->m_pythonGraphDesc),
+                                                      liveByteSize, capabilities)
+                                           .size;
                         }
                     }
                     inputs[i].buffer = ctx.GetBufferHandle(resource);
@@ -1497,9 +1509,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerFullscreenQuadPass(
                 }
             }
             const auto &entry = fullscreenPipeline->Entry();
-            const auto *values = parameterBlock.empty()
-                                     ? nullptr
-                                     : graph->m_submittedParameterBlocks.at(parameterBlock).values->data();
+            const auto *values =
+                parameterBlock.empty() ? nullptr : graph->m_submittedParameterBlocks.at(parameterBlock).values->data();
             const auto &frame = graph->m_backend->perViewFrames[graph->m_backend->vkCore->GetCurrentFrameSlot()];
             const auto *perView = &frame.fullscreenBindings;
             FullscreenViewBindings passBindings;
@@ -1621,15 +1632,15 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
                 const auto *draws = list ? &list->DrawCalls() : nullptr;
                 if (!localVkCore->UsesDrawCalls(draws))
                     localVkCore->SetDrawCalls(draws);
-                localVkCore->DrawSceneFiltered(
-                    ctx.GetCommandBuffer(), w, h, graph->GetPerViewBindGroup(),
-                    graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView, RenderDrawSet::Scene,
-                    opaqueCommand.queueMin, opaqueCommand.queueMax, opaqueCommand.sortMode, "", opaqueCommand.passTag,
-                    &replayPipeline, opaqueCommand.materialFilter, nullptr, excludedId, true);
+                localVkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, graph->GetPerViewBindGroup(),
+                                               graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView,
+                                               RenderDrawSet::Scene, opaqueCommand.queueMin, opaqueCommand.queueMax,
+                                               opaqueCommand.sortMode, "", opaqueCommand.passTag, &replayPipeline,
+                                               opaqueCommand.materialFilter, nullptr, excludedId, true);
             };
         });
-        owner.m_worldUIDepthPipelinePasses.emplace(
-            replay.id, WorldUIDepthPipelinePass{replayPipeline, opaqueCommand, excludedId});
+        owner.m_worldUIDepthPipelinePasses.emplace(replay.id,
+                                                   WorldUIDepthPipelinePass{replayPipeline, opaqueCommand, excludedId});
         alternateDepths.emplace(excludedId, writtenAlternateDepth);
     }
 
@@ -1637,7 +1648,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
     const bool sideEffect = passDesc.sideEffect || writesPersistent;
     for (size_t runIndex = 0; runIndex < worldUIDepthRuns.size(); ++runIndex) {
         const auto run = worldUIDepthRuns[runIndex];
-        const auto runDepth = run.ignoredOccluderId ? alternateDepths.at(run.ignoredOccluderId) : CurrentVersion(sharedDepth);
+        const auto runDepth =
+            run.ignoredOccluderId ? alternateDepths.at(run.ignoredOccluderId) : CurrentVersion(sharedDepth);
         const std::string runName = passDesc.name + "/Run/" + std::to_string(runIndex);
         const bool lastRun = runIndex + 1 == worldUIDepthRuns.size();
         GraphRes writtenColor;
@@ -1656,9 +1668,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
             return [graph, localVkCore, uiMaterialPass, worldUILayerMask, run, w, h](auto &ctx) {
                 graph->m_screenUIRenderer->RenderWorld(
                     rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, w, h,
-                    graph->m_cachedUnjitteredProj * graph->m_drawView,
-                    uiMaterialPass.RenderingSignature(), localVkCore->GetCurrentFrameSlot(),
-                    worldUILayerMask & graph->m_cachedCameraView.cullingMask,
+                    graph->m_cachedUnjitteredProj * graph->m_drawView, uiMaterialPass.RenderingSignature(),
+                    localVkCore->GetCurrentFrameSlot(), worldUILayerMask & graph->m_cachedCameraView.cullingMask,
                     {graph->GetPerViewBindGroup(),
                      localVkCore->ResolveViewGlobalsBinding(graph->m_backend->GetViewGlobalsBinding())},
                     graph->m_drawView, graph->m_cachedUnjitteredProj,
@@ -1667,9 +1678,9 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
             };
         });
         TrackAuthorPass(passIndex, passDesc, pass);
-        owner.m_worldUIPipelinePasses.emplace(
-            pass.id, WorldUIPipelinePass{uiMaterialPass.RenderingSignature(), worldUILayerMask, run.firstOrdinal,
-                                         run.endOrdinal});
+        owner.m_worldUIPipelinePasses.emplace(pass.id,
+                                              WorldUIPipelinePass{uiMaterialPass.RenderingSignature(), worldUILayerMask,
+                                                                  run.firstOrdinal, run.endOrdinal});
         currentColor = writtenColor;
     }
     if (rt.writesBackbuffer)
@@ -1710,9 +1721,9 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
     GraphRes resolveTarget = rt.resolveTarget;
     bool fusedFinalBackbufferResolve = false;
     if (!resolveTarget.IsValid() && lastBackbufferWriterPassIndex == passIndex && rt.writesBackbuffer &&
-        rt.colorTargets.size() == 1 && rt.colorTargets.count(0) == 1 && passWidth == width &&
-        passHeight == height && !rendererListHandle.IsValid() &&
-        !(command && command->type == GraphCommandType::DrawShadowCasters) && backend.importedResolveTarget.IsValid() &&
+        rt.colorTargets.size() == 1 && rt.colorTargets.count(0) == 1 && passWidth == width && passHeight == height &&
+        !rendererListHandle.IsValid() && !(command && command->type == GraphCommandType::DrawShadowCasters) &&
+        backend.importedResolveTarget.IsValid() &&
         std::none_of(rt.textureReads.begin(), rt.textureReads.end(),
                      [&](const auto &read) { return read.handle.id == backend.importedResolveTarget.id; }) &&
         std::none_of(rt.drawTextureReads.begin(), rt.drawTextureReads.end(),
@@ -1780,8 +1791,8 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
             auto &prepassNode = backend.viewGraph.PreparedProgram().Declarations()[prepass.id];
             visibility::DeclareDrawReads(prepassNode, backend.meshVisibility->drawResources);
         }
-        owner.m_worldUIDepthPipelinePasses.emplace(
-            prepass.id, WorldUIDepthPipelinePass{depthPipeline, fallbackCommandCopy, 0});
+        owner.m_worldUIDepthPipelinePasses.emplace(prepass.id,
+                                                   WorldUIDepthPipelinePass{depthPipeline, fallbackCommandCopy, 0});
         writtenDepthVersion = prepassWrittenDepth;
     }
 
@@ -1949,8 +1960,8 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
                             for (const auto &packet : particlePackets) {
                                 shadowView.objectData[2] = packet.ownerLayerMask;
                                 if (packet.renderer->RecordDraw(encoder, particlePass,
-                                                                ctx.GetBufferHandle(packet.indirectArguments), shadowView,
-                                                                shadowBindings, packet.drawRenderIndices))
+                                                                ctx.GetBufferHandle(packet.indirectArguments),
+                                                                shadowView, shadowBindings, packet.drawRenderIndices))
                                     ctx.RecordParticleDraw(true);
                             }
                         });
@@ -1958,8 +1969,7 @@ void SceneRenderGraph::BackendState::LoweringSession::LowerSceneRasterPass(
                 graph->RecordShadowAtlasUpdate();
                 return;
             }
-            const auto sunMask =
-                sunMaskInput.IsValid() ? ctx.GetTextureView(sunMaskInput) : rhi::TextureViewHandle{};
+            const auto sunMask = sunMaskInput.IsValid() ? ctx.GetTextureView(sunMaskInput) : rhi::TextureViewHandle{};
             if (useFallbackDepthPrepass) {
                 localVkCore->DrawSceneFiltered(
                     ctx.GetCommandBuffer(), passWidth, passHeight, graph->GetSunMaskViewGroup(sunMask, false),
@@ -2135,16 +2145,16 @@ void SceneRenderGraph::BackendState::LoweringSession::AppendExportsAndEditorOver
     if (!handoffs.textures.empty() || !handoffs.buffers.empty()) {
         const auto id = backend.graphBindings->AddPresentPass("__ExportResources", {}).id;
         auto &pass = backend.viewGraph.PreparedProgram().Declarations()[id];
-        DeclareGraphResourceHandoffs(pass, handoffs,
-                                     [&](const auto &name) { return CurrentVersion(customRTHandles.at(name)); },
-                                     [&](const auto &name) { return ResolveBufferHandle(name); });
+        DeclareGraphResourceHandoffs(
+            pass, handoffs, [&](const auto &name) { return CurrentVersion(customRTHandles.at(name)); },
+            [&](const auto &name) { return ResolveBufferHandle(name); });
         pass.sideEffect = true;
     }
 
     if (owner.m_renderView.kind == rhi::RenderViewKind::Scene) {
         const auto overlayDepth = backend.AppendEditorOverlayDepth(CurrentVersion(sharedDepth), width, height);
         auto color = backend.AppendGizmoPass("_ComponentGizmos", CurrentVersion(backend.importedColorTarget),
-                                            overlayDepth, 10000, 20000);
+                                             overlayDepth, 10000, 20000);
         color = backend.AppendGizmoPass("_EditorGizmos", color, overlayDepth, 20001, 25000);
         color = backend.AppendEditorOutline(color);
         backend.AppendGizmoPass("_EditorTools", color, overlayDepth, 25001, 30000, "preserve");
@@ -2166,7 +2176,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         return;
 
     ImportSceneTargetResources();
-    m_backend->visibleRendererList = m_backend->graphBindings->ImportRendererList("VisibleRenderers", &m_cachedRenderers);
+    m_backend->visibleRendererList =
+        m_backend->graphBindings->ImportRendererList("VisibleRenderers", &m_cachedRenderers);
     m_backend->shadowRendererList =
         m_backend->graphBindings->ImportRendererList("ShadowRenderers", &m_cachedShadowRenderers);
 
@@ -2177,7 +2188,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     if (m_backend->neutralPrimarySunShadow)
         s.sunShadowElision = ResolveNeutralSunShadowElision(m_pythonGraphDesc, s.sunMasks);
     m_backend->ImportTemporalHistoryResources(s.customRTHandles,
-        s.sunShadowElision ? s.sunShadowElision->historyKey : std::string_view{});
+                                              s.sunShadowElision ? s.sunShadowElision->historyKey : std::string_view{});
 
     if (!m_pythonGraphDesc.passes.empty()) {
         if (!s.ImportFrameAndComputeBuffers())
@@ -2188,9 +2199,9 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         m_mainClearPassName.clear();
         s.trackInputs = std::any_of(m_pythonGraphDesc.buffers.begin(), m_pythonGraphDesc.buffers.end(),
                                     [](const auto &buffer) { return buffer.input != nullptr; });
-        s.trackPersistentTextures = std::any_of(
-            m_pythonGraphDesc.textures.begin(), m_pythonGraphDesc.textures.end(),
-            [](const auto &texture) { return texture.role == GraphTextureRole::Persistent; });
+        s.trackPersistentTextures =
+            std::any_of(m_pythonGraphDesc.textures.begin(), m_pythonGraphDesc.textures.end(),
+                        [](const auto &texture) { return texture.role == GraphTextureRole::Persistent; });
         s.trackMaterialTextures = !m_materialTextureReads.empty();
 
         const auto &sortedPasses = m_pythonGraphDesc.passes;
@@ -2199,8 +2210,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         if (!allParticleEntries.empty() && s.msaaSamplesRhi == rhi::SampleCount::One && s.width > 0 && s.height > 0) {
             for (size_t idx = 0; idx < sortedPasses.size(); ++idx) {
                 const auto &p = sortedPasses[idx];
-                if (s.sunShadowElision && (idx == s.sunShadowElision->momentsPass ||
-                                           idx == s.sunShadowElision->temporalPass))
+                if (s.sunShadowElision &&
+                    (idx == s.sunShadowElision->momentsPass || idx == s.sunShadowElision->temporalPass))
                     continue;
                 if (m_backend->pythonCallbacks.find(p.name) == m_backend->pythonCallbacks.end())
                     continue;
@@ -2230,8 +2241,9 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                            m_backend->vkCore->GetRetirementQueue(), s.width, s.height);
         if (!deferParticlesForHiZ)
             s.InjectParticleComputePasses(allParticleEntries);
-        if (m_renderView.kind != rhi::RenderViewKind::Scene && !m_viewportGeneration && m_sceneTarget->IsMsaaEnabled() &&
-            m_backend->importedColorTarget.IsValid() && m_backend->importedResolveTarget.IsValid()) {
+        if (m_renderView.kind != rhi::RenderViewKind::Scene && !m_viewportGeneration &&
+            m_sceneTarget->IsMsaaEnabled() && m_backend->importedColorTarget.IsValid() &&
+            m_backend->importedResolveTarget.IsValid()) {
             for (size_t i = 0; i < sortedPasses.size(); ++i) {
                 const auto &pass = sortedPasses[i];
                 if (m_backend->pythonCallbacks.count(pass.name) && WritesCameraColor(m_pythonGraphDesc, pass))
@@ -2241,30 +2253,30 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
 
         for (size_t passIndex = 0; passIndex < sortedPasses.size(); ++passIndex) {
             const auto &passDesc = sortedPasses[passIndex];
-            if (s.sunShadowElision && (passIndex == s.sunShadowElision->momentsPass ||
-                                       passIndex == s.sunShadowElision->temporalPass))
+            if (s.sunShadowElision &&
+                (passIndex == s.sunShadowElision->momentsPass || passIndex == s.sunShadowElision->temporalPass))
                 continue;
             if (s.loweredSkyboxPassIndex == passIndex || s.loweredTransparentPassIndex == passIndex)
                 continue;
             // An empty load-only pass leaves both attachment versions current.
             if ((!s.cameraClearOverride || s.cameraClearOverride->name != passDesc.name) &&
-                std::binary_search(m_emptyDeferredFallbackPasses.begin(), m_emptyDeferredFallbackPasses.end(), passIndex) &&
+                std::binary_search(m_emptyDeferredFallbackPasses.begin(), m_emptyDeferredFallbackPasses.end(),
+                                   passIndex) &&
                 s.ResolveTextureHandle(passDesc.writeColors.front().second).version != 0 &&
                 s.ResolveTextureHandle(passDesc.writeDepth).version != 0)
                 continue;
             const GraphCommandDesc *command = passDesc.PrimaryCommand();
-            if (s.CanOmitSkybox(passIndex, passDesc, command) || s.CanOmitEmptyCameraContent(passIndex, passDesc, command))
+            if (s.CanOmitSkybox(passIndex, passDesc, command) ||
+                s.CanOmitEmptyCameraContent(passIndex, passDesc, command))
                 continue;
             if (m_viewportGeneration && m_screenUIOutput && !m_viewportColorPublished && command &&
                 command->type == GraphCommandType::DrawScreenUI && command->screenUIList != 0) {
-                m_backend->importedColorTarget =
-                    m_backend->CopyViewportRegion("__ViewportComposeBeforeOverlay",
-                                                  s.CurrentVersion(m_backend->importedColorTarget),
-                                                  m_backend->viewportOutputRaster, rhi::TextureAspect::Color, false);
-                m_backend->importedDepthTarget =
-                    m_backend->CopyViewportRegion("__ViewportDepthBeforeOverlay",
-                                                  s.CurrentVersion(m_backend->importedDepthTarget),
-                                                  m_backend->viewportOutputDepth, rhi::TextureAspect::Depth, false);
+                m_backend->importedColorTarget = m_backend->CopyViewportRegion(
+                    "__ViewportComposeBeforeOverlay", s.CurrentVersion(m_backend->importedColorTarget),
+                    m_backend->viewportOutputRaster, rhi::TextureAspect::Color, false);
+                m_backend->importedDepthTarget = m_backend->CopyViewportRegion(
+                    "__ViewportDepthBeforeOverlay", s.CurrentVersion(m_backend->importedDepthTarget),
+                    m_backend->viewportOutputDepth, rhi::TextureAspect::Depth, false);
                 s.sharedDepth = m_backend->importedDepthTarget;
                 for (const auto &texture : m_pythonGraphDesc.textures) {
                     if (texture.IsViewDepth())

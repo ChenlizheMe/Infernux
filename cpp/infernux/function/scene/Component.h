@@ -184,7 +184,10 @@ class Component : public NativeLifetimeOwner
         (void)joint;
     }
 
-    [[nodiscard]] virtual bool WantsJointBreakCallbacks() const { return false; }
+    [[nodiscard]] virtual bool WantsJointBreakCallbacks() const
+    {
+        return false;
+    }
 
     // ========================================================================
     // Internal lifecycle wrappers

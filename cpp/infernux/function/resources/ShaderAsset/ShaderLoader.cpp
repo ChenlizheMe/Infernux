@@ -78,7 +78,7 @@ void ShaderLoader::PrepareMaterial(InxMaterial &material)
 
 std::shared_ptr<const ShaderMaterialPreparation>
 ShaderLoader::LinkAuthorMaterial(const ShaderAsset &fragment, const ShaderAsset *vertex, const ShaderStagePair &stages,
-                                  const ShaderAuthorProgramRecord *linked)
+                                 const ShaderAuthorProgramRecord *linked)
 {
     if (fragment.programDomain != ShaderProgramDomain::Mesh && !stages.vertexKey.empty())
         throw std::invalid_argument("Mesh shader vertex requires a Mesh-domain fragment: " + fragment.filePath);
@@ -109,9 +109,8 @@ ShaderLoader::CompileMaterialProgram(const std::shared_ptr<ShaderAsset> &fragmen
                                      AssetDatabase *database)
 {
     const auto reject = [&](std::string error, std::vector<ShaderDiagnostic> diagnostics = {}) {
-        return std::make_shared<const ShaderMaterialPreparation>(
-            ShaderMaterialPreparation{vertex ? vertex->program : nullptr, nullptr, std::move(error),
-                                      std::move(diagnostics)});
+        return std::make_shared<const ShaderMaterialPreparation>(ShaderMaterialPreparation{
+            vertex ? vertex->program : nullptr, nullptr, std::move(error), std::move(diagnostics)});
     };
     try {
         if (fragment->programDomain != ShaderProgramDomain::Mesh || !fragment->materialProgram ||

@@ -537,9 +537,9 @@ struct RhiParticleSystemManager::Impl
             return {};
         }
 
-        const bool needsRibbon = std::any_of(emitter->sourceProgram.outputs.begin(),
-                                             emitter->sourceProgram.outputs.end(),
-                                             [](const auto &out) { return out.type == GpuParticleOutputType::Ribbon; });
+        const bool needsRibbon =
+            std::any_of(emitter->sourceProgram.outputs.begin(), emitter->sourceProgram.outputs.end(),
+                        [](const auto &out) { return out.type == GpuParticleOutputType::Ribbon; });
         if (needsRibbon) {
             GpuParticleRibbonDesc ribbonDesc;
             ribbonDesc.capacity = emitter->runtime->Capacity();
@@ -575,10 +575,9 @@ struct RhiParticleSystemManager::Impl
             desc.ribbonUvMode = output.ribbonUvMode;
             desc.ribbonUvScale = output.ribbonUvScale;
             desc.programCache = graphicsProgramCache.get();
-            desc.textureResolver =
-                textureResolver ? textureResolver
-                : scene         ? MakeSceneMaterialTextureResolver(*scene, output.material)
-                                : GpuBillboardTextureResolver{};
+            desc.textureResolver = textureResolver ? textureResolver
+                                   : scene         ? MakeSceneMaterialTextureResolver(*scene, output.material)
+                                                   : GpuBillboardTextureResolver{};
             if (output.type == GpuParticleOutputType::Mesh) {
                 const auto mesh = ResolveMesh(output.mesh, error);
                 if (!mesh)
@@ -664,8 +663,8 @@ struct RhiParticleSystemManager::Impl
             const auto snapshot = skinnedMeshResolver(mesh.skinnedRendererHandle());
             if (!snapshot || !snapshot->currentPalette)
                 continue;
-            sources.push_back({mesh.interfaceIndex, snapshot->revision, snapshot->sourceToWorld,
-                               snapshot->currentPalette});
+            sources.push_back(
+                {mesh.interfaceIndex, snapshot->revision, snapshot->sourceToWorld, snapshot->currentPalette});
         }
         return sources.empty() || emitter.runtime->UpdateSkinnedMeshSources(sources);
     }
@@ -692,8 +691,8 @@ bool RhiParticleSystemManager::Initialize(rhi::Device &device, ParticleGpuDrawRe
     m_impl->scene = scene;
     m_impl->textureResolver = std::move(textureResolver);
     m_impl->vectorFieldResolver = std::move(vectorFieldResolver);
-    m_impl->skinnedMeshResolver =
-        skinnedMeshResolver ? std::move(skinnedMeshResolver) : GpuParticleSkinnedMeshResolver{ResolveSceneSkinnedMeshSource};
+    m_impl->skinnedMeshResolver = skinnedMeshResolver ? std::move(skinnedMeshResolver)
+                                                      : GpuParticleSkinnedMeshResolver{ResolveSceneSkinnedMeshSource};
     m_impl->isWebBackend = device.GetCapabilities().BackendName() == "webgpu";
 
     const uint32_t availableStorageBuffers = device.GetCapabilities().limits.maxStorageBuffersPerStage;
@@ -717,27 +716,26 @@ bool RhiParticleSystemManager::Initialize(rhi::Device &device, ParticleGpuDrawRe
         auto cullStorage = std::make_shared<GpuParticleCullProgramStorage>();
         auto sortStorage = std::make_shared<GpuParticleSortProgramStorage>();
 
-        const bool assigned =
-            spawnStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::SpawnAdvance),
-                                  LoadBuiltinCompute(BuiltinParticleProgram::SpawnPrepare)}) &&
-            boundsStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::BoundsPrepare),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::BoundsReset),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::BoundsReduce)}) &&
-            migrationStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::MigrationReset),
-                                      LoadBuiltinCompute(BuiltinParticleProgram::Migration)}) &&
-            ribbonStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::RibbonReset),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::RibbonInitialize),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::RibbonHistogram),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::RibbonScan),
-                                   LoadBuiltinCompute(BuiltinParticleProgram::RibbonScatter)}) &&
-            cullStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::CullReset),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::Cull),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::CullFinalize)}) &&
-            sortStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::SortSmall),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::SortGenerate),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::SortHistogram),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::SortScan),
-                                 LoadBuiltinCompute(BuiltinParticleProgram::SortScatter)});
+        const bool assigned = spawnStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::SpawnAdvance),
+                                                    LoadBuiltinCompute(BuiltinParticleProgram::SpawnPrepare)}) &&
+                              boundsStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::BoundsPrepare),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::BoundsReset),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::BoundsReduce)}) &&
+                              migrationStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::MigrationReset),
+                                                        LoadBuiltinCompute(BuiltinParticleProgram::Migration)}) &&
+                              ribbonStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::RibbonReset),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::RibbonInitialize),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::RibbonHistogram),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::RibbonScan),
+                                                     LoadBuiltinCompute(BuiltinParticleProgram::RibbonScatter)}) &&
+                              cullStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::CullReset),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::Cull),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::CullFinalize)}) &&
+                              sortStorage->Assign({LoadBuiltinCompute(BuiltinParticleProgram::SortSmall),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::SortGenerate),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::SortHistogram),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::SortScan),
+                                                   LoadBuiltinCompute(BuiltinParticleProgram::SortScatter)});
         if (!assigned) {
             m_impl->lastError = "Built-in particle compute shader archive is incomplete";
             Shutdown();
@@ -875,9 +873,9 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
 
             if (!m_impl->emissionSupported) {
                 if (graph.emitters.empty()) {
-                    const bool anyRemaining = std::any_of(
-                        candidateCapEmitterGraphs.begin(), candidateCapEmitterGraphs.end(),
-                        [&](const auto &kv) { return kv.second == graph.graphInstanceId; });
+                    const bool anyRemaining =
+                        std::any_of(candidateCapEmitterGraphs.begin(), candidateCapEmitterGraphs.end(),
+                                    [&](const auto &kv) { return kv.second == graph.graphInstanceId; });
                     if (!anyRemaining)
                         candidateCapGraphs.erase(graph.graphInstanceId);
                 } else {
@@ -908,9 +906,8 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
                 continue;
             }
 
-            std::sort(mergedPrograms.begin(), mergedPrograms.end(), [](const auto &lhs, const auto &rhs) {
-                return lhs.graphEmitterIndex < rhs.graphEmitterIndex;
-            });
+            std::sort(mergedPrograms.begin(), mergedPrograms.end(),
+                      [](const auto &lhs, const auto &rhs) { return lhs.graphEmitterIndex < rhs.graphEmitterIndex; });
             for (uint32_t slot = 0; slot < mergedPrograms.size(); ++slot) {
                 if (mergedPrograms[slot].graphEmitterIndex != slot) {
                     SetError(error, "GPU particle graph emitter indices must be dense and start at zero");
@@ -928,9 +925,9 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
         }
 
         if (!candidateGraphs.empty()) {
-            const ParticleBuiltinComputePrograms builtins{*m_impl->spawnProgram, *m_impl->boundsProgram,
-                                                           *m_impl->migrationProgram, m_impl->cullProgram.get(),
-                                                           m_impl->sortProgram.get(), m_impl->ribbonProgram.get()};
+            const ParticleBuiltinComputePrograms builtins{*m_impl->spawnProgram,     *m_impl->boundsProgram,
+                                                          *m_impl->migrationProgram, m_impl->cullProgram.get(),
+                                                          m_impl->sortProgram.get(), m_impl->ribbonProgram.get()};
             const bool graphSpawn = m_impl->UsesGraphSpawnLayout();
             const bool canFuse = m_impl->SupportsFusedUpdate();
             bool ready = true;
@@ -952,9 +949,9 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
             }
 
             for (const auto &emitterProgram : mergedPrograms) {
-                const bool explicitlyUpdated = std::any_of(
-                    graph.emitters.begin(), graph.emitters.end(),
-                    [id = emitterProgram.id](const auto &p) { return p.id == id; });
+                const bool explicitlyUpdated =
+                    std::any_of(graph.emitters.begin(), graph.emitters.end(),
+                                [id = emitterProgram.id](const auto &p) { return p.id == id; });
                 auto candidateProg = emitterProgram;
                 if (!explicitlyUpdated)
                     candidateProg.preserveState = true;
@@ -1141,11 +1138,10 @@ bool RhiParticleSystemManager::RecordSimulation(const rhi::CommandEncoder &encod
         }
     }
 
-    const bool hasUploads =
-        std::any_of(m_impl->spawnDomains.begin(), m_impl->spawnDomains.end(),
-                    [](const auto &kv) { return kv.second->HasPendingUploads(); }) ||
-        std::any_of(m_impl->emitters.begin(), m_impl->emitters.end(),
-                    [](const auto &kv) { return kv.second->runtime->HasPendingUploads(); });
+    const bool hasUploads = std::any_of(m_impl->spawnDomains.begin(), m_impl->spawnDomains.end(),
+                                        [](const auto &kv) { return kv.second->HasPendingUploads(); }) ||
+                            std::any_of(m_impl->emitters.begin(), m_impl->emitters.end(),
+                                        [](const auto &kv) { return kv.second->runtime->HasPendingUploads(); });
     if (hasUploads) {
         bool uploadOk = true;
         encoder.Transfer([&](const rhi::TransferCommandEncoder &transfer) {
@@ -1170,7 +1166,8 @@ bool RhiParticleSystemManager::RecordSimulation(const rhi::CommandEncoder &encod
 
     const auto recordComputeStage = [&](const auto &fn) {
         bool ok = true;
-        encoder.ComputePass("ParticleSimulation", [&](const rhi::ComputeCommandEncoder &commands) { ok = fn(commands); });
+        encoder.ComputePass("ParticleSimulation",
+                            [&](const rhi::ComputeCommandEncoder &commands) { ok = fn(commands); });
         return ok;
     };
 
@@ -1254,8 +1251,7 @@ bool RhiParticleSystemManager::RecordSimulation(const rhi::CommandEncoder &encod
             });
             resetSpawnState = false;
 
-            const bool useFused =
-                request.simulate && request.render && emitter.runtime->SupportsFusedUpdateRendering();
+            const bool useFused = request.simulate && request.render && emitter.runtime->SupportsFusedUpdateRendering();
             if (request.simulate) {
                 if (emitter.runtime->HasContinuations()) {
                     (void)recordComputeStage([&](const rhi::ComputeCommandEncoder &commands) {
@@ -1448,8 +1444,8 @@ int32_t RhiParticleSystemManager::ActiveOutputRenderQueue(uint64_t emitterId, ui
     return -1;
 }
 
-std::optional<ParticleOutputSemantics>
-RhiParticleSystemManager::ActiveOutputSemantics(uint64_t emitterId, uint64_t outputId) const noexcept
+std::optional<ParticleOutputSemantics> RhiParticleSystemManager::ActiveOutputSemantics(uint64_t emitterId,
+                                                                                       uint64_t outputId) const noexcept
 {
     const auto found = m_impl->emitters.find(emitterId);
     if (found == m_impl->emitters.end())

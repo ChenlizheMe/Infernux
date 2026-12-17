@@ -517,9 +517,8 @@ void SkinnedMeshRenderer::ClearAnimationBlend()
 
 void SkinnedMeshRenderer::SubmitPoseStack(const std::vector<PoseStackLayer> &layers)
 {
-    const bool anyExternalSource =
-        std::any_of(layers.begin(), layers.end(),
-                    [](const PoseStackLayer &layer) { return !layer.sourceModelGuid.empty(); });
+    const bool anyExternalSource = std::any_of(
+        layers.begin(), layers.end(), [](const PoseStackLayer &layer) { return !layer.sourceModelGuid.empty(); });
     if (!anyExternalSource) {
         m_poseStackAnimationSources.clear();
     } else {
@@ -788,14 +787,12 @@ void SkinnedMeshRenderer::RefreshRuntimeSkinnedMesh(bool evaluateAnimation)
     if (m_usePoseStack) {
         if (m_poseStack.size() == 1) {
             const auto &layer0 = m_poseStack.front();
-            const float effWeight =
-                glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
+            const float effWeight = glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
             if (!layer0.additive && layer0.boneMask.empty() && layer0.blendGroup.empty() &&
                 effWeight >= 1.0f - kEpsilon) {
-                const InxSkinnedMesh *src0 =
-                    !m_poseStackAnimationSources.empty() && m_poseStackAnimationSources.front()
-                        ? m_poseStackAnimationSources.front().get()
-                        : target.get();
+                const InxSkinnedMesh *src0 = !m_poseStackAnimationSources.empty() && m_poseStackAnimationSources.front()
+                                                 ? m_poseStackAnimationSources.front().get()
+                                                 : target.get();
                 SkinnedSampleRequest request;
                 request.takeName = layer0.takeName;
                 request.timeSeconds = layer0.timeSeconds;
@@ -805,24 +802,19 @@ void SkinnedMeshRenderer::RefreshRuntimeSkinnedMesh(bool evaluateAnimation)
         } else if (m_poseStack.size() == 2) {
             const auto &layer0 = m_poseStack[0];
             const auto &layer1 = m_poseStack[1];
-            const float effWeight0 =
-                glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
-            const float effWeight1 =
-                glm::clamp(layer1.weight, 0.0f, 1.0f) * glm::clamp(layer1.groupWeight, 0.0f, 1.0f);
+            const float effWeight0 = glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
+            const float effWeight1 = glm::clamp(layer1.weight, 0.0f, 1.0f) * glm::clamp(layer1.groupWeight, 0.0f, 1.0f);
             const float totalWeight = effWeight0 + effWeight1;
-            if (!layer0.additive && layer0.boneMask.empty() && layer0.blendGroup.empty() &&
-                !layer1.additive && layer1.boneMask.empty() && layer1.blendGroup.empty() &&
-                totalWeight >= 1.0f - kEpsilon &&
+            if (!layer0.additive && layer0.boneMask.empty() && layer0.blendGroup.empty() && !layer1.additive &&
+                layer1.boneMask.empty() && layer1.blendGroup.empty() && totalWeight >= 1.0f - kEpsilon &&
                 (effWeight0 <= kEpsilon || effWeight1 <= kEpsilon ||
                  (!layer0.takeName.empty() && !layer1.takeName.empty()))) {
-                const InxSkinnedMesh *src0 =
-                    m_poseStackAnimationSources.size() > 0 && m_poseStackAnimationSources[0]
-                        ? m_poseStackAnimationSources[0].get()
-                        : target.get();
-                const InxSkinnedMesh *src1 =
-                    m_poseStackAnimationSources.size() > 1 && m_poseStackAnimationSources[1]
-                        ? m_poseStackAnimationSources[1].get()
-                        : target.get();
+                const InxSkinnedMesh *src0 = m_poseStackAnimationSources.size() > 0 && m_poseStackAnimationSources[0]
+                                                 ? m_poseStackAnimationSources[0].get()
+                                                 : target.get();
+                const InxSkinnedMesh *src1 = m_poseStackAnimationSources.size() > 1 && m_poseStackAnimationSources[1]
+                                                 ? m_poseStackAnimationSources[1].get()
+                                                 : target.get();
                 SkinnedSampleRequest request;
                 if (effWeight0 <= kEpsilon) {
                     request.takeName = layer1.takeName;

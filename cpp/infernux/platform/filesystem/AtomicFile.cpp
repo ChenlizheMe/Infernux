@@ -89,9 +89,8 @@ bool ReplaceFileAtomically(const std::filesystem::path &source, const std::files
 {
 #ifdef _WIN32
     const auto nativeSource = NativeFilePath(source);
-    HANDLE handle =
-        ::CreateFileW(nativeSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE handle = ::CreateFileW(nativeSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle != INVALID_HANDLE_VALUE) {
         const auto close = [](void *value) { ::CloseHandle(value); };
         std::unique_ptr<void, decltype(close)> owned(handle, close);
@@ -160,7 +159,8 @@ std::optional<FilePublication> detail::PublishFileIfAbsentAt(int directory, cons
 #ifdef __ANDROID__
     // Android permits renameat2 in app sandboxes from API 26, while the
     // Bionic function was added in API 30. App data can forbid hard links.
-    const auto result = ::syscall(SYS_renameat2, directory, source.c_str(), directory, target.c_str(), RENAME_NOREPLACE);
+    const auto result =
+        ::syscall(SYS_renameat2, directory, source.c_str(), directory, target.c_str(), RENAME_NOREPLACE);
 #else
     const auto result = ::linkat(directory, source.c_str(), directory, target.c_str(), 0);
 #endif
@@ -624,12 +624,13 @@ AtomicTextFileSnapshot ReadTextFileSnapshot(const std::string &path)
     input.Read(snapshot.content.data(), snapshot.content.size());
     if (!(input.InspectRevision() == revision))
         DocumentChanged();
-    const auto modified = input.IsVirtual() ? 0 : static_cast<int64_t>(
-        std::filesystem::last_write_time(NativeFilePath(target)).time_since_epoch().count());
+    const auto modified =
+        input.IsVirtual()
+            ? 0
+            : static_cast<int64_t>(std::filesystem::last_write_time(NativeFilePath(target)).time_since_epoch().count());
     // Even if an atomic replacement happened after opening the stream, the
     // hash/size describe the consumed bytes, never a second read of the path.
-    snapshot.state = {true, static_cast<uint64_t>(snapshot.content.size()),
-                      modified,
+    snapshot.state = {true, static_cast<uint64_t>(snapshot.content.size()), modified,
                       detail::FileFingerprint::Of(snapshot.content), revision};
     return snapshot;
 }

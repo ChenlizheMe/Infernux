@@ -110,9 +110,9 @@ class Backend : public BackendContext
     /// the neutral host can validate the contract. Async frame-slot submission
     /// moves behind this same interface without changing callers.
     using GraphicsRecorder = std::function<void(const CommandEncoder &)>;
-    [[nodiscard]] virtual SubmissionTicket
-    SubmitGraphics(const GraphicsRecorder &record, std::shared_ptr<void> retained = {},
-                   std::shared_ptr<WorkCompletionReceipt> receipt = {}) = 0;
+    [[nodiscard]] virtual SubmissionTicket SubmitGraphics(const GraphicsRecorder &record,
+                                                          std::shared_ptr<void> retained = {},
+                                                          std::shared_ptr<WorkCompletionReceipt> receipt = {}) = 0;
 
     /// Wait for a previously submitted graphics ticket. Returns false on
     /// timeout or if the backend cannot observe that ticket.

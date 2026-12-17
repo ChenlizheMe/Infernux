@@ -366,7 +366,11 @@ struct InxPhyGpuStateHandoff
     struct Source
     {
         std::shared_ptr<rhi::ComputeBuffer> states, pendingWrenches;
-        enum : uint32_t { ShapeEdited = 1u, MotionTypeChanged = 2u };
+        enum : uint32_t
+        {
+            ShapeEdited = 1u,
+            MotionTypeChanged = 2u
+        };
         // Each world starts with {destination world, accepted host step}. Body zero
         // holds its device clock header. Other rows hold {source uint4 address, flags}.
         // NoModelIndex keeps the authored seed or an already uploaded host clock.
@@ -417,21 +421,19 @@ class InxPhyGpuStep
     [[nodiscard]] static std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
     PrepareCoreScenePrograms(rhi::ComputeHost &host, ShaderCodeTarget target, uint32_t substeps,
                              bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
-    [[nodiscard]] static std::shared_ptr<rhi::PreparedComputeBatch>
-    PrepareStartupPrograms(rhi::ComputeHost &host, ShaderCodeTarget target);
+    [[nodiscard]] static std::shared_ptr<rhi::PreparedComputeBatch> PrepareStartupPrograms(rhi::ComputeHost &host,
+                                                                                           ShaderCodeTarget target);
 
     // Exact resident solver state for one world. Transient contact/constraint rows
     // are rebuilt on the next step; warmstart acceleration and sleep history persist.
     /// Capacity handoff retains initialization's logical clock/header seeds,
     /// including a quiescent world's host-advanced accepted ordinal.
-    [[nodiscard]] std::vector<rhi::ComputeBufferRead> SnapshotRanges(uint32_t world,
-                                                                    bool capacityHandoff = false,
-                                                                    const InxPhyGpuStep *sourceLayout = nullptr) const;
+    [[nodiscard]] std::vector<rhi::ComputeBufferRead> SnapshotRanges(uint32_t world, bool capacityHandoff = false,
+                                                                     const InxPhyGpuStep *sourceLayout = nullptr) const;
     [[nodiscard]] std::vector<std::vector<uint8_t>> CaptureWorldState(uint32_t world) const;
     void ValidateWorldState(uint32_t world, const std::vector<std::vector<uint8_t>> &state) const;
-    [[nodiscard]] rhi::SubmissionTicket RestoreWorldState(uint32_t world,
-                                                         const std::vector<std::vector<uint8_t>> &state,
-                                                         uint64_t snapshotId = 0) const;
+    [[nodiscard]] rhi::SubmissionTicket
+    RestoreWorldState(uint32_t world, const std::vector<std::vector<uint8_t>> &state, uint64_t snapshotId = 0) const;
     struct SnapshotBatchEntry
     {
         uint32_t world = 0;
@@ -442,9 +444,10 @@ class InxPhyGpuStep
     };
     [[nodiscard]] std::shared_ptr<rhi::ComputeKernel> GetMaskedRestoreKernel() const;
     [[nodiscard]] rhi::SubmissionTicket RestoreWorldsBatch(const std::vector<SnapshotBatchEntry> &entries) const;
-    [[nodiscard]] rhi::SubmissionTicket RestoreWorldsDeviceMask(
-        const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer, uint64_t maskByteOffset, uint32_t maskMode,
-        const std::vector<SnapshotBatchEntry> &entries, std::vector<rhi::ComputeBufferUpdate> uploads) const;
+    [[nodiscard]] rhi::SubmissionTicket RestoreWorldsDeviceMask(const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer,
+                                                                uint64_t maskByteOffset, uint32_t maskMode,
+                                                                const std::vector<SnapshotBatchEntry> &entries,
+                                                                std::vector<rhi::ComputeBufferUpdate> uploads) const;
 
     void PrepareSceneFixedPipelines() const;
 
@@ -496,9 +499,18 @@ class InxPhyGpuStep
     }
     void AppendContactReportFilter(std::vector<rhi::ComputeBufferUpdate> &updates, uint32_t world,
                                    const std::vector<uint32_t> &words) const;
-    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointState() const noexcept { return m_sceneJoints.state; }
-    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointReactions() const noexcept { return m_sceneJoints.reaction; }
-    [[nodiscard]] uint32_t ReactionJointCount() const noexcept { return m_sceneJoints.count; }
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointState() const noexcept
+    {
+        return m_sceneJoints.state;
+    }
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointReactions() const noexcept
+    {
+        return m_sceneJoints.reaction;
+    }
+    [[nodiscard]] uint32_t ReactionJointCount() const noexcept
+    {
+        return m_sceneJoints.count;
+    }
     [[nodiscard]] uint32_t Substeps() const noexcept
     {
         return m_substeps.count;
@@ -590,10 +602,9 @@ class InxPhyGpuStep
   private:
     [[nodiscard]] static PreparedInxPhyGpuStep
     Build(rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model, uint32_t worlds, float timestep,
-          const ModelVector &gravity, const InxPhyGpuCollisionModel *collision,
-          InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver *solver,
-          InxPhyGpuRayBatchLayout rayLayout, uint32_t bodyCommandCapacity, bool contactReports,
-          uint32_t substeps, const InxPhyGpuStateHandoff &handoff, InxPhyGpuSleepSettings sleep,
+          const ModelVector &gravity, const InxPhyGpuCollisionModel *collision, InxPhyGpuCollisionCapacity capacity,
+          const InxPhyGpuContactSolver *solver, InxPhyGpuRayBatchLayout rayLayout, uint32_t bodyCommandCapacity,
+          bool contactReports, uint32_t substeps, const InxPhyGpuStateHandoff &handoff, InxPhyGpuSleepSettings sleep,
           const std::vector<InxPhyGpuStepInitialWorld> &initialWorlds,
           std::vector<std::shared_ptr<rhi::ComputeKernel>> *programs);
 
@@ -660,8 +671,7 @@ class InxPhyGpuStep
     };
 
     using SubstepStages = std::array<std::vector<rhi::ComputeDispatchDesc>, 4>;
-    [[nodiscard]] std::shared_ptr<InxPhyGpuConstraintTape>
-    RecordConstraints(std::vector<SubstepStages> &stages) const;
+    [[nodiscard]] std::shared_ptr<InxPhyGpuConstraintTape> RecordConstraints(std::vector<SubstepStages> &stages) const;
     enum class FixedPart
     {
         Initial,

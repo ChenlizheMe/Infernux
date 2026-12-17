@@ -673,13 +673,11 @@ template <typename IntT> static IntT CDS_ExtractSignedInt(py::handle value, cons
         throw py::error_already_set();
     if (overflow != 0 || raw < static_cast<long long>(std::numeric_limits<IntT>::min()) ||
         raw > static_cast<long long>(std::numeric_limits<IntT>::max())) {
-        PyErr_SetString(
-            PyExc_OverflowError,
-            (std::string("CDS ") + typeName + " overflow: value exceeds [" +
-             std::to_string(std::numeric_limits<IntT>::min()) + ", " +
-             std::to_string(std::numeric_limits<IntT>::max()) +
-             "]; annotate field with inx.int64 for 64-bit integers")
-                .c_str());
+        PyErr_SetString(PyExc_OverflowError, (std::string("CDS ") + typeName + " overflow: value exceeds [" +
+                                              std::to_string(std::numeric_limits<IntT>::min()) + ", " +
+                                              std::to_string(std::numeric_limits<IntT>::max()) +
+                                              "]; annotate field with inx.int64 for 64-bit integers")
+                                                 .c_str());
         throw py::error_already_set();
     }
     return static_cast<IntT>(raw);
@@ -870,28 +868,36 @@ static void CDS_SchemaSet(ComponentDataStore::SchemaTransactionId transactionId,
                                       ComponentDataStore::SafeDoubleToFloat32(CDS_ExtractFloatAsDouble(value))));
         return;
     case ComponentDataStore::DataType::Int64:
-        store.SetPreparedInt(transactionId, preparedClassId, fieldId, handle, CDS_ExtractSignedInt<int64_t>(value, "int64"));
+        store.SetPreparedInt(transactionId, preparedClassId, fieldId, handle,
+                             CDS_ExtractSignedInt<int64_t>(value, "int64"));
         return;
     case ComponentDataStore::DataType::Int32:
-        store.SetPreparedInt32(transactionId, preparedClassId, fieldId, handle, CDS_ExtractSignedInt<int32_t>(value, "int32"));
+        store.SetPreparedInt32(transactionId, preparedClassId, fieldId, handle,
+                               CDS_ExtractSignedInt<int32_t>(value, "int32"));
         return;
     case ComponentDataStore::DataType::UInt32:
-        store.SetPreparedUInt32(transactionId, preparedClassId, fieldId, handle, CDS_ExtractUnsignedInt<uint32_t>(value, "uint32"));
+        store.SetPreparedUInt32(transactionId, preparedClassId, fieldId, handle,
+                                CDS_ExtractUnsignedInt<uint32_t>(value, "uint32"));
         return;
     case ComponentDataStore::DataType::UInt64:
-        store.SetPreparedUInt64(transactionId, preparedClassId, fieldId, handle, CDS_ExtractUnsignedInt<uint64_t>(value, "uint64"));
+        store.SetPreparedUInt64(transactionId, preparedClassId, fieldId, handle,
+                                CDS_ExtractUnsignedInt<uint64_t>(value, "uint64"));
         return;
     case ComponentDataStore::DataType::Int16:
-        store.SetPreparedInt16(transactionId, preparedClassId, fieldId, handle, CDS_ExtractSignedInt<int16_t>(value, "int16"));
+        store.SetPreparedInt16(transactionId, preparedClassId, fieldId, handle,
+                               CDS_ExtractSignedInt<int16_t>(value, "int16"));
         return;
     case ComponentDataStore::DataType::UInt16:
-        store.SetPreparedUInt16(transactionId, preparedClassId, fieldId, handle, CDS_ExtractUnsignedInt<uint16_t>(value, "uint16"));
+        store.SetPreparedUInt16(transactionId, preparedClassId, fieldId, handle,
+                                CDS_ExtractUnsignedInt<uint16_t>(value, "uint16"));
         return;
     case ComponentDataStore::DataType::Int8:
-        store.SetPreparedInt8(transactionId, preparedClassId, fieldId, handle, CDS_ExtractSignedInt<int8_t>(value, "int8"));
+        store.SetPreparedInt8(transactionId, preparedClassId, fieldId, handle,
+                              CDS_ExtractSignedInt<int8_t>(value, "int8"));
         return;
     case ComponentDataStore::DataType::UInt8:
-        store.SetPreparedUInt8(transactionId, preparedClassId, fieldId, handle, CDS_ExtractUnsignedInt<uint8_t>(value, "uint8"));
+        store.SetPreparedUInt8(transactionId, preparedClassId, fieldId, handle,
+                               CDS_ExtractUnsignedInt<uint8_t>(value, "uint8"));
         return;
     case ComponentDataStore::DataType::Bool:
         store.SetPreparedBool(transactionId, preparedClassId, fieldId, handle, value.cast<bool>());
@@ -1001,9 +1007,11 @@ static py::object CDS_Get(uint32_t classId, uint32_t fieldId, py::handle slot, i
     case ComponentDataStore::DataType::Float32:
         return py::cast(static_cast<double>(store.GetFloat32(classId, fieldId, handle)));
     case ComponentDataStore::DataType::Float16:
-        return py::cast(static_cast<double>(ComponentDataStore::Float16BitsToFloat32(store.GetFloat16(classId, fieldId, handle))));
+        return py::cast(
+            static_cast<double>(ComponentDataStore::Float16BitsToFloat32(store.GetFloat16(classId, fieldId, handle))));
     case ComponentDataStore::DataType::BFloat16:
-        return py::cast(static_cast<double>(ComponentDataStore::BFloat16BitsToFloat32(store.GetBFloat16(classId, fieldId, handle))));
+        return py::cast(static_cast<double>(
+            ComponentDataStore::BFloat16BitsToFloat32(store.GetBFloat16(classId, fieldId, handle))));
     case ComponentDataStore::DataType::Int64:
         return py::cast(store.GetInt(classId, fieldId, handle));
     case ComponentDataStore::DataType::Int32:
@@ -1580,8 +1588,8 @@ void RegisterBatchBindings(py::module_ &m)
     m.def(
         "_cds_consume_dirty_tiles",
         [](uint32_t classId, uint32_t fieldId, std::optional<uint32_t> arenaId) {
-            auto tiles = ComponentDataStore::Instance().ConsumeDirtyTiles(classId, fieldId,
-                                                                          arenaId.value_or(UINT32_MAX));
+            auto tiles =
+                ComponentDataStore::Instance().ConsumeDirtyTiles(classId, fieldId, arenaId.value_or(UINT32_MAX));
             auto out = py::array_t<uint64_t>(static_cast<py::ssize_t>(tiles.size()));
             if (!tiles.empty())
                 std::memcpy(out.mutable_data(), tiles.data(), tiles.size() * sizeof(uint64_t));
@@ -1640,14 +1648,13 @@ void RegisterBatchBindings(py::module_ &m)
                 ComponentDataStore::Instance().SetGpuMirrorSyncCallback({});
                 return;
             }
-            std::shared_ptr<py::function> holder(
-                new py::function(py::reinterpret_borrow<py::function>(callback)),
-                [](py::function *fn) {
-                    if (Py_IsInitialized()) {
-                        py::gil_scoped_acquire acquire;
-                        delete fn;
-                    }
-                });
+            std::shared_ptr<py::function> holder(new py::function(py::reinterpret_borrow<py::function>(callback)),
+                                                 [](py::function *fn) {
+                                                     if (Py_IsInitialized()) {
+                                                         py::gil_scoped_acquire acquire;
+                                                         delete fn;
+                                                     }
+                                                 });
             ComponentDataStore::Instance().SetGpuMirrorSyncCallback(
                 [holder](uint32_t classId, uint32_t fieldId, uint32_t arenaId) {
                     if (!Py_IsInitialized())
@@ -1670,8 +1677,8 @@ void RegisterBatchBindings(py::module_ &m)
         [](uint32_t classId, uint32_t fieldId, const py::array_t<uint32_t, py::array::c_style> &slots) {
             const auto handles = CDS_ParseHandles(slots);
             const uint32_t fixedLen = ComponentDataStore::Instance().GetFieldFixedLength(classId, fieldId);
-            auto out = py::array_t<float>(
-                {static_cast<py::ssize_t>(handles.size()), static_cast<py::ssize_t>(fixedLen)});
+            auto out =
+                py::array_t<float>({static_cast<py::ssize_t>(handles.size()), static_cast<py::ssize_t>(fixedLen)});
             float *dst = out.mutable_data();
             py::gil_scoped_release release;
             ComponentDataStore::Instance().GatherFixedListFloat32(classId, fieldId, handles.data(), handles.size(),
@@ -1822,9 +1829,10 @@ void RegisterBatchBindings(py::module_ &m)
         .def(py::init<uint32_t, uint32_t, int, const py::array_t<uint32_t, py::array::c_style> &>(),
              py::arg("class_id"), py::arg("field_id"), py::arg("type_code"), py::arg("slots"))
         .def("__len__", &CDSBatchHandle::size)
-        .def("read", [](const CDSBatchHandle &self) {
-            return CDS_GatherImpl(self.classId, self.fieldId, self.type, self.handles.data(), self.handles.size());
-        })
+        .def("read",
+             [](const CDSBatchHandle &self) {
+                 return CDS_GatherImpl(self.classId, self.fieldId, self.type, self.handles.data(), self.handles.size());
+             })
         .def("write", [](const CDSBatchHandle &self, const py::array &data) {
             CDS_ScatterImpl(self.classId, self.fieldId, self.type, self.handles.data(), self.handles.size(), data);
         });

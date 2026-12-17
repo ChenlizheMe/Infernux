@@ -1479,7 +1479,9 @@ void RegisterGUIBindings(py::module_ &m)
             "Get camera settings as dict")
         .def(
             "set_camera_settings",
-            [](ToolbarPanel &self, const py::dict &value) { self.SetCameraSettings(DecodeToolbarCameraSettings(value)); },
+            [](ToolbarPanel &self, const py::dict &value) {
+                self.SetCameraSettings(DecodeToolbarCameraSettings(value));
+            },
             py::arg("settings"), "Set camera settings from dict")
         .def_property(
             "sync_camera_from_engine", [](const ToolbarPanel &) { return py::none(); },
@@ -1516,7 +1518,8 @@ void RegisterGUIBindings(py::module_ &m)
             "begin_camera_edit", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
                 auto callback = std::make_shared<PythonCallback>(std::move(fn));
-                self.beginCameraEdit = [callback](const std::string &key, const ToolbarPanel::CameraSettings &settings) {
+                self.beginCameraEdit = [callback](const std::string &key,
+                                                  const ToolbarPanel::CameraSettings &settings) {
                     const auto owner = callback;
                     InvokeToolbarCameraCallback(*owner, "begin edit", settings, key);
                 };

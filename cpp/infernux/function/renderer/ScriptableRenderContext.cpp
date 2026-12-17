@@ -88,11 +88,11 @@ bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
             m_submitted = false;
             return true;
         }
-        m_waitingForFullscreenShaders =
-            !m_prepareInitialFullscreen && m_retainedPlan && m_retainedPlan->graph && m_retainedPlan->draws.empty() &&
-            m_retainedPlan->commands.empty() && m_captureServices.prepareFullscreenShaders &&
-            IsLightingGraphTransition(*m_retainedPlan->graph, desc) &&
-            !m_captureServices.prepareFullscreenShaders(desc);
+        m_waitingForFullscreenShaders = !m_prepareInitialFullscreen && m_retainedPlan && m_retainedPlan->graph &&
+                                        m_retainedPlan->draws.empty() && m_retainedPlan->commands.empty() &&
+                                        m_captureServices.prepareFullscreenShaders &&
+                                        IsLightingGraphTransition(*m_retainedPlan->graph, desc) &&
+                                        !m_captureServices.prepareFullscreenShaders(desc);
         if (m_waitingForFullscreenShaders) {
             m_recordedPlan->graph = m_retainedPlan->graph;
             m_recordedPlan->parameters = m_retainedPlan->parameters;
@@ -142,9 +142,8 @@ void ScriptableRenderContext::RecordViewSubmission(const CullingResults *culling
         std::vector<GraphParameterBlockUpdate> merged;
         merged.reserve(m_retainedPlan->parameters.size() + m_recordedPlan->parameters.size());
         for (const auto &prior : m_retainedPlan->parameters) {
-            const bool overridden =
-                std::any_of(m_recordedPlan->parameters.begin(), m_recordedPlan->parameters.end(),
-                            [&prior](const auto &current) { return current.id == prior.id; });
+            const bool overridden = std::any_of(m_recordedPlan->parameters.begin(), m_recordedPlan->parameters.end(),
+                                                [&prior](const auto &current) { return current.id == prior.id; });
             if (!overridden)
                 merged.push_back(prior);
         }
@@ -175,11 +174,10 @@ bool ScriptableRenderContext::IsGraphRevisionCurrent(uint64_t revision) const
         return false;
     if (m_checkedGraphRevision && m_checkedGraphRevision->first == revision)
         return m_checkedGraphRevision->second;
-    const bool current = (!m_execution || m_execution->isCurrent(*this, revision)) && m_retainedPlan &&
-                         m_retainedPlan->graph &&
-                         IsRenderGraphPublicationCurrent(*m_retainedPlan->graph, revision,
-                                                         m_captureServices.prepareMaterial,
-                                                         m_captureServices.acquireProgram);
+    const bool current =
+        (!m_execution || m_execution->isCurrent(*this, revision)) && m_retainedPlan && m_retainedPlan->graph &&
+        IsRenderGraphPublicationCurrent(*m_retainedPlan->graph, revision, m_captureServices.prepareMaterial,
+                                        m_captureServices.acquireProgram);
     m_checkedGraphRevision = std::pair{revision, current};
     return current;
 }
@@ -324,8 +322,8 @@ void ScriptableRenderContext::SetScreenUISnapshot(CompletedUIFrame snapshot)
 
 bool ScriptableRenderContext::TryOmitScreenUI()
 {
-    if (!m_recordedPlan || !m_captureCompletedWorld || !m_cachedCameraView ||
-        !m_cachedCameraView->renderToTexture || !m_recordedPlan->worldUI)
+    if (!m_recordedPlan || !m_captureCompletedWorld || !m_cachedCameraView || !m_cachedCameraView->renderToTexture ||
+        !m_recordedPlan->worldUI)
         return false;
     const auto *graph = m_recordedPlan->graph.get();
     if (!graph && m_retainedPlan)

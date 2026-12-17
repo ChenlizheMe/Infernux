@@ -88,8 +88,8 @@ AuthorFileStat StatAuthorFile(const std::string &path)
             return result;
         if ((attrData.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
             result.exists = true;
-            result.fileSize = (static_cast<uint64_t>(attrData.nFileSizeHigh) << 32) |
-                              static_cast<uint64_t>(attrData.nFileSizeLow);
+            result.fileSize =
+                (static_cast<uint64_t>(attrData.nFileSizeHigh) << 32) | static_cast<uint64_t>(attrData.nFileSizeLow);
             result.writeStamp = (static_cast<uint64_t>(attrData.ftLastWriteTime.dwHighDateTime) << 32) |
                                 static_cast<uint64_t>(attrData.ftLastWriteTime.dwLowDateTime);
             if (result.fileSize <= (512u * 1024u)) {
@@ -134,8 +134,8 @@ std::optional<std::string> TryReadCachedAuthorText(const std::string &path, cons
     const std::lock_guard lock(AuthorTextCacheMutex());
     auto &cache = AuthorTextCache();
     const auto found = cache.find(path);
-    if (found != cache.end() && found->second.fileSize == stat.fileSize && found->second.writeStamp == stat.writeStamp &&
-        found->second.virtualFile == stat.virtualFile)
+    if (found != cache.end() && found->second.fileSize == stat.fileSize &&
+        found->second.writeStamp == stat.writeStamp && found->second.virtualFile == stat.virtualFile)
         return found->second.text;
     return std::nullopt;
 }
@@ -330,8 +330,9 @@ void LinkedShaderProgramLoadTicket::State::CompileMaterial(Work &item)
         throw std::invalid_argument("Material fragment must declare a mesh or particle shader: " +
                                     item.fragment->source.path);
     if (domain == "particle" && !item.stages.vertexKey.empty())
-        throw std::invalid_argument("Particle geometry is provided by its output; remove the material vertex selection: " +
-                                    item.fragment->source.path);
+        throw std::invalid_argument(
+            "Particle geometry is provided by its output; remove the material vertex selection: " +
+            item.fragment->source.path);
     item.renderMeta = ReadShaderAuthorRenderMeta(schema.at("info"));
     if (Canceled())
         return;
@@ -412,8 +413,8 @@ void LinkedShaderProgramLoadTicket::State::Compile()
             pending.reserve(groups.size());
             try {
                 for (const auto &group : groups)
-                    pending.push_back(jobs.Schedule([&, indices = &group] { compileGroup(*indices); },
-                                                    JobDomain::Asset, JobPriority::Normal, JobAffinity::WorkerOnly));
+                    pending.push_back(jobs.Schedule([&, indices = &group] { compileGroup(*indices); }, JobDomain::Asset,
+                                                    JobPriority::Normal, JobAffinity::WorkerOnly));
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -436,10 +437,11 @@ void LinkedShaderProgramLoadTicket::State::Compile()
 
 void LinkedShaderProgramLoadTicket::SourceIdentity::Track(const std::shared_ptr<State> &state) const
 {
-    pending.erase(std::remove_if(pending.begin(), pending.end(), [](const auto &ticket) {
-                      const auto owner = ticket.lock();
-                      return !owner || owner->job.IsComplete();
-                  }),
+    pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                 [](const auto &ticket) {
+                                     const auto owner = ticket.lock();
+                                     return !owner || owner->job.IsComplete();
+                                 }),
                   pending.end());
     pending.push_back(state);
 }
@@ -518,9 +520,8 @@ void Infernux::RetireShaderPreparations(const std::vector<std::string> &sourcePa
 }
 
 std::shared_ptr<LinkedShaderProgramLoadTicket>
-Infernux::BeginPrepareLinkedShaderPrograms(
-    const std::vector<std::string> &materialGuids,
-    const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets)
+Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids,
+                                           const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets)
 {
     auto ticket = std::make_shared<LinkedShaderProgramLoadTicket>();
     ticket->m_state = std::make_shared<LinkedShaderProgramLoadTicket::State>();
@@ -613,7 +614,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(
             continue;
         preparedStages.insert(material->GetShaderStages());
         state->materials.push_back({load->GetGuid(), material->GetVertShaderReference(),
-                                     material->GetFragShaderReference(), load, std::move(prepared)});
+                                    material->GetFragShaderReference(), load, std::move(prepared)});
     }
     for (const auto &guid : materialGuids) {
         if (preparedGuids.count(guid))
@@ -621,10 +622,12 @@ Infernux::BeginPrepareLinkedShaderPrograms(
         const auto material = registry.GetAsset<InxMaterial>(guid);
         if (!material)
             continue;
-        state->materials.push_back({guid, material->GetVertShaderReference(), material->GetFragShaderReference(), {}, {}});
+        state->materials.push_back(
+            {guid, material->GetVertShaderReference(), material->GetFragShaderReference(), {}, {}});
     }
     for (const auto &binding : state->materials) {
-        const auto material = binding.prepared ? binding.prepared->material : registry.GetAsset<InxMaterial>(binding.guid);
+        const auto material =
+            binding.prepared ? binding.prepared->material : registry.GetAsset<InxMaterial>(binding.guid);
         const auto stages = material->GetShaderStages();
         if (!stages.IsValid() || !scheduled.insert(stages).second)
             continue;
@@ -651,8 +654,8 @@ Infernux::BeginPrepareLinkedShaderPrograms(
                 work.vertex = freeze(vertexPath, "vertex");
             }
             const auto hashWord = [](uint64_t word, uint64_t seed) {
-                return binary_codec::Fnv1a64(
-                    std::string_view(reinterpret_cast<const char *>(&word), sizeof(uint64_t)), seed);
+                return binary_codec::Fnv1a64(std::string_view(reinterpret_cast<const char *>(&word), sizeof(uint64_t)),
+                                             seed);
             };
             // Preserve the same file receipt before and after deferred bytes
             // become available. Resolving a source must not supersede another
@@ -703,8 +706,8 @@ Infernux::BeginPrepareLinkedShaderPrograms(
     if (state->work.empty())
         return ticket;
     if (JobSystem::IsAvailable() && !JobSystem::Get().IsInline()) {
-        state->job = JobSystem::Get().Schedule([state] { state->Compile(); }, JobDomain::Asset,
-                                              JobPriority::Normal, JobAffinity::WorkerOnly);
+        state->job = JobSystem::Get().Schedule([state] { state->Compile(); }, JobDomain::Asset, JobPriority::Normal,
+                                               JobAffinity::WorkerOnly);
         if (!state->job.IsComplete())
             for (const auto &source : state->sources)
                 source.second->Track(state);
@@ -763,7 +766,8 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
             current = current && database && database->GetPathFromGuid(guid) == path;
         for (const auto &[stages, identity] : state.sources) {
             const auto prepared = m_linkedShaderPreparations.find(stages);
-            current = current && database && prepared != m_linkedShaderPreparations.end() && prepared->second == identity;
+            current =
+                current && database && prepared != m_linkedShaderPreparations.end() && prepared->second == identity;
             for (const auto &[path, metadata] : identity->inputs)
                 current = current && database->GetMetaByPath(path) == metadata;
         }

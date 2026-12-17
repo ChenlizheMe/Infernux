@@ -120,8 +120,7 @@ struct MaterialPassPipelineDescriptor
     {
         return lhs.target == rhs.target && lhs.colorFormats == rhs.colorFormats && lhs.depthFormat == rhs.depthFormat &&
                lhs.samples == rhs.samples && lhs.depthReadOnly == rhs.depthReadOnly &&
-               lhs.depthPrepassCompleted == rhs.depthPrepassCompleted &&
-               lhs.invertCulling == rhs.invertCulling;
+               lhs.depthPrepassCompleted == rhs.depthPrepassCompleted && lhs.invertCulling == rhs.invertCulling;
     }
 
     friend bool operator!=(const MaterialPassPipelineDescriptor &lhs,

@@ -57,7 +57,8 @@ ScriptableRenderContext::ScriptableRenderContext(rhi::RendererBackendHost *vkCor
         m_prepareInitialFullscreen = !graph->HasExecutedCurrentGraph();
     }
     const auto worldId = view.worldId;
-    m_captureServices.retainedPlan = [graph, completedWorld, worldId](uint64_t cameraId) -> std::shared_ptr<const RenderViewPlan> {
+    m_captureServices.retainedPlan = [graph, completedWorld,
+                                      worldId](uint64_t cameraId) -> std::shared_ptr<const RenderViewPlan> {
         if (completedWorld) {
             if (const auto latest = SceneRenderBridge::Instance().AcquireLatestDisplayPublication(worldId)) {
                 const auto found = latest->plans.find(cameraId);
@@ -160,10 +161,12 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     const bool shadowListReusable = culling.shadowCasters.Empty() || culling.shadowCasters.IsBorrowed();
     const bool visibleListReusable = culling.visibleRenderers.IsBorrowed();
     const bool graphAvailable = m_graph != nullptr;
-    const bool borrowedFullWorldList = visibleListReusable && m_renderWorldOwner &&
-                                       &culling.visibleRenderers.DrawCalls() == &m_renderWorldOwner->DrawCalls().drawCalls;
-    const bool borrowFinalList = graphAvailable && borrowedFullWorldList && culling.renderWorldOwner == m_renderWorldOwner &&
-                                 !hasEditorAppenders && !signatureSkyboxMaterial;
+    const bool borrowedFullWorldList =
+        visibleListReusable && m_renderWorldOwner &&
+        &culling.visibleRenderers.DrawCalls() == &m_renderWorldOwner->DrawCalls().drawCalls;
+    const bool borrowFinalList = graphAvailable && borrowedFullWorldList &&
+                                 culling.renderWorldOwner == m_renderWorldOwner && !hasEditorAppenders &&
+                                 !signatureSkyboxMaterial;
     const uint64_t objectBufferRevision = m_vkCore->GetObjectBufferRevision();
     const bool signatureReusable =
         graphAvailable && m_graph->CanReuseCachedSubmission(submissionSignature, objectBufferRevision);
@@ -212,8 +215,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
             DrawCall &dst = m_orderedDrawCalls[i];
             const DrawCall &src = srcDraws[i];
             if (dst.identity == src.identity && dst.objectId == src.objectId && !src.forceBufferUpdate) {
-                if (src.devicePose.value && dst.devicePose.value &&
-                    dst.devicePose.element == src.devicePose.element &&
+                if (src.devicePose.value && dst.devicePose.value && dst.devicePose.element == src.devicePose.element &&
                     dst.devicePose.continuity == src.devicePose.continuity && !dst.isStatic && !src.isStatic &&
                     dst.frustumVisible == src.frustumVisible && dst.castsShadows == src.castsShadows &&
                     dst.receivesShadows == src.receivesShadows && !dst.forceBufferUpdate &&
@@ -415,10 +417,10 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         t0 = Clock::now();
 #endif
         // The cached submission retains the World that owns the borrowed list.
-        m_graph->SetCachedRendererList(borrowFinalList ? std::move(culling.visibleRenderers)
-                                                       : RendererList::Own(std::move(m_orderedDrawCalls),
-                                                                           RendererListPurpose::CameraVisible,
-                                                                           submittedDomains));
+        m_graph->SetCachedRendererList(borrowFinalList
+                                           ? std::move(culling.visibleRenderers)
+                                           : RendererList::Own(std::move(m_orderedDrawCalls),
+                                                               RendererListPurpose::CameraVisible, submittedDomains));
         const uint64_t shadowIdentity =
             (shadowSource && m_renderWorldOwner && !m_renderWorldOwner->HasForcedBufferUpdate() &&
              shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)

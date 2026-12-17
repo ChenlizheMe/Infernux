@@ -497,8 +497,7 @@ class CommandEncoder
 
     struct DispatchTable
     {
-        void (*beginRasterPass)(void *, const RasterPassDescription &, const char *, void *,
-                                RasterCallback) = nullptr;
+        void (*beginRasterPass)(void *, const RasterPassDescription &, const char *, void *, RasterCallback) = nullptr;
         void (*beginComputePass)(void *, const char *, void *, ComputeCallback) = nullptr;
         void (*recordTransfer)(void *, void *, TransferCallback) = nullptr;
         void (*transitionTextures)(void *, const TextureBarrier *, uint32_t) = nullptr;
@@ -587,9 +586,8 @@ class CommandEncoder
     template <typename Fn> void ComputePass(const char *label, Fn &&callback) const
     {
         using CallablePtr = decltype(&callback);
-        const auto invoke = +[](void *opaque, const ComputeCommandEncoder &commands) {
-            (*static_cast<CallablePtr>(opaque))(commands);
-        };
+        const auto invoke =
+            +[](void *opaque, const ComputeCommandEncoder &commands) { (*static_cast<CallablePtr>(opaque))(commands); };
         m_dispatch->beginComputePass(m_context, label, const_cast<void *>(static_cast<const void *>(&callback)),
                                      invoke);
     }

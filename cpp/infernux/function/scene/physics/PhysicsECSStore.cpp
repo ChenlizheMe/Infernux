@@ -71,8 +71,7 @@ bool CanAuthor(const PhysicsActorData &actor) noexcept
 Collider *FindPrimaryCollider(const PhysicsActorData &actor)
 {
     for (auto *collider : actor.colliders)
-        if (collider->IsEnabled() && !collider->IsBeingDestroyed() &&
-            collider->GetGameObject()->IsActiveInHierarchy())
+        if (collider->IsEnabled() && !collider->IsBeingDestroyed() && collider->GetGameObject()->IsActiveInHierarchy())
             return collider;
     return nullptr;
 }
@@ -848,8 +847,8 @@ void PhysicsECSStore::CollectPendingNewBodyOwners(const RuntimeWorld &world,
             continue;
         const auto &actor = GetActor(handle);
         if (actor.runtimeWorld == &world && actor.bodyId == UINT32_MAX && CanAuthor(actor) &&
-            actor.owner->IsActiveInHierarchy() && ((actor.rigidbody && actor.rigidbody->IsEnabled()) ||
-                                                   FindPrimaryCollider(actor)))
+            actor.owner->IsActiveInHierarchy() &&
+            ((actor.rigidbody && actor.rigidbody->IsEnabled()) || FindPrimaryCollider(actor)))
             owners.insert(actor.owner);
     }
 }

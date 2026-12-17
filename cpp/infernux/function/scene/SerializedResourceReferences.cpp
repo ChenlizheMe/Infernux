@@ -4,8 +4,8 @@
 #include <function/resources/InxMaterial/MaterialDocumentValidation.h>
 #include <function/scene/ComponentRecord.h>
 #include <function/scene/SceneEnvironment.h>
-#include <platform/filesystem/FileFingerprint.h>
 #include <optional>
+#include <platform/filesystem/FileFingerprint.h>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -397,17 +397,17 @@ std::vector<DirectSceneResourceReference> CollectDirectSceneResourceReferences(c
 }
 
 std::string SerializeSceneResourceReferenceIndex(const std::vector<DirectSceneResourceReference> &references,
-                                                uint64_t sourceFingerprint)
+                                                 uint64_t sourceFingerprint)
 {
     auto entries = nlohmann::json::array();
     for (const auto &reference : references)
         entries.push_back({reference.guid, static_cast<int>(reference.expectedType), reference.location});
-    return nlohmann::json{{"version", 1}, {"source_fingerprint", sourceFingerprint},
-                          {"references", std::move(entries)}}.dump();
+    return nlohmann::json{{"version", 1}, {"source_fingerprint", sourceFingerprint}, {"references", std::move(entries)}}
+        .dump();
 }
 
-std::optional<std::vector<DirectSceneResourceReference>>
-ReadSceneResourceReferenceIndex(const std::string &serialized, uint64_t sourceFingerprint)
+std::optional<std::vector<DirectSceneResourceReference>> ReadSceneResourceReferenceIndex(const std::string &serialized,
+                                                                                         uint64_t sourceFingerprint)
 {
     if (serialized.empty())
         return std::nullopt;
@@ -426,8 +426,8 @@ ReadSceneResourceReferenceIndex(const std::string &serialized, uint64_t sourceFi
         const auto type = entry[1].get<int>();
         if (type < static_cast<int>(ResourceType::Shader) || type > static_cast<int>(ResourceType::RenderTexture))
             throw std::invalid_argument("Scene resource reference index has an invalid resource type");
-        references.push_back({entry[0].get<std::string>(), static_cast<ResourceType>(type),
-                              entry[2].get<std::string>()});
+        references.push_back(
+            {entry[0].get<std::string>(), static_cast<ResourceType>(type), entry[2].get<std::string>()});
     }
     return references;
 }
@@ -436,8 +436,8 @@ CookedSceneDocumentArtifact PrepareCookedSceneDocumentArtifact(std::string_view 
 {
     const auto document = nlohmann::json::parse(source);
     auto bytes = document.dump();
-    auto references = SerializeSceneResourceReferenceIndex(
-        CollectDirectSceneResourceReferences(document), detail::FileFingerprint::Of(bytes));
+    auto references = SerializeSceneResourceReferenceIndex(CollectDirectSceneResourceReferences(document),
+                                                           detail::FileFingerprint::Of(bytes));
     return {std::move(bytes), std::move(references)};
 }
 } // namespace infernux

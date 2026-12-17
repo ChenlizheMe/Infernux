@@ -1163,7 +1163,6 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
                 verifyLiveMultiComponents = true;
             }
             ImGui::Dummy(ImVec2(0.0f, EditorThemeRegistry::Float("INSPECTOR_SECTION_GAP") * dpi));
-
         }
 #if INFERNUX_FRAME_PROFILE
         auto componentBodiesEnd = clock::now();
@@ -1178,7 +1177,6 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
         ImGui::Dummy(ImVec2(0, EditorTheme::INSPECTOR_SECTION_GAP * dpi));
         RenderAddComponentPopup(ctx);
     }
-
 }
 
 // ============================================================================

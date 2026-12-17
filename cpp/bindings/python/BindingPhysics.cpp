@@ -11,6 +11,7 @@
 #include "BindingRegistration.h"
 #include "function/renderer/rhi/RhiComputeBuffer.h"
 #include "function/renderer/rhi/RhiComputeKernel.h"
+#include "function/renderer/rhi/RhiCpuComputeWork.h"
 #include "function/scene/ArticulationBody.h"
 #include "function/scene/BoxCollider.h"
 #include "function/scene/CapsuleCollider.h"
@@ -20,8 +21,8 @@
 #include "function/scene/DistanceJoint.h"
 #include "function/scene/FixedJoint.h"
 #include "function/scene/GameObject.h"
-#include "function/scene/HingeJoint.h"
 #include "function/scene/HeightfieldCollider.h"
+#include "function/scene/HingeJoint.h"
 #include "function/scene/MeshCollider.h"
 #include "function/scene/PhysicsBody.h"
 #include "function/scene/Ragdoll.h"
@@ -33,7 +34,6 @@
 #include "function/scene/SphereCollider.h"
 #include "function/scene/SwingTwistJoint.h"
 #include "function/scene/TagLayerManager.h"
-#include "function/renderer/rhi/RhiCpuComputeWork.h"
 #include "function/scene/physics/HingeJointBatch.h"
 #include "function/scene/physics/PhysicsContactTypes.h"
 #include "function/scene/physics/PhysicsDeviceBufferRange.h"
@@ -96,9 +96,9 @@ physics::inxphygpu::detail::StepBuilder InxPhyGpuAdjointBuilder(rhi::ComputeHost
     return {host, target, 1};
 }
 
-auto CreateInxPhyGpuAdjointKernels(rhi::ComputeHost &host, std::string_view module,
-                                  std::string_view forward, std::initializer_list<uint32_t> forwardBindings,
-                                  std::string_view backward, std::initializer_list<uint32_t> backwardBindings)
+auto CreateInxPhyGpuAdjointKernels(rhi::ComputeHost &host, std::string_view module, std::string_view forward,
+                                   std::initializer_list<uint32_t> forwardBindings, std::string_view backward,
+                                   std::initializer_list<uint32_t> backwardBindings)
 {
     auto builder = InxPhyGpuAdjointBuilder(host);
     return std::make_pair(builder.Kernel(module, forward, forwardBindings),
@@ -745,8 +745,7 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
         sources.emplace_back(handle);
     }
     const auto bodies = ResolveRigidbodyStateSources(sources);
-    const auto batch =
-        physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true);
+    const auto batch = physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true);
 
     try {
         cache.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
@@ -914,7 +913,7 @@ py::dict RaycastFromDevice(const ComputeView &origins, const ComputeView &direct
 }
 
 std::vector<PhysicsDeviceQueryOutput> RigidbodyStateExports(py::dict output, uint64_t count, rhi::ComputeHost *&host,
-                                                         const py::object &fields = py::none())
+                                                            const py::object &fields = py::none())
 {
     uint32_t mask = 0;
     const auto selection = SelectRigidbodyStateFields(fields, mask);
@@ -1904,8 +1903,7 @@ void RegisterPhysicsBindings(py::module_ &m)
     NativeClass<ArticulationBody, Rigidbody>(m, "ArticulationBody")
         .def(py::init<>())
         .def_property(
-            "joint_type",
-            [](const ArticulationBody &ab) { return static_cast<int>(ab.GetJointType()); },
+            "joint_type", [](const ArticulationBody &ab) { return static_cast<int>(ab.GetJointType()); },
             [](ArticulationBody &ab, int v) { ab.SetJointType(static_cast<ArticulationJointType>(v)); })
         .def_property("immovable", &ArticulationBody::IsImmovable, &ArticulationBody::SetImmovable)
         .def_property("anchor_position", &ArticulationBody::GetAnchorPosition, &ArticulationBody::SetAnchorPosition)
@@ -1925,7 +1923,8 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def_property("connected_body", &Joint::GetConnectedBody, &Joint::SetConnectedBody,
                       py::return_value_policy::reference)
         .def_property("enable_collision", &Joint::GetEnableCollision, &Joint::SetEnableCollision)
-        .def_property("break_force", &Joint::GetBreakForce, &Joint::SetBreakForce, "Break force in N; zero disables it.")
+        .def_property("break_force", &Joint::GetBreakForce, &Joint::SetBreakForce,
+                      "Break force in N; zero disables it.")
         .def_property("break_torque", &Joint::GetBreakTorque, &Joint::SetBreakTorque,
                       "Break torque in N m; zero disables it.")
         .def_property("report_reaction", &Joint::GetReportReaction, &Joint::SetReportReaction,
@@ -1935,9 +1934,8 @@ void RegisterPhysicsBindings(py::module_ &m)
                                "Peak signed world-space force on the owner at the joint anchor, in N.")
         .def_property_readonly("reaction_torque", &Joint::GetReactionTorque,
                                "Peak signed world-space couple on the owner, in N m.")
-        .def("_read_inspector_motion", [](const Joint &joint) {
-            return PhysicsWorld::Instance().ReadJointInspectorMotion(joint);
-        });
+        .def("_read_inspector_motion",
+             [](const Joint &joint) { return PhysicsWorld::Instance().ReadJointInspectorMotion(joint); });
 
     py::enum_<JointMotorMode>(m, "JointMotorMode")
         .value("Off", JointMotorMode::Off)
@@ -2133,7 +2131,8 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def_property_readonly("done", &PhysicsParticipantOutput::IsDone)
         .def_property_readonly("ready", &PhysicsParticipantOutput::IsReady)
         .def_property_readonly("error", &PhysicsParticipantOutput::Error)
-        .def_property_readonly("device", [](const PhysicsParticipantOutput &value) { return value.cpu ? "cpu" : "gpu"; })
+        .def_property_readonly("device",
+                               [](const PhysicsParticipantOutput &value) { return value.cpu ? "cpu" : "gpu"; })
         .def_property_readonly(
             "shape", [](const PhysicsParticipantOutput &value) { return py::make_tuple(value.layout.elementCount); })
         .def_property_readonly("dtype",
@@ -2154,21 +2153,23 @@ void RegisterPhysicsBindings(py::module_ &m)
                                [](const PhysicsParticipantOutput &value) { return value.layout.GetByteSize(); })
         .def_property_readonly("storage_buffer", [](const PhysicsParticipantOutput &value) { return value.storage; })
         .def_property_readonly("value", [](const PhysicsParticipantOutput &value) { return value.value; })
-        .def_property_readonly("cpu_array", [](const PhysicsParticipantOutput &value) -> py::object {
-            if (!value.cpuValue)
-                return py::none();
-            auto owner = std::make_unique<std::shared_ptr<const rhi::TensorBuffer>>(value.cpuValue);
-            const auto *data = (*owner)->GetCpuDataPtr();
-            const auto dtype = py::dtype(rhi::TensorDTypeName((*owner)->GetDType()));
-            py::capsule base(owner.get(), [](void *ptr) {
-                delete static_cast<std::shared_ptr<const rhi::TensorBuffer> *>(ptr);
-            });
-            owner.release();
-            py::array array(dtype, {static_cast<py::ssize_t>(value.layout.elementCount)},
-                            {static_cast<py::ssize_t>(value.layout.GetScalarBytes())}, data, base);
-            array.attr("setflags")(false);
-            return array;
-        })
+        .def_property_readonly(
+            "cpu_array",
+            [](const PhysicsParticipantOutput &value) -> py::object {
+                if (!value.cpuValue)
+                    return py::none();
+                auto owner = std::make_unique<std::shared_ptr<const rhi::TensorBuffer>>(value.cpuValue);
+                const auto *data = (*owner)->GetCpuDataPtr();
+                const auto dtype = py::dtype(rhi::TensorDTypeName((*owner)->GetDType()));
+                py::capsule base(owner.get(), [](void *ptr) {
+                    delete static_cast<std::shared_ptr<const rhi::TensorBuffer> *>(ptr);
+                });
+                owner.release();
+                py::array array(dtype, {static_cast<py::ssize_t>(value.layout.elementCount)},
+                                {static_cast<py::ssize_t>(value.layout.GetScalarBytes())}, data, base);
+                array.attr("setflags")(false);
+                return array;
+            })
         .def_property_readonly("token",
                                [](const PhysicsParticipantOutput &value) {
                                    return py::make_tuple(value.worldId, value.participantGeneration, value.token);
@@ -2224,22 +2225,20 @@ void RegisterPhysicsBindings(py::module_ &m)
 
     py::class_<RecordedConstraintWorld>(m, "_RecordedConstraintWorld")
         .def_property_readonly("dofs", [](const RecordedConstraintWorld &record) { return record.tape->dofs; })
-        .def_property_readonly("row_capacity", [](const RecordedConstraintWorld &record) {
-            return record.tape->rowCapacity;
-        })
-        .def_property_readonly("substep_count", [](const RecordedConstraintWorld &record) {
-            return record.tape->substeps.size();
-        })
+        .def_property_readonly("row_capacity",
+                               [](const RecordedConstraintWorld &record) { return record.tape->rowCapacity; })
+        .def_property_readonly("substep_count",
+                               [](const RecordedConstraintWorld &record) { return record.tape->substeps.size(); })
         .def_readonly("fixed_step", &RecordedConstraintWorld::fixedStep)
-        .def("prepare_adjoint", [](const RecordedConstraintWorld &record, rhi::ComputeHost &host, uint32_t substep,
-                                   const std::shared_ptr<rhi::ComputeBuffer> &seed, uint32_t iterations,
-                                   float tolerance) {
-            PhysicsWorld::Instance().RequireOwnerThread();
-            auto result = physics::inxphygpu::PrepareConstraintAdjoint(
-                host, *record.tape, record.world, substep, seed, iterations, tolerance);
-            return std::make_tuple(std::move(result.batch), std::move(result.forceGradient),
-                                   std::move(result.referenceGradient), std::move(result.diagnostics));
-        });
+        .def("prepare_adjoint",
+             [](const RecordedConstraintWorld &record, rhi::ComputeHost &host, uint32_t substep,
+                const std::shared_ptr<rhi::ComputeBuffer> &seed, uint32_t iterations, float tolerance) {
+                 PhysicsWorld::Instance().RequireOwnerThread();
+                 auto result = physics::inxphygpu::PrepareConstraintAdjoint(host, *record.tape, record.world, substep,
+                                                                            seed, iterations, tolerance);
+                 return std::make_tuple(std::move(result.batch), std::move(result.forceGradient),
+                                        std::move(result.referenceGradient), std::move(result.diagnostics));
+             });
 
     py::class_<PhysicsWorld, std::unique_ptr<PhysicsWorld, py::nodelete>>(m, "Physics")
         .def_static("_prepare_startup_gpu_programs", [](const std::string &archive) {

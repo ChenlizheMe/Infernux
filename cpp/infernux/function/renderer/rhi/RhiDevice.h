@@ -211,7 +211,9 @@ class Device
         return {};
     }
     /// Checkpoint device-specific pipeline data before leaving startup.
-    virtual void FlushPipelineCache() noexcept {}
+    virtual void FlushPipelineCache() noexcept
+    {
+    }
 
     virtual bool WriteBuffer(BufferHandle handle, uint64_t offset, const void *data, uint64_t byteSize) = 0;
     /// Borrow a host-visible range; this neither copies nor waits for GPU work.

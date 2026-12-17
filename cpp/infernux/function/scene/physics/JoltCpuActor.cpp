@@ -203,8 +203,8 @@ JoltCpuScene::BodyAllocation JoltCpuScene::PrepareBodyCreation(uint32_t bodyId, 
     return allocation;
 }
 
-std::shared_ptr<JoltCpuBodyReservation> JoltCpuScene::ReserveBodyCreation(
-    const std::shared_ptr<JoltCpuScene> &scene, const PreparedCpuActor &actor)
+std::shared_ptr<JoltCpuBodyReservation> JoltCpuScene::ReserveBodyCreation(const std::shared_ptr<JoltCpuScene> &scene,
+                                                                          const PreparedCpuActor &actor)
 {
     auto allocation = scene->PrepareBodyAllocation(UINT32_MAX, CreationSettings(actor));
     return std::shared_ptr<JoltCpuBodyReservation>(new JoltCpuBodyReservation(scene, std::move(allocation)));

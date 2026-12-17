@@ -425,10 +425,10 @@ void PhysicsWorld::StageArticulationEdit(ArticulationBody &body, bool topology)
     const auto type = body.GetJointType();
     if (!body.FindParentArticulationBody() || type == ArticulationJointType::Fixed)
         return;
-    const float target = type == ArticulationJointType::Revolute ? glm::radians(body.GetTargetPosition())
-                                                                 : body.GetTargetPosition();
-    domain.gpuArticulationDriveEdits.insert_or_assign(id, InxPhyGpuArticulationDrive{
-        body.GetStiffness(), body.GetDamping(), target});
+    const float target =
+        type == ArticulationJointType::Revolute ? glm::radians(body.GetTargetPosition()) : body.GetTargetPosition();
+    domain.gpuArticulationDriveEdits.insert_or_assign(
+        id, InxPhyGpuArticulationDrive{body.GetStiffness(), body.GetDamping(), target});
     domain.RequestInxPhyGpuAuthorPresentation();
 }
 
@@ -1049,16 +1049,15 @@ std::optional<glm::vec2> PhysicsWorld::ReadJointInspectorMotion(const Joint &joi
     // its motion. Enroll it for a later publication and keep Inspector read-only.
     EnrollHotTrackedJoint(*domain, id);
     const auto &publication = domain->nativeFixedPublication;
-    if (!publication || publication->WorldState(domain->owner.id).identity.simulationEpoch !=
-                            domain->owner.simulation.simulationEpoch)
+    if (!publication ||
+        publication->WorldState(domain->owner.id).identity.simulationEpoch != domain->owner.simulation.simulationEpoch)
         return std::nullopt;
     const auto observed = publication->ObservedJointMotion(domain->owner.id);
     if (!observed)
         return std::nullopt;
     const auto [begin, end] = *observed;
-    const auto found = std::lower_bound(begin, end, id, [](const auto &entry, uint64_t key) {
-        return entry.jointId < key;
-    });
+    const auto found =
+        std::lower_bound(begin, end, id, [](const auto &entry, uint64_t key) { return entry.jointId < key; });
     if (found == end || found->jointId != id)
         return std::nullopt;
     const glm::vec2 values(found->motion.coordinate[0], found->motion.coordinate[1]);

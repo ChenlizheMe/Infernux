@@ -462,8 +462,7 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
         } else if (outputType == "ribbon") {
             decoded.type = particle::GpuParticleOutputType::Ribbon;
         } else {
-            throw std::invalid_argument(
-                "GPU particle output_type must be 'sprite', 'mesh', or 'ribbon'");
+            throw std::invalid_argument("GPU particle output_type must be 'sprite', 'mesh', or 'ribbon'");
         }
         decoded.semantics.receiveSceneLighting = py::cast<bool>(output["receive_scene_lighting"]);
         decoded.semantics.receiveShadows = py::cast<bool>(output["receive_shadows"]);
@@ -522,8 +521,8 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
     return program;
 }
 
-std::vector<particle::GpuParticleEmitterProgram>
-DecodeGpuParticleEmitterPrograms(const py::sequence &encodedPrograms, ShaderCodeTarget shaderTarget)
+std::vector<particle::GpuParticleEmitterProgram> DecodeGpuParticleEmitterPrograms(const py::sequence &encodedPrograms,
+                                                                                  ShaderCodeTarget shaderTarget)
 {
     std::vector<particle::GpuParticleEmitterProgram> programs;
     programs.reserve(encodedPrograms.size());
@@ -535,8 +534,8 @@ DecodeGpuParticleEmitterPrograms(const py::sequence &encodedPrograms, ShaderCode
     return programs;
 }
 
-std::vector<particle::GpuParticleGraphProgram>
-DecodeGpuParticleGraphBatch(const py::sequence &encodedGraphs, ShaderCodeTarget shaderTarget)
+std::vector<particle::GpuParticleGraphProgram> DecodeGpuParticleGraphBatch(const py::sequence &encodedGraphs,
+                                                                           ShaderCodeTarget shaderTarget)
 {
     std::vector<particle::GpuParticleGraphProgram> graphPrograms;
     graphPrograms.reserve(encodedGraphs.size());
@@ -558,8 +557,7 @@ DecodeGpuParticleGraphBatch(const py::sequence &encodedGraphs, ShaderCodeTarget 
     return graphPrograms;
 }
 
-std::vector<particle::GpuParticleParameterUpdate>
-DecodeGpuParticleParameterUpdates(const py::sequence &encodedUpdates)
+std::vector<particle::GpuParticleParameterUpdate> DecodeGpuParticleParameterUpdates(const py::sequence &encodedUpdates)
 {
     std::vector<particle::GpuParticleParameterUpdate> updates;
     updates.reserve(encodedUpdates.size());
@@ -574,8 +572,8 @@ DecodeGpuParticleParameterUpdates(const py::sequence &encodedUpdates)
     return updates;
 }
 
-std::vector<particle::GpuParticleBatchFrameItem>
-DecodeGpuParticleBatchFrameItems(const py::sequence &encodedItems, uint64_t frameIndex)
+std::vector<particle::GpuParticleBatchFrameItem> DecodeGpuParticleBatchFrameItems(const py::sequence &encodedItems,
+                                                                                  uint64_t frameIndex)
 {
     std::vector<particle::GpuParticleBatchFrameItem> items;
     items.reserve(encodedItems.size());
@@ -583,11 +581,10 @@ DecodeGpuParticleBatchFrameItems(const py::sequence &encodedItems, uint64_t fram
         if (!py::isinstance<py::dict>(value))
             throw std::invalid_argument("GPU particle frame batch must contain dictionaries");
         const py::dict item = py::reinterpret_borrow<py::dict>(value);
-        for (const char *field :
-             {"emitter_id", "preroll_steps", "spawn_count", "spawn_base_id", "spawn_generation", "system_seed",
-              "simulation_step", "simulation_time_ticks", "delta_time", "transforms", "simulate", "render",
-              "offscreen_policy", "force_simulation", "bounds_mode", "manual_bounds_lower", "manual_bounds_upper",
-              "owner_layer_mask"}) {
+        for (const char *field : {"emitter_id", "preroll_steps", "spawn_count", "spawn_base_id", "spawn_generation",
+                                  "system_seed", "simulation_step", "simulation_time_ticks", "delta_time", "transforms",
+                                  "simulate", "render", "offscreen_policy", "force_simulation", "bounds_mode",
+                                  "manual_bounds_lower", "manual_bounds_upper", "owner_layer_mask"}) {
             if (!item.contains(field))
                 throw std::invalid_argument(std::string("GPU particle frame item is missing ") + field);
         }

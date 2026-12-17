@@ -488,8 +488,7 @@ void State::Publish(ContactStreamIdentity identity, const Policy &policy, uint32
             m_prevScratch.reserve(pairs.size() + m_currScratch.size());
             size_t pIdx = 0, cIdx = 0;
             while (pIdx < pairs.size() || cIdx < m_currScratch.size()) {
-                if (pIdx < pairs.size() && cIdx < m_currScratch.size() &&
-                    pairs[pIdx].key == m_currScratch[cIdx].key) {
+                if (pIdx < pairs.size() && cIdx < m_currScratch.size() && pairs[pIdx].key == m_currScratch[cIdx].key) {
                     m_prevScratch.push_back(std::move(m_currScratch[cIdx]));
                     ++pIdx;
                     ++cIdx;

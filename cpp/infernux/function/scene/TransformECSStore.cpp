@@ -5,9 +5,9 @@
 #include "WorldStoreBundle.h"
 #include "infernux/core/math/QuaternionEuler.h"
 #include "infernux/core/math/RectLayoutTypes.h"
-#include <core/threading/JobSystem.h>
 #include <algorithm>
 #include <cmath>
+#include <core/threading/JobSystem.h>
 #include <cstring>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -704,8 +704,8 @@ void TransformECSStore::ApplySkeletonLocalPoses(Transform *const *bones, const g
         const glm::vec3 &scl = scales[i];
 
         const bool posFinite = std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z);
-        const bool posChanged =
-            posFinite && ((m_frameCacheActive && HasFrameCacheWorldPositionOverride(h)) || m_localPositions[slot] != pos);
+        const bool posChanged = posFinite && ((m_frameCacheActive && HasFrameCacheWorldPositionOverride(h)) ||
+                                              m_localPositions[slot] != pos);
         const auto normArr = rotation::NormalizeTransform(rot.x, rot.y, rot.z, rot.w);
         const glm::quat normRot(normArr[3], normArr[0], normArr[1], normArr[2]);
         const bool rotChanged =
@@ -1192,7 +1192,8 @@ bool TransformECSStore::EndFrameCache()
     // Body allocation / write order is not hierarchy order. Keep independent
     // roots on the existing linear fast path; sort only nested dirty entries.
     m_fcChildCommits.clear();
-    bool canParallelizeRoots = m_fcDirtyIndices.size() >= 1024 && JobSystem::IsAvailable() && !JobSystem::Get().IsInline();
+    bool canParallelizeRoots =
+        m_fcDirtyIndices.size() >= 1024 && JobSystem::IsAvailable() && !JobSystem::Get().IsInline();
     if (canParallelizeRoots) {
         for (const uint32_t i : m_fcDirtyIndices) {
             if (i >= m_alive.size() || !m_alive[i] || !m_owners[i])

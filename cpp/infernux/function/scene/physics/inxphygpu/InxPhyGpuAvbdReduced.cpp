@@ -17,12 +17,12 @@ void SplitReducedGrid(ComputeWorkDispatch &dispatch)
 } // namespace
 
 AvbdReducedWork PrepareAvbdReducedWork(StepBuilder &builder, const InxPhyGpuModel &model,
-                                      const AvbdReducedInputs &input)
+                                       const AvbdReducedInputs &input)
 {
-    for (const auto slot : {input.settings, input.rows, input.columns, input.counts,
-                            input.candidateCounts, input.contactCounts, input.narrowphaseStatus, input.mass,
-                            input.motion, input.rowState, input.velocity, input.smoothAcceleration,
-                            input.acceleration, input.stepStatus, input.factors, input.inverseDiagonal})
+    for (const auto slot :
+         {input.settings, input.rows, input.columns, input.counts, input.candidateCounts, input.contactCounts,
+          input.narrowphaseStatus, input.mass, input.motion, input.rowState, input.velocity, input.smoothAcceleration,
+          input.acceleration, input.stepStatus, input.factors, input.inverseDiagonal})
         if (slot == NoModelIndex)
             throw std::invalid_argument("AVBD reduced work is missing a required step buffer");
     const auto image = BuildAvbdReducedTopology(model, builder.worlds, input.columnCapacity);
@@ -44,8 +44,9 @@ AvbdReducedWork PrepareAvbdReducedWork(StepBuilder &builder, const InxPhyGpuMode
     const auto factorTopology = BuildAvbdReducedFactorTopology(model);
     result.factorTopology = builder.Shared("avbdReducedFactorTopology", factorTopology);
     constexpr uint64_t penaltyWorkers = 32;
-    result.penalties = builder.Zero("avbdReducedPenalties", uint64_t{builder.worlds} *
-                                                            ((1 + penaltyWorkers) * uint64_t{result.dofs} + input.rowCapacity));
+    result.penalties =
+        builder.Zero("avbdReducedPenalties",
+                     uint64_t{builder.worlds} * ((1 + penaltyWorkers) * uint64_t{result.dofs} + input.rowCapacity));
     result.selection = input.worldSelection;
     if (result.selection == NoModelIndex) {
         constexpr uint32_t enabled = 1;
@@ -57,26 +58,27 @@ AvbdReducedWork PrepareAvbdReducedWork(StepBuilder &builder, const InxPhyGpuMode
 void AppendAvbdReducedBegin(StepBuilder &b, const AvbdReducedWork &w)
 {
     const auto &i = w.input;
-    auto seed = b.Bind("contact_avbd_reduced_primal", "avbd_reduced_seed", w.dofs,
-        std::array{Use{0, i.settings, R}, Use{4, i.motion, W}, Use{6, w.topology, RW},
-                    Use{8, i.velocity, R}, Use{9, i.smoothAcceleration, R}, Use{13, w.acceptedRows, W, true},
-                    Use{14, w.rowDispatch, W},
-                    Use{FixedWorldBinding, w.selection, R}});
+    auto seed =
+        b.Bind("contact_avbd_reduced_primal", "avbd_reduced_seed", w.dofs,
+               std::array{Use{0, i.settings, R}, Use{4, i.motion, W}, Use{6, w.topology, RW}, Use{8, i.velocity, R},
+                          Use{9, i.smoothAcceleration, R}, Use{13, w.acceptedRows, W, true}, Use{14, w.rowDispatch, W},
+                          Use{FixedWorldBinding, w.selection, R}});
     SplitReducedGrid(seed);
     b.dispatches.push_back(std::move(seed));
-    b.dispatches.push_back(b.Bind("contact_avbd_reduced_graph", "avbd_reduced_check_step", 1,
-        std::array{Use{0, i.settings, R}, Use{6, w.topology, RW}, Use{7, i.counts, R},
-                    Use{12, i.stepStatus, RW}, Use{14, w.rowDispatch, RW}, Use{15, i.candidateCounts, R},
-                    Use{16, i.contactCounts, R}, Use{17, i.narrowphaseStatus, R}}));
-    const std::array gather{Use{0, i.settings, R}, Use{1, i.rows, R}, Use{2, i.columns, R},
-                            Use{6, w.topology, RW}, Use{7, i.counts, R}};
+    b.dispatches.push_back(
+        b.Bind("contact_avbd_reduced_graph", "avbd_reduced_check_step", 1,
+               std::array{Use{0, i.settings, R}, Use{6, w.topology, RW}, Use{7, i.counts, R}, Use{12, i.stepStatus, RW},
+                          Use{14, w.rowDispatch, RW}, Use{15, i.candidateCounts, R}, Use{16, i.contactCounts, R},
+                          Use{17, i.narrowphaseStatus, R}}));
+    const std::array gather{Use{0, i.settings, R}, Use{1, i.rows, R}, Use{2, i.columns, R}, Use{6, w.topology, RW},
+                            Use{7, i.counts, R}};
     const ComputeWorkRange rowGrid{w.rowDispatch, 0, ComputeIndirectArguments::ByteSize};
     auto count = b.Bind("contact_avbd_reduced_graph", "avbd_reduced_count_incidence", 1, gather);
     count.indirectArguments = rowGrid;
     b.dispatches.push_back(std::move(count));
     b.dispatches.push_back(b.Bind("contact_avbd_reduced_graph", "avbd_reduced_prefix_incidence", 1,
-        std::array{Use{0, i.settings, R}, Use{6, w.topology, RW}, Use{7, i.counts, R},
-                    Use{12, i.stepStatus, R}, Use{13, w.acceptedRows, W}}));
+                                  std::array{Use{0, i.settings, R}, Use{6, w.topology, RW}, Use{7, i.counts, R},
+                                             Use{12, i.stepStatus, R}, Use{13, w.acceptedRows, W}}));
     auto scatter = b.Bind("contact_avbd_reduced_graph", "avbd_reduced_scatter_incidence", 1, gather);
     scatter.indirectArguments = rowGrid;
     b.dispatches.push_back(std::move(scatter));
@@ -90,18 +92,18 @@ void AppendAvbdReducedPreparePenalties(StepBuilder &b, const AvbdReducedWork &w)
 {
     const auto &i = w.input;
     b.dispatches.push_back(b.Bind("contact_avbd_reduced_mass", "avbd_reduced_prepare_penalties", 1,
-        std::array{Use{0, i.settings, R}, Use{1, w.acceptedRows, R}, Use{2, i.rows, R},
-                    Use{3, i.columns, R}, Use{4, w.factorTopology, R}, Use{5, i.factors, R},
-                    Use{6, i.inverseDiagonal, R}, Use{7, w.penalties, RW}}));
+                                  std::array{Use{0, i.settings, R}, Use{1, w.acceptedRows, R}, Use{2, i.rows, R},
+                                             Use{3, i.columns, R}, Use{4, w.factorTopology, R}, Use{5, i.factors, R},
+                                             Use{6, i.inverseDiagonal, R}, Use{7, w.penalties, RW}}));
 }
 
 void AppendAvbdReducedPrimalSweep(StepBuilder &b, const AvbdReducedWork &w)
 {
     const auto &i = w.input;
     auto solve = b.Bind("contact_avbd_reduced_primal", "avbd_reduced_solve_islands", w.joints,
-        std::array{Use{0, i.settings, R}, Use{1, i.rows, R}, Use{2, i.columns, R}, Use{3, i.mass, R},
-                    Use{4, i.motion, RW}, Use{5, i.rowState, R}, Use{6, w.topology, RW},
-                    Use{10, w.options, R}, Use{13, w.acceptedRows, W}});
+                        std::array{Use{0, i.settings, R}, Use{1, i.rows, R}, Use{2, i.columns, R}, Use{3, i.mass, R},
+                                   Use{4, i.motion, RW}, Use{5, i.rowState, R}, Use{6, w.topology, RW},
+                                   Use{10, w.options, R}, Use{13, w.acceptedRows, W}});
     SplitReducedGrid(solve);
     b.dispatches.push_back(std::move(solve));
 }
@@ -110,11 +112,11 @@ void AppendAvbdReducedFinish(StepBuilder &b, const AvbdReducedWork &w)
 {
     const auto &i = w.input;
     b.dispatches.push_back(b.Bind("contact_avbd_reduced_graph", "avbd_reduced_publish_status", 1,
-        std::array{Use{0, i.settings, R}, Use{6, w.topology, R},
-                    Use{12, i.stepStatus, RW}, Use{13, w.acceptedRows, RW}}));
+                                  std::array{Use{0, i.settings, R}, Use{6, w.topology, R}, Use{12, i.stepStatus, RW},
+                                             Use{13, w.acceptedRows, RW}}));
     auto finish = b.Bind("contact_avbd_reduced_primal", "avbd_reduced_finalize", w.dofs,
-        std::array{Use{0, i.settings, R}, Use{4, i.motion, R}, Use{6, w.topology, R},
-                    Use{8, i.velocity, R}, Use{11, i.acceleration, W}});
+                         std::array{Use{0, i.settings, R}, Use{4, i.motion, R}, Use{6, w.topology, R},
+                                    Use{8, i.velocity, R}, Use{11, i.acceleration, W}});
     SplitReducedGrid(finish);
     b.dispatches.push_back(std::move(finish));
 }

@@ -5,10 +5,10 @@
 
 // Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
+#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
-#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 
 #include "ComponentDocumentValidation.h"
 #include "MeshCollider.h"
@@ -395,10 +395,11 @@ static std::vector<uint32_t> StitchMeshEdges(const std::vector<glm::vec3> &verti
             auto &points = split->second;
             const glm::dvec3 origin = vertices[start];
             const glm::dvec3 direction = glm::dvec3(vertices[end]) - origin;
-            const auto along = [&](uint32_t vertex) { return glm::dot(glm::dvec3(vertices[vertex]) - origin, direction); };
-            std::sort(points.begin(), points.end(), [&](uint32_t a, uint32_t b) {
-                return std::pair{along(a), a} < std::pair{along(b), b};
-            });
+            const auto along = [&](uint32_t vertex) {
+                return glm::dot(glm::dvec3(vertices[vertex]) - origin, direction);
+            };
+            std::sort(points.begin(), points.end(),
+                      [&](uint32_t a, uint32_t b) { return std::pair{along(a), a} < std::pair{along(b), b}; });
             points.erase(std::unique(points.begin(), points.end()), points.end());
             // Splitting another original side never removes this side.
             for (auto &piece : faces) {
@@ -543,11 +544,10 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
     for (const auto &vertex : vertices)
         settings.mTriangleVertices.emplace_back(vertex.x, vertex.y, vertex.z);
     auto edgeUses = CountMeshEdges(indices);
-    const bool hasBoundary = std::any_of(edgeUses.begin(), edgeUses.end(), [](const auto &edge) {
-        return edge.second == 1;
-    });
-    const auto sourceTriangles =
-        hasBoundary ? StitchMeshEdges(vertices, indices, settings.mTriangleVertices, edgeUses) : std::vector<uint32_t>();
+    const bool hasBoundary =
+        std::any_of(edgeUses.begin(), edgeUses.end(), [](const auto &edge) { return edge.second == 1; });
+    const auto sourceTriangles = hasBoundary ? StitchMeshEdges(vertices, indices, settings.mTriangleVertices, edgeUses)
+                                             : std::vector<uint32_t>();
     if (!sourceTriangles.empty())
         edgeUses = CountMeshEdges(indices);
     cooked->closedMesh = !edgeUses.empty() && std::all_of(edgeUses.begin(), edgeUses.end(),

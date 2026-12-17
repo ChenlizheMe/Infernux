@@ -21,7 +21,7 @@ void HashCombine(size_t &hash, size_t value)
 }
 
 rhi::GraphicsPipelineDesc DescribeMaterialPipeline(const ShaderProgram &program, const RenderState &state,
-                                                    const MaterialPassPipelineDescriptor &pass)
+                                                   const MaterialPassPipelineDescriptor &pass)
 {
     auto description = MaterialPipelineDescription(state, pass);
     description.vertexEntryPoint = program.GetVertexEntryPoint().c_str();
@@ -154,7 +154,9 @@ bool MaterialPipelineManager::ReconfigureSampleCount(VkSampleCountFlagBits sampl
 
     struct PreparedGeneration
     {
-        explicit PreparedGeneration(VkDevice target) : device(target) {}
+        explicit PreparedGeneration(VkDevice target) : device(target)
+        {
+        }
 
         ~PreparedGeneration()
         {
@@ -187,8 +189,8 @@ bool MaterialPipelineManager::ReconfigureSampleCount(VkSampleCountFlagBits sampl
         auto &work = entry->second;
         const auto description = DescribeMaterialPipeline(*program, state, pass);
         work = m_rhiDevice->PrepareNativeGraphicsPipeline(description, program->GetVertexModule(),
-                                                         program->GetFragmentModule(), program->GetPipelineLayout(),
-                                                         program);
+                                                          program->GetFragmentModule(), program->GetPipelineLayout(),
+                                                          program);
     };
 
     for (const auto &[name, data] : m_renderDataMap) {
@@ -390,8 +392,7 @@ bool MaterialPipelineManager::IsMaterialDescriptorSetCompatible(const ShaderProg
         while (fwdIt != fwdEnd && fwdIt->binding < passIt->binding)
             ++fwdIt;
         if (fwdIt == fwdEnd || fwdIt->binding != passIt->binding || fwdIt->type != passIt->type ||
-            fwdIt->descriptorCount != passIt->descriptorCount ||
-            (passIt->stageFlags & ~fwdIt->stageFlags) != 0 ||
+            fwdIt->descriptorCount != passIt->descriptorCount || (passIt->stageFlags & ~fwdIt->stageFlags) != 0 ||
             fwdIt->name != passIt->name || (fwdIt->readOnly && !passIt->readOnly))
             return false;
     }
@@ -460,7 +461,8 @@ MaterialPipelineManager::GetOrCreatePassRenderData(std::shared_ptr<InxMaterial> 
     data->descriptorSet = forward->descriptorSet;
     data->pipelineHash = FoldPassPipelineHash(material->GetPipelineHash(), pipeline, programKey);
 
-    data->pipeline = AcquireScenePipeline(data->pipelineHash, data->shaderProgram, material->GetRenderState(), pipeline);
+    data->pipeline =
+        AcquireScenePipeline(data->pipelineHash, data->shaderProgram, material->GetRenderState(), pipeline);
     if (data->pipeline == VK_NULL_HANDLE)
         return nullptr;
     data->isValid = true;
@@ -633,13 +635,14 @@ bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &materi
             (pass.target == ShaderCompileTarget::Depth && pass.colorFormats.empty() && !renderState.alphaClipEnabled)
                 ? decltype(program->GetFragmentModule()){}
                 : program->GetFragmentModule();
-        auto earlyZSpirv = useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
+        auto earlyZSpirv =
+            useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
         auto entry = m_preparedScenePipelines.try_emplace(hash).first;
         m_preparedScenePipelinePrograms[hash] = program;
         try {
-            entry->second = m_rhiDevice->PrepareNativeGraphicsPipeline(
-                description, program->GetVertexModule(), fragmentModule, program->GetPipelineLayout(),
-                program, std::move(earlyZSpirv));
+            entry->second = m_rhiDevice->PrepareNativeGraphicsPipeline(description, program->GetVertexModule(),
+                                                                       fragmentModule, program->GetPipelineLayout(),
+                                                                       program, std::move(earlyZSpirv));
         } catch (...) {
             m_preparedScenePipelines.erase(entry);
             m_preparedScenePipelinePrograms.erase(hash);
@@ -763,16 +766,16 @@ VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgra
                                    resolvedState.depthTestEnable && !resolvedState.stencilTestEnable &&
                                    pipelineDesc.target != ShaderCompileTarget::Shadow;
     const auto description = DescribeMaterialPipeline(*program, renderState, pipelineDesc);
-    const auto fragmentModule =
-        (pipelineDesc.target == ShaderCompileTarget::Depth && pipelineDesc.colorFormats.empty() &&
-         !renderState.alphaClipEnabled)
-            ? decltype(program->GetFragmentModule()){}
-            : program->GetFragmentModule();
-    const auto earlyZSpirv = useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
+    const auto fragmentModule = (pipelineDesc.target == ShaderCompileTarget::Depth &&
+                                 pipelineDesc.colorFormats.empty() && !renderState.alphaClipEnabled)
+                                    ? decltype(program->GetFragmentModule()){}
+                                    : program->GetFragmentModule();
+    const auto earlyZSpirv =
+        useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (!m_rhiDevice->CreateNativeGraphicsPipeline(description, program->GetVertexModule(),
-                                                   fragmentModule, program->GetPipelineLayout(), pipeline,
+    if (!m_rhiDevice->CreateNativeGraphicsPipeline(description, program->GetVertexModule(), fragmentModule,
+                                                   program->GetPipelineLayout(), pipeline,
                                                    earlyZSpirv.empty() ? nullptr : &earlyZSpirv)) {
         INXLOG_ERROR("Failed to create graphics pipeline with shader program");
         return VK_NULL_HANDLE;
@@ -924,8 +927,7 @@ void MaterialPipelineManager::InvalidateMaterialsUsingProgramPair(const ShaderSt
     std::vector<size_t> cachedToEvict;
     for (const auto &[hash, pipeline] : m_pipelineCache) {
         const auto progIt = m_pipelinePrograms.find(hash);
-        if (progIt == m_pipelinePrograms.end() || !progIt->second ||
-            progIt->second->GetProgramKey().stages == stages) {
+        if (progIt == m_pipelinePrograms.end() || !progIt->second || progIt->second->GetProgramKey().stages == stages) {
             if (!pipeline || !IsPipelineSharedByOthers("", pipeline))
                 cachedToEvict.push_back(hash);
         }
@@ -1113,14 +1115,14 @@ void MaterialPipelineManager::TouchCachedPipeline(size_t hash)
 
 void MaterialPipelineManager::TrimUnreferencedPipelines()
 {
-    m_unreferencedPipelineOrder.erase(
-        std::remove_if(m_unreferencedPipelineOrder.begin(), m_unreferencedPipelineOrder.end(),
-                       [this](size_t hash) {
-                           const auto found = m_pipelineCache.find(hash);
-                           return found == m_pipelineCache.end() || !found->second ||
-                                  IsPipelineSharedByOthers("", found->second);
-                       }),
-        m_unreferencedPipelineOrder.end());
+    m_unreferencedPipelineOrder.erase(std::remove_if(m_unreferencedPipelineOrder.begin(),
+                                                     m_unreferencedPipelineOrder.end(),
+                                                     [this](size_t hash) {
+                                                         const auto found = m_pipelineCache.find(hash);
+                                                         return found == m_pipelineCache.end() || !found->second ||
+                                                                IsPipelineSharedByOthers("", found->second);
+                                                     }),
+                                      m_unreferencedPipelineOrder.end());
     while (m_unreferencedPipelineOrder.size() > kMaxRetainedUnreferencedPipelines) {
         const size_t oldest = m_unreferencedPipelineOrder.front();
         m_unreferencedPipelineOrder.erase(m_unreferencedPipelineOrder.begin());

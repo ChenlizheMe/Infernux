@@ -218,7 +218,6 @@ class MeshRenderer : public Component
     inline static std::atomic<uint64_t> s_globalMeshBufferDirtyRevision{1};
 
   public:
-
     /// @brief Check if this renderer uses inline mesh data
     [[nodiscard]] bool HasInlineMesh() const
     {
@@ -428,7 +427,10 @@ class MeshRenderer : public Component
     {
         return !m_modelNodePath.empty() || !m_modelSubresourceId.empty();
     }
-    [[nodiscard]] bool IsModelNodeMissing() const noexcept { return IsModelNodeLocal() && m_nodeGroup < 0; }
+    [[nodiscard]] bool IsModelNodeMissing() const noexcept
+    {
+        return IsModelNodeLocal() && m_nodeGroup < 0;
+    }
     [[nodiscard]] std::shared_ptr<const MeshGeometry> GetAssetGeometry() const;
 
     [[nodiscard]] bool CastsShadows() const

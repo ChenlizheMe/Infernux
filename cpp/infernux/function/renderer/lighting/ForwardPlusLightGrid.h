@@ -29,7 +29,8 @@ struct ForwardPlusGraphBuffer
 inline constexpr std::array<ForwardPlusGraphBuffer, 4> ForwardPlusGraphBuffers{{
     {"CanonicalLights", rhi::Access::HostWrite, rhi::PipelineStage::Host, rhi::Access::ShaderRead, false, true},
     {"TileHeaders", rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader, rhi::Access::ShaderWrite, true, true},
-    {"TileLightMasks", rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader, rhi::Access::ShaderWrite, true, true},
+    {"TileLightMasks", rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader, rhi::Access::ShaderWrite, true,
+     true},
     {"Constants", rhi::Access::HostWrite, rhi::PipelineStage::Host, rhi::Access::UniformRead, false, false},
 }};
 
@@ -63,7 +64,7 @@ struct alignas(16) ForwardPlusGridConstants
 static_assert(sizeof(ForwardPlusGridConstants) == 112);
 
 [[nodiscard]] ForwardPlusGridConstants MakeForwardPlusGridConstants(const glm::mat4 &projection,
-                                                                     const glm::mat4 &viewProjection);
+                                                                    const glm::mat4 &viewProjection);
 
 struct ForwardPlusGridFrame
 {

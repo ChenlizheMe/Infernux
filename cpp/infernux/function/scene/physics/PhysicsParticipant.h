@@ -3,8 +3,8 @@
 #include "PhysicsGpuWork.h"
 #include "PhysicsParticipantStage.h"
 #include "PhysicsTargetReference.h"
-#include <function/renderer/rhi/RhiComputeKernel.h>
 #include <array>
+#include <function/renderer/rhi/RhiComputeKernel.h>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -179,9 +179,9 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
         PreparedStage work;
         std::shared_ptr<rhi::ComputeBuffer> motion, impulses;
     };
-    [[nodiscard]] std::optional<DeviceRigidExchange> PrepareDeviceRigidExchange(const PhysicsParticipantStageInputs &,
-                                                                                const Prefix &, uint32_t runtimeSlot,
-                                                                                std::shared_ptr<rhi::ComputeKernel> metadataKernel = {});
+    [[nodiscard]] std::optional<DeviceRigidExchange>
+    PrepareDeviceRigidExchange(const PhysicsParticipantStageInputs &, const Prefix &, uint32_t runtimeSlot,
+                               std::shared_ptr<rhi::ComputeKernel> metadataKernel = {});
 
   private:
     struct CpuState;
@@ -201,8 +201,8 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
     [[nodiscard]] std::vector<std::array<uint64_t, 3>> CheckpointExternalWriters() const;
     [[nodiscard]] std::vector<uint8_t> EncodeRestoreMetadata(uint32_t count, const ControlPayloads &pending) const;
     void ConsumeMaskedRestoreMetadata();
-    void AppendRestoreMetadataUpdates(const std::shared_ptr<rhi::ComputeBuffer> &target,
-                                      std::optional<uint32_t> count, const ControlPayloads &pending,
+    void AppendRestoreMetadataUpdates(const std::shared_ptr<rhi::ComputeBuffer> &target, std::optional<uint32_t> count,
+                                      const ControlPayloads &pending,
                                       std::vector<rhi::ComputeBufferUpdate> &updates) const;
     std::shared_ptr<rhi::ComputeBuffer> m_maskedRestoreMetadata, m_restoreConstants;
     std::optional<uint32_t> m_pendingGpuCount;

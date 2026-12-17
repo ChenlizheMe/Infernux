@@ -699,8 +699,7 @@ void SceneLightCollector::BuildShaderLightingUBO()
 
     const uint32_t shadowViewCount =
         std::min<uint32_t>(static_cast<uint32_t>(m_shadowFrame.views.size()), lighting::MaxShadowViews);
-    m_shaderLightingUBO.shadowViewHeader =
-        glm::uvec4(shadowViewCount, m_shadowFrame.atlasSize, 0u, 0u);
+    m_shaderLightingUBO.shadowViewHeader = glm::uvec4(shadowViewCount, m_shadowFrame.atlasSize, 0u, 0u);
     for (uint32_t index = 0; index < lighting::MaxShadowViews; ++index) {
         auto &gpuView = m_shaderLightingUBO.shadowViews[index];
         if (index >= shadowViewCount) {

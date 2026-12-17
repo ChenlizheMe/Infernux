@@ -5,8 +5,8 @@
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
 #include "gui/InxScreenUIRenderer.h"
-#include "particle/ParticleGpuSystemManager.h"
 #include "host/RendererBackendHost.h"
+#include "particle/ParticleGpuSystemManager.h"
 #include "rhi/RhiRenderTexture.h"
 #include <algorithm>
 #include <core/types/ShaderTypes.h>
@@ -77,7 +77,7 @@ bool InxRenderer::PublishRuntimeRenderFrame(RuntimeWorld &world, bool pausedAuth
 }
 
 bool InxRenderer::PrepareInitialFullscreenShaders(uint64_t worldId, uint64_t cameraId,
-                                                   const RenderGraphDescription &description)
+                                                  const RenderGraphDescription &description)
 {
     auto &registry = AssetRegistry::Instance();
     const auto world = m_initialFullscreenShaderLoads.find(worldId);
@@ -354,7 +354,8 @@ void InxRenderer::DetachScheduledView(SceneRenderGraph *graph)
 
 void InxRenderer::RetireGameCameraGraph(uint64_t cameraId)
 {
-    if (const auto transition = m_gameLightingTransitions.find(cameraId); transition != m_gameLightingTransitions.end()) {
+    if (const auto transition = m_gameLightingTransitions.find(cameraId);
+        transition != m_gameLightingTransitions.end()) {
         RetireDetachedGameGraph(std::move(transition->second.graph));
         m_gameLightingTransitions.erase(transition);
     }
@@ -420,10 +421,10 @@ void InxRenderer::RetireRuntimeRenderFrame(uint64_t worldId, bool keepScreenCons
         if (m_sceneCameraPreviewGraph) {
             DetachScheduledView(m_sceneCameraPreviewGraph.get());
             std::shared_ptr<SceneRenderGraph> graph(m_sceneCameraPreviewGraph.release(),
-                [target = std::move(target)](SceneRenderGraph *view) mutable {
-                    delete view;
-                    target.reset();
-                });
+                                                    [target = std::move(target)](SceneRenderGraph *view) mutable {
+                                                        delete view;
+                                                        target.reset();
+                                                    });
             if (graph->HasAnyExternalQueueOwnershipReleases()) {
                 m_retiringGameGraphs.push_back(std::move(graph));
                 RequestFullSpeedFrame();
@@ -498,15 +499,15 @@ void InxRenderer::SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewD
     };
     // A single independent camera can keep rendering the same World's new
     // snapshots while another lighting graph prepares its local resources.
-    const bool switching = !view.renderToTexture && previous && previous->graph && plan->graph &&
-                           active.HasExecutedCurrentGraph() && previous->view->simulationEpoch == view.simulationEpoch &&
-                           !PreservesCameraScreenColor(view.rect, view.clearFlags) &&
-                           previous->draws.empty() && previous->commands.empty() &&
-                           plan->draws.empty() && plan->commands.empty() &&
-                           IsLightingGraphTransition(*previous->graph, *plan->graph) &&
-                           std::count_if(m_cachedGameCameras.begin(), m_cachedGameCameras.end(), [&](const auto *camera) {
-                               return !camera->renderToTexture && camera->worldId == view.worldId;
-                           }) == 1;
+    const bool switching =
+        !view.renderToTexture && previous && previous->graph && plan->graph && active.HasExecutedCurrentGraph() &&
+        previous->view->simulationEpoch == view.simulationEpoch &&
+        !PreservesCameraScreenColor(view.rect, view.clearFlags) && previous->draws.empty() &&
+        previous->commands.empty() && plan->draws.empty() && plan->commands.empty() &&
+        IsLightingGraphTransition(*previous->graph, *plan->graph) &&
+        std::count_if(m_cachedGameCameras.begin(), m_cachedGameCameras.end(), [&](const auto *camera) {
+            return !camera->renderToTexture && camera->worldId == view.worldId;
+        }) == 1;
     auto found = m_gameLightingTransitions.find(view.cameraId);
     if (found != m_gameLightingTransitions.end() &&
         (!switching || found->second.sourceRevision != plan->graph->sourceRevision)) {
@@ -525,7 +526,8 @@ void InxRenderer::SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewD
         auto &transition = m_gameLightingTransitions[view.cameraId];
         transition.sourceRevision = plan->graph->sourceRevision;
         auto graph = std::make_unique<SceneRenderGraph>();
-        if (graph->Initialize(m_vkCore.get(), target, rhi::RenderViewKind::Game, {}, {}, active.GetRenderViewContext().id)) {
+        if (graph->Initialize(m_vkCore.get(), target, rhi::RenderViewKind::Game, {}, {},
+                              active.GetRenderViewContext().id)) {
             graph->SetParticleGpuDrawRegistry(m_particleGpuDrawRegistry.get());
             graph->RetainPreparedRayGeometry(active);
             transition.graph = std::move(graph);
@@ -541,12 +543,14 @@ void InxRenderer::SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewD
             if (plan->world->Lighting())
                 candidate->StageCameraLighting(plan->world->Lighting(), view);
             candidate->EnsureGraphBuilt();
-            const bool uiReady = candidate->PrepareUIPipelines(!SceneManager::Instance().IsRuntimeWorldManagementActive());
+            const bool uiReady =
+                candidate->PrepareUIPipelines(!SceneManager::Instance().IsRuntimeWorldManagementActive());
             if (uiReady && candidate->IsGraphBuilt() && !candidate->HasRejectedOutput() &&
                 !candidate->HasPendingBufferInputs()) {
                 const auto access = candidate->GetResourceAccess();
                 if (access.admitted && access.pendingResults.empty() &&
-                    std::none_of(access.reads.begin(), access.reads.end(), [](const auto &read) { return read.requiresProducer; })) {
+                    std::none_of(access.reads.begin(), access.reads.end(),
+                                 [](const auto &read) { return read.requiresProducer; })) {
                     DetachScheduledView(&active);
                     auto &committed = m_gameRenderGraphs.at(view.cameraId);
                     auto retired = std::move(committed);
@@ -620,7 +624,7 @@ bool InxRenderer::ShouldRenderGameCamera(const RenderViewData *camera, bool allo
         !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(camera->worldId))
         return false;
     return m_gameScreenOutputs->Due(camera->worldId, m_gameSources.at(camera->worldId),
-                                  HasPendingGameLightingTransition(camera->cameraId));
+                                    HasPendingGameLightingTransition(camera->cameraId));
 }
 
 bool InxRenderer::HasActiveGameViews(bool allowScreen)
@@ -866,4 +870,3 @@ const RenderViewData *InxRenderer::FindGameCameraCached()
 }
 
 } // namespace infernux
-

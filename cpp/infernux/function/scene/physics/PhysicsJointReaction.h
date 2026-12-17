@@ -12,7 +12,10 @@ struct PhysicsJointReactionSettings
     float breakTorque = 0.0f;
     bool reportReaction = false;
 
-    [[nodiscard]] bool Observed() const noexcept { return reportReaction || breakForce > 0.0f || breakTorque > 0.0f; }
+    [[nodiscard]] bool Observed() const noexcept
+    {
+        return reportReaction || breakForce > 0.0f || breakTorque > 0.0f;
+    }
 };
 
 /// Peak signed reactions on the Joint owner at its anchor, in N and N·m.

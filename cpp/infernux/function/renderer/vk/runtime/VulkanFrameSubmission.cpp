@@ -133,16 +133,17 @@ uint32_t VulkanFrameSubmission::AddVulkanWork(rhi::DeviceId device, rhi::QueueRo
     return workItem;
 }
 
-rhi::ComposedSubmissionRange VulkanFrameSubmission::AppendSceneGraph(
-    SceneRenderGraph &graph, const std::vector<uint32_t> &externalDependencies, GraphBatchHook beforeBatch,
-    GraphCompletionHook afterGraph, std::shared_ptr<rhi::RenderStatistics> statistics)
+rhi::ComposedSubmissionRange VulkanFrameSubmission::AppendSceneGraph(SceneRenderGraph &graph,
+                                                                     const std::vector<uint32_t> &externalDependencies,
+                                                                     GraphBatchHook beforeBatch,
+                                                                     GraphCompletionHook afterGraph,
+                                                                     std::shared_ptr<rhi::RenderStatistics> statistics)
 {
     const auto *plan = graph.GetCompiledSubmissionPlan();
     if (!plan)
         return {};
     auto range = AppendGraphBatches(
-        *plan, externalDependencies,
-        [&graph](uint32_t batch) { return graph.GetPreviousFrameWaits(batch); },
+        *plan, externalDependencies, [&graph](uint32_t batch) { return graph.GetPreviousFrameWaits(batch); },
         [&graph](uint32_t batch, rhi::CommandRecordingHandle command) {
             return graph.RecordSubmissionBatch(batch, command);
         },

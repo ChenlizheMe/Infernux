@@ -9,10 +9,10 @@
 #include "../../GameObject.h"
 #include "../../Rigidbody.h"
 #include "InxPhyGpuCollisionModel.h"
+#include "InxPhyGpuKernelCache.h"
 #include "InxPhyGpuParticleExport.h"
 #include "InxPhyGpuProgramSources.h"
 #include "InxPhyGpuStep.h"
-#include "InxPhyGpuKernelCache.h"
 #include "PhysicsRayIndex.h"
 #include "contact_report_layout.slang"
 
@@ -223,9 +223,9 @@ class StepBuilder
     uint32_t BindWorldTable(std::string name, const InxPhyGpuModel &model, std::vector<T> InxPhyGpuModel::*member,
                             bool *varies = nullptr, bool forcePerWorld = false)
     {
-        return BindWorldTable(std::move(name), model.*member,
-                              [&](uint32_t world) -> const auto & { return WorldParameters(world).*member; },
-                              varies, forcePerWorld);
+        return BindWorldTable(
+            std::move(name), model.*member,
+            [&](uint32_t world) -> const auto & { return WorldParameters(world).*member; }, varies, forcePerWorld);
     }
 
     uint32_t BindCollisionMaterials(const InxPhyGpuCollisionModel &collision)
@@ -243,11 +243,11 @@ class StepBuilder
                 throw std::invalid_argument("inxphygpu world material rows must match the cooked collision topology");
             for (size_t row = 0; row < count; ++row) {
                 const auto &value = values[row];
-                if (!std::isfinite(value[0]) || value[0] < 0.0f || !std::isfinite(value[1]) ||
-                    value[1] < 0.0f || value[1] > 1.0f)
+                if (!std::isfinite(value[0]) || value[0] < 0.0f || !std::isfinite(value[1]) || value[1] < 0.0f ||
+                    value[1] > 1.0f)
                     throw std::invalid_argument("inxphygpu world surface coefficients must be finite and in range");
-                varying |= value[0] != collision.materials[row].friction[0] ||
-                           value[1] != collision.materials[row].extra[2];
+                varying |=
+                    value[0] != collision.materials[row].friction[0] || value[1] != collision.materials[row].extra[2];
             }
         }
         sceneMaterialStride = varying ? static_cast<uint32_t>(count) : 0u;
@@ -255,8 +255,7 @@ class StepBuilder
         const uint64_t words = 24u * rows;
         const uint64_t bytes = words * sizeof(uint32_t);
         const auto &limits = host.device.GetCapabilities().portable;
-        if (words > UINT32_MAX ||
-            (limits.maxStorageBufferBinding != 0u && bytes > limits.maxStorageBufferBinding) ||
+        if (words > UINT32_MAX || (limits.maxStorageBufferBinding != 0u && bytes > limits.maxStorageBufferBinding) ||
             (limits.maxBufferSize != 0u && bytes > limits.maxBufferSize))
             throw std::length_error("inxphygpu world materials exceed the device storage binding limit");
         if (!varying)
@@ -273,8 +272,8 @@ class StepBuilder
                 auto material = collision.materials[row];
                 material.friction[0] = state->sceneSurfaceParameters[row][0];
                 material.extra[2] = state->sceneSurfaceParameters[row][1];
-                std::memcpy(upload.data() + (uint64_t{world} * count + row) * sizeof(material),
-                            &material, sizeof(material));
+                std::memcpy(upload.data() + (uint64_t{world} * count + row) * sizeof(material), &material,
+                            sizeof(material));
             }
         }
         return slot;
@@ -679,9 +678,9 @@ struct SceneCcdSlots
     bool angular = false;
 };
 SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model,
-                                             const InxPhyGpuCollisionModel &collision,
-                                             const InxPhyGpuContactSolver &solver, uint32_t impactCapacity,
-                                             uint32_t positions);
+                                              const InxPhyGpuCollisionModel &collision,
+                                              const InxPhyGpuContactSolver &solver, uint32_t impactCapacity,
+                                              uint32_t positions);
 void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                                  const GeometrySlots &geometry, const ContactSlots &contacts, uint32_t stepSizes,
                                  const SceneCcdSlots &ccd, uint32_t bodies, uint32_t start, uint32_t positions,

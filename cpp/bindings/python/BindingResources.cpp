@@ -920,12 +920,15 @@ void RegisterResourceBindings(py::module_ &m)
         // Generic property access
         .def("has_property", bindings::MaterialNameMethod(&InxMaterial::HasProperty), py::arg("name"),
              "Check if material has a property")
-        .def("_property_kind", [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) {
-            const auto *prop = mat.GetProperty(name);
-            if (!prop)
-                throw py::key_error("Material property does not exist");
-            return MaterialPropertyTypeNames[static_cast<size_t>(prop->type)];
-        }, py::arg("name"))
+        .def(
+            "_property_kind",
+            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) {
+                const auto *prop = mat.GetProperty(name);
+                if (!prop)
+                    throw py::key_error("Material property does not exist");
+                return MaterialPropertyTypeNames[static_cast<size_t>(prop->type)];
+            },
+            py::arg("name"))
         .def(
             "get_property",
             [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> py::object {

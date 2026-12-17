@@ -59,9 +59,17 @@ template <typename T> struct JobStateAllocator
         : pool(std::move(owner))
     {
     }
-    template <typename U> JobStateAllocator(const JobStateAllocator<U> &other) noexcept : pool(other.pool) {}
-    T *allocate(size_t count) { return static_cast<T *>(pool->allocate(count * sizeof(T), alignof(T))); }
-    void deallocate(T *data, size_t count) noexcept { pool->deallocate(data, count * sizeof(T), alignof(T)); }
+    template <typename U> JobStateAllocator(const JobStateAllocator<U> &other) noexcept : pool(other.pool)
+    {
+    }
+    T *allocate(size_t count)
+    {
+        return static_cast<T *>(pool->allocate(count * sizeof(T), alignof(T)));
+    }
+    void deallocate(T *data, size_t count) noexcept
+    {
+        pool->deallocate(data, count * sizeof(T), alignof(T));
+    }
     template <typename U> bool operator==(const JobStateAllocator<U> &other) const noexcept
     {
         return pool == other.pool;
@@ -451,9 +459,10 @@ JobHandle JobSystem::ScheduleInternal(JobFn job, JobDomain domain, JobPriority p
     }
 
     const size_t shardCount = m_shards.size();
-    const size_t shardIndex = (s_workerSystem == this && s_workerIndex >= 0 && static_cast<size_t>(s_workerIndex) < shardCount)
-                                  ? static_cast<size_t>(s_workerIndex)
-                                  : (m_nextSubmitShard.fetch_add(1, std::memory_order_relaxed) % shardCount);
+    const size_t shardIndex =
+        (s_workerSystem == this && s_workerIndex >= 0 && static_cast<size_t>(s_workerIndex) < shardCount)
+            ? static_cast<size_t>(s_workerIndex)
+            : (m_nextSubmitShard.fetch_add(1, std::memory_order_relaxed) % shardCount);
     auto &shard = *m_shards[shardIndex];
     auto handleState = std::allocate_shared<JobHandle::State>(JobStateAllocator<JobHandle::State>{shard.statePool}, 1);
     auto *taskProfiler = ProfilerForDomain(domain);
@@ -721,8 +730,7 @@ void JobSystem::ParallelFor(uint32_t count, std::function<void(uint32_t index)> 
         }
     };
 
-    auto handle = ScheduleBatch(
-        taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
+    auto handle = ScheduleBatch(taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
     Wait(handle);
 }
 
@@ -787,8 +795,7 @@ void JobSystem::ParallelForChunks(uint32_t count, uint32_t chunkSize,
         }
     };
 
-    auto handle = ScheduleBatch(
-        taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
+    auto handle = ScheduleBatch(taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
     Wait(handle);
 }
 
@@ -882,8 +889,8 @@ bool JobSystem::TryAcquirePermit(JobDomain domain) noexcept
         }
         uint32_t current = m_fastDomainActive[key].load(std::memory_order_relaxed);
         while (current < limit) {
-            if (m_fastDomainActive[key].compare_exchange_weak(
-                    current, current + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            if (m_fastDomainActive[key].compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
+                                                              std::memory_order_relaxed)) {
                 return true;
             }
         }
@@ -1033,10 +1040,9 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
 
     const size_t shardCount = m_shards.size();
     const bool worker = s_workerSystem == this;
-    const size_t startShard =
-        (worker && s_workerIndex >= 0 && static_cast<size_t>(s_workerIndex) < shardCount)
-            ? static_cast<size_t>(s_workerIndex)
-            : (m_nextSubmitShard.load(std::memory_order_relaxed) % shardCount);
+    const size_t startShard = (worker && s_workerIndex >= 0 && static_cast<size_t>(s_workerIndex) < shardCount)
+                                  ? static_cast<size_t>(s_workerIndex)
+                                  : (m_nextSubmitShard.load(std::memory_order_relaxed) % shardCount);
 
     bool hasDomainBlocked = false;
     ProfilerState *blockedProfiler = nullptr;

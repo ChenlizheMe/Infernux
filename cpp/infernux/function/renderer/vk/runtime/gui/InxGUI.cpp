@@ -1,4 +1,3 @@
-#include <function/renderer/gui/InxGUI.h>
 #include "../InxVkCoreModular.h"
 #include "backend/ImGuiTextureOwnership.h"
 #include <function/editor/EditorShortcutInput.h>
@@ -12,6 +11,7 @@
 #include <function/renderer/gui/EditorWindowBounds.h>
 #include <function/renderer/gui/EditorWindowPresentation.h>
 #include <function/renderer/gui/GuiPresentationGeometry.h>
+#include <function/renderer/gui/InxGUI.h>
 #include <function/renderer/gui/InxGUIContext.h>
 #include <function/renderer/gui/InxGUISemantics.h>
 #include <function/renderer/gui/InxTextLayout.h>
@@ -50,8 +50,7 @@ namespace infernux
 namespace
 {
 
-template <typename HandleT = VkDescriptorSet>
-HandleT ToVkDescriptorSet(uint64_t id) noexcept
+template <typename HandleT = VkDescriptorSet> HandleT ToVkDescriptorSet(uint64_t id) noexcept
 {
     if constexpr (std::is_pointer_v<HandleT>)
         return reinterpret_cast<HandleT>(static_cast<uintptr_t>(id));
@@ -59,8 +58,7 @@ HandleT ToVkDescriptorSet(uint64_t id) noexcept
         return static_cast<HandleT>(id);
 }
 
-template <typename HandleT = VkDescriptorSet>
-uint64_t FromVkDescriptorSet(HandleT set) noexcept
+template <typename HandleT = VkDescriptorSet> uint64_t FromVkDescriptorSet(HandleT set) noexcept
 {
     if constexpr (std::is_pointer_v<HandleT>)
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(set));
@@ -170,8 +168,7 @@ rhi::RenderTextureInitializations TakeGuiRenderTextureInitializations(InxGUI &gu
     return InxGUIBackendAccess::TakeRenderTextureInitializations(gui);
 }
 
-InxGUI::InxGUI(rhi::RendererBackendHost *backend)
-    : m_backendHost(backend), m_backend(std::make_unique<BackendState>())
+InxGUI::InxGUI(rhi::RendererBackendHost *backend) : m_backendHost(backend), m_backend(std::make_unique<BackendState>())
 {
     m_backend->vkCore = static_cast<InxVkCoreModular *>(backend);
 }
@@ -247,8 +244,8 @@ void InxGUI::Init(SDL_Window *window)
         !rhi::ResolveDynamicRenderingCommands(device).IsValid()) {
         throw std::runtime_error("ImGui requires Vulkan Dynamic Rendering");
     }
-    m_backend->descriptorPool = deviceContext.GetRhiDevice().GetDescriptorManager().AcquireExternalPool(
-        vk::DescriptorArena::ImGuiExternal);
+    m_backend->descriptorPool =
+        deviceContext.GetRhiDevice().GetDescriptorManager().AcquireExternalPool(vk::DescriptorArena::ImGuiExternal);
     if (m_backend->descriptorPool == VK_NULL_HANDLE) {
         INXLOG_FATAL("Failed to create descriptor pool for ImGui.");
         return;
@@ -295,43 +292,43 @@ void InxGUI::Init(SDL_Window *window)
 
     ImGui_ImplVulkan_SetTextureRetirement(
         [this](std::function<void()> destroy) { m_backend->vkCore->GetRetirementQueue().Retire(std::move(destroy)); });
-    ImGui_ImplVulkan_SetTextureUpload(
-        [this](const std::function<void(void *)> &record, std::shared_ptr<void> resources, uint64_t bytes) {
-            auto *core = m_backend->vkCore;
-            auto *owner = core->GetFrameWorkOwner();
-            if (core->IsShuttingDown() || (owner && !owner->IsAccepting()))
-                throw std::runtime_error("Font atlas upload owner stopped before submission");
-            const bool diagnostic = INXLOG_GET_LEVEL() == LOG_DEBUG;
-            const auto started = diagnostic ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            // Construct the release owner before allocating a recording. Its
-            // last reference follows this exact upload's graphics fence.
-            std::function<void()> release = [resources = std::move(resources)] {};
-            auto &manager = core->GetResourceManager();
-            const auto commands = manager.BeginSingleTimeCommands();
-            if (commands == VK_NULL_HANDLE)
-                throw std::runtime_error("Failed to begin font atlas upload commands");
+    ImGui_ImplVulkan_SetTextureUpload([this](const std::function<void(void *)> &record, std::shared_ptr<void> resources,
+                                             uint64_t bytes) {
+        auto *core = m_backend->vkCore;
+        auto *owner = core->GetFrameWorkOwner();
+        if (core->IsShuttingDown() || (owner && !owner->IsAccepting()))
+            throw std::runtime_error("Font atlas upload owner stopped before submission");
+        const bool diagnostic = INXLOG_GET_LEVEL() == LOG_DEBUG;
+        const auto started = diagnostic ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // Construct the release owner before allocating a recording. Its
+        // last reference follows this exact upload's graphics fence.
+        std::function<void()> release = [resources = std::move(resources)] {};
+        auto &manager = core->GetResourceManager();
+        const auto commands = manager.BeginSingleTimeCommands();
+        if (commands == VK_NULL_HANDLE)
+            throw std::runtime_error("Failed to begin font atlas upload commands");
+        try {
+            record(static_cast<void *>(commands));
+        } catch (...) {
+            manager.DiscardSingleTimeCommands(commands);
+            throw;
+        }
+        // Same graphics lane as every atlas consumer, through the device's
+        // serialized reservation owner. No frame slot or queue-idle wait.
+        (void)manager.EndSingleTimeCommandsAsync(commands, std::move(release));
+        if (owner)
+            (void)owner->RecordAcceptedResource(FrameWorkResource::Transfer, bytes);
+        if (diagnostic) {
+            const auto milliseconds =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             try {
-                record(static_cast<void *>(commands));
+                INXLOG_DIAGNOSTIC("[FontAtlas.Upload] bytes=", bytes, " submit_wall_ms=", milliseconds);
             } catch (...) {
-                manager.DiscardSingleTimeCommands(commands);
-                throw;
+                // The upload has been accepted. Diagnostics cannot turn
+                // it into an apparently retryable source failure.
             }
-            // Same graphics lane as every atlas consumer, through the device's
-            // serialized reservation owner. No frame slot or queue-idle wait.
-            (void)manager.EndSingleTimeCommandsAsync(commands, std::move(release));
-            if (owner)
-                (void)owner->RecordAcceptedResource(FrameWorkResource::Transfer, bytes);
-            if (diagnostic) {
-                const auto milliseconds = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - started).count();
-                try {
-                    INXLOG_DIAGNOSTIC("[FontAtlas.Upload] bytes=", bytes, " submit_wall_ms=", milliseconds);
-                } catch (...) {
-                    // The upload has been accepted. Diagnostics cannot turn
-                    // it into an apparently retryable source failure.
-                }
-            }
-        });
+        }
+    });
 
     m_resourcePreviewManager.SetGUI(this);
 }
@@ -574,9 +571,7 @@ void InxGUI::SealTexturePublication(ImGuiTextureResource &resource)
     resource.publicationRetiring = std::make_shared<bool>(false);
     auto *vkCore = m_backend->vkCore;
     auto &descriptors = vkCore->GetDeviceContext().GetRhiDevice().GetDescriptorManager();
-    auto retire = [vkCore](std::function<void()> destroy) {
-        vkCore->GetRetirementQueue().Retire(std::move(destroy));
-    };
+    auto retire = [vkCore](std::function<void()> destroy) { vkCore->GetRetirementQueue().Retire(std::move(destroy)); };
     const VkDescriptorSet descriptor = ToVkDescriptorSet(resource.descriptorId);
     auto destroy = [texture = resource.texture, view = resource.externalView, descriptor,
                     bytes = resource.residentBytes, retiring = resource.publicationRetiring,
@@ -613,17 +608,16 @@ void InxGUI::ReleaseTextureResource(ImGuiTextureResource &resource)
     resource = {};
     auto *vkCore = m_backend->vkCore;
     auto &descriptors = vkCore->GetDeviceContext().GetRhiDevice().GetDescriptorManager();
-    vkCore->RetireGpuResource(
-        [retired = std::move(retired), residency = m_textureResidency, &descriptors]() mutable {
-            const VkDescriptorSet descriptor = ToVkDescriptorSet(retired.descriptorId);
-            descriptors.SetExternalUploadSource(descriptor, {});
-            if (descriptor != VK_NULL_HANDLE && ImGui::GetCurrentContext() != nullptr &&
-                ImGui::GetIO().BackendRendererUserData != nullptr)
-                ImGui_ImplVulkan_RemoveTexture(descriptor);
-            residency->heldBytes -= retired.residentBytes;
-            residency->retiringBytes -= retired.residentBytes;
-            retired = {};
-        });
+    vkCore->RetireGpuResource([retired = std::move(retired), residency = m_textureResidency, &descriptors]() mutable {
+        const VkDescriptorSet descriptor = ToVkDescriptorSet(retired.descriptorId);
+        descriptors.SetExternalUploadSource(descriptor, {});
+        if (descriptor != VK_NULL_HANDLE && ImGui::GetCurrentContext() != nullptr &&
+            ImGui::GetIO().BackendRendererUserData != nullptr)
+            ImGui_ImplVulkan_RemoveTexture(descriptor);
+        residency->heldBytes -= retired.residentBytes;
+        residency->retiringBytes -= retired.residentBytes;
+        retired = {};
+    });
 }
 
 void InxGUI::DeferTextureRelease(ImGuiTextureResource resource)
@@ -656,8 +650,7 @@ void InxGUI::RegisterTextureUploadWork(FrameWorkOwner &owner)
             const auto index = (m_nextTextureUpload + offset) % count;
             const auto &pending = uploads[index];
             facts.gpuBusy |= pending.ticket->IsPending();
-            if (pending.pixels &&
-                (!facts.gpu.ready || (pending.pinned && !uploads[facts.gpu.token].pinned)) &&
+            if (pending.pixels && (!facts.gpu.ready || (pending.pinned && !uploads[facts.gpu.token].pinned)) &&
                 resources.CanAppendTextureUpload(
                     *pending.ticket, pending.ticket->GetResidentBytes() - pending.ticket->GetSubmittedBytes(), owner))
                 facts.gpu = {index, 0, true, false};
@@ -888,9 +881,8 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
         if (!m_retiredFonts && !pending.empty()) {
             auto batch = std::make_shared<RetiredFontBatch>();
             batch->fonts.assign(pending.begin(), pending.end());
-            m_backend->vkCore->GetRetirementQueue().Retire([batch] {
-                batch->ready.store(true, std::memory_order_release);
-            });
+            m_backend->vkCore->GetRetirementQueue().Retire(
+                [batch] { batch->ready.store(true, std::memory_order_release); });
             pending.clear();
             m_retiredFonts = std::move(batch);
         }
@@ -1646,16 +1638,14 @@ void InxGUIBackendAccess::UpdateAtlasTexture(InxGUI &gui, ImTextureData *tex)
         const uint64_t fullBytes = static_cast<uint64_t>(tex->Width) * static_cast<uint64_t>(tex->Height) * 4u;
         auto texResource =
             CreateImmediateGuiTextureResource(rhiDevice, tex->Width, tex->Height, fullBytes, rhi::FilterMode::Linear);
-        const auto descriptor = ImGui_ImplVulkan_AddTexture(
-            rhiDevice.Resolve(texResource->GetSampler()), rhiDevice.Resolve(texResource->GetView()),
-            vkrender::kShaderReadOnlyLayout);
+        const auto descriptor =
+            ImGui_ImplVulkan_AddTexture(rhiDevice.Resolve(texResource->GetSampler()),
+                                        rhiDevice.Resolve(texResource->GetView()), vkrender::kShaderReadOnlyLayout);
         const uint64_t descriptorId = FromVkDescriptorSet(descriptor);
         if (descriptorId == 0)
             throw std::runtime_error("ImGui atlas descriptor allocation failed");
 
-        auto retire = [core](std::function<void()> destroy) {
-            core->GetRetirementQueue().Retire(std::move(destroy));
-        };
+        auto retire = [core](std::function<void()> destroy) { core->GetRetirementQueue().Retire(std::move(destroy)); };
         auto destroy = [descriptorId, texResource, &descriptors = rhiDevice.GetDescriptorManager()] {
             descriptors.SetExternalUploadSource(ToVkDescriptorSet(descriptorId), {});
             ImGui_ImplVulkan_RemoveTexture(ToVkDescriptorSet(descriptorId));
@@ -1676,8 +1666,7 @@ void InxGUIBackendAccess::UpdateAtlasTexture(InxGUI &gui, ImTextureData *tex)
     if (create) {
         totalBytes = static_cast<uint64_t>(tex->Width) * static_cast<uint64_t>(tex->Height) * 4u;
         uploadSource = tex->GetPixels();
-        regions.push_back(
-            {0u, 0, 0, static_cast<uint32_t>(tex->Width), static_cast<uint32_t>(tex->Height)});
+        regions.push_back({0u, 0, 0, static_cast<uint32_t>(tex->Width), static_cast<uint32_t>(tex->Height)});
     } else {
         const ImTextureRect *rectPtr = nullptr;
         size_t rectCount = 0;
@@ -1737,10 +1726,10 @@ void InxGUIBackendAccess::UpdateAtlasTexture(InxGUI &gui, ImTextureData *tex)
             else
                 ++it;
         }
-        gui.m_textureAllocationLeases.erase(
-            std::remove_if(gui.m_textureAllocationLeases.begin(), gui.m_textureAllocationLeases.end(),
-                           [](const auto &weak) { return weak.expired(); }),
-            gui.m_textureAllocationLeases.end());
+        gui.m_textureAllocationLeases.erase(std::remove_if(gui.m_textureAllocationLeases.begin(),
+                                                           gui.m_textureAllocationLeases.end(),
+                                                           [](const auto &weak) { return weak.expired(); }),
+                                            gui.m_textureAllocationLeases.end());
         backend.atlasAllocations[entry->descriptorId] = entry->allocation;
         gui.m_textureAllocationLeases.push_back(entry->allocation);
         tex->SetTexID(static_cast<ImTextureID>(entry->descriptorId));
@@ -1760,7 +1749,8 @@ uint64_t InxGUI::PublishImmediateRgba8TextureForImGui(const std::string &name, c
     if (name.empty())
         throw std::invalid_argument("ImGui texture name cannot be empty");
     if (!pixels || width <= 0 || height <= 0)
-        throw std::invalid_argument("Immediate ImGui texture publication requires non-null pixels and positive dimensions");
+        throw std::invalid_argument(
+            "Immediate ImGui texture publication requires non-null pixels and positive dimensions");
     if (filter != rhi::FilterMode::Linear && filter != rhi::FilterMode::Nearest)
         throw std::invalid_argument("ImGui texture filter must be linear or nearest");
     const uint64_t expectedBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
@@ -1799,7 +1789,8 @@ uint64_t InxGUI::PublishComputeBufferTextureForImGui(const std::string &name,
     if (name.empty())
         throw std::invalid_argument("ImGui texture name cannot be empty");
     if (!buffer || width <= 0 || height <= 0)
-        throw std::invalid_argument("GPU buffer ImGui texture publication requires a valid ComputeBuffer and positive dimensions");
+        throw std::invalid_argument(
+            "GPU buffer ImGui texture publication requires a valid ComputeBuffer and positive dimensions");
     if (filter != rhi::FilterMode::Linear && filter != rhi::FilterMode::Nearest)
         throw std::invalid_argument("ImGui texture filter must be linear or nearest");
     if (byteOffset % 4u != 0u)

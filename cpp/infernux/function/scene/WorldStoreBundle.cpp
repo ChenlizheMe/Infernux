@@ -22,8 +22,7 @@ std::atomic<SceneManager *> s_publishedSceneManager{nullptr};
 } // namespace
 
 WorldStoreBundle::WorldStoreBundle(bool allocateCdsArena)
-    : components(std::make_shared<ComponentRegistry>()),
-      transforms(std::make_unique<TransformECSStore>()),
+    : components(std::make_shared<ComponentRegistry>()), transforms(std::make_unique<TransformECSStore>()),
       physics(std::make_unique<PhysicsECSStore>()),
       cdsArenaId(allocateCdsArena ? ComponentDataStore::Instance().AcquireArena() : 0u)
 {

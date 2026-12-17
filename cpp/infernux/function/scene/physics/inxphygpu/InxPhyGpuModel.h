@@ -165,7 +165,7 @@ struct InxPhyGpuWorldInitialState
     std::vector<std::array<ModelVector, 3>> kinematicMotion;
     std::vector<ModelPose> staticPoses;
     std::vector<ModelWords> sceneJointParameters; // Per-world limits, drives, and captured anchors.
-    std::vector<ModelWords> sceneJointWatch; // Force/torque thresholds, observation, retained numerical state.
+    std::vector<ModelWords> sceneJointWatch;      // Force/torque thresholds, observation, retained numerical state.
     std::vector<ModelWords> sceneJointState;
     // Cooked material-row order: geometry rows, followed by explicit-pair rows.
     // Only numerical surface coefficients vary across a shared collision topology.

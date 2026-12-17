@@ -405,8 +405,7 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
             [](Scene &scene, GameObject *source, GameObject *parent, bool worldSpace,
                const std::optional<glm::vec3> &position, const std::optional<glm::quat> &rotation) {
                 InstantiationIds ids;
-                auto *root = scene.InstantiateGameObject(source, ids, parent, worldSpace,
-                                                         {position, rotation, {}, {}});
+                auto *root = scene.InstantiateGameObject(source, ids, parent, worldSpace, {position, rotation, {}, {}});
                 return py::make_tuple(py::cast(root, py::return_value_policy::reference),
                                       ToPythonInstantiationIds(ids));
             },
@@ -423,8 +422,7 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
             },
             py::arg("source"), py::arg("positions"), py::arg("rotations") = py::none(), py::arg("scales") = py::none(),
             py::arg("parent") = nullptr, py::arg("instantiate_in_world_space") = true, py::arg("return_objects") = true,
-            py::arg("return_ids") = false,
-            "Internal native bulk subtree clone used by the public Instantiate overload")
+            py::arg("return_ids") = false, "Internal native bulk subtree clone used by the public Instantiate overload")
         .def(
             "_instantiate_document",
             [](Scene &scene, const PythonDocument &document, GameObject *parent) {
@@ -816,14 +814,15 @@ void BindSceneManager(py::module_ &m)
                      bool playing;
                      bool paused;
                  };
-                 auto *state = new FastGuardState{&manager, expectedEpoch, expectedGeneration, expectedWorldId,
-                                                  expectedPlaying, expectedPaused};
+                 auto *state = new FastGuardState{&manager,        expectedEpoch,   expectedGeneration,
+                                                  expectedWorldId, expectedPlaying, expectedPaused};
                  py::capsule cap(state, "inx_fast_phase_guard",
                                  [](void *p) { delete static_cast<FastGuardState *>(p); });
                  static PyMethodDef s_methodDef = {
                      "_fast_phase_guard_call",
                      [](PyObject *self, PyObject *) -> PyObject * {
-                         const auto *st = static_cast<const FastGuardState *>(PyCapsule_GetPointer(self, "inx_fast_phase_guard"));
+                         const auto *st =
+                             static_cast<const FastGuardState *>(PyCapsule_GetPointer(self, "inx_fast_phase_guard"));
                          if (!st)
                              return nullptr;
                          const auto [ep, pl, pa, gn, hw] = st->mgr->GetSimulationState();
@@ -851,8 +850,8 @@ void BindSceneManager(py::module_ &m)
                      bool playing;
                      bool paused;
                  };
-                 auto *state = new LoopGuardState{&manager, expectedEpoch, expectedGeneration, expectedWorldId,
-                                                  expectedPlaying, expectedPaused};
+                 auto *state = new LoopGuardState{&manager,        expectedEpoch,   expectedGeneration,
+                                                  expectedWorldId, expectedPlaying, expectedPaused};
                  py::capsule cap(state, "inx_loop_phase_guard",
                                  [](void *p) { delete static_cast<LoopGuardState *>(p); });
                  static PyMethodDef s_loopDef = {
@@ -1105,7 +1104,8 @@ void BindSceneManager(py::module_ &m)
                 }
                 return result;
             },
-            "Return recent per-fixed-step lifecycle timestamps linking FixedUpdate, GPU/CPU physics, publication, snapshot, and presentation")
+            "Return recent per-fixed-step lifecycle timestamps linking FixedUpdate, GPU/CPU physics, publication, "
+            "snapshot, and presentation")
         .def(
             "get_physics_readback_stats",
             [](const SceneManager &, bool reset) {

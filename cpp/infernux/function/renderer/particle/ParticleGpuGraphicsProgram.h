@@ -79,8 +79,7 @@ class ParticleGpuGraphicsProgram final
 
     [[nodiscard]] Pipeline *Acquire(const MaterialPassPipelineDescriptor &pass,
                                     const GpuBillboardMaterialState &materialState,
-                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
-                                    bool prepareAsync);
+                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind, bool prepareAsync);
     [[nodiscard]] static bool Publish(Pipeline &pipeline);
 
     rhi::Device &m_device;

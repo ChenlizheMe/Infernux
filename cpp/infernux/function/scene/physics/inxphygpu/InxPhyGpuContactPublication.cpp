@@ -10,11 +10,12 @@
 namespace infernux::physics::inxphygpu
 {
 
-PhysicsContactPublication::Frame DecodeInxPhyGpuContactFrameFast(
-    const std::vector<InxPhyGpuContactReport> &reports, size_t geometryCount, const void *context,
-    PhysicsContactPublication::Surface (*resolveSurface)(const void *, uint32_t),
-    PhysicsContactPublication::Endpoint (*resolveGeometry)(const void *, uint32_t),
-    const PhysicsContactPublication::Policy &policy)
+PhysicsContactPublication::Frame
+DecodeInxPhyGpuContactFrameFast(const std::vector<InxPhyGpuContactReport> &reports, size_t geometryCount,
+                                const void *context,
+                                PhysicsContactPublication::Surface (*resolveSurface)(const void *, uint32_t),
+                                PhysicsContactPublication::Endpoint (*resolveGeometry)(const void *, uint32_t),
+                                const PhysicsContactPublication::Policy &policy)
 {
     PhysicsContactPublication::Frame result;
     result.policyVerified = true;
@@ -60,8 +61,7 @@ PhysicsContactPublication::Frame DecodeInxPhyGpuContactFrameFast(
                 if (!always) {
                     constexpr uint8_t collisionMask =
                         CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
-                    constexpr uint8_t triggerMask =
-                        TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
+                    constexpr uint8_t triggerMask = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
                     const uint8_t mask = trigger ? triggerMask : collisionMask;
                     if ((policy.totalReceiverMask & mask) == 0 ||
                         ((lookupInterest(gA) | lookupInterest(gB)) & mask) == 0)
@@ -121,8 +121,8 @@ PhysicsContactPublication::Frame DecodeInxPhyGpuContactFrameFast(
         if (endpoints[3] != NoModelIndex)
             b.subshape = endpoints[3];
         const size_t pointCount = policy.impulses && !trigger ? endPos - pos : 1u;
-        result.manifolds.push_back({std::move(a), std::move(b), trigger, result.points.size(),
-                                    static_cast<uint32_t>(pointCount)});
+        result.manifolds.push_back(
+            {std::move(a), std::move(b), trigger, result.points.size(), static_cast<uint32_t>(pointCount)});
         for (size_t k = pos; k < pos + pointCount; ++k) {
             const auto &point = reports[order[k].index];
             const float separation = (point.identity[3] & ContactReportUnknownSeparation) != 0

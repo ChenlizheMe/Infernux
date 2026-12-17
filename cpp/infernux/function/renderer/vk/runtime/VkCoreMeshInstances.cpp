@@ -137,9 +137,8 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
 
             skinData.boneOffset = appendPalette(palette);
             const auto *previous = m_previousMotionScratch[index];
-            skinData.previousBoneOffset = HasPreviousSkinPalette(previous, palette)
-                                              ? appendPalette(previous->skin.get())
-                                              : skinData.boneOffset;
+            skinData.previousBoneOffset =
+                HasPreviousSkinPalette(previous, palette) ? appendPalette(previous->skin.get()) : skinData.boneOffset;
             return skinData;
         };
 
@@ -164,15 +163,14 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
             range.instanceCount = static_cast<uint32_t>(totalEligible);
             range.instanceBuffer = streams[InstanceStreams::Models].buffer->GetBuffer();
             range.skinInstanceBuffer = streams[InstanceStreams::SkinInstances].buffer->GetBuffer();
-            range.instanceAuxBuffer = needsInstanceAuxiliary ? streams[InstanceStreams::Auxiliary].buffer->GetBuffer()
-                                                             : VK_NULL_HANDLE;
+            range.instanceAuxBuffer =
+                needsInstanceAuxiliary ? streams[InstanceStreams::Auxiliary].buffer->GetBuffer() : VK_NULL_HANDLE;
             range.lastUsedFrame = m_ensureFrameCounter;
             m_staticInstanceRanges.push_back(std::move(range));
         }
     }
     if (reusedStaticRange)
-        m_instanceWriteOffset =
-            std::max(m_instanceWriteOffset, static_cast<uint32_t>(requiredInstances));
+        m_instanceWriteOffset = std::max(m_instanceWriteOffset, static_cast<uint32_t>(requiredInstances));
     return writeBase;
 }
 

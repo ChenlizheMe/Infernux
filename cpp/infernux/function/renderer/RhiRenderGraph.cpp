@@ -63,12 +63,28 @@ struct RhiRenderGraph::Impl
         GraphFrameTransitions &layouts;
         const std::vector<uint32_t> &accessBindings;
 
-        [[nodiscard]] void *Adapter() const noexcept { return &view; }
-        [[nodiscard]] bool HasDraws() const noexcept { return true; }
-        [[nodiscard]] rhi::TransferCommandEncoder Transfer() const noexcept { return {}; }
-        [[nodiscard]] rhi::ComputePassContext::DispatchObserver DispatchObserver() const { return {}; }
-        void BeginBody(bool) const noexcept {}
-        void EndBody(bool) const noexcept {}
+        [[nodiscard]] void *Adapter() const noexcept
+        {
+            return &view;
+        }
+        [[nodiscard]] bool HasDraws() const noexcept
+        {
+            return true;
+        }
+        [[nodiscard]] rhi::TransferCommandEncoder Transfer() const noexcept
+        {
+            return {};
+        }
+        [[nodiscard]] rhi::ComputePassContext::DispatchObserver DispatchObserver() const
+        {
+            return {};
+        }
+        void BeginBody(bool) const noexcept
+        {
+        }
+        void EndBody(bool) const noexcept
+        {
+        }
 
         void BeginReplay(const GraphPassReplay &replay)
         {
@@ -87,10 +103,16 @@ struct RhiRenderGraph::Impl
         GraphFrameTransitions &layouts;
         const std::vector<uint32_t> &accessBindings;
 
-        [[nodiscard]] const rhi::CommandEncoder &Encoder() const noexcept { return encoder; }
+        [[nodiscard]] const rhi::CommandEncoder &Encoder() const noexcept
+        {
+            return encoder;
+        }
         // The borrowed-queue binding resolves the compiled accesses against
         // the current frame's physical resources at BeginReplay.
-        [[nodiscard]] ResolveGraphQueueBinding ResourceResolver() const noexcept { return {}; }
+        [[nodiscard]] ResolveGraphQueueBinding ResourceResolver() const noexcept
+        {
+            return {};
+        }
         [[nodiscard]] ViewPassBinding BindPass(const GraphPassRecording &prepared) const
         {
             return {encoder, prepared, view, layouts, accessBindings};
@@ -256,7 +278,7 @@ struct RhiRenderGraph::Impl
     }
 
     rhi::TextureDesc DescribeGraphTexture(const GraphTextureDesc &source, const rhi::RenderViewContext &viewContext,
-                                         bool storage) const
+                                          bool storage) const
     {
         rhi::TextureDesc description;
         const auto extent = source.ResolveExtent(width, height);
@@ -264,9 +286,9 @@ struct RhiRenderGraph::Impl
         description.height = extent.second;
         description.format = source.EffectiveFormat(viewContext);
         description.samples = static_cast<rhi::SampleCount>(source.EffectiveSamples(samples));
-        description.usage = rhi::TextureUsageFlags::Sampled |
-                            (source.IsDepth() ? rhi::TextureUsageFlags::DepthStencilAttachment
-                                              : rhi::TextureUsageFlags::ColorAttachment);
+        description.usage =
+            rhi::TextureUsageFlags::Sampled | (source.IsDepth() ? rhi::TextureUsageFlags::DepthStencilAttachment
+                                                                : rhi::TextureUsageFlags::ColorAttachment);
         if (storage)
             description.usage = description.usage | rhi::TextureUsageFlags::Storage;
         if (description.samples == rhi::SampleCount::One) {
@@ -280,8 +302,8 @@ struct RhiRenderGraph::Impl
     {
         const bool depth = rhi::IsDepthFormat(description.format);
         const bool storage = rhi::HasTextureUsage(description.usage, rhi::TextureUsageFlags::Storage);
-        auto imageView = rhi::WholeTexture2DView(
-            description, depth ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color);
+        auto imageView =
+            rhi::WholeTexture2DView(description, depth ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color);
         const auto allocation = rhi::CreateTextureWithView(
             device, description, imageView, [&](const rhi::TextureDesc &desc) { return device.CreateTexture(desc); });
         if (!allocation.texture.IsValid())
@@ -373,8 +395,8 @@ struct RhiRenderGraph::Impl
             const auto format = image.GetFormat();
             if (rhi::IsDepthFormat(format)) {
                 resource.type = GraphResourceType::DepthStencil;
-                resource.aspect = rhi::IsStencilFormat(format) ? rhi::TextureAspect::DepthStencil
-                                                              : rhi::TextureAspect::Depth;
+                resource.aspect =
+                    rhi::IsStencilFormat(format) ? rhi::TextureAspect::DepthStencil : rhi::TextureAspect::Depth;
             } else if (resource.texture.dimension == rhi::TextureDimension::Texture3D) {
                 resource.type = GraphResourceType::Texture3D;
             }
@@ -403,8 +425,8 @@ struct RhiRenderGraph::Impl
         const auto image = ViewAttachment(source, attachment);
         if (!image)
             return {};
-        const auto handle = ImportTextureStorage(*image, source == AccessSource::CameraAttachment ? "CameraViewport"
-                                                                                                 : "CameraViewportOutput");
+        const auto handle = ImportTextureStorage(
+            *image, source == AccessSource::CameraAttachment ? "CameraViewport" : "CameraViewportOutput");
         declaredBindings.try_emplace(handle.id, AccessBinding{source, static_cast<uint32_t>(attachment), 0});
         return handle;
     }
@@ -423,29 +445,30 @@ struct RhiRenderGraph::Impl
     GraphResourceHandle DeclareViewportCopy(uint32_t pass, GraphResourceHandle source, GraphResourceHandle destination,
                                             rhi::TextureAspect aspect, GraphViewportCopyDirection direction)
     {
-        auto transfer = PrepareGraphViewportTransfer(viewport, aspect, direction, program.Resource(destination.id).texture);
-        const bool native = RenderGraphRegionCopier::CanTransferRegion(
-            program.Resource(source.id).texture.format, program.Resource(destination.id).texture.format,
-            transfer.textureSamples);
-        const auto output = DeclareGraphTransfer(program, pass, transfer, source, destination,
-            native ? GraphTransferEncoding::Copy : GraphTransferEncoding::RasterRegion);
+        auto transfer =
+            PrepareGraphViewportTransfer(viewport, aspect, direction, program.Resource(destination.id).texture);
+        const bool native = RenderGraphRegionCopier::CanTransferRegion(program.Resource(source.id).texture.format,
+                                                                       program.Resource(destination.id).texture.format,
+                                                                       transfer.textureSamples);
+        const auto output =
+            DeclareGraphTransfer(program, pass, transfer, source, destination,
+                                 native ? GraphTransferEncoding::Copy : GraphTransferEncoding::RasterRegion);
         program.Declarations()[pass].sideEffect = true;
         auto &commands = program.PassWork(pass).commands;
         if (native) {
-            commands = MakeGraphTransferCommands(std::move(transfer), source, output,
+            commands = MakeGraphTransferCommands(
+                std::move(transfer), source, output,
                 [this](GraphResourceHandle image, bool) -> GraphTransferResource {
                     return ViewportCopyImage(image)->GetTexture();
                 },
-                [this, aspect, direction] {
-                    return GraphViewportCopyRegion(viewport, aspect, direction);
-                });
+                [this, aspect, direction] { return GraphViewportCopyRegion(viewport, aspect, direction); });
         } else {
             const auto index = viewportRasterCopies.size();
             viewportRasterCopies.push_back({source, output, aspect, direction, transfer.textureSamples});
             commands = GraphPassWork::Commands([this, index](const rhi::CommandEncoder &encoder) {
                 const auto &copy = viewportRasterCopies[index];
                 regionCopier.CopyRegion(encoder, ViewportCopyImage(copy.source), ViewportCopyImage(copy.destination),
-                                       GraphViewportCopyRegion(viewport, copy.aspect, copy.direction), copy.samples);
+                                        GraphViewportCopyRegion(viewport, copy.aspect, copy.direction), copy.samples);
             });
         }
         return output;
@@ -500,9 +523,8 @@ struct RhiRenderGraph::Impl
 
     std::shared_ptr<RenderGraphWorkStorage> PrepareWorkBuffers(const RenderGraphDescription &description) const
     {
-        if (description.workBindings.empty() &&
-            std::all_of(description.buffers.begin(), description.buffers.end(),
-                        [](const auto &buffer) { return buffer.HasFrameBuffer(); }))
+        if (description.workBindings.empty() && std::all_of(description.buffers.begin(), description.buffers.end(),
+                                                            [](const auto &buffer) { return buffer.HasFrameBuffer(); }))
             return {};
         if (!computeHost)
             throw std::logic_error("A graph with buffers requires the renderer's compute host");
@@ -577,8 +599,7 @@ struct RhiRenderGraph::Impl
     }
 
     void CompileSchedule(RhiRenderGraph &owner, const GraphTextureDesc *shadowAtlas,
-                         const GraphResourceHandoffs &handoffs,
-                         FullscreenDeclarations &fullscreenDeclarations)
+                         const GraphResourceHandoffs &handoffs, FullscreenDeclarations &fullscreenDeclarations)
     {
         program.ResetDeclarations();
         declaredBindings.clear();
@@ -620,7 +641,8 @@ struct RhiRenderGraph::Impl
                 }
                 const auto format = declaration.texture.format;
                 declaration.aspect = rhi::IsStencilFormat(format) ? rhi::TextureAspect::DepthStencil
-                                    : rhi::IsDepthFormat(format) ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
+                                     : rhi::IsDepthFormat(format) ? rhi::TextureAspect::Depth
+                                                                  : rhi::TextureAspect::Color;
                 if (declaration.texture.dimension == rhi::TextureDimension::Texture3D)
                     declaration.type = GraphResourceType::Texture3D;
             }
@@ -628,7 +650,8 @@ struct RhiRenderGraph::Impl
                 GraphPersistentTextureImport binding{texture.AcquireRenderTextureGeneration(), texture.attachment};
                 if (imported == textures.end() || !binding.generation || !binding.Image() ||
                     binding.Image()->GetTexture() != imported->second->GetTexture())
-                    throw std::invalid_argument("Persistent graph import does not match its generation: " + texture.name);
+                    throw std::invalid_argument("Persistent graph import does not match its generation: " +
+                                                texture.name);
                 program.BindPersistentTexture(id, std::move(binding));
             }
             if (texture.role == GraphTextureRole::Persistent || texture.role == GraphTextureRole::TemporalWrite ||
@@ -638,7 +661,8 @@ struct RhiRenderGraph::Impl
         for (uint32_t index = 0; index < graph->buffers.size(); ++index) {
             const auto &buffer = graph->buffers[index];
             const bool transient = IsTransientBuffer(buffer);
-            const auto id = buffer.HasFrameBuffer() || transient ? newResource()
+            const auto id = buffer.HasFrameBuffer() || transient
+                                ? newResource()
                                 : program.ImportBuffer(GraphStorageIdentity(GetBuffer(buffer.name))).id;
             resources.emplace(buffer.name, id);
             declaredBindings.try_emplace(id, AccessBinding{AccessSource::Buffer, index, 0});
@@ -657,8 +681,11 @@ struct RhiRenderGraph::Impl
 
         auto &declarations = program.Declarations();
         const auto addPass = [&](std::string name, GraphPassType kind, std::optional<rhi::QueueRole> queue = {}) {
-            const auto id = program.AddPass({std::move(name), kind, device.GetDeviceId(), view.id,
-                                             rhi::SubmissionDomain::Frame, rhi::PipelineStage::AllCommands}, queue).id;
+            const auto id = program
+                                .AddPass({std::move(name), kind, device.GetDeviceId(), view.id,
+                                          rhi::SubmissionDomain::Frame, rhi::PipelineStage::AllCommands},
+                                         queue)
+                                .id;
             (void)program.DeclarePassWork(id);
             return id;
         };
@@ -683,8 +710,8 @@ struct RhiRenderGraph::Impl
         using Attachment = GraphTextureAttachment;
         using CopyDirection = GraphViewportCopyDirection;
         using Aspect = rhi::TextureAspect;
-        const auto copyViewport = [&](const char *name, GraphResourceHandle from, GraphResourceHandle to,
-                                      Aspect aspect, CopyDirection direction) {
+        const auto copyViewport = [&](const char *name, GraphResourceHandle from, GraphResourceHandle to, Aspect aspect,
+                                      CopyDirection direction) {
             if (!from.IsValid() || !to.IsValid() || from.id == to.id)
                 return;
             const auto pass = addPass(name, GraphPassType::Copy, rhi::QueueRole::Graphics);
@@ -697,9 +724,9 @@ struct RhiRenderGraph::Impl
         const auto outerDepth = ImportViewAttachment(AccessSource::ViewportAttachment, Attachment::Depth);
         const auto localRaster = ImportViewAttachment(AccessSource::CameraAttachment, Attachment::Color);
         const auto localDepth = ImportViewAttachment(AccessSource::CameraAttachment, Attachment::Depth);
-        const auto restore = PlanGraphViewportCopies(viewport, CopyDirection::Restore,
-                                                       cameraClear && cameraClear->clearColor,
-                                                       cameraClear && cameraClear->clearDepth);
+        const auto restore =
+            PlanGraphViewportCopies(viewport, CopyDirection::Restore, cameraClear && cameraClear->clearColor,
+                                    cameraClear && cameraClear->clearDepth);
         if (restore.color)
             copyViewport("__ViewportRestoreColor", outerRaster, localRaster, Aspect::Color, CopyDirection::Restore);
         if (restore.depth)
@@ -734,11 +761,10 @@ struct RhiRenderGraph::Impl
             for (uint32_t index = 0; index < forwardPlusBuffers.size(); ++index)
                 forwardPlusBuffers[index] = frameBinding(AccessSource::LightGrid, index);
             const auto id = addPass("ForwardPlus/Geometry/Build", GraphPassType::Compute);
-            lighting::DeclareForwardPlusBuild(program, id, forwardPlusResources,
-                [](const void *adapter) {
-                    const auto *work = static_cast<const ViewRecording *>(adapter)->forwardPlus;
-                    return work ? *work : lighting::ForwardPlusGraphWork{};
-                });
+            lighting::DeclareForwardPlusBuild(program, id, forwardPlusResources, [](const void *adapter) {
+                const auto *work = static_cast<const ViewRecording *>(adapter)->forwardPlus;
+                return work ? *work : lighting::ForwardPlusGraphWork{};
+            });
             steps.push_back({UINT32_MAX});
             inputReads.emplace_back();
         }
@@ -755,11 +781,14 @@ struct RhiRenderGraph::Impl
                 const auto &emitter = (*particleEmitters)[index];
                 particleResources[index] = particle::DeclareParticleViewGraph(
                     program, std::shared_ptr<const particle::ParticleViewGraphEmitter>(particleEmitters, &emitter),
-                    [&](const std::string &prefix, ParticleSlot slot, const particle::ParticleViewBufferBinding &binding) {
+                    [&](const std::string &prefix, ParticleSlot slot,
+                        const particle::ParticleViewBufferBinding &binding) {
                         const auto element = static_cast<uint32_t>(slot);
                         const auto name = binding.name ? prefix + binding.name : prefix + std::to_string(element);
-                        const auto handle = ImportBufferStorage(name, binding.handle, binding.bytes, binding.graphLocal);
-                        declaredBindings.try_emplace(handle.id, AccessBinding{AccessSource::ParticleStage, index, element});
+                        const auto handle =
+                            ImportBufferStorage(name, binding.handle, binding.bytes, binding.graphLocal);
+                        declaredBindings.try_emplace(handle.id,
+                                                     AccessBinding{AccessSource::ParticleStage, index, element});
                         particleDrawBindings[index][element] = frameBinding(AccessSource::ParticleDraw, index, element);
                         return handle;
                     },
@@ -768,18 +797,21 @@ struct RhiRenderGraph::Impl
                         inputReads.emplace_back();
                         return addPass(name, GraphPassType::Compute);
                     },
-                    [](const void *adapter) { return static_cast<const ViewRecording *>(adapter)->particles->cullingMask; },
-                    [](const void *adapter, particle::ParticleViewStage::Operation) -> const particle::ParticleViewFrame & {
+                    [](const void *adapter) {
+                        return static_cast<const ViewRecording *>(adapter)->particles->cullingMask;
+                    },
+                    [](const void *adapter,
+                       particle::ParticleViewStage::Operation) -> const particle::ParticleViewFrame & {
                         return *static_cast<const ViewRecording *>(adapter)->particles;
                     });
                 const auto &vertices = emitter.entry.renderer->StaticVertexStorageBuffers();
                 for (uint32_t slot = 0; slot < vertices.size(); ++slot) {
                     if (!vertices[slot].buffer.IsValid())
                         continue;
-                    const auto resource = ImportBufferStorage("ParticleVertex", vertices[slot].buffer,
-                                                              vertices[slot].byteSize);
-                    auto read = DescribeGraphBufferAccess(resource, rhi::Access::ShaderRead,
-                                                          rhi::PipelineStage::VertexShader);
+                    const auto resource =
+                        ImportBufferStorage("ParticleVertex", vertices[slot].buffer, vertices[slot].byteSize);
+                    auto read =
+                        DescribeGraphBufferAccess(resource, rhi::Access::ShaderRead, rhi::PipelineStage::VertexShader);
                     read.binding = frameBinding(AccessSource::ParticleVertex, index, slot).id;
                     particleVertexReads[index].push_back(read);
                 }
@@ -788,10 +820,9 @@ struct RhiRenderGraph::Impl
         auto sunMasks = ResolveGraphSunShadowMasks(*graph);
         GraphSampleResolves sampleResolves;
         std::vector<uint32_t> colorWriters(graph->textures.size(), UINT32_MAX);
-        const bool hasMultisampledTextures = std::any_of(graph->textures.begin(), graph->textures.end(),
-                                                         [&](const auto &texture) {
-            return texture.EffectiveSamples(samples) > 1;
-        });
+        const bool hasMultisampledTextures =
+            std::any_of(graph->textures.begin(), graph->textures.end(),
+                        [&](const auto &texture) { return texture.EffectiveSamples(samples) > 1; });
         const auto resolve = [&](uint32_t index, bool finalUse = false, bool exportResult = false) {
             const auto &texture = graph->textures[index];
             const auto source = versions.Latest(resources.at(texture.name));
@@ -818,20 +849,21 @@ struct RhiRenderGraph::Impl
                 }
                 target.resource = versions.Latest(target.resource);
                 if (finalUse && !depth) {
-                    if (const auto folded = FoldGraphColorResolve(program, colorWriters[index], {source, index, extent},
-                                                                 target)) {
+                    if (const auto folded =
+                            FoldGraphColorResolve(program, colorWriters[index], {source, index, extent}, target)) {
                         steps[folded->pass].resolveTexture = index;
                         return *folded;
                     }
                 }
-                const auto encoding = depth ? GraphResolveEncoding::DepthCompute : GraphResolveEncoding::ColorAttachment;
+                const auto encoding =
+                    depth ? GraphResolveEncoding::DepthCompute : GraphResolveEncoding::ColorAttachment;
                 const auto pass = addPass(depth ? "ResolveDepth" : "ResolveColor", ResolvePassType(encoding),
                                           rhi::QueueRole::Graphics);
                 steps.push_back({UINT32_MAX, UINT32_MAX, index});
                 inputReads.emplace_back();
-                return DeclareGraphSampleResolve(program, pass, encoding, {source, index, extent}, target,
-                                                 texture.EffectiveSamples(samples), depthResolver,
-                    [this, index](GraphResourceHandle, bool output) {
+                return DeclareGraphSampleResolve(
+                    program, pass, encoding, {source, index, extent}, target, texture.EffectiveSamples(samples),
+                    depthResolver, [this, index](GraphResourceHandle, bool output) {
                         const auto &name = graph->textures[index].name;
                         const auto &image = (output ? resolved : textures).at(name);
                         return GraphSampleResolveImage{image->GetTexture(), image->GetView()};
@@ -858,7 +890,7 @@ struct RhiRenderGraph::Impl
             };
             if (raster) {
                 layout = RhiRenderGraph::PrepareRasterPass(*graph, source, width, height, shadowAtlas,
-                                                         std::move(sunMasks[index]));
+                                                           std::move(sunMasks[index]));
                 if (UsesParticleDepth(source, layout)) {
                     const auto depth = TextureIndex(layout.depth);
                     const auto &texture = graph->textures[depth];
@@ -873,8 +905,8 @@ struct RhiRenderGraph::Impl
                     if (draws.empty())
                         draws.resize(source.commands.size());
                     auto &declaration = draws[drawIndex];
-                    declaration.program = draw.fullscreenProgram ? draw.fullscreenProgram
-                                                                 : fullscreen.AcquireProgram(draw.shaderName);
+                    declaration.program =
+                        draw.fullscreenProgram ? draw.fullscreenProgram : fullscreen.AcquireProgram(draw.shaderName);
                     if (!declaration.program)
                         continue;
                     declaration.bindings = PrepareGraphFullscreenBindings(*graph, source, draw, *declaration.program);
@@ -884,7 +916,8 @@ struct RhiRenderGraph::Impl
                         const auto imported = textures.find(input.texture->name);
                         const auto format = imported == textures.end() ? input.texture->EffectiveFormat(view)
                                                                        : imported->second->GetFormat();
-                        const bool useResolve = hasMultisampledTextures && !input.texture->IsWorldRayPage() &&
+                        const bool useResolve =
+                            hasMultisampledTextures && !input.texture->IsWorldRayPage() &&
                             ResolveGraphFullscreenTexture(input, format, samples).resolve != GraphSampleResolve::None;
                         sampledReads.push_back(sample(*input.texture, useResolve));
                     }
@@ -932,8 +965,8 @@ struct RhiRenderGraph::Impl
                     const int32_t queue = emitter.renderQueue;
                     for (const auto &draw : source.commands) {
                         const bool shadow = draw.type == GraphCommandType::DrawShadowCasters;
-                        const bool color = draw.type == GraphCommandType::DrawRenderers &&
-                                           !draw.rendererSelection && !draw.overrideMaterialValue;
+                        const bool color = draw.type == GraphCommandType::DrawRenderers && !draw.rendererSelection &&
+                                           !draw.overrideMaterialValue;
                         if (queue < draw.queueMin || queue > draw.queueMax || (!shadow && !color) ||
                             (shadow && (!entry.semantics.castShadows || !entry.renderer->CanCastShadows())))
                             continue;
@@ -946,7 +979,8 @@ struct RhiRenderGraph::Impl
                         };
                         readParticle(ParticleSlot::Instances, Access::ShaderRead, PipelineStage::VertexShader);
                         readParticle(emitter.RenderIndices(!shadow), Access::ShaderRead, PipelineStage::VertexShader);
-                        readParticle(emitter.IndirectArguments(!shadow), Access::IndirectRead, PipelineStage::DrawIndirect);
+                        readParticle(emitter.IndirectArguments(!shadow), Access::IndirectRead,
+                                     PipelineStage::DrawIndirect);
                         if (!shadow && entry.cullMode == particle::GpuParticleCullMode::RibbonSegments)
                             readParticle(ParticleSlot::SourceIndices, Access::ShaderRead, PipelineStage::VertexShader);
                         for (auto read : particleVertexReads[emitterIndex]) {
@@ -973,8 +1007,7 @@ struct RhiRenderGraph::Impl
                 for (const auto &name : source.readTextures)
                     read(name);
             }
-            if (const auto accesses = materialDependencies.find(source.name);
-                accesses != materialDependencies.end()) {
+            if (const auto accesses = materialDependencies.find(source.name); accesses != materialDependencies.end()) {
                 for (const auto id : accesses->second)
                     pass.reads.push_back(DescribeGraphSampledRead(versions.Latest(id), false, rasterShaders));
             }
@@ -1033,9 +1066,9 @@ struct RhiRenderGraph::Impl
                     writes.erase(extra);
                 }
                 const bool rasterCopy = transfer->type == GraphCommandType::CopyTexture &&
-                    !RenderGraphRegionCopier::CanTransferRegion(program.Resource(from.id).texture.format,
-                                                                program.Resource(to.id).texture.format,
-                                                                transfer->textureSamples);
+                                        !RenderGraphRegionCopier::CanTransferRegion(
+                                            program.Resource(from.id).texture.format,
+                                            program.Resource(to.id).texture.format, transfer->textureSamples);
                 const auto encoding = rasterCopy ? GraphTransferEncoding::RasterRegion : GraphTransferEncoding::Copy;
                 const auto output = DeclareGraphTransfer(program, passId, *transfer, from, to, encoding);
                 auto &commands = program.DeclarePassWork(passId).commands;
@@ -1047,7 +1080,8 @@ struct RhiRenderGraph::Impl
                                                 std::get<rhi::TextureCopyRegion>(copy.region), copy.textureSamples);
                     });
                 } else {
-                    commands = MakeGraphTransferCommands(std::move(*transfer), from, output,
+                    commands = MakeGraphTransferCommands(
+                        std::move(*transfer), from, output,
                         [this](GraphResourceHandle handle, bool texture) -> GraphTransferResource {
                             const auto binding = declaredBindings.at(handle.id).index;
                             if (texture)
@@ -1097,19 +1131,20 @@ struct RhiRenderGraph::Impl
             const auto &source = EffectivePass(index);
             const auto *command = source.PrimaryCommand();
             if (command && command->type == GraphCommandType::ComputeWork) {
-                DeclareAuthoredGraphWork(program, *graph, source, view, index, {
-                    [&](const std::string &name, uint32_t dispatch) {
-                        steps.push_back({index, dispatch});
-                        inputReads.emplace_back();
-                        return addPass(name, GraphPassType::Compute);
-                    },
-                    [&](const GraphWorkAccess &access) {
-                        if (access.Reads())
-                            addInput(access.resource, inputReads.back());
-                        return versions.Latest(resources.at(access.resource));
-                    },
-                    [this]() -> const RenderGraphWorkStorage & { return *workStorage; },
-                });
+                DeclareAuthoredGraphWork(program, *graph, source, view, index,
+                                         {
+                                             [&](const std::string &name, uint32_t dispatch) {
+                                                 steps.push_back({index, dispatch});
+                                                 inputReads.emplace_back();
+                                                 return addPass(name, GraphPassType::Compute);
+                                             },
+                                             [&](const GraphWorkAccess &access) {
+                                                 if (access.Reads())
+                                                     addInput(access.resource, inputReads.back());
+                                                 return versions.Latest(resources.at(access.resource));
+                                             },
+                                             [this]() -> const RenderGraphWorkStorage & { return *workStorage; },
+                                         });
             } else {
                 declareRasterOrCopy(index);
             }
@@ -1117,7 +1152,8 @@ struct RhiRenderGraph::Impl
         const auto output = TextureIndex(graph->outputTexture);
         const auto &outputTexture = graph->textures[output];
         const auto graphOutput = outputTexture.NeedsSampleResolve(samples, false, outputTexture.EffectiveFormat(view))
-                                     ? resolve(output, true) : versions.Latest(resources.at(graph->outputTexture));
+                                     ? resolve(output, true)
+                                     : versions.Latest(resources.at(graph->outputTexture));
         if (cameraTarget) {
             for (uint32_t index = 0; index < graph->textures.size(); ++index) {
                 const auto &texture = graph->textures[index];
@@ -1142,10 +1178,11 @@ struct RhiRenderGraph::Impl
         exportPass.sideEffect = true;
         const bool presents = view.output == rhi::RenderOutputKind::PresentationImage;
         const auto finalLayout = presents ? Layout::Present
-                               : rhi::IsDepthFormat(program.Resource(graphOutput.id).texture.format)
+                                 : rhi::IsDepthFormat(program.Resource(graphOutput.id).texture.format)
                                      ? Layout::DepthStencilReadOnly
                                      : Layout::ShaderReadOnly;
-        DeclareGraphTextureHandoff(exportPass, versions.Latest(graphOutput), finalLayout, rhi::RenderTextureSampleStages);
+        DeclareGraphTextureHandoff(exportPass, versions.Latest(graphOutput), finalLayout,
+                                   rhi::RenderTextureSampleStages);
         DeclareGraphTextureHandoff(exportPass, versions.Latest(outerColor), Layout::ShaderReadOnly,
                                    rhi::RenderTextureSampleStages);
         if (outerRaster != outerColor)
@@ -1212,7 +1249,7 @@ struct RhiRenderGraph::Impl
     }
 
     std::vector<bool> AllocateFrameResources(const std::unordered_map<std::string, uint32_t> &ids,
-                                            const GraphTextureDesc *shadowAtlas)
+                                             const GraphTextureDesc *shadowAtlas)
     {
         std::vector<GraphTransientStorage> storage;
         std::vector<bool> disposable(program.ResourceVersions().Size());
@@ -1269,8 +1306,14 @@ struct RhiRenderGraph::Impl
         const auto binding = description.role != GraphTextureRole::Transient ? target.binding : UINT32_MAX;
         if (!useResolved && IsHistory(description))
             historyAttachmentBindings.try_emplace(description.name, binding);
-        return {id, texture.GetView(), texture.GetFormat(), allocation.samples,
-                std::max(1u, allocation.width >> mip), std::max(1u, allocation.height >> mip), disposable[id], binding};
+        return {id,
+                texture.GetView(),
+                texture.GetFormat(),
+                allocation.samples,
+                std::max(1u, allocation.width >> mip),
+                std::max(1u, allocation.height >> mip),
+                disposable[id],
+                binding};
     }
 
     void CompileFullscreenCommand(Pass &pass, size_t commandIndex, const GraphPassDesc &source,
@@ -1282,8 +1325,8 @@ struct RhiRenderGraph::Impl
             throw std::invalid_argument("Fullscreen asset is unavailable: " + command.shaderName);
         prepared.parameters = std::move(declaration.bindings.parameters);
         const auto &inputs = declaration.bindings.inputs;
-        prepared.pipeline = fullscreen.PreparePipeline(
-            GraphFullscreenPipelineKey(source, command, pass.material, declaration.program));
+        prepared.pipeline =
+            fullscreen.PreparePipeline(GraphFullscreenPipelineKey(source, command, pass.material, declaration.program));
         pipelinesReady &= prepared.pipeline->TryPublish();
         prepared.parameterBlock = command.parameterBlock;
         for (const auto &[name, value] : command.parameters)
@@ -1319,12 +1362,14 @@ struct RhiRenderGraph::Impl
                 const auto pageClass = textureDesc.role == GraphTextureRole::WorldRayColorPages
                                            ? raytracing::RayTexturePageClass::Color
                                            : raytracing::RayTexturePageClass::Data;
-                prepared.worldRayPageInputs.push_back({static_cast<uint32_t>(prepared.inputs.size()), texIdx, pageClass});
+                prepared.worldRayPageInputs.push_back(
+                    {static_cast<uint32_t>(prepared.inputs.size()), texIdx, pageClass});
                 prepared.inputs.emplace_back();
                 continue;
             }
             const bool useResolve = use.resolve != GraphSampleResolve::None;
-            const auto texture = useResolve ? ResolveSampledTexture(textureDesc, viewContext) : textures.at(resourceName);
+            const auto texture =
+                useResolve ? ResolveSampledTexture(textureDesc, viewContext) : textures.at(resourceName);
             if (IsHistory(textureDesc))
                 prepared.historyInputs.push_back({static_cast<uint32_t>(prepared.inputs.size()), texIdx});
             else
@@ -1363,8 +1408,8 @@ struct RhiRenderGraph::Impl
             if (source.commands[commandIndex].type == GraphCommandType::FullscreenQuad)
                 CompileFullscreenCommand(pass, commandIndex, source, viewContext, declarations[commandIndex]);
         if (!graph->passes[index].commands.empty()) {
-            program.PassWork(pass.rasterPass).commands = GraphPassWork::AdapterCommands(
-                [this, index](const GraphPassCommandsContext &context) {
+            program.PassWork(pass.rasterPass).commands =
+                GraphPassWork::AdapterCommands([this, index](const GraphPassCommandsContext &context) {
                     RecordRasterCommands(index, context.graphics, *static_cast<const ViewRecording *>(context.adapter));
                 });
         }
@@ -1398,7 +1443,8 @@ struct RhiRenderGraph::Impl
                 const auto &binding = frame.buffers[static_cast<size_t>(bufferDesc.frameBuffer)];
                 if (!binding.buffer.IsValid())
                     throw std::logic_error("A fullscreen view frame buffer is unavailable");
-                const auto range = sourceBuffer.layout.BindRange(bufferDesc, binding.byteSize, device.GetCapabilities());
+                const auto range =
+                    sourceBuffer.layout.BindRange(bufferDesc, binding.byteSize, device.GetCapabilities());
                 input.buffer = binding.buffer;
                 input.byteOffset = binding.offset + range.offset;
                 input.byteSize = range.size;
@@ -1419,8 +1465,8 @@ struct RhiRenderGraph::Impl
                 const auto &texture = textures.at(textureDesc.name);
                 input.view = texture->GetView();
                 input.sampler = texture->GetSampler();
-                input.historyValid = textureDesc.role == GraphTextureRole::TemporalRead &&
-                                     histories.at(textureDesc.temporalKey).valid;
+                input.historyValid =
+                    textureDesc.role == GraphTextureRole::TemporalRead && histories.at(textureDesc.temporalKey).valid;
             }
             fullscreen.DrawProgram(commands, draw.pipeline->Entry(), draw.inputs.data(), draw.parameters, nullptr,
                                    passView);
@@ -1504,8 +1550,8 @@ struct RhiRenderGraph::Impl
                 continue;
             const auto &raster = RasterAttachments(pass);
             if (source.clearColor)
-                program.UpdateRasterClearColor(pass.rasterPass, {source.clearColorR, source.clearColorG,
-                                                                source.clearColorB, source.clearColorA});
+                program.UpdateRasterClearColor(
+                    pass.rasterPass, {source.clearColorR, source.clearColorG, source.clearColorB, source.clearColorA});
             const auto &depth = pass.raster.depth;
             if (!depth.empty())
                 program.UpdateRasterClearDepth(pass.rasterPass, source.clearDepthValue, raster.depth.clearStencil);
@@ -1561,7 +1607,8 @@ struct RhiRenderGraph::Impl
     }
 
     std::vector<uint32_t> BindAccesses(GraphFrameTransitions &transitions, const FrameBuffers &frameBuffers,
-                                       const LightGridBindings &gridBuffers, const SceneMeshVisibilityFrame *meshVisibility,
+                                       const LightGridBindings &gridBuffers,
+                                       const SceneMeshVisibilityFrame *meshVisibility,
                                        const raytracing::RayWorldMaterialPublication *materials,
                                        uint32_t particleLayerMask) const
     {
@@ -1674,8 +1721,8 @@ struct RhiRenderGraph::Impl
 };
 
 GraphRasterPassPlan RhiRenderGraph::PrepareRasterPass(const RenderGraphDescription &graph, const GraphPassDesc &pass,
-                                                       uint32_t width, uint32_t height,
-                                                       const GraphTextureDesc *viewShadow, std::string sunShadowMask)
+                                                      uint32_t width, uint32_t height,
+                                                      const GraphTextureDesc *viewShadow, std::string sunShadowMask)
 {
     GraphRasterPassPlan plan;
     auto &raster = plan.attachments;
@@ -1684,9 +1731,9 @@ GraphRasterPassPlan RhiRenderGraph::PrepareRasterPass(const RenderGraphDescripti
     raster.height = extent.second;
     const auto *command = pass.PrimaryCommand();
     const auto colorLoad = GraphColorAttachmentLoad(pass.clearColor, command);
-    const auto clearColor =
-        pass.clearColor ? std::array{pass.clearColorR, pass.clearColorG, pass.clearColorB, pass.clearColorA}
-                        : std::array<float, 4>{};
+    const auto clearColor = pass.clearColor
+                                ? std::array{pass.clearColorR, pass.clearColorG, pass.clearColorB, pass.clearColorA}
+                                : std::array<float, 4>{};
     raster.colors[0].load = colorLoad;
     raster.colors[0].clear = clearColor;
     for (const auto &[slot, name] : pass.writeColors) {
@@ -1701,8 +1748,8 @@ GraphRasterPassPlan RhiRenderGraph::PrepareRasterPass(const RenderGraphDescripti
         plan.depth = depth->name;
         raster.depth.readOnly = true;
     }
-    raster.depth.load = pass.clearDepth && !raster.depth.readOnly ? rhi::AttachmentLoad::Clear
-                                                                 : rhi::AttachmentLoad::Load;
+    raster.depth.load =
+        pass.clearDepth && !raster.depth.readOnly ? rhi::AttachmentLoad::Clear : rhi::AttachmentLoad::Load;
     raster.depth.clear = pass.clearDepthValue;
     plan.implicitViewColor = UsesImplicitCameraColor(pass);
     if (plan.implicitViewColor) {
@@ -1717,8 +1764,7 @@ GraphRasterPassPlan RhiRenderGraph::PrepareRasterPass(const RenderGraphDescripti
         plan.viewShadow = viewShadow->name;
     plan.sunShadowMask = std::move(sunShadowMask);
     const auto addRead = [&](const std::string &name) {
-        if (name.empty() || pass.WritesTexture(name) ||
-            (plan.implicitViewColor && name == plan.colorOutputs[0]) ||
+        if (name.empty() || pass.WritesTexture(name) || (plan.implicitViewColor && name == plan.colorOutputs[0]) ||
             std::any_of(plan.textureReads.begin(), plan.textureReads.end(),
                         [&](const auto &read) { return read.name == name; }))
             return;
@@ -1806,19 +1852,19 @@ void RhiRenderGraph::ConfigureScreenDirectionalShadow(const RenderGraphDescripti
     bool canOverride = false;
     const auto masks = ResolveGraphSunShadowMasks(graph);
     if (const auto shadow = ResolveNeutralSunShadowElision(graph, masks);
-        shadow && std::all_of(masks.begin(), masks.end(), [&](const auto &name) {
-            return name.empty() || name == shadow->mask;
-        })) {
+        shadow && std::all_of(masks.begin(), masks.end(),
+                              [&](const auto &name) { return name.empty() || name == shadow->mask; })) {
         history = shadow->historyKey;
         const auto &moments = *graph.passes[shadow->momentsPass].PrimaryCommand();
         // The mobile shaders use their fixed primary-light contract.
-        canOverride =
-            std::none_of(moments.parameters.begin(), moments.parameters.end(), [](const auto &param) {
-                return param.first == "mobile_fast" || param.first == "mobile_low";
-            }) && std::none_of(graph.passes.begin(), graph.passes.end(), [](const auto &pass) {
-                const auto *command = pass.PrimaryCommand();
-                return command && command->shaderName == "infernux/internal/deferred_linear_lighting_mobile";
-            });
+        canOverride = std::none_of(moments.parameters.begin(), moments.parameters.end(),
+                                   [](const auto &param) {
+                                       return param.first == "mobile_fast" || param.first == "mobile_low";
+                                   }) &&
+                      std::none_of(graph.passes.begin(), graph.passes.end(), [](const auto &pass) {
+                          const auto *command = pass.PrimaryCommand();
+                          return command && command->shaderName == "infernux/internal/deferred_linear_lighting_mobile";
+                      });
     }
     if (history == m_screenShadowHistory && canOverride == m_screenShadowCanOverride)
         return;
@@ -1848,11 +1894,12 @@ uint32_t RhiRenderGraph::UpdateScreenDirectionalShadow(const std::vector<Canonic
             lightOverride = static_cast<uint32_t>(light - directional.begin()) + 1;
     }
     const bool valid = light != directional.end() && hasAtlasShadow(*light);
-    const uint64_t identity = valid ? (uint64_t(light->identityAndShadow.x) |
-                                       (uint64_t(light->identityAndShadow.y) << 32u)) : 0;
+    const uint64_t identity =
+        valid ? (uint64_t(light->identityAndShadow.x) | (uint64_t(light->identityAndShadow.y) << 32u)) : 0;
     const uint32_t mode = valid ? light->metadata.z : noShadows;
     if (identity != m_screenShadowLight || mode != m_screenShadowMode) {
-        if (const auto found = m_histories->Entries().find(m_screenShadowHistory); found != m_histories->Entries().end())
+        if (const auto found = m_histories->Entries().find(m_screenShadowHistory);
+            found != m_histories->Entries().end())
             found->second.Invalidate();
         m_screenShadowLight = identity;
         m_screenShadowMode = mode;
@@ -1873,7 +1920,8 @@ void RhiRenderGraph::PrepareResourceHandoffs(const RenderGraphDescription &graph
                     {texture.name, rhi::TextureLayout::ShaderReadOnly, history->second.sampleStages, true});
         } else if (texture.role == GraphTextureRole::Persistent) {
             const GraphPersistentTextureImport binding{texture.AcquireRenderTextureGeneration(), texture.attachment};
-            m_handoffs.textures.push_back({texture.name, binding.InitialState().layout, rhi::RenderTextureSampleStages});
+            m_handoffs.textures.push_back(
+                {texture.name, binding.InitialState().layout, rhi::RenderTextureSampleStages});
         }
     }
     for (const auto &buffer : graph.buffers)
@@ -1901,8 +1949,8 @@ bool RhiRenderGraph::RecordExternalReleases(const rhi::CommandEncoder &encoder, 
 }
 
 bool RhiRenderGraph::RecordCompiledBatch(uint32_t batch, const rhi::CommandEncoder &encoder,
-                                        const GraphPassRecorder &record, const ResolveGraphQueueBinding &resolve,
-                                        rhi::QueueRole borrowed, const GraphBatchPhaseObserver &observePhase) const
+                                         const GraphPassRecorder &record, const ResolveGraphQueueBinding &resolve,
+                                         rhi::QueueRole borrowed, const GraphBatchPhaseObserver &observePhase) const
 {
     if (!encoder.IsValid() || !m_program->IsCompiled() || batch >= m_program->Plan().batches.size())
         return false;
@@ -1952,15 +2000,15 @@ const char *RhiRenderGraph::PassName(uint32_t pass) const noexcept
 }
 
 void RhiRenderGraph::RecordPassWork(uint32_t head, const rhi::CommandEncoder &encoder, const char *name, void *adapter,
-                                   rhi::TransferCommandEncoder transfer,
-                                   const rhi::ComputePassContext::DispatchObserver &observe,
-                                   const rhi::GraphicsCommandEncoder &graphics) const
+                                    rhi::TransferCommandEncoder transfer,
+                                    const rhi::ComputePassContext::DispatchObserver &observe,
+                                    const rhi::GraphicsCommandEncoder &graphics) const
 {
     m_program->RecordPassWork(head, encoder, name, adapter, transfer, observe, graphics);
 }
 
 void RhiRenderGraph::RecordOnQueue(const rhi::CommandEncoder &encoder, rhi::QueueRole queue,
-                                  const GraphPassRecorder &record, const ResolveGraphQueueBinding &resolve) const
+                                   const GraphPassRecorder &record, const ResolveGraphQueueBinding &resolve) const
 {
     if (queue == rhi::QueueRole::Count)
         throw std::invalid_argument("Serial graph recording needs the encoder queue");
@@ -1974,9 +2022,8 @@ RenderViewAccess RhiRenderGraph::GetResourceAccess() const
     if (!s.pipelinesReady) {
         s.pipelinesReady = PrepareGraphWorkPipelines(*s.graph, s.liveWork);
         if (s.requiresDepthResolve && !s.depthResolver.IsValid()) {
-            auto program = s.depthPrograms.TryAcquire(s.device, [] {
-                return LoadBuiltinSceneProgram(BuiltinSceneProgram::DepthResolve);
-            });
+            auto program = s.depthPrograms.TryAcquire(
+                s.device, [] { return LoadBuiltinSceneProgram(BuiltinSceneProgram::DepthResolve); });
             if (program)
                 s.depthResolver.Initialize(std::move(program));
             else
@@ -2017,10 +2064,10 @@ RenderViewAccess RhiRenderGraph::GetResourceAccess() const
         const auto *resource = s.textures.at(texture.name).get();
         if (publishesWrite(resource))
             continue;
-        const auto reads =
-            texture.name == s.graph->outputTexture || texture.name == s.graph->linearOutputTexture ||
-            std::any_of(s.order.begin(), s.order.end(),
-                        [&](uint32_t index) { return s.graph->passes[index].ReadsTexture(texture.name); });
+        const auto reads = texture.name == s.graph->outputTexture || texture.name == s.graph->linearOutputTexture ||
+                           std::any_of(s.order.begin(), s.order.end(), [&](uint32_t index) {
+                               return s.graph->passes[index].ReadsTexture(texture.name);
+                           });
         if (reads)
             access.AddTextureRead(resource, texture.requireCurrentWrite);
     }
@@ -2047,12 +2094,13 @@ bool RhiRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
             const auto current = s.textures.find(texture.name);
             return current != s.textures.end() && current->second == imports(texture);
         });
-    const bool samePersistentImports = std::all_of(graph->textures.begin(), graph->textures.end(), [&](const auto &texture) {
-        if (texture.role != GraphTextureRole::Persistent)
-            return true;
-        const auto current = s.textures.find(texture.name);
-        return current != s.textures.end() && current->second->GetTexture() == ResolveGraphTextureImport(texture);
-    });
+    const bool samePersistentImports =
+        std::all_of(graph->textures.begin(), graph->textures.end(), [&](const auto &texture) {
+            if (texture.role != GraphTextureRole::Persistent)
+                return true;
+            const auto current = s.textures.find(texture.name);
+            return current != s.textures.end() && current->second->GetTexture() == ResolveGraphTextureImport(texture);
+        });
     const bool sameClear = s.cameraClear.has_value() == cameraClear.has_value() &&
                            (!cameraClear || (s.cameraClear->name == cameraClear->name &&
                                              s.cameraClear->clearColor == cameraClear->clearColor &&
@@ -2064,11 +2112,10 @@ bool RhiRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
         });
     if (s.graph == graph && s.width == view.width && s.height == view.height && s.view.samples == view.samples &&
         s.view.colorFormat == view.colorFormat && s.view.depthFormat == view.depthFormat &&
-        s.view.output == view.output && s.view.color == view.color &&
-        s.view.revision == view.revision && s.viewport.Output() == output && s.cameraRect == rect && sameClear &&
-        sameAssets && samePersistentImports && s.sampleParticleDepth == sampleParticleDepth &&
-        s.materialReads == materialReads && s.particleEmitters == particleEmitters &&
-        !protectedWrites) {
+        s.view.output == view.output && s.view.color == view.color && s.view.revision == view.revision &&
+        s.viewport.Output() == output && s.cameraRect == rect && sameClear && sameAssets && samePersistentImports &&
+        s.sampleParticleDepth == sampleParticleDepth && s.materialReads == materialReads &&
+        s.particleEmitters == particleEmitters && !protectedWrites) {
         if (cameraClear && s.cameraClearIndex != SIZE_MAX) {
             const std::array<float, 4> color{cameraClear->clearColorR, cameraClear->clearColorG,
                                              cameraClear->clearColorB, cameraClear->clearColorA};
@@ -2077,7 +2124,8 @@ bool RhiRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
             if (raster.colors[0].clear != color)
                 m_program->UpdateRasterClearColor(pass.rasterPass, color);
             if (raster.depth.clear != cameraClear->clearDepthValue)
-                m_program->UpdateRasterClearDepth(pass.rasterPass, cameraClear->clearDepthValue, raster.depth.clearStencil);
+                m_program->UpdateRasterClearDepth(pass.rasterPass, cameraClear->clearDepthValue,
+                                                  raster.depth.clearStencil);
         }
         return false;
     }
@@ -2097,9 +2145,8 @@ bool RhiRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
             "A camera target attachment cannot also be imported as a persistent graph resource");
     }
     if (view.output == rhi::RenderOutputKind::PresentationImage) {
-        const auto target = std::find_if(graph->textures.begin(), graph->textures.end(), [&](const auto &texture) {
-            return texture.name == graph->outputTexture;
-        });
+        const auto target = std::find_if(graph->textures.begin(), graph->textures.end(),
+                                         [&](const auto &texture) { return texture.name == graph->outputTexture; });
         const auto image = target != graph->textures.end() && imports ? imports(*target) : Texture{};
         if (output || !image || !image->IsValid() || image->GetView() != view.color || !target->IsViewColor() ||
             image->GetFormat() != view.colorFormat ||
@@ -2109,23 +2156,23 @@ bool RhiRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
     const bool topologyChanged = !s.graph || (s.graph != graph && !RenderGraphTopologyEquals(*s.graph, *graph));
     // Shader replacement can change implicit view reads, resolved inputs and
     // attachment load operations while the authored pass list stays the same.
-    const bool sameFullscreenPrograms = s.graph == graph ||
-        (!topologyChanged &&
-         std::equal(s.graph->passes.begin(), s.graph->passes.end(), graph->passes.begin(),
-                    [](const auto &previous, const auto &current) {
-             return std::equal(previous.commands.begin(), previous.commands.end(), current.commands.begin(),
-                               [](const auto &lhs, const auto &rhs) {
-                                   return lhs.fullscreenProgram == rhs.fullscreenProgram;
-                               });
-         }));
-    const bool canRebindInPlace = sameFullscreenPrograms && s.width == view.width &&
-                                  s.height == view.height && s.view.samples == view.samples &&
-                                  s.view.colorFormat == view.colorFormat && s.view.depthFormat == view.depthFormat &&
-                                  s.view.output == view.output &&
+    const bool sameFullscreenPrograms =
+        s.graph == graph ||
+        (!topologyChanged && std::equal(s.graph->passes.begin(), s.graph->passes.end(), graph->passes.begin(),
+                                        [](const auto &previous, const auto &current) {
+                                            return std::equal(previous.commands.begin(), previous.commands.end(),
+                                                              current.commands.begin(),
+                                                              [](const auto &lhs, const auto &rhs) {
+                                                                  return lhs.fullscreenProgram == rhs.fullscreenProgram;
+                                                              });
+                                        }));
+    const bool canRebindInPlace = sameFullscreenPrograms && s.width == view.width && s.height == view.height &&
+                                  s.view.samples == view.samples && s.view.colorFormat == view.colorFormat &&
+                                  s.view.depthFormat == view.depthFormat && s.view.output == view.output &&
                                   s.cameraRect == rect && sameClear && sameAssets &&
                                   s.sampleParticleDepth == sampleParticleDepth && s.materialReads == materialReads &&
-                                  s.particleEmitters == particleEmitters &&
-                                  !protectedWrites && static_cast<bool>(s.viewport.Output()) == static_cast<bool>(output);
+                                  s.particleEmitters == particleEmitters && !protectedWrites &&
+                                  static_cast<bool>(s.viewport.Output()) == static_cast<bool>(output);
     auto nextWork = canRebindInPlace && s.graph == graph ? s.workStorage : s.PrepareWorkBuffers(*graph);
     std::optional<GraphResourceImports> stagedBufferImports;
     std::optional<GraphResourceImports> stagedTextureImports;
@@ -2277,7 +2324,8 @@ void RhiRenderGraph::Record(const rhi::CommandEncoder &encoder, const Fullscreen
                             const raytracing::RayWorldGeometryBinding &rays,
                             const raytracing::RayWorldMaterialPublication *worldRayMaterials,
                             const RecordRaster &raster, const lighting::ForwardPlusGraphWork *forwardPlus,
-                            const SceneMeshVisibilityFrame *meshVisibility, const particle::ParticleViewFrame *particles)
+                            const SceneMeshVisibilityFrame *meshVisibility,
+                            const particle::ParticleViewFrame *particles)
 {
     auto &s = *m_impl;
     if (s.particleEmitters && !particles)

@@ -424,15 +424,13 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     ResolveBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations);
     [[nodiscard]] std::shared_ptr<const RetainedBindingGroup>
     ResolveRetainedBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
-                             std::shared_ptr<const ComputeGraphReads> reads, const std::vector<ComputeBufferSlice> &slices);
-    [[nodiscard]] PreparedDispatch CaptureDispatch(std::vector<std::shared_ptr<ComputeBuffer>> buffers,
-                                                   std::vector<ComputeBufferAccess> bufferAccesses,
-                                                   std::vector<uint8_t> pushConstants, uint32_t groupCountX,
-                                                   uint32_t groupCountY, uint32_t groupCountZ,
-                                                   std::optional<ComputeDispatchProof> proof,
-                                                   std::optional<ComputeIndirectArguments> indirectArguments,
-                                                   std::shared_ptr<const ComputeGraphReads> graphReads = {},
-                                                   std::vector<ComputeBufferSlice> bufferSlices = {});
+                             std::shared_ptr<const ComputeGraphReads> reads,
+                             const std::vector<ComputeBufferSlice> &slices);
+    [[nodiscard]] PreparedDispatch CaptureDispatch(
+        std::vector<std::shared_ptr<ComputeBuffer>> buffers, std::vector<ComputeBufferAccess> bufferAccesses,
+        std::vector<uint8_t> pushConstants, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
+        std::optional<ComputeDispatchProof> proof, std::optional<ComputeIndirectArguments> indirectArguments,
+        std::shared_ptr<const ComputeGraphReads> graphReads = {}, std::vector<ComputeBufferSlice> bufferSlices = {});
     void ValidateDispatch(const std::vector<ComputeBufferAccess> &accesses, size_t pushConstantBytes,
                           uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
                           bool indirect = false) const;
@@ -447,10 +445,22 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     void Attach(SubmissionTicket ticket);
     void CollectBindingGroups();
     void Destroy() noexcept;
-    ComputeKernel &PipelineOwner() noexcept { return m_sharedPipeline ? *m_sharedPipeline : *this; }
-    const ComputeKernel &PipelineOwner() const noexcept { return m_sharedPipeline ? *m_sharedPipeline : *this; }
-    [[nodiscard]] ComputePipelineHandle PipelineHandle() const noexcept { return PipelineOwner().m_pipeline; }
-    [[nodiscard]] BindingLayoutHandle LayoutHandle() const noexcept { return PipelineOwner().m_layout; }
+    ComputeKernel &PipelineOwner() noexcept
+    {
+        return m_sharedPipeline ? *m_sharedPipeline : *this;
+    }
+    const ComputeKernel &PipelineOwner() const noexcept
+    {
+        return m_sharedPipeline ? *m_sharedPipeline : *this;
+    }
+    [[nodiscard]] ComputePipelineHandle PipelineHandle() const noexcept
+    {
+        return PipelineOwner().m_pipeline;
+    }
+    [[nodiscard]] BindingLayoutHandle LayoutHandle() const noexcept
+    {
+        return PipelineOwner().m_layout;
+    }
 
     friend class PreparedComputeBatch;
     friend class ComputeDispatchBlock;

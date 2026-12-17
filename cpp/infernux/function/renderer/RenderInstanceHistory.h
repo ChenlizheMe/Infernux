@@ -136,9 +136,8 @@ class RenderInstanceHistory
         return slot;
     }
 
-    void RecordKnownSlot(size_t slot, const glm::mat4 &model,
-                         const std::shared_ptr<const std::vector<glm::mat4>> &skin, uint64_t skinContinuity,
-                         const RenderPoseBinding &devicePose = {})
+    void RecordKnownSlot(size_t slot, const glm::mat4 &model, const std::shared_ptr<const std::vector<glm::mat4>> &skin,
+                         uint64_t skinContinuity, const RenderPoseBinding &devicePose = {})
     {
         if (slot < m_table.size())
             RecordEntry(m_table[slot].entry, model, skin, skinContinuity, devicePose);

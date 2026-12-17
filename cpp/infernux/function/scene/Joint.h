@@ -53,13 +53,25 @@ class Joint : public Component, protected PhysicsConstraintOwner
         return m_enableCollision;
     }
     void SetEnableCollision(bool value);
-    [[nodiscard]] float GetBreakForce() const noexcept { return m_reactionSettings.breakForce; }
-    [[nodiscard]] float GetBreakTorque() const noexcept { return m_reactionSettings.breakTorque; }
-    [[nodiscard]] bool GetReportReaction() const noexcept { return m_reactionSettings.reportReaction; }
+    [[nodiscard]] float GetBreakForce() const noexcept
+    {
+        return m_reactionSettings.breakForce;
+    }
+    [[nodiscard]] float GetBreakTorque() const noexcept
+    {
+        return m_reactionSettings.breakTorque;
+    }
+    [[nodiscard]] bool GetReportReaction() const noexcept
+    {
+        return m_reactionSettings.reportReaction;
+    }
     void SetBreakForce(float force);
     void SetBreakTorque(float torque);
     void SetReportReaction(bool report);
-    [[nodiscard]] bool IsBroken() const noexcept { return m_broken; }
+    [[nodiscard]] bool IsBroken() const noexcept
+    {
+        return m_broken;
+    }
     [[nodiscard]] bool QueryIsBroken() const;
     [[nodiscard]] std::optional<glm::vec3> GetReactionForce() const;
     [[nodiscard]] std::optional<glm::vec3> GetReactionTorque() const;
@@ -107,7 +119,10 @@ class Joint : public Component, protected PhysicsConstraintOwner
     bool m_pendingConstraint = false;
     bool m_retryOnRetire = false;
     void OnPhysicsConstraintDestroyed() noexcept final;
-    Joint &OwningJoint() noexcept final { return *this; }
+    Joint &OwningJoint() noexcept final
+    {
+        return *this;
+    }
     void SetReactionSettings(const PhysicsJointReactionSettings &settings);
     void SetBroken(bool broken);
     PhysicsJointReactionSettings m_reactionSettings;

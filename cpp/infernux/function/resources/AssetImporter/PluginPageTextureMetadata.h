@@ -68,7 +68,7 @@ inline bool HasPluginPageTextureSettings(const InxResourceMeta &metadata)
 }
 
 inline bool HasCurrentPluginPageTextureMetadata(const InxResourceMeta &metadata, const std::string &sourcePath,
-                                               const std::string &projectRoot)
+                                                const std::string &projectRoot)
 {
     return !IsPluginPageTexture(metadata, sourcePath, projectRoot) || HasPluginPageTextureSettings(metadata);
 }

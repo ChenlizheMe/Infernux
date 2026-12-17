@@ -54,11 +54,12 @@ bool CompileRenderGraphSubmissions(const RenderGraphSchedule &schedule, size_t r
             if (accesses && first.computeScope != UINT32_MAX) {
                 const auto &use = (*accesses)[node];
                 const bool needsBoundary =
-                    std::any_of(use.reads.begin(), use.reads.end(), [&](const auto &read) {
-                        const auto &state = resources[read.resource.id];
-                        return state.write == id || (read.layout != rhi::TextureLayout::Undefined &&
-                                                     state.layoutPass == id && state.layout != read.layout);
-                    }) ||
+                    std::any_of(use.reads.begin(), use.reads.end(),
+                                [&](const auto &read) {
+                                    const auto &state = resources[read.resource.id];
+                                    return state.write == id || (read.layout != rhi::TextureLayout::Undefined &&
+                                                                 state.layoutPass == id && state.layout != read.layout);
+                                }) ||
                     std::any_of(use.writes.begin(), use.writes.end(), [&](const auto &write) {
                         const auto &state = resources[write.resource.id];
                         return state.read == id || state.write == id;
@@ -94,9 +95,8 @@ bool CompileRenderGraphSubmissions(const RenderGraphSchedule &schedule, size_t r
 }
 
 void SummarizeRenderGraphAccesses(const std::vector<GraphSchedulePass> &passes, const RenderGraphSchedule &schedule,
-                                  const rhi::SubmissionPlan &plan,
-                                  const GraphRecordingRanges &ranges, size_t resourceCount,
-                                  std::vector<GraphResourceAccessSummary> &summary)
+                                  const rhi::SubmissionPlan &plan, const GraphRecordingRanges &ranges,
+                                  size_t resourceCount, std::vector<GraphResourceAccessSummary> &summary)
 {
     using Usage = GraphResourceUsage;
     using Texture = rhi::TextureUsageFlags;
@@ -249,8 +249,8 @@ RenderGraphSchedule CompileRenderGraphSchedule(const std::vector<GraphSchedulePa
                 const auto &writes = passes[previous].writes;
                 if (std::any_of(reads.begin(), reads.end(), [&](const auto &read) {
                         return read.retainProducer && std::any_of(writes.begin(), writes.end(), [&](const auto &write) {
-                            return write.resource == read.resource;
-                        });
+                                   return write.resource == read.resource;
+                               });
                     })) {
                     id = next;
                     break;
@@ -275,8 +275,8 @@ RenderGraphSchedule CompileRenderGraphSchedule(const std::vector<GraphSchedulePa
 namespace
 {
 std::vector<GraphResourceLifetime> FindLifetimes(const std::vector<GraphSchedulePass> &passes,
-                                                const std::vector<uint32_t> &order, size_t resourceCount,
-                                                std::vector<std::pair<uint32_t, uint32_t>> *uses)
+                                                 const std::vector<uint32_t> &order, size_t resourceCount,
+                                                 std::vector<std::pair<uint32_t, uint32_t>> *uses)
 {
     std::vector<GraphResourceLifetime> lifetimes(resourceCount);
     for (uint32_t position = 0; position < order.size(); ++position) {
@@ -306,9 +306,10 @@ std::vector<GraphResourceLifetime> FindRenderGraphLifetimes(const std::vector<Gr
     return FindLifetimes(passes, order, resourceCount, nullptr);
 }
 
-const RenderGraphStructure &RenderGraphStructureCompiler::Compile(
-    const std::vector<GraphSchedulePass> &passes, GraphResourceHandle output, size_t resourceCount,
-    const std::vector<std::pair<uint32_t, uint32_t>> &explicitDependencies)
+const RenderGraphStructure &
+RenderGraphStructureCompiler::Compile(const std::vector<GraphSchedulePass> &passes, GraphResourceHandle output,
+                                      size_t resourceCount,
+                                      const std::vector<std::pair<uint32_t, uint32_t>> &explicitDependencies)
 {
     std::vector<uint64_t> signature{resourceCount, passes.size()};
     signature.reserve(4 + passes.size() * 12 + explicitDependencies.size());
@@ -338,8 +339,8 @@ const RenderGraphStructure &RenderGraphStructureCompiler::Compile(
     for (const auto &[later, earlier] : explicitDependencies)
         signature.push_back(static_cast<uint64_t>(later) << 32 | earlier);
 
-    const auto cached = std::find_if(m_cache.begin(), m_cache.end(),
-                                     [&](const auto &entry) { return entry.signature == signature; });
+    const auto cached =
+        std::find_if(m_cache.begin(), m_cache.end(), [&](const auto &entry) { return entry.signature == signature; });
     if (cached != m_cache.end()) {
         ++m_hits;
         m_result = cached->result;
@@ -432,9 +433,10 @@ std::vector<uint32_t> PlanRenderGraphTransientStorage(const RenderGraphStructure
         candidates.push_back({resource, lifetime.first, lifetime.last, allocationClass});
     }
     const auto &group = ranges.passAtPosition;
-    return PlanRenderGraphTransientAllocations(std::move(candidates), resourceCount, [&](uint32_t before, uint32_t after) {
-        return group[before] != group[after] && queues.Precedes(before, after);
-    });
+    return PlanRenderGraphTransientAllocations(
+        std::move(candidates), resourceCount, [&](uint32_t before, uint32_t after) {
+            return group[before] != group[after] && queues.Precedes(before, after);
+        });
 }
 
 GraphTransientPlan CompileRenderGraphTransientStorage(const RenderGraphStructure &structure,

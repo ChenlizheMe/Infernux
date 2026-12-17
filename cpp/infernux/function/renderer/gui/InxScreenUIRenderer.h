@@ -7,8 +7,8 @@
 #include <function/scene/NativeLifetime.h>
 
 #include "../RenderWorld.h"
-#include "../rhi/GpuRetirementQueue.h"
 #include "../host/RendererBackendHost.h"
+#include "../rhi/GpuRetirementQueue.h"
 #include "../rhi/RhiPipelinePreparation.h"
 #include "../rhi/RhiRenderTexture.h"
 #include "../rhi/RhiTextureResolve.h"
@@ -310,8 +310,8 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                                                      const rhi::GraphicsRenderingSignature &target, bool world,
                                                      bool alwaysOnTop = false);
     rhi::GraphicsPipelineHandle GetScreenPipeline(const rhi::GraphicsRenderingSignature *target);
-    rhi::GraphicsPipelineHandle GetWorldPipeline(const rhi::GraphicsRenderingSignature &target,
-                                                 bool alwaysOnTop, bool prepare = false);
+    rhi::GraphicsPipelineHandle GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop,
+                                                 bool prepare = false);
     [[nodiscard]] bool PrepareMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
                                                const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop);
     rhi::GraphicsPipelineHandle GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
@@ -528,4 +528,3 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
 };
 
 } // namespace infernux
-

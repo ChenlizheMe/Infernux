@@ -291,7 +291,8 @@ class GameScreenOutputs final
             output->lastAccepted->generation == output->generation && !output->HasPresentationConsumer() &&
             !Required(worldId))
             return false;
-        if (refresh || output->work || output->acceptedSource != source || output->forceSample || output->requiredBufferWork)
+        if (refresh || output->work || output->acceptedSource != source || output->forceSample ||
+            output->requiredBufferWork)
             return true;
 
         const auto *world = SceneManager::Instance().FindRuntimeWorld(worldId);
@@ -653,7 +654,8 @@ class GameScreenOutputs final
                                                    statistics](rhi::SubmissionTicket ticket) {
             sample->completion = ticket;
             sample->acceptedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
+                                                           std::chrono::steady_clock::now().time_since_epoch())
+                                                           .count());
             m_core.WatchWorkCompletion(ticket, sample->receipt);
             sample->retirementEpoch = m_core.GetLastSubmittedCompletionEpoch();
             if (!output->retired) {
@@ -831,4 +833,3 @@ class GameScreenOutputs final
     std::vector<std::weak_ptr<const rhi::TextureResource>> m_images;
 };
 } // namespace infernux
-
