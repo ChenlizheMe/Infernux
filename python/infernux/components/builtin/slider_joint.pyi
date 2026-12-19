@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Optional
+from infernux.lib import Vector3
 from infernux.components.builtin_component import BuiltinComponent
 from .rigidbody import Rigidbody
 

@@ -272,7 +272,7 @@ class CustomOp:
         # Remaining numeric scalar kwargs for @compute.kernel work items if no push_constants
         extra_scalars: list[Any] = list(scalar_args)
         if kernel_obj._slang_source is None and not fwd_pc:
-            for k, v in call_kwargs.items():
+            for v in call_kwargs.values():
                 if isinstance(v, (bool, int, float, np.integer, np.floating)):
                     extra_scalars.append(v)
 

@@ -9,6 +9,7 @@ from functools import update_wrapper
 import inspect
 import math
 import threading
+from typing import Protocol
 import weakref
 
 from infernux.compute_source import BufferSource
@@ -110,10 +111,14 @@ class _MultiModelRootCoordinator:
         return stack
 
 
+class _CoordinatorOwner(Protocol):
+    _coordinator: _MultiModelRootCoordinator
+
+
 class _CompositeLock:
     """Reentrant context-manager lock delegating to _MultiModelRootCoordinator in deterministic ID order."""
 
-    def __init__(self, owner: "_CompositeProgramModule") -> None:
+    def __init__(self, owner: _CoordinatorOwner) -> None:
         self._owner = owner
         self._local = threading.local()
 

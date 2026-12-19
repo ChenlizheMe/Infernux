@@ -256,7 +256,7 @@ class CompilerArtifact:
                 }
                 checked_ranges = []
                 owner_id = host.identity if host is not None else None
-                for idx, val in enumerate(params):
+                for val in params:
                     if isinstance(val, Buffer):
                         val._require_open()
                         if owner_id is None and val._host is not None:

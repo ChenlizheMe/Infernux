@@ -1123,7 +1123,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             variants = self._effect_graph_variants = {}
         pool = variants.setdefault(samples, [])
         current_gen = RenderEffectArtifactRegistry.topology_generation()
-        for idx, candidate in enumerate(list(pool)):
+        for candidate in list(pool):
             if (
                 candidate.description is None
                 or candidate.build_failed

@@ -1528,7 +1528,7 @@ def _synthesize_slang_autodiff_source(
     ]
 
     cur_bind = int(next_binding)
-    for bname, (param_idx, stype, lanes) in diff_outputs.items():
+    for bname, (param_idx, stype, _) in diff_outputs.items():
         gname = f"__inx_d_{bname}"
         grad_binding_map[gname] = param_idx
         if forward_mode:
