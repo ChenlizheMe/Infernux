@@ -363,6 +363,8 @@ def test_desktop_player_validator_reports_the_actual_incompatible_identity(tmp_p
         manifest["engine_source_revision"] = PLAYER_SOURCE_REVISION
     for name in ("Runtime.inxrt", "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"):
         (tmp_path / name).write_bytes(b"validator-only input")
+    if sys.platform == "win32":
+        (tmp_path / "InfernuxPlayer.dll").write_bytes(b"runtime")
     path = tmp_path / "Player.inxmanifest"
     path.write_text(json.dumps(manifest), encoding="utf-8")
     assert inspect_desktop_runtime(str(tmp_path)) == manifest
@@ -399,6 +401,8 @@ def test_desktop_runtime_staging_requires_the_shipped_slang_source_revision(tmp_
                 "engine_source_revision": PLAYER_SOURCE_REVISION}
     (payload / "Player.inxmanifest").write_text(json.dumps(manifest), encoding="utf-8")
     (payload / ("InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost")).touch()
+    if sys.platform == "win32":
+        (payload / "InfernuxPlayer.dll").touch()
 
     stale = tmp_path / "stale.frag.py"
     stale.write_bytes(b"return 2.0\n")  # Same byte length, different shader.

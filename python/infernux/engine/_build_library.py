@@ -324,6 +324,12 @@ class BuildLibraryContentMixin:
             if guid not in editor_guids
             and is_lexical_path_within(source, assets_root, allow_root=False)
         }
+        # The splash cooker reads the original via the full AssetIndex. Explicit
+        # splash-only sources need no second runtime copy. Dependencies and
+        # plugin roots below can still select a source used elsewhere.
+        roots.difference_update(
+            item["asset_guid"] for item in getattr(self, "splash_items", ()) if item.get("splash_only")
+        )
         builtin_runtime_resources = {_resources._MONO_FONT_RESOURCE.casefold(), _resources._SH_BLUE_NOISE_RESOURCE}
         for guid, entry in by_guid.items():
             if entry.get("read_only"):

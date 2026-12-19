@@ -14,6 +14,7 @@ from infernux.engine.path_utils import resolved_path
 
 from infernux.engine.game_builder import GameBuilder
 from infernux.engine.nuitka_builder import NuitkaBuilder
+from infernux.engine.precompiled_player import DESKTOP_LAUNCH_FILES
 from infernux.resources import get_package_resources_path
 from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 
@@ -105,6 +106,8 @@ def build_prebuilt_runtime(
                 f"Release Runtime Pack cannot be exported without {player_host.name}"
             )
         shutil.copy2(player_host, Path(exported_path) / player_host.name)
+        if sys.platform == "win32":
+            shutil.copy2(player_host.with_name("InfernuxPlayer.dll"), Path(exported_path) / "InfernuxPlayer.dll")
         module_root = str(Path(resolved_path(output_root)).parent / "_runtime_modules")
         exported_module_path = builder.export_runtime_module(
             module_root,
@@ -210,8 +213,7 @@ def export_platform_player(result: dict[str, object], destination: str) -> str:
     target.mkdir(parents=True, exist_ok=True)
     physics_archive = NuitkaBuilder._native_payload_dir() / "InxPhyGpu.bin"
     shutil.copy2(physics_archive, target / physics_archive.name)
-    host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
-    for name in ("Runtime.inxrt", host):
+    for name in ("Runtime.inxrt", *DESKTOP_LAUNCH_FILES):
         shutil.copy2(source / name, target / name)
     module = module_root / "Parallel.inxmod"
     shutil.copy2(module, target / module.name)

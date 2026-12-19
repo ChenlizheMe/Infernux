@@ -86,6 +86,7 @@ if sys.platform == "win32":
         WINDOWS_PYTHON_DLL,
         "_ctypes.pyd",
         "_InfernuxBootstrap.pyd",
+        "InfernuxPlayer.dll",
         "infernux/lib/InfernuxFoundation.dll",
         "stdlib/encodings/__init__.pyc",
         "stdlib/encodings/aliases.pyc",

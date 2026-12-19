@@ -35,6 +35,78 @@ from test_game_builder import (
 )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource handling")
+def test_export_brands_only_the_game_launcher(tmp_path):
+    import os
+    import shutil
+    from PIL import Image
+    from infernux.engine.build.windows_icon import _icon_resources, has_embedded_certificate
+
+    source = Path(os.environ.get("INFERNUX_PLAYER_HOST_PATH") or
+                  Path(__file__).resolve().parents[2] / "out/build/windows-msvc-release/player-runtime/InfernuxPlayerHost.exe")
+    if not source.is_file():
+        pytest.skip("Build the Windows Player launcher first")
+    builder = _make_builder(tmp_path, tmp_path / "Game")
+    builder.icon_guid = "test-icon"
+    project = Path(builder.project_path)
+    icon = project / "Assets/icon.png"
+    Image.new("RGBA", (64, 64), "gold").save(icon)
+    _write_asset_index(project, [_asset_index_entry(project, icon, builder.icon_guid, "", "Texture")])
+    runtime = Path(builder.player_runtime_root)
+    runtime.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, runtime / "InfernuxPlayerHost.exe")
+    dll = runtime / "InfernuxPlayer.dll"
+    dll.write_bytes(b"immutable runtime")
+    stage = tmp_path / "stage" / "player.dist"
+    stage.mkdir(parents=True)
+    output = Path(builder._organize_output(str(stage)))
+    builder._process_build_icon(str(output))
+    game = output / "TestGame.exe"
+    assert not has_embedded_certificate(str(game))
+    assert all(blob in game.read_bytes() for _, _, blob in _icon_resources(icon))
+    assert (runtime / source.name).read_bytes() == source.read_bytes()
+    assert dll.read_bytes() == b"immutable runtime"
+    assert (output / "Data/Branding/icon.png").read_bytes() == icon.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource handling")
+def test_cannot_write_a_custom_icon_into_a_signed_launcher(tmp_path):
+    import shutil
+    from infernux.engine.build.windows_icon import embed_player_icon, has_embedded_certificate
+
+    source = next((Path(candidate) for candidate in (sys.executable, shutil.which("pwsh"))
+                   if candidate and has_embedded_certificate(candidate)), None)
+    if source is None:
+        pytest.skip("No embedded Authenticode fixture available")
+    output = tmp_path / "TestGame.exe"
+    shutil.copyfile(source, output)
+    with pytest.raises(RuntimeError, match="must be unsigned"):
+        embed_player_icon(str(output), str(tmp_path / "icon.png"))
+    assert output.read_bytes() == source.read_bytes()
+
+
+def test_windows_player_icon_group_matches_the_embedded_sizes(tmp_path):
+    import struct
+    from io import BytesIO
+
+    from PIL import Image
+    from infernux.engine.build.windows_icon import _icon_resources
+
+    path = tmp_path / "Knight.png"
+    Image.new("RGB", (512, 256), "red").save(path)
+    *images, (kind, group_id, group) = _icon_resources(path)
+    assert (kind, group_id) == (14, 101)
+    assert struct.unpack_from("<HHH", group) == (0, 1, 7)
+    entries = list(struct.iter_unpack("<BBBBHHIH", group[6:]))
+    assert [entry[0] or 256 for entry in entries] == [16, 24, 32, 48, 64, 128, 256]
+    for entry, (resource, index, data) in zip(entries, images, strict=True):
+        assert resource == 3 and entry[-2:] == (len(data), index)
+        with Image.open(BytesIO(data)) as icon:
+            assert icon.size == (entry[0] or 256, entry[1] or 256)
+            assert icon.getpixel((0, 0))[3] == 0
+            assert icon.getpixel((icon.width // 2, icon.height // 2)) == (255, 0, 0, 255)
+
+
 def test_player_path_audit_distinguishes_model_names_from_absolute_paths():
     from infernux.engine.player_package_audit import _contains_absolute_author_path
 
@@ -556,6 +628,15 @@ def test_generated_player_boot_requires_sealed_catalog_not_loose_manifest(tmp_pa
         read_player_build_manifest(tmp_path)
 
 
+def _player_dll_entries(builder):
+    if sys.platform != "win32":
+        return ()
+    dll = Path(builder.player_runtime_root) / "InfernuxPlayer.dll"
+    dll.parent.mkdir(parents=True, exist_ok=True)
+    dll.write_bytes(b"platform runtime")
+    return ((dll.name, dll),)
+
+
 def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     final_dir = tmp_path / "dist"
@@ -568,6 +649,7 @@ def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
         (
             ("_InfernuxBootstrap.pyd", bootstrap_source),
             ("python313.dll", python_source),
+            *_player_dll_entries(builder),
         ),
         data_root / "Bootstrap.inxrt",
     )
@@ -629,7 +711,7 @@ def test_desktop_player_indexes_the_sealed_parallel_module(tmp_path):
     bootstrap_source.write_bytes(b"bootstrap")
     parallel_source.write_bytes(b"parallel")
     write_pack(
-        (("_InfernuxBootstrap.pyd", bootstrap_source),),
+        (("_InfernuxBootstrap.pyd", bootstrap_source), *_player_dll_entries(builder)),
         data_root / "Bootstrap.inxrt",
     )
     parallel_archive = data_root / "Modules" / builder._PARALLEL_ARCHIVE_FILENAME
@@ -642,6 +724,11 @@ def test_desktop_player_indexes_the_sealed_parallel_module(tmp_path):
 
     builder._materialize_desktop_player_layout(str(final_dir))
     builder._audit_direct_player_layout(str(final_dir))
+
+    if sys.platform == "win32":
+        (data_root / "Runtime/InfernuxPlayer.dll").write_bytes(b"changed")
+        with pytest.raises(RuntimeError, match="differs from the platform plugin"):
+            builder._audit_direct_player_layout(str(final_dir))
 
     package_index = (data_root / builder._PLAYER_PACKAGE_INDEX_FILENAME).read_text(encoding="ascii").splitlines()
     records = {parts[0]: (parts[1], int(parts[2])) for parts in (line.split("\t") for line in package_index[1:])}

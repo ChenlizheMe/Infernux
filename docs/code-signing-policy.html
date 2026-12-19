@@ -64,8 +64,8 @@
                 <header class="start-heading">
                     <span class="mini-tag">Trust · Releases · Privacy</span>
                     <h1>Code signing policy</h1>
-                    <p><strong>Current status:</strong> SignPath approval is pending. Infernux 0.4.8 is being published without Windows code signing. The policy below describes the process after approval, not a signature on this release.</p>
-                    <p>This policy covers official Infernux release artifacts published from the <a href="https://github.com/ChenlizheMe/Infernux">ChenlizheMe/Infernux</a> repository. It does not cover community plugins, downstream builds, or games exported by engine users.</p>
+                    <p>SignPath Foundation has issued the production certificate for Infernux. Official Windows releases can use it to sign Infernux Hub.exe, the Hub installer and InfernuxPlayer.dll in the official Windows platform plugin. Check the release notes for each build and verify the digital signature in Windows file properties. Previous downloads retain their original signatures or unsigned status.</p>
+                    <p>This policy covers official Infernux release artifacts published from the <a href="https://github.com/ChenlizheMe/Infernux">ChenlizheMe/Infernux</a> repository. The editor embeds the game icon into an unsigned project EXE. The separate InfernuxPlayer.dll retains its original signature. That signature covers only the Player runtime DLL. It does not certify the game publisher, scripts, assets, mods, dependencies, community plugins or downstream builds.</p>
                     <p><strong>Free code signing provided by <a href="https://signpath.io/">SignPath.io</a>, certificate by <a href="https://signpath.org/">SignPath Foundation</a>.</strong></p>
                 </header>
 
@@ -76,7 +76,7 @@
 
                 <section class="start-section">
                     <div class="start-step">02</div>
-                    <div><h2>What may be signed</h2><p>Only official Infernux executables and installers built from this repository by the linked, origin-verifiable GitHub Actions build may receive the release signature. Build definitions are versioned with the source. Signed files identify the product as Infernux and use one consistent product version throughout a build.</p><p>Upstream open-source binaries may be included in a package, but are not re-signed as Infernux software. Test signatures are not published as trusted release signatures.</p></div>
+                    <div><h2>What may be signed</h2><p>Only official Infernux Hub executables, installers and Player runtime DLLs built from this repository by the linked, origin-verifiable GitHub Actions build may receive the release signature. Build definitions are versioned with the source. Signed files identify the product as Infernux. The Hub and its installer use the Hub product version. The Player DLL uses the engine product version.</p><p>Upstream open-source binaries may be included in a package, but are not re-signed as Infernux software. Test signatures are not published as trusted release signatures.</p></div>
                 </section>
 
                 <section class="start-section">
@@ -95,7 +95,7 @@
                     <a href="https://github.com/ChenlizheMe/Infernux/security/advisories/new">Submit a private security report</a>
                     <a href="mailto:support@signpath.io">Report a certificate concern to SignPath</a>
                     <a href="https://github.com/ChenlizheMe/Infernux/blob/master/licenses/signing/CODE_SIGNING_POLICY.md">Read the repository policy</a>
-                    <p>Last updated: 2026-11-28.</p>
+                    <p>Last updated: 2026-12-19.</p>
                 </section>
             </article>
 
@@ -103,8 +103,8 @@
                 <header class="start-heading">
                     <span class="mini-tag">信任 · 发布 · 隐私</span>
                     <h1>代码签名策略（Code signing policy）</h1>
-                    <p><strong>当前状态：</strong>SignPath 尚在审核，Infernux 0.4.8 本次按 Windows 未签名包发布。以下政策说明获批后的签名流程，不代表本期已经签名。</p>
-                    <p>本策略覆盖从 <a href="https://github.com/ChenlizheMe/Infernux">ChenlizheMe/Infernux</a> 仓库发布的 Infernux 官方制品，不覆盖社区插件、下游构建或用户使用引擎导出的游戏。</p>
+                    <p>SignPath Foundation 已为 Infernux 签发正式证书，用于官方 Windows 版 Infernux Hub.exe、Hub 安装器和 Windows 平台插件内的 InfernuxPlayer.dll。各版本的签名情况请查看对应发布说明，并在 Windows 文件属性中核验数字签名。已发布的文件保留原有签名状态。</p>
+                    <p>本策略覆盖从 <a href="https://github.com/ChenlizheMe/Infernux">ChenlizheMe/Infernux</a> 仓库发布的 Infernux 官方制品。编辑器将项目图标写入未签名的游戏 EXE，独立的 InfernuxPlayer.dll 保留原有签名。该签名只覆盖此 DLL，不为游戏发行商、脚本、资源、模组、依赖库、社区插件及下游构建提供背书。</p>
                     <p><strong>Free code signing provided by <a href="https://signpath.io/">SignPath.io</a>, certificate by <a href="https://signpath.org/">SignPath Foundation</a>.</strong></p>
                 </header>
 
@@ -115,7 +115,7 @@
 
                 <section class="start-section">
                     <div class="start-step">02</div>
-                    <div><h2>可以签名的内容</h2><p>只有由已关联、可验证来源的 GitHub Actions 流程从本仓库构建的 Infernux 官方可执行文件和安装器，才可以获得发布签名。构建定义与源码一同接受版本控制。签名文件必须将产品标识为 Infernux，并在一次构建中使用一致的产品版本。</p><p>软件包可以携带上游开源二进制文件，但不会将其重新签名成 Infernux 软件。测试签名不会作为受信任的发布签名分发。</p></div>
+                    <div><h2>可以签名的内容</h2><p>只有由已关联、可验证来源的 GitHub Actions 流程从本仓库构建的 Infernux 官方 Hub 程序、安装器和 Player 运行时 DLL，才可以获得发布签名。构建定义与源码一同接受版本控制。签名文件必须将产品标识为 Infernux。Hub 与安装器使用 Hub 的产品版本，InfernuxPlayer.dll 使用引擎产品版本。</p><p>软件包可以携带上游开源二进制文件，但不会将其重新签名成 Infernux 软件。测试签名不会作为受信任的发布签名分发。</p></div>
                 </section>
 
                 <section class="start-section">
@@ -134,7 +134,7 @@
                     <a href="https://github.com/ChenlizheMe/Infernux/security/advisories/new">私密提交安全问题</a>
                     <a href="mailto:support@signpath.io">向 SignPath 报告证书问题</a>
                     <a href="https://github.com/ChenlizheMe/Infernux/blob/master/licenses/signing/CODE_SIGNING_POLICY-zh.md">阅读仓库中的策略</a>
-                    <p>最后更新：2026-11-28。</p>
+                    <p>最后更新：2026-12-19。</p>
                 </section>
             </article>
         </div>

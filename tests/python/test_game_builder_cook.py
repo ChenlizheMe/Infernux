@@ -212,6 +212,8 @@ def test_desktop_player_publishes_physics_archive_beside_runtime(tmp_path, monke
     host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
     for name in ("Runtime.inxrt", "Parallel.inxmod", host):
         (runtime / name).write_bytes(name.encode())
+    if sys.platform == "win32":
+        (runtime / "InfernuxPlayer.dll").write_bytes(b"Player DLL")
     manifest = dict.fromkeys(("engine_version", "engine_release", "python_abi", "platform", "machine"), "fixture")
     (runtime / "Player.inxmanifest").write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(precompiled_player, "inspect_desktop_runtime", lambda _: manifest)
@@ -219,6 +221,8 @@ def test_desktop_player_publishes_physics_archive_beside_runtime(tmp_path, monke
     (library / "InxPhyGpu.bin").write_bytes(b"wheel target")
     prebuilt_runtime.export_platform_player({"path": runtime, "parallel_module_path": runtime}, str(published))
     assert (published / "InxPhyGpu.bin").read_bytes() == b"wheel target"
+    if sys.platform == "win32":
+        assert (published / "InfernuxPlayer.dll").read_bytes() == b"Player DLL"
     assert (published / "Runtime.inxrt").read_bytes() == b"Runtime.inxrt"
 
 

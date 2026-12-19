@@ -1,14 +1,27 @@
 # All native payloads use this engine commit and its pinned plugin submodules.
 name: Build Engine Versioned Platform Plugins
 'on':
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      windows_signing:
+        type: string
+        default: none
+      windows_only:
+        type: boolean
+        default: false
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
   workflow_dispatch: {}
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 190
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash -el {0}
@@ -114,19 +127,51 @@ jobs:
       run: |
         conda activate infernux
         cmake --build --preset windows-msvc-player
+    - name: Check the unsigned game launcher and resolve the Player DLL version
+      id: host
+      if: inputs.windows_signing && inputs.windows_signing != 'none'
+      shell: pwsh
+      run: |
+        conda activate infernux
+        $player = 'external/plugins/infernux_windows/package/editor/infernux_windows/player'
+        if ((Get-AuthenticodeSignature -LiteralPath "$player/InfernuxPlayerHost.exe").Status -ne 'NotSigned') {
+          throw 'The game launcher must remain unsigned for project branding.'
+        }
+        python -c "import runpy; print('version='+runpy.run_path('python/infernux/version.py')['ENGINE_VERSION']+'.0')" >> $env:GITHUB_OUTPUT
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Sign the Windows Player runtime DLL
+      if: inputs.windows_signing && inputs.windows_signing != 'none'
+      uses: ./engine/.github/actions/sign-windows-file
+      with:
+        file: engine/external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
+        kind: player-host
+        policy: ${{ inputs.windows_signing }}
+        api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+        certificate-thumbprint: ${{ inputs.windows_signing == 'test-signing' && vars.SIGNPATH_TEST_CERTIFICATE_THUMBPRINT || inputs.windows_signing == 'release-signing' && vars.SIGNPATH_RELEASE_CERTIFICATE_THUMBPRINT || '' }}
+        product-version: ${{ steps.host.outputs.version }}
     - name: Package the exact engine release plugin
       run: |
         conda activate infernux
         python scripts/release/build_platform_plugins.py package --targets windows \
           --payload external/plugins/infernux_windows/package/editor/infernux_windows/player \
           --output out/platform-plugins
+        python scripts/release/verify_player_host.py out/platform-plugins --compare external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
     - uses: actions/upload-artifact@v4
+      if: inputs.windows_signing != 'test-signing'
       with:
         name: engine-platform-windows-${{ github.run_id }}-${{ github.run_attempt }}
         path: engine/out/platform-plugins/
         if-no-files-found: error
         compression-level: 0
+    - uses: actions/upload-artifact@v4
+      if: inputs.windows_signing == 'test-signing'
+      with:
+        name: test-signed-player-NOT-FOR-RELEASE-${{ github.run_id }}-${{ github.run_attempt }}
+        path: engine/external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
+        if-no-files-found: error
+        retention-days: 7
   linux:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     defaults:
@@ -169,6 +214,7 @@ jobs:
         if-no-files-found: error
         compression-level: 0
   android:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -234,6 +280,7 @@ jobs:
         if-no-files-found: error
         compression-level: 0
   web-runtime:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     defaults:

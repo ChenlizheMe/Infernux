@@ -551,6 +551,13 @@ def test_player_asset_readers_use_mounted_content_without_materializing(tmp_path
         assert texture_stamp(str(text_path), "fixture") != first_stamp
         assert not logical_root.exists()
         with using_project_root(logical_root):
+            from infernux.application import Application
+            from infernux.engine.project_context import set_runtime_asset_query, set_runtime_asset_resolver
+
+            set_runtime_asset_query(lambda path, exact: ("preload-guid",) if path == "Assets/readme.txt" else ())
+            set_runtime_asset_resolver(lambda guid: str(text_path) if guid == "preload-guid" else None)
+            assert Path(Application.asset_path("Assets/readme.txt")).read_bytes() == b"archive text asset\n"
+            assert not json_path.exists()
             set_runtime_content_roots((str(logical_root), str(additional)))
             try:
                 assert read_project_json(additional / "Library/Artifacts/example.json") == document

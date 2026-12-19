@@ -57,6 +57,26 @@ def test_duplicate_names_case_insensitive(tmp_path):
         desktop_files(tmp_path)
 
 
+def test_splash_only_is_opt_in_and_runtime_dependencies_win(tmp_path):
+    class Project(BuildLibraryContentMixin):
+        project_path = str(tmp_path)
+
+        def _build_scene_guids(self):
+            return ()
+
+    project = Project()
+    entries = [
+        {"guid": "scene", "normalized_path": "Assets/game.scene", "dependencies": []},
+        {"guid": "intro", "normalized_path": "Assets/intro.mp4", "dependencies": []},
+    ]
+    project.splash_items = [{"asset_guid": "intro"}]
+    assert set(project._collect_library_asset_entries(entries)) == {"scene", "intro"}
+    project.splash_items[0]["splash_only"] = True
+    assert set(project._collect_library_asset_entries(entries)) == {"scene"}
+    entries[0]["dependencies"] = ["intro"]
+    assert set(project._collect_library_asset_entries(entries)) == {"scene", "intro"}
+
+
 def test_cooked_dependency_cannot_escape_through_asset_index(tmp_path):
     class Project(BuildLibraryContentMixin):
         project_path = str(tmp_path)

@@ -55,6 +55,8 @@ def test_build_settings_reject_invalid_platform_target_and_option_shape():
 
 
 def test_build_branding_uses_asset_guid_identity():
+    import pytest
+
     settings = normalize_build_settings(
         {
             "icon_guid": "icon-guid",
@@ -62,6 +64,7 @@ def test_build_branding_uses_asset_guid_identity():
                 {
                     "type": "image",
                     "asset_guid": "splash-guid",
+                    "splash_only": True,
                     "duration": 1.5,
                     "fade_in": 0.25,
                     "fade_out": 0.25,
@@ -72,6 +75,10 @@ def test_build_branding_uses_asset_guid_identity():
 
     assert settings["icon_guid"] == "icon-guid"
     assert settings["splash_items"][0]["asset_guid"] == "splash-guid"
+    assert settings["splash_items"][0]["splash_only"] is True
+    settings["splash_items"][0]["splash_only"] = "false"
+    with pytest.raises(TypeError, match="splash_only"):
+        normalize_build_settings(settings)
 
 
 class _TagManager:

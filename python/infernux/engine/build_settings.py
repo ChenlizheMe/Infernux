@@ -88,12 +88,14 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
         raise TypeError("build settings splash_items must be an array")
     splash_keys = {"type", "asset_guid", "duration", "fade_in", "fade_out"}
     for index, item in enumerate(result["splash_items"]):
-        if not isinstance(item, dict) or set(item) != splash_keys:
+        if not isinstance(item, dict) or set(item) - {"splash_only"} != splash_keys:
             raise TypeError(
                 f"build settings splash_items[{index}] must use the current asset GUID schema"
             )
         if item["type"] not in {"image", "video"}:
             raise ValueError(f"build settings splash_items[{index}].type is invalid")
+        if type(item.get("splash_only", False)) is not bool:
+            raise TypeError(f"build settings splash_items[{index}].splash_only must be a boolean")
         if not isinstance(item["asset_guid"], str) or not item["asset_guid"]:
             raise TypeError(
                 f"build settings splash_items[{index}].asset_guid must be a non-empty string"

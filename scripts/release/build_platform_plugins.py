@@ -96,7 +96,8 @@ def _validate_payload(platform, payload, *, source_revision=None):
             machine = str(document.get("machine", "")).casefold().replace("amd64", "x86_64")
             if machine != descriptor["machine"]:
                 raise ValueError(f"{root}: desktop machine must be {descriptor['machine']}, found {machine!r}")
-            required = ("Runtime.inxrt", "Parallel.inxmod", "InfernuxPlayerHost.exe" if platform == "windows" else "InfernuxPlayerHost")
+            launch = ("InfernuxPlayerHost.exe", "InfernuxPlayer.dll") if platform == "windows" else ("InfernuxPlayerHost",)
+            required = ("Runtime.inxrt", "Parallel.inxmod", *launch)
         elif payload_format == "android":
             if document.get("abi") != root.name or document.get("configuration") != "Release":
                 raise ValueError(f"{root}: Android ABI/Release mismatch")

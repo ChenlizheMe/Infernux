@@ -12,6 +12,10 @@ from pathlib import Path
 from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 from .player_package_native import extract_pack
 
+DESKTOP_LAUNCH_FILES = (
+    ("InfernuxPlayerHost.exe", "InfernuxPlayer.dll") if sys.platform == "win32" else ("InfernuxPlayerHost",)
+)
+
 
 def inspect_desktop_runtime(root: str) -> dict[str, object]:
     payload = Path(root)
@@ -42,8 +46,7 @@ def inspect_desktop_runtime(root: str) -> dict[str, object]:
         if str(manifest.get("machine", "")).casefold().replace("amd64", "x86_64") != machine:
             differences.append(f"machine: {manifest.get('machine')!r} != {machine!r}")
         raise RuntimeError("The platform Player does not match the current engine (" + "; ".join(differences) + ")")
-    host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
-    for filename in ("Runtime.inxrt", host):
+    for filename in ("Runtime.inxrt", *DESKTOP_LAUNCH_FILES):
         if not (payload / filename).is_file():
             raise FileNotFoundError(f"Platform Player payload is missing: {payload / filename}")
     return manifest

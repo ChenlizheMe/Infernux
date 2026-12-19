@@ -121,7 +121,9 @@ def publish_player_asset_catalog(project_root: str, asset_database: Any) -> dict
 
     handler = ResourceChangeHandler(Application._current_engine()._engine, project_path=root)
     try:
-        return inputs.capture(handler)
+        # A fresh build host has no live scene instances. Rebuild imported
+        # helper subclasses together with their bases, as on first Play.
+        return inputs.freeze(handler.publish_script_sources(inputs.reload_paths, rebuild_helpers=True))
     finally:
         handler.cleanup()
 

@@ -227,7 +227,8 @@ class PlatformFixtureBootstrap(inx.InxComponent):
             source = inx.compute.buffer(shape=count, dtype="int32", device="gpu", data=self.SLANG_PROBE_INPUT)
             output = inx.compute.buffer(shape=count, dtype="int32", device="gpu", data=[0] * count)
             arguments = (source, output)
-            artifacts = Path(inx.Application.data_path()) / "Library/Artifacts/Compute"
+            # This specialization is compiled after startup, in the writable Player cache.
+            artifacts = Path(inx.Application.persistent_data_path()) / "Cache/Compute/GPU"
             before = set(artifacts.glob("*.inxgpu"))
             self._slang_phase("prepare_begin")
             inx.compute.prepare(kernel, arguments)

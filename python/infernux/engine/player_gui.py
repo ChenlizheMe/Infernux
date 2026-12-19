@@ -214,7 +214,14 @@ class PlayerGUI(InxGUIRenderable):
             if showing_splash:
                 native = self._engine.get_native_engine()
                 if native:
-                    splash.update(ctx, native, x0, y0, vp_w, vp_h, game_ready=False)
+                    # Publishing the initial world can block the render thread.
+                    # Keep that barrier before the movie clock starts. Static
+                    # splash artwork can still be shown throughout loading.
+                    if (splash.at_video_start and self._startup_ready is not None
+                            and not self._startup_ready()):
+                        native.request_full_speed_frame()
+                    else:
+                        splash.update(ctx, native, x0, y0, vp_w, vp_h, game_ready=False)
             elif first_game_texture:
                 self._render_game(ctx, vp_w, vp_h, first_game_texture)
             elif activated or splash is None:

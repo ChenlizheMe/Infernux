@@ -59,26 +59,30 @@ class BuildSplashMixin:
 
     def _extract_video_frames(self, video_path: str, output_path: str):
         """Extract video frames to .infsplash binary blob."""
-        from infernux.engine.game_builder import _ensure_video_splash_packages
-        _ensure_video_splash_packages()
-        self._extract_with_imageio(video_path, output_path)
-
-    def _extract_with_imageio(self, video_path: str, output_path: str):
-        """Extract video frames using imageio+av."""
+        import math
         import imageio.v3 as iio
 
-        frames_data: list[bytes] = []
+        frames = []
+        previous = None
         width = height = 0
-        for frame in iio.imiter(video_path, plugin="pyav"):
-            height, width = frame.shape[:2]
-            jpeg_bytes = iio.imwrite(
-                "<bytes>", frame, extension=".jpg", quality=85
-            )
-            frames_data.append(jpeg_bytes)
+        with iio.imopen(video_path, "r", plugin="pyav") as video:
+            fps = float(video.metadata().get("fps", 30.0))
+            if not math.isfinite(fps) or fps <= 0:
+                raise ValueError(f"Invalid splash video frame rate: {video_path}")
+            for frame in video.iter():
+                h, w = frame.shape[:2]
+                if frames and (width, height) != (w, h):
+                    raise ValueError(f"Splash video changed dimensions: {video_path}")
+                width, height = w, h
+                data = iio.imwrite("<bytes>", frame, extension=".jpg", quality=92, subsampling=0)
+                # A held cel has its own timestamp but shares its compressed data.
+                if data != previous:
+                    previous = data
+                frames.append(previous)
 
-        meta = iio.immeta(video_path, plugin="pyav")
-        fps = meta.get("fps", 30.0) or 30.0
-        self._write_infsplash(output_path, frames_data, fps, width, height)
+        if not frames:
+            raise ValueError(f"Splash video has no frames: {video_path}")
+        self._write_infsplash(output_path, frames, fps, width, height)
 
     @staticmethod
     def _write_infsplash(
@@ -89,9 +93,15 @@ class BuildSplashMixin:
             f.write(b"INFSPLSH")
             f.write(struct.pack("<IfII", len(frames), fps, width, height))
             offset = 0
+            previous = None
             for data in frames:
-                f.write(struct.pack("<II", offset, len(data)))
-                offset += len(data)
+                if data != previous:
+                    start = offset
+                    offset += len(data)
+                    previous = data
+                f.write(struct.pack("<II", start, len(data)))
+            previous = None
             for data in frames:
-                f.write(data)
-
+                if data != previous:
+                    f.write(data)
+                    previous = data

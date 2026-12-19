@@ -8,6 +8,13 @@ concurrency:
   group: test-windows-signing
   cancel-in-progress: false
 jobs:
+  player:
+    uses: ./.github/workflows/engine-platform-plugins.yml
+    with:
+      windows_signing: test-signing
+      windows_only: true
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
   hub:
     runs-on: windows-2022
     timeout-minutes: 180

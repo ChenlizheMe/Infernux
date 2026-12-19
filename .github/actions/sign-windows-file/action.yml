@@ -1,12 +1,12 @@
-name: Sign and verify one Infernux executable
+name: Sign and verify one Infernux binary
 description: Submit an origin-verifiable build artifact and replace it only after verification
 inputs:
   file:
     required: true
-    description: Exact unsigned executable path
+    description: Exact unsigned EXE or DLL path
   kind:
     required: true
-    description: hub or installer
+    description: hub, installer or player-host
   policy:
     required: true
     description: test-signing or release-signing
@@ -20,23 +20,47 @@ inputs:
     required: true
     description: Four-component Windows product version
   hub-version:
-    required: true
+    default: ''
     description: Hub release identity
 runs:
   using: composite
   steps:
     - name: Check signing prerequisites
+      id: request
       shell: pwsh
       env:
         TOKEN: ${{ inputs.api-token }}
         CERTIFICATE: ${{ inputs.certificate-thumbprint }}
         POLICY: ${{ inputs.policy }}
         KIND: ${{ inputs.kind }}
+        PRODUCT_VERSION: ${{ inputs.product-version }}
+        HUB_VERSION: ${{ inputs.hub-version }}
+        UNSIGNED_FILE: ${{ inputs.file }}
       run: |
         if (-not $env:TOKEN) { throw 'SIGNPATH_API_TOKEN is not configured.' }
         if ($env:CERTIFICATE -notmatch '^[0-9A-Fa-f]{40}$') { throw 'Configure the SignPath certificate thumbprint repository variable.' }
         if ($env:POLICY -notin @('test-signing', 'release-signing')) { throw 'Invalid signing policy.' }
-        if ($env:KIND -notin @('hub', 'installer')) { throw 'Invalid artifact kind.' }
+        if ($env:POLICY -eq 'release-signing' -and (
+          $env:GITHUB_REPOSITORY -ne 'ChenlizheMe/Infernux' -or
+          $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+          $env:GITHUB_REF -notin @('refs/heads/master', 'refs/heads/main')
+        )) { throw 'Production signing requires a manual build of the official release branch.' }
+        $parameters = [ordered]@{version = $env:PRODUCT_VERSION}
+        if ($env:KIND -eq 'player-host') {
+          $name = 'InfernuxPlayer.dll'
+        } elseif ($env:KIND -in @('hub', 'installer') -and $env:HUB_VERSION) {
+          $parameters.hubVersion = $env:HUB_VERSION
+          $name = if ($env:KIND -eq 'hub') { 'Infernux Hub.exe' } else { "InfernuxHubInstaller-$env:HUB_VERSION-windows-x64.exe" }
+        } else { throw 'Invalid artifact kind or missing Hub version.' }
+        $file = Get-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $env:UNSIGNED_FILE) -ErrorAction Stop
+        if ($file.Name -cne $name -or $file.VersionInfo.ProductName -ne 'Infernux' -or
+            $file.VersionInfo.ProductVersion -ne $env:PRODUCT_VERSION) { throw "Unexpected signing input: $name" }
+        if ((Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -ne 'NotSigned') { throw 'Expected a newly built unsigned binary.' }
+        "parameters<<END_PARAMETERS" >> $env:GITHUB_OUTPUT
+        foreach ($item in $parameters.GetEnumerator()) {
+          "$($item.Key): $($item.Value | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
+        }
+        "END_PARAMETERS" >> $env:GITHUB_OUTPUT
     - uses: actions/upload-artifact@v4
       id: input
       with:
@@ -52,9 +76,7 @@ runs:
         signing-policy-slug: ${{ inputs.policy }}
         artifact-configuration-slug: ${{ inputs.kind }}
         github-artifact-id: ${{ steps.input.outputs.artifact-id }}
-        parameters: |
-          version: "${{ inputs.product-version }}"
-          hubVersion: "${{ inputs.hub-version }}"
+        parameters: ${{ steps.request.outputs.parameters }}
         wait-for-completion: true
         wait-for-completion-timeout-in-seconds: 3600
         output-artifact-directory: ${{ runner.temp }}/signpath-${{ inputs.kind }}-${{ github.run_attempt }}
@@ -68,11 +90,12 @@ runs:
         POLICY: ${{ inputs.policy }}
       run: |
         conda activate infernux
-        $original = Get-Item -LiteralPath $env:UNSIGNED_FILE
+        $original = Get-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $env:UNSIGNED_FILE)
+        $release = Join-Path $env:GITHUB_ACTION_PATH '../../../scripts/release'
         $files = @(Get-ChildItem -LiteralPath $env:SIGNED_DIRECTORY -Recurse -File)
         if ($files.Count -ne 1 -or $files[0].Name -ne $original.Name) { throw 'Unexpected signed artifact inventory.' }
         $signed = $files[0].FullName
-        python scripts/release/verify_signed_payload.py $original.FullName $signed
+        python "$release/verify_signed_payload.py" $original.FullName $signed
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & scripts/release/verify_windows_signature.ps1 -Path $signed -Thumbprint $env:CERTIFICATE -ProductVersion $env:PRODUCT_VERSION -TestCertificate:($env:POLICY -eq 'test-signing')
+        & "$release/verify_windows_signature.ps1" -Path $signed -Thumbprint $env:CERTIFICATE -ProductVersion $env:PRODUCT_VERSION -TestCertificate:($env:POLICY -eq 'test-signing')
         Copy-Item -LiteralPath $signed -Destination $original.FullName -Force

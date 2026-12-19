@@ -117,7 +117,7 @@ Ten interactive maps chart every system on the [roadmap](https://infernux-engine
 
 ## License
 
-Infernux is released under the [MIT license](LICENSE): free to use, no royalties. Third-party notices are indexed in [licenses](licenses/README.md). Windows code signing is provided free of charge by [SignPath.io](https://signpath.io/) with a certificate from the [SignPath Foundation](https://signpath.org/) once SignPath approval completes ([policy](licenses/signing/CODE_SIGNING_POLICY.md) — current builds are unsigned).
+Infernux is released under the [MIT license](LICENSE): free to use, no royalties. Third-party notices are indexed in [licenses](licenses/README.md). [Code signing policy](licenses/signing/CODE_SIGNING_POLICY.md) for the official Windows Hub, installer and InfernuxPlayer.dll. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 <details>
 <summary>Citing Infernux</summary>

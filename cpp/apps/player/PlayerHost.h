@@ -26,7 +26,16 @@ struct Layout
     std::filesystem::path runtimeRoot;
 };
 
-Layout ResolveLayout(const std::filesystem::path &hostExecutable);
+inline Layout ResolveLayout(const std::filesystem::path &hostExecutable)
+{
+    Layout layout;
+    layout.hostExecutable = std::filesystem::absolute(hostExecutable);
+    layout.installRoot = layout.hostExecutable.parent_path();
+    layout.dataRoot = layout.installRoot / layout.hostExecutable.stem();
+    layout.dataRoot += "_Data";
+    layout.runtimeRoot = layout.dataRoot / "Runtime";
+    return layout;
+}
 bool IsSupportedExecutableLocation(const std::filesystem::path &hostExecutable);
 std::vector<std::wstring> BuildPythonArguments(const std::filesystem::path &hostExecutable,
                                                const std::vector<std::wstring> &gameArguments);

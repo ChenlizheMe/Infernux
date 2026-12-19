@@ -70,6 +70,11 @@ class SplashPlayer:
     def allows_activation(self) -> bool:
         return self._finished or self._holding_image
 
+    @property
+    def at_video_start(self) -> bool:
+        return (not self._finished and self._idx == 0 and self._start is None
+                and self._items[0]["type"] == "video")
+
     def update(self, ctx, native_engine, x0: float, y0: float,
                vp_w: float, vp_h: float, *, game_ready: bool = True):
         """Call once per frame to advance & render the splash sequence."""
@@ -98,12 +103,19 @@ class SplashPlayer:
             # Publish completed work before choosing the next frame. Cancelling
             # every older request starves playback when decode/upload takes
             # longer than one video frame; skip intermediate frames instead.
-            self._poll_video_texture(native_engine)
             target = min(int(elapsed * self._vfps), len(self._vindex) - 1)
-            if target != self._vlast_frame and not self._vpending_key:
-                self._vlast_frame = target
-                self._upload_video_frame(native_engine, target)
-            self._poll_video_texture(native_engine)
+            self._poll_video_texture(native_engine, target)
+            if not self._vpending_key:
+                # Decode into the other slot before the presentation deadline.
+                # Never present early, and skip obsolete work after a late frame.
+                ahead = min(1.0 / self._vfps, .05)
+                next_frame = min(int((elapsed + ahead) * self._vfps), len(self._vindex) - 1)
+                if self._vindex[target] != self._vindex[self._vlast_frame]:
+                    next_frame = target
+                if self._vindex[next_frame] != self._vindex[self._vlast_frame]:
+                    self._upload_video_frame(native_engine, next_frame)
+                    self._vlast_frame = next_frame
+                    self._poll_video_texture(native_engine, target)
 
         if item["type"] != "video" and not self._tex_id:
             self._poll_image_texture(native_engine)
@@ -321,10 +333,12 @@ class SplashPlayer:
         self._vpending_key = key
         self._tex_resource_key = key
 
-    def _poll_video_texture(self, native_engine):
+    def _poll_video_texture(self, native_engine, target: int):
         if not self._vpending_key:
             return
         native_engine.pump_preview_tasks()
+        if self._vlast_frame > target:
+            return
         tex_id = int(native_engine.get_texture_preview_texture_id(self._vpending_key))
         if tex_id != 0:
             if self._vdisplay_key:

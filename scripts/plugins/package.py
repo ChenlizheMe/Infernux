@@ -210,7 +210,8 @@ def _write_pack(destination: Path, payloads: list[tuple[str, bytes]]) -> None:
     os.replace(temporary, destination)
 
 
-def _read_metadata(path: Path) -> dict[str, object]:
+def read_stored_entries(path: Path, names: set[str]) -> dict[str, bytes]:
+    """Read selected uncompressed entries with a single archive integrity check."""
     data = bytearray(path.read_bytes())
     values = HEADER.unpack_from(data)
     if values[0] != b"INXPKG\0\0" or values[1] != HEADER.size or values[3] != ENTRY.size:
@@ -219,21 +220,31 @@ def _read_metadata(path: Path) -> dict[str, object]:
     data[HASH_OFFSET:HASH_OFFSET + 32] = b"\0" * 32
     if hashlib.sha256(data).digest() != expected:
         raise ValueError("InxPack archive identity does not match")
-    toc_offset, _toc_bytes, payload_start, _payload_bytes, count, string_bytes = values[5:11]
+    toc_offset, toc_bytes, payload_start, payload_bytes, count, string_bytes = values[5:11]
+    if (toc_offset != HEADER.size or toc_offset + toc_bytes != payload_start
+            or payload_start + payload_bytes != len(data)
+            or TOC_PREFIX.size + count * ENTRY.size + string_bytes > toc_bytes):
+        raise ValueError("invalid InxPack table bounds")
     magic, _flags, toc_count, toc_strings = TOC_PREFIX.unpack_from(data, toc_offset)
     if magic != b"TOC0" or toc_count != count or toc_strings != string_bytes:
         raise ValueError("invalid InxPack table of contents")
     records = toc_offset + TOC_PREFIX.size
     strings = records + count * ENTRY.size
+    result = {}
     for index in range(count):
         entry = ENTRY.unpack_from(data, records + index * ENTRY.size)
+        if entry[0] + entry[1] > string_bytes:
+            raise ValueError("invalid InxPack path bounds")
         path_bytes = bytes(data[strings + entry[0]:strings + entry[0] + entry[1]])
-        if path_bytes.decode() == SOURCE_MANIFEST:
-            if entry[6] != 0:
-                raise ValueError("standalone verifier only accepts stored manifests")
+        name = path_bytes.decode()
+        if name in names:
+            if name in result:
+                raise ValueError(f"duplicate InxPack entry: {name}")
+            if entry[6] != 0 or entry[4] != entry[5] or entry[3] + entry[5] > payload_bytes:
+                raise ValueError(f"invalid or compressed InxPack entry: {name}")
             start = payload_start + entry[3]
-            return json.loads(bytes(data[start:start + entry[5]]).decode())
-    raise ValueError("InxPackage is missing inx_package.json")
+            result[name] = bytes(data[start:start + entry[5]])
+    return result
 
 
 def build(output: Path) -> None:
@@ -243,7 +254,10 @@ def build(output: Path) -> None:
 
 
 def verify(path: Path) -> dict[str, object]:
-    metadata = _read_metadata(path)
+    entries = read_stored_entries(path, {SOURCE_MANIFEST})
+    if SOURCE_MANIFEST not in entries:
+        raise ValueError("InxPackage is missing inx_package.json")
+    metadata = json.loads(entries[SOURCE_MANIFEST])
     if metadata.get("$schema") != PACKAGE_SCHEMA:
         raise ValueError("unsupported InxPackage metadata")
     print(json.dumps({"path": str(path), "reference": metadata.get("reference"), "version": metadata.get("version"), "verified": True}))

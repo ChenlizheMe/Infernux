@@ -1077,7 +1077,11 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         if os.path.exists(game_executable):
             os.remove(game_executable)
         shutil.copy2(host, game_executable)
-        if sys.platform != "win32":
+        if sys.platform == "win32" and self.icon_guid:
+            from .build.windows_icon import embed_player_icon
+
+            embed_player_icon(game_executable, self._asset_source_for_guid(self.icon_guid, "Build icon"))
+        elif sys.platform != "win32":
             os.chmod(game_executable, os.stat(game_executable).st_mode | 0o111)
 
         # Both directories were allocated for this assembly only. Empty-directory

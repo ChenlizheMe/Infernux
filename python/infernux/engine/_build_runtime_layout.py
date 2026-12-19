@@ -271,6 +271,7 @@ class BuildRuntimeLayoutMixin:
                     "Bootstrap.inxrt requires a Windows libffi DLL"
                 )
             required.update({
+                "InfernuxPlayer.dll": os.path.join(self.player_runtime_root, "InfernuxPlayer.dll"),
                 WINDOWS_PYTHON_DLL: os.path.join(final_dir, WINDOWS_PYTHON_DLL),
                 "_ctypes.pyd": os.path.join(final_dir, "_ctypes.pyd"),
                 "_InfernuxBootstrap.pyd": os.path.join(
@@ -616,6 +617,10 @@ class BuildRuntimeLayoutMixin:
         )
         if not executable.is_file() or not runtime_root.is_dir():
             raise RuntimeError("Direct Player layout is missing its executable or Runtime")
+        if sys.platform == "win32" and not filecmp.cmp(
+            Path(self.player_runtime_root) / "InfernuxPlayer.dll", runtime_root / "InfernuxPlayer.dll", shallow=False
+        ):
+            raise RuntimeError("The exported InfernuxPlayer.dll differs from the platform plugin")
         root_entries = {path.name for path in root.iterdir()}
         from infernux.engine._build_player_files import audit_desktop_files
 

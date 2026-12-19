@@ -190,20 +190,6 @@ void ClearPythonEnvironment()
 
 } // namespace
 
-Layout ResolveLayout(const std::filesystem::path &hostExecutable)
-{
-    Layout layout;
-    layout.hostExecutable = std::filesystem::absolute(hostExecutable);
-    layout.installRoot = layout.hostExecutable.parent_path();
-#ifdef _WIN32
-    layout.dataRoot = layout.installRoot / (layout.hostExecutable.stem().wstring() + L"_Data");
-#else
-    layout.dataRoot = layout.installRoot / (layout.hostExecutable.stem().string() + "_Data");
-#endif
-    layout.runtimeRoot = layout.dataRoot / "Runtime";
-    return layout;
-}
-
 bool IsSupportedExecutableLocation(const std::filesystem::path &hostExecutable)
 {
 #ifdef _WIN32

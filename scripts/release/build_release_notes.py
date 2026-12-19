@@ -30,8 +30,9 @@ def build_notes(root: Path, *, signed: bool) -> str:
     release = release_tag_for(version, project_build_number(root)).removeprefix("v")
     english = release_block(root / "UpdateLog.md", release)
     notice = (
-        "The Windows Hub executable (in both the installer and update archive) and the installer executable have been signed through SignPath. "
-        "This does not claim signatures on the ZIP container, engine wheels, or bundled third-party libraries.\n\n" + SIGNING_CREDIT
+        "SignPath signed the Windows Hub in the installer and update archive, the installer itself, and the Windows platform plugin’s InfernuxPlayer.dll. "
+        "The editor exports an unsigned project EXE with the game icon and preserves the Player DLL signature. "
+        "Game content, ZIP containers, engine wheels and third-party libraries are outside this signing scope.\n\n" + SIGNING_CREDIT
         if signed else
         "**Windows signing: this release is unsigned.** Signing was explicitly disabled for this publication."
     )

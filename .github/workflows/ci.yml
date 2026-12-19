@@ -457,9 +457,18 @@ jobs:
     name: Build matching platform plugins for this engine release
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      inputs.publish_release &&
+      !inputs.hub_only &&
+      (inputs.publish_release || inputs.sign_windows_release) &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/engine-platform-plugins.yml
+    with:
+      windows_signing: ${{ inputs.sign_windows_release && 'release-signing' || 'none' }}
+      windows_only: ${{ !inputs.publish_release }}
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ inputs.sign_windows_release && secrets.SIGNPATH_API_TOKEN || '' }}
 
   publish-release:
     name: Publish verified distributions

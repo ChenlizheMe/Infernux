@@ -115,7 +115,7 @@ Linux 上先运行 `scripts/setup/install_linux_dependencies.sh` 与 `bash scrip
 
 ## 许可
 
-熔炉以 [MIT 协议](LICENSE) 开源，永久免费，不抽成。第三方版权声明集中索引在 [licenses](licenses/README.md)。Windows 代码签名将在审核通过后由 [SignPath.io](https://signpath.io/) 免费提供，证书由 [SignPath Foundation](https://signpath.org/) 颁发（详见[代码签名政策](licenses/signing/CODE_SIGNING_POLICY-zh.md)——当前构建暂未签名）。
+熔炉以 [MIT 协议](LICENSE) 开源，永久免费，不抽成。第三方版权声明集中索引在 [licenses](licenses/README.md)。[代码签名政策](licenses/signing/CODE_SIGNING_POLICY-zh.md)适用于官方发行的 Windows 版 Hub、安装器和 InfernuxPlayer.dll。签名服务由 [SignPath.io](https://signpath.io/) 免费提供，证书由 [SignPath Foundation](https://signpath.org/) 颁发。
 
 <details>
 <summary>引用熔炉</summary>
