@@ -4,6 +4,7 @@
 #include "NativeFilePath.h"
 
 #define ZSTD_STATIC_LINKING_ONLY
+#include "InxPackBlocks.h"
 #include <zstd.h>
 
 #include <algorithm>
@@ -432,6 +433,64 @@ size_t InxPackVfsMount::ReadCompressedRange(const inxpack::Entry &entry, uint64_
     constexpr size_t kChunk = 64u * 1024u;
     const uint64_t entryAbsStart = m_absolutePayloadOffset + entry.offset;
     const auto archiveName = FromFsPath(m_archivePath);
+    if (inxpack::blocks::Indexed(entry.codec)) {
+        // A stream often reads a small header and many adjacent audio packets.
+        // Keep at most one decoded block per reader thread, without pinning its mount.
+        struct BlockCache
+        {
+            std::weak_ptr<Impl> owner;
+            const inxpack::Entry *source = nullptr;
+            size_t block = SIZE_MAX;
+            std::vector<uint64_t> offsets;
+            std::vector<uint8_t> encoded, decoded, scratch;
+        };
+        // A virtual input may read through another pack on the same thread.
+        // Its parent must not reuse (and resize) the child's destination.
+        static thread_local BlockCache physical;
+        BlockCache nested;
+        auto &cache = m_impl->input->IsVirtual() ? nested : physical;
+        if (cache.owner.lock() != m_impl || cache.source != &entry) {
+            cache.owner.reset();
+            cache.block = SIZE_MAX;
+            const auto tableBytes = inxpack::blocks::IndexSize(entry.rawBytes);
+            cache.offsets.resize(tableBytes / sizeof(uint64_t));
+            const auto table = entryAbsStart + entry.storedBytes - tableBytes;
+            auto *data = reinterpret_cast<uint8_t *>(cache.offsets.data());
+            if (IsMemoryMapped())
+                std::memcpy(data, m_impl->mappedBase + table, tableBytes);
+            else
+                m_impl->Read(table, data, tableBytes, archiveName);
+            inxpack::blocks::ValidateIndex(entry, cache.offsets);
+            cache.source = &entry;
+            cache.owner = m_impl;
+        }
+        size_t copied = 0;
+        while (copied < length) {
+            const auto block = static_cast<size_t>(offset / inxpack::blocks::Bytes);
+            if (cache.block != block) {
+                cache.block = SIZE_MAX;
+                const auto start = entryAbsStart + cache.offsets[block];
+                const auto size = static_cast<size_t>(cache.offsets[block + 1] - cache.offsets[block]);
+                const uint8_t *data = nullptr;
+                if (IsMemoryMapped()) {
+                    data = m_impl->mappedBase + start;
+                } else {
+                    cache.encoded.resize(size);
+                    m_impl->Read(start, cache.encoded.data(), size, archiveName);
+                    data = cache.encoded.data();
+                }
+                inxpack::blocks::Decode(entry, data, size, inxpack::blocks::RawSize(entry, block), cache.decoded,
+                                        cache.scratch);
+                cache.block = block;
+            }
+            const auto within = static_cast<size_t>(offset % inxpack::blocks::Bytes);
+            const auto count = std::min(length - copied, cache.decoded.size() - within);
+            consume(cache.decoded.data() + within, count);
+            copied += count;
+            offset += count;
+        }
+        return copied;
+    }
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
     if (!dctx)
         throw std::runtime_error("InxPackVfsMount failed to allocate ZSTD_DCtx");

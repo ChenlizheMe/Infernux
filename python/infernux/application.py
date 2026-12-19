@@ -139,12 +139,18 @@ class Application(metaclass=_ApplicationMeta):
 
     @staticmethod
     def asset_path(path: str) -> str:
-        """Resolve one ``Assets/...`` file through its managed GUID identity."""
+        """Return a readable filesystem path for one managed ``Assets/...`` file."""
         from infernux.engine.project_context import resolve_asset_path
 
         resolved = resolve_asset_path(path)
         if not resolved:
             raise FileNotFoundError(f"Project asset is not available at runtime: {path}")
+        # Callers of this public API pass the result to OS file readers. Keep
+        # internal GUID queries and VFS-aware readers free of disk extraction.
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, mounted_project_vfs
+
+        if mounted_project_vfs(resolved) is not None:
+            _materialize_project_files((resolved,))
         return resolved
 
     @staticmethod

@@ -32,6 +32,10 @@ enum class Codec : uint8_t
 {
     Store = 0,
     Zstandard = 1,
+    // Independently addressable 256 KiB frames. Filters are reversible on
+    // arbitrary bytes, including container headers and partial final words.
+    ZstdDelta4 = 2,
+    ZstdStereo16 = 3,
 };
 
 enum class CompressionProfile : uint8_t

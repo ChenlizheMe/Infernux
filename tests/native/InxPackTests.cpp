@@ -551,6 +551,80 @@ int main()
                         std::equal(tail.begin(), tail.end(), compressibleBytes.end() - tail.size()),
                     "range-addressable WAV tail changed");
         }
+        {
+            phase = "release block codecs and random seeks";
+            constexpr size_t block = 256 * 1024;
+            // Force a raw first block, a highly compressible second and an odd tail.
+            std::vector<uint8_t> mixed(large.begin(), large.begin() + 2 * block + 19);
+            std::fill(mixed.begin() + block, mixed.begin() + 2 * block, 0x73);
+            const auto ranged = root / "indexed.inxpkg";
+            const MemorySource source{mixed.data(), mixed.size()};
+            WriteOptions options;
+            options.profile = CompressionProfile::Release;
+            const auto packed = Write(ranged, {{"image.inxtex", source}, {"sound.WAV", source}}, options);
+            Require(packed.entries[0].codec == Codec::ZstdDelta4 && packed.entries[1].codec == Codec::ZstdStereo16,
+                    "release codecs not selected");
+            const auto incremental = root / "indexed-stepped.inxpkg";
+            Writer writer(incremental, {{"image.inxtex", mixed.size()}, {"sound.WAV", mixed.size()}}, options, 4093);
+            size_t sent = 0;
+            while (writer.GetState() != WriteState::ReadyToPublish) {
+                if (writer.GetState() == WriteState::NeedsInput) {
+                    const auto count = writer.GetInputBytes();
+                    writer.Append(mixed.data() + sent % mixed.size(), count);
+                    sent += count;
+                } else {
+                    writer.Advance(997);
+                }
+            }
+            Require(sent == 2 * mixed.size() && writer.Publish() && ReadFile(incremental) == ReadFile(ranged),
+                    "block encoding changed with input or output budget");
+            ReadCursor cursor(ranged, 1024 * 1024, 4093);
+            while (cursor.GetState() == ReadState::Opening)
+                cursor.Advance(997);
+            for (const auto &entry : packed.entries) {
+                Require(entry.storedBytes < mixed.size() && ReadEntry(ranged, entry.path) == mixed,
+                        "release block round trip failed");
+                cursor.BeginRead(entry.path);
+                std::vector<uint8_t> result(mixed.size());
+                size_t received = 0;
+                while (cursor.GetState() == ReadState::Reading) {
+                    // The first call splits even the offset table across grants.
+                    const auto limit = received == 0 ? 29u : 1319u;
+                    received += cursor.ReadInto(result.data() + received, result.size() - received, limit);
+                }
+                Require(received == mixed.size() && result == mixed, "partial indexed read changed bytes");
+                for (bool mapped : {false, true}) {
+                    infernux::vfs::InxPackVfsMount mount("indexed", "", ranged, 0, mapped);
+                    for (size_t start : {2 * block - 4, block - 9, block + 8, size_t{0}}) {
+                        std::vector<uint8_t> span(38);
+                        auto size = std::min(span.size(), mixed.size() - start);
+                        Require(mount.ReadRange(entry.path, start, span.data(), span.size()) == size &&
+                                    std::equal(span.begin(), span.begin() + size, mixed.begin() + start),
+                                "indexed block seek changed bytes");
+                    }
+                    mount.Materialize(entry.path, root / entry.path);
+                    Require(ReadFile(root / entry.path) == mixed, "indexed materialization changed bytes");
+                }
+            }
+            auto broken = ReadFile(ranged);
+            const auto &first = packed.entries.front();
+            const auto end = InspectArchiveLayout(ranged).absolutePayloadOffset + first.offset + first.storedBytes;
+            broken[static_cast<size_t>(end) - 1] ^= 1; // corrupt the terminal offset
+            const auto corrupt = root / "indexed-bad.inxpkg";
+            WriteSource(corrupt, broken);
+            bool rejected = false;
+            try {
+                infernux::vfs::InxPackVfsMount mount("indexed-bad", "", corrupt);
+                uint8_t byte;
+                mount.ReadRange(first.path, 0, &byte, 1);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            Require(rejected, "invalid block directory accepted");
+            options.forceStore = true;
+            Require(Write(root / "raw.inxpkg", {{"image.inxtex", source}}, options).entries[0].codec == Codec::Store,
+                    "explicit store ignored for indexed assets");
+        }
         auto largeManifest = Write(largePack, {{"Library/large.bin", largeSource}, {"Library/audio.mp3", audioSource}});
         Require(largeManifest.entries[0].codec == Codec::Store, "encoded audio must not be compressed twice");
         Require(largeManifest.entries[1].codec == Codec::Zstandard, "large source must use streamed compression");
