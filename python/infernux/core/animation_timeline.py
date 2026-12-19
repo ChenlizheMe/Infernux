@@ -75,7 +75,7 @@ def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tup
     return _sample_pose(keys, t, False)
 
 
-def _sample_pose(keys, t, borrow):
+def _sample_pose(keys, t, borrow, times=None):
     """Sample position, rotation, and scale from keys sorted by ascending time.
 
     Playback consumes the vectors synchronously and stores a flattened pose.
@@ -95,7 +95,8 @@ def _sample_pose(keys, t, borrow):
         return (list(k.position), list(k.rotation), list(k.scale))
     # At an exact key time the first segment ending there owns the sample.
     # This matters for hold curves and for multiple keys at the same time.
-    i = bisect_left(keys, t, 1, len(keys) - 1, key=_key_time)
+    i = (bisect_left(times, t, 1, len(keys) - 1) if times is not None
+         else bisect_left(keys, t, 1, len(keys) - 1, key=_key_time))
     a, b = keys[i - 1], keys[i]
     span = b.time - a.time
     u = 0.0 if span <= 1e-9 else (t - a.time) / span

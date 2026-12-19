@@ -6,12 +6,17 @@ from infernux.core.animation_timeline import APPLY_ADDITIVE, _sample_pose
 class TimelinePlayback:
     """Sample a state's timeline against the pose captured on entry."""
 
-    __slots__ = ("duration", "span", "_keys", "_additive", "_base", "_target", "_set_trs", "_last_pose")
+    __slots__ = ("duration", "span", "_keys", "_times", "_constant", "_additive", "_base", "_target", "_set_trs", "_last_pose")
 
     def __init__(self, timeline, transform, *, previous=None):
         self.duration = float(timeline.duration)
         self.span = max(1e-6, self.duration)
-        self._keys = timeline.sorted_keys()
+        self._keys = keys = timeline.sorted_keys()
+        # One prepared clip per state entry. Idle rigs often have several
+        # dozen identical keys per joint, even when a sibling is moving.
+        self._constant = all(k.position == keys[0].position and k.rotation == keys[0].rotation
+                             and k.scale == keys[0].scale for k in keys)
+        self._times = None if self._constant else tuple(k.time for k in keys)
         self._additive = timeline.apply_mode == APPLY_ADDITIVE
         if previous is not None:
             self._base = previous._base
@@ -28,7 +33,9 @@ class TimelinePlayback:
     def apply(self, transform, time):
         if transform is None:
             return
-        sampled = _sample_pose(self._keys, time, True)
+        if self._constant and transform is self._target:
+            return
+        sampled = _sample_pose(self._keys, time, True, self._times)
         if sampled is None:
             return
         if transform is not self._target:
