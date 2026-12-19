@@ -1,3 +1,4 @@
+#include <function/renderer/vk/VulkanWindowExtensions.h>
 #include <platform/window/WindowPresentationPolicy.h>
 #include <platform/window/WindowSizingPolicy.h>
 
@@ -101,16 +102,16 @@ int main()
     const std::vector<std::string_view> xlibExtensions = {"VK_KHR_surface", "VK_KHR_xlib_surface"};
     const std::vector<std::string_view> xcbExtensions = {"VK_KHR_surface", "VK_KHR_xcb_surface"};
     const std::vector<std::string_view> surfaceOnlyExtensions = {"VK_KHR_surface"};
-    assert(infernux::ValidateVulkanWindowExtensions("wayland", waylandExtensions));
-    assert(infernux::ValidateVulkanWindowExtensions("x11", xlibExtensions));
-    assert(infernux::ValidateVulkanWindowExtensions("x11", xcbExtensions));
-    assert(!infernux::ValidateVulkanWindowExtensions("wayland", xlibExtensions));
-    assert(!infernux::ValidateVulkanWindowExtensions("x11", surfaceOnlyExtensions));
-    assert(infernux::ValidateVulkanWindowExtensions("custom", surfaceOnlyExtensions));
+    assert(infernux::vk::ValidateVulkanWindowExtensions("wayland", waylandExtensions));
+    assert(infernux::vk::ValidateVulkanWindowExtensions("x11", xlibExtensions));
+    assert(infernux::vk::ValidateVulkanWindowExtensions("x11", xcbExtensions));
+    assert(!infernux::vk::ValidateVulkanWindowExtensions("wayland", xlibExtensions));
+    assert(!infernux::vk::ValidateVulkanWindowExtensions("x11", surfaceOnlyExtensions));
+    assert(infernux::vk::ValidateVulkanWindowExtensions("custom", surfaceOnlyExtensions));
 
     const std::vector<std::string_view> allX11Extensions = {"VK_KHR_surface", "VK_KHR_xlib_surface",
                                                             "VK_KHR_xcb_surface"};
-    const auto resolvedX11 = infernux::ResolveVulkanWindowExtensions("x11", xcbExtensions, allX11Extensions);
+    const auto resolvedX11 = infernux::vk::ResolveVulkanWindowExtensions("x11", xcbExtensions, allX11Extensions);
     assert(resolvedX11.size() == 3);
     assert(resolvedX11[0] == "VK_KHR_surface");
     assert(resolvedX11[1] == "VK_KHR_xcb_surface");

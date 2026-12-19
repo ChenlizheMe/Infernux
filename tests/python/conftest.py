@@ -44,7 +44,7 @@ from infernux.lib import (
     Vector3,
     Physics,
     InputManager,
-    lib_dir,
+    native_dir,
 )
 from infernux.resources import resources_path, engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path
 from infernux.input import Input
@@ -133,7 +133,7 @@ def engine():
     project = str(Path(tempfile.mkdtemp(prefix="infernux_test_")).resolve())
     os.makedirs(os.path.join(project, "ProjectSettings"), exist_ok=True)
 
-    eng = NativeEngine(lib_dir)
+    eng = NativeEngine(native_dir)
     eng.set_log_level(LogLevel.Warn)
     eng.init_renderer(64, 64, project, resources_path)
     eng.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 16)

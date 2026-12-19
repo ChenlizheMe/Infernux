@@ -338,6 +338,7 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_window_sizing_policy_tests
         tests/native/WindowSizingPolicyTests.cpp
     )
+    target_link_libraries(infernux_window_sizing_policy_tests PRIVATE InfernuxFoundation SDL3::SDL3 Vulkan::Vulkan)
     add_test(NAME infernux.window_sizing_policy COMMAND infernux_window_sizing_policy_tests)
 
     infernux_add_native_test(infernux_android_presentation_lifecycle_tests
@@ -767,7 +768,7 @@ if(INFERNUX_BUILD_TESTS)
         cpp/infernux/function/resources/InxMesh/InxMesh.cpp
         cpp/infernux/function/resources/InxSkinnedMesh/InxSkinnedMesh.cpp
     )
-    target_link_libraries(infernux_mesh_artifact_tests PRIVATE InfernuxFoundation Vulkan::Vulkan glm::glm)
+    target_link_libraries(infernux_mesh_artifact_tests PRIVATE InfernuxAssetRuntime InfernuxFoundation Vulkan::Vulkan glm::glm)
     add_test(NAME infernux.mesh_artifact COMMAND infernux_mesh_artifact_tests)
 
     infernux_add_native_test(infernux_skinned_mesh_artifact_tests

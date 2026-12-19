@@ -1,4 +1,5 @@
 // Each CTest case runs in its own process: a teardown crash must fail the case.
+#include <function/renderer/vk/VulkanWindowExtensions.h>
 #include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -23,24 +24,24 @@ int main(int argc, char **argv)
     assert(argc == 2);
     const std::string scenario = argv[1];
     auto backend = std::make_unique<infernux::vk::VulkanBackendContext>();
-    auto core = std::make_unique<infernux::InxVkCoreModular>(*backend, 2);
-    const infernux::InxAppMetadata metadata("VulkanStartupLifecycle", 1, 0, 0, "tests.local");
+    constexpr uint32_t frameSlots = 2;
+    auto core = std::make_unique<infernux::InxVkCoreModular>(*backend, frameSlots);
+    infernux::vk::DeviceConfig config;
+    config.presentation = true;
     SDL_Window *window = nullptr;
     if (scenario == "rejected_init") {
-        assert(!core->Init(metadata, metadata, 0, nullptr));
+        assert(!backend->Device().InitializeDevice(VK_NULL_HANDLE, config));
     } else if (scenario == "instance_failure") {
-        const char *extensions[] = {"VK_INFERNUX_nonexistent_test_extension"};
-        assert(!core->Init(metadata, metadata, 1, extensions));
+        config.windowInstanceExtensions = {"VK_INFERNUX_nonexistent_test_extension"};
+        assert(!backend->InitializeInstance(config));
     } else if (scenario != "default") {
         assert(SDL_Init(SDL_INIT_VIDEO));
         window = SDL_CreateWindow("Vulkan startup lifecycle", 64, 64,
                                   SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
         assert(window != nullptr);
-        uint32_t count = 0;
-        const auto *extensions = SDL_Vulkan_GetInstanceExtensions(&count);
-        assert(extensions != nullptr && count != 0);
-        std::vector<const char *> instanceExtensions(extensions, extensions + count);
-        assert(core->Init(metadata, metadata, count, instanceExtensions.data()));
+        config.windowInstanceExtensions = infernux::vk::GetVulkanWindowInstanceExtensions();
+        assert(!config.windowInstanceExtensions.empty());
+        assert(backend->InitializeInstance(config));
         auto &device = core->GetDeviceContext();
         assert(device.GetInstance() != VK_NULL_HANDLE && !device.IsValid());
 
@@ -52,12 +53,15 @@ int main(int argc, char **argv)
             assert(device.GetInstance() == VK_NULL_HANDLE && device.GetSurface() == VK_NULL_HANDLE);
             assert(!device.IsValid());
         } else if (scenario != "instance_only") {
-            assert(SDL_Vulkan_CreateSurface(window, device.GetInstance(), nullptr, &core->m_surface));
-            // The device owns the surface immediately, before logical-device startup.
-            device.SetExternalSurface(core->m_surface);
+            assert(backend->CreateWindowSurface(window));
+            assert(device.GetSurface() != VK_NULL_HANDLE);
+            if (scenario != "surface_only") {
+                assert(backend->InitializeDevice(device.GetSurface(), frameSlots));
+                device.SetExternalSurface(device.GetSurface());
+            }
             if (scenario == "surface_suspend") {
                 core->SuspendPresentationSurface();
-                assert(core->m_surface == VK_NULL_HANDLE && device.GetSurface() == VK_NULL_HANDLE);
+                assert(device.GetSurface() == VK_NULL_HANDLE);
                 core->SuspendPresentationSurface();
             } else if (scenario == "presentation_graph") {
                 core->SetWindowSize(64, 64);
@@ -129,7 +133,6 @@ int main(int argc, char **argv)
                 }
                 std::cout << "presentation_resize_without_acquire_present_passed" << std::endl;
             } else if (scenario == "device_ready") {
-                assert(device.InitializeDevice(core->m_surface));
                 assert(device.IsValid() && device.GetDeviceId() != infernux::rhi::InvalidDeviceId);
                 rhi_identity_test::RealBufferRecycling(device);
                 swapchain_recreation_test::Run(device, window);

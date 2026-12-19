@@ -4,34 +4,30 @@ bool VerifyFrameSubmissionFailureIsTerminal()
     for (int mode = 0; mode < 4; ++mode) {
         uint32_t recordings = 0;
         std::vector<bool> notifications;
-        struct Owner
-        {
-            SDL_Window *window = nullptr;
-            vk::VulkanBackendContext backend;
-            std::unique_ptr<InxVkCoreModular> core;
-            ~Owner()
-            {
-                core.reset();
-                if (window)
-                    SDL_DestroyWindow(window);
-            }
-        } owner;
-        owner.window =
-            SDL_CreateWindow("Frame submission failure regression", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
-        if (!Require(owner.window != nullptr, SDL_GetError()))
+        // The backend must release its Vulkan surface before SDL destroys the window.
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+            SDL_CreateWindow("Frame submission failure regression", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN),
+            SDL_DestroyWindow);
+        if (!Require(window != nullptr, SDL_GetError()))
             return false;
-        owner.core = std::make_unique<InxVkCoreModular>(owner.backend, 2);
-        auto &core = *owner.core;
         Uint32 extensionCount = 0;
         const auto nativeExtensions = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
         if (!Require(nativeExtensions && extensionCount != 0, "Frame fixture has no Vulkan window extensions"))
             return false;
-        std::vector<const char *> extensions(nativeExtensions, nativeExtensions + extensionCount);
+        vk::DeviceConfig config;
+        config.presentation = true;
+        config.windowInstanceExtensions.assign(nativeExtensions, nativeExtensions + extensionCount);
+        vk::VulkanBackendContext backend;
+        constexpr uint32_t frameSlots = 2;
+        if (!Require(backend.InitializeInstance(config) && backend.CreateWindowSurface(window.get()) &&
+                         backend.InitializeDevice(backend.Device().GetSurface(), frameSlots),
+                     "Frame failure fixture device initialization failed"))
+            return false;
+        backend.Device().SetExternalSurface(backend.Device().GetSurface());
+        auto renderer = std::make_unique<InxVkCoreModular>(backend, frameSlots);
+        auto &core = *renderer;
         core.SetWindowSize(64, 64);
-        if (!Require(core.Init({}, {}, extensionCount, extensions.data()) &&
-                         SDL_Vulkan_CreateSurface(owner.window, core.m_instance, nullptr, &core.m_surface) &&
-                         core.PrepareSurface(),
-                     "Frame failure fixture initialization failed"))
+        if (!Require(core.PrepareSurface(), "Frame failure fixture initialization failed"))
             return false;
         core.SetFrameComputeSubmissionCallback([&](bool submitted) { notifications.push_back(submitted); });
         core.SetFrameSubmissionBuilder([&](rhi::FrameSubmissionHost &submission,
