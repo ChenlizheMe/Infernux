@@ -147,10 +147,12 @@ editor.save_pending(project, {"before": before, "request": {"kind": "pip"}, "ins
     "download_info": {"url": "https://example.test/anyio-4.14.0.whl"},
 }]})
 calls = []
-def run(project, arguments):
+def run(project, arguments, *, stage, progress, message, active_pip):
     calls.append(arguments)
     if "--publish" in arguments:
+        assert stage == "publish_dependencies" and not active_pip
         raise RuntimeError("publication failed")
+    assert stage == "pip_install" and active_pip
     return "installed"
 editor._run = run
 try:
@@ -162,8 +164,9 @@ else:
 pending = editor.read_pending(project)
 assert pending["prepared"] and pending["before"] == before
 assert len(calls) == 2 and "--no-deps" in calls[0]
-def publish(project, arguments):
+def publish(project, arguments, *, stage, progress, message, active_pip):
     calls.append(arguments)
+    assert stage == "publish_dependencies" and not active_pip
     assert "--publish" in arguments
     return "published"
 editor._run = publish

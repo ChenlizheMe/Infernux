@@ -61,7 +61,8 @@ class RuntimeDependency:
 
 def stage_engine_licenses(destination: Path) -> tuple[Path, ...]:
     """Ship source-declared or installed PEP 639 notices with a Player."""
-    project = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    site = Path(__file__).resolve().parents[2]
+    project = site.parent / "pyproject.toml"
     if project.is_file():
         configuration = tomllib.loads(project.read_text(encoding="utf-8"))
         notices = []
@@ -71,7 +72,11 @@ def stage_engine_licenses(destination: Path) -> tuple[Path, ...]:
                 raise FileNotFoundError(f"Infernux license declaration has no files: {pattern}")
             notices.extend((path, path.relative_to(project.parent)) for path in paths)
     else:
-        distribution = metadata.distribution("infernux")
+        # A tool can prepend a source checkout to sys.path after the engine
+        # loaded. Only ship notices from the installation owning this module.
+        distribution = next(iter(metadata.distributions(name="infernux", path=[str(site)])), None)
+        if distribution is None:
+            raise RuntimeError(f"Missing installed Infernux distribution metadata in {site}")
         record = distribution.read_text("RECORD")
         if record is None:
             raise RuntimeError("Installed Infernux has no license file inventory")

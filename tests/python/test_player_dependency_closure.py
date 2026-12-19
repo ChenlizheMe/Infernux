@@ -30,7 +30,6 @@ def test_duplicate_notices_remain_owned_by_each_cooked_plugin():
 
 @pytest.mark.parametrize("installed", [False, True])
 def test_player_keeps_engine_notices_from_source_and_installed_wheel(tmp_path, monkeypatch, installed):
-    import importlib.metadata
     from infernux.engine import player_dependencies
 
     source = Path(__file__).resolve().parents[2]
@@ -57,9 +56,12 @@ def test_player_keeps_engine_notices_from_source_and_installed_wheel(tmp_path, m
             records.append([target.relative_to(site).as_posix(), "", len(content)])
         with (dist_info / "RECORD").open("w", encoding="utf-8", newline="") as stream:
             csv.writer(stream).writerows(records)
-        distribution = importlib.metadata.PathDistribution(dist_info)
-        monkeypatch.setattr(player_dependencies.metadata, "distribution", lambda name: distribution)
+        shadow = tmp_path / "checkout/python"
+        (shadow / "infernux.egg-info").mkdir(parents=True)
+        monkeypatch.syspath_prepend(str(shadow))
         monkeypatch.setattr(player_dependencies, "__file__", str(site / "infernux/engine/player_dependencies.py"))
+    else:
+        monkeypatch.setattr(player_dependencies, "__file__", str(source / "python/infernux/engine/player_dependencies.py"))
 
     destination = tmp_path / "player/licenses/infernux"
     written = player_dependencies.stage_engine_licenses(destination)

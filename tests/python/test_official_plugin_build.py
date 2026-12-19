@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -10,7 +11,9 @@ from infernux.plugins.official import OfficialCatalogError
 
 
 @pytest.fixture
-def catalog_build(tmp_path):
+def catalog_build(tmp_path, monkeypatch):
+    # The standalone builder prepends the checkout for offline source builds.
+    monkeypatch.setattr(sys, "path", list(sys.path))
     script = Path(__file__).resolve().parents[2] / "external/plugins/build_official_plugins.py"
     spec = importlib.util.spec_from_file_location("official_plugin_builder", script)
     builder = importlib.util.module_from_spec(spec)
