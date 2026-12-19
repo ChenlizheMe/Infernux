@@ -23,7 +23,9 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
   public:
     AdapterJob(const char *name, JPH::ColorArg color, InfernuxJoltJobSystemAdapter *owner,
                const JPH::JobSystem::JobFunction &function, uint32_t dependencies)
-        : JPH::JobSystem::Job(name, color, owner, function, dependencies), m_owner(owner)
+        : JPH::JobSystem::Job(
+              name, color, owner, [this] { Invoke(); }, dependencies),
+          m_owner(owner), m_function(function)
     {
     }
 
@@ -44,11 +46,7 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
 
     void Run()
     {
-        try {
-            Execute();
-        } catch (...) {
-            m_owner->RecordCaughtException(std::current_exception());
-        }
+        Execute();
     }
 
     void AddWrapperRef() noexcept
@@ -102,7 +100,18 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
     }
 
   private:
+    // Jolt marks the job done and signals its barrier only after the callback returns.
+    void Invoke() noexcept
+    {
+        try {
+            m_function();
+        } catch (...) {
+            m_owner->RecordCaughtException(std::current_exception());
+        }
+    }
+
     InfernuxJoltJobSystemAdapter *m_owner = nullptr;
+    JPH::JobSystem::JobFunction m_function;
     std::atomic<uint32_t> m_wrapperRefs{0};
     std::atomic<bool> m_wrapperExecuted{false};
     std::atomic<bool> m_wrapperAbandoned{false};

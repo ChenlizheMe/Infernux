@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <stdexcept>
+#include <string_view>
 
 using infernux::InfernuxJoltJobSystemAdapter;
 using infernux::JobDomain;
@@ -72,6 +73,14 @@ void TestDynamicBarrierAndException()
     JobSystem::Get().Wait(group);
     assert(childRuns.load() == 1);
     assert(adapter.GetCaughtExceptionCount() == 1);
+    bool caught = false;
+    try {
+        adapter.RethrowIfFailed();
+    } catch (const std::runtime_error &error) {
+        caught = std::string_view(error.what()) == "adapter must contain user exceptions";
+    }
+    assert(caught);
+    assert(!adapter.TakeFirstException());
 }
 
 void TestConcurrencyAndCancellation()
