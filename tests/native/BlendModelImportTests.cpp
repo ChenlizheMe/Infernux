@@ -619,8 +619,13 @@ int main(int argc, char **argv)
         glm::vec3 runtimeMax;
         const auto palette = full.skinnedMesh->BuildGpuBonePalette({});
         assert(full.skinnedMesh->ComputeSkinnedBounds(palette, runtimeMin, runtimeMax));
-        assert(glm::length(runtimeMin - sampledMin) < 1.e-4f);
-        assert(glm::length(runtimeMax - sampledMax) < 1.e-4f);
+        // Per-bone envelopes include the full influence of each bone and
+        // outward rounding. Every sampled point must survive culling.
+        for (int axis = 0; axis < 3; ++axis) {
+            assert(std::isfinite(runtimeMin[axis]) && std::isfinite(runtimeMax[axis]));
+            assert(runtimeMin[axis] <= sampledMin[axis]);
+            assert(runtimeMax[axis] >= sampledMax[axis]);
+        }
     }
 
     for (const std::string mode : {"none", "description"}) {
