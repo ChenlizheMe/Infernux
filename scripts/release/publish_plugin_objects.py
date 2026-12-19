@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,22 @@ def release_identity(package: dict) -> tuple[str, str, str]:
     return repository.path.strip("/"), "v" + package["version"], expected
 
 
+def publication_entry(package: dict) -> dict:
+    """Keep the bundled GitHub asset usable before its official mirror exists."""
+    source = package["source"]
+    if urllib.parse.urlparse(source["location"]).netloc != "github.com":
+        return package
+    asset = f"{package['repository']}/releases/download/v{package['version']}/{package['artifact']}"
+    if source["location"] != asset:
+        raise ValueError("Official plugin destination disagrees with its registry identity")
+    if not source.get("sha256"):
+        raise ValueError("A bundled GitHub release must pin its package digest")
+    key = f"plugins/{package['reference'].replace('/', '.')}/{package['version']}/{package['artifact']}"
+    package = {**package, "source": {**source, "location": f"https://downloads.infernux-engine.com/{key}"}}
+    release_identity(package)
+    return package
+
+
 def stage(package: dict, destination: Path) -> tuple[Path, str]:
     repository, tag, key = release_identity(package)
     release = json.loads(subprocess.check_output([
@@ -65,7 +82,12 @@ def stage(package: dict, destination: Path) -> tuple[Path, str]:
     path = destination / name
     if path.stat().st_size != assets[0]["size"]:
         raise ValueError(f"Incomplete download: {name}")
+    digest = package["source"].get("sha256")
     with path.open("rb") as stream:
+        if digest:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"Release digest mismatch: {name}")
+            stream.seek(0)
         if stream.read(8) != b"INXPKG\0\0":
             raise ValueError(f"Invalid InxPackage: {name}")
     return path, key
@@ -107,7 +129,7 @@ def main() -> None:
     platform_references = PLATFORM_REFERENCES
     if args.reference in platform_references:
         raise ValueError("Publish platform plugins through the engine's engine-platform-plugins workflow")
-    packages = [item for item in registry["packages"] if item["reference"] not in platform_references
+    packages = [publication_entry(item) for item in registry["packages"] if item["reference"] not in platform_references
                 and (not args.reference or item["reference"] == args.reference)]
     if not packages:
         raise ValueError(f"No matching official package: {args.reference}")

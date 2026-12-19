@@ -39,6 +39,34 @@ def test_official_plugin_reference_must_match_its_registered_repository(monkeypa
         plugins.release_identity(package)
 
 
+def test_bundled_plugin_releases_publish_only_verified_assets(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/release"))
+    plugins = importlib.import_module("publish_plugin_objects")
+    catalog = json.loads(plugins.REGISTRY.read_text(encoding="utf-8"))
+    for item in catalog["packages"]:
+        if item["reference"] in plugins.PLATFORM_REFERENCES:
+            continue
+        published = plugins.publication_entry(item)
+        _, _, key = plugins.release_identity(published)
+        assert published["source"]["location"] == "https://downloads.infernux-engine.com/" + key
+        assert item["source"].get("sha256") == published["source"].get("sha256")
+
+    item = next(p for p in catalog["packages"] if p["reference"] == "infernux/tween")
+    original = dict(item["source"])
+    published = plugins.publication_entry(item)
+    assert item["source"] == original
+    with pytest.raises(ValueError, match="destination"):
+        plugins.publication_entry({**item, "source": {**original, "location": original["location"] + ".other"}})
+    artifact = item["artifact"]
+    payload = b"INXPKG\0\0" + b"changed"
+    release = {"tagName": "v" + item["version"], "isDraft": False,
+               "assets": [{"name": artifact, "size": len(payload)}]}
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: json.dumps(release))
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: (tmp_path / artifact).write_bytes(payload))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        plugins.stage(published, tmp_path)
+
+
 @pytest.mark.parametrize("change", [None, "engine_release", "reference"])
 def test_sdk_publication_requires_matching_published_desktop_players(monkeypatch, change):
     monkeypatch.syspath_prepend(str(ROOT / "scripts/release"))
