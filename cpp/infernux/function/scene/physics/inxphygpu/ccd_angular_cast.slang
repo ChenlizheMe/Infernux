@@ -103,43 +103,6 @@ float3 ccdEdgePlaneSpin(float3 a, float3 b, float3 angularA, float3 angularB)
     return cross(axis, derivative) / length2;
 }
 
-// At a sliding edge the witnesses can be accurate while the normal tilts
-// through the neighbouring face. Estimate its plane from the unrounded
-// simplex, then certify it with both complete (rounded) support functions.
-void refineCcdCastPlane(ConvexGeometry a, ConvexGeometry b, ConvexDistance metric,
-                        StructuredBuffer<uint4> geometryWords, inout float3 outward, inout float gap)
-{
-    if (metric.count != 2u && metric.count != 3u)
-        return;
-    const float3 origin = metric.simplex[0].first - metric.simplex[0].second;
-    const float3 edge = metric.simplex[1].first - metric.simplex[1].second - origin;
-    float3 third;
-    if (metric.count == 3u)
-        third = metric.simplex[2].first - metric.simplex[2].second;
-    else
-    {
-        ConvexGeometry coreA = a, coreB = b;
-        shrinkConvexGeometry(coreA, true);
-        shrinkConvexGeometry(coreB, true);
-        third = convexSupport(coreA, -outward, geometryWords).point -
-                convexSupport(coreB, outward, geometryWords).point;
-    }
-    float3 axis = cross(edge, third - origin);
-    if (dot(axis, outward) < 0.0)
-        axis = -axis;
-    if (dot(axis, axis) <= MinValue * MinValue)
-        return;
-    axis = normalize(axis);
-    const float3 pointA = convexSupport(a, -axis, geometryWords).point;
-    const float3 pointB = convexSupport(b, axis, geometryWords).point;
-    const float candidate = dot(axis, pointA - pointB);
-    if (candidate > gap)
-    {
-        outward = axis;
-        gap = candidate;
-    }
-}
-
 // The world witness and outward normal follow castSweptShape's convention.
 // normalDistance.w measures seconds. A nonzero point.w reports an unresolved
 // sweep and preserves the caller's step rejection/rollback behavior.
@@ -184,8 +147,8 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
         ConvexGeometry a = queryConvexGeometry(frameA, firstShape);
         ConvexGeometry b = queryConvexGeometry(frameB, secondShape);
         bool needsPenetration, analytic;
-        const ConvexDistance distance = castDistance(a, b, distanceTolerance, geometryWords,
-                                                     needsPenetration, analytic, step == 0u ? CastContactTolerance : 0.0);
+        ConvexDistance distance = castDistance(a, b, distanceTolerance, geometryWords,
+                                               needsPenetration, analytic, step == 0u ? CastContactTolerance : 0.0);
         // An existing penetration belongs to the discrete solver, including
         // when the interval starts after an impact with a different body.
         if (step == 0u && (distance.distance < -CastContactTolerance ||
@@ -210,8 +173,12 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
             // A tiny angle error in the witness normal can keep underestimating
             // a sliding face gap for the entire sweep, even outside the skin.
             if ((step >= 3u || gap < min(distance.distance, CastContactTolerance) - distanceTolerance) &&
-                firstShape.type.x == GeomBox && secondShape.type.x == GeomBox)
-                refineBoxCastPlane(a, b, outward, gap);
+                boxCastPair(firstShape.type.x, secondShape.type.x))
+            {
+                refineBoxCastPlane(a, b, outward, gap, distance.distance, distance.second);
+                if (step == 0u && distance.distance < -CastContactTolerance)
+                    return;
+            }
             else if (gap <= distanceTolerance && gap < distance.distance - distanceTolerance)
                 refineCcdCastPlane(a, b, distance, geometryWords, outward, gap);
         }
@@ -287,13 +254,15 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
             const float clearance = touching ? contactFloor : distanceTolerance;
             float3 edgeSpin = float3(0.0);
             const uint firstKind = firstShape.type.x, secondKind = secondShape.type.x;
-            const bool boxes = firstKind == GeomBox && secondKind == GeomBox;
             const bool hull = firstKind == GeomMesh || secondKind == GeomMesh;
             const uint other = firstKind == GeomMesh ? secondKind : firstKind;
-            if (boxes || (hull && (other == GeomBox || other == GeomMesh || other == GeomCapsule)))
+            if (boxCastPair(firstKind, secondKind) ||
+                (hull && (other == GeomBox || other == GeomMesh || other == GeomCapsule)))
             {
-                const float3 edgeA = firstKind == GeomBox ? ccdBoxEdge(frameA, outward) : ccdHullEdge(distance, true);
-                const float3 edgeB = secondKind == GeomBox ? ccdBoxEdge(frameB, outward) : ccdHullEdge(distance, false);
+                const float3 edgeA = firstKind == GeomCapsule ? frameAxis(frameA, 2u) :
+                                     firstKind == GeomBox ? ccdBoxEdge(frameA, outward) : ccdHullEdge(distance, true);
+                const float3 edgeB = secondKind == GeomCapsule ? frameAxis(frameB, 2u) :
+                                     secondKind == GeomBox ? ccdBoxEdge(frameB, outward) : ccdHullEdge(distance, false);
                 edgeSpin = ccdEdgePlaneSpin(edgeA, edgeB, first.angular, second.angular);
             }
             float skip = remaining;

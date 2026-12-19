@@ -5,10 +5,12 @@
 
 // Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
-#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+
+// Jolt's codec relies on MeshShape.h for AABox, ByteBuffer and IndexedTriangleList.
+#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 
 #include "ComponentDocumentValidation.h"
 #include "MeshCollider.h"

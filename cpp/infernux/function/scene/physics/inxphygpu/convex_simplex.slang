@@ -22,48 +22,50 @@ float2 projectConvexSegment(float3 first, float3 second, out float3 point)
             return float2(1.0 - t, t);
         }
     }
-    // The newest vertex is the support point that can reduce the distance.
-    point = second;
-    return float2(0.0, 1.0);
+    // Face reductions can visit an old edge in either order, including
+    // a projection just beyond the first endpoint.
+    const bool useFirst = dot(first, first) < dot(second, second);
+    point = useFirst ? first : second;
+    return useFirst ? float2(1.0, 0.0) : float2(0.0, 1.0);
+}
+
+// Form the plane from the two shorter edges. Crossing two long, almost
+// equal edges can lose the separation entirely when the other two
+// supports are close together. Keep the same origin for the witness fit.
+uint convexPlaneBasis(float3 a, float3 b, float3 c, out float3 origin, out float3 u, out float3 v)
+{
+    const float3 ab = b - a, ac = c - a, bc = c - b;
+    const float ab2 = dot(ab, ab), ac2 = dot(ac, ac), bc2 = dot(bc, bc);
+    const uint index = bc2 >= max(ab2, ac2) ? 0u : ac2 >= ab2 ? 1u : 2u;
+    origin = index == 0u ? a : index == 1u ? b : c;
+    u = index == 0u ? ab : index == 1u ? bc : -ac;
+    v = index == 0u ? ac : index == 1u ? -ab : -bc;
+    return index;
+}
+
+float3 convexPlaneNormal(float3 a, float3 b, float3 c, out float3 origin)
+{
+    float3 u, v;
+    convexPlaneBasis(a, b, c, origin, u, v);
+    return cross(u, v);
 }
 
 bool projectConvexPlane(float3 first, float3 second, float3 third, out float3 projection)
 {
-    const float3 ab = second - first;
-    const float3 ac = third - first;
-    const float3 bc = third - second;
-    float3 normal = cross(bc, ab);
-    float offset = dot(normal, second);
-    float normal2 = dot(normal, normal);
+    float3 origin;
+    const float3 normal = convexPlaneNormal(first, second, third, origin);
+    const float normal2 = dot(normal, normal);
     projection = float3(0.0);
     if (normal2 == 0.0)
         return false;
-    if (offset == 0.0 || normal2 <= MinValue)
-    {
-        normal = cross(ab, ac);
-        offset = dot(normal, first);
-        normal2 = dot(normal, normal);
-        if (normal2 == 0.0)
-            return false;
-        if (offset == 0.0 || normal2 <= MinValue)
-        {
-            normal = cross(ac, bc);
-            offset = dot(normal, third);
-            normal2 = dot(normal, normal);
-        }
-    }
-    if (normal2 == 0.0)
-        return false;
-    projection = normal * (offset / normal2);
+    projection = normal * (dot(normal, origin) / normal2);
     return true;
 }
 
 bool convexTriangleCoordinates(float3 first, float3 second, float3 third, float3 point, out float3 weights)
 {
-    // Measure both signed areas from the same origin. This keeps the weights
-    // normalized even when two supports nearly coincide on a box face.
-    const float3 ab = second - first;
-    const float3 ac = third - first;
+    float3 origin, ab, ac;
+    const uint index = convexPlaneBasis(first, second, third, origin, ab, ac);
     const float3 area = cross(ab, ac);
     const float3 magnitude = abs(area);
     const uint axis = magnitude.x >= magnitude.y && magnitude.x >= magnitude.z ? 0 :
@@ -71,20 +73,21 @@ bool convexTriangleCoordinates(float3 first, float3 second, float3 third, float3
     weights = float3(0.0);
     if (area[axis] == 0.0)
         return false;
-    const float3 delta = point - first;
+    const float3 delta = point - origin;
     const float weightB = cross(delta, ac)[axis] / area[axis];
     const float weightC = cross(ab, delta)[axis] / area[axis];
-    weights = float3(1.0 - weightB - weightC, weightB, weightC);
+    const float3 local = float3(1.0 - weightB - weightC, weightB, weightC);
+    weights = index == 0u ? local : index == 1u ? local.zxy : local.yzx;
     return true;
 }
 
 float3 projectConvexTriangle(float3 vertices[3], out float3 projection)
 {
-    if (!projectConvexPlane(vertices[0], vertices[1], vertices[2], projection))
-        return float3(projectConvexSegment(vertices[0], vertices[1], projection), 0.0);
-    float3 projected;
-    if (!convexTriangleCoordinates(vertices[0], vertices[1], vertices[2], projection, projected))
-        return float3(projectConvexSegment(vertices[0], vertices[1], projection), 0.0);
+    float3 projected = float3(0.0);
+    // Collinear supports still span a segment. Test all three finite
+    // edges when there is no plane, since the third support can extend it.
+    if (projectConvexPlane(vertices[0], vertices[1], vertices[2], projection))
+        convexTriangleCoordinates(vertices[0], vertices[1], vertices[2], projection, projected);
     const bool3 interior = projected > float3(0.0);
     if (all(interior))
         return projected;

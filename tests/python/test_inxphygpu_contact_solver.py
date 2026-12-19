@@ -164,6 +164,218 @@ void test_contact_sweep(uint3 id : SV_DispatchThreadID)
         contracts.close()
 
 
+def test_ccd_nearly_parallel_rounded_cores(tmp_path, engine):
+    """A support plane and its witness must agree even on a very long face."""
+    contracts = _NativeContactContracts(tmp_path, engine)
+    # Source orientation, box position, relative velocity, both spins, and shape sizes.
+    # Preserve float32 poses: these initial gaps are on the order of the cast skin.
+    unit, zero, floor = (1, 0, 0, 0), (0, 0, 0, 0), (45, .28, 35, .04)
+    rows = np.array([
+        # Linear capsule moving down, initially just outside the skin.
+        [(1, .00010888329, .000085931584, .00005382956), (.26230448, -.57761854, -.2226793, 0),
+         (.7179178, -10.359235, 5.964322, 0), zero, zero, (.29759786, .04699863, 0, 0), floor],
+        # Rounded boxes with an opening and a closing contact, respectively.
+        [(1, .000052808246, .000022672964, .00007187983), (-6.585081, -.548428, -5.1434407, 0),
+         (-2.2701867, 2.6740189, -2.1317585, 0), (.81322825, -.6317116, -4.6879334, 0),
+         zero, (.1560656, .26838815, .27036914, .04), floor],
+        [(1, .00008380391, .00006599368, .00006110504), (-12.10699, -.53992724, -9.4089785, 0),
+         (8.114132, -.068071626, -1.4880834, 0), (10.213167, -.01962818, 2.4860504, 0),
+         zero, (.29986414, .25987032, .21541272, .04), floor],
+        # The capsule rolls away before swinging back into the floor.
+        [(-.22025928, -.6937887, -.046949472, -.6840605), (-2.2258806, -.48466823, -1.9131516, 0),
+         (11.645715, -5.9532194, -4.5724053, 0), (11.4128065, 10.785057, 17.917948, 0),
+         zero, (.10240423, .42356023, 0, 0), floor],
+        # Both edges turn. The closest point lies between the capsule ends.
+        [(1, .00003834869, -.00009742664, .000011153195), (.09848444, -.47583258, -.22288759, 0),
+         (5.519526, .8804268, -7.5998735, 0), (7.8303103, 15.796485, 17.01603, 0),
+         (-11.960082, -7.22001, -5.2219753, 0), (.13910051, .41834536, 0, 0),
+         (.45080757, .33668616, .14879279, .04)],
+        # Both face projections overlap, but the rounded corner is clear.
+        [unit, (.48, -.48, 0, 0), (.2, -.2, 0, 0), (0, 0, 1, 0),
+         zero, (.2, .12, 0, 0), (.3, .3, .3, .04)],
+        # A rotating capsule end reaches a moving box edge just short of its corner.
+        [(1, -.00008547035, .0000021853034, -.000027568081), (-.20748214, -.3677915, .14558098, 0),
+         (1.8752047, -2.6519458, 1.0097381, 0), (-.49505237, -10.986614, 1.1852182, 0),
+         (9.084257, 3.0864449, -12.118524, 0), (.12721078, .17498046, 0, 0),
+         (.16387805, .24056844, .32477826, 0)],
+    ], np.float32)
+    source = """
+#include "convex_sweep.slang"
+#include "ccd_angular_cast.slang"
+[[vk::binding(0, 0)]] StructuredBuffer<float4> rows;
+[[vk::binding(1, 0)]] RWStructuredBuffer<ShapeCastHit> hits;
+[[vk::binding(2, 0)]] StructuredBuffer<uint4> geometry;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint4> scratch;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> horizon;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void test_flat_cast(uint3 id : SV_DispatchThreadID)
+{
+    const uint i = id.x * 7;
+    const float3 zero = float3(0.0);
+    const uint4 identity = uint4(1, 2, NoIndex, NoIndex);
+    const bool capsule = rows[i+5].z == 0;
+    const CollisionShape a = {rows[i+5], uint4(capsule ? GeomCapsule : GeomBox, 0, 0, 0)};
+    const CollisionShape b = {rows[i+6], uint4(GeomBox, 0, 0, 0)};
+    GeomModel model = {};
+    model.rotation = float4(1, 0, 0, 0);
+    const CcdAngularTrajectory ma = {zero, rows[i], rows[i+2].xyz, rows[i+3].xyz, zero,
+                                     capsule ? a.size.x + a.size.y : length(a.size.xyz)};
+    const CcdAngularTrajectory mb = {rows[i+1].xyz, model.rotation, zero, rows[i+4].xyz, zero, length(b.size.xyz)};
+    ShapeCastHit hit = {float4(0, 0, 0, .02), uint4(NoIndex), float4(0.0)};
+    if (id.x == 0u)
+    {
+        hit.normalDistance.w *= length(ma.linear);
+        castConvexPair(queryConvexGeometry(cartesianFrame(zero, ma.rotation), a),
+                       queryConvexGeometry(cartesianFrame(mb.center, mb.rotation), b),
+                       normalize(ma.linear), 1.0e-5, zero, 0u, identity, castWorkspace(0u),
+                       geometry, scratch, horizon, hit);
+        hit.normalDistance.w /= length(ma.linear);
+    }
+    else
+        castCcdAngularPair(ma, model, a, mb, model, b, .02, identity, geometry, hit);
+    hits[id.x] = hit;
+}
+"""
+    try:
+        result = contracts.buffer(np.zeros((len(rows), 3, 4), np.float32))
+        bindings = {0: contracts.buffer(rows), 1: result, 2: contracts.buffer(np.zeros(4, np.uint32)),
+                    3: contracts.buffer(np.zeros((1360, 4), np.uint32)),
+                    4: contracts.buffer(np.zeros(512, np.uint32))}
+        contracts.run("test_flat_cast", source, bindings, groups=len(rows))
+        hits = contracts.read(result, np.float32).reshape(-1, 3, 4)
+        np.testing.assert_array_equal(hits[:, 2, 3], 0)
+        np.testing.assert_array_equal(hits[:, 1, 0].view(np.uint32) == 1, [1, 0, 1, 1, 1, 0, 1])
+        np.testing.assert_allclose(hits[[0, 2, 3], 0, :3], [[0, 1, 0]] * 3, atol=1e-5)
+        np.testing.assert_allclose(hits[[0, 2, 3], 2, 1], rows[[0, 2, 3], 1, 1] + .28, atol=1e-5)
+        assert 0 < hits[0, 0, 3] < 2e-6
+        assert hits[2, 0, 3] == 0
+        assert hits[3, 0, 3] == pytest.approx(.01488751, abs=2e-6)
+        assert 0 < hits[4, 0, 3] < .002
+        assert hits[6, 0, 3] == pytest.approx(.002635, abs=8e-6)
+    finally:
+        contracts.close()
+
+
+def test_ccd_slender_simplex_projection(tmp_path, engine):
+    """The same nearly coincident supports can arrive in any order during a sweep."""
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = """
+#include "convex_sweep.slang"
+[[vk::binding(0, 0)]] StructuredBuffer<float4> points;
+[[vk::binding(1, 0)]] RWStructuredBuffer<float4> result;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void test_slender_projection(uint3 id : SV_DispatchThreadID)
+{
+    float3 face[3];
+    for (uint i = 0u; i < 3u; ++i)
+        face[i] = points[(id.x + (id.x < 3u ? i : 2u * i)) % 3u].xyz;
+    float3 projection;
+    const float3 w = projectConvexTriangle(face, projection);
+    result[2u * id.x] = float4(projection, 0);
+    result[2u * id.x + 1u] = float4(w.x * face[0] + w.y * face[1] + w.z * face[2], 0);
+}
+"""
+    # A thin face of a tumbling hull opposite the end of a capsule.
+    points = np.array([[.26724216, .59551579, -.68421674, 0],
+                       [-.28184962, -.52677768, .69342083, 0],
+                       [.26750562, .59555298, -.68408138, 0]], np.float32)
+    points[:, :3] -= np.float32([.09765555, .52189726, -.33366901])
+    a, b, c = points[:, :3].astype(np.float64)
+    normal = np.cross(b - a, c - a)
+    reference = normal * (normal @ a) / (normal @ normal)
+    try:
+        result = contracts.buffer(np.zeros((12, 4), np.float32))
+        contracts.run("test_slender_projection", source, {0: contracts.buffer(points), 1: result}, groups=6)
+        output = contracts.read(result, np.float32).reshape(-1, 4)
+        np.testing.assert_allclose(output[:, :3], np.tile(reference, (12, 1)), atol=1e-6)
+    finally:
+        contracts.close()
+
+
+def test_ccd_slender_hull_at_box_edge_and_floor(tmp_path, engine):
+    """A dropped tool clips a crate, then rolls on a floor much wider than the tool."""
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = """
+#include "convex_sweep.slang"
+#include "ccd_angular_cast.slang"
+[[vk::binding(0, 0)]] RWStructuredBuffer<ShapeCastHit> hits;
+[[vk::binding(1, 0)]] StructuredBuffer<uint4> geometry;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint4> scratch;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint> horizon;
+[[vk::binding(4, 0)]] StructuredBuffer<float4> poses;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void test_hull_sweep(uint3 id : SV_DispatchThreadID)
+{
+    const float3 zero = float3(0);
+    const float4 unit = float4(1, 0, 0, 0);
+    const uint4 identity = uint4(1, 2, NoIndex, NoIndex);
+    const CollisionShape tool = {float4(.038, .044, .705, 0), uint4(GeomMesh, 0, 8, NoIndex)};
+    ShapeCastHit hit = {float4(0, 0, 0, .02), uint4(NoIndex), float4(0)};
+    if (id.x < 2u)
+    {
+        const float4 rotation = poses[id.x * 3u];
+        const float3 center = poses[id.x * 3u + 1u].xyz;
+        const float3 velocity = poses[id.x * 3u + 2u].xyz;
+        const CollisionShape box = {float4(.45, .28, .35, 0), uint4(GeomBox, 0, 0, 0)};
+        hit.normalDistance.w *= length(velocity);
+        castConvexPair(queryConvexGeometry(cartesianFrame(zero, rotation), tool),
+                       queryConvexGeometry(cartesianFrame(center, unit), box),
+                       normalize(velocity), 1.e-5, zero, 0u, identity, castWorkspace(id.x),
+                       geometry, scratch, horizon, hit);
+        hit.normalDistance.w /= length(velocity);
+    }
+    else
+    {
+        const CollisionShape floor = {float4(45, .28, 35, .04), uint4(GeomBox, 0, 0, 0)};
+        GeomModel model = {};
+        model.rotation = unit;
+        const float4 rotation = float4(1, .0000167042, .00000045174292, -.000016286502);
+        const float3 velocity = float3(12.809218, id.x == 4u ? 5.0 : 2.4881654, -9.483746);
+        const CcdAngularTrajectory moving = {zero, rotation, velocity, float3(3.3162856, 5.6953554, 8.7919),
+                                             zero, length(tool.size.xyz)};
+        const CcdAngularTrajectory ground = {float3(-12.678898, -.32403508, -9.183511), unit,
+                                             zero, zero, zero, length(floor.size.xyz)};
+        const bool swap = id.x == 3u;
+        castCcdAngularPair(swap ? ground : moving, model, swap ? floor : tool,
+                           swap ? moving : ground, model, swap ? tool : floor, .02, identity, geometry, hit);
+    }
+    hits[id.x] = hit;
+}
+"""
+    try:
+        model = np.zeros((11, 4), np.uint32)
+        model[2, 0] = 3
+        model[3:].view(np.float32)[:, :3] = [
+            (x, y, z) for x in (-.038, .038) for y in (-.044, .044) for z in (-.705, .705)
+        ]
+        poses = np.array([
+            [.19742793, -.69121343, -.63549763, .28176054], [.14122409, -.3885189, .15823592, 0],
+            [-10.970232, -4.5103745, -5.698438, 0],
+            [.18681093, .44320145, .080597036, -.8730283], [-.0440737, -.54599613, -.19320042, 0],
+            [-7.942744, -12.878941, 7.3316016, 0],
+        ], np.float32)
+        result = contracts.buffer(np.zeros((5, 3, 4), np.float32))
+        bindings = {0: result, 1: contracts.buffer(model), 2: contracts.buffer(np.zeros((2 * 1360, 4), np.uint32)),
+                    3: contracts.buffer(np.zeros(2 * 512, np.uint32)), 4: contracts.buffer(poses)}
+        contracts.run("test_hull_sweep", source, bindings, groups=5)
+        hits = contracts.read(result, np.float32).reshape(-1, 3, 4)
+        np.testing.assert_array_equal(hits[:, 2, 3], 0)
+        np.testing.assert_array_equal(hits[:, 1, 0].view(np.uint32) == 1, [1, 1, 1, 1, 0])
+        # Independent interval intersection on the 15 box separating axes.
+        np.testing.assert_allclose(hits[:2, 0, 3], [.012127183, .01318082], atol=2e-6)
+        # Both ends are clear at 20 ms. Rotation causes a brief intermediate impact.
+        assert 0 < hits[2, 0, 3] < .0001
+        assert hits[3, 0, 3] == pytest.approx(hits[2, 0, 3], abs=2e-6)
+        np.testing.assert_allclose(hits[2:4, 0, :3], [[0, 1, 0], [0, -1, 0]], atol=1e-5)
+    finally:
+        contracts.close()
+
+
 def test_ccd_rotating_edge_pair(tmp_path, engine):
     """Crossed rounded and sharp edges start almost touching and turn about different axes."""
     contracts = _NativeContactContracts(tmp_path, engine)

@@ -59,7 +59,8 @@ float3 tuneConvexDirection(float3 direction, float norm, float3 simplex[4], uint
     }
     else if (count == 3)
     {
-        const float3 normal = cross(simplex[1] - simplex[0], simplex[2] - simplex[0]);
+        float3 origin;
+        const float3 normal = convexPlaneNormal(simplex[0], simplex[1], simplex[2], origin);
         const float normalLength = length(normal);
         if (normalLength > MinValue)
         {
@@ -121,9 +122,13 @@ ConvexDistance gjkDistance<let TriangleFirst : bool = false>(inout ConvexGeometr
         }
 
         float3 closest;
-        // Retain the geometric projection for the search. The weights are for
-        // reconstructing the shape witnesses.
-        weights = projectConvexSimplex(next + 1, simplex, closest);
+        const float4 candidate = projectConvexSimplex(next + 1, simplex, closest);
+        // The enlarged simplex contains the old one. Leaving the skin
+        // means a degenerate reduction lost its nearest feature. Retain
+        // both its projection and its barycentric witnesses together.
+        if (next != 0u && norm <= tolerance && dot(closest, closest) > tolerance * tolerance)
+            break;
+        weights = candidate;
         result.count = 0;
         for (uint i = 0; i <= next; ++i)
         {
