@@ -23,7 +23,7 @@ def cull_kernels(engine):
         program = _Infernux._compile_shader_program(shader, "<test-particle-cull-" + name + ">", "particle_cull_" + name, targets=["spirv"])
         compiled[name] = bytes(program["targets"][0]["entries"][0]["code"])
     host = engine._acquire_compute_host()
-    kernels = {name: host.create_kernel(code, buffer_binding_count=9, push_constant_bytes=112)
+    kernels = {name: host.create_kernel(code, buffer_binding_count=10, push_constant_bytes=112)
                for name, code in compiled.items()}
     state = [host, kernels]
     yield state
@@ -90,7 +90,9 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
               np.array([6 * source_count if ribbon else 6, count, 7, 9], np.uint32),
               np.full(capacity, 0xFFFFFFFF, np.uint32), np.full(4, 0xBAD, np.uint32),
               np.full(5, 0xBAD, np.uint32), bounds, np.array([0, 1, 0, 0], np.uint32),
-              indices, metadata.reshape(-1)]
+              indices, metadata.reshape(-1),
+              # Binding 9 is statically present even for dispatches without Hi-Z.
+              np.zeros(1, np.uint32)]
     planes = [1, 0, 0, 1, -1, 0, 0, 1, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 1, 0, 0, -1, 1]
     constants = struct.pack("<24f4I", *planes, capacity, 6, int(ribbon), int(view_enabled))
     buffers = []
@@ -104,7 +106,7 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
         groups = 0 if case == "outside" or not view_enabled else (source_count + 255) // 256
         stages = [("Reset", 1), *([("Cull", groups)] if groups else []), ("Finalize", 1)]
         accesses = ["read", "read", "read_write", "read_write", "read_write",
-                    "read", "read_write", "read", "read"]
+                    "read", "read_write", "read", "read", "read"]
         dispatches = [(kernels[name], buffers, accesses, constants, groups, 1, 1, None)
                       for name, groups in stages]
         for iteration in range(4):
