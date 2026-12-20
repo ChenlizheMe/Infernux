@@ -63,7 +63,8 @@ def _step_world(state, substeps: int = 1, *, delta_time: float = 0.02):
     for _ in range(substeps):
         target = state.manager.step_sequence + 1
         assert state.manager.step_fixed(delta_time)
-        deadline = time.monotonic() + 30.0
+        # Software Vulkan can compile a joint-specific pipeline on its first step.
+        deadline = time.monotonic() + (360 if state.scene.physics_backend == PhysicsBackend.GPU else 30)
         while state.manager.step_sequence < target:
             assert time.monotonic() < deadline, "Paused fixed step did not complete"
             state.host.tick(0.0)
