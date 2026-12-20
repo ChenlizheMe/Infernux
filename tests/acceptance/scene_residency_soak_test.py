@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import gc
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -126,6 +127,7 @@ def main() -> int:
                 "phase": "create",
                 "cycle": 0,
                 "settle_frames": 0,
+                "retirement_deadline": None,
                 "scene": None,
             }
             # Store counters as packed integers. Keeping each sampled Python
@@ -143,7 +145,7 @@ def main() -> int:
             material_ubo_samples = array("Q")
             material_render_data_samples = array("Q")
             material_descriptor_samples = array("Q")
-            retired_material_descriptor_samples = array("Q")
+            peak_retired_descriptors = 0
             material_descriptor_pool_samples = array("Q")
             material_pipeline_samples = array("Q")
             runtime_material_samples = array("Q")
@@ -153,7 +155,7 @@ def main() -> int:
             peak_physics_body_count = 0
 
             def run_cycle() -> None:
-                nonlocal peak_physics_body_count
+                nonlocal peak_physics_body_count, peak_retired_descriptors
                 phase = state["phase"]
                 if phase == "create":
                     cycle = int(state["cycle"])
@@ -227,11 +229,27 @@ def main() -> int:
                     return
 
                 # A single collection may leave cyclic pybind proxy batches in
-                # the generation queues after a native scene unload. Drain
-                # them before taking the Python allocation sample; the native
-                # residency counters below remain the authoritative leak gate.
+                # the generation queues after a native scene unload.
                 gc.collect()
                 gc.collect()
+                # The empty-world drain is time-bounded. Let subsequent frames
+                # retire the last draw's descriptors and UBOs before measuring
+                # steady residency, even on a busy software Vulkan device.
+                residency = engine.gpu_residency_snapshot
+                retired = residency["retired_material_descriptor_set_count"]
+                peak_retired_descriptors = max(peak_retired_descriptors, retired)
+                if retired > 32:
+                    raise AssertionError(f"material retirement queue exceeded capacity: {retired}")
+                if retired:
+                    now = time.monotonic()
+                    deadline = state["retirement_deadline"]
+                    if deadline is None:
+                        state["retirement_deadline"] = now + 1.0
+                    elif now >= deadline:
+                        raise AssertionError(f"material descriptors still pending after unload: {retired}")
+                    return
+                state["retirement_deadline"] = None
+
                 physics_body_count = int(Physics.body_count)
                 if physics_body_count != 0:
                     raise AssertionError(
@@ -240,7 +258,6 @@ def main() -> int:
                 scene_count = int(manager.scene_count)
                 if scene_count != 0:
                     raise AssertionError(f"scenes survived scene unload: {scene_count}")
-                residency = engine.gpu_residency_snapshot
                 runtime_records = engine.asset_runtime_records
                 stale_bytes = sum(record.stale_gpu_bytes for record in runtime_records)
                 if stale_bytes != 0:
@@ -264,9 +281,6 @@ def main() -> int:
                 )
                 material_descriptor_samples.append(
                     residency["material_descriptor_set_count"]
-                )
-                retired_material_descriptor_samples.append(
-                    residency["retired_material_descriptor_set_count"]
                 )
                 material_descriptor_pool_samples.append(
                     residency["material_descriptor_pool_count"]
@@ -322,7 +336,7 @@ def main() -> int:
                 f"material_ubo_tail={list(material_ubo_samples[-10:])}, "
                 f"material_data_tail={list(material_render_data_samples[-10:])}, "
                 f"descriptor_tail={list(material_descriptor_samples[-10:])}, "
-                f"retired_descriptor_tail={list(retired_material_descriptor_samples[-10:])}, "
+                f"peak_retired_descriptors={peak_retired_descriptors}, "
                 f"descriptor_pool_tail={list(material_descriptor_pool_samples[-10:])}, "
                 f"pipeline_tail={list(material_pipeline_samples[-10:])}, "
                 f"runtime_material_tail={list(runtime_material_samples[-10:])}, "
@@ -350,13 +364,7 @@ def main() -> int:
             _assert_stable("material UBO bytes", material_ubo_samples, 4096)
             _assert_stable("material render data", material_render_data_samples, 2)
             _assert_stable("material descriptor sets", material_descriptor_samples, 2)
-            _assert_stable("retired material descriptor sets", retired_material_descriptor_samples, 0)
             _assert_stable("material descriptor pools", material_descriptor_pool_samples, 0)
-            if max(retired_material_descriptor_samples) > 32:
-                raise AssertionError(
-                    "material descriptor retirement queue exceeded its frame-bound capacity: "
-                    f"{retired_material_descriptor_samples}"
-                )
             # Descriptor ownership is intentionally split into six arenas
             # (persistent, update-after-bind, frame, view, ImGui and the single
             # device-global bindless table). The soak guards against page
