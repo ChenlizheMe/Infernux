@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from infernux.lib import ConsolePanel
+from infernux.lib import ConsolePanel, SceneManager
 from tests.gpu.line_bake_case import LineBakeCase
 
 
@@ -13,25 +13,26 @@ def test_baked_line_matches_realtime_ribbon_pixels(engine,scene,tmp_path,scenari
     engine.resize_game_render_target(480,360)
     engine.set_render_pipeline(case.pipeline)
     engine.set_game_camera_enabled(True)
-    mesh_ready_execution, ticket = None, None
+    world = SceneManager.instance()._authoring_runtime_world_id
+    mesh_ready_sequence, ticket = None, None
     failures,observations=[],[]
     deadline=time.monotonic()+25
     try:
         def tick():
-            nonlocal mesh_ready_execution, ticket
+            nonlocal mesh_ready_sequence, ticket
             try:
                 engine.request_full_speed_frame()
                 assert time.monotonic()<deadline,observations
                 if ticket is None:
-                    execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
-                    if mesh_ready_execution is None:
+                    screen = engine._game_screen_status(world)
+                    if mesh_ready_sequence is None:
                         ribbon = case.line_object if case.realtime is None else case.baked_object
                         try:
                             engine.get_object_mesh_index_gpu_info(ribbon.id)
                         except IndexError:
                             return
-                        mesh_ready_execution = execution
-                    elif engine.game_presentation_ready and execution > mesh_ready_execution:
+                        mesh_ready_sequence = screen["accepted_sequence"]
+                    elif engine.game_presentation_ready and screen["completed_sequence"] > mesh_ready_sequence:
                         ticket = engine.request_render_target_readback(True)
                 elif ticket.done:
                     assert not ticket.error,ticket.error
@@ -40,7 +41,7 @@ def test_baked_line_matches_realtime_ribbon_pixels(engine,scene,tmp_path,scenari
                     if result['done']:
                         engine.exit()
                     else:
-                        mesh_ready_execution, ticket = None, None
+                        mesh_ready_sequence, ticket = None, None
             except BaseException as error:
                 failures.append(error)
                 engine.exit()

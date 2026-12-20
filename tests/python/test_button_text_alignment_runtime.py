@@ -1,10 +1,12 @@
 """Button alignment positions actual GPU glyph coverage inside its box."""
 import json
+import time
 
 import pytest
 
 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
+from infernux.lib import SceneManager
 from infernux.renderstack import RenderStackPipeline
 from infernux.ui import UIButton, UICanvas, TextAlignV
 
@@ -28,22 +30,20 @@ def test_button_top_center_bottom_align_visible_text(engine, scene, capfd, label
     engine.resize_game_render_target(256, 128)
     submission = RuntimeScreenUISubmission(engine)
     submission.set_target_size(256, 128)
-    state = {'frames': 0, 'phase': 0, 'ticket': None, 'phase_execution': None}
+    state = {'phase': 0, 'ticket': None, 'phase_sequence': 0}
     observations, errors = [], []
 
     def after_draw():
         try:
-            state['frames'] += 1
-            assert state['frames'] <= 60
+            assert time.monotonic() < deadline, (state, engine._game_screen_status(world))
             ticket = state['ticket']
             if ticket is not None and not ticket.done:
                 return
             if ticket is None and not engine.game_presentation_ready:
                 return
-            frame = engine.renderer_frame_snapshot
-            execution = (frame['game_render_view_id'], frame['game_render_graph_execution_count'])
+            screen = engine._game_screen_status(world)
             if ticket is None:
-                if not frame['game_render_graph_current_executed'] or execution == state['phase_execution']:
+                if screen['completed_sequence'] <= state['phase_sequence']:
                     return
                 state['ticket'] = engine.request_render_target_readback(True)
                 return
@@ -67,7 +67,7 @@ def test_button_top_center_bottom_align_visible_text(engine, scene, capfd, label
             if state['phase'] == len(alignments):
                 engine.exit()
             else:
-                state['phase_execution'] = execution
+                state['phase_sequence'] = screen['accepted_sequence']
                 button.text_align_v = alignments[state['phase']]
         except BaseException as error:
             errors.append(error)
@@ -78,6 +78,9 @@ def test_button_top_center_bottom_align_visible_text(engine, scene, capfd, label
         engine.set_msaa_samples(1)
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(submission, RenderStackPipeline()))
+        world = SceneManager.instance()._authoring_runtime_world_id
+        deadline = time.monotonic() + 30.0
+        state['phase_sequence'] = engine._game_screen_status(world)['accepted_sequence']
         engine.set_post_draw_callback(after_draw)
         engine.run()
         assert not errors, repr(errors)

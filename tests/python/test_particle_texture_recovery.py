@@ -85,7 +85,7 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
     install_runtime_service("gpu-particles", engine)
     failures, colors, initial_errors = [], [], []
     resident_id = None
-    ticket, upload_baseline, publication_execution = None, None, None
+    ticket, upload_baseline, publication_sequence = None, None, None
     deadline = time.monotonic() + 20.0
     try:
         engine.resize_game_render_target(64, 64)
@@ -93,23 +93,24 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
         scene = playback.enter_context(playing_particle_world(authoring_project, 64, 64, pipeline))
         component = scene.find("Particle").get_component(ParticleSystem)
         assert component.play()
-        first_execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
+        world = scene._runtime_world_id
+        first_sequence = engine._game_screen_status(world)["accepted_sequence"]
 
         @particle_callback(authoring_project)
         def after_draw():
-            nonlocal ticket, resident_id, upload_baseline, publication_execution
+            nonlocal ticket, resident_id, upload_baseline, publication_sequence
             try:
                 assert time.monotonic() < deadline, colors
                 AssetManager.flush_pending_gpu_texture_reloads()
                 texture_rendered = False
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
+                screen = engine._game_screen_status(world)
                 if upload_baseline is not None and engine.completed_texture_gpu_upload_count > upload_baseline:
-                    if publication_execution is None:
-                        publication_execution = execution
-                    texture_rendered = execution > publication_execution
+                    if publication_sequence is None:
+                        publication_sequence = screen["accepted_sequence"]
+                    texture_rendered = screen["completed_sequence"] > publication_sequence
                 # A ready image at Play entry may still be the pre-spawn clear.
                 # Allow the same graph warmup as the other particle readbacks.
-                spawned = not colors and execution >= first_execution + 16
+                spawned = not colors and screen["completed_sequence"] >= first_sequence + 16
                 if ticket is None and engine.game_presentation_ready and (spawned or texture_rendered):
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
