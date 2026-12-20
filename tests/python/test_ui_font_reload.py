@@ -134,6 +134,8 @@ def test_consecutive_glyph_uploads_and_atlas_replacement_keep_retained_packets(f
         renderer.append_command_packets(packets, [1.0] * len(packets))
         assert renderer.has_commands(ScreenUIList.Overlay)
     finally:
+        # Drop the replayed overlay before returning the shared renderer.
+        renderer.begin_frame(320, 180)
         engine.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 16)
 
 
