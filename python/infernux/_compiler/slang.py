@@ -279,7 +279,7 @@ def _read_library_source(path):
         parts = source.relative_to(root).parts if source.is_relative_to(root) else source.parts
         assets = next((index for index, part in enumerate(parts) if part.casefold() == "assets"), None)
         if assets is not None:
-            source = Path(Application.asset_path("/".join(parts[assets:])))
+            return _read_slang_asset("/".join(parts[assets:]))
     return _decode_slang_source(read_project_bytes(source))
 
 
@@ -1771,10 +1771,15 @@ def _read_slang_kernel_source(path, entry_point, domain, libraries, constants, g
 
 
 def _read_slang_asset(asset):
-    from infernux.application import Application
     from infernux.engine.platform_player_bootstrap import read_project_bytes
+    from infernux.engine.project_context import resolve_asset_path
 
-    return _decode_slang_source(read_project_bytes(Application.asset_path(asset)))
+    # Application.asset_path materializes files for external readers. Slang
+    # inputs already have a VFS-aware reader, including linked libraries.
+    path = resolve_asset_path(asset)
+    if not path:
+        raise FileNotFoundError(f"Project asset is not available at runtime: {asset}")
+    return _decode_slang_source(read_project_bytes(path))
 
 
 def read_slang_libraries(libraries, *, read_source=_read_slang_asset):

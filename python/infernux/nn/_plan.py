@@ -2401,6 +2401,7 @@ class Plan:
             if self.device == "gpu":
                 p.retire(outputs, flush=False)
             self.operations = tuple(self.operations)
+            self._forward_bindings = tuple(self._prepare_forward_binding(i) for i in range(len(self.operations)))
         except BaseException:
             p.retire(outputs, flush=False)
             self.programs, self.operations = (), ()
@@ -3640,34 +3641,47 @@ class Plan:
                     saved_for_backward=saved_for_backward,
                     borrowed=(*self._forward_scratch.values(), *shared_inputs) if reuse_scratch else ())
 
-    def _forward_operation(self, run, index):
-        """The sole forward argument binding for synchronous and bounded drivers."""
+    def _prepare_forward_binding(self, index):
+        """Freeze the operand layout, never the input aliases or state buffers."""
         if index in self._gpu_fwd_static:
-            kern, param_builder = self._gpu_fwd_static[index]
-            return kern, param_builder(run)
-        layer, operations = self.layers[index], self.operations[index]
+            return self._gpu_fwd_static[index]
+        layer = self.layers[index]
+        inputs = layer.inputs
+        output = index + self.input_count
         if layer.kind in _PARAMETER_OPS:
-            params = _parameter_forward_args(layer, run.values[layer.inputs[0]], run.state,
-                                             run.values[index + self.input_count])
+            def bind(run):
+                return _parameter_forward_args(layer, run.values[inputs[0]], run.state, run.values[output])
         elif layer.kind == "buffer":
-            buf_state = getattr(run, "buffer_state", None)
-            if buf_state is None:
-                buf_state = getattr(self.root, "_buffer_state", ())
-            params = (buf_state[layer.options[0]], run.values[index + self.input_count])
+            slot = layer.options[0]
+            def bind(run):
+                buffers = getattr(run, "buffer_state", None)
+                if buffers is None:
+                    buffers = run.plan.root._buffer_state
+                return buffers[slot], run.values[output]
         elif layer.kind == "inline_constant":
-            consts = getattr(run, "inline_constants", None)
-            if consts is None:
-                consts = self.inline_constants
-            params = (consts[layer.options[0]], run.values[index + self.input_count])
+            slot = layer.options[0]
+            def bind(run):
+                constants = getattr(run, "inline_constants", None)
+                if constants is None:
+                    constants = run.plan.inline_constants
+                return constants[slot], run.values[output]
         elif layer.kind == "random_uniform":
-            params = (run.values[index + self.input_count], *run.random_keys[index])
-        elif len(layer.inputs) > 1:
-            params = (*(run.values[value] for value in layer.inputs), run.values[index + self.input_count])
+            def bind(run):
+                return (run.values[output], *run.random_keys[index])
+        elif len(inputs) > 1:
+            def bind(run):
+                return (*(run.values[value] for value in inputs), run.values[output])
         elif layer.kind == "constant":
-            params = (run.values[index + self.input_count],)
+            def bind(run):
+                return (run.values[output],)
         else:
-            params = (run.values[layer.inputs[0]], run.values[index + self.input_count])
-        return operations[0], params
+            def bind(run):
+                return run.values[inputs[0]], run.values[output]
+        return self.operations[index][0], bind
+
+    def _forward_operation(self, run, index):
+        program, bind = self._forward_bindings[index]
+        return program, bind(run)
 
     def _workload(self, optimizer=None, facts=(), update_spec=None, *, record_loss=False, objective="mse",
                   clear_grad=False, output_index=None):
@@ -4415,8 +4429,7 @@ class _Run:
                    and id(value) not in self._borrowed}
         def release(indices):
             p.retire((private.pop(index) for index in indices if index in private), flush=False)
-        self.cursor = _WorkCursor((_Operation(*plan._forward_operation(self, index))
-                                  for index in range(len(plan.operations))),
+        self.cursor = _WorkCursor((_Operation(program, bind(self)) for program, bind in plan._forward_bindings),
                                  retained=retained, release=release, graph=plan.forward_graph)
         self.consumed = False
         self.phase = "forward"

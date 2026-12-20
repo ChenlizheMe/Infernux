@@ -614,7 +614,7 @@ class SerializedFieldDescriptor:
                 elif self._cds_type_code in (0, 6, 10, 11):
                     if isinstance(value, bool) or not isinstance(value, (int, float)):
                         raise TypeError(f"{instance.__class__.__name__}.{self.metadata.name} expects float, got {type(value).__name__}")
-                elif not self._direct_value and self._cds_type_code not in (3, 4, 5, 16):
+                if not self._direct_value and self._cds_type_code not in (3, 4, 5, 16):
                     value = normalize_runtime_field_value(value, self.metadata)
 
                 import sys as _sys
