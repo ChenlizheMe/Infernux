@@ -228,9 +228,13 @@ def install_runtime_scheduler_bridge(runtime_scheduler, *, reset_callbacks=True)
 
 
 @pytest.fixture(autouse=True)
-def _install_runtime_scheduler_bridge(runtime_scheduler):
-    """Restore the authoritative bridge before every native integration test."""
+def _restore_native_host(engine, runtime_scheduler):
+    """Return the shared host to an active frame boundary for each test."""
     install_runtime_scheduler_bridge(runtime_scheduler)
+    # Exit leaves the driver suspended until the owner calls Run or Tick.
+    # Restore the bridge first so callbacks belong to the incoming host.
+    if engine.exit_requested:
+        engine.tick(0.0)
     yield runtime_scheduler
 
 
@@ -335,11 +339,6 @@ def play_host(engine, monkeypatch):
     from infernux.engine.engine import Engine
     from infernux.lib import RuntimeMode
     from infernux.renderstack.render_stack import RenderStack
-
-    # Exit suspends the shared native driver. Reopen it before the companion
-    # can submit work, without advancing simulation time.
-    if engine.exit_requested:
-        engine.tick(0.0)
 
     host = Engine.__new__(Engine)
     host._screen_ui_submission = None

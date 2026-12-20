@@ -15,9 +15,6 @@ from tests.python.test_integration_physics import (
 
 @pytest.fixture
 def parallel_physics_worlds(engine, scene, monkeypatch):
-    # Native Run/Exit cases share this driver with manual fixed-step cases.
-    if engine.exit_requested:
-        engine.tick(0.0)
     manager = SceneManager.instance()
     identities = []
     handles = []
