@@ -7,6 +7,7 @@ import pytest
 
 from infernux.lib import EngineConfig, ForceMode, PhysicsBackend, PrimitiveType, SceneManager, Vector3, _Infernux
 from tests.python.test_integration_physics import (
+    _assign_physic_material,
     _collider_authoring_project as _collider_authoring_project,
     _physics_play as _physics_play,
 )
@@ -14,6 +15,9 @@ from tests.python.test_integration_physics import (
 
 @pytest.fixture
 def parallel_physics_worlds(engine, scene, monkeypatch):
+    # Native Run/Exit cases share this driver with manual fixed-step cases.
+    if engine.exit_requested:
+        engine.tick(0.0)
     manager = SceneManager.instance()
     identities = []
     handles = []
@@ -79,9 +83,16 @@ def _fixed_timing(manager, identity, step):
     ("physics_time_before_sleep", 0.0, "sleep requires positive quiet time"),
 ], ids=["initial-preparation", "queued-topology"])
 def test_native_loop_contains_initial_gpu_failure_and_advances_peer(
-    parallel_physics_worlds, engine, monkeypatch, setting, value, message,
+    parallel_physics_worlds, engine, scene, monkeypatch, setting, value, message,
 ):
     manager, build, clock = parallel_physics_worlds
+    # A global surface revision from a retired collider must not admit a
+    # solver step in the empty peer, even when the configuration is invalid.
+    obj = scene.create_game_object("Surface revision")
+    material = _assign_physic_material(obj.add_component("BoxCollider"))
+    material.friction = 0.8
+    scene.destroy_game_object(obj)
+    scene.process_pending_destroys()
     failed, _, failed_handle = build(PhysicsBackend.GPU, 2)
     peer, _, peer_handle = build(PhysicsBackend.CPU, 0)
     assert clock(failed) == clock(peer) == (0, 0)
@@ -91,7 +102,11 @@ def test_native_loop_contains_initial_gpu_failure_and_advances_peer(
     deadline = time.monotonic() + 15.0
 
     def after_host(_foreground_ready):
-        if (failed_handle.state == "failed" and clock(peer)[1] > 0) or time.monotonic() >= deadline:
+        if (
+            peer_handle.state == "failed"
+            or (failed_handle.state == "failed" and clock(peer)[1] > 0)
+            or time.monotonic() >= deadline
+        ):
             engine.exit()
 
     # Run's automatic host path prepares initial topology before admitting a
@@ -107,7 +122,7 @@ def test_native_loop_contains_initial_gpu_failure_and_advances_peer(
     assert failed_handle.state == "failed"
     assert message in failed_handle.error
     assert clock(failed) == (0, 0)
-    assert peer_handle.state == "ready"
+    assert peer_handle.state == "ready", peer_handle.error
     assert clock(peer)[1] > 0
     with _Infernux._RuntimeWorldScope(failed):
         assert manager.is_paused()
@@ -130,7 +145,7 @@ def test_native_loop_contains_cpu_fixed_failure_and_advances_peer(
     deadline = time.monotonic() + 15.0
 
     def after_host(_foreground_ready):
-        if clock(peer)[1] > 2 or time.monotonic() >= deadline:
+        if peer_handle.state == "failed" or clock(peer)[1] > 2 or time.monotonic() >= deadline:
             engine.exit()
 
     with monkeypatch.context() as invalid_configuration:
@@ -144,7 +159,7 @@ def test_native_loop_contains_cpu_fixed_failure_and_advances_peer(
     assert failed_handle.state == "failed"
     assert "substeps" in failed_handle.error
     assert clock(failed) == (0, 0)
-    assert peer_handle.state == "ready"
+    assert peer_handle.state == "ready", peer_handle.error
     assert clock(peer)[1] > 0
     with _Infernux._RuntimeWorldScope(failed):
         assert manager.is_paused()

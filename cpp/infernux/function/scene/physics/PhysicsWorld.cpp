@@ -1289,7 +1289,9 @@ bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain, bool poseOnly) const
            (!domain.gpuBodyCommands.empty() && !(poseOnly && CanDeferFixedForces(domain))) ||
            domain.HasGpuJointEdits() || store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
            store.HasPendingBroadphaseAdds(world) || store.HasPendingBroadphaseRemoves(world) ||
-           store.HasPendingJointDependencies(world) || (PhysicMaterial::GetSurfaceRevision() != domain.surfaceRevision);
+           store.HasPendingJointDependencies(world) ||
+           // Surface revisions are global, but RefreshBodySurfaces only visits resident bodies.
+           (!domain.bodyIds.empty() && PhysicMaterial::GetSurfaceRevision() != domain.surfaceRevision);
 }
 
 void PhysicsWorld::RefreshRenderPoses()
