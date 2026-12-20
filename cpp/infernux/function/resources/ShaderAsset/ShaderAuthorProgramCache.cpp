@@ -41,8 +41,8 @@ std::optional<std::string> ReadAuthorInput(const std::string &path)
         file.Read(text.data(), text.size());
         return text;
     } catch (const std::system_error &error) {
-        // A removed import is an observed absence and gets its diagnostic at the use site.
-        if (error.code() == std::errc::no_such_file_or_directory)
+        // An import may disappear or become a directory between stat and read.
+        if (error.code() == std::errc::no_such_file_or_directory || error.code() == std::errc::is_a_directory)
             return std::nullopt;
         throw;
     }
@@ -107,7 +107,7 @@ std::optional<uint64_t> ReadAuthorInputRevision(const std::string &path)
         std::error_code ec;
         const auto status = std::filesystem::status(fsPath, ec);
         if (ec == std::errc::no_such_file_or_directory ||
-            (std::filesystem::status_known(status) && !std::filesystem::exists(status)))
+            (std::filesystem::status_known(status) && !std::filesystem::is_regular_file(status)))
             return std::nullopt;
         if (!ec && std::filesystem::is_regular_file(status)) {
             const auto sz = std::filesystem::file_size(fsPath, ec);
