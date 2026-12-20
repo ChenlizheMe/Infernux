@@ -124,7 +124,8 @@ def test_init_rejection_preserves_free_alive_partition(
         0: capacity * emitter.state_stride // 4,
         1: capacity,
         2: 16,
-        3: capacity * 28,
+        # ParticleRenderInstance contains eight 16-byte vectors, including motion history.
+        3: capacity * 32,
         4: 4,
         5: 64,
         6: capacity,

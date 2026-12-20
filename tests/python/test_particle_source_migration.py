@@ -106,6 +106,11 @@ def test_live_skin_binding_follows_scene_moves_without_republishing(model, scene
                     assert result["status"] in {"pending", "completed"}, result
                     if result["status"] == "completed":
                         emitter = result["emitters"][0]
+                        # A cold skinned emitter may still be preparing its first dispatch.
+                        # Once the burst is observed, every scene move must preserve it.
+                        if not results and emitter["alive_count"] == 0:
+                            request = None
+                            return
                         assert emitter["alive_count"] == 1, emitter
                         sample = emitter["state_samples"][0]
                         assert sample["attributes"]["builtin.position"]

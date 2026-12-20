@@ -99,7 +99,9 @@ def test_particle_motion_pass_records_valid_bindings_and_camera_motion(engine, s
     install_runtime_service("gpu-particles", engine)
     phases = ("static", "camera_motion", "particle_motion", "stopped")
     failures, results = [], []
-    frame, phase_frame, phase_execution, ticket = 0, 0, 0, None
+    frame, phase_frame, ticket = 0, 0, None
+    warming = True
+    camera_tick = 0
     runtime = ExitStack()
     component.play_on_awake = False
     component.graph = ParticleGraphRef(guid=result.guid)
@@ -115,14 +117,31 @@ def test_particle_motion_pass_records_valid_bindings_and_camera_motion(engine, s
 
         @particle_callback(authoring_project)
         def after_draw():
-            nonlocal frame, phase_frame, phase_execution, ticket
+            nonlocal frame, phase_frame, ticket, warming, camera_tick
             try:
+                # The renderer can submit multiple frames between completed
+                # samples. Keep moving the camera on each producer tick.
+                if not warming and len(results) == 1:
+                    camera_tick += 1
+                    camera.transform.position = Vector3((camera_tick % 100) * .01, 0, -5)
                 if not game_frames.advance():
                     return
                 frame += 1
+                # Establish a working motion pass before checking zero motion.
+                # A cold driver can publish the cleared target while compiling.
+                if warming:
+                    camera.transform.position = Vector3(.1 if frame % 2 else -.1, 0, -5)
+                    if ticket is None:
+                        ticket = engine.request_render_target_readback(True)
+                    elif ticket.done:
+                        if np.count_nonzero(ticket.result_numpy()[..., 0] > .9) > 20:
+                            camera.transform.position = Vector3(0, 0, -5)
+                            warming = False
+                            frame = 0
+                        ticket = None
+                    return
                 assert frame < 150, results
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
-                if ticket is None and engine.game_presentation_ready and execution >= phase_execution + 16:
+                if ticket is None and engine.game_presentation_ready and frame >= phase_frame + 16:
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
                     pixels = ticket.result_numpy()
@@ -141,9 +160,7 @@ def test_particle_motion_pass_records_valid_bindings_and_camera_motion(engine, s
                     if len(results) == len(phases):
                         return
                     component.set_parameter("drift", .5 if phases[len(results)] == "particle_motion" else 0.0)
-                    phase_frame, phase_execution, ticket = frame, execution, None
-                if phases[len(results)] == "camera_motion":
-                    camera.transform.position = Vector3((frame - phase_frame) * .01, 0, -5)
+                    phase_frame, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
                 return

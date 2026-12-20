@@ -172,7 +172,6 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
         # The renderer counter spans test worlds. Measure this world's warmup
         # from its publication rather than from process startup.
-        changed = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
 
         @particle_callback(authoring_project)
         def after_draw():
@@ -182,8 +181,7 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
                     return
                 frame += 1
                 assert frame < 250, results
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
-                if ticket is None and engine.game_presentation_ready and execution >= changed + 16:
+                if ticket is None and engine.game_presentation_ready and frame >= changed + 16:
                     ticket = engine.request_render_target_readback(True)
                     view_tickets[:] = [
                         component.request_gpu_view_diagnostics('game', camera.component_id)
@@ -202,6 +200,11 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
                     half = pixels.shape[1] // 2
                     counts = [int(np.count_nonzero(pixels[:, side * half:(side + 1) * half, 0] > .9))
                               for side in (0, 1)]
+                    # A completed monitor frame can precede the first Forward+
+                    # particle pipeline. Establish visibility before testing mask changes.
+                    if not results and counts == [0, 0]:
+                        frame, ticket = 0, None
+                        return
                     phase = phases[len(results)]
                     diagnostics = component.runtime_diagnostics()
                     results.append(dict(phase=phase[0], pixels=counts, batch=diagnostics['batch_id'],
@@ -238,7 +241,7 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
                     if len(results) == len(phases):
                         return
                     apply_phase(len(results))
-                    changed, ticket = execution, None
+                    changed, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
                 return

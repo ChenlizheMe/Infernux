@@ -24,17 +24,18 @@ class GameFrames:
 
     def __init__(self, engine, *, timeout=60.0):
         self.engine = engine
-        self.world = SceneManager.instance()._authoring_runtime_world_id
         self.deadline = monotonic() + timeout
         self.previous = None
 
     def advance(self):
-        snapshot = self.engine._game_screen_status(self.world)
+        # Some fixtures enter a Play World after creating the counter.
+        world = SceneManager.instance()._current_runtime_world_id
+        snapshot = self.engine._game_screen_status(world)
         if monotonic() > self.deadline:
             raise AssertionError(f"Game GPU fixture timed out: {snapshot}")
         # Presentation can use an in-flight sample. Pixel readback needs a completed one.
         sequence = snapshot["completed_sequence"]
-        if not sequence or sequence == self.previous or not self.engine.game_presentation_ready:
+        if not sequence or (world, sequence) == self.previous or not self.engine.game_presentation_ready:
             return False
-        self.previous = sequence
+        self.previous = (world, sequence)
         return True
