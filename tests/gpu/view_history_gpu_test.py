@@ -1,5 +1,6 @@
 """Check each view's previous-frame marker and first-frame validity on the GPU."""
 import json,tempfile
+from time import monotonic
 from pathlib import Path
 import numpy as np
 import infernux as inx
@@ -25,7 +26,6 @@ class HistorySource(shader.fullscreen):
             valid = valid and shader.abs(old.b - self.old_blue) < 0.001
             valid = valid and shader.abs(old.g - 1.0) < 0.001 and shader.abs(old.a - 1.0) < 0.001
         else:
-            # Preparation may precede the first accepted view submission.
             valid = shader.all(shader.abs(old) < shader.vec4(0.001))
         # Preserve an earlier failure until history is explicitly invalidated.
         return shader.vec4(self.red, 1.0 if valid else 2.0, self.blue, 1.0)
@@ -80,6 +80,16 @@ def update(context,block,revision,values):
 
 class History(inx.renderstack.RenderPipeline):
     name='Tutorial Per View History'
+    def accept_markers(self):
+        # A view can be prepared repeatedly before its graph executes.
+        for key,marker in self.pending.items():
+            self.previous[key]=marker
+            self.counts[key]=self.counts.get(key,0)+1
+            if key in self.reset_next:
+                self.reset_next.remove(key)
+                self.resets[key]=self.resets.get(key,0)+1
+        self.pending.clear()
+
     def define_topology(self,g):
         self.builds+=1;g.set_msaa_samples(1);f=inx.rendergraph.Format
         raw=g.create_texture('raw',format=f.RGBA16_SFLOAT,samples=1)
@@ -93,15 +103,16 @@ class History(inx.renderstack.RenderPipeline):
         key=camera.camera_id
         if not context.is_graph_revision_current(self._standalone_desc.source_revision):
             context.apply_graph(self._standalone_desc)
-        count=self.counts.get(key,0)+1;self.counts[key]=count
-        reset=key not in self.previous or key in self.reset_next
-        if key in self.reset_next:self.reset_next.remove(key);self.resets[key]=self.resets.get(key,0)+1
-        old=(0,0) if reset else self.previous[key]
+        count=self.counts.get(key,0)+1
         marker=(.25 if count%2 else .5,0) if key==self.left_id else (0,.625 if count%2 else .875)
-        update(context,'marker',count,{'red':marker[0],'blue':marker[1],'old_red':old[0],'old_blue':old[1],'expected_valid':not reset})
-        update(context,'expected',count,{'old_red':old[0],'old_blue':old[1],'expected_valid':not reset})
+        # Offscreen views can run while the monitor's first pipeline is pending.
+        # They keep writing the same marker until the monitor accepts a frame.
+        old=self.previous.get(key,marker)
+        expect_previous=key not in self.reset_next
+        update(context,'marker',count,{'red':marker[0],'blue':marker[1],'old_red':old[0],'old_blue':old[1],'expected_valid':expect_previous})
+        update(context,'expected',count,{'old_red':old[0],'old_blue':old[1],'expected_valid':expect_previous})
         context.submit_culling(culling)
-        self.previous[key]=marker
+        self.pending[key]=marker
         self.views[key]={'native_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'output_samples':int(context.output_samples)}
 
 def main():
@@ -111,6 +122,7 @@ def main():
         for filename,shader in [('source.frag.py',SOURCE),('check.frag.py',CHECK),('monitor.frag.py',MONITOR)]: (project/'Assets'/filename).write_text(shader,encoding='utf-8')
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=History();router.shared.builds=0;router.shared.counts={};router.shared.previous={};router.shared.reset_next=set();router.shared.resets={};router.shared.views={}
+        router.shared.pending={}
         router.monitor=HistoryMonitor();router.monitor.builds=0;failures=[];complete=False
         proof={'scope':'Distinct per-camera previous-frame markers in one shared topology; first history read and target resize validity checked inside a GPU shader. Exact current-frame monitor consumption under reversed scheduling and target replacement.','phases':[]}
         try:
@@ -134,16 +146,21 @@ def main():
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initialized','steady','order_reversed','left_resized_first_read','left_resized_steady','restored_first_read','restored_steady')
-            phase=0;frame=0;changed=0;ticket=None
+            phase=0;accepted=0;changed=0;ticket=None
+            deadline=monotonic()+55
             def after_draw():
-                nonlocal phase,frame,changed,ticket,complete
+                nonlocal phase,accepted,changed,ticket,complete
                 try:
-                    if phase==0 and frame==0:
-                        snap=native.renderer_frame_snapshot
-                        if not native.game_presentation_ready or snap['game_valid_temporal_history_count']<2:
-                            return
-                    frame+=1
-                    if ticket is None and frame>=changed+(1 if phase in (3,5) else 8):ticket=frontend.request_render_target_readback(True)
+                    screen=native._game_screen_status(SceneManager.instance()._current_runtime_world_id)
+                    if monotonic()>deadline:raise AssertionError((phases[phase],screen))
+                    if screen['accepted_sequence']!=accepted:
+                        accepted=screen['accepted_sequence']
+                        router.shared.accept_markers()
+                    # The first post-resize pass checks zero history in the shader.
+                    # Its error marker persists into the next readable steady image.
+                    completed=screen['completed_sequence']
+                    if ticket is None and completed>=changed+(2 if phase in (3,5) else 8):
+                        ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels=ticket.result_numpy().copy().astype(np.float32);rgb=pixels[...,:3]
                         green=(rgb[...,0]<.01)&(rgb[...,1]>.99)&(rgb[...,2]<.01)
@@ -151,6 +168,7 @@ def main():
                         record={'phase':phases[phase],'valid_history_pixels':int(green.sum()),'zero_history_pixels':int(cyan.sum()),'bad_pixels':int((~(green|cyan)).sum()),'frame_counts':router.shared.counts.copy(),'shared_builds':router.shared.builds,'views':router.shared.views.copy(),'resets':router.shared.resets.copy()}
                         print(record,flush=True)
                         assert green.all(),record
+                        assert native.renderer_frame_snapshot['game_valid_temporal_history_count']>=2
                         assert router.shared.builds==1 and router.monitor.builds==1
                         assert len(record['views'])==2 and len({v['native_id'] for v in record['views'].values()})==2
                         assert len({v['source_revision'] for v in record['views'].values()})==1
@@ -164,9 +182,8 @@ def main():
                         elif phase==5:
                             assert targets[0].resize(53,29);router.shared.reset_next.add(cameras[0].component_id)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1
-                        changed=frame
-                        ticket=frontend.request_render_target_readback(True) if phase in (3,5) else None
-                    if frame>160:raise AssertionError('Per-view history audit timed out')
+                        changed=accepted
+                        ticket=None
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()
             if failures:raise failures[0]
