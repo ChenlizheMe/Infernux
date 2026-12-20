@@ -94,6 +94,6 @@ Set `hidden = True` on an author class to hide it from ordinary selection menus.
 
 <!-- USER CONTENT START --> see_also
 
-[Material](Material.md) · [RenderEffect](RenderEffect.md) · [RenderStack](RenderStack.md)
+[Material](Material.md) · [FullScreenEffect](FullScreenEffect.md) · [RenderStack](RenderStack.md)
 
 <!-- USER CONTENT END -->

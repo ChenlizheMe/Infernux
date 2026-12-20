@@ -94,6 +94,6 @@ material.set_float(smoothness_id, 0.7)
 
 <!-- USER CONTENT START --> see_also
 
-[Material](Material.md) · [RenderEffect](RenderEffect.md) · [RenderStack](RenderStack.md)
+[Material](Material.md) · [FullScreenEffect](FullScreenEffect.md) · [RenderStack](RenderStack.md)
 
 <!-- USER CONTENT END -->
