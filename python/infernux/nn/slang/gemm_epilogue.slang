@@ -4,15 +4,13 @@ float load_gemm_elem(StructuredBuffer<uint> buf, uint idx, int dt)
     if (dt == 1) return asfloat(buf[idx]);
     uint word = buf[idx >> 1u];
     uint bits16 = (word >> ((idx & 1u) * 16u)) & 0xFFFFu;
-    return (dt == 3) ? f16tof32(bits16) : asfloat(bits16 << 16u);
+    return (dt == 3) ? unpackHalf2x16ToFloat(bits16).x : asfloat(bits16 << 16u);
 }
 
 uint pack_gemm_pair(float v0, float v1, int dt)
 {
     if (dt == 3) {
-        uint lo = f32tof16(v0) & 0xFFFFu;
-        uint hi = f32tof16(v1) & 0xFFFFu;
-        return lo | (hi << 16u);
+        return packHalf2x16(float2(v0, v1));
     }
     uint u0 = asuint(v0);
     uint u1 = asuint(v1);

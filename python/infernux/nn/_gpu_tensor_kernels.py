@@ -307,7 +307,7 @@ uint encode_f32_to_fp8_e4m3fn(float val)
 
 float decode_fp8_e5m2(uint b)
 {
-    return f16tof32((b & 0xFFu) << 8u);
+    return unpackHalf2x16ToFloat((b & 0xFFu) << 8u).x;
 }
 
 uint encode_f32_to_fp8_e5m2(float val)
@@ -316,7 +316,7 @@ uint encode_f32_to_fp8_e5m2(float val)
     uint sign = ((f >> 31u) & 1u) << 7u;
     if (isnan(val)) return sign | 0x7Fu;
     if (isinf(val)) return sign | 0x7Cu;
-    uint u16 = f32tof16(val) & 0xFFFFu;
+    uint u16 = packHalf2x16(float2(val, 0.0f)) & 0xFFFFu;
     uint lsb = (u16 >> 8u) & 1u;
     uint rounded = u16 + 0x7Fu + lsb;
     uint fp8 = (rounded >> 8u) & 0xFFu;
@@ -330,7 +330,7 @@ float decode_element_to_f32(StructuredBuffer<uint> src, uint elem_idx, int dt_co
     case 0: return decode_f64_words_to_f32(src[elem_idx * 2u], src[elem_idx * 2u + 1u]);
     case 1:
     case 2: return asfloat(src[elem_idx]);
-    case 3: return f16tof32(load_u16_lane(src, elem_idx));
+    case 3: return unpackHalf2x16ToFloat(load_u16_lane(src, elem_idx)).x;
     case 4: return asfloat(load_u16_lane(src, elem_idx) << 16u);
     case 5: return decode_fp8_e4m3fn(load_u8_lane(src, elem_idx));
     case 6: return decode_fp8_e5m2(load_u8_lane(src, elem_idx));
@@ -564,7 +564,7 @@ def _get_encode_from_f32_kernel() -> compute.Kernel:
 
 uint encode_u16_elem(float v, int dt_code)
 {
-    if (dt_code == 3) return f32tof16(v) & 0xFFFFu;
+    if (dt_code == 3) return packHalf2x16(float2(v, 0.0f)) & 0xFFFFu;
     if (dt_code == 4) return encode_f32_to_bf16_bits(v);
     if (dt_code == 11) {
         int q = clamp(int(trunc(v)), -32768, 32767);

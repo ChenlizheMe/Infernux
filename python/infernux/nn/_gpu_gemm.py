@@ -1223,14 +1223,14 @@ float load_{prefix}(uint idx)
 {{
     uint w = {buf_name}[idx >> 1u];
     uint b16 = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-    return ({dt_code} == 1) ? f16tof32(b16) : asfloat(b16 << 16u);
+    return ({dt_code} == 1) ? unpackHalf2x16ToFloat(b16).x : asfloat(b16 << 16u);
 }}
 """
     if rw:
         helpers += f"""
 uint enc16_{prefix}(float val)
 {{
-    if ({dt_code} == 1) return f32tof16(val) & 0xFFFFu;
+    if ({dt_code} == 1) return packHalf2x16(float2(val, 0.0f)) & 0xFFFFu;
     if (isnan(val)) return 0x7FC0u;
     uint u = asuint(val);
     return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;

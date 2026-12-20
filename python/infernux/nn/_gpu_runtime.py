@@ -340,7 +340,9 @@ float2 wg_reduce_sum2_b(float2 val, uint lane)
     return r"""
 groupshared float s_red_a[256];
 groupshared float s_red_b[256];
+// A second reduction can start before every subgroup has read the first pair.
 groupshared float s_red_c[256];
+groupshared float s_red_d[256];
 
 float wg_reduce_sum_a(float val, uint lane)
 {
@@ -392,17 +394,17 @@ float2 wg_reduce_sum2_a(float2 val, uint lane)
 
 float2 wg_reduce_sum2_b(float2 val, uint lane)
 {
-    s_red_b[lane] = val.x;
-    s_red_c[lane] = val.y;
+    s_red_c[lane] = val.x;
+    s_red_d[lane] = val.y;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = 128u; s > 0u; s >>= 1u) {
         if (lane < s) {
-            s_red_b[lane] += s_red_b[lane + s];
             s_red_c[lane] += s_red_c[lane + s];
+            s_red_d[lane] += s_red_d[lane + s];
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    return float2(s_red_b[0], s_red_c[0]);
+    return float2(s_red_c[0], s_red_d[0]);
 }
 """
 

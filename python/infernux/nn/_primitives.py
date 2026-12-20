@@ -10,6 +10,7 @@ _K, _M, _B, _COUNT, _INV_N = 1, 1, 1, 1, 1.0
 _WIDTH, _STRIDE = 1, 1
 _BATCH, _FROM_PROBS = 1, 0
 _SAMPLES, _IGNORE_INDEX, _MEAN = 1, -100, 1
+_LABEL_WORDS, _IGNORE_HIGH = 1, 0
 _MOMENT_POWER = 1
 _BINARY_OP, _SIDE = 0, 0
 _ALPHA, _MINIMUM, _MAXIMUM = 1.0, 0.0, 0.0
@@ -932,11 +933,13 @@ def weighted_log_mean(log_probability, target, loss):
 
 def indexed_log_rows(log_probability, target, rows):
     i = inx.compute.index(rows)
+    label = target[i * _LABEL_WORDS]
+    high = target[i * _LABEL_WORDS + (_LABEL_WORDS - 1)] if _LABEL_WORDS == 2 else 0
     base = (i // _STRIDE) * _WIDTH * _STRIDE + i % _STRIDE
     selected = math.nan
     for k in range(_WIDTH):
-        selected = log_probability[base + k * _STRIDE] if target[i] == k else selected
-    rows[i] = 0.0 if target[i] == _IGNORE_INDEX else -selected
+        selected = log_probability[base + k * _STRIDE] if label == k and high == 0 else selected
+    rows[i] = 0.0 if label == _IGNORE_INDEX and high == _IGNORE_HIGH else -selected
 
 
 def scaled_class_loss(rows, scale, loss):
@@ -951,14 +954,17 @@ def class_normalization(target, scale):
     i = inx.compute.index(scale)
     count = 0.0
     for sample in range(_SAMPLES):
-        count += 1.0 if target[sample] != _IGNORE_INDEX else 0.0
+        label = target[sample * _LABEL_WORDS]
+        high = target[sample * _LABEL_WORDS + (_LABEL_WORDS - 1)] if _LABEL_WORDS == 2 else 0
+        count += 1.0 if label != _IGNORE_INDEX or high != _IGNORE_HIGH else 0.0
     scale[i] = 1.0 / count if count > 0.0 else 0.0
 
 
 def indexed_cross_entropy_vjp(prediction, target, scale, gradient):
     i = inx.compute.index(gradient)
     sample = (i // (_WIDTH * _STRIDE)) * _STRIDE + i % _STRIDE
-    label = target[sample]
+    label = target[sample * _LABEL_WORDS]
+    high = target[sample * _LABEL_WORDS + (_LABEL_WORDS - 1)] if _LABEL_WORDS == 2 else 0
     base = (sample // _STRIDE) * _WIDTH * _STRIDE + sample % _STRIDE
     maximum = prediction[base]
     for k in range(_WIDTH):
@@ -968,8 +974,8 @@ def indexed_cross_entropy_vjp(prediction, target, scale, gradient):
         total += math.exp(prediction[base + k * _STRIDE] - maximum)
     value = (math.exp(prediction[i] - maximum) / total
              - (1.0 if label == (i // _STRIDE) % _WIDTH else 0.0)) * scale[0]
-    selected = value if label >= 0 and label < _WIDTH else math.nan
-    gradient[i] = 0.0 if label == _IGNORE_INDEX else selected
+    selected = value if high == 0 and label >= 0 and label < _WIDTH else math.nan
+    gradient[i] = 0.0 if label == _IGNORE_INDEX and high == _IGNORE_HIGH else selected
 
 
 def cross_entropy_vjp(prediction, target, gradient):

@@ -116,7 +116,7 @@ float load_src_val(uint idx)
         uint w = idx >> 1u;
         uint word = {load_word};
         uint bits16 = (word >> ((idx & 1u) * 16u)) & 0xFFFFu;
-        return (SRC_CODE == 1) ? f16tof32(bits16) : asfloat(bits16 << 16u);
+        return (SRC_CODE == 1) ? unpackHalf2x16ToFloat(bits16).x : asfloat(bits16 << 16u);
     }}
     if (SRC_CODE == 5 || SRC_CODE == 6) {{
         uint w = idx >> 2u;
@@ -145,9 +145,7 @@ float load_src_val(uint idx)
 uint pack_half_pair(float v0, float v1)
 {{
     if (DST_CODE == 1) {{
-        uint lo = f32tof16(v0) & 0xFFFFu;
-        uint hi = f32tof16(v1) & 0xFFFFu;
-        return lo | (hi << 16u);
+        return packHalf2x16(float2(v0, v1));
     }}
     uint u0 = asuint(v0);
     uint u1 = asuint(v1);
@@ -445,6 +443,19 @@ def _tiled_sum_scratch_bytes(count):
     return total_elems * 4
 
 
+def _class_labels(target, facts):
+    # Class indices fit in one word, but an ignore label can use all 64 bits.
+    # Bind the original storage without requiring optional shaderInt64 arithmetic.
+    if target.device == "cpu":
+        return target
+    from ._gpu_tensor_kernels import _as_u32_word_view
+    ignore = facts["_IGNORE_INDEX"]
+    facts.update(_LABEL_WORDS=2, _IGNORE_INDEX=ignore & 0xffffffff, _IGNORE_HIGH=(ignore >> 32) & 0xffffffff)
+    if isinstance(target, _ValueLayout):
+        return _ValueLayout((target.element_count * 2,), target.device, dtype="uint32")
+    return _as_u32_word_view(target)[0]
+
+
 def _objective_values(kind, shape, prediction, target, loss, empty):
     kind = _objective(kind)
     facts = _objective_facts(kind, shape)
@@ -457,6 +468,7 @@ def _objective_values(kind, shape, prediction, target, loss, empty):
     log_probability = empty(shape)
     log_softmax = (p.log_softmax, (prediction, log_probability), dict(_WIDTH=facts['_WIDTH'], _STRIDE=facts['_STRIDE']))
     if kind.indexed:
+        target = _class_labels(target, facts)
         rows = empty(_target_layout(kind, shape)[0])
         scale = empty(())
         samples = facts["_SAMPLES"]
@@ -482,6 +494,7 @@ def _objective_gradients(kind, shape, prediction, target, gradient, empty):
     if kind == "scalar":
         return ((p.fill_values, (gradient,), dict(_SHIFT=1.)),)
     if isinstance(kind, _CrossEntropy) and kind.indexed:
+        target = _class_labels(target, facts)
         scale = empty(())
         return (_class_scale(kind, target, scale, facts),
                 (p.indexed_cross_entropy_vjp, (prediction, target, scale, gradient), facts))

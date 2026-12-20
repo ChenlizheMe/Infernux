@@ -8,12 +8,12 @@ uint tio_bf16_bits(float val)
 
 uint tio_encode16(float val, int dt)
 {
-    return (dt == 1) ? (f32tof16(val) & 0xFFFFu) : tio_bf16_bits(val);
+    return (dt == 1) ? (packHalf2x16(float2(val, 0.0f)) & 0xFFFFu) : tio_bf16_bits(val);
 }
 
 float tio_decode16(uint bits16, int dt)
 {
-    return (dt == 1) ? f16tof32(bits16 & 0xFFFFu) : asfloat((bits16 & 0xFFFFu) << 16u);
+    return (dt == 1) ? unpackHalf2x16ToFloat(bits16 & 0xFFFFu).x : asfloat((bits16 & 0xFFFFu) << 16u);
 }
 
 float tio_load(StructuredBuffer<uint> buf, uint idx, int dt)

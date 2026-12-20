@@ -737,7 +737,8 @@ def test_program_captures_multiple_modules_once(device):
     assert captures == [(1, 2)]
 
 
-def test_program_indexed_cross_entropy_uses_exact_ignore_label(device):
+@pytest.mark.parametrize("ignore", [1, (1 << 32) + 2, -(1 << 32) + 2])
+def test_program_indexed_cross_entropy_uses_exact_ignore_label(device, ignore):
     model = nn.Linear(2, 3, bias=False, device=device)
     model.weight.copy_(nn.tensor(np.zeros((3, 2), dtype=np.float32), device=device))
     optimizer = nn.optim.SGD(model.parameters(), lr=0.3)
@@ -745,13 +746,14 @@ def test_program_indexed_cross_entropy_uses_exact_ignore_label(device):
     @nn.program
     def train(x, labels):
         optimizer.zero_grad()
-        loss = F.cross_entropy(model(x.detach()), labels, ignore_index=1)
+        loss = F.cross_entropy(model(x.detach()), labels, ignore_index=ignore)
         loss.backward()
         optimizer.step()
         return loss.detach()
 
     x = nn.tensor([[1.0, 0.0], [0.0, 1.0]], device=device, requires_grad=True)
-    labels = nn.tensor([2, 1], dtype="int64", device=device)
+    # A matching low word alone must not cause the first label to be ignored.
+    labels = nn.tensor([2, ignore], dtype="int64", device=device)
     train.prepare(x, labels)
     np.testing.assert_allclose(train(x, labels).cpu().numpy(), np.log(3.0), rtol=1e-6)
     np.testing.assert_allclose(model.weight.detach().cpu().numpy(),
