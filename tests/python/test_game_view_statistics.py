@@ -22,7 +22,9 @@ def test_deferred_fallback_tracks_published_opaque_materials(engine, scene):
 
     def wait_for_pass(expected):
         sequence = engine._game_screen_status(world)["completed_sequence"]
-        deadline = monotonic() + 15.0
+        # A cold software driver must compile the deferred graph before it
+        # can publish the first opaque-material pass list.
+        deadline = monotonic() + 120.0
         while monotonic() < deadline:
             engine.request_full_speed_frame()
             engine.tick(1 / 60)
@@ -222,7 +224,7 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
         return camera
 
     def wait_for_sample(camera, *, after_sequence=0):
-        deadline = monotonic() + 10
+        deadline = monotonic() + 90.0
         while True:
             engine.tick(1 / 60)
             sample = engine._acquire_game_screen(world)

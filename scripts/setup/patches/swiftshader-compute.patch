@@ -1,3 +1,28 @@
+diff --git a/src/Pipeline/ShaderCore.cpp b/src/Pipeline/ShaderCore.cpp
+index ac9f91f..3a26267 100644
+--- a/src/Pipeline/ShaderCore.cpp
++++ b/src/Pipeline/ShaderCore.cpp
+@@ -188,0 +189,14 @@ static RValue<SIMD::Float> Sin5(SIMD::Float x)
++// The non-relaxed path also feeds compute shaders that preserve vector lengths.
++// After range reduction the argument is in [-pi/2, pi/2].
++static RValue<SIMD::Float> Sin11(SIMD::Float turns)
++{
++	SIMD::Float x = turns * 6.28318530718f;
++	SIMD::Float x2 = x * x;
++	SIMD::Float p = -1.0f / 39916800.0f;
++	p = MulAdd(p, x2, SIMD::Float(1.0f / 362880.0f));
++	p = MulAdd(p, x2, SIMD::Float(-1.0f / 5040.0f));
++	p = MulAdd(p, x2, SIMD::Float(1.0f / 120.0f));
++	p = MulAdd(p, x2, SIMD::Float(-1.0f / 6.0f));
++	return MulAdd(p, x2, SIMD::Float(1.0f)) * x;
++}
++
+@@ -198 +212 @@ RValue<SIMD::Float> Sin(RValue<SIMD::Float> x, bool relaxedPrecision)
+-	return Sin5(z);
++	return relaxedPrecision ? Sin5(z) : Sin11(z);
+@@ -210 +224 @@ RValue<SIMD::Float> Cos(RValue<SIMD::Float> x, bool relaxedPrecision)
+-	return Sin5(z);
++	return relaxedPrecision ? Sin5(z) : Sin11(z);
 diff --git a/src/Pipeline/SpirvShaderControlFlow.cpp b/src/Pipeline/SpirvShaderControlFlow.cpp
 index 2cdefe0..f6958df 100644
 --- a/src/Pipeline/SpirvShaderControlFlow.cpp

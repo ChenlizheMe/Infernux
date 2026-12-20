@@ -335,7 +335,8 @@ jobs:
     if: ${{ !inputs.hub_only }}
     needs: [portable-hub, python-correctness]
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    # Both desktop jobs build the Player and exercise a software Vulkan device.
+    timeout-minutes: 240
     env:
       SDL_AUDIODRIVER: dummy
       QT_QPA_PLATFORM: offscreen

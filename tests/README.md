@@ -91,8 +91,10 @@ renderer fallbacks.
 The Windows gate builds a pinned SwiftShader with patches in
 `scripts/setup/patches/`. The optimizer patch keeps the shadow sampling loops
 intact. The resolve patch limits dynamic MSAA resolves to the render area.
-The compute patch bounds the shader control-flow queue and preserves scalar
-atomics for each active lane. When updating this driver, check the partial
+The compute patch bounds the shader control-flow queue, preserves scalar
+atomics for each active lane and uses a higher-order sine approximation for
+non-relaxed operations. Check rotation accuracy in `test_shader_library_geometry.py`.
+When updating this driver, check the partial
 resolve readback in `infernux.render_graph_queue_replay`, the packaged Windows
 Player smoke test, GPU continuous collision tests and the mixed-precision
 and indexed-loss cases in `tests/python/test_nn_static_operators.py`.
