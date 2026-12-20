@@ -1127,8 +1127,12 @@ void InxVkCoreModular::DrawSceneFiltered(
                 material->GetVertShaderName() == kStandardVertexShaderId &&
                 SceneDrawMatchesMaterial(GraphMaterialFilter::DeferredCompatible, artifact)) {
                 const auto *prev = motionHistory->Previous(dc.identity, dc.skinContinuity, dc.devicePose);
-                if (prev && !prev->devicePose.value && prev->model == dc.worldMatrix)
+                if (prev && !prev->devicePose.value && prev->model == dc.worldMatrix) {
+                    // Camera motion supplies the pixels, but the instance must remain in next frame's history.
+                    motionHistory->Record(dc.identity, dc.worldMatrix, dc.skinBoneMatrices, dc.skinContinuity,
+                                          dc.devicePose);
                     continue;
+                }
             }
         }
 
@@ -1190,6 +1194,31 @@ void InxVkCoreModular::DrawSceneFiltered(
              bufferLease ? bufferLease->indexBuffer->GetUploadSubmission() : rhi::SubmissionTicket{}});
     }
 
+    const auto recordIndirectMotion = [&](size_t firstSource, size_t sourceCount) {
+        if (meshVisibility->historyRehashGeneration != motionHistory->RehashGeneration() ||
+            meshVisibility->historyTableSlots.size() != meshVisibility->sources.size()) {
+            meshVisibility->historyTableSlots.assign(meshVisibility->sources.size(), SIZE_MAX);
+            meshVisibility->historyRehashGeneration = motionHistory->RehashGeneration();
+        }
+        for (size_t index = firstSource; index < firstSource + sourceCount; ++index) {
+            const auto &draw = *meshVisibility->sources[index].dc;
+            size_t slot = meshVisibility->historyTableSlots[index];
+            if (slot != SIZE_MAX && meshVisibility->historyRehashGeneration == motionHistory->RehashGeneration()) {
+                motionHistory->RecordKnownSlot(slot, draw.worldMatrix, draw.skinBoneMatrices, draw.skinContinuity,
+                                               draw.devicePose);
+            } else {
+                const uint64_t genBefore = motionHistory->RehashGeneration();
+                slot = motionHistory->RecordReturningSlot(draw.identity, draw.worldMatrix, draw.skinBoneMatrices,
+                                                          draw.skinContinuity, draw.devicePose);
+                if (motionHistory->RehashGeneration() != genBefore) {
+                    meshVisibility->historyTableSlots.assign(meshVisibility->sources.size(), SIZE_MAX);
+                    meshVisibility->historyRehashGeneration = motionHistory->RehashGeneration();
+                }
+                meshVisibility->historyTableSlots[index] = slot;
+            }
+        }
+    };
+
     if (meshVisibility) {
         for (const auto &head : meshVisibility->heads) {
             auto entry = meshVisibility->sources[head.firstInstance];
@@ -1199,8 +1228,12 @@ void InxVkCoreModular::DrawSceneFiltered(
                 continue;
             if (materialFilter != GraphMaterialFilter::All) {
                 if (materialFilter == GraphMaterialFilter::DynamicMotion) {
-                    if (head.stationaryCameraMotion)
+                    if (head.stationaryCameraMotion) {
+                        if (motionHistory)
+                            recordIndirectMotion(head.firstInstance,
+                                                 meshVisibility->plan.batches[head.batch].instanceCount);
                         continue;
+                    }
                 } else {
                     const auto *committed = ResolveMeshMaterial(*entry.materialOwner);
                     if (!SceneDrawMatchesMaterial(materialFilter,
@@ -1598,38 +1631,12 @@ void InxVkCoreModular::DrawSceneFiltered(
             vk::RenderStatisticsScope::MeshDraw(cmdBuf, batchIndexCount, batchInstanceCount);
         }
         if (motionHistory) {
-            const auto &motionSources = indirect ? meshVisibility->sources : eligibleDraws;
-            const size_t firstSource = indirect ? first.visibilityFirst : batchFirstInstance;
-            const size_t sourceCount =
-                indirect ? meshVisibility->plan.batches[first.visibilityBatch].instanceCount : batchInstanceCount;
             if (indirect) {
-                if (meshVisibility->historyRehashGeneration != motionHistory->RehashGeneration() ||
-                    meshVisibility->historyTableSlots.size() != meshVisibility->sources.size()) {
-                    meshVisibility->historyTableSlots.assign(meshVisibility->sources.size(), SIZE_MAX);
-                    meshVisibility->historyRehashGeneration = motionHistory->RehashGeneration();
-                }
-                for (size_t index = firstSource; index < firstSource + sourceCount; ++index) {
-                    const auto &draw = *motionSources[index].dc;
-                    size_t slot = meshVisibility->historyTableSlots[index];
-                    if (slot != SIZE_MAX &&
-                        meshVisibility->historyRehashGeneration == motionHistory->RehashGeneration()) {
-                        motionHistory->RecordKnownSlot(slot, draw.worldMatrix, draw.skinBoneMatrices,
-                                                       draw.skinContinuity, draw.devicePose);
-                    } else {
-                        const uint64_t genBefore = motionHistory->RehashGeneration();
-                        slot =
-                            motionHistory->RecordReturningSlot(draw.identity, draw.worldMatrix, draw.skinBoneMatrices,
-                                                               draw.skinContinuity, draw.devicePose);
-                        if (motionHistory->RehashGeneration() != genBefore) {
-                            meshVisibility->historyTableSlots.assign(meshVisibility->sources.size(), SIZE_MAX);
-                            meshVisibility->historyRehashGeneration = motionHistory->RehashGeneration();
-                        }
-                        meshVisibility->historyTableSlots[index] = slot;
-                    }
-                }
+                recordIndirectMotion(first.visibilityFirst,
+                                     meshVisibility->plan.batches[first.visibilityBatch].instanceCount);
             } else {
-                for (size_t index = firstSource; index < firstSource + sourceCount; ++index) {
-                    const auto &draw = *motionSources[index].dc;
+                for (size_t index = batchFirstInstance; index < batchFirstInstance + batchInstanceCount; ++index) {
+                    const auto &draw = *eligibleDraws[index].dc;
                     motionHistory->Record(draw.identity, draw.worldMatrix, draw.skinBoneMatrices, draw.skinContinuity,
                                           draw.devicePose);
                 }
