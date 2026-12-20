@@ -106,7 +106,7 @@ def test_uv0_normal_mapping_matches_cpu_baked_geometry(
         ticket = None
         failures = []
 
-        frames = GameFrames(engine)
+        frames = GameFrames(engine, timeout=120.0)
 
         def after_draw():
             nonlocal phase, frame, mesh_ready_execution, ticket

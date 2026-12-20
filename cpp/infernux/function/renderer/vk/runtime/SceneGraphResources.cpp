@@ -245,6 +245,16 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         const auto prepare = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
             if (material && tracked[visible].insert(material.get()).second) {
                 ready &= core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
+                // The dedicated sky draw cannot use a placeholder descriptor.
+                // Keep preparing only while its first texture is in flight.
+                // A failed import must not hold the view open indefinitely.
+                if (sky) {
+                    const auto &materials = core.GetMaterialPipelineManager();
+                    const auto &key = material->GetMaterialKey();
+                    if (materials.HasUnresolvedExplicitTextureProperties(key) &&
+                        materials.HasPendingTextureProperties(key))
+                        ready = false;
+                }
                 if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
                     ready &= core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible,
                                                           command->materialFilter);

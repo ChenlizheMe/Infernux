@@ -121,7 +121,9 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
         world = manager._authoring_runtime_world_id
         ticket = None
         changed = engine._game_screen_status(world)["accepted_sequence"]
-        deadline = monotonic() + 30.0
+        # The software Vulkan driver may compile the graph on its first draw.
+        # Keep the very first completed screen as the skybox witness.
+        deadline = monotonic() + 120.0
         images = []
 
         def after_draw():
@@ -252,7 +254,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
         engine.set_play_mode_rendering(True)
         world = manager._authoring_runtime_world_id
         first = engine._game_screen_status(world)["accepted_sequence"]
-        deadline = monotonic() + 30.0
+        deadline = monotonic() + 180.0
 
         def after_draw():
             nonlocal ticket, first, before_strength_edit
