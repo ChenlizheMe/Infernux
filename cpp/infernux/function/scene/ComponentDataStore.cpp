@@ -1697,6 +1697,8 @@ bool ComponentDataStore::IsAlive(uint32_t classId, SlotHandle handle) const
         const uint32_t localSlot = UnpackSlot(handle);                                                                 \
         const auto &storage = RequireArenaClass(arenaId, classId);                                                     \
         RequireAlive(storage, localSlot, handle.generation);                                                           \
+        if (storage.fields[fieldId].gpuAuthoritative)                                                                  \
+            SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                           \
         return storage.fields[fieldId].At<CppType>(localSlot);                                                         \
     }                                                                                                                  \
     void ComponentDataStore::Set##Name(uint32_t classId, uint32_t fieldId, SlotHandle handle, CppType value)           \
@@ -1708,6 +1710,8 @@ bool ComponentDataStore::IsAlive(uint32_t classId, SlotHandle handle) const
         const uint32_t localSlot = UnpackSlot(handle);                                                                 \
         auto &storage = RequireArenaClass(arenaId, classId);                                                           \
         RequireAlive(storage, localSlot, handle.generation);                                                           \
+        if (storage.fields[fieldId].gpuAuthoritative)                                                                  \
+            SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                           \
         auto &field = storage.fields[fieldId];                                                                         \
         field.At<CppType>(localSlot) = value;                                                                          \
         field.MarkDirty(localSlot);                                                                                    \
@@ -1735,6 +1739,8 @@ bool ComponentDataStore::GetBool(uint32_t classId, uint32_t fieldId, SlotHandle 
     const uint32_t localSlot = UnpackSlot(handle);
     const auto &storage = RequireArenaClass(arenaId, classId);
     RequireAlive(storage, localSlot, handle.generation);
+    if (storage.fields[fieldId].gpuAuthoritative)
+        SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
     return storage.fields[fieldId].At<uint8_t>(localSlot) != 0;
 }
 
@@ -1747,6 +1753,8 @@ void ComponentDataStore::SetBool(uint32_t classId, uint32_t fieldId, SlotHandle 
     const uint32_t localSlot = UnpackSlot(handle);
     auto &storage = RequireArenaClass(arenaId, classId);
     RequireAlive(storage, localSlot, handle.generation);
+    if (storage.fields[fieldId].gpuAuthoritative)
+        SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
     storage.fields[fieldId].At<uint8_t>(localSlot) = value ? 1 : 0;
     storage.fields[fieldId].MarkDirty(localSlot);
 }
@@ -1763,6 +1771,8 @@ void ComponentDataStore::SetBool(uint32_t classId, uint32_t fieldId, SlotHandle 
         const uint32_t localSlot = UnpackSlot(handle);                                                                 \
         const auto &storage = RequireArenaClass(arenaId, classId);                                                     \
         RequireAlive(storage, localSlot, handle.generation);                                                           \
+        if (storage.fields[fieldId].gpuAuthoritative)                                                                  \
+            SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                           \
         const float *source = storage.fields[fieldId].FloatsAt(localSlot);                                             \
         std::copy_n(source, Dim, out);                                                                                 \
     }                                                                                                                  \
@@ -1775,6 +1785,8 @@ void ComponentDataStore::SetBool(uint32_t classId, uint32_t fieldId, SlotHandle 
         const uint32_t localSlot = UnpackSlot(handle);                                                                 \
         auto &storage = RequireArenaClass(arenaId, classId);                                                           \
         RequireAlive(storage, localSlot, handle.generation);                                                           \
+        if (storage.fields[fieldId].gpuAuthoritative)                                                                  \
+            SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                           \
         float *destination = storage.fields[fieldId].FloatsAt(localSlot);                                              \
         std::copy_n(in, Dim, destination);                                                                             \
         storage.fields[fieldId].MarkDirty(localSlot);                                                                  \
@@ -1793,6 +1805,8 @@ void ComponentDataStore::GetMat4(uint32_t classId, uint32_t fieldId, SlotHandle 
     const uint32_t localSlot = UnpackSlot(handle);
     const auto &storage = RequireArenaClass(arenaId, classId);
     RequireAlive(storage, localSlot, handle.generation);
+    if (storage.fields[fieldId].gpuAuthoritative)
+        SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
     std::copy_n(storage.fields[fieldId].FloatsAt(localSlot), 16, out);
 }
 
@@ -1805,6 +1819,8 @@ void ComponentDataStore::SetMat4(uint32_t classId, uint32_t fieldId, SlotHandle 
     const uint32_t localSlot = UnpackSlot(handle);
     auto &storage = RequireArenaClass(arenaId, classId);
     RequireAlive(storage, localSlot, handle.generation);
+    if (storage.fields[fieldId].gpuAuthoritative)
+        SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
     std::copy_n(in, 16, storage.fields[fieldId].FloatsAt(localSlot));
     storage.fields[fieldId].MarkDirty(localSlot);
 }
@@ -1827,6 +1843,8 @@ void ComponentDataStore::SetMat4(uint32_t classId, uint32_t fieldId, SlotHandle 
             const uint32_t arenaId = UnpackArena(h);                                                                   \
             if (arenaId != cachedArenaId) {                                                                            \
                 cachedStorage = &RequireArenaClass(arenaId, classId);                                                  \
+                if (cachedStorage->fields[fieldId].gpuAuthoritative)                                                   \
+                    SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                   \
                 cachedArenaId = arenaId;                                                                               \
             }                                                                                                          \
             RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);                                                 \
@@ -1858,6 +1876,8 @@ void ComponentDataStore::SetMat4(uint32_t classId, uint32_t fieldId, SlotHandle 
             const uint32_t arenaId = UnpackArena(h);                                                                   \
             if (arenaId != cachedArenaId) {                                                                            \
                 cachedStorage = &RequireArenaClass(arenaId, classId);                                                  \
+                if (cachedStorage->fields[fieldId].gpuAuthoritative)                                                   \
+                    SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                   \
                 cachedArenaId = arenaId;                                                                               \
             }                                                                                                          \
             RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);                                                 \
@@ -1909,6 +1929,8 @@ INX_CDS_SCALAR_BATCH(UInt8, uint8_t, UInt8)
             const uint32_t arenaId = UnpackArena(h);                                                                   \
             if (arenaId != cachedArenaId) {                                                                            \
                 cachedStorage = &RequireArenaClass(arenaId, classId);                                                  \
+                if (cachedStorage->fields[fieldId].gpuAuthoritative)                                                   \
+                    SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                   \
                 cachedArenaId = arenaId;                                                                               \
             }                                                                                                          \
             RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);                                                 \
@@ -1940,6 +1962,8 @@ INX_CDS_SCALAR_BATCH(UInt8, uint8_t, UInt8)
             const uint32_t arenaId = UnpackArena(h);                                                                   \
             if (arenaId != cachedArenaId) {                                                                            \
                 cachedStorage = &RequireArenaClass(arenaId, classId);                                                  \
+                if (cachedStorage->fields[fieldId].gpuAuthoritative)                                                   \
+                    SyncGpuFieldIfNeeded(arenaId, classId, fieldId);                                                   \
                 cachedArenaId = arenaId;                                                                               \
             }                                                                                                          \
             RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);                                                 \
@@ -1978,6 +2002,8 @@ void ComponentDataStore::GatherMat4(uint32_t classId, uint32_t fieldId, const Sl
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);
@@ -2010,6 +2036,8 @@ void ComponentDataStore::ScatterMat4(uint32_t classId, uint32_t fieldId, const S
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);
@@ -2047,6 +2075,8 @@ void ComponentDataStore::GatherFixedListFloat32(uint32_t classId, uint32_t field
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);
@@ -2080,6 +2110,8 @@ void ComponentDataStore::ScatterFixedListFloat32(uint32_t classId, uint32_t fiel
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);
@@ -2116,6 +2148,8 @@ void ComponentDataStore::ScatterFloat32Clamped(uint32_t classId, uint32_t fieldI
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);
@@ -2153,6 +2187,8 @@ void ComponentDataStore::ScatterInt32Clamped(uint32_t classId, uint32_t fieldId,
         const uint32_t arenaId = UnpackArena(h);
         if (arenaId != cachedArenaId) {
             cachedStorage = &RequireArenaClass(arenaId, classId);
+            if (cachedStorage->fields[fieldId].gpuAuthoritative)
+                SyncGpuFieldIfNeeded(arenaId, classId, fieldId);
             cachedArenaId = arenaId;
         }
         RequireAlive(*cachedStorage, UnpackSlot(h), h.generation);

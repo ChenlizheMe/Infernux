@@ -296,6 +296,15 @@ def _ensure_cds_gpu_sync_registered() -> None:
     _CDS_GPU_SYNC_REGISTERED = True
 
 
+def _gpu_indices(host, values: np.ndarray) -> Buffer:
+    # Routes must live on the component mirror's compute host.
+    if not values.size:
+        values = np.zeros(1, dtype=values.dtype)
+    result = Buffer._empty(shape=values.size, dtype=values.dtype, device="gpu", host=host)
+    result.set_data(values)
+    return result
+
+
 def _get_cached_cds_meta(host, values: tuple[int, ...]) -> Buffer:
     key = (int(host.identity), values)
     entry = _CDS_GPU_META_CACHE.get(key)
@@ -311,7 +320,7 @@ def _get_cached_cds_meta(host, values: tuple[int, ...]) -> Buffer:
         if not old_buf.closed:
             old_buf._close(flush=False)
         _CDS_GPU_META_CACHE.pop(old_key, None)
-    buf = Buffer(shape=(len(values),), dtype=np.int32, device="gpu", data=np.asarray(values, dtype=np.int32), host=host)
+    buf = _gpu_indices(host, np.asarray(values, dtype=np.int32))
     _CDS_GPU_META_CACHE[key] = (weakref.ref(host), buf)
     return buf
 
@@ -341,9 +350,8 @@ def _get_cached_cds_route(host, arena_id: int, sub_slots: np.ndarray, row_indice
         if not or_b.closed:
             or_b._close(flush=False)
         _CDS_GPU_ROUTE_CACHE.pop(old_key, None)
-    n_sub = int(sub_slots.size)
-    s_buf = Buffer(shape=(max(1, n_sub),), dtype=np.uint32, device="gpu", data=sub_slots, host=host)
-    r_buf = Buffer(shape=(max(1, n_sub),), dtype=np.uint32, device="gpu", data=row_indices, host=host)
+    s_buf = _gpu_indices(host, sub_slots)
+    r_buf = _gpu_indices(host, row_indices)
     _CDS_GPU_ROUTE_CACHE[key] = (weakref.ref(host), s_buf, r_buf)
     return s_buf, r_buf
 
@@ -1258,10 +1266,10 @@ def _extract_gpu_mask_or_indices(sel_val, *, is_mask: bool, expected_len: int, h
         arr_u32 = np.ascontiguousarray(arr.astype(bool).reshape(-1), dtype=np.uint32)
         if arr_u32.size != expected_len:
             raise ValueError(f"Channel mask length {arr_u32.size} != {expected_len}")
-        tmp = Buffer(shape=(max(1, arr_u32.size),), dtype=np.uint32, device="gpu", data=arr_u32 if arr_u32.size else np.zeros(1, np.uint32), host=host)
+        tmp = _gpu_indices(host, arr_u32)
         return tmp, 0, 4, int(arr_u32.size), tmp
     arr_i32 = np.ascontiguousarray(arr.reshape(-1), dtype=np.int32)
-    tmp = Buffer(shape=(max(1, arr_i32.size),), dtype=np.uint32, device="gpu", data=arr_i32.view(np.uint32) if arr_i32.size else np.zeros(1, np.uint32), host=host)
+    tmp = _gpu_indices(host, arr_i32.view(np.uint32))
     return tmp, 0, 4, int(arr_i32.size), tmp
 
 

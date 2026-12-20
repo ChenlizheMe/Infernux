@@ -333,6 +333,11 @@ def test_unified_channel_cds_dirty_tile_mirror_and_fixed_shape_lists(engine, tmp
             ch_energy.write(gpu_ten + 100.0)
             assert [c.energy for c in comps] == [110.0, 111.0, 112.0, 113.0]
 
+            # A CPU edit before any read must preserve the other GPU-authored slots.
+            ch_energy.write(gpu_ten + 200.0)
+            comps[0].energy = 110.0
+            assert [c.energy for c in comps] == [110.0, 211.0, 212.0, 213.0]
+
             # FixedShape(4) list field via Channel on CPU and GPU
             ch_obs = Channel(grouped, "obs")
             obs_ten = ch_obs.read(device="gpu", as_tensor=True)
