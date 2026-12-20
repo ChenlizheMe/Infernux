@@ -336,6 +336,11 @@ def play_host(engine, monkeypatch):
     from infernux.lib import RuntimeMode
     from infernux.renderstack.render_stack import RenderStack
 
+    # Exit suspends the shared native driver. Reopen it before the companion
+    # can submit work, without advancing simulation time.
+    if engine.exit_requested:
+        engine.tick(0.0)
+
     host = Engine.__new__(Engine)
     host._screen_ui_submission = None
     host._engine = engine

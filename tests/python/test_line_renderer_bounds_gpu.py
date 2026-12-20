@@ -1,7 +1,7 @@
 import json
 import time
 
-from infernux.lib import ConsolePanel
+from infernux.lib import ConsolePanel, SceneManager
 from tests.gpu.line_bounds_case import LineBoundsCase
 
 
@@ -10,7 +10,9 @@ def test_visible_ribbon_is_not_culled_by_its_offscreen_centerline(engine, scene,
     engine.resize_game_render_target(640, 480)
     engine.set_render_pipeline(case.pipeline)
     engine.set_game_camera_enabled(True)
-    phase, phase_execution, ticket = 0, 0, None
+    world = SceneManager.instance()._authoring_runtime_world_id
+    phase, ticket = 0, None
+    phase_sequence = engine._game_screen_status(world)['accepted_sequence']
     observations = []
     mesh_published = False
     deadline = time.monotonic() + 30
@@ -22,19 +24,21 @@ def test_visible_ribbon_is_not_culled_by_its_offscreen_centerline(engine, scene,
             engine.tick(1 / 60)
             assert time.monotonic() < deadline
             if ticket is None:
-                execution = engine.renderer_frame_snapshot['game_render_graph_execution_count']
+                screen = engine._game_screen_status(world)
                 if not mesh_published:
                     try:
                         engine.get_object_mesh_index_gpu_info(case.line_object.id)
                     except IndexError:
                         continue
                     mesh_published = True
-                    phase_execution = execution
+                    phase_sequence = screen['accepted_sequence']
                 # A curve change can replace the ribbon buffers. The zero-width
                 # phase can be culled and does not need a new allocation.
                 if engine.pending_mesh_gpu_upload_count:
-                    phase_execution = execution
-                if engine.game_presentation_ready and execution > phase_execution:
+                    phase_sequence = screen['accepted_sequence']
+                # An executed graph can still leave the previous camera's
+                # completed image available for readback.
+                elif engine.game_presentation_ready and screen['completed_sequence'] > phase_sequence:
                     ticket = engine.request_render_target_readback(True)
             elif ticket.done:
                 assert not ticket.error, ticket.error
@@ -42,7 +46,7 @@ def test_visible_ribbon_is_not_culled_by_its_offscreen_centerline(engine, scene,
                 phase += 1
                 if phase < len(case.phases):
                     case.change(phase)
-                    phase_execution = engine.renderer_frame_snapshot['game_render_graph_execution_count']
+                    phase_sequence = engine._game_screen_status(world)['accepted_sequence']
                     ticket = None
         assert len(observations) == len(case.phases)
         console = ConsolePanel()
