@@ -153,7 +153,8 @@ AssetMutationResult AssetDatabase::ReimportAsset(const std::string &path, const 
                                    &candidate.expectedMetadata.value(), authorization, textureSource)) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         result.error = std::move(*failure);
-        if (settings.is_null() || result.resourceType == ResourceType::Mesh)
+        // A rejected settings candidate never replaced the published source generation.
+        if (settings.is_null())
             ReportAssetLoadFailure(result.guid, result.error);
         result.queryGeneration = GetQueryGeneration();
         return result;
