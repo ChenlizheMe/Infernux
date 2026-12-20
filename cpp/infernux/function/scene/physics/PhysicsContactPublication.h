@@ -195,8 +195,7 @@ class PhysicsContactPublication final
     };
     struct Delivery
     {
-        Receiver receiver;
-        Endpoint other;
+        PhysicsTargetReference receiver, surface, other, otherBody;
         glm::vec3 position, normal, relativeVelocity;
         ContactEventType type;
     };

@@ -45,7 +45,8 @@ def exercise(project, query, action):
     from infernux.components import InxComponent
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, Physics, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, Physics, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     if sys.platform == "win32":
         import ctypes
@@ -69,9 +70,8 @@ def exercise(project, query, action):
             return vector(record.contact_point), vector(record.contact_normal), vector(record.relative_velocity)
         return vector(record.point), vector(record.normal), record.distance, record.body_id, record.sub_shape_id
 
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    collision = query == "collision"
+    with engine_world(engine, project, play=collision, contacts=collision) as manager:
         source = manager.create_scene("RecordSource")
         destination = manager.create_scene("RecordDestination")
         owner = source.create_game_object("RecordTarget")
@@ -84,9 +84,7 @@ def exercise(project, query, action):
             body = mover.add_component("Rigidbody")
             body.use_gravity = False
             mover.add_component(RetainCollision)
-            manager.play()
-            manager.pause()
-            manager.step()
+            fixed_step(engine, manager)
             assert captured, "real Jolt collision was not delivered"
             record = captured[0]
         else:
@@ -161,8 +159,6 @@ def exercise(project, query, action):
         (project / "record-evidence.json").write_text(json.dumps(dict(
             status="passed", query=query, action=action, snapshot=before,
         ), indent=2), encoding="utf-8")
-    finally:
-        engine.exit()
 
 
 if __name__ == "__main__":

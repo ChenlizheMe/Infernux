@@ -59,7 +59,8 @@ void Receivers(State::Batch &batch, const State::Policy &policy, const State::Pa
         for (uint32_t i = 0; i < found->receiverCount; ++i) {
             const auto &receiver = policy.receiverPool[found->firstReceiver + i];
             if (receiver.mask & bit)
-                batch.deliveries.push_back({receiver, other, pair.position, (sideB ? 1.0f : -1.0f) * pair.normal,
+                batch.deliveries.push_back({receiver.target, endpoint.target, other.target, other.bodyTarget,
+                                            pair.position, (sideB ? 1.0f : -1.0f) * pair.normal,
                                             (sideB ? -1.0f : 1.0f) * pair.relativeVelocity, type});
         }
     }
@@ -589,23 +590,34 @@ size_t State::Dispatch(RuntimeWorld &world)
             v = false;
         }
     } guard(dispatching);
+    const auto live = [&world](const Component *component) {
+        const auto *object = component ? component->GetGameObject() : nullptr;
+        return object && !component->IsDestroyed() && !component->IsBeingDestroyed() && object->IsActiveInHierarchy() &&
+               object->GetScene() && object->GetScene()->GetRuntimeWorld() == &world &&
+               !object->GetScene()->IsPendingDestroy(object);
+    };
     size_t delivered = 0;
     while (batch == retained && receiverCursor < retained->deliveries.size() &&
            world.simulation.simulationEpoch == epoch && world.simulation.isPlaying &&
            SceneManager::Instance().GetSimulationState() == admittedState) {
         const auto &d =
             retained->deliveries[receiverCursor++]; // Consume before user code, including throwing callbacks.
-        auto *component = d.receiver.target.GetComponent();
-        auto *object = component ? component->GetGameObject() : nullptr;
-        if (!object || component->IsDestroyed() || component->IsBeingDestroyed() || !object->IsActiveInHierarchy() ||
-            !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
-            object->GetScene()->IsPendingDestroy(object))
+        auto *component = d.receiver.GetComponent();
+        if (!live(component))
+            continue;
+        // A preceding callback may retire either member of a compound pair.
+        // An inactive collider can still report Exit, but never pass a dead
+        // handle (or its replacement) to a script expecting a live collider.
+        auto *other = d.other.GetCollider();
+        auto *surface = d.surface.GetComponent();
+        const bool exiting = d.type == ContactEventType::CollisionExit || d.type == ContactEventType::TriggerExit;
+        if (!surface || !other || (!exiting && (!live(other) || !live(surface))))
             continue;
         CollisionInfo info;
-        info.target = d.other.target;
-        info.bodyTarget = d.other.bodyTarget;
-        info.collider = d.other.target.GetCollider();
-        info.gameObject = d.other.target.GetGameObject();
+        info.target = d.other;
+        info.bodyTarget = d.otherBody;
+        info.collider = other;
+        info.gameObject = d.other.GetGameObject();
         info.contactPoint = d.position;
         info.contactNormal = d.normal;
         info.relativeVelocity = d.relativeVelocity;

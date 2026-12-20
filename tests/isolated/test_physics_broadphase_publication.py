@@ -38,17 +38,19 @@ def test_reenabled_collider_publishes_disabled_authored_configuration(tmp_path):
 
 @pytest.mark.parametrize("force,cancel", [(force, 0) for force in ("linear", "angular", "position")]
     + [("linear", 1), ("linear", 2)])
-def test_force_after_enable_waits_for_actual_residency(tmp_path, force, cancel):
-    run_case(tmp_path, "pending_force_" + force, cancel, "dynamic")
+@pytest.mark.parametrize("timing", ["before_enable", "after_enable"])
+def test_force_applies_once_across_enable(tmp_path, force, cancel, timing):
+    run_case(tmp_path, "pending_force_" + force, cancel, timing)
 
 
 def test_destroy_before_force_publication_does_not_leave_active_bodies(tmp_path):
     run_case(tmp_path, "destroy_pending_force", 32, "dynamic")
 
 
-def exercise_disabled_configuration(owner, collider, body):
+def exercise_disabled_configuration(engine, manager, owner, collider, body):
     import numpy as np
-    from infernux.lib import ForceMode, Physics, SceneManager, Vector3
+    from infernux.lib import ForceMode, Physics, Vector3
+    from runtime_play import fixed_step
     from infernux.physics import Physics as PublicPhysics
 
     collider.enabled = False
@@ -67,19 +69,17 @@ def exercise_disabled_configuration(owner, collider, body):
     np.testing.assert_allclose(state["linear_velocity"][0], [0, 3, 3], atol=1e-6)
     Physics.sync_transforms()
     np.testing.assert_allclose(PublicPhysics.get_rigidbody_states([body])["linear_velocity"], state["linear_velocity"])
-    manager = SceneManager.instance()
-    manager.play()
-    manager.pause()
     dt = manager.get_fixed_time_step()
     for _ in range(30):
-        manager.step(dt)
+        fixed_step(engine, manager)
     assert body.velocity.y == pytest.approx(3 * (1 - .25*dt)**30, abs=.001)
 
 
 def exercise(project, mode, repeats, motion):
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, Physics, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, Physics, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     if sys.platform == "win32":
         import ctypes
@@ -89,9 +89,7 @@ def exercise(project, mode, repeats, motion):
     PreferencesStore()._path = str(project / "preferences.json")
     engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
     observations = {}
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    with engine_world(engine, project, play=not mode.startswith("pending_force_")) as manager:
         scene = manager.get_active_scene()
         owner = scene.create_game_object("Deferred body")
         collider = owner.add_component("BoxCollider")
@@ -107,34 +105,34 @@ def exercise(project, mode, repeats, motion):
         assert len(hits()) == 1
         if mode == "destroy_pending_force":
             from infernux.lib import ForceMode
-            manager.play()
-            manager.pause()
             for _ in range(repeats):
                 collider.enabled = False
                 body.enabled = False
                 Physics.sync_transforms()
                 assert len(hits()) == 0
-                collider.enabled = True
-                body.enabled = True
                 body.add_force(Vector3(0, 4, 0), ForceMode.Impulse)
                 assert body.velocity.y == 0
                 scene.destroy_game_object(owner)
-                manager.step(manager.get_fixed_time_step())
+                fixed_step(engine, manager)
                 owner = scene.create_game_object("Replacement")
                 collider = owner.add_component("BoxCollider")
                 body = owner.add_component("Rigidbody")
                 Physics.sync_transforms()
                 assert len(hits()) == 1
+                assert body.velocity.y == 0
             observations["passed"] = True
-            return
+            return observations
         if mode.startswith("pending_force_"):
             from infernux.lib import ForceMode
             collider.enabled = False
             body.enabled = False
             Physics.sync_transforms()
             assert len(hits()) == 0
-            collider.enabled = True
-            body.enabled = True
+            # Enabling the last missing component can publish the actor
+            # immediately. Submit before that boundary to test pending forces.
+            if motion == "after_enable":
+                collider.enabled = True
+                body.enabled = True
             angular = mode.endswith("angular")
             if angular:
                 body.add_torque(Vector3(0, 0, 2 / 3), ForceMode.Impulse)
@@ -142,26 +140,31 @@ def exercise(project, mode, repeats, motion):
                 body.add_force_at_position(Vector3(0, 4, 0), Vector3(0, 0, 0), ForceMode.Impulse)
             else:
                 body.add_force(Vector3(0, 4, 0), ForceMode.Impulse)
+
+            def velocity():
+                return body.angular_velocity.z if angular else body.velocity.y
+
+            if motion == "before_enable":
+                assert velocity() == 0, "nonresident body cannot consume force before publication"
+                assert body.is_sleeping()
+                collider.enabled = True
+                body.enabled = True
             if repeats == 1:
                 collider.enabled = False
                 collider.enabled = True
             elif repeats == 2:
                 body.enabled = False
                 body.enabled = True
-            def velocity():
-                return body.angular_velocity.z if angular else body.velocity.y
-            assert velocity() == 0, "nonresident body cannot consume force before publication"
-            assert body.is_sleeping()
             Physics.sync_transforms()
             assert velocity() == pytest.approx(4)
             Physics.sync_transforms()
             assert velocity() == pytest.approx(4)
             observations["passed"] = True
-            return
+            return observations
         if mode == "configuration":
-            exercise_disabled_configuration(owner, collider, body)
+            exercise_disabled_configuration(engine, manager, owner, collider, body)
             observations["passed"] = True
-            return
+            return observations
         if mode in ("add", "motion"):
             collider.enabled = False
             Physics.sync_transforms()
@@ -186,11 +189,9 @@ def exercise(project, mode, repeats, motion):
         if values:
             assert values[0].collider.component_id == collider.component_id
         if mode == "motion" and motion == "dynamic":
-            assert not body.is_sleeping(), "published dynamic body must be activated before Play wakes the scene"
-        manager.play()
-        manager.pause()
+            assert not body.is_sleeping(), "published dynamic body must be activated before the first fixed step"
         for _ in range(30):
-            manager.step(manager.get_fixed_time_step())
+            fixed_step(engine, manager)
         if mode != "remove":
             y = owner.transform.position.y
             observations["y"] = y
@@ -199,10 +200,10 @@ def exercise(project, mode, repeats, motion):
             else:
                 assert y == pytest.approx(0, abs=.001), observations
         observations["passed"] = True
-    finally:
-        engine.exit()
-        (project / "broadphase-evidence.json").write_text(json.dumps(observations), encoding="utf-8")
+    return observations
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    project = Path(sys.argv[1])
+    result = exercise(project, sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    (project / "broadphase-evidence.json").write_text(json.dumps(result), encoding="utf-8")

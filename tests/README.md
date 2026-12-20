@@ -17,6 +17,14 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Isolated simulation tests use `tests/isolated/runtime_play.py` to enter Play,
+create probes inside the runtime world, and wait for each requested fixed step
+to finish and publish. Run the contact mutation and body publication cases with
+
+```sh
+python -m pytest tests/isolated/test_physics_callback_lifetime.py tests/isolated/test_physics_broadphase_publication.py tests/isolated/test_physics_record_lifetime.py tests/isolated/test_physics_hierarchy_publication.py -q
+```
+
 The dock-close regression drives native pointer input against real docked panels
 and the dirty-document modal, checking consecutive frames and file persistence
 for Save, Discard, Cancel, and a clean close:
