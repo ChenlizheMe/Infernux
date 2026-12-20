@@ -5,8 +5,6 @@
 
 #include "InxPhyGpuStepBuilder.h"
 
-#include <bit>
-
 namespace infernux::physics::inxphygpu::detail
 {
 
@@ -22,7 +20,10 @@ static uint32_t SweepEmitWorkers(uint32_t geometries, uint32_t capacity)
     if (maxPairs > UINT32_MAX) {
         // The wide prefix kernel divides by a power of two. Stay within the
         // portable X dispatch limit of 65535 groups of 64 lanes.
-        return std::bit_ceil(static_cast<uint32_t>(std::min<uint64_t>(lanes, 1u << 21)));
+        uint32_t workers = InxPhyGpuSweepTileWidth;
+        while (workers < lanes && workers < (1u << 21))
+            workers *= 2;
+        return workers;
     }
     return static_cast<uint32_t>(std::max(lanes, std::min<uint64_t>({capacity, uint64_t{geometries} * 8, 65536})));
 }
