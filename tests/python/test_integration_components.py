@@ -305,14 +305,17 @@ def test_texture_cpu_artifact_prepares_on_worker_and_validates_cache(engine):
         assert texture.pixel_format == "bc1_rgba_srgb"
 
         registry.invalidate_asset(guid)
-        source.write_bytes(source_bytes)
+        # A valid source repairs a damaged Library product automatically.
+        # Leave the source invalid so the repair must reject this ticket.
         artifact.write_bytes(b"corrupt texture artifact")
         rejected = registry.begin_load_texture_by_guid(guid)
         deadline = time.monotonic() + 10.0
-        with pytest.raises((RuntimeError, ValueError), match="texture artifact"):
+        with pytest.raises((RuntimeError, ValueError), match="raster texture dimensions"):
             while time.monotonic() < deadline and not registry.try_commit_asset_load(rejected):
                 engine.tick(.016)
                 time.sleep(0.001)
+        assert not rejected.committed and not registry.is_loaded(guid)
+        assert asset_database.get_import_error(guid)
     finally:
         registry.invalidate_asset(guid)
         if asset_database.contains_path(str(source)):
