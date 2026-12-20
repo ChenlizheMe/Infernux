@@ -1171,6 +1171,9 @@ void advanceCcd<let Reduced : bool>(uint lane, uint world)
             advanceCcdBody(base + row, layout, duration);
     }
 
+    // All lanes read the remaining interval. Lane zero must not consume it
+    // before the other subgroups have advanced their bodies.
+    syncSweepMotion();
     if (lane == 0u)
     {
         if (Reduced)

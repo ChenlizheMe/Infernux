@@ -1448,7 +1448,8 @@ def _physics_play(_collider_authoring_project):
         # can publish different work, including a final presentation-only tick.
         for _ in range(count):
             state.native.step(delta)
-            deadline = time.monotonic() + 60
+            # Software Vulkan may JIT the CCD pipeline on its first dispatch.
+            deadline = time.monotonic() + (360 if state.scene.physics_backend == PhysicsBackend.GPU else 60)
             while state.native.is_stepping():
                 assert time.monotonic() < deadline, "Paused simulation frame did not complete"
                 tick_host()
