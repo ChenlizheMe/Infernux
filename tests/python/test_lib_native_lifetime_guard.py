@@ -190,9 +190,10 @@ class TestInstantiateOverloads:
         monkeypatch.setattr(lib_module, "_coerce_parent_game_object", lambda original: original)
         calls = []
 
-        def instantiate_native(original, target_parent, world_space, configure_created):
+        def instantiate_native(original, target_parent, world_space, pos, rot):
             calls.append((original, target_parent, world_space))
-            configure_created(clone)
+            clone.transform.position = pos
+            clone.transform.rotation = rot
             return clone
 
         monkeypatch.setattr(lib_module, "_native_game_object_instantiate", instantiate_native)

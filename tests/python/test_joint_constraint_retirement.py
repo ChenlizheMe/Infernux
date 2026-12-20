@@ -66,7 +66,11 @@ def test_gpu_inspector_reads_only_accepted_joint_motion(scene, kind, _physics_pl
         joint = owner.get_component(kind)
         native_joint = joint._require_cpp_component()
         assert native_joint._read_inspector_motion() is None
-        _physics_play.frames(2)
+        # The first completed step accepts the joint. The Inspector enrolls
+        # that live identity for observation in the following publication.
+        _physics_play.frames(1, SceneManager.instance().get_fixed_time_step())
+        native_joint._read_inspector_motion()
+        _physics_play.frames(1, SceneManager.instance().get_fixed_time_step())
 
         motion = native_joint._read_inspector_motion()
         assert motion is not None

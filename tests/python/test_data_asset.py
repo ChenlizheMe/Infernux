@@ -120,7 +120,8 @@ def _activate_data_asset_player(player, scene, database, source):
     )
     scene.create_game_object("DataAssetIsolationWitness")
     _configure_player_contract(player.session, catalog)
-    assert player.session.activate()
+    from tests.python.test_player_resident_scene_api import _activate_player
+    _activate_player(player)
     identity = player.session._runtime_world_id
     return identity, player.host._world_runtimes[identity]
 

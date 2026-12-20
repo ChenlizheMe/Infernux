@@ -66,7 +66,9 @@ def test_asset_creation_writes_current_documents_and_imports_guids(engine, tmp_p
     effect_path = directory / "Pixels.effect"
     effect = parse_render_effect_document(effect_path.read_text(encoding="utf-8"))
     assert isinstance(effect, RenderEffectAsset)
-    assert effect.feature_type == "infernux.route.pixelation" and effect.parameters == {}
+    assert effect.feature_type == "infernux.route.pixelation"
+    assert effect.parameters["pixel_size"] == 8
+    assert effect.parameters["intensity"] == 1.0
     assert database.get_guid_from_path(str(effect_path))
     ok, error = create_render_effect_group(str(directory), "Post", database)
     assert ok, error

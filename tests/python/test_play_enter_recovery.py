@@ -39,7 +39,7 @@ def authoring_project(engine, scene, tmp_path, monkeypatch, play_host):
     core.project_assets.configure(database.project_root, database)
     obj = scene.create_game_object("AuthorEnterWitness")
     object_id = obj.id
-    folder = Path(database.assets_root) / tmp_path.name
+    folder = Path(database.assets_root) / (tmp_path.name + "_authoring")
     folder.mkdir()
     path = folder / "Enter.scene"
     path.write_text(scene.serialize_asset(), encoding="utf-8")

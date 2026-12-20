@@ -8,7 +8,7 @@ import pytest
 from infernux.components.ref_wrappers import GameObjectRef, PrefabRef, ComponentRef
 from infernux.components import ref_wrappers
 from tests.python.test_player_resident_scene_api import (
-    _configure_player_contract,
+    _configure_player_contract, _activate_player,
     player_runtime,
 )
 
@@ -145,7 +145,7 @@ def test_reference_resolution_tracks_live_persistent_scene_lifetime(scene, playe
         str(tmp_path), {"artifacts": []}, {"entries": []})
     _configure_player_contract(session, catalog)
     try:
-        assert session.activate()
+        _activate_player(player_runtime)
         with _Infernux._RuntimeWorldScope(session._runtime_world_id):
             source = manager.get_active_scene()
             target = source.find("PersistentReferenceTarget")

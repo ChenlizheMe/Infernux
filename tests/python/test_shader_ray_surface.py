@@ -57,7 +57,7 @@ def test_surface_replay_and_history_readers_track_the_same_depth_layout(tmp_path
         assert depth_layout in {Path(source) for _, source, _ in definition.libraries}, path.name
 
 
-def test_diffuse_depth_gather_reflects_integer_texture_and_point_sampler():
+def test_diffuse_depth_load_reflects_only_the_integer_texture():
     from infernux._compiler.shader import parse_shader
     from infernux._compiler.shader_library import builtin_shader_root
 
@@ -65,10 +65,10 @@ def test_diffuse_depth_gather_reflects_integer_texture_and_point_sampler():
     definition = parse_shader(path.read_text(encoding="utf-8"), str(path), "diffuse_depth_gather_test")
     for target in definition.compile()["targets"]:
         active = [resource for resource in target["resources"] if resource["visibility"]]
-        # TextureSampleType::Uint and SamplerBindingType::NonFiltering.
+        # Integer depth loads require no separate sampler.
         screen_depth = {(resource["sample_type"], resource["sampler_type"])
                         for resource in active if resource["name"] == "screen_depth"}
-        assert screen_depth == {(0, 1), (3, 0)}
+        assert screen_depth == {(3, 0)}
         assert sum(resource["name"] == "primary" for resource in active) == 1
 
 

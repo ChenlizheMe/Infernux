@@ -1,4 +1,7 @@
 """A failed particle surface source recovers through GUID-stable asset editing."""
+
+from contextlib import ExitStack
+
 import json
 from pathlib import Path
 import time
@@ -13,6 +16,8 @@ from infernux.lib import ConsolePanel, SceneManager, Vector3
 from infernux.particle import ParticleScriptCompiler
 from infernux.renderstack import RenderStackPipeline
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
+from tests.python.test_play_enter_recovery import authoring_project
+from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
 
 
 def source(guid):
@@ -57,7 +62,7 @@ def replace_with_image(volume, image, database):
     return result.guid
 
 
-def test_failed_particle_texture_recovers_without_recreating_emitter(engine, scene, tmp_path):
+def test_failed_particle_texture_recovers_without_recreating_emitter(engine, scene, tmp_path, authoring_project):
     database = engine.get_asset_database()
     volume, image = tmp_path / "Surface.inxvfield", tmp_path / "Surface.png"
     guid = create_volume(volume, database)
@@ -73,24 +78,22 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
     pipeline = RenderStackPipeline()
     previous_engine = AssetManager._engine
     AssetManager._engine = engine
+    component.play_on_awake = False
+    component.graph = ParticleGraphRef(guid=imported.guid)
+    playback = ExitStack()
     install_runtime_service("gpu-particles", engine)
     failures, colors, initial_errors = [], [], []
     resident_id = None
     ticket, upload_baseline, publication_execution = None, None, None
     deadline = time.monotonic() + 20.0
     try:
-        engine.set_render_pipeline(pipeline)
         engine.resize_game_render_target(64, 64)
         engine.set_game_camera_enabled(True)
-        manager.play()
-        manager.pause()
-        component.graph = ParticleGraphRef(guid=imported.guid)
-        component.awake()
+        scene = playback.enter_context(playing_particle_world(authoring_project, 64, 64, pipeline))
+        component = scene.find("Particle").get_component(ParticleSystem)
         assert component.play()
 
-        def update(_delta):
-            component.update(1. / 120.)
-
+        @particle_callback(authoring_project)
         def after_draw():
             nonlocal ticket, resident_id, upload_baseline, publication_execution
             try:
@@ -126,23 +129,18 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
                         errors = [item for item in console._get_visible_log_snapshot(1000)
                                   if item['level'] in ('ERROR', 'FATAL')]
                         assert errors == initial_errors, errors
-                        engine.exit()
             except BaseException as error:
                 failures.append(error)
-                engine.exit()
 
-        engine.set_pre_scene_update_callback(update)
         engine.set_post_draw_callback(after_draw)
-        engine.run()
+        run_particle_frames(authoring_project, lambda: failures or len(colors) == 2)
         if failures:
             raise failures[0]
         assert len(colors) == 2
     finally:
-        engine.set_pre_scene_update_callback(None)
         engine.set_post_draw_callback(None)
         component._remove_native_batch()
-        engine.set_render_pipeline(None)
-        manager.stop()
+        playback.close()
         assert remove_runtime_service("gpu-particles", engine)
         AssetManager._engine = previous_engine
         for path in (graph, volume, image):
