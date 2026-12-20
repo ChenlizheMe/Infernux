@@ -1,8 +1,26 @@
 import json
-from types import SimpleNamespace
+import runpy
+import sys
+from types import ModuleType, SimpleNamespace
 
+from infernux.engine import player_compilation
 from infernux.engine.player_compilation import PlayerCompilation
 from infernux.engine.path_utils import resolved_path
+
+
+def test_web_scene_warmup_without_desktop_worker_modules(monkeypatch, tmp_path):
+    # The Web archive includes Future but omits the thread pool and subprocess.
+    monkeypatch.setitem(sys.modules, "concurrent.futures", ModuleType("concurrent.futures"))
+    monkeypatch.setitem(sys.modules, "subprocess", None)
+    schedule = runpy.run_path(player_compilation.__file__)["PlayerCompilation"]
+    path = resolved_path(tmp_path / "web")
+    catalog = SimpleNamespace(resolve_scene=lambda guid: path)
+    plans = [{"scene": "web", "graphics": [], "physics_gpu": False, "component_types": ["a"]}]
+    compilation = schedule(None, catalog, plans, [{"type_guid": "a"}, {"type_guid": "b"}])
+    compilation.pump()
+    assert compilation.ready(path)
+    assert compilation.warmup_records(path) == ({"type_guid": "a"},)
+    compilation.close()
 
 
 def test_player_compilation_prioritizes_requested_scene_and_shares_pipelines(monkeypatch, tmp_path):

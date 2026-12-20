@@ -223,6 +223,8 @@ void RegisterAssetRegistryBindings(py::module_ &m)
             py::arg("guid"), py::call_guard<py::gil_scoped_release>(), "Get immutable meta by GUID")
         .def("get_all_guids", &AssetDatabase::GetAllGuids, py::call_guard<py::gil_scoped_release>(),
              "Get all cooked Player GUIDs in one published generation")
+        .def("get_script_guid_paths", &AssetDatabase::GetScriptGuidPaths, py::call_guard<py::gil_scoped_release>(),
+             "Get source and compiled script identities from one published generation, without file IO")
         .def("get_resource_type", &AssetDatabase::GetResourceTypeForPath, py::arg("file_path"))
         .def("get_runtime_artifact_path", &AssetDatabase::GetRuntimeArtifactPath, py::arg("guid"), py::arg("type"))
         .def_property_readonly("asset_count", &AssetDatabase::GetAssetCount)

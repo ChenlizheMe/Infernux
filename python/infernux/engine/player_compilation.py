@@ -1,12 +1,9 @@
-"""Schedule the cooked dependencies of desktop Player scenes."""
+"""Schedule cooked scene dependencies and optional desktop Vulkan workers."""
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from weakref import WeakKeyDictionary
 
 from infernux.engine.path_utils import resolved_path
@@ -82,6 +79,10 @@ class PlayerCompilation:
         if len(self._cached) == len(self._pipelines):
             write_player_log(f"[Compilation] Vulkan cache covers {len(self._cached)} cooked pipelines")
             return
+        # Web uses the same scene plans without the desktop Python worker modules.
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+
         self._session = TemporaryDirectory(prefix="pipeline-compile-", dir=self._pipeline_cache.parent)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Vulkan cache merge")
         self._use_processes = True
@@ -106,6 +107,8 @@ class PlayerCompilation:
                    for path, urgent in self._requests.values() if urgent)
 
     def _launch(self, indices):
+        import subprocess
+
         job = Path(self._session.name, str(indices[0]))
         job.mkdir()
         request = job / "request.json"
