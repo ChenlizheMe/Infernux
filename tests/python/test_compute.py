@@ -85,6 +85,14 @@ class _ComputeCompletion:
         self.done = True
 
 
+class _ImmediateHost:
+    """Test hosts apply each accepted batch synchronously and return serial 1."""
+
+    @staticmethod
+    def is_serial_complete(serial):
+        return serial == 1
+
+
 class _PreparedComputeBatch:
     """Native admission stand-in; only accepted uploads publish their serial."""
 
@@ -655,6 +663,13 @@ def test_buffer_gpu_uses_engine_owned_storage_and_never_indexes(monkeypatch):
 
     class NativeBuffer:
         last_write_serial = 0
+        python_views = 0
+
+        def acquire_python_view(self):
+            self.python_views += 1
+
+        def release_python_view(self):
+            self.python_views -= 1
 
         @property
         def last_write_submission(self):
@@ -677,7 +692,7 @@ def test_buffer_gpu_uses_engine_owned_storage_and_never_indexes(monkeypatch):
         def storage_blocks(self):
             return ((self.resource_index, self.resource_generation, len(self.payload)),)
 
-    class Host:
+    class Host(_ImmediateHost):
         def __init__(self):
             self.created = []
             self.identity = 11
@@ -742,12 +757,20 @@ def test_engine_resource_release_closes_module_level_gpu_objects(monkeypatch):
     class NativeBuffer:
         resource_index = 17
         resource_generation = 1
+        python_views = 0
+
+        def acquire_python_view(self):
+            self.python_views += 1
+
+        def release_python_view(self):
+            self.python_views -= 1
 
         def set_bytes(self, value, offset=0):
             pass
 
     host = SimpleNamespace(
         identity=12, create_buffer=lambda *args: NativeBuffer(),
+        is_serial_complete=_ImmediateHost.is_serial_complete,
         prepare_batch=lambda dispatches, updates, reads=(), copies=(): _PreparedComputeBatch(host, dispatches, updates, reads, copies),
         accept_batch=lambda batch: 1,
         _release_lease=lambda: None,
@@ -792,6 +815,9 @@ def test_gpu_kernel_specializations_are_bounded_and_retire_lru(monkeypatch):
         device = "gpu"
         _host = Host()
 
+        def _require_open(self):
+            pass
+
     class Executable:
         def __init__(self, artifact, host, _params):
             self.artifact = artifact
@@ -804,7 +830,10 @@ def test_gpu_kernel_specializations_are_bounded_and_retire_lru(monkeypatch):
     monkeypatch.setattr(inx.compute, "Buffer", CompilerBuffer)
     monkeypatch.setattr(inx.compute, "_KernelExecutable", Executable)
     monkeypatch.setattr(gpu_artifact, "parameter_key", lambda params: params[1])
-    monkeypatch.setattr(frontend, "compile_kernel", lambda _fn, _params, **_request: object())
+    monkeypatch.setattr(frontend, "compile_kernel", lambda _fn, _params, **_request: SimpleNamespace(
+        autodiff_mode="none", domain_parameter=0,
+        continuation=SimpleNamespace(inner_range=None, input_parameters=(0,), output_parameters=()),
+    ))
 
     declaration = inx.compute.Kernel(lambda *_params: None)
     first = declaration._executable((CompilerBuffer(), (0,)))
@@ -819,7 +848,7 @@ def test_gpu_kernel_specializations_are_bounded_and_retire_lru(monkeypatch):
 def test_engine_phase_records_launches_into_one_host_submission():
     submissions = []
 
-    class Host:
+    class Host(_ImmediateHost):
         identity = 17
 
         def prepare_batch(self, dispatches, updates, reads=(), copies=()):
@@ -838,7 +867,7 @@ def test_engine_phase_records_launches_into_one_host_submission():
             self.host = host
             self.sequence = 0
 
-        def prepare(self, params, *, gradients=None):
+        def prepare(self, params, *, gradients=None, push_constants=b"", grid_override=None):
             self.sequence += 1
             native = object()
             return [(native, bytes([self.sequence]), 0)], [(f"dispatch-{self.sequence}", params)]
@@ -861,7 +890,7 @@ def test_engine_phase_records_launches_into_one_host_submission():
 def test_public_recording_scope_batches_ordered_launches():
     submissions = []
 
-    class Host:
+    class Host(_ImmediateHost):
         identity = 18
 
         def prepare_batch(self, dispatches, updates, reads=(), copies=()):
@@ -880,7 +909,7 @@ def test_public_recording_scope_batches_ordered_launches():
             self.host = host
             self.sequence = 0
 
-        def prepare(self, params, *, gradients=None):
+        def prepare(self, params, *, gradients=None, push_constants=b"", grid_override=None):
             self.sequence += 1
             native = object()
             return [(native, bytes([self.sequence]), 0)], [(f"dispatch-{self.sequence}", params)]
@@ -908,7 +937,7 @@ def test_explicit_readback_joins_pending_compute_submission():
         payload = np.array([7.0, 8.0], np.float32).tobytes()
         last_write_submission = (0, 0, 0)
 
-    class Host:
+    class Host(_ImmediateHost):
         identity = 19
 
         def prepare_batch(self, dispatches, updates, reads=(), copies=()):
@@ -926,7 +955,7 @@ def test_explicit_readback_joins_pending_compute_submission():
         def __init__(self):
             self.host = host
 
-        def prepare(self, params, *, gradients=None):
+        def prepare(self, params, *, gradients=None, push_constants=b"", grid_override=None):
             return [(NativeBuffer(), b"input", 0)], [("kernel", params)]
 
     declaration = inx.compute.Kernel(lambda value: None)
