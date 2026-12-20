@@ -37,7 +37,10 @@ ShaderProgramArtifact CreateShaderAuthorMaterial(std::string guid,
                     : particle ? ShaderProgramDomain::ParticleSprite
                                : ShaderProgramDomain::Mesh;
     const bool surface = source.value("surface", false);
-    result.key.authoredClip = source.at("info").value("authored_clip", false);
+    if (result.domain == ShaderProgramDomain::Mesh) {
+        if (const auto info = source.find("info"); info != source.end())
+            result.key.authoredClip = info->value("authored_clip", false);
+    }
     if (const auto ray = source.find("ray_surface"); ray != source.end() && ray->is_object()) {
         result.hasRaySurface = true;
         result.raySurfaceMayEmit = ray->at("may_emit").get<bool>();

@@ -307,6 +307,9 @@ except (ModuleNotFoundError, ImportError, OSError) as _initial_native_error:
         _raise_native_import_error(_last_native_error)
 
 _export_native_module(_native_module)
+# Cooked programs and runtime libraries belong to the selected binary build,
+# including preset builds loaded from a source checkout.
+lib_dir = native_dir
 
 from ._Infernux import (
     AssetRegistry, CollisionInfo, GameObject, InvalidNativeObjectError,
