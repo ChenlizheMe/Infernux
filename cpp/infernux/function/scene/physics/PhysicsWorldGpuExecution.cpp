@@ -349,6 +349,10 @@ void PhysicsWorld::PrepareStartupGpuPrograms()
     if (!m_initialized || !m_gpuHost)
         return;
     auto &host = *m_gpuHost;
+    // Software adapters JIT each pipeline on the CPU. Keep the archive resident
+    // and let scene preparation request just the kernels its topology needs.
+    if (host.device.GetCapabilities().adapterType == rhi::AdapterType::Cpu)
+        return;
     m_startupGpuPrograms = physics::inxphygpu::InxPhyGpuStep::PrepareStartupPrograms(host, PhysicsShaderTarget(host));
     PollStartupGpuPrograms();
 }
