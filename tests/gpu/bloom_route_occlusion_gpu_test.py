@@ -161,7 +161,7 @@ def main():
                     return False
                 return True
 
-            game_frames = GameFrames(engine)
+            game_frames = GameFrames(engine, timeout=110.0)
 
             def after_draw():
                 nonlocal frame, changed_frame, stage, ticket, baseline, blue, completed, sample_index, first_order

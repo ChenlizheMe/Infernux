@@ -4,6 +4,8 @@ import argparse
 import tempfile
 import time
 
+from renderer_fixture import SceneFrames
+
 from infernux import Engine
 from infernux.core.asset_types import read_mesh_import_settings
 from infernux.core.assets import AssetManager
@@ -54,10 +56,12 @@ def main(continuous=False):
                 go = scene.create_primitive(PrimitiveType.Cube, name)
                 go.get_component("MeshRenderer").set_mesh_asset_guid(mesh.guid)
 
+            scene_frames = SceneFrames(engine)
+
             def after_draw():
                 nonlocal frames, published, settled, peak_pending
                 try:
-                    if not engine.renderer_frame_snapshot["scene_render_graph_execution_count"]:
+                    if not scene_frames.advance():
                         return
                     frames += 1
                     if frames == 32:

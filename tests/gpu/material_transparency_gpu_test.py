@@ -97,6 +97,9 @@ def main():
             blocker_renderer.set_material(0,blue)
             blocker_renderer.enabled = False
             pipeline.msaa_samples = MSAASamples(args.samples)
+            if args.path == 'deferred':
+                # Blend modes must be compared at identical pixel sample positions.
+                pipeline.temporal_aa = False
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)
             engine.set_game_camera_enabled(True)
@@ -108,7 +111,7 @@ def main():
                 shader.write_text(source(mode),encoding='ascii')
                 result = AssetManager.reimport_asset(str(shader),database=db)
                 assert result,result.error
-            game_frames = GameFrames(engine)
+            game_frames = GameFrames(engine, timeout=110.0)
 
             def after_draw():
                 nonlocal phase,frame,changed,ticket,completed

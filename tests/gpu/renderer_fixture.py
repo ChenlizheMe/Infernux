@@ -1,5 +1,22 @@
-"""Count completed Game graph executions in standalone renderer fixtures."""
+"""Count rendered frames in standalone renderer fixtures."""
 from time import monotonic
+
+from infernux.lib import SceneManager
+
+
+class SceneFrames:
+    """Scene publication and retirement advance on graph execution, not UI callbacks."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.previous = 0
+
+    def advance(self):
+        execution = self.engine.renderer_frame_snapshot["scene_render_graph_execution_count"]
+        if not execution or execution == self.previous:
+            return False
+        self.previous = execution
+        return True
 
 
 class GameFrames:
@@ -7,15 +24,17 @@ class GameFrames:
 
     def __init__(self, engine, *, timeout=60.0):
         self.engine = engine
+        self.world = SceneManager.instance()._authoring_runtime_world_id
         self.deadline = monotonic() + timeout
         self.previous = None
 
     def advance(self):
-        snapshot = self.engine.renderer_frame_snapshot
+        snapshot = self.engine._game_screen_status(self.world)
         if monotonic() > self.deadline:
             raise AssertionError(f"Game GPU fixture timed out: {snapshot}")
-        execution = snapshot["game_render_graph_execution_count"]
-        if not self.engine.game_presentation_ready or execution == self.previous:
+        # Presentation can use an in-flight sample. Pixel readback needs a completed one.
+        sequence = snapshot["completed_sequence"]
+        if not sequence or sequence == self.previous or not self.engine.game_presentation_ready:
             return False
-        self.previous = execution
+        self.previous = sequence
         return True

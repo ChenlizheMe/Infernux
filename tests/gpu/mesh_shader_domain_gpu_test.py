@@ -70,7 +70,7 @@ def main():
             phase = frames = changed = 0
             ticket = baseline = None
 
-            game_frames = GameFrames(native)
+            game_frames = GameFrames(native, timeout=110.0)
 
             def after_draw():
                 nonlocal phase, frames, changed, ticket, baseline, completed

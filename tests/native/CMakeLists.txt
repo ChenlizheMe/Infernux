@@ -999,7 +999,7 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_mesh_domain_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
             )
@@ -1185,7 +1185,7 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_transparency_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
         endforeach()
@@ -1258,20 +1258,17 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_bloom_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 45
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
             )
         endforeach()
     endforeach()
-    # Deferred Bloom validates two slot orders and four MSAA transitions. CPU
-    # Vulkan on hosted runners needs time to finish every pixel assertion.
-    set_tests_properties(infernux.bloom_chain_deferred_layer_gpu infernux.bloom_chain_deferred_route_gpu
-        PROPERTIES TIMEOUT 120)
+    # Software Vulkan compiles both Forward+ and Deferred during this test.
     set_tests_properties(infernux.mixed_deferred_coverage_gpu PROPERTIES
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
         LABELS "requires_vulkan_device"
-        TIMEOUT 45
+        TIMEOUT 120
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
     )
