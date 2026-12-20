@@ -131,7 +131,7 @@ jobs:
       contents: read
       actions: read
     env:
-      VULKAN_SDK_VERSION: "1.3.296.0"
+      VULKAN_SDK_VERSION: "1.4.328.1"
       SDL_AUDIODRIVER: dummy
     steps:
       - uses: actions/checkout@v4
@@ -163,11 +163,7 @@ jobs:
         shell: pwsh
         run: |
           conda activate infernux
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
-          $installer = Join-Path $env:RUNNER_TEMP 'vulkan_sdk.exe'
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Start-Process -Wait -WindowStyle Hidden -WorkingDirectory $env:RUNNER_TEMP -FilePath $installer -ArgumentList `
-            "--accept-licenses","--default-answer","--confirm-command","install"
+          ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
       - name: Install build and test dependencies
         shell: pwsh

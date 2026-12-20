@@ -47,7 +47,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      VULKAN_SDK_VERSION: "1.3.296.0"
+      VULKAN_SDK_VERSION: "1.4.328.1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,18 +71,15 @@ jobs:
         shell: pwsh
         run: |
           conda activate infernux
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile vulkan_sdk.exe
-          Start-Process -Wait -FilePath .\vulkan_sdk.exe -ArgumentList `
-            "--accept-licenses","--default-answer","--confirm-command","install"
+          ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
       - name: Cache Windows native build
         uses: actions/cache@v4
         with:
           path: out\build\windows-msvc-release
-          key: windows-player-native-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
+          key: windows-player-native-${{ env.VULKAN_SDK_VERSION }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
-            windows-player-native-
+            windows-player-native-${{ env.VULKAN_SDK_VERSION }}-
 
       - name: Cache pinned Windows software Vulkan driver
         id: cache-windows-swiftshader
