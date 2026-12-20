@@ -1,0 +1,59 @@
+diff --git a/src/Vulkan/VkCommandBuffer.cpp b/src/Vulkan/VkCommandBuffer.cpp
+index cd664c6..488d902 100644
+--- a/src/Vulkan/VkCommandBuffer.cpp
++++ b/src/Vulkan/VkCommandBuffer.cpp
+@@ -227 +227,2 @@ public:
+-					imageView->resolve(resolveImageView, viewMask);
++					const auto area = executionState.dynamicRendering->getRenderArea();
++					imageView->resolve(resolveImageView, viewMask, &area);
+diff --git a/src/Vulkan/VkImageView.cpp b/src/Vulkan/VkImageView.cpp
+index 1b25544..1adf25e 100644
+--- a/src/Vulkan/VkImageView.cpp
++++ b/src/Vulkan/VkImageView.cpp
+@@ -254 +254 @@ void ImageView::clearWithLayerMask(const VkClearValue &clearValue, VkImageAspect
+-void ImageView::resolveSingleLayer(ImageView *resolveAttachment, int layer)
++void ImageView::resolveSingleLayer(ImageView *resolveAttachment, int layer, const VkRect2D *area)
+@@ -280,0 +281,5 @@ void ImageView::resolveSingleLayer(ImageView *resolveAttachment, int layer)
++	if(area)
++	{
++		region.srcOffset = region.dstOffset = { area->offset.x, area->offset.y, 0 };
++		region.extent = { area->extent.width, area->extent.height, 1 };
++	}
+@@ -284 +289 @@ void ImageView::resolveSingleLayer(ImageView *resolveAttachment, int layer)
+-void ImageView::resolve(ImageView *resolveAttachment)
++void ImageView::resolve(ImageView *resolveAttachment, const VkRect2D *area)
+@@ -310,0 +316,5 @@ void ImageView::resolve(ImageView *resolveAttachment)
++	if(area)
++	{
++		region.srcOffset = region.dstOffset = { area->offset.x, area->offset.y, 0 };
++		region.extent = { area->extent.width, area->extent.height, 1 };
++	}
+@@ -314 +324 @@ void ImageView::resolve(ImageView *resolveAttachment)
+-void ImageView::resolve(ImageView *resolveAttachment, uint32_t layerMask)
++void ImageView::resolve(ImageView *resolveAttachment, uint32_t layerMask, const VkRect2D *area)
+@@ -318 +328 @@ void ImageView::resolve(ImageView *resolveAttachment, uint32_t layerMask)
+-		resolve(resolveAttachment);
++		resolve(resolveAttachment, area);
+@@ -322 +332 @@ void ImageView::resolve(ImageView *resolveAttachment, uint32_t layerMask)
+-		resolveWithLayerMask(resolveAttachment, layerMask);
++		resolveWithLayerMask(resolveAttachment, layerMask, area);
+@@ -326 +336 @@ void ImageView::resolve(ImageView *resolveAttachment, uint32_t layerMask)
+-void ImageView::resolveWithLayerMask(ImageView *resolveAttachment, uint32_t layerMask)
++void ImageView::resolveWithLayerMask(ImageView *resolveAttachment, uint32_t layerMask, const VkRect2D *area)
+@@ -332 +342 @@ void ImageView::resolveWithLayerMask(ImageView *resolveAttachment, uint32_t laye
+-		resolveSingleLayer(resolveAttachment, layer);
++		resolveSingleLayer(resolveAttachment, layer, area);
+diff --git a/src/Vulkan/VkImageView.hpp b/src/Vulkan/VkImageView.hpp
+index 25feebc..72e6954 100644
+--- a/src/Vulkan/VkImageView.hpp
++++ b/src/Vulkan/VkImageView.hpp
+@@ -102 +102 @@ public:
+-	void resolve(ImageView *resolveAttachment, uint32_t layerMask);
++	void resolve(ImageView *resolveAttachment, uint32_t layerMask, const VkRect2D *area = nullptr);
+@@ -146,3 +146,3 @@ private:
+-	void resolve(ImageView *resolveAttachment);
+-	void resolveSingleLayer(ImageView *resolveAttachment, int layer);
+-	void resolveWithLayerMask(ImageView *resolveAttachment, uint32_t layerMask);
++	void resolve(ImageView *resolveAttachment, const VkRect2D *area);
++	void resolveSingleLayer(ImageView *resolveAttachment, int layer, const VkRect2D *area);
++	void resolveWithLayerMask(ImageView *resolveAttachment, uint32_t layerMask, const VkRect2D *area);

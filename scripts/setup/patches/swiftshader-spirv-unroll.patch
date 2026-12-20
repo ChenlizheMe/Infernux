@@ -1,0 +1,11 @@
+diff --git a/third_party/SPIRV-Tools/source/opt/optimizer.cpp b/third_party/SPIRV-Tools/source/opt/optimizer.cpp
+--- a/third_party/SPIRV-Tools/source/opt/optimizer.cpp
++++ b/third_party/SPIRV-Tools/source/opt/optimizer.cpp
+@@ -198,7 +198,6 @@ Optimizer& Optimizer::RegisterPerformancePasses(bool preserve_interface) {
+       .RegisterPass(CreateAggressiveDCEPass(preserve_interface))
+       .RegisterPass(CreateCCPPass())
+       .RegisterPass(CreateAggressiveDCEPass(preserve_interface))
+-      .RegisterPass(CreateLoopUnrollPass(true))
+       .RegisterPass(CreateDeadBranchElimPass())
+       .RegisterPass(CreateRedundancyEliminationPass())
+       .RegisterPass(CreateCombineAccessChainsPass())
