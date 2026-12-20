@@ -48,11 +48,11 @@ def test_animation_clip_source_reference_survives_sprite_frame_reorder():
 
 def test_inspector_preview_preserves_elapsed_pause_resume_and_nonloop_end(monkeypatch):
     import time
-    from infernux.engine.ui import asset_details_renderer as inspector
+    from infernux.engine.ui import asset_details_renderer, _asset_details_animation as inspector
     from infernux.engine.ui import preview_transport
 
     clip = AnimationClip(frames=_frames(0, 1, 2, 3), fps=4.0, loop=False)
-    state = inspector._State()
+    state = asset_details_renderer._State()
     state.extra["_animclip_pv"] = {
         "tex_id": 1, "tex_w": 64, "tex_h": 16,
         "frames": [SpriteFrame(stable_id=_source_id(index), x=index * 16, y=0, w=16, h=16)

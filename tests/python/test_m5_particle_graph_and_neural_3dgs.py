@@ -583,7 +583,9 @@ def test_m5_2_inspector_no_flicker_unlocked_interfaces_and_150ms_live_preview() 
     ctx = _DummyGUIContext()
     changes: list[tuple[str, str, object, object]] = []
     panel._on_node_data_changed = lambda uid, k, old, new: changes.append((uid, k, old, new))
-    ctx.checkbox_overrides["Receive Scene Lighting##particle_node_receive_scene_lighting"] = True
+    from infernux.engine.i18n import t
+    label = t("particle_graph_editor.property_receive_scene_lighting")
+    ctx.checkbox_overrides[f"{label}##particle_node_receive_scene_lighting"] = True
     panel._render_node_properties(ctx)
     assert len(changes) == 1 and changes[0][1] == "receive_scene_lighting"
     assert any("soft_distance" in lbl for lbl in ctx.drawn_labels)

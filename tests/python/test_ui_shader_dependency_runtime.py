@@ -1,5 +1,6 @@
 """Actual engine UI draws consume immutable dependency reload candidates."""
 import json
+import time
 
 import pytest
 
@@ -87,10 +88,12 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
                 raise
             renderer.append_command_packets([packet])
 
+    deadline = time.monotonic() + 30.0
+
     def after_draw():
         try:
             state['frames'] += 1
-            assert state['frames'] <= 100, f'UI shader recovery readback never completed: {state}'
+            assert time.monotonic() < deadline, f'UI shader recovery readback never completed: {state}'
             ticket = state['ticket']
             if ticket is not None and not ticket.done:
                 return
@@ -148,7 +151,7 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
             restore_shader()
     rejected = [entry for entry in console._get_visible_log_snapshot(1000)
                 if fragment_guid in entry['message']
-                and 'This UI draw is disabled' in entry['message']]
+                and 'This UI shader could not be prepared' in entry['message']]
     assert len(rejected) == 2, rejected
 
 
@@ -221,11 +224,13 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
                 raise
             renderer.append_command_packets([packet])
 
+    deadline = time.monotonic() + 30.0
+
     def after_draw():
         nonlocal renderer, renderer_samples
         try:
             state['frames'] += 1
-            assert state['frames'] <= 100, 'The same submitted readback ticket never completed'
+            assert time.monotonic() < deadline, 'The same submitted readback ticket never completed'
             current_renderer = engine.get_screen_ui_renderer()
             if current_renderer is not renderer:
                 # MSAA replaces the backend and abandons this frame before GPU

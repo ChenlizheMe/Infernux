@@ -170,9 +170,14 @@ def test_unity_frame_and_application_lifecycle_order(authoring_project) -> None:
     assert events.index("early:awake") < events.index("early:on_enable") < events.index("early:start")
     assert events.index("early:awake") < events.index("late:awake")
     assert events.index("early:fixed_update") < events.index("early:co_after_fixed")
-    assert events.index("early:fixed_update") < events.index("early:on_trigger_enter") < events.index("early:update")
-    assert events.index("early:update") < events.index("early:co_after_update") < events.index("early:late_update")
-    assert events.index("early:late_update") < events.index("early:co_end_of_frame")
+    # Play may publish an initial Update before the first fixed step is due.
+    # Check ordering inside the frame that actually simulates the trigger.
+    fixed = events.index("early:fixed_update")
+    update = events.index("early:update", fixed)
+    late = events.index("early:late_update", update)
+    assert fixed < events.index("early:on_trigger_enter") < update
+    assert update < events.index("early:co_after_update") < late
+    assert late < events.index("early:co_end_of_frame")
 
     # Focus transitions during active Play
     Input._notified_game_focus = None

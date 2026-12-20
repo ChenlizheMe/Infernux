@@ -210,9 +210,11 @@ class BrokenFullscreen(shader.fullscreen):
             engine.tick(1 / 60)
 
     try:
-        tick_until(lambda: host.accepted is not None)
+        initial_sequence = engine._game_screen_status(world)["completed_sequence"]
+        tick_until(lambda: host.accepted is False or
+                   engine._game_screen_status(world)["completed_sequence"] > initial_sequence)
         assert host.accepted is False
-        cause = database.get_import_error(imported.guid)
+        cause = database.get_import_error(imported.guid).removeprefix("Runtime load failed: ")
         assert f"{source.name}:7:" in cause and "no overload" in cause
         assert cause in host.graph_rejection
         diagnostic, = (entry["message"] for entry in panel._get_visible_log_snapshot(100)

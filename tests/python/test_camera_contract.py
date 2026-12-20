@@ -91,15 +91,34 @@ def test_removing_preferred_camera_clears_borrowed_scene_reference(engine, scene
     scene.main_camera = preferred
     remaining = scene.create_game_object("RemainingCamera").add_component("Camera")
     expected = remaining.component_id
-    assert preferred.component_id in engine.renderer_frame_snapshot["game_camera_ids"]
-    if destroy_owner:
-        scene.destroy_game_object(owner)
-        scene.process_pending_destroys()
-    else:
-        assert owner.remove_component(preferred)
-    assert scene.main_camera is None
-    assert scene.effective_game_camera.component_id == expected
-    assert expected in engine.renderer_frame_snapshot["game_camera_ids"]
+    from infernux.renderstack import RenderStackPipeline
+
+    was_enabled = engine.is_game_camera_enabled()
+    engine.set_render_pipeline(RenderStackPipeline())
+    try:
+        engine.resize_game_render_target(64, 64)
+        engine.set_game_camera_enabled(True)
+
+        def wait_for_camera(camera_id):
+            for _ in range(120):
+                engine.request_full_speed_frame()
+                engine.tick(1 / 60)
+                if camera_id in engine.renderer_frame_snapshot["game_camera_ids"]:
+                    return
+            pytest.fail(f"Camera {camera_id} did not reach the renderer")
+
+        wait_for_camera(preferred.component_id)
+        if destroy_owner:
+            scene.destroy_game_object(owner)
+            scene.process_pending_destroys()
+        else:
+            assert owner.remove_component(preferred)
+        assert scene.main_camera is None
+        assert scene.effective_game_camera.component_id == expected
+        wait_for_camera(expected)
+    finally:
+        engine.set_render_pipeline(None)
+        engine.set_game_camera_enabled(was_enabled)
 
 
 def test_multi_camera_clip_edit_clamps_each_target_before_native_publication(scene):

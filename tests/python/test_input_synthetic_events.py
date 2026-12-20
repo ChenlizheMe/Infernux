@@ -624,7 +624,7 @@ def test_combo_popup_exposes_clickable_options_and_preserves_trigger_alias(engin
 
         def on_render(self, ctx) -> None:
             ctx.set_next_window_pos(0.0, 0.0, 0, 0.0, 0.0)
-            ctx.set_next_window_size(64.0, 64.0, 0)
+            ctx.set_next_window_size(280.0, 160.0, 0)
             if ctx.begin_window("Synthetic Combo Probe###synthetic_combo_probe", True, 0):
                 self.value = ctx.combo("##mode", self.value, ["2D", "3D", "Timeline"], 3)
                 ctx.record_semantic_item("combo", "Mode", True, "test.synthetic.combo.mode")
@@ -644,6 +644,12 @@ def test_combo_popup_exposes_clickable_options_and_preserves_trigger_alias(engin
         return float(target["click_point"][0]), float(target["click_point"][1])
 
     def on_update(_delta_time: float) -> None:
+        # Deliver each input phase to a distinct GUI frame. Host updates
+        # may run many times before ImGui publishes another snapshot.
+        frame = get_gui_semantic_snapshot().get("frame")
+        if state.get("gui_frame") == frame:
+            return
+        state["gui_frame"] = frame
         state["frame"] += 1
         if state["phase"] == "find_trigger":
             trigger = _find("test.synthetic.combo.mode")
@@ -663,7 +669,11 @@ def test_combo_popup_exposes_clickable_options_and_preserves_trigger_alias(engin
             option = _find("mode:option:2")
             if alias and option and option.get("has_click_point"):
                 state["alias_preserved"] = alias.get("kind") == "combo" and alias.get("label") == "Mode"
+                # ImGui moves a popup after measuring its contents on first use.
+                previous = state["option"]
                 state["option"] = option
+                if previous is None or _point(previous) != _point(option):
+                    return
                 state["point"] = _point(option)
                 engine.queue_synthetic_mouse_motion_input(*state["point"], 0.0, 0.0)
                 state["phase"] = "option_moved"
@@ -965,7 +975,7 @@ def test_synthetic_ctrl_a_replaces_focused_imgui_text(engine):
         def on_render(self, ctx) -> None:
             self.render_count += 1
             ctx.set_next_window_pos(0.0, 0.0, 0, 0.0, 0.0)
-            ctx.set_next_window_size(64.0, 64.0, 0)
+            ctx.set_next_window_size(280.0, 160.0, 0)
             if ctx.begin_window("Synthetic Input Probe###synthetic_input_probe", True, 0):
                 self.value = ctx.text_input("Name##synthetic_input_name", self.value, 128)
                 ctx.record_semantic_item("text_input", "Name", True, "test.synthetic.ctrl_a.name")
@@ -984,23 +994,35 @@ def test_synthetic_ctrl_a_replaces_focused_imgui_text(engine):
         return None
 
     def on_update(_delta_time: float) -> None:
+        # Deliver each input phase to a distinct GUI frame. Host updates
+        # may run many times before ImGui publishes another snapshot.
+        frame = get_gui_semantic_snapshot().get("frame")
+        if state.get("gui_frame") == frame:
+            return
+        state["gui_frame"] = frame
         state["frame"] += 1
         target = _find_target()
         if (not state["clicked"] and target and target.get("visible")
                 and target.get("enabled") and target.get("has_click_point")):
             x, y = map(float, target["click_point"])
-            engine.queue_synthetic_mouse_motion_input(x, y, 0.0, 0.0)
+            if not state.get("moved"):
+                engine.queue_synthetic_mouse_motion_input(x, y, 0.0, 0.0)
+                state["moved"] = True
+                return
             engine.queue_synthetic_mouse_button_input(0, True, x, y)
-            engine.queue_synthetic_mouse_button_input(0, False, x, y)
             state["clicked"] = True
             state["target"] = target
-        elif state["clicked"] and target and target.get("active") and not state["typed"]:
+        elif state["clicked"] and not state.get("released"):
+            engine.queue_synthetic_mouse_button_input(0, False, *state["target"]["click_point"])
+            state["released"] = True
+        elif state["clicked"] and target and target.get("active") and not state["focused"]:
             engine.queue_synthetic_key_input(224, True)  # SDL_SCANCODE_LCTRL
             engine.queue_synthetic_key_input(4, True)    # SDL_SCANCODE_A
+            state["focused"] = True
+        elif state["focused"] and not state["typed"]:
             engine.queue_synthetic_key_input(4, False)
             engine.queue_synthetic_key_input(224, False)
             engine.queue_synthetic_text_input("RacingEntry")
-            state["focused"] = True
             state["typed"] = True
         elif state["typed"] and probe.value == "RacingEntry":
             engine.exit()
@@ -1036,9 +1058,7 @@ def test_synthetic_ctrl_click_edits_semantic_vector_axis(engine):
 
         def on_render(self, ctx) -> None:
             ctx.set_next_window_pos(0.0, 0.0, 0, 0.0, 0.0)
-            # A title bar consumes most of this 64x64 viewport at the normal
-            # font size. Keep the actual numeric row inside its content clip.
-            ctx.set_next_window_size(64.0, 64.0, 0)
+            ctx.set_next_window_size(280.0, 160.0, 0)
             if ctx.begin_window("Synthetic Vector Probe###synthetic_vector_probe", True, 1 << 0):
                 self.value = ctx.vector3(
                     "P",
@@ -1060,6 +1080,12 @@ def test_synthetic_ctrl_click_edits_semantic_vector_axis(engine):
         return None
 
     def on_update(_delta_time: float) -> None:
+        # Deliver each input phase to a distinct GUI frame. Host updates
+        # may run many times before ImGui publishes another snapshot.
+        frame = get_gui_semantic_snapshot().get("frame")
+        if state.get("gui_frame") == frame:
+            return
+        state["gui_frame"] = frame
         state["frame"] += 1
         axis = _find_axis()
         if not state["activated"] and axis:
@@ -1068,20 +1094,28 @@ def test_synthetic_ctrl_click_edits_semantic_vector_axis(engine):
             # The native registry supplies a point inside the visible item,
             # accounting for both window clipping and actual font geometry.
             x, y = (float(value) for value in axis["click_point"])
+            if not state.get("moved"):
+                engine.queue_synthetic_mouse_motion_input(x, y, 0.0, 0.0)
+                state["moved"] = True
+                return
             engine.queue_synthetic_key_input(224, True)  # SDL_SCANCODE_LCTRL
-            engine.queue_synthetic_mouse_motion_input(x, y, 0.0, 0.0)
             engine.queue_synthetic_mouse_button_input(0, True, x, y)
-            engine.queue_synthetic_mouse_button_input(0, False, x, y)
             state["activated"] = True
             state["axis"] = axis
-        elif state["activated"] and axis and axis.get("focused") and not state["typed"]:
+        elif state["activated"] and not state.get("released"):
+            engine.queue_synthetic_mouse_button_input(0, False, *state["axis"]["click_point"])
+            state["released"] = True
+        elif state["activated"] and axis and axis.get("focused") and not state.get("editing"):
             engine.queue_synthetic_key_input(224, False)
-            engine.queue_synthetic_key_input(224, True)  # SDL_SCANCODE_LCTRL
-            engine.queue_synthetic_key_input(4, True)    # SDL_SCANCODE_A
-            engine.queue_synthetic_key_input(4, False)
-            engine.queue_synthetic_key_input(224, False)
+            state["editing"] = True
+        elif state.get("editing") and not state["typed"]:
             engine.queue_synthetic_text_input("3.5")
             state["typed"] = True
+        elif state["typed"] and not state.get("committed"):
+            # Numeric text edits publish on confirmation so partial expressions stay private.
+            engine.queue_synthetic_key_input(40, True)  # SDL_SCANCODE_RETURN
+            engine.queue_synthetic_key_input(40, False)
+            state["committed"] = True
         elif state["typed"] and abs(probe.value[1] - 3.5) < 1e-6:
             engine.exit()
         elif state["frame"] >= 64:

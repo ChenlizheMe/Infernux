@@ -84,13 +84,12 @@ def test_document_reconciles_texture_publication(engine, imported_target, tmp_pa
             document["renderState"]["lineWidth"] = 0
         if api == "registry":
             material_path.write_text(json.dumps(document), encoding="utf-8")
+            accepted = registry.reload_asset(material_guid)
             if edit == "invalid":
-                with pytest.raises(ValueError, match="lineWidth must be positive"):
-                    registry.reload_asset(material_guid)
-                accepted = False
+                assert "lineWidth must be positive" in database.get_import_error(material_guid)
+                assert registry.load_material_by_guid(material_guid) is None
             else:
-                accepted = registry.reload_asset(material_guid)
-            assert registry.load_material_by_guid(material_guid) is material
+                assert registry.load_material_by_guid(material_guid) is material
         else:
             accepted = (
                 material.deserialize_document(document)
@@ -138,7 +137,6 @@ def test_registry_shader_resolution_precedes_publication(rename_assets, stage, e
     material = registry.load_material_by_guid(guid)
     before = material.serialize_document()
     version = material.get_version()
-    residency = registry.get_asset_residency(guid).runtime_version
     document = copy.deepcopy(before)
     document["properties"]["metallic"] = {"type": 0, "value": 0.75}
     reference = document["shaders"][stage]
@@ -149,23 +147,24 @@ def test_registry_shader_resolution_precedes_publication(rename_assets, stage, e
     elif edit == "missing_guid":
         reference["guid"] = "deadbeef" * 4
     assets["material_path"].write_text(json.dumps(document), encoding="utf-8")
+    accepted = registry.reload_asset(guid)
+    assert accepted == (edit == "stale_label")
     if edit == "wrong_stage":
-        with pytest.raises(RuntimeError, match="required fragment stage"):
-            registry.reload_asset(guid)
-        accepted = False
-    else:
-        accepted = registry.reload_asset(guid)
-    assert accepted == (edit in ("stale_label", "missing_guid"))
+        assert "required fragment stage" in assets["database"].get_import_error(guid)
+    if edit == "missing_guid":
+        assert reference["guid"] in assets["database"].get_import_error(guid)
     if not accepted:
         assert material.serialize_document() == before
         assert material.get_version() == version
-        assert registry.get_asset_residency(guid).runtime_version == residency
+        assert not registry.is_loaded(guid)
+        assert registry.load_material_by_guid(guid) is None
         assets["material_path"].write_text(json.dumps(before), encoding="utf-8")
-        assert registry.reload_asset(guid)
-    else:
-        assert material.get_float("metallic") == 0.75
-        expected = before["shaders"][stage] if edit == "stale_label" else reference
-        assert material.serialize_document()["shaders"][stage] == expected
+        assert assets["database"].reimport_asset(str(assets["material_path"]))
+        repaired = registry.load_material_by_guid(guid)
+        assert repaired is not None and repaired.serialize_document() == before
+        return
+    assert material.get_float("metallic") == 0.75
+    assert material.serialize_document()["shaders"][stage] == before["shaders"][stage]
     assert material.guid == guid
     assert registry.load_material_by_guid(guid) is material
 
@@ -188,8 +187,8 @@ def test_first_load_validates_resolved_shader_identity(rename_assets, stage, edi
         assert material is not None
         assert material.serialize_document()["shaders"][stage]["shader_id"] == assets[stage][2]
     else:
-        with pytest.raises(RuntimeError, match="required fragment stage"):
-            registry.load_material_by_guid(guid)
+        assert registry.load_material_by_guid(guid) is None
+        assert "required fragment stage" in assets["database"].get_import_error(guid)
         assets["material_path"].write_text(original, encoding="utf-8")
-        registry.invalidate_asset(guid)
+        assert assets["database"].reimport_asset(str(assets["material_path"]))
         assert registry.load_material_by_guid(guid) is not None

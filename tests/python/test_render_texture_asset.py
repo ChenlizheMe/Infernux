@@ -49,14 +49,14 @@ def test_image_target_reimport_delete_and_restore_keeps_saved_guid(imported_targ
     assert image.texture.width == 71
 
 
-def test_image_object_field_document_transaction_clear_override_and_undo(imported_target):
+def test_image_object_field_document_transaction_clear_override_and_undo(imported_target, scene, scene_locator):
     from infernux.ui import UIImage
     from infernux.engine.ui._inspector_references import _create_asset_ref_from_payload
     from infernux.engine.interaction import AssetReferenceFieldModel, make_python_component_property_transaction
     from infernux.engine.undo import UndoManager
 
     source, guid, _, _ = imported_target
-    image = UIImage()
+    image = scene.create_game_object("Monitor").add_py_component(UIImage())
     meta = get_serialized_fields(UIImage)["texture"]
     previous, manager = UndoManager._instance, UndoManager()
     try:
@@ -471,6 +471,9 @@ def test_reimport_updates_live_owner_across_fixed_and_relative_modes(imported_ta
         engine.resize_game_render_target(640, 360)
         assert (target.width, target.height) == (300, 200)
         engine._release_game_screen("test/relative-extent")
+        # No consumer means no reallocation. The next request supplies the new extent.
+        assert (target.width, target.height) == (300, 200)
+        engine._request_game_screen("test/relative-extent", world, 640, 360)
         assert (target.width, target.height) == (320, 180)
     finally:
         engine._release_game_screen("test/relative-extent")

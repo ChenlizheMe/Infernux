@@ -375,7 +375,8 @@ from infernux.lifecycle import InxPreload
 class ChildService(InxPreload):
     def preload(self, context):
         library = context.own_python_library('editor/public_service')
-        self.process = subprocess.Popen([sys.executable, str(Path(library) / 'worker.py')],
+        # The Windows venv launcher would own a different PID from the script.
+        self.process = subprocess.Popen([sys._base_executable, str(Path(library) / 'worker.py')],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         context.add_cleanup(self.stop)

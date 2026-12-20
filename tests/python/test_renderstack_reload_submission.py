@@ -261,7 +261,11 @@ class FullscreenRecovery(shader.fullscreen):
             state = stack._graph_state
             snapshot = engine.renderer_frame_snapshot
             if not repaired:
-                assert state.build_failed and state.rejected_shader_revision == builds[0], stack.effect_compile_errors
+                if not state.build_failed:
+                    # The graph is pending while its initial shaders compile.
+                    assert not snapshot["game_render_graph_current_executed"]
+                    return
+                assert state.rejected_shader_revision == builds[0], stack.effect_compile_errors
                 assert len(builds) == 1
                 assert not snapshot["game_render_graph_current_executed"]
                 wait_frames += 1
