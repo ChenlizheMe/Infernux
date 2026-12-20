@@ -62,7 +62,6 @@ class ParticleLayerRouter(Router):
 def layer_source(kind, sort):
     source = motion_source(kind).replace('ParticleScript\n', 'ParticleScript, AssetReference\n')
     source = source.replace('"f32", 0.0', '"f32", 0.25')
-    # Keep both particles inside the camera while each layer and sort mode is sampled.
     source = source.replace("particles.set_size(0.5)", "particles.set_size(0.5)\n            particles.set_velocity((0.0, 0.0, 0.0))")
     arguments = f'sort={sort!r}'
     if kind == 'mesh':
@@ -145,6 +144,8 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
     initial_batch = initial_views = None
     view_tickets = []
     simulation_tickets = []
+    # GameFrames bounds the wait by wall time. The monitor can complete many
+    # frames while a camera's first particle pipeline is still compiling.
     game_frames = GameFrames(engine)
     runtime = ExitStack()
     component.play_on_awake = False
@@ -170,17 +171,21 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         apply_phase(0)
         run_particle_frames(authoring_project, game_frames.advance)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
-        # The renderer counter spans test worlds. Measure this world's warmup
-        # from its publication rather than from process startup.
+        ticks = 0
 
         @particle_callback(authoring_project)
         def after_draw():
-            nonlocal frame, changed, ticket, initial_batch, initial_views
+            nonlocal ticks, frame, changed, ticket, initial_batch, initial_views
             try:
+                # Host ticks outnumber completed frames on a busy device.
+                # Reverse every two simulated seconds so both particles stay
+                # in view until the explicit outside_frustum phase.
+                ticks += 1
+                if ticks % 240 == 0:
+                    component.set_parameter("drift", -.25 if ticks % 480 else .25)
                 if not game_frames.advance():
                     return
                 frame += 1
-                assert frame < 250, results
                 if ticket is None and engine.game_presentation_ready and frame >= changed + 16:
                     ticket = engine.request_render_target_readback(True)
                     view_tickets[:] = [
