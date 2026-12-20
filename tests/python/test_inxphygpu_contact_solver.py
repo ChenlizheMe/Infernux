@@ -899,7 +899,7 @@ def test_avbd_coloring_keeps_sorted_rows_and_only_preceding_neighbors(tmp_path, 
 def test_sweep_emits_the_last_contact_across_uint32_pair_boundary(tmp_path, engine):
     contracts = _NativeContactContracts(tmp_path, engine)
     try:
-        for count in (92682, 92683):
+        for count in (92682, 92683, 131073):
             # Every projected window intersects. The YZ lattice has a single
             # coincident pair at the end, belonging to the final sorted tile.
             index = np.arange(count, dtype=np.uint32)
@@ -919,21 +919,27 @@ def test_sweep_emits_the_last_contact_across_uint32_pair_boundary(tmp_path, engi
             starts = np.arange(0, count, 64)
             preceding = np.r_[0, full_prefix[starts[1:] - 1]]
             local_prefix = full_prefix - np.repeat(preceding, 64)[:count]
-            tile_prefix = full_prefix[np.minimum(starts + 63, count - 1)].astype(np.uint32)
+            tile_prefix = full_prefix[np.minimum(starts + 63, count - 1)]
+            total = int(full_prefix[-1])
+            wide = total > np.iinfo(np.uint32).max
+            workers = (total + 8191) // 8192
+            if wide:
+                workers = 1 << (workers - 1).bit_length()
+                tile_prefix = np.stack((tile_prefix & 0xffffffff, tile_prefix >> 32), axis=1)
             rules = np.zeros((count + 1, 4), np.uint32)
             rules[:count, 0] = index + 1
             rules[:count, 2] = 1
             model = np.zeros(8, np.uint32)
             model[4] = count
-            settings = np.array((starts[-1], 8, 6, count), np.uint32)
+            settings = np.array(((workers - 1) // 64 * 64, 8, 6, workers), np.uint32)
             data = {slot: contracts.buffer(value) for slot, value in (
                 (0, model), (1, settings), (4, bounds), (5, keys), (7, local_prefix.astype(np.uint32)),
-                (9, rules), (10, np.zeros(1, np.uint32)), (11, np.zeros((8, 4), np.uint32)), (12, tile_prefix))}
+                (9, rules), (10, np.zeros(1, np.uint32)), (11, np.zeros((8, 4), np.uint32)),
+                (20 if wide else 12, tile_prefix.astype(np.uint32)))}
             # Advance directly to the one workgroup that owns the sole 3D
-            # intersection. A full reference traversal would visit 4.3B pairs.
-            per_geometry = int(full_prefix[-1]) > np.iinfo(np.uint32).max
-            entry = "test_geometry_sweep_tail" if per_geometry else "test_prefix_sweep_tail"
-            body = ("emitGeometryPairs<false>(id, lane);" if per_geometry else "emitSweepPairs<false>(id);")
+            # intersection. Exercise the same narrow and wide kernels as AddSweepCandidates.
+            entry = "test_wide_sweep_tail" if wide else "test_prefix_sweep_tail"
+            body = "emitSweepPairs64<false>(id);" if wide else "emitSweepPairs<false>(id);"
             source = ('#include "broadphase.slang"\n[shader("compute")] [numthreads(64, 1, 1)]\n'
                       f'void {entry}(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {{\n'
                       f'    id.x += sweepSettings[0].x; {body}\n}}\n')

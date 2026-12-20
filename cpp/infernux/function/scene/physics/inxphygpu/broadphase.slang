@@ -958,23 +958,21 @@ void emitSweepPairs64<let TrackJoints : bool>(uint3 id)
     const uint2 workCount = tilePrefix64[tileBase + tiles - 1u];
     const uint workers = max(1u, settings.w);
 
-    const uint q3 = workCount.y / workers;
-    const uint r3 = workCount.y % workers;
-    const uint c2 = (r3 << 16u) | (workCount.x >> 16u);
-    const uint q2 = c2 / workers;
-    const uint r2 = c2 % workers;
-    const uint c1 = (r2 << 16u) | (workCount.x & 0xffffu);
-    const uint q1 = c1 / workers;
-    const uint remainder = c1 % workers;
-    const uint2 quotient = uint2((q2 << 16u) | q1, q3);
-
+    // SweepEmitWorkers supplies a power of two for wide prefixes. A 16-bit
+    // division digit cannot hold the remainder when there are >65536 lanes.
+    const uint shift = countbits(workers - 1u);
+    const uint quotient = (workCount.x >> shift) | (workCount.y << (32u - shift));
+    const uint remainder = workCount.x & (workers - 1u);
     const uint worker = min(id.x, workers);
-    const uint p0 = (quotient.x & 0xffffu) * worker;
-    const uint p1 = (quotient.x >> 16u) * worker + (p0 >> 16u);
-    const uint2 prod = uint2((p1 << 16u) | (p0 & 0xffffu), quotient.y * worker + (p1 >> 16u));
+    // Exact 32x32 -> 64 product without requiring shaderInt64.
+    const uint a = quotient & 0xffffu, b = quotient >> 16u;
+    const uint c = worker & 0xffffu, d = worker >> 16u;
+    const uint bc = b * c + ((a * c) >> 16u);
+    const uint ad = a * d + (bc & 0xffffu);
+    const uint2 prod = uint2(quotient * worker, b * d + (bc >> 16u) + (ad >> 16u));
     const uint2 workBegin = sapAdd64(prod, uint2(min(worker, remainder), 0u));
-    const uint steps = worker < workers ? quotient.x + uint(worker < remainder) : 0u;
-    const uint span = quotient.x + uint(remainder != 0u);
+    const uint steps = worker < workers ? quotient + uint(worker < remainder) : 0u;
+    const uint span = quotient + uint(remainder != 0u);
     const bool noExceptions = count > 0u && pairRules[0].w == pairRules[count].w;
 
     uint cachedTile = NoIndex;

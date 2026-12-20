@@ -5,8 +5,27 @@
 
 #include "InxPhyGpuStepBuilder.h"
 
+#include <bit>
+
 namespace infernux::physics::inxphygpu::detail
 {
+
+static uint32_t SweepEmitWorkers(uint32_t geometries, uint32_t capacity)
+{
+    if (geometries <= InxPhyGpuSweepTileWidth)
+        return geometries;
+    // Even a single surviving pair can follow a dense projected window. Bound
+    // the serial scan per lane, independently of the output buffer capacity.
+    constexpr uint64_t pairsPerLane = 8192;
+    const uint64_t maxPairs = uint64_t{geometries} * (geometries - 1) / 2;
+    const auto lanes = std::max<uint64_t>(geometries, (maxPairs + pairsPerLane - 1) / pairsPerLane);
+    if (maxPairs > UINT32_MAX) {
+        // The wide prefix kernel divides by a power of two. Stay within the
+        // portable X dispatch limit of 65535 groups of 64 lanes.
+        return std::bit_ceil(static_cast<uint32_t>(std::min<uint64_t>(lanes, 1u << 21)));
+    }
+    return static_cast<uint32_t>(std::max(lanes, std::min<uint64_t>({capacity, uint64_t{geometries} * 8, 65536})));
+}
 
 GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                            bool rays)
@@ -187,10 +206,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     constexpr uint32_t boundsFilters = 15;
     constexpr uint32_t parentFilter = 16;
     const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
-    const auto emitWorkers = static_cast<uint32_t>(
-        ng > InxPhyGpuSweepTileWidth ? std::max<uint64_t>(ng, std::min<uint64_t>({uint64_t{capacity.candidatesPerWorld},
-                                                                                  uint64_t{ng} * 8, 65536}))
-                                     : ng);
+    const auto emitWorkers = SweepEmitWorkers(ng, capacity.candidatesPerWorld);
     const ModelWords options{0, capacity.candidatesPerWorld, filters, emitWorkers};
     const auto emitSettings = b.Seed("sweepEmission", 4, &options);
     if (collision.hasJointSuppression &&
