@@ -487,9 +487,10 @@ def _force_msvc_tool_variables(env: dict[str, str]) -> dict[str, str]:
     if updated.get("UCRTVersion"):
         updated["UCRTVersion"] = updated["UCRTVersion"].rstrip("\\/")
 
-    cl_path = _which_in_env("cl.exe", updated) or "cl.exe"
-    updated["CC"] = cl_path
-    updated["CXX"] = cl_path
+    # SCons can split a full compiler path at an existing directory prefix
+    # such as Program Files. The selected MSVC environment already owns PATH.
+    updated["CC"] = "cl.exe"
+    updated["CXX"] = "cl.exe"
 
     rc_path = _which_in_env("rc.exe", updated)
     if rc_path:

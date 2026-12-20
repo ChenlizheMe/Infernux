@@ -1312,6 +1312,22 @@ def test_nuitka_cancellation_does_not_wait_for_the_next_stdout_line(tmp_path, mo
     assert time.perf_counter() - started < 2.5
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows compiler command")
+def test_nuitka_msvc_command_resolves_selected_compiler_under_program_files(tmp_path):
+    import shutil
+
+    tools = tmp_path / "Program Files" / "Microsoft Visual Studio" / "bin"
+    tools.mkdir(parents=True)
+    compiler = tools / "cl.exe"
+    compiler.touch()
+    env = nuitka_builder_module._force_msvc_tool_variables(
+        {"PATH": str(tools), "CC": "gcc", "CXX": "g++"}
+    )
+    for name in ("CC", "CXX"):
+        assert env[name].split() == ["cl.exe"]
+        assert Path(shutil.which(env[name], path=env["PATH"])) == compiler
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows junction contract")
 def test_nuitka_unicode_build_cache_uses_temporary_ascii_junction(tmp_path):
     cache_root = tmp_path / "项目" / "Cache" / "Build" / "Desktop"
