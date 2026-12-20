@@ -52,10 +52,10 @@ bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> 
             continue;
         if (auto *forward = ResolveMeshMaterial(material)) {
             const auto &renderState = material->GetRenderState();
-            const auto program = ResolveMaterialShadowProgram(*forward, renderState.alphaClipEnabled, rigidGeometry);
+            const bool needsCoverage = renderState.alphaClipEnabled || forward->programKey.authoredClip;
+            const auto program = ResolveMaterialShadowProgram(*forward, needsCoverage, rigidGeometry);
             if (program)
-                ready &= PrepareMaterialShadowPipeline(program, renderState.cullMode, depthFormat,
-                                                       renderState.alphaClipEnabled);
+                ready &= PrepareMaterialShadowPipeline(program, renderState.cullMode, depthFormat, needsCoverage);
         }
     }
     return ready;
@@ -294,7 +294,9 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 {&dc, bufferLease->GetVertexHandle(), bufferLease->indexBuffer->GetBuffer(), pip, resources.program,
                  shadowMatDesc, dc.worldBounds, bufferLease->indexFormat, bufferLease->GetVertexUpload(),
                  bufferLease->indexBuffer->GetUploadSubmission(), static_cast<uint32_t>(drawCallIndex),
-                 dc.parameterBlock.get(), material->GetRenderState().alphaClipEnabled, rigidGeometry});
+                 dc.parameterBlock.get(),
+                 material->GetRenderState().alphaClipEnabled || resources.program->GetVariantKey().program.authoredClip,
+                 rigidGeometry});
         }
 
 #if INFERNUX_FRAME_PROFILE

@@ -299,6 +299,7 @@ VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgr
     if (!variant || !variant->vertex || !variant->fragment)
         return nullptr;
 
+    alphaClipEnabled = alphaClipEnabled || artifact->key.authoredClip;
     const bool borrowsForward =
         (target != ShaderCompileTarget::Forward || visibleInstances || !alphaClipEnabled || rigidGeometry) &&
         artifact->domain == ShaderProgramDomain::Mesh;

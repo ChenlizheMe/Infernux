@@ -88,6 +88,10 @@ CTest runs native C++ tests. Hosted desktop CI also runs the software Vulkan gat
 and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
+The surface-discard suite compares authored clip coverage with a half-quad
+geometry reference in Forward, Forward+, Deferred and a separate depth pass.
+It checks the receiver shadow and toggles the material alpha threshold independently.
+
 Surface-discard failures retain floating-point `images.npz`, RGB PNG previews,
 and `evidence.json` (coverage metrics, frame/pass information and logs). Set
 `INFERNUX_SURFACE_DISCARD_EVIDENCE` to a persistent output directory before

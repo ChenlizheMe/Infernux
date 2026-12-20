@@ -888,16 +888,14 @@ float4 fragment_forward_plus(InxMeshInput input, bool front_facing : SV_IsFrontF
 [shader("fragment")]
 void fragment_depth(InxMeshInput input, bool front_facing : SV_IsFrontFace)
 {
-    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
-        inx_evaluate_surface(input, front_facing);
+    $coverage_guardinx_evaluate_surface(input, front_facing);
 }
 [shader("fragment")]
 void fragment_shadow(InxMeshInput input, bool front_facing : SV_IsFrontFace)
 {
     // The single-sample atlas uses the rasterizer's depth at the texel center.
     // Retain alpha discard without exporting depth, so occluded fragments can test depth early.
-    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
-        inx_evaluate_surface(input, front_facing);
+    $coverage_guardinx_evaluate_surface(input, front_facing);
 }
 [shader("fragment")]
 void fragment_shadow_opaque()
@@ -906,8 +904,7 @@ void fragment_shadow_opaque()
 [shader("fragment")]
 uint2 fragment_picking(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
 {
-    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
-        inx_evaluate_surface(input, front_facing);
+    $coverage_guardinx_evaluate_surface(input, front_facing);
     return input.object_id;
 }
 [shader("fragment")]
@@ -918,8 +915,7 @@ uint2 fragment_picking_opaque(InxMeshInput input) : SV_Target0
 [shader("fragment")]
 float2 fragment_motion(InxMeshInput input, bool front_facing : SV_IsFrontFace) : SV_Target0
 {
-    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
-        inx_evaluate_surface(input, front_facing);
+    $coverage_guardinx_evaluate_surface(input, front_facing);
     return inx_mesh_has_motion_history(input)
         ? inx_mesh_motion(input) - inx_view_jitter_delta_uv() : float2(0.0);
 }
@@ -1099,8 +1095,7 @@ InxRaySurfaceOutput fragment_ray_surface(InxMeshInput input, bool front_facing :
 {
     // Form the plane before coverage can discard a lane in this derivative quad.
     float3 normal = cross(ddx(input.position_ws), ddy(input.position_ws));
-    [branch] if (inx_parameters._alpha_clip_threshold > 0.0)
-        inx_evaluate_surface(input, front_facing);
+    $coverage_guardinx_evaluate_surface(input, front_facing);
     bool has_history = inx_mesh_has_motion_history(input);
     float2 raw_motion = inx_mesh_motion(input);
     float2 out_motion = has_history ? raw_motion - inx_view_jitter_delta_uv() : float2(0.0);
@@ -1518,9 +1513,12 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
         emitter.types = author.types.copy()
         emitter.functions = author.functions
         code.extend(emitter.emit_function(helper, author.functions["self." + helper.name], method=True))
+        author.uses_discard |= emitter.uses_discard
         author.source_ranges.extend(emitter.source_ranges)
         author.required_modules.update(emitter.required_modules)
     entry = author.function(fragment.main)
+    if author.uses_discard and author.domain == "mesh":
+        variant_info = dict(variant_info or fragment.info, authored_clip=True)
     if author.uses_surface_sampling:
         code.append(_SURFACE_SAMPLING)
     code.extend(entry)
@@ -1532,6 +1530,10 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
         code.append(_particle_passes(author.annotation(fragment.main.returns)))
     if author.is_surface:
         builtin_uv_shadow, uses_uv0, uses_uv1, alpha_vars = _shadow_alpha_uv_analysis(fragment)
+        # Authored clip() also runs with the material alpha test disabled.
+        # A reduced UV-only alpha evaluation would lose that side effect.
+        if author.uses_discard:
+            builtin_uv_shadow = False
         alpha_clip_helper = (
             _emit_surface_alpha_clip_helper(fragment, source, str(body_path), alpha_vars)
             if builtin_uv_shadow else ""
@@ -1543,7 +1545,8 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
         if alpha_clip_helper:
             code.append(alpha_clip_helper)
         code.append(_SURFACE_LIGHTING)
-        passes = _SURFACE_PASSES
+        coverage_guard = "" if author.uses_discard else "[branch] if (inx_parameters._alpha_clip_threshold > 0.0)\n        "
+        passes = _SURFACE_PASSES.replace("$coverage_guard", coverage_guard)
         if vertex:
             passes = passes.replace("float3 previous_local = inx_skin_vertex(input, skin, inx_bones).position;",
                                     "InxVertexInput previous = inx_apply_vertex(input, instance, inx_globals.frame_params.w, inx_previous_model(history));\n"
@@ -1706,6 +1709,7 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
             pbr = "true" if model.deferred_model == "PBR" else "false"
             code.append(f"static const bool INX_GBUFFER_PBR = {pbr};")
             gbuffer_source = _SURFACE_GBUFFER.replace("$depth", depth_layout.name)
+            gbuffer_source = gbuffer_source.replace("$coverage_guard", coverage_guard)
             if builtin_uv_shadow:
                 gbuffer_source = gbuffer_source.replace(
                     "[shader(\"fragment\")]\n"

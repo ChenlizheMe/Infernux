@@ -61,6 +61,8 @@ struct ShaderProgramKey
 {
     ShaderStagePair stages;
     uint64_t revision = 0;
+    // Authored discard is independent of the optional material alpha threshold.
+    bool authoredClip = false;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -71,7 +73,7 @@ struct ShaderProgramKey
 
     friend bool operator==(const ShaderProgramKey &lhs, const ShaderProgramKey &rhs) noexcept
     {
-        return lhs.stages == rhs.stages && lhs.revision == rhs.revision;
+        return lhs.stages == rhs.stages && lhs.revision == rhs.revision && lhs.authoredClip == rhs.authoredClip;
     }
 
     friend bool operator!=(const ShaderProgramKey &lhs, const ShaderProgramKey &rhs) noexcept

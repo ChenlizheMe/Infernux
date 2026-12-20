@@ -14,20 +14,19 @@ from tests.gpu.surface_discard_diagnostics import coverage_metrics
 
 
 STEPS = ('baseline', 'solid', 'masked_off', 'masked_on', 'reference', 'negative_off', 'clipped', 'restored')
-DEPTH_MONITOR = '''#version 450
-ShaderInfo {
-    Name "Surface Discard Depth Monitor"
-    Hidden On
-    Capabilities [Fullscreen]
-    Resources { Texture2D coverageColor Texture2D coverageDepth }
-    Inputs { Float2 inUV }
-    Outputs { Float4 outColor }
-}
-void main() {
-    float forwardHit = texture(coverageColor, inUV).r > 0.9 ? 1.0 : 0.0;
-    float depthHit = texture(coverageDepth, inUV).r > 0.0 ? 1.0 : 0.0;
-    outColor = vec4(forwardHit, depthHit, abs(forwardHit - depthHit), 1.0);
-}
+DEPTH_MONITOR = '''import infernux.shader as shader
+
+class CoverageMonitor(shader.fullscreen):
+    shader_id = "tests/coverage/monitor"
+    hidden = True
+    color = shader.input("coverageColor", shader.Color2D)
+    depth = shader.input("coverageDepth", shader.Depth2D)
+
+    def main(self, ctx: shader.fragment_input) -> shader.vec4:
+        pixel = shader.ivec2(ctx.position.xy)
+        forward_hit = 1.0 if shader.load(self.color, pixel, 0).r > 0.9 else 0.0
+        depth_hit = 1.0 if shader.load(self.depth, pixel, 0) > 0.0 else 0.0
+        return shader.vec4(forward_hit, depth_hit, shader.abs(forward_hit - depth_hit), 1.0)
 '''
 
 
@@ -57,8 +56,8 @@ class DepthCoveragePipeline(RenderPipeline):
         graph.add_pass('Forward coverage').write_color(forward).write_depth(forward_depth).set_clear(
             color=(0,0,0,0), depth=0.0).draw_renderers(material_pass='forward')
         graph.add_pass('Depth coverage').write_depth(depth).set_clear(depth=0.0).draw_renderers(material_pass='depth')
-        graph.add_pass('Compare coverage').write_color(color).set_texture('coverageColor', forward).set_texture(
-            'coverageDepth', depth).fullscreen_quad('Surface Discard Depth Monitor')
+        graph.add_pass('Compare coverage').write_color(color).set_texture('color', forward).set_texture(
+            'depth', depth).fullscreen_quad('tests/coverage/monitor')
         graph.screen_ui_section(resources={'color'})
         graph.set_output(color)
 
@@ -93,29 +92,42 @@ class SurfaceDiscardCase:
         self.full_mesh = asset('Full.obj', quad())
         self.half_mesh = asset('Half.obj', quad(0.))
         mask = asset('Mask.png', mask_png())
-        operation = {'direct':'if (getUV().x < material.cutoff) discard;',
-                     'helper':'alphaClip(getUV().x, material.cutoff);',
-                     'texture':'alphaClip(sampleAlbedoAlpha(maskTexture).r, material.cutoff);'}[kind]
-        asset('Caster.frag', '''#version 450
-ShaderInfo {
-    Name "Surface Discard Caster"
-    ShadingModel Unlit
-    Cull Off
-    CastShadows On
-    Properties { Float cutoff = 0.0 Float alphaValue = 1.0 Texture2D maskTexture = white }
-}
-void surface(out SurfaceData s) {
-    s = InitSurfaceData();
-    ''' + operation + '''
-    s.albedo = vec3(1,0,1);
-    s.alpha = material.alphaValue;
-}
+        # Stay inside the mask at partially covered MSAA pixels so repeat wrapping
+        # cannot introduce a second edge along the outside of the quad.
+        operation = {
+            'direct': 'shader.clip(ctx.uv0.x - self.cutoff)',
+            'helper': 'shader.clip(self.coverage(ctx.uv0.x))',
+            'texture': 'shader.clip(shader.sample(self.mask_texture, ctx.uv0 * 0.5 + 0.25).r - self.cutoff)',
+        }[kind]
+        asset('Caster.frag.py', f'''import infernux.shader as shader
+
+class Caster(shader.surface):
+    shader_id = "tests/coverage/caster"
+    shading_model = shader.ref("infernux/shading/unlit")
+    cull_mode = "none"
+    cast_shadows = True
+    cutoff = shader.material.float(default=0.0)
+    alpha_value = shader.material.float(default=1.0)
+    mask_texture = shader.material.texture_2d()
+
+    def coverage(self, value: float) -> float:
+        return value - self.cutoff
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        {operation}
+        return shader.SurfaceData(albedo=shader.vec3(1.0, 0.0, 1.0), alpha=self.alpha_value)
 ''')
-        asset('Receiver.frag', '''#version 450
-ShaderInfo { Name "Surface Discard Receiver" ShadingModel PBR Cull Off }
-void surface(out SurfaceData s) { s = InitSurfaceData(); s.albedo = vec3(.5); s.smoothness = 0.; }
+        asset('Receiver.frag.py', '''import infernux.shader as shader
+
+class Receiver(shader.surface):
+    shader_id = "tests/coverage/receiver"
+    shading_model = shader.ref("infernux/shading/pbr")
+    cull_mode = "none"
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        return shader.SurfaceData(albedo=shader.vec3(0.5), smoothness=0.0)
 ''')
-        asset('Monitor.frag', DEPTH_MONITOR)
+        asset('Monitor.frag.py', DEPTH_MONITOR)
 
         def obj(name, position=(0,0,0), scale=(1,1,1)):
             value = scene.create_game_object(name)
@@ -135,20 +147,22 @@ void surface(out SurfaceData s) { s = InitSurfaceData(); s.albedo = vec3(.5); s.
         receiver = obj('Surface Discard Receiver', scale=(6,4,1)).add_component('MeshRenderer')
         receiver.set_mesh_asset_guid(self.full_mesh)
         self.receiver_material = Material.create_lit()
-        self.receiver_material.frag_shader_name = 'Surface Discard Receiver'
+        self.receiver_material.frag_shader_name = 'tests/coverage/receiver'
         receiver.set_material(0, self.receiver_material.native)
         receiver.enabled = not self.depth
         self.caster = obj('Surface Discard Caster', (-.5,0,-1.5)).add_component('MeshRenderer')
         self.caster.set_mesh_asset_guid(self.full_mesh)
         self.material = Material.create_unlit()
-        self.material.frag_shader_name = 'Surface Discard Caster'
-        self.material.set_texture('maskTexture', mask)
+        self.material.frag_shader_name = 'tests/coverage/caster'
+        if kind == 'texture':
+            self.material.set_texture('mask_texture', mask)
         self.caster.set_material(0, self.material.native)
         self.pipeline = {'forward':DefaultForwardPipeline, 'forward_plus':DefaultForwardPlusPipeline,
                          'deferred':DefaultDeferredPipeline, 'depth':DepthCoveragePipeline}[pipeline]()
         if not self.depth:
             self.pipeline.msaa_samples = samples
             self.pipeline.shadow_resolution = 1024
+            self.pipeline.temporal_aa = False
         self.change('baseline')
 
     def change(self, step):
@@ -156,7 +170,7 @@ void surface(out SurfaceData s) { s = InitSurfaceData(); s.albedo = vec3(.5); s.
         self.caster.enabled = step != 'baseline'
         self.caster.set_mesh_asset_guid(self.half_mesh if step == 'reference' else self.full_mesh)
         self.material.set_float('cutoff', 0. if step in ('solid', 'reference') else .5)
-        self.material.set_float('alphaValue', -.2 if step in ('negative_off', 'clipped') else 1.)
+        self.material.set_float('alpha_value', -.2 if step in ('negative_off', 'clipped') else 1.)
         self.material.alpha_clip_threshold = .5
         self.material.alpha_clip_enabled = step in ('masked_on', 'clipped')
         self.step = step

@@ -9,6 +9,7 @@ from infernux.engine.interaction.previews import PreviewService
 from infernux.lib import SceneManager, Vector3
 from infernux.ui import UIText
 from test_plugin_preload_failures import package_project
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 
 @pytest.fixture
@@ -68,6 +69,7 @@ def test_preview_restores_transform_ui_and_existing_character_state(scene, previ
 
 def test_preview_material_keeps_other_material_autosaves_working(tmp_path, previews):
     first, second = Material.create_unlit("Preview"), Material.create_unlit("Authoring")
+    first.set_color("base_color", 1, 1, 1, 1)
     first_path, second_path = tmp_path / "first.mat", tmp_path / "second.mat"
     assert first.save(str(first_path)) and second.save(str(second_path))
     before = first_path.read_bytes()
@@ -128,14 +130,9 @@ def test_deleted_target_retires_preview_update(scene, previews, engine):
     assert not previews._claims
 
 
-def test_runtime_cannot_open_an_editor_preview(scene, previews):
-    manager = SceneManager.instance()
-    manager.play()
-    try:
-        with pytest.raises(RuntimeError, match="Edit mode"):
-            previews.begin("game")
-    finally:
-        manager.stop()
+def test_runtime_cannot_open_an_editor_preview(previews, simulation):
+    with pytest.raises(RuntimeError, match="Edit mode"):
+        previews.begin("game")
 
 
 def test_plugin_reload_and_disable_restore_owned_preview(scene, previews, package_project):

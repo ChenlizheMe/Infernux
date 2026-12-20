@@ -307,6 +307,7 @@ class _LibrarySource:
 class ShaderEmitter(SlangEmitter):
     lighting_mode = "false"
     stage = None
+    uses_discard = False
 
     def __init__(self, source, path, *, aliases=("shader",), functions=None, types=None):
         super().__init__(source, path, aliases=aliases, types=types)
@@ -369,6 +370,8 @@ class ShaderEmitter(SlangEmitter):
         intrinsic = operation != qualified(node.func)
         effects = ((_FRAGMENT_EFFECTS[operation],) if intrinsic and operation in _FRAGMENT_EFFECTS else
                    self.functions[qualified(node.func)].effects if qualified(node.func) in self.functions else ())
+        if "discard" in effects:
+            self.uses_discard = True
         if self.stage not in {None, "fragment"} and effects:
             self.error(node, qualified(node.func) + " requires the fragment stage (" + ", ".join(effects) + ")",
                        code="author.stage")

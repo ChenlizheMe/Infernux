@@ -21,15 +21,15 @@ SceneMaterialPipeline::SceneMaterialPipeline(rhi::Device &device, std::shared_pt
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl ? ShaderCodeTarget::Wgsl
                                                                                             : ShaderCodeTarget::SpirV;
     const auto resolvedState = ResolveMaterialPassState(state, pass);
+    const bool needsCoverage = state.alphaClipEnabled || m_artifact->key.authoredClip;
     const bool includeFragment =
         target == ShaderCodeTarget::Wgsl ||
         !((pass.target == ShaderCompileTarget::Depth || pass.target == ShaderCompileTarget::Shadow) &&
-          pass.colorFormats.empty() && !state.alphaClipEnabled);
-    const bool forceEarlyFragmentTests = includeFragment &&
-                                         (!state.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+          pass.colorFormats.empty() && !needsCoverage);
+    const bool forceEarlyFragmentTests = includeFragment && (!needsCoverage || !resolvedState.depthWriteEnable) &&
                                          !resolvedState.stencilTestEnable && pass.target != ShaderCompileTarget::Shadow;
-    const auto entries = SelectMaterialShaderEntries(*m_artifact, pass.target, target, visibleInstances,
-                                                     includeFragment, state.alphaClipEnabled);
+    const auto entries =
+        SelectMaterialShaderEntries(*m_artifact, pass.target, target, visibleInstances, includeFragment, needsCoverage);
     m_program = std::make_unique<DeviceShaderProgram>(device, entries, std::vector<rhi::BindingLayoutHandle>{},
                                                       forceEarlyFragmentTests);
     auto pipeline = MaterialPipelineDescription(state, pass);

@@ -697,7 +697,7 @@ VkDescriptorSet InxVkCoreModular::EnsureMaterialShadowPipeline(const std::shared
     if (!forward)
         return {};
     const auto &renderState = material->GetRenderState();
-    const bool alphaClipEnabled = renderState.alphaClipEnabled;
+    const bool alphaClipEnabled = renderState.alphaClipEnabled || forward->programKey.authoredClip;
     const auto program = ResolveMaterialShadowProgram(*forward, alphaClipEnabled, rigidGeometry);
     if (!program)
         return {};

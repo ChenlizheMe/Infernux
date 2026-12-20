@@ -627,12 +627,13 @@ bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &materi
     if (m_preparedScenePipelines.find(hash) == m_preparedScenePipelines.end()) {
         const auto &renderState = material.GetRenderState();
         const auto resolvedState = ResolveMaterialPassState(renderState, pass);
-        const bool useEarlyZFragment = (!renderState.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+        const bool needsCoverage = renderState.alphaClipEnabled || program->GetVariantKey().program.authoredClip;
+        const bool useEarlyZFragment = (!needsCoverage || !resolvedState.depthWriteEnable) &&
                                        resolvedState.depthTestEnable && !resolvedState.stencilTestEnable &&
                                        pass.target != ShaderCompileTarget::Shadow;
         const auto description = DescribeMaterialPipeline(*program, renderState, pass);
         const auto fragmentModule =
-            (pass.target == ShaderCompileTarget::Depth && pass.colorFormats.empty() && !renderState.alphaClipEnabled)
+            (pass.target == ShaderCompileTarget::Depth && pass.colorFormats.empty() && !needsCoverage)
                 ? decltype(program->GetFragmentModule()){}
                 : program->GetFragmentModule();
         auto earlyZSpirv =
@@ -762,14 +763,15 @@ VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgra
     }
 
     const auto resolvedState = ResolveMaterialPassState(renderState, pipelineDesc);
-    const bool useEarlyZFragment = (!renderState.alphaClipEnabled || !resolvedState.depthWriteEnable) &&
+    const bool needsCoverage = renderState.alphaClipEnabled || program->GetVariantKey().program.authoredClip;
+    const bool useEarlyZFragment = (!needsCoverage || !resolvedState.depthWriteEnable) &&
                                    resolvedState.depthTestEnable && !resolvedState.stencilTestEnable &&
                                    pipelineDesc.target != ShaderCompileTarget::Shadow;
     const auto description = DescribeMaterialPipeline(*program, renderState, pipelineDesc);
-    const auto fragmentModule = (pipelineDesc.target == ShaderCompileTarget::Depth &&
-                                 pipelineDesc.colorFormats.empty() && !renderState.alphaClipEnabled)
-                                    ? decltype(program->GetFragmentModule()){}
-                                    : program->GetFragmentModule();
+    const auto fragmentModule =
+        (pipelineDesc.target == ShaderCompileTarget::Depth && pipelineDesc.colorFormats.empty() && !needsCoverage)
+            ? decltype(program->GetFragmentModule()){}
+            : program->GetFragmentModule();
     const auto earlyZSpirv =
         useEarlyZFragment && fragmentModule ? program->BuildEarlyZFragmentSpirv() : std::vector<char>{};
 

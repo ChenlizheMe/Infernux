@@ -45,6 +45,8 @@ std::string ShaderProgramKey::ToString() const
     stream << stages.ToString();
     if (revision != 0)
         stream << "@" << std::hex << std::setw(16) << std::setfill('0') << revision;
+    if (authoredClip)
+        stream << ":clip";
     return stream.str();
 }
 
@@ -52,6 +54,7 @@ size_t ShaderProgramKeyHash::operator()(const ShaderProgramKey &key) const noexc
 {
     uint64_t hash = static_cast<uint64_t>(ShaderStagePairHash{}(key.stages));
     hash = AppendBytes(hash, &key.revision, sizeof(key.revision));
+    hash = AppendBytes(hash, &key.authoredClip, sizeof(key.authoredClip));
     return static_cast<size_t>(hash);
 }
 

@@ -693,6 +693,24 @@ class Depth(shader.{domain}):
         parse_shader(source.replace("depth=0.625", "depth=shader.vec2(0.5)"), "depth.frag.py", "bad_depth")
 
 
+def test_surface_clip_inside_helper_requires_coverage_without_material_threshold():
+    source = """import infernux.shader as shader
+class Mask(shader.surface):
+    def coverage(self, u: float) -> float:
+        shader.clip(u - 0.5)
+        return u
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        return shader.SurfaceData(albedo=shader.vec3(self.coverage(ctx.uv0.x)))
+"""
+    masked = parse_shader(source, "mask.frag.py", "masked")
+    opaque = parse_shader(source.replace("shader.clip(u - 0.5)", ""), "solid.frag.py", "solid")
+    assert masked.info["authored_clip"] is True
+    assert not opaque.info.get("authored_clip")
+    assert "$coverage_guard" not in masked.generated_source
+    assert "$coverage_guard" not in opaque.generated_source
+
+
 def test_editor_shader_authors_use_standard_libraries_and_explicit_vertex_selection():
     from infernux._compiler.shading_model import default_shading_model
 
