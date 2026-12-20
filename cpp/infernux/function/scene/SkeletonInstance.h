@@ -11,6 +11,7 @@
 
 namespace infernux
 {
+class Scene;
 class Transform;
 class SkinnedMeshRenderer;
 enum class AssetEvent;
