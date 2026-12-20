@@ -52,6 +52,10 @@ def test_mesh_preview_finishes_latest_request_without_repeated_queries(engine, s
         observations.append(row)
         published_before_edit = row["ready_generation"]
         publish((1.0, 0.0, 0.0))
+        if not row["in_flight"]:
+            # The previous ticket already retired. Like ProjectPanel, request
+            # the new revision once. In-flight previews must refresh on their own.
+            engine.query_or_schedule_mesh_preview(key, path, 0)
         phase = "latest"
 
     def after_host(_foreground_ready):

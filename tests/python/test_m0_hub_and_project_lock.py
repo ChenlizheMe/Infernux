@@ -6,7 +6,7 @@ import ctypes
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -372,6 +372,7 @@ def test_robocopy_flags_and_atomic_runtime_provisioning_staging(
 
     # Verify robocopy command flags (/NC /NS) and return code 0..7 handling on Windows.
     monkeypatch.setattr(erm.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
     monkeypatch.setattr(erm.shutil, "which", lambda _name: "robocopy")
     recorded_cmds: list[list[str]] = []
 
@@ -794,10 +795,14 @@ def test_dual_scope_installer_defaults_to_per_user_and_supports_all_users(
     monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
     monkeypatch.setenv("ProgramData", r"C:\ProgramData")
 
-    assert installer_gui._default_install_dir(all_users=False) == r"C:\Users\Alice\AppData\Local\Programs\Infernux Hub"
-    assert installer_gui._default_data_dir(all_users=False) == r"C:\Users\Alice\AppData\Local\InfernuxHubData"
-    assert installer_gui._default_install_dir(all_users=True) == r"C:\Program Files\Infernux Hub"
-    assert installer_gui._default_data_dir(all_users=True) == r"C:\ProgramData\InfernuxHubData"
+    # Changing sys.platform does not switch the host's os.path implementation.
+    for directory, all_users, expected in (
+        (installer_gui._default_install_dir, False, r"C:\Users\Alice\AppData\Local\Programs\Infernux Hub"),
+        (installer_gui._default_data_dir, False, r"C:\Users\Alice\AppData\Local\InfernuxHubData"),
+        (installer_gui._default_install_dir, True, r"C:\Program Files\Infernux Hub"),
+        (installer_gui._default_data_dir, True, r"C:\ProgramData\InfernuxHubData"),
+    ):
+        assert str(PureWindowsPath(directory(all_users=all_users))) == expected
 
     elevated_calls: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(installer_gui, "is_process_elevated", lambda: False)
