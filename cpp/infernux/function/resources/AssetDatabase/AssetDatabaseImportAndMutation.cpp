@@ -153,8 +153,10 @@ AssetMutationResult AssetDatabase::ReimportAsset(const std::string &path, const 
                                    &candidate.expectedMetadata.value(), authorization, textureSource)) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         result.error = std::move(*failure);
-        // A rejected settings candidate never replaced the published source generation.
-        if (settings.is_null())
+        // An invalid settings draft does not invalidate the published generation.
+        // A source edit made alongside that draft still needs an import diagnostic.
+        const auto published = m_fileStates.find(candidate.file.normalizedPath);
+        if (settings.is_null() || published == m_fileStates.end() || published->second.source != candidate.file.source)
             ReportAssetLoadFailure(result.guid, result.error);
         result.queryGeneration = GetQueryGeneration();
         return result;

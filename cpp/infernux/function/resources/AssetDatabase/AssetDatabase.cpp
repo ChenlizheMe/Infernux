@@ -1444,17 +1444,25 @@ bool AssetDatabase::IsIgnoredImportPath(const std::filesystem::path &path)
 {
     if (IsAtomicTemporaryPath(path))
         return true;
+    // Ignore rules match ASCII tool filenames independently of host path identity.
+    const auto importName = [](const std::filesystem::path &part) {
+        std::string name = FromFsPath(part);
+        for (char &c : name)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        return name;
+    };
     for (const auto &component : path) {
-        const std::string name = FoldCaseOrdinalUpper(FromFsPath(component));
+        const std::string name = importName(component);
         if (name == "__PYCACHE__" || name == ".GIT" || name == ".HG" || name == ".SVN")
             return true;
     }
 
-    const std::string extension = FoldCaseOrdinalUpper(FromFsPath(path.extension()));
+    const std::string extension = importName(path.extension());
     if (extension == ".PYC" || extension == ".PYO")
         return true;
 
-    const std::string filename = FoldCaseOrdinalUpper(FromFsPath(path.filename()));
+    const std::string filename = importName(path.filename());
     if (filename == ".GITIGNORE" || filename == ".GITATTRIBUTES" || filename == ".GITMODULES" || filename == ".GITKEEP")
         return true;
 

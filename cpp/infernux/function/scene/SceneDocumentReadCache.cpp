@@ -1,7 +1,10 @@
 #include "SceneDocumentReadCache.h"
 
+#include <algorithm>
+#include <chrono>
 #include <list>
 #include <mutex>
+#include <platform/filesystem/FileFingerprint.h>
 #include <platform/filesystem/InxPath.h>
 
 namespace infernux
@@ -12,6 +15,7 @@ struct CachedSceneReadDocument
     std::string importedMeshes;
     SceneDocumentReadCache::Snapshot snapshot;
     uint64_t storageBytes = 0;
+    bool verifyContent = false;
 };
 
 namespace
@@ -92,6 +96,18 @@ std::optional<SceneDocumentReadCache::Snapshot> SceneDocumentReadCache::Load()
     }
     if (!found)
         return std::nullopt;
+    if (found->verifyContent) {
+        detail::FileFingerprint hash;
+        char block[64 * 1024];
+        for (uint64_t offset = 0; offset < m_revision.data.size;) {
+            const auto count = static_cast<size_t>(std::min<uint64_t>(sizeof(block), m_revision.data.size - offset));
+            m_source.ReadAt(offset, block, count);
+            hash.Append(std::string_view(block, count));
+            offset += count;
+        }
+        if (hash.Value() != found->snapshot.fileState.contentHash)
+            return std::nullopt;
+    }
     // Each consumer mutates its own identity projection. No live World, mesh
     // or Python object is retained, and copying does not hold the cache lock.
     auto result = found->snapshot;
@@ -111,8 +127,18 @@ void SceneDocumentReadCache::Prepare(const nlohmann::json &document, const Atomi
         bytes += key.capacity() + 17;
     if (bytes > MaximumStorageBytes)
         return;
-    m_pending = std::make_shared<CachedSceneReadDocument>(
-        CachedSceneReadDocument{m_sourceKey, m_importedMeshes, {document, sourceState, meshArtifactKeys}, bytes});
+    // Filesystems may assign the same change time to multiple writes in one tick.
+    // Older files and immutable archive entries can rely on their revision alone.
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto changed = sourceState.revision->changed.first;
+#ifdef INX_PLATFORM_WINDOWS
+    // FILE_BASIC_INFO uses 100 ns intervals since 1601 rather than Unix seconds.
+    changed = changed / 10'000'000 - 11'644'473'600LL;
+#endif
+    const bool verifyContent =
+        !m_source.IsVirtual() && changed >= std::chrono::duration_cast<std::chrono::seconds>(now).count() - 1;
+    m_pending = std::make_shared<CachedSceneReadDocument>(CachedSceneReadDocument{
+        m_sourceKey, m_importedMeshes, {document, sourceState, meshArtifactKeys}, bytes, verifyContent});
 }
 
 void SceneDocumentReadCache::Publish()
