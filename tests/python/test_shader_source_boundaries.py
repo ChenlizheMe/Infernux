@@ -1,5 +1,7 @@
 """The shared Slang compiler must see the complete submitted source."""
 
+from pathlib import Path
+
 import pytest
 
 from infernux.lib import _Infernux as native
@@ -65,6 +67,6 @@ def test_unresolved_shader_local_reports_its_original_statement(statement):
         parse_shader(source, path, 'unresolved_local')
     diagnostic, = failure.value.diagnostics
     assert diagnostic['code'] == 'author.type'
-    assert diagnostic['path'] == path
+    assert Path(diagnostic['path']) == Path(path)
     assert (diagnostic['line'], diagnostic['column']) == (4, 9)
     assert diagnostic['end_column'] == 9 + len(statement)

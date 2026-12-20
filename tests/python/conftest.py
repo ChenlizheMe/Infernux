@@ -357,3 +357,13 @@ def play_host(engine, monkeypatch):
                 _release_engine_resources()
                 Application._unbind_engine(host)
                 host._engine = None
+
+
+@pytest.fixture
+def callback_scope():
+    """Own subscriptions for test components which deliberately have no Scene."""
+    from contextlib import closing
+    from infernux.execution import ExecutionScope
+
+    with closing(ExecutionScope()) as scope, scope.activate():
+        yield scope

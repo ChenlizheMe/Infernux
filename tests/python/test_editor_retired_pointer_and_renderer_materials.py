@@ -96,7 +96,8 @@ def test_runtime_inline_material_shader_refresh_is_read_only(monkeypatch):
         raise AssertionError("Runtime material refresh entered asset authoring")
 
     monkeypatch.setattr(ui, "_apply_material_changes", reject_edit)
-    context = SimpleNamespace(separator=lambda: None, is_any_item_active=lambda: False, want_text_input=lambda: False)
+    context = SimpleNamespace(separator=lambda: None, is_any_item_active=lambda: False,
+                              want_text_input=lambda: False, is_item_deactivated_after_edit=lambda: False)
     ui._render_material_body_impl(context, panel, state)
     assert readonly == [True]
 
@@ -128,7 +129,8 @@ def test_editable_material_refresh_without_journal_does_not_publish_an_edit(monk
         raise AssertionError("A material view refresh entered authoring")
 
     monkeypatch.setattr(ui, "_apply_material_changes", no_user_edit)
-    context = SimpleNamespace(separator=lambda: None, is_any_item_active=lambda: False, want_text_input=lambda: False)
+    context = SimpleNamespace(separator=lambda: None, is_any_item_active=lambda: False,
+                              want_text_input=lambda: False, is_item_deactivated_after_edit=lambda: False)
     before = native.serialize_document()
     ui._render_material_body_impl(context, None, state)
     assert native.serialize_document() == before

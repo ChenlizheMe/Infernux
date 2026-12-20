@@ -24,6 +24,7 @@ class DemoCpp:
 
     def __init__(self):
         self.component_id = 42
+        self._preparation_ready = True
         self.execution_order = 0
         self.enabled = True
         self.mode = 2
@@ -248,7 +249,7 @@ class TestBuiltinComponent:
         assert again is wrapper
         assert again._get_bound_native_component() is first_cpp
 
-    def test_sprite_renderer_invalidation_releases_event_and_material_refs(self):
+    def test_sprite_renderer_invalidation_releases_event_and_material_refs(self, callback_scope):
         import gc
         import weakref
 
@@ -287,11 +288,12 @@ class TestBuiltinComponent:
         bus.shutdown()
 
     @pytest.mark.parametrize("clear_cache", [False, True])
-    def test_sprite_renderer_retirement_does_not_resolve_dead_native_owner(self, clear_cache):
+    def test_sprite_renderer_retirement_does_not_resolve_dead_native_owner(self, clear_cache, callback_scope):
         from infernux.components.builtin.sprite_renderer import SpriteRenderer
         from infernux.engine.interaction import AssetMutationService, DocumentRegistry, SelectionService
 
         class NativeOwner:
+            _preparation_ready = True
             alive = True
             enabled = True
             execution_order = 0

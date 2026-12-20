@@ -269,7 +269,7 @@ def test_batch_values_reserve_configure_save_and_reopen(tmp_path, native_storage
         batch_write(components, source, "position")
         np.testing.assert_array_equal(batch_read(components, "position"), source)
         buffered = batch_read(components, fields=("count", "active", "position"))
-        assert [value.dtype for value in buffered.values()] == ["int64", "uint32", "float32"]
+        assert [value.dtype for value in buffered.values()] == ["int32", "uint32", "float32"]
         np.testing.assert_array_equal(buffered["active"].numpy(), [[0], [1]])
         batch_write(components, buffered, fields=("count", "active", "position"))
         assert [component.count for component in components] == [0, 5]

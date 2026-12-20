@@ -74,7 +74,9 @@ def test_batch_reloads_inherited_methods_fields_and_super_without_changing_live_
     paths = write_tree(project, cross_file, "old")
     types = {cls.__name__:cls for path in paths for cls in load_all_components_from_file(str(path), source_only=True)}
     mounted = ("Base", "Child", "Leaf") if mount_base else ("Leaf",)
-    instances = {name:scene.create_game_object(name).add_component(types[name]) for name in mounted}
+    # Source-only classes have no imported GUID. Mount their exact instances
+    # before staging the first asset publication.
+    instances = {name: scene.create_game_object(name).add_py_component(types[name]()) for name in mounted}
     for instance in instances.values():
         instance.value = 31
     snapshots = {name:instance._serialize_fields_document() for name,instance in instances.items()}
@@ -101,7 +103,7 @@ def test_batch_reloads_inherited_methods_fields_and_super_without_changing_live_
         for name in ("Unmounted", "Added"):
             cls = published[name]
             assert issubclass(cls, types["Base"])
-            component = scene.create_game_object(name).add_component(cls)
+            component = scene.create_game_object(name).add_py_component(cls())
             assert component.value == 7
             assert component.marker() == f"new:Base:new:{name}"
             if add_field:
@@ -120,7 +122,7 @@ def test_batch_reloads_inherited_methods_fields_and_super_without_changing_live_
 def test_actual_base_change_rejects_whole_batch_without_touching_live_objects(scene, project, cross_file):
     paths = write_tree(project, cross_file, "old")
     types = {cls.__name__:cls for path in paths for cls in load_all_components_from_file(str(path), source_only=True)}
-    instance = scene.create_game_object("Strict hierarchy").add_component(types["Leaf"])
+    instance = scene.create_game_object("Strict hierarchy").add_py_component(types["Leaf"]())
     instance.value = 37
     before = instance._serialize_fields_document()
     marker = instance.marker()
@@ -147,7 +149,7 @@ def test_package_base_imported_by_python_keeps_identity_when_first_asset_binding
     base_type = child_type.__bases__[0]
     assert not base_type._asset_script_guid_
     assert base_type in component_types_for_script_path(str(base))
-    instance = scene.create_game_object("Package child").add_component(child_type)
+    instance = scene.create_game_object("Package child").add_py_component(child_type())
     instance.value = 42
     from infernux.components.registry import unregister_component_script
     unregister_component_script(str(base))
@@ -177,7 +179,7 @@ def test_publication_failure_restores_candidate_bases_and_live_schema(scene, pro
 
     paths = write_tree(project, cross_file, "old")
     types = {cls.__name__:cls for path in paths for cls in load_all_components_from_file(str(path), source_only=True)}
-    instance = scene.create_game_object("Rollback hierarchy").add_component(types["Leaf"])
+    instance = scene.create_game_object("Rollback hierarchy").add_py_component(types["Leaf"]())
     instance.value = 43
     before = instance._serialize_fields_document()
     write_tree(project, cross_file, "new", add_field=True)

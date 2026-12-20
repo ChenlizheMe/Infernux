@@ -88,6 +88,10 @@ def authored_material(engine, scene, tmp_path, monkeypatch):
         for owner in list(scene.get_root_objects()):
             scene._remove_game_object_immediately(owner)
         Material.flush_all_pending()
+        ticket = AssetManager.flush_scheduled_saves(str(folder / "Author.mat"), force=True)
+        if ticket:
+            ticket.wait()
+            AssetManager.poll_pending_asset_writes()
         remove_model_test_folder(database, folder)
 
 

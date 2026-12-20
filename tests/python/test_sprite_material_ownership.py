@@ -36,11 +36,14 @@ def sprite_assets(engine, scene, tmp_path, monkeypatch):
     assert created, error
     material_path = folder / "Shared.mat"
     material = Material.load(str(material_path))
-    material.frag_shader_name = "Sprite Unlit"
+    material.frag_shader_name = "infernux/sprite/unlit"
     assert engine.refresh_material_pipeline(material.native)
     material.set_color("base_color", .25, .5, .75, 1.)
     material.set_texture("albedo_map", textures[0])
     material.flush()
+    ticket = AssetManager.flush_scheduled_saves(str(material_path), force=True)
+    ticket.wait()
+    AssetManager.poll_pending_asset_writes()
     try:
         yield material, material_path, textures, frames
     finally:
@@ -48,6 +51,10 @@ def sprite_assets(engine, scene, tmp_path, monkeypatch):
         for owner in list(scene.get_root_objects()):
             scene._remove_game_object_immediately(owner)
         Material.flush_all_pending()
+        ticket = AssetManager.flush_scheduled_saves(str(material_path), force=True)
+        if ticket:
+            ticket.wait()
+            AssetManager.poll_pending_asset_writes()
         remove_model_test_folder(database, folder)
 
 
@@ -86,8 +93,8 @@ def test_sprite_instances_keep_shared_document_and_parameters_independent(scene,
     assert left.shared_material is material and right.shared_material is material
     assert left.get_parameter("base_color") == pytest.approx((1, 0, 0, 1))
     assert right.get_parameter("base_color") == pytest.approx((0, 0, 1, 1))
-    assert left.get_parameter("uvRect") == pytest.approx((0, 1, .5, -1))
-    assert right.get_parameter("uvRect") == pytest.approx((1, 1, -.5, -1))
+    assert left.get_parameter("uv_rect") == pytest.approx((0, 1, .5, -1))
+    assert right.get_parameter("uv_rect") == pytest.approx((1, 1, -.5, -1))
     assert left.get_parameter("albedo_map") == textures[0]
     assert right.get_parameter("albedo_map") == textures[1]
     for renderer in (left, right):
@@ -109,7 +116,7 @@ def test_sprite_document_restore_rebuilds_derived_values_without_authoring_mater
     renderer.sync_visual()
     assert renderer.get_parameter("base_color") == pytest.approx((.1, .2, .3, 1))
     assert renderer.get_parameter("albedo_map") == textures[1]
-    assert renderer.get_parameter("uvRect") == pytest.approx((.5, 1, .5, -1))
+    assert renderer.get_parameter("uv_rect") == pytest.approx((.5, 1, .5, -1))
     Material.flush_all_pending()
     assert path.read_bytes() == before
 
@@ -150,7 +157,7 @@ def test_sprite_undo_redo_restores_parameters_and_empty_texture(scene, sprite_as
         command.redo()
         assert renderer.get_parameter("albedo_map") == textures[1]
         assert renderer.get_parameter("base_color") == pytest.approx((.4, .5, .6, 1))
-        assert renderer.get_parameter("uvRect") == pytest.approx((.5, 0, .5, 1))
+        assert renderer.get_parameter("uv_rect") == pytest.approx((.5, 0, .5, 1))
     Material.flush_all_pending()
     assert path.read_bytes() == before
 
@@ -179,7 +186,7 @@ def test_sprite_copy_rebuilds_instance_parameters(scene, sprite_assets, operatio
     assert original.game_object.name == "Source"
     assert renderer.shared_material is material
     assert renderer.get_parameter("albedo_map") == textures[1]
-    assert renderer.get_parameter("uvRect") == pytest.approx((.5, 1, .5, -1))
+    assert renderer.get_parameter("uv_rect") == pytest.approx((.5, 1, .5, -1))
     assert renderer.get_parameter("base_color") == pytest.approx((.2, .4, .6, 1))
     renderer.sprite_color = (1., 0., 0., 1.)
     renderer.sync_visual()
@@ -210,8 +217,8 @@ def test_sprite_texture_reimport_refreshes_only_its_instance(scene, sprite_asset
     # asset database has committed, including an unrelated subscriber.
     left._on_asset_changed(change)
     right._on_asset_changed(change)
-    assert left.get_parameter("uvRect") == pytest.approx((.25, .75, .25, -.5))
-    assert right.get_parameter("uvRect") == pytest.approx((0, 1, .5, -1))
+    assert left.get_parameter("uv_rect") == pytest.approx((.25, .75, .25, -.5))
+    assert right.get_parameter("uv_rect") == pytest.approx((0, 1, .5, -1))
     Material.flush_all_pending()
     assert path.read_bytes() == before
 

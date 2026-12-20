@@ -29,6 +29,7 @@ def _control(scene, name, depth, top=False):
 def _camera():
     return SimpleNamespace(
         culling_mask=0xffffffff,
+        _raster_viewport_rect=lambda w, h: (0, 0, w, h),
         screen_point_to_ray=lambda *_: (Vector3(0, 0, 5), Vector3(0, 0, -1)),
     )
 
@@ -90,7 +91,7 @@ def test_selective_occluder_reference_uses_persistent_object_identity(scene):
     document = element._serialize_fields_document()
     occluder.name = "renamed occluder"
 
-    restored = UIButton()
+    _, restored = _control(scene, "restored", 0.0)
     restored._deserialize_fields_document(document)
     reference = type(restored).world_ignored_occluder.get_raw(restored)
     assert isinstance(reference, GameObjectRef)

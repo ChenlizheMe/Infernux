@@ -19,13 +19,14 @@ def _gpu_snapshot_clock(snapshot):
     data = snapshot.to_bytes()
     assert struct.unpack_from("<8sI", data) == (b"INXWSNP1", 7)
     # The last solver slice contains the device publication header.
-    (count,) = struct.unpack_from("<Q", data, 101)
-    offset = 109
+    # Header, world and topology IDs, then three capacity and three constraint fields.
+    clock_offset = struct.calcsize("<8sI3Q?3Q6I")
+    saved_time, _, _, _, _, count = struct.unpack_from("<5fQ", data, clock_offset)
+    offset = clock_offset + struct.calcsize("<5fQ")
     for _ in range(count):
         (size,) = struct.unpack_from("<Q", data, offset)
         offset += 8 + size
     assert size == 16
-    (saved_time,) = struct.unpack_from("<f", data, 81)
     device_time, _, solver_step, _ = struct.unpack_from("<fIII", data, offset - size)
     assert saved_time == device_time
     return device_time, solver_step

@@ -37,7 +37,7 @@ def _service():
     return AssetMutationService(DocumentRegistry(), SelectionService())
 
 
-def test_component_callback_resolves_new_body_after_runtime_epoch_publish(tmp_path):
+def test_component_callback_resolves_new_body_after_runtime_epoch_publish(tmp_path, callback_scope):
     service = _service()
     owner = _PersistentOwner()
     owner.calls = []
@@ -62,7 +62,7 @@ def test_component_callback_resolves_new_body_after_runtime_epoch_publish(tmp_pa
         service.shutdown()
 
 
-def test_deleted_callback_is_reported_and_never_runs_old_body(tmp_path):
+def test_deleted_callback_is_reported_and_never_runs_old_body(tmp_path, callback_scope):
     service = _service()
     owner = _PersistentOwner()
     owner.calls = []
@@ -85,7 +85,7 @@ def test_deleted_callback_is_reported_and_never_runs_old_body(tmp_path):
         service.shutdown()
 
 
-def test_destroyed_and_collected_owners_are_not_kept_or_called(tmp_path):
+def test_destroyed_and_collected_owners_are_not_kept_or_called(tmp_path, callback_scope):
     service = _service()
     destroyed = _PersistentOwner()
     destroyed.calls = []
@@ -129,7 +129,7 @@ def test_editor_observer_is_pinned_and_one_shot_is_consumed(tmp_path):
     service.shutdown()
 
 
-def test_component_subscription_is_deduplicated_and_explicitly_removed(tmp_path):
+def test_component_subscription_is_deduplicated_and_explicitly_removed(tmp_path, callback_scope):
     service = _service()
     owner = _PersistentOwner()
     owner.calls = []
@@ -145,7 +145,7 @@ def test_component_subscription_is_deduplicated_and_explicitly_removed(tmp_path)
     service.shutdown()
 
 
-def test_asset_batch_captures_runtime_epoch_once(tmp_path, monkeypatch):
+def test_asset_batch_captures_runtime_epoch_once(tmp_path, monkeypatch, callback_scope):
     service = _service()
     owner = _PersistentOwner()
     owner.calls = []

@@ -29,7 +29,7 @@ def _publish_initial(component_type):
     return publication
 
 
-def test_retirement_is_staged_until_commit_and_old_epoch_remains_usable():
+def test_retirement_is_staged_until_commit_and_old_epoch_remains_usable(callback_scope):
     owner = _RetirementProbe()
     owner.calls = []
     initial = _publish_initial(_RetirementProbe)
@@ -142,7 +142,7 @@ def test_retirement_cannot_cross_an_active_frame_safe_point():
         initial.rollback()
 
 
-def test_retired_callback_reports_missing_without_executing_old_body():
+def test_retired_callback_reports_missing_without_executing_old_body(callback_scope):
     owner = _RetirementProbe()
     owner.calls = []
     initial = _publish_initial(_RetirementProbe)

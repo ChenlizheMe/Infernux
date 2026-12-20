@@ -11,7 +11,8 @@ import pytest
 
 from infernux import lib
 from infernux.batch import batch_read, batch_write, create_batch_handle
-from tests.python.test_integration_physics import _collider_authoring_project, _physics_play
+if __name__ != "__main__":
+    from tests.python.test_integration_physics import _collider_authoring_project, _physics_play
 
 
 def targets_in(scene, mode):

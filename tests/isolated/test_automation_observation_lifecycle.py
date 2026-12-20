@@ -38,7 +38,7 @@ def host(project, *, lease=90):
     registry = OperationRegistry()
     state = {"value": 1}
     registry.register(operation("test.audit.read", OperationKind.QUERY, "Read mutable state",
-                                lambda: state, capability="test.read"))
+                                lambda: state, capability="test.read", thread="any"))
     bridge = AutomationBridge(project, registry=registry, session_lease_seconds=lease)
     try:
         yield bridge, AutomationClient(project), state
@@ -90,7 +90,7 @@ def test_turn_reports_include_pending_real_state_without_extending_the_window(tm
     with host(tmp_path) as (bridge, engine, state):
         release = Event()
         bridge.registry.register(operation("test.audit.pending", OperationKind.QUERY, "Pending read",
-                                            lambda: release.wait(3) and {"ready": True}, capability="test.read"))
+                                            lambda: release.wait(3) and {"ready": True}, capability="test.read", thread="any"))
         try:
             watch = engine.observe("test.audit.pending")
             engine.report(watch["id"], "chat", reports=2, mode="turns")
@@ -107,7 +107,7 @@ def test_provider_replacement_retires_query_instead_of_rebinding_old_observation
         watch = ready(engine)
         engine.report(watch, "chat", reports=4, mode="changes")
         replacement = operation("test.audit.read", OperationKind.QUERY, "A different current provider",
-                                lambda: {"value": 99}, capability="test.read")
+                                lambda: {"value": 99}, capability="test.read", thread="any")
         bridge.registry.register(replacement)
         snapshot = engine.observation(watch, after=1, timeout=2)
         assert snapshot["status"] == "closed" and snapshot["value"] is None
@@ -124,7 +124,7 @@ def test_terminal_capture_releases_signal_and_report_lifetimes(tmp_path):
             reads.append(1)
             return {"status": "completed", "terminal": True, "output_path": "published.png"}
         bridge.registry.register(operation("infernux.capture.status", OperationKind.QUERY, "Completed capture",
-                                            capture_status, capability="capture.read"))
+                                            capture_status, capability="capture.read", thread="any"))
         watch = engine.observe("infernux.capture.status")
         snapshot = engine.observation(watch["id"], after=0)
         assert snapshot["status"] == "ready" and snapshot["terminal"]
@@ -254,7 +254,7 @@ def test_disconnect_keeps_running_job_handle_and_applied_effect(tmp_path, mcp_se
             state["value"] = 17
             return dict(state)
         bridge.registry.register(operation("test.audit.work", OperationKind.WORKFLOW, "Owned job",
-                                            work, capability="test.write"))
+                                            work, capability="test.write", thread="any"))
         async def scenario():
             async with Client(mcp_server_factory(tmp_path)) as client:
                 result = await client.call_tool("operation_submit", {"operation": "test.audit.work", "arguments": {}})
@@ -282,7 +282,7 @@ def test_timed_out_world_write_is_applied_once_and_never_replayed(tmp_path):
             release.wait(3)
             return dict(state)
         bridge.registry.register(operation("test.audit.write", OperationKind.COMMAND, "One world write",
-                                            write, capability="test.write"))
+                                            write, capability="test.write", thread="any"))
         impatient = AutomationClient(tmp_path, timeout=0.1)
         try:
             with pytest.raises(AutomationError) as error:

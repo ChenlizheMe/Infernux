@@ -24,6 +24,7 @@ from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 from infernux.renderstack.effect_slot import EffectSlot
 from infernux.core.asset_ref import RenderEffectRef
 from tests.python.test_play_enter_recovery import authoring_project, playing_clone
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 from infernux.lib import (
     SceneManager,
@@ -348,10 +349,11 @@ def test_asset_registry_cpu_residency_budget_respects_live_and_explicit_pins(eng
     larger_payload = b"P6\n4 2\n255\n" + bytes(range(24))
     sources[0].write_bytes(larger_payload)
     assert asset_database.reimport_asset(str(sources[0]))
+    assert registry.get_asset_residency(guids[0]).runtime_version == first_record.runtime_version + 1
     assert registry.reload_asset(guids[0]) is True
     updated_first_record = registry.get_asset_residency(guids[0])
     assert first.pixel_format == "bc1_rgba_srgb"
-    assert updated_first_record.runtime_version == first_record.runtime_version + 1
+    assert updated_first_record.runtime_version == first_record.runtime_version + 2
     assert updated_first_record.cpu_bytes == first_record.cpu_bytes
     first_record = updated_first_record
     assert registry.total_cpu_bytes == baseline_cpu_bytes + first_record.cpu_bytes + second_record.cpu_bytes
@@ -658,8 +660,8 @@ class TestComponentLifecycle:
         assert scene.find("PlayModeDynamicMesh") is owner
         assert mesh.convex is True
 
-    def test_inactive_component_awakens_once_and_orders_enable_disable_and_destruction(self, scene):
-        SceneManager.instance().play()
+    def test_inactive_component_awakens_once_and_orders_enable_disable_and_destruction(self, simulation):
+        scene = simulation.scene
         events = []
 
         class Probe(InxComponent):
@@ -689,8 +691,8 @@ class TestComponentLifecycle:
         scene.process_pending_destroys()
         assert events == ["disable", "destroy"]
 
-    def test_component_added_during_update_joins_next_frame_snapshot(self, scene):
-        sm = SceneManager.instance()
+    def test_component_added_during_update_joins_next_frame_snapshot(self, simulation):
+        scene = simulation.scene
         events = []
 
         class SpawnedComponent(InxComponent):
@@ -723,11 +725,9 @@ class TestComponentLifecycle:
         go = scene.create_game_object("StartTimingGO")
         go.add_component(SpawnerComponent)
 
-        sm.play()
-        sm.pause()
         events.clear()
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         assert events == [
             "spawner_update",
@@ -737,12 +737,15 @@ class TestComponentLifecycle:
             "spawner_late_update",
         ]
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         assert events[-2:] == ["spawner_late_update", "spawned_late_update"]
 
-    def test_shared_scheduler_owns_python_update_dispatch(self, scene, runtime_scheduler):
-        sm = SceneManager.instance()
+    def test_shared_scheduler_owns_python_update_dispatch(self, simulation):
+        from infernux.engine.runtime_worlds import current_world_runtime
+
+        scene = simulation.scene
+        runtime_scheduler = current_world_runtime().scheduler
 
         class ProbeComponent(InxComponent):
             def update(self, delta_time: float):
@@ -750,20 +753,24 @@ class TestComponentLifecycle:
 
         component = scene.create_game_object("DispatchProbe").add_component(ProbeComponent)
 
-        sm.play()
-        sm.pause()
         runtime_scheduler.reset_profiler()
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         counters = runtime_scheduler.profiler_snapshot()
-        # Update and the physics-pre/post and animation boundaries enter the
-        # shared frame. Only Update has an authored invoker in this probe.
-        assert counters["native_phase_dispatches"] == 4
+        # The first 60 Hz frame has not reached the 50 Hz physics boundary.
+        assert counters["native_phase_dispatches"] == 2
         assert counters["phase_dispatches"] == 1
         assert component.last_delta_time == pytest.approx(1.0 / 60.0)
 
-    def test_disabled_component_coroutine_continues_until_its_game_object_deactivates(self, scene):
+        runtime_scheduler.reset_profiler()
+        simulation.frames(1)
+        counters = runtime_scheduler.profiler_snapshot()
+        assert counters["native_phase_dispatches"] == 4
+        assert counters["phase_dispatches"] == 1
+
+    def test_disabled_component_coroutine_continues_until_its_game_object_deactivates(self, simulation):
+        scene = simulation.scene
         events = []
 
         class Probe(InxComponent):
@@ -780,22 +787,19 @@ class TestComponentLifecycle:
             def update(self, delta_time):
                 events.append("update")
 
-        manager = SceneManager.instance()
-        manager.play()
-        manager.pause()
         owner = scene.create_game_object("CoroutineOwner")
         component = owner.add_component(Probe)
         component.enabled = False
         events.clear()
-        manager.step(1.0 / 60.0)
+        simulation.frames(1)
         assert events == ["continued"]
         owner.active = False
         owner.active = True
-        manager.step(1.0 / 60.0)
+        simulation.frames(1)
         assert events == ["continued"]
 
-    def test_awake_exception_disables_component(self, scene):
-        SceneManager.instance().play()
+    def test_awake_exception_disables_component(self, simulation):
+        scene = simulation.scene
         events = []
 
         class ProbeComponent(InxComponent):
