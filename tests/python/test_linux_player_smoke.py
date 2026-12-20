@@ -47,10 +47,12 @@ def test_gameplay_control_ready_requires_started_runtime_and_unpaused_input():
     module = _module()
 
     assert not module._gameplay_control_ready({"gameplay_ready": False})
-    assert module._gameplay_control_ready({"gameplay_ready": True, "scene_manager_paused": False})
-    assert not module._gameplay_control_ready({"gameplay_ready": True, "scene_manager_paused": True})
+    assert not module._gameplay_control_ready({"gameplay_ready": True, "scene_frame_completed": False})
+    ready = {"gameplay_ready": True, "scene_frame_completed": True}
+    assert module._gameplay_control_ready({**ready, "scene_manager_paused": False})
+    assert not module._gameplay_control_ready({**ready, "scene_manager_paused": True})
     assert module._gameplay_control_ready(
-        {"gameplay_ready": True, "scene_manager_paused": True},
+        {**ready, "scene_manager_paused": True},
         allow_paused=True,
     )
 

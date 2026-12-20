@@ -169,7 +169,9 @@ def _published_press_motion(press, observation, args):
 def _gameplay_control_ready(
     observation: dict[str, Any], *, allow_paused: bool = False
 ) -> bool:
-    return bool(observation.get("gameplay_ready")) and (
+    # During startup the player can run script initialization while the first
+    # scene submission is still pending. A wall-clock key press can expire there.
+    return bool(observation.get("gameplay_ready") and observation.get("scene_frame_completed")) and (
         allow_paused or not bool(observation.get("scene_manager_paused"))
     )
 

@@ -1283,7 +1283,8 @@ def _observe_motion_state(
     from infernux.scene import GameObjectQuery
 
     native = engine.get_native_engine()
-    scene = SceneManager.instance().get_active_scene()
+    manager = SceneManager.instance()
+    scene = manager.get_active_scene()
     objects: dict[str, Any] = {}
     for name in object_names:
         obj = GameObjectQuery.find(name)
@@ -1301,6 +1302,9 @@ def _observe_motion_state(
     return {
         "scene_name": str(getattr(scene, "name", "") or ""),
         "renderer_frame": int(frame.get("frame", 0) or 0),
+        "runtime_frame_count": int(manager.runtime_frame_count),
+        "fixed_time": float(manager.fixed_time),
+        "completed_fixed_step_index": int(manager.completed_fixed_step_index),
         "objects": objects,
     }
 
