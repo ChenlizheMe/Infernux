@@ -450,8 +450,18 @@ void TestSelfWriteHistoryTracksPublishedRevisions()
     // Rewriting the current bytes in place also changes the file revision.
     store.WriteAndWait(path.u8string(), "same bytes");
     const auto savedModified = std::filesystem::last_write_time(path);
-    { std::ofstream file(path); file << "same bytes"; }
-    std::filesystem::last_write_time(path, savedModified);
+    const auto savedState = store.CaptureFileState(path.u8string());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    // Some Windows volumes give adjacent writes the same change time. Establish
+    // a distinct revision before testing the self-write history lookup.
+    do {
+        { std::ofstream file(path); file << "same bytes"; }
+        std::filesystem::last_write_time(path, savedModified);
+        if (!(store.CaptureFileState(path.u8string()) == savedState))
+            break;
+        Require(std::chrono::steady_clock::now() < deadline, "volume did not expose a distinct change time");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (true);
     Require(!store.IsCurrentDiskSelfWrite(path.u8string()), "same-byte external rewrite matched a self-write");
     store.Shutdown();
     std::filesystem::remove(path);

@@ -186,7 +186,9 @@ void TestScriptSavedDuringEditorStartup()
         registry.PopulateAssetDatabaseLoaders();
         auto *db = registry.GetAssetDatabase();
         db->Refresh();
-        const auto path = infernux::FromFsPath(script);
+        // Windows runners can expose an 8.3 TEMP alias. The catalog reports
+        // the canonical source path in concurrent-save diagnostics.
+        const auto path = infernux::ResolveFilesystemPath(infernux::FromFsPath(script));
         const auto guid = db->GetGuidFromPath(path);
         Require(!guid.empty(), "initial script missing");
         for (bool afterPreparation : {true, false}) {
@@ -228,7 +230,9 @@ void TestScriptSavedDuringEditorStartup()
             try {
                 (void)db->TryCommitRefresh();
             } catch (const std::runtime_error &error) {
-                rejected = std::string(error.what()).find(path) != std::string::npos;
+                if (std::string(error.what()).find(path) == std::string::npos)
+                    throw;
+                rejected = true;
                 break;
             }
         }
