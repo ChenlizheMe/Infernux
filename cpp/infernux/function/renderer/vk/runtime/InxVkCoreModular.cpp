@@ -1665,90 +1665,68 @@ void InxVkCoreModular::AppendBackendFrameProfileSummary(std::ostream &oss)
     uint64_t shadowCalls = 0, shadowEligible = 0, shadowIssued = 0, shadowActualDraws = 0;
     GetDrawSubCounters(filteredCalls, filteredEligible, filteredIssued, filteredActualDraws, shadowCalls,
                        shadowEligible, shadowIssued, shadowActualDraws);
-    oss << "
-        DrawFrame : Acquire =
-        " << (drawSub[0] / n) << "ms RecordAndSubmit =
-            " << (drawSub[1] / n)
-            << "ms Publish=" << (drawSub[2] / n) << "ms Present=" << (drawSub[3] / n) << "ms"
-            << " GPUFrameWait=" << (drawSub[4] / n) << "ms"
-            << "
-            Filtered : total =
-                " << (drawSub[5] / n) << "ms filter =
-                    " << (drawSub[6] / n)
-                    << "ms sort=" << (drawSub[7] / n) << "ms draw=" << (drawSub[8] / n) << "ms"
-                    << " calls/frame=" << (static_cast<double>(filteredCalls) / n) << " eligible/call="
-                    << (filteredCalls ? static_cast<double>(filteredEligible) / static_cast<double>(filteredCalls)
-                                      : 0.0)
-                    << " issued/call="
-                    << (filteredCalls ? static_cast<double>(filteredIssued) / static_cast<double>(filteredCalls) : 0.0)
-                    << " vkDraws/frame=" << (static_cast<double>(filteredActualDraws) / n)
-                    << "
-                    Shadow : total = " << (drawSub[9] / n) << "ms filter =
-                        " << (drawSub[10] / n) << "ms
-                        "
-                        << " sort=" << (drawSub[12] / n) << "ms cull=" << (drawSub[13] / n) << "ms"
-                        << " upload=" << (drawSub[14] / n) << "ms batch=" << (drawSub[15] / n) << "ms"
-                        << " calls/frame=" << (static_cast<double>(shadowCalls) / n) << " eligible/call="
-                        << (shadowCalls ? static_cast<double>(shadowEligible) / static_cast<double>(shadowCalls) : 0.0)
-                        << " issued/call="
-                        << (shadowCalls ? static_cast<double>(shadowIssued) / static_cast<double>(shadowCalls) : 0.0)
-                        << " vkDraws/frame=" << (static_cast<double>(shadowActualDraws) / n)
-                        << "
-                        RenderGraph
-        : barrier = "
-                    << (rgProfile.executeCalls ? rgProfile.barrierMs / static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << "ms begin="
-                    << (rgProfile.executeCalls ? rgProfile.beginPassMs / static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << "ms callback="
-                    << (rgProfile.executeCalls ? rgProfile.callbackMs / static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << "ms end="
-                    << (rgProfile.executeCalls ? rgProfile.endPassMs / static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << "ms passes/exec="
-                    << (rgProfile.executeCalls
-                            ? static_cast<double>(rgProfile.passCount) / static_cast<double>(rgProfile.executeCalls)
-                            : 0.0)
-                    << " gfx/exec="
-                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.graphicsPassCount) /
-                                                     static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << " barrierCalls/exec="
-                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.barrierCallCount) /
-                                                     static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << " rhiPipeline/exec="
-                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBinds) /
-                                                     static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << " skipped="
-                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBindSkips) /
-                                                     static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0)
-                    << " rhiGroups/exec="
-                    << (rgProfile.executeCalls
-                            ? static_cast<double>(rgProfile.rhiGroupBinds) / static_cast<double>(rgProfile.executeCalls)
-                            : 0.0)
-                    << " skipped="
-                    << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiGroupBindSkips) /
-                                                     static_cast<double>(rgProfile.executeCalls)
-                                               : 0.0);
+    oss << "\n  DrawFrame: Acquire=" << (drawSub[0] / n) << "ms RecordAndSubmit=" << (drawSub[1] / n)
+        << "ms Publish=" << (drawSub[2] / n) << "ms Present=" << (drawSub[3] / n) << "ms"
+        << " GPUFrameWait=" << (drawSub[4] / n) << "ms"
+        << "\n    Filtered: total=" << (drawSub[5] / n) << "ms filter=" << (drawSub[6] / n)
+        << "ms sort=" << (drawSub[7] / n) << "ms draw=" << (drawSub[8] / n) << "ms"
+        << " calls/frame=" << (static_cast<double>(filteredCalls) / n) << " eligible/call="
+        << (filteredCalls ? static_cast<double>(filteredEligible) / static_cast<double>(filteredCalls) : 0.0)
+        << " issued/call="
+        << (filteredCalls ? static_cast<double>(filteredIssued) / static_cast<double>(filteredCalls) : 0.0)
+        << " vkDraws/frame=" << (static_cast<double>(filteredActualDraws) / n)
+        << "\n    Shadow: total=" << (drawSub[9] / n) << "ms filter=" << (drawSub[10] / n) << "ms"
+        << " sort=" << (drawSub[12] / n) << "ms cull=" << (drawSub[13] / n) << "ms"
+        << " upload=" << (drawSub[14] / n) << "ms batch=" << (drawSub[15] / n) << "ms"
+        << " calls/frame=" << (static_cast<double>(shadowCalls) / n) << " eligible/call="
+        << (shadowCalls ? static_cast<double>(shadowEligible) / static_cast<double>(shadowCalls) : 0.0)
+        << " issued/call=" << (shadowCalls ? static_cast<double>(shadowIssued) / static_cast<double>(shadowCalls) : 0.0)
+        << " vkDraws/frame=" << (static_cast<double>(shadowActualDraws) / n) << "\n    RenderGraph: barrier="
+        << (rgProfile.executeCalls ? rgProfile.barrierMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
+        << "ms begin="
+        << (rgProfile.executeCalls ? rgProfile.beginPassMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
+        << "ms callback="
+        << (rgProfile.executeCalls ? rgProfile.callbackMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
+        << "ms end="
+        << (rgProfile.executeCalls ? rgProfile.endPassMs / static_cast<double>(rgProfile.executeCalls) : 0.0)
+        << "ms passes/exec="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.passCount) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " gfx/exec="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.graphicsPassCount) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " barrierCalls/exec="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.barrierCallCount) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " rhiPipeline/exec="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.rhiPipelineBinds) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " skipped="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.rhiPipelineBindSkips) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " rhiGroups/exec="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.rhiGroupBinds) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0)
+        << " skipped="
+        << (rgProfile.executeCalls
+                ? static_cast<double>(rgProfile.rhiGroupBindSkips) / static_cast<double>(rgProfile.executeCalls)
+                : 0.0);
     if (gpuTimestamps.available) {
-        oss << "
-            GPU #" << gpuTimestamps.serial << ':';
-            for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i)
-        {
+        oss << "\n    GPU #" << gpuTimestamps.serial << ':';
+        for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i) {
             const auto &sample = gpuTimestamps.samples[i];
             oss << ' ' << sample.Name() << '=' << sample.milliseconds << "ms";
         }
     }
     if (!topPassProfiles.empty()) {
-        oss << "
-            CallbackTop : ";
-                          for (const auto &entry : topPassProfiles)
-        {
+        oss << "\n    CallbackTop:";
+        for (const auto &entry : topPassProfiles) {
             oss << ' ' << entry.name << '=' << (drawN ? entry.totalMs / n : 0.0) << "ms(" << entry.calls << ')';
         }
     }
