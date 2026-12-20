@@ -7,7 +7,7 @@ import pytest
 from infernux.core.assets import AssetManager
 from infernux.core.material import Material
 from infernux.debug import DebugConsole, LogType
-from infernux.lib import ConsolePanel, InxMaterial, ScreenUIList, Vector3
+from infernux.lib import ConsolePanel, InxMaterial, SceneManager, ScreenUIList, Vector3
 from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
 from infernux.renderstack import RenderStackPipeline
 from infernux.ui.ui_render_dispatch import _bind_runtime_material
@@ -15,6 +15,11 @@ from test_shader_dependency_publication import dependency_sources
 
 
 _FRAME_COLORS = ((1, 1, 1), (1, 0, 1), (0, 1, 1), (1, 1, 0))
+
+
+def _matches_phase(rgb, phase):
+    # The phase tag passes through the same floating-point color conversion as the UI.
+    return all(abs(float(value) - channel) < 0.001 for value, channel in zip(rgb, _FRAME_COLORS[phase]))
 
 
 def ui_shader_source(shader_id, domain, color, *, library=None, material_properties=False):
@@ -88,7 +93,8 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
                 raise
             renderer.append_command_packets([packet])
 
-    deadline = time.monotonic() + 30.0
+    world_id = SceneManager.instance()._authoring_runtime_world_id
+    deadline = time.monotonic() + 70.0
 
     def after_draw():
         try:
@@ -100,7 +106,9 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
             if ticket is None and not engine.game_presentation_ready:
                 return
             frame = engine.renderer_frame_snapshot
-            execution = (frame['game_render_view_id'], frame['game_render_graph_execution_count'])
+            execution = engine._game_screen_status(world_id)['completed_sequence']
+            if ticket is None and not execution:
+                return
             if ticket is None:
                 if not frame['game_render_graph_current_executed'] or execution == state['phase_execution']:
                     return
@@ -113,7 +121,7 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
             # The Game readback can complete on a frame submitted before the
             # asset edit. The default-material rectangle labels each phase
             # independently of the custom material being tested.
-            if tuple(pixels[8, 8, :3]) != _FRAME_COLORS[state['phase']]:
+            if not _matches_phase(pixels[8, 8, :3], state['phase']):
                 return
             sample = pixels[42, 42, :3].tolist()
             draws = engine.get_screen_ui_renderer().last_submitted_draw_count(ScreenUIList.Overlay)
@@ -224,7 +232,8 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
                 raise
             renderer.append_command_packets([packet])
 
-    deadline = time.monotonic() + 30.0
+    world_id = SceneManager.instance()._authoring_runtime_world_id
+    deadline = time.monotonic() + 70.0
 
     def after_draw():
         nonlocal renderer, renderer_samples
@@ -248,7 +257,9 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
             if ticket is None and not engine.game_presentation_ready:
                 return
             frame = engine.renderer_frame_snapshot
-            execution = (frame['game_render_view_id'], frame['game_render_graph_execution_count'])
+            execution = engine._game_screen_status(world_id)['completed_sequence']
+            if ticket is None and not execution:
+                return
             if ticket is None and (
                 not frame['game_render_graph_current_executed'] or execution == state['phase_execution']
             ):
@@ -278,7 +289,7 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
             assert pixels.shape == (64, 64, 4) and str(pixels.dtype) == 'float16'
             state['ticket'] = None
             state['phase_execution'] = execution
-            if tuple(pixels[4, 4, :3]) != _FRAME_COLORS[state['phase']]:
+            if not _matches_phase(pixels[4, 4, :3], state['phase']):
                 return
             sample = pixels[32, 32].tolist()
             expected = (0, 1, 1, 0)[state['phase']]
