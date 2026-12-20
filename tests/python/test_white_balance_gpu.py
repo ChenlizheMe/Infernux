@@ -4,6 +4,7 @@ import struct
 
 import numpy as np
 import pytest
+from tests.gpu.renderer_fixture import GameFrames
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, Vector3
@@ -93,9 +94,13 @@ def test_white_balance_fullscreen_parameter_domain(engine, scene, tmp_path, monk
         ticket = None
         samples, failures = [], []
 
+        frames = GameFrames(engine)
+
         def after_draw():
             nonlocal frame, changed, phase, ticket
             try:
+                if not frames.advance():
+                    return
                 frame += 1
                 assert frame < 500, samples
                 execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]

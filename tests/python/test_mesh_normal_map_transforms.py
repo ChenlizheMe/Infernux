@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import pytest
+from tests.gpu.renderer_fixture import GameFrames
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel
@@ -105,9 +106,13 @@ def test_uv0_normal_mapping_matches_cpu_baked_geometry(
         ticket = None
         failures = []
 
+        frames = GameFrames(engine)
+
         def after_draw():
             nonlocal phase, frame, mesh_ready_execution, ticket
             try:
+                if not frames.advance():
+                    return
                 frame += 1
                 assert frame < 400, case.results
                 if ticket is None:

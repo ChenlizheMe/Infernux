@@ -11,7 +11,7 @@ from infernux.lib import _Infernux
 
 @pytest.fixture(scope="module")
 def cull_kernels(engine):
-    path = Path(__file__).resolve().parents[2] / "cpp/infernux/function/renderer/particle/ParticleGpuCuller.cpp"
+    path = Path(__file__).resolve().parents[2] / "cpp/infernux/function/renderer/particle/shader_sources/ParticleGpuCullerSources.h"
     source = path.read_text(encoding="utf-8")
     common = re.search(r'CommonBindings\s*=\s*R"slang\((.*?)\)slang";', source, re.S).group(1)
     compiled = {}
@@ -60,7 +60,8 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
     indices = np.arange(capacity, dtype=np.uint32)[::-1].copy()
     if case == "invalid_indices":
         indices[::3] = capacity + 5
-    metadata = np.zeros((capacity if ribbon else 1, 28), np.uint32)
+    # Eight float4/uint4 fields, including the previous-position history.
+    metadata = np.zeros((capacity if ribbon else 1, 32), np.uint32)
     if case == "ribbon_breaks":
         metadata[:, 16] = np.arange(capacity, dtype=np.uint32) // 17
         metadata[::11, 18] = 1

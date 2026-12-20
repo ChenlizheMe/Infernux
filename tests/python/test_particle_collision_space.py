@@ -20,7 +20,8 @@ from infernux.particle import (
     pack_gpu_particle_parameters,
 )
 from infernux.particle import gpu_backend as backend
-from infernux.particle.kernel_ir import ParticleKernelFunction
+from infernux.particle._gpu_shader_prelude import _COMPUTE_COMMON
+from infernux.particle.kernel_ir import KernelInstruction, KernelOperand, ParticleKernelFunction
 from test_particle_gpu_backend import _compile_sources
 
 
@@ -99,22 +100,28 @@ def _conversion_probe(kernel, conversion):
         if instruction.result_id in wanted:
             selected.append(instruction)
             wanted.update(operand.value_id for operand in instruction.operands)
+    # Keep the sliced result live through dead-code elimination and read it
+    # through an update-stage attribute write, just like a particle graph.
+    store = KernelInstruction(
+        "store_attribute",
+        operands=(KernelOperand(conversion.result_type, conversion.result_id),),
+        immediates=(("attribute", "probe"),),
+    )
     function = ParticleKernelFunction(
-        emitter.update.stage, tuple(reversed(selected)), (), ()
+        emitter.update.stage, (*reversed(selected), store), (), ("probe",)
     )
     slots, _ = backend._parameter_slot_layout(kernel.parameters)
     compiler = backend._StageCompiler(
         emitter,
-        backend._attribute_fields(emitter),
+        (("probe", conversion.result_type, "converted"),),
         {},
         kernel.events,
         0,
         parameter_slots=slots,
     )
     body, _ = compiler.compile(function)
-    result = compiler._values[conversion.result_id]
     return (
-        backend._COMPUTE_COMMON
+        _COMPUTE_COMMON
         + f"""
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4> result_values;
 [[vk::binding(1, 0)]] StructuredBuffer<uint4> parameter_words;
@@ -125,11 +132,13 @@ struct Transforms {{
     column_major float4x4 world_to_simulation;
 }};
 [[vk::binding(2, 0)]] StructuredBuffer<Transforms> transform_values;
+struct ProbeState {{ float3 converted; }};
 [shader("compute")][numthreads(1, 1, 1)]
 void main() {{
+    ProbeState state;
     Transforms transforms = transform_values[0];
 {body}
-    result_values[0] = float4({result}, 1.0);
+    result_values[0] = float4(state.converted, 1.0);
 }}
 """
     )

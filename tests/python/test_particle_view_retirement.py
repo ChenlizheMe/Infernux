@@ -1,6 +1,6 @@
 """Camera churn must release view bindings while resident particles keep drawing."""
 import json
-import time
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
@@ -8,18 +8,21 @@ import pytest
 import infernux as inx
 from infernux.core.asset_ref import ParticleGraphRef
 from infernux.core.assets import AssetManager
-from infernux.lib import CameraClearFlags, ConsolePanel, SceneManager, Vector3, vec4f
+from infernux.lib import CameraClearFlags, ConsolePanel, Vector3, vec4f
 from infernux.particle import ParticleScriptCompiler
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
-from tests.gpu.shared_camera_gpu_test import MONITOR, Monitor, Router
-from tests.python.test_particle_camera_layers import ParticleLayerPipeline, layer_source
+from tests.python.test_play_enter_recovery import authoring_project
+from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
+from tests.gpu.renderer_fixture import GameFrames
+from tests.gpu.shared_camera_gpu_test import MONITOR, Monitor
+from tests.python.test_particle_camera_layers import ParticleLayerPipeline, ParticleLayerRouter, layer_source
 
 
 @pytest.mark.parametrize('kind,sort', [
     ('sprite', 'none'), ('sprite', 'back_to_front'), ('ribbon', 'none'),
     ('mesh', 'none'), ('mesh', 'back_to_front'),
 ])
-def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, monkeypatch, kind, sort):
+def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, monkeypatch, kind, sort, authoring_project):
     database = engine.get_asset_database()
     monkeypatch.setattr(AssetManager, '_engine', engine)
     monkeypatch.setattr(AssetManager, '_asset_database', database)
@@ -33,7 +36,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
         assets.append(path)
         return result.guid
 
-    import_asset('Monitor.frag', MONITOR)
+    import_asset('Monitor.frag.py', MONITOR)
     graph_path = tmp_path / 'Resident.particlegraph'
     ParticleScriptCompiler().parse(layer_source(kind, sort)).save(str(graph_path))
     result = AssetManager.import_asset(str(graph_path), database=database)
@@ -63,52 +66,49 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
 
     retained_owner, retained = camera(0)
     transient_owner, transient = camera(1)
-    monitor = scene.create_game_object('View Retirement Monitor').add_component('Camera')
+    monitor = scene.create_game_object('Particle Layer Monitor').add_component('Camera')
     monitor.culling_mask, monitor.depth = 0, -1
     scene.main_camera = monitor
-    router = Router()
+    router = ParticleLayerRouter()
     router.shared = ParticleLayerPipeline('forward')
     router.monitor = Monitor()
     # The monitor reads only the retained producer. A destroyed camera's target
     # deliberately has no producer, so importing it would invalidate the frame.
     router.monitor.builds, router.monitor.targets = 0, [targets[0], targets[0]]
-    router.monitor_id = monitor.component_id
     owner = scene.create_game_object('Resident Particles')
     owner.layer = 7
     component = owner.add_py_component(inx.ParticleSystem())
-    manager, console = SceneManager.instance(), ConsolePanel()
+    console = ConsolePanel()
+    component.play_on_awake = False
+    component.graph = ParticleGraphRef(guid=graph_guid)
+    frames = GameFrames(engine)
+    playback = ExitStack()
     install_runtime_service('gpu-particles', engine)
     frame, changed, ticket, request = 0, 0, None, None
     failures, results = [], []
-    initial_batch = retained_view = None
-    seen_cameras = {transient.component_id}
+    initial_batch = retained_view = bindings_per_view = None
     # 16 destroy/recreate cycles, with a live independent camera throughout.
     phase_count = 33
     try:
-        engine.set_render_pipeline(router)
         engine.resize_game_render_target(128, 64)
         engine.set_game_camera_enabled(True)
         engine.set_scene_view_visible(False)
-        manager.play()
-        manager.pause()
-        engine.set_play_mode_rendering(True)
-        component.graph = ParticleGraphRef(guid=graph_guid)
-        component.awake()
-        # Keep the retained geometry in view across the long churn sequence.
+        scene = playback.enter_context(playing_particle_world(authoring_project, 128, 64, router))
+        retained = scene.find('Particle View 0').get_component('Camera')
+        transient_owner = scene.find('Particle View 1')
+        transient = transient_owner.get_component('Camera')
+        seen_cameras = {transient.component_id}
+        component = scene.find('Resident Particles').get_component(inx.ParticleSystem)
         component.set_parameter('drift', 0.0)
-        if not component.play():
-            deadline = time.monotonic() + 5.0
-            while component._has_unpublished_candidate() and time.monotonic() < deadline:
-                engine.tick(0.0)
-                component.update(0.0)
-            assert component.play(), component.last_compile_error or component.runtime_diagnostics()
+        assert component.play(), component.last_compile_error or component.runtime_diagnostics()
+        changed = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
 
-        def update(_delta):
-            component.update(1. / 120.)
-
+        @particle_callback(authoring_project)
         def after_draw():
-            nonlocal frame, changed, ticket, request, transient_owner, transient, initial_batch, retained_view
+            nonlocal frame, changed, ticket, request, transient_owner, transient, initial_batch, retained_view, bindings_per_view
             try:
+                if not frames.advance():
+                    return
                 frame += 1
                 assert frame < 1200, results
                 execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
@@ -130,7 +130,13 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                                         frame=frame, output=output, batch=runtime['batch_id']))
                     (tmp_path / 'particle-view-retirement.json').write_text(json.dumps(results), encoding='utf-8')
                     assert counts[0] > 20 and (transient is None or counts[1] > 20), results
-                    assert output['resident_view_binding_count'] == (1 if transient is None else 2), results
+                    # Each camera has one globals binding per in-flight frame.
+                    # Removal must free its entire share on every churn cycle.
+                    bindings = output['resident_view_binding_count']
+                    if bindings_per_view is None:
+                        assert bindings > 0 and bindings % 2 == 0
+                        bindings_per_view = bindings // 2
+                    assert bindings == bindings_per_view * (1 if transient is None else 2), results
                     assert output['visible_count'] == (1 if kind == 'ribbon' else 2), output
                     assert output['sorter_allocated'] == (sort != 'none'), output
                     if initial_batch is None:
@@ -142,7 +148,6 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                     assert not [entry for entry in console._get_visible_log_snapshot(1000)
                                 if entry['level'] in ('ERROR', 'FATAL', 'WARN', 'WARNING')]
                     if len(results) == phase_count:
-                        engine.exit()
                         return
                     if transient is not None:
                         scene.destroy_game_object(transient_owner)
@@ -154,27 +159,22 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                     changed, ticket = execution, None
             except BaseException as error:
                 failures.append(error)
-                engine.exit()
 
-        engine.set_pre_scene_update_callback(update)
         engine.set_post_draw_callback(after_draw)
-        engine.run()
+        run_particle_frames(authoring_project, lambda: failures or len(results) == phase_count)
         if failures:
             raise failures[0]
         assert len(results) == phase_count and len(seen_cameras) == 17
     finally:
-        engine.set_pre_scene_update_callback(None)
         engine.set_post_draw_callback(None)
         component._remove_native_batch()
-        engine.set_render_pipeline(None)
-        engine.set_play_mode_rendering(False)
-        router.dispose()
-        manager.stop()
-        assert remove_runtime_service('gpu-particles', engine)
         retained.render_to_texture = False
         retained.target_texture = None
         if transient is not None:
             transient.render_to_texture = False
             transient.target_texture = None
+        playback.close()
+        router.dispose()
+        assert remove_runtime_service('gpu-particles', engine)
         for path in assets:
             assert database.delete_asset(str(path))

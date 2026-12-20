@@ -100,8 +100,8 @@ class Clock(shader.fullscreen):
     assert "import inx_frame;" not in definition.generated_source
     for target in definition.compile()["targets"]:
         globals = next(resource for resource in target["resources"] if resource["name"] == "inx_globals")
-        assert (globals["set"], globals["binding"], globals["value"]["byte_size"]) == (2, 0, 144)
-        assert [field["offset"] for field in globals["value"]["fields"]] == list(range(0, 144, 16))
+        assert (globals["set"], globals["binding"], globals["value"]["byte_size"]) == (2, 0, 160)
+        assert [field["offset"] for field in globals["value"]["fields"]] == list(range(0, 160, 16))
     with pytest.raises(SyntaxError, match="takes no arguments"):
         parse_shader(source.replace("time()", "shader.frame_time(1.0)"), str(tmp_path / "invalid.frag.py"), "invalid")
 
@@ -125,8 +125,10 @@ class View(shader.fullscreen):
     assert "import inx_frame;" in library  # The type annotation alone imports its owner.
     for target in definition.compile()["targets"]:
         globals = next(resource for resource in target["resources"] if resource["name"] == "inx_globals")
-        assert globals["value"]["byte_size"] == 144
-        assert (globals["value"]["fields"][-1]["name"], globals["value"]["fields"][-1]["offset"]) == ("view_options", 128)
+        assert globals["value"]["byte_size"] == 160
+        assert [(f["name"], f["offset"]) for f in globals["value"]["fields"][-2:]] == [
+            ("view_options", 128), ("raster_jitter_pixels", 144),
+        ]
     with pytest.raises(SyntaxError, match="takes no arguments"):
         parse_shader(source.replace("shader.view()", "shader.view(1)"), path, "view")
     with pytest.raises(SyntaxError, match="Unknown shader stage input"):
@@ -158,7 +160,7 @@ class Grid(shader.frag):
     for target in definition.compile()["targets"]:
         assert {(entry["name"], entry["stage"]) for entry in target["entries"]} == {
             ("vertex_main", "vertex"), ("fragment_main", "fragment"),
-            ("fragment_transparent_behind", "fragment"), ("fragment_transparent_front", "fragment"),
+            ("vertex_main_visible", "vertex"),
         }
         locations = {(resource["set"], resource["binding"]): resource for resource in target["resources"]}
         assert {(0, 0), (1, 5), (2, 1), (2, 2), (2, 3)} <= locations.keys()
@@ -623,7 +625,7 @@ def test_sky_projection_belongs_to_the_selected_vertex_asset():
         assert definition.info["depth_write"] is False
         assert definition.vertex_source == str(vertex.resolve())
         for target in definition.compile()["targets"]:
-            assert {entry["name"] for entry in target["entries"] if entry["stage"] == "vertex"} == {"vertex_main"}
+            assert {entry["name"] for entry in target["entries"] if entry["stage"] == "vertex"} == {"vertex_main", "vertex_main_visible"}
             assert "fragment_main" in {entry["name"] for entry in target["entries"]}
             camera = next(resource for resource in target["resources"] if resource["name"] == "inx_view")
             assert (camera["set"], camera["binding"]) == (1, 5)
@@ -684,7 +686,7 @@ class Depth(shader.{domain}):
     assert "InxFragmentOutput fragment_main(" in definition.generated_source
     expected = {"vertex_main", "fragment_main"}
     if domain == "frag":
-        expected.update(("fragment_transparent_behind", "fragment_transparent_front"))
+        expected.add("vertex_main_visible")
     for target in definition.compile()["targets"]:
         assert {entry["name"] for entry in target["entries"]} == expected
     with pytest.raises(SyntaxError, match="FragmentOutput.depth requires float"):

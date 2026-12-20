@@ -270,7 +270,8 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
         return
 
     assert lighting._shader_name == "infernux/internal/deferred_linear_lighting"
-    parameters = {"diffuse_intensity": 1.0, "diffuse_saturation": 1.0, "ssao_strength": 0.5, "ssao_contrast": 1.0}
+    parameters = {"diffuse_intensity": 1.0, "diffuse_saturation": 1.0, "ssao_strength": 0.5, "ssao_contrast": 1.0,
+                  "ssao_contact_offset": pytest.approx(0.1), "ssao_min_visibility": pytest.approx(0.4)}
     assert lighting._parameters == parameters
     visibility = graph.get_pass_result("gbuffer").sample("ambient_visibility")
     primary = graph.get_pass_result("gbuffer").sample("ray_primary_surface")
@@ -586,6 +587,7 @@ def test_tracer_replacement_controls_the_entire_graph_and_diffuse_reconstruction
     assert passes["DeferredLightingPass"]._shader_name == "infernux/internal/deferred_linear_lighting"
     assert passes["DeferredLightingPass"]._parameters == {
         "diffuse_intensity": 1.0, "diffuse_saturation": 1.0, "ssao_strength": 0.5, "ssao_contrast": 2.0,
+        "ssao_contact_offset": pytest.approx(0.1), "ssao_min_visibility": pytest.approx(0.4),
     }
     assert passes["DeferredLightingPass"]._input_bindings["diffuse_irradiance"] == "project/irradiance"
 

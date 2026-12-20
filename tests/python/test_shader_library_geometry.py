@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import pytest
+from tests.gpu.renderer_fixture import GameFrames
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel
@@ -142,9 +143,13 @@ def test_authored_material_library_geometry(engine, scene, tmp_path, monkeypatch
         ticket = None
         failures = []
 
+        frames = GameFrames(engine)
+
         def after_draw():
             nonlocal phase, frame, changed, ticket
             try:
+                if not frames.advance():
+                    return
                 frame += 1
                 assert frame < 400, case.results
                 execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
@@ -204,9 +209,13 @@ class Resident(shader.frag):
     ticket = None
     failures = []
 
+    frames = GameFrames(engine)
+
     def after_draw():
         nonlocal phase, frame, changed, ticket
         try:
+            if not frames.advance():
+                return
             frame += 1
             assert frame < 100
             # Keep submitting changed camera data instead of reusing a static list.

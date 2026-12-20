@@ -2,7 +2,10 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
-from renderer_fixture import GameFrames
+if __package__:
+    from .renderer_fixture import GameFrames
+else:
+    from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f
