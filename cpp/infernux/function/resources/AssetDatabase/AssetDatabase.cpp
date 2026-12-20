@@ -1775,8 +1775,16 @@ void AssetDatabase::MoveMetadata(const std::string &oldPath, const std::string &
     if (authored)
         authored->UpdateFilePath(newPath);
     const auto &sidecar = authored ? *authored : *movedMeta;
-    if (oldExists && sameMetadata && ToFsPath(oldMetaPath).filename() != ToFsPath(newMetaPath).filename())
+    if (oldExists && sameMetadata && ToFsPath(oldMetaPath).filename() != ToFsPath(newMetaPath).filename()) {
         fs::rename(ToFsPath(oldMetaPath), ToFsPath(newMetaPath));
+        // A case-only rename can advance the change time. Accept only that
+        // change on the same file and keep the atomic check for later edits.
+        const auto renamed = CaptureAtomicFileState(newMetaPath);
+        if (destinationState.revision && renamed.revision)
+            destinationState.revision->changed = renamed.revision->changed;
+        if (!(renamed == destinationState))
+            throw std::runtime_error("asset metadata changed during case-only rename: " + newMetaPath);
+    }
     DocumentWriteOptions options;
     options.expectedFileState = destinationState;
     options.writeScope = writeScope;

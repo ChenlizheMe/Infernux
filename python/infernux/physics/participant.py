@@ -358,7 +358,8 @@ def _activate_components(attached, *, activate=True):
         if instance._is_destroyed or instance._get_bound_native_component() is not native:
             continue
         identity = component_world_id(instance)
-        if identity != int(manager._authoring_runtime_world_id):
+        # Prefab previews bind authored components without a simulation world.
+        if identity != int(manager._authoring_runtime_world_id) and not target.scene.is_preview:
             handle = manager._get_runtime_world_handle(identity)
             if handle is None or handle.state not in {'preparing', 'ready'}:
                 return
