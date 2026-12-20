@@ -257,28 +257,35 @@ def test_m11_multimodel_program_submit_bake_and_training_fusions(engine, play_ho
 
         def advance_at_60_hz(request):
             deadline = time.monotonic() + 10.0
+            opportunities = 0
             while not request.done:
                 started = time.monotonic()
                 assert started < deadline, (request.status, request.reason)
                 play_host.tick(1.0 / 60.0)
+                opportunities += 1
                 # The owner profiles GPU completion in host opportunities.
                 # A fixed simulation delta alone does not pace those opportunities.
                 if not request.done:
                     delay = 1.0 / 60.0 - (time.monotonic() - started)
                     if delay > 0:
                         time.sleep(delay)
+            return opportunities
 
         play_host.work_budget = nn.Budget(owner_ns=10_000_000)
         with closing(ExecutionScope()) as exec_scope, exec_scope.activate():
             req_cal = ppo_step.submit(obs, tgt, ret, result_device="cpu")
-            advance_at_60_hz(req_cal)
+            calibration_frames = advance_at_60_hz(req_cal)
             assert req_cal.status == "published", (req_cal.status, req_cal.reason)
             loss1 = float(req_cal.result.detach().numpy())
             assert np.isfinite(loss1)
 
-            req_budget = ppo_step.submit(obs, tgt, ret, finish_within_frames=64, result_device="cpu")
-            advance_at_60_hz(req_budget)
+            # Software Vulkan may need one receipt per dispatch. Size the
+            # window from this device's calibration and allow one publication tick.
+            window = max(64, calibration_frames + 1)
+            req_budget = ppo_step.submit(obs, tgt, ret, finish_within_frames=window, result_device="cpu")
+            elapsed = advance_at_60_hz(req_budget)
             assert req_budget.status == "published", (req_budget.status, req_budget.reason)
+            assert elapsed <= window
             loss2 = float(req_budget.result.detach().numpy())
             assert np.isfinite(loss2)
 

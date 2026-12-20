@@ -66,10 +66,13 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
 
     class Host(RenderPipelineCallback):
         def render(self, context, camera):
+            nonlocal rendered_phase
             stack.render(context, camera)
+            rendered_phase = phase
 
     host = Host()
     phase = 0
+    rendered_phase = None
     frames = 0
     pending = None
     observations = []
@@ -107,7 +110,7 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
             engine.exit()
 
     def after_draw():
-        nonlocal phase, frames, pending, old_revision, old_executions, old_calls
+        nonlocal phase, frames, pending, old_revision, old_executions, old_calls, rendered_phase
         try:
             if pending is not None:
                 return
@@ -116,6 +119,14 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
             executed = snapshot["game_render_graph_current_executed"]
             executions = snapshot["game_render_graph_execution_count"]
             observations.append((phase, executions))
+            if phase in (1, 2):
+                assert executions == old_executions, (phase, old_executions, snapshot)
+                assert tuple(old_module.calls) == old_calls
+            # A UI draw can occur between invalidation and the next camera
+            # callback. Check retirement throughout, but count actual attempts.
+            if rendered_phase != phase:
+                return
+            rendered_phase = None
             if phase == 0:
                 if not executed:
                     return
@@ -124,9 +135,7 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
                 old_executions = executions
                 old_calls = tuple(old_module.calls)
             elif phase in (1, 2):
-                assert executions == old_executions, (phase, old_executions, snapshot)
                 assert state.description is None and state.build_failed
-                assert tuple(old_module.calls) == old_calls
             elif phase == 3:
                 assert state.description is not None, (state.build_failed, state.pipeline_error, sys.modules['NativePipelineSource'].calls)
                 assert state.description.source_revision != old_revision
