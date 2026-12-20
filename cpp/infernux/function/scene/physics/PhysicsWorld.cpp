@@ -448,7 +448,6 @@ void PhysicsWorld::FinishFixed(PhysicsDomain &domain)
     domain.cpuParticipants.clear();
     domain.requestedMotion.clear();
     domain.stepCompleted = true;
-    domain.cpuFixedQueryWrite.reset();
 }
 void PhysicsWorld::CaptureCpuPoses(PhysicsDomain &domain, bool fixed) const
 {
@@ -1092,6 +1091,11 @@ PhysicsWorld::StepDomainsParallel(const std::vector<PhysicsDomain *> &domains, f
                     }
                 },
                 JobDomain::Physics, JobPriority::Critical);
+            // PrepareCpuFixed acquired these locks on the owner thread. Release
+            // them here, after all workers join and before a callback can stop
+            // or query any other world in the batch.
+            for (auto *domain : cpuDomains)
+                domain->cpuFixedQueryWrite.reset();
             for (size_t i = 0; i < cpuDomains.size(); ++i) {
                 auto *domain = cpuDomains[i];
                 if (finishFailures[i]) {
@@ -1112,6 +1116,7 @@ PhysicsWorld::StepDomainsParallel(const std::vector<PhysicsDomain *> &domains, f
                     continue;
                 service(*domain, [&] {
                     FinishFixed(*domain);
+                    domain->cpuFixedQueryWrite.reset();
                     domain->completedFixedTicks = 1;
                     complete(*domain);
                 });
@@ -1183,6 +1188,7 @@ bool PhysicsWorld::AdvanceFixedStep(PhysicsDomain &domain, bool synchronous, boo
                 domain.stepCompleted = true;
             } else {
                 FinishFixed(domain);
+                domain.cpuFixedQueryWrite.reset();
                 domain.completedFixedTicks = 1;
             }
             return true;
