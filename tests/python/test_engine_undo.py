@@ -484,7 +484,7 @@ class TestSelectionUndoIntegration:
         SelectionService._instance = old
 
     @staticmethod
-    def _install_recording_listener():
+    def _install_recording_listener(scene_locator):
         from infernux.engine import _bootstrap_selection as module
 
         selection = module.BootstrapSelectionMixin()
@@ -495,7 +495,7 @@ class TestSelectionUndoIntegration:
         manager = UndoManager.instance()
         manager.set_context_hooks(
             lambda: EditorContextSnapshot(
-                selection=SelectionService.instance().snapshot,
+                selection=SelectionService.instance().snapshot, scene=scene_locator,
             ),
             lambda context, _phase: (
                 SelectionService.instance().apply_snapshot(
@@ -508,9 +508,9 @@ class TestSelectionUndoIntegration:
         )
         return selection
 
-    def test_chained_typed_selection_uses_one_global_cursor(self, _reset_undo_manager):
+    def test_chained_typed_selection_uses_one_global_cursor(self, _reset_undo_manager, scene_locator):
         mgr = _reset_undo_manager
-        self._install_recording_listener()
+        self._install_recording_listener(scene_locator)
         service = SelectionService.instance()
         service.select(
             SelectionTarget.scene_object(1),
@@ -563,6 +563,7 @@ class TestStructuralCommandSelectionContext:
 
     def test_delete_is_one_action_and_context_restores_selection(
         self,
+        scene_locator,
         monkeypatch,
         _reset_undo_manager,
     ):
@@ -611,7 +612,7 @@ class TestStructuralCommandSelectionContext:
             service.apply_snapshot(context.selection, record_history=False)
 
         manager.set_context_hooks(
-            lambda: EditorContextSnapshot(selection=service.snapshot),
+            lambda: EditorContextSnapshot(selection=service.snapshot, scene=scene_locator),
             _restore_context,
         )
 

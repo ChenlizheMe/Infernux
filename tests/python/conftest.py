@@ -265,6 +265,23 @@ def scene(engine):
     assert set(remaining) <= baseline_world_ids
 
 
+@pytest.fixture
+def scene_locator(scene):
+    """Record selection history under an actual scene document owner."""
+    from infernux.engine.interaction import DocumentRegistry
+    from infernux.engine.scene_manager import SceneFileManager
+
+    previous = SceneFileManager.instance()
+    files = SceneFileManager()
+    try:
+        document_id = files.register_loaded_scene(scene, "")
+        assert files.activate_loaded_scene(scene)
+        yield DocumentRegistry.instance().locate(document_id)
+    finally:
+        files.unregister_loaded_scene(scene)
+        SceneFileManager._instance = previous
+
+
 # ── per-test C++ rigidbody via scene ─────────────────────────────────────
 
 @pytest.fixture

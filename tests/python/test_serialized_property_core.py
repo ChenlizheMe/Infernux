@@ -104,7 +104,7 @@ def test_snapshot_property_transaction_normalizes_and_clears_aggregate():
         UndoManager._instance = previous
 
 
-def test_python_reference_transaction_enforces_required_component(monkeypatch):
+def test_python_reference_transaction_enforces_required_component(monkeypatch, scene):
     from infernux.components import InxComponent, serialized_field
     from infernux.lib import GameObject
     from infernux.components import ref_wrappers
@@ -115,7 +115,7 @@ def test_python_reference_transaction_enforces_required_component(monkeypatch):
     class Probe(InxComponent):
         target: GameObject = serialized_field(default=None, required_component="MeshRenderer")
 
-    component = Probe()
+    component = scene.create_game_object("Probe").add_component(Probe)
     monkeypatch.setattr(ref_wrappers.GameObjectRef, "resolve", lambda self: self.persistent_id)
     monkeypatch.setattr(
         ref_wrappers,
@@ -139,7 +139,7 @@ def test_python_reference_transaction_enforces_required_component(monkeypatch):
         UndoManager._instance = previous
 
 
-def test_python_component_multi_edit_is_one_atomic_document_action():
+def test_python_component_multi_edit_is_one_atomic_document_action(scene):
     from infernux.components import InxComponent
     from infernux.engine.interaction import make_python_component_property_transaction
     from infernux.engine.undo import UndoManager
@@ -151,7 +151,8 @@ def test_python_component_multi_edit_is_one_atomic_document_action():
         def on_validate(self):
             self._validate_count += 1
 
-    first, second = ProbeComponent(), ProbeComponent()
+    first = scene.create_game_object("First").add_component(ProbeComponent)
+    second = scene.create_game_object("Second").add_component(ProbeComponent)
     second.speed = 2.0
     previous = UndoManager._instance
     manager = UndoManager()
@@ -176,7 +177,7 @@ def test_python_component_multi_edit_is_one_atomic_document_action():
         UndoManager._instance = previous
 
 
-def test_python_property_transaction_normalizes_declared_enum_and_undo():
+def test_python_property_transaction_normalizes_declared_enum_and_undo(scene):
     from enum import Enum
     from infernux.components import InxComponent, serialized_field
     from infernux.engine.interaction import make_python_component_property_transaction
@@ -189,7 +190,7 @@ def test_python_property_transaction_normalizes_declared_enum_and_undo():
     class Probe(InxComponent):
         mode = serialized_field(Mode.WALK)
 
-    component = Probe()
+    component = scene.create_game_object("Probe").add_component(Probe)
     previous = UndoManager._instance
     manager = UndoManager()
     try:

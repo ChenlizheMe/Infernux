@@ -877,7 +877,7 @@ class TestInstantiate:
             assert restored.speed == pytest.approx(6.25)
             assert restored.wrap_distance == pytest.approx(42.0)
 
-    def test_ui_prefab_drop_with_implicit_canvas_is_one_atomic_action(self, scene, tmp_path):
+    def test_ui_prefab_drop_with_implicit_canvas_is_one_atomic_action(self, scene, tmp_path, scene_locator):
         from infernux.engine.interaction import (
             ClipboardService,
             EditorContextSnapshot,
@@ -911,7 +911,7 @@ class TestInstantiate:
             selection.apply_snapshot(context.selection, record_history=False)
 
         manager.set_context_hooks(
-            lambda: EditorContextSnapshot(selection=selection.snapshot),
+            lambda: EditorContextSnapshot(selection=selection.snapshot, scene=scene_locator),
             restore_context,
         )
         commands = SceneObjectCommandService(
@@ -1188,8 +1188,10 @@ class TestInstantiate:
             assert [entry["name"] for entry in saved["objects"]] == ["EditedAdditiveObject"]
             assert native.get_active_scene() is scene
 
+            # Activating another document retires the old scene's commands.
+            assert not undo.can_undo
             undo.undo()
-            assert additive_object.name == "AdditiveObject"
+            assert additive_object.name == "EditedAdditiveObject"
             assert native.get_active_scene() is scene
         finally:
             native.set_active_scene(scene)
@@ -1199,7 +1201,7 @@ class TestInstantiate:
             set_project_root(previous_root)
 
     @pytest.mark.parametrize("immediate", (False, True))
-    def test_additive_scene_open_undo_unloads_and_redo_reloads_without_placeholder(
+    def test_additive_scene_open_does_not_record_navigation_or_leave_a_placeholder(
         self,
         scene,
         tmp_path,
@@ -1230,6 +1232,14 @@ class TestInstantiate:
 
         class _AssetDatabase:
             @staticmethod
+            def get_import_error(guid):
+                return ""
+
+            @staticmethod
+            def clear_runtime_load_failure(guid):
+                assert guid == "undoable-additive-guid"
+
+            @staticmethod
             def get_guid_from_path(path):
                 return "undoable-additive-guid" if str(path) == str(additive_path.resolve()) else ""
 
@@ -1249,6 +1259,22 @@ class TestInstantiate:
             manager.set_asset_database(_AssetDatabase())
             monkeypatch.setattr(manager, "_prepare_native_scene_swap", lambda: None)
             if immediate:
+                # A secondary failure must not cause the caller to unload the
+                # already retired candidate a second time.
+                def fail_publication(_guid):
+                    raise RuntimeError("publish failed")
+
+                def fail_report(_path, message):
+                    assert "publish failed" in message
+                    raise RuntimeError("report failed")
+
+                with monkeypatch.context() as failure:
+                    failure.setattr(manager._asset_database, "clear_runtime_load_failure", fail_publication)
+                    failure.setattr(manager, "_scene_load_failed", fail_report)
+                    with pytest.raises(RuntimeError, match="report failed"):
+                        manager.load_scene_additive_immediate(str(additive_path))
+                assert int(SceneManager.instance().scene_count) == baseline_scene_count
+                assert SceneManager.instance().get_active_scene() is scene
                 assert manager.load_scene_additive_immediate(str(additive_path)) is True
             else:
                 assert manager.open_scene_additive(str(additive_path)) is True
@@ -1258,15 +1284,11 @@ class TestInstantiate:
             loaded = tuple(native.get_scene_at(index) for index in range(int(native.scene_count)))
             additive = next(item for item in loaded if item.name == "UndoableAdditive")
             additive_world_id = int(additive.world_id)
-            assert undo.undo_description == "Open Scene UndoableAdditive Additively"
-
+            assert not undo.can_undo and not undo.can_redo
             undo.undo()
-            manager.poll_deferred_load()
-            assert native.get_scene_by_world_id(additive_world_id) is None
-            assert int(native.scene_count) == baseline_scene_count
-
             undo.redo()
-            drain_additive_load()
+            manager.poll_deferred_load()
+            assert native.get_scene_by_world_id(additive_world_id) is additive
             assert int(native.scene_count) == baseline_scene_count + 1
             assert native.get_active_scene().name == "UndoableAdditive"
             assert all(native.get_scene_at(index).name for index in range(int(native.scene_count)))

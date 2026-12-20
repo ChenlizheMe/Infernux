@@ -207,14 +207,14 @@ def test_command_disabled_noop_failure_and_missing_results_are_structured():
     assert registry.execute("missing").status is CommandStatus.NOT_FOUND
 
 
-def test_command_registry_wraps_context_changes_in_one_user_action():
+def test_command_registry_wraps_context_changes_in_one_user_action(scene_locator):
     from infernux.engine.interaction import EditorContextSnapshot
     from infernux.engine.undo import UndoManager
 
     registry, focus, selection = _registry()
     manager = UndoManager()
     manager.set_context_hooks(
-        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot),
+        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot, scene=scene_locator),
         lambda context, _phase: (
             focus.apply_snapshot(context.focus, record_history=False),
             selection.apply_snapshot(context.selection, record_history=False),

@@ -1197,23 +1197,26 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
                 clear_registries=False,
                 prepare_content=lambda: self._prepare_open_scene_content(scene, path),
             )
-            if not transaction.run_to_completion(raise_on_failure=False):
-                native.unload_scene(scene)
-                self._scene_load_failed(path, transaction.error)
-                return False
-            return self._finish_open_scene_additive(
-                scene,
-                path,
-                asset_guid=identity,
-                file_state=transaction.file_state,
-                document_reconciliation_count=transaction.document_reconciliation_count,
-                content_prepared=True,
-                content_reconciliation_count=transaction.content_reconciliation_count,
-            )
+            prepared = transaction.run_to_completion(raise_on_failure=False)
         except Exception as exc:
             native.unload_scene(scene)
             self._scene_load_failed(path, str(exc))
             return False
+        if not prepared:
+            native.unload_scene(scene)
+            self._scene_load_failed(path, transaction.error)
+            return False
+
+        # Publication owns rollback from here, even when failure reporting raises.
+        return self._finish_open_scene_additive(
+            scene,
+            path,
+            asset_guid=identity,
+            file_state=transaction.file_state,
+            document_reconciliation_count=transaction.document_reconciliation_count,
+            content_prepared=True,
+            content_reconciliation_count=transaction.content_reconciliation_count,
+        )
 
     def request_unload_scene_path(self, path: str) -> bool:
         """Queue unload for the resident Scene identified by its source path."""
