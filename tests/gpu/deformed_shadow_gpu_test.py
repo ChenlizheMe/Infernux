@@ -170,7 +170,13 @@ def main():
                     tangents[:,3] *= np.sign(np.prod(scale))
                     reference_renderer.set_inline_mesh_data(mesh_positions[1] * np.array(scale, dtype=np.float32),
                         normals, mesh_uvs, mesh_indices, 'CPU Bone Scale Reference', tangents)
-                    np.testing.assert_allclose(caster.get_world_bounds(), reference_renderer.get_world_bounds(), atol=1.e-5)
+                    # Skinned bounds include a 32-epsilon skinning interval and
+                    # outward rounding. It must enclose the CPU reference.
+                    bounds = np.array(caster.get_world_bounds())
+                    reference = np.array(reference_renderer.get_world_bounds())
+                    assert np.all(bounds[:3] <= reference[:3]) and np.all(bounds[3:] >= reference[3:])
+                    tolerance = 34 * np.finfo(np.float32).eps * np.max(np.abs(reference))
+                    np.testing.assert_allclose(bounds, reference, atol=tolerance, rtol=0)
                 else:
                     caster.enabled = phase != 0
                     choice = int(phase == 2)
@@ -186,14 +192,16 @@ def main():
             set_pipeline()
             apply()
             engine.set_game_camera_enabled(True)
-            game_frames = GameFrames(engine)
+            game_frames = GameFrames(engine, timeout=480)
 
             def after_draw():
                 nonlocal plan, scale_index, phase, frame, changed_seq, ticket, completed
                 try:
                     engine.request_full_speed_frame()
                     screen = engine._game_screen_status(world)
-                    if not game_frames.advance() or engine.pending_mesh_gpu_upload_count > 0:
+                    if not game_frames.advance():
+                        return
+                    if engine.pending_mesh_gpu_upload_count > 0:
                         changed_seq = screen['accepted_sequence']
                         return
                     if phase != 0:

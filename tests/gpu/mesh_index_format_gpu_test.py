@@ -91,7 +91,8 @@ def main() -> int:
                 try:
                     expected_format, expected_bytes = ("uint16", 12) if first_pixels is None else ("uint32", 24)
                     frame = engine.renderer_frame_snapshot
-                    execution = frame["game_render_graph_execution_count"]
+                    screen = engine._game_screen_status(scene.world_id)
+                    execution = screen["completed_sequence"]
                     if ticket is None:
                         try:
                             info = engine.get_object_mesh_index_gpu_info(probe.id)
@@ -102,8 +103,9 @@ def main() -> int:
                             # The allocation can appear before a Game draw. Capture
                             # only after Game accepts a later execution using it.
                             if format_observed_at is None:
-                                format_observed_at = execution
-                            elif execution > format_observed_at and frame["game_draw_call_count"] > 0:
+                                format_observed_at = screen["accepted_sequence"]
+                            elif (execution > format_observed_at and frame["game_draw_call_count"] > 0
+                                  and engine.game_presentation_ready):
                                 ticket = frontend.request_render_target_readback(True)
                     elif ticket.done:
                         pixels = ticket.result_numpy()

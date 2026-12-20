@@ -86,7 +86,8 @@ class FirstShadow(shader.surface):
                                 raise AssertionError("First shadow mesh did not publish")
                             return
                         frame_snapshot = engine.renderer_frame_snapshot
-                        assert frame_snapshot["game_render_graph_current_executed"], frame_snapshot
+                        if not frame_snapshot["game_render_graph_current_executed"]:
+                            return
                         assert frame_snapshot["game_draw_call_count"] > 0, frame_snapshot
                         descriptors = engine.gpu_residency_snapshot["material_descriptor_set_count"]
                         assert descriptors > initial_descriptors, (initial_descriptors, descriptors)

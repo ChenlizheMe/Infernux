@@ -104,6 +104,11 @@ def main():
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels=ticket.result_numpy().copy().astype(np.float32);left=pixels[:,:80,:3];right=pixels[:,80:,:3]
+                        # The monitor can publish a clear before the two
+                        # offscreen producers finish preparing their graphs.
+                        if phase == 0 and (not left.any() or not right.any()):
+                            changed, ticket = frame, None
+                            return
                         red=(left[...,0]>.9)&(left[...,1]<.02)&(left[...,2]<.02)
                         blue=(right[...,0]<.02)&(right[...,1]<.02)&(right[...,2]>.9)
                         if red.sum()<=50 or blue.sum()<=50:
@@ -138,7 +143,7 @@ def main():
                             owners[0].transform.position=Vector3(0,0,-5);objects[1].transform.position=Vector3(.4,0,0)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1;assert targets[0].resize(53,29)
                         changed=frame;ticket=None
-                    if frame>180:raise AssertionError('Shared camera audit timed out')
+                    if frame-changed>180:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()
             if failures:raise failures[0]

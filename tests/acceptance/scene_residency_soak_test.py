@@ -119,6 +119,7 @@ def main() -> int:
             play_mode = frontend.get_play_mode_manager()
             initial_scene = manager.get_active_scene()
             if initial_scene is not None:
+                scene_files.unregister_loaded_scene(initial_scene)
                 manager.unload_scene(initial_scene)
 
             state: dict[str, object] = {

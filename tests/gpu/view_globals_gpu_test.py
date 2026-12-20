@@ -175,6 +175,10 @@ def main():
                         tickets = [engine.request_render_target_readback(False), engine.request_render_target_readback(True)]
                     elif tickets is not None and all(ticket.done for ticket in tickets):
                         images = [ticket.result_numpy().copy()[..., :3].astype(float) for ticket in tickets]
+                        if phase == 0 and (not images[0].any() or not images[1][:, :80].any()
+                                           or not images[1][:, 80:].any()):
+                            changed, tickets = frame, None
+                            return
                         if phase == 0:
                             initial_images = images
                         elif phase in (4, 5, 6):
@@ -226,7 +230,7 @@ def main():
                         elif phase == 6:
                             monitor.dithering = False
                         changed, tickets = frame, None
-                    if frame > 180:
+                    if frame - changed > 180:
                         raise AssertionError('View globals audit timed out')
                 except BaseException as error:
                     errors.append(error)

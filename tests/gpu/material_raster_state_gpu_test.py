@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, RenderPipelineCallback, SceneManager, Vector3
@@ -102,9 +103,12 @@ def main():
             near,far=materials[:2]
             baseline=None
 
+            game_frames = GameFrames(native)
             def after_draw():
                 nonlocal phase,frames,changed,ticket,complete,baseline,pipeline
                 try:
+                    if not game_frames.advance():
+                        return
                     frames+=1
                     if ticket is None and frames>=changed+10:
                         ticket=frontend.request_render_target_readback(True)

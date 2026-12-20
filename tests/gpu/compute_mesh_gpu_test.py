@@ -143,6 +143,8 @@ def main():
             def after_draw():
                 nonlocal frames
                 try:
+                    if not engine.renderer_frame_snapshot["scene_render_graph_execution_count"]:
+                        return
                     frames += 1
                     if frames == 32:
                         frame = engine.renderer_frame_snapshot

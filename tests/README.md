@@ -88,6 +88,17 @@ CTest runs native C++ tests. Hosted desktop CI also runs the software Vulkan gat
 and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
+The Windows gate builds a pinned SwiftShader with patches in
+`scripts/setup/patches/`. The optimizer patch keeps the shadow sampling loops
+intact. The resolve patch limits dynamic MSAA resolves to the render area.
+When updating this driver, check the partial resolve readback in
+`infernux.render_graph_queue_replay` and the packaged Windows Player smoke test.
+
+The mesh domain audits check that an incompatible material shows the error
+surface on first use and retains its last valid rendering after an edit.
+The deformation audits compare all 15 combinations of pipeline, sample count
+and scale. Allow time for cold CPU shader compilation in those tests.
+
 The surface-discard suite compares authored clip coverage with a half-quad
 geometry reference in Forward, Forward+, Deferred and a separate depth pass.
 It checks the receiver shadow and toggles the material alpha threshold independently.

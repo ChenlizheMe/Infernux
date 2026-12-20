@@ -57,6 +57,8 @@ def main(continuous=False):
             def after_draw():
                 nonlocal frames, published, settled, peak_pending
                 try:
+                    if not engine.renderer_frame_snapshot["scene_render_graph_execution_count"]:
+                        return
                     frames += 1
                     if frames == 32:
                         frame = engine.renderer_frame_snapshot

@@ -41,6 +41,7 @@ def main() -> int:
             scene_files = engine._headless_scene_file_manager
             initial_scene = manager.get_active_scene()
             if initial_scene is not None:
+                scene_files.unregister_loaded_scene(initial_scene)
                 manager.unload_scene(initial_scene)
             scene = manager.create_scene("ComputePhysicsExchange")
             manager.set_active_scene(scene)

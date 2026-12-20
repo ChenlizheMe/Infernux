@@ -45,6 +45,8 @@ def main() -> None:
             def after_draw() -> None:
                 nonlocal frames, destroyed, settled, expected_bytes_after_destroy
                 try:
+                    if not engine.renderer_frame_snapshot["scene_render_graph_execution_count"]:
+                        return
                     frames += 1
                     if frames == 24:
                         frame = engine.renderer_frame_snapshot

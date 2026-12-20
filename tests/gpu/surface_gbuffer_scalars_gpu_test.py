@@ -1,6 +1,7 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel,InxMaterial,SceneManager,Vector3
@@ -59,6 +60,8 @@ class ScalarPipeline(DefaultDeferredPipeline):
     name='Tutorial Canonical GBuffer Scalars'
     def __init__(self, route):
         super().__init__()
+        # Identity is compared pixel for pixel across edits and recreation.
+        self.temporal_aa = False
         self.route = route
     def define_topology(self,g):
         self.builds += 1
@@ -111,9 +114,12 @@ with tempfile.TemporaryDirectory(prefix='infernux-gbuffer-scalar-contract-') as 
         create_quad('Right Quad', .7)
         frontend.set_render_pipeline(pipeline);native.set_game_camera_enabled(True)
         frame=0;changed=0;phase=0;ticket=None;initial=None
+        game_frames = GameFrames(native)
         def after_draw():
             global frame,changed,phase,ticket,initial,complete
             try:
+                if not game_frames.advance():
+                    return
                 frame+=1
                 if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:

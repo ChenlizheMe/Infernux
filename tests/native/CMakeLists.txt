@@ -1028,7 +1028,7 @@ if(INFERNUX_BUILD_TESTS)
     set_tests_properties(infernux.deformed_pbr_lighting_gpu PROPERTIES
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
         LABELS "requires_vulkan_device"
-        TIMEOUT 60
+        TIMEOUT 510
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
     foreach(_skinned_contract deformed_tangent_frame deformed_shadow motion_blur)
@@ -1043,6 +1043,11 @@ if(INFERNUX_BUILD_TESTS)
             ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
             LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
             FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
+        if(_skinned_contract STREQUAL "deformed_shadow")
+            # Both deformation audits compile five pipeline/MSAA combinations
+            # and compare all 15 scale variants on software Vulkan.
+            set_tests_properties(${_skinned_test} PROPERTIES TIMEOUT 510)
+        endif()
     endforeach()
     foreach(_skin_instances 1 2)
         set(_skin_motion_test "infernux.skinned_motion_${_skin_instances}_gpu")

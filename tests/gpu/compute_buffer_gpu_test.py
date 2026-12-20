@@ -26,8 +26,9 @@ def verify_async_readback() -> None:
                 values.get_data_async(offset=offset, count=257).get_data().numpy(), expected[offset:offset + 257],
             )
         after = inx.compute.statistics()
-        # Each accepted readback owns one private staging allocation.
-        assert after.staging_allocation_count - before.staging_allocation_count == 12
+        # Sequential requests can reuse a staging buffer after its last reader.
+        assert after.readback_request_count - before.readback_request_count == 12
+        assert after.staging_allocation_count - before.staging_allocation_count <= 1
 
         # Completed but unconsumed snapshots remain independent, even if newer
         # writes and readbacks have passed through the same source buffer.
