@@ -1,6 +1,7 @@
 #include "ViewLighting.h"
 
 #include <cmath>
+#include <cstring>
 #include <function/renderer/RenderWorld.h>
 #include <limits>
 
