@@ -174,6 +174,7 @@ class EffectParameterContext:
         self._topology_serial = g._topology_serial
         self._pass_result_revision = g._pass_result_revision
         self._pass_results = dict(g._pass_results)
+        self._pass_result_scopes = tuple(g._pass_result_scopes)
         self._display_encoded_outputs = set(g._display_encoded_outputs)
         self._geometry_buffer_requirements = g._geometry_buffer_requirements
         self._options = (
@@ -315,6 +316,7 @@ class EffectParameterContext:
             ) = self._options
             g._name_scopes.clear()
             g._effect_resource_scopes.clear()
-            g._pass_result_scopes.clear()
+            # Repeated edits must still see the stage that owns this mount.
+            g._pass_result_scopes[:] = self._pass_result_scopes
             g._order_prefix = ()
         return passes, structure

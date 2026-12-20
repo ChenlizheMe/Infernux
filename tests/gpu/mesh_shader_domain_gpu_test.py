@@ -41,13 +41,16 @@ def main():
             pipeline.shadow_resolution = 256
             if args.pipeline != 'deferred':
                 pipeline.msaa_samples = 1
+            else:
+                # This test compares the retained publication byte for byte.
+                pipeline.temporal_aa = False
             frontend.set_render_pipeline(pipeline)
             scene = SceneManager.instance().get_active_scene()
             for obj in scene.get_root_objects():
                 scene.destroy_game_object(obj)
             camera = scene.create_game_object('Domain Camera')
             camera.transform.position = Vector3(0, 0, -5)
-            camera.add_component('Camera')
+            camera.add_component('Camera').dithering = False
             sun = scene.create_game_object('Domain Sun')
             sun.transform.euler_angles = Vector3(35, 25, 0)
             sun.add_component('Light').shadows = LightShadows.Hard

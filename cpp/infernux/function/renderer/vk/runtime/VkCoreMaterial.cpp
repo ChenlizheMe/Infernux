@@ -297,11 +297,17 @@ void InxVkCoreModular::PrepareMaterialAuthoring(const std::shared_ptr<InxMateria
         // Keep the complete accepted values/layout together; never attach an
         // old shader ABI to the newly authored fields of an incompatible pair.
         auto accepted = material->m_cachedRenderPublication.lock();
+        if (!accepted)
+            accepted = material->m_rejectedRenderPublication;
         if (!accepted || !accepted->GetSelectedShaderArtifact() ||
             accepted->GetSelectedShaderArtifact()->domain != ShaderProgramDomain::Mesh) {
-            material->m_selectedShaderArtifact.reset();
-            material->ReportShaderProgramError(error.what());
-            throw;
+            // A cold mismatch has no prior layout. Publish a complete error
+            // surface so unrelated objects and cameras can still be extracted.
+            if (material->GetFragShaderName() == "infernux/internal/error")
+                throw;
+            const auto surface = InxMaterial::CreateErrorMaterial();
+            PrepareMaterialAuthoring(surface);
+            accepted = surface->CaptureRenderPublication();
         }
         material->m_selectedShaderArtifact.reset();
         material->m_rejectedRenderPublication = std::move(accepted);
