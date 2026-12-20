@@ -421,6 +421,42 @@ def test_background_dependency_install_publishes_on_editor_owner_thread(site_ins
         worker.join(2)
 
 
+def test_package_publication_waits_for_catalog_owner(site_install, monkeypatch):
+    from infernux.engine.interaction import EditorInteractionCore
+    from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService
+
+    core = EditorInteractionCore()
+    manager, _ = site_install
+    database = SimpleNamespace(project_root=manager.project_root, _watcher_import_pending=True,
+                               model_reimport_pending=False, refresh_pending=False)
+    result = SimpleNamespace(reference="test/example", error="")
+    published, observed = [], []
+    monkeypatch.setattr(manager, "engine", SimpleNamespace(get_asset_database=lambda: database))
+    monkeypatch.setattr(manager, "install_source", lambda *args, **kwargs: result)
+
+    def finalize(reference):
+        published.append(reference)
+        return result
+
+    monkeypatch.setattr(manager, "finalize_background_install", finalize)
+    service = PluginInstallProgressService()
+    assert service.begin_package(manager=manager, label="example", action="source",
+                                 observer=lambda ref, message: observed.append(ref))
+    transaction = service._transaction
+    transaction.presented_phase = "opening"
+    service.post_present_tick()
+    assert transaction.worker_done.wait(3)
+    transaction.presented_phase = "running"
+    service.post_present_tick()
+    transaction.presented_phase = "complete"
+    service.post_present_tick()
+    assert not published and not observed and service.is_active
+    database._watcher_import_pending = False
+    service.post_present_tick()
+    assert published == observed == [result.reference]
+    assert not service.is_active and core.modals.active_modal_id != service.MODAL_ID
+
+
 def test_install_owner_shutdown_cancels_site_request_before_join_and_registry_publication(site_install, monkeypatch):
     from infernux.engine.interaction import EditorInteractionCore
     from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService

@@ -27,6 +27,7 @@ class _PluginInstallTransaction:
     work: Callable[[Callable[[str, float, str], None]], object]
     complete: Callable[[bool, object | None, str], None]
     owner_engine: object | None = None
+    publication_database: object | None = None
     phase: str = "opening"
     stage: str = "preparing"
     progress: float | None = None
@@ -129,6 +130,7 @@ class PluginInstallProgressService:
         work: Callable[[Callable[[str, float, str], None]], object],
         complete: Callable[[bool, object | None, str], None],
         requires_edit_mode: bool = True,
+        publication_database=None,
     ) -> bool:
         if requires_edit_mode and self.reject_during_play(label):
             return True
@@ -142,6 +144,7 @@ class PluginInstallProgressService:
             work=work,
             complete=complete,
             owner_engine=Application._current_engine(),
+            publication_database=publication_database,
             history=[t("plugins.install_progress.preparing")],
         )
         self._transaction = transaction
@@ -204,7 +207,8 @@ class PluginInstallProgressService:
                 with owner.enter():
                     observer(reference, message)
 
-        return self._begin(label=label, work=work, complete=complete)
+        return self._begin(label=label, work=work, complete=complete,
+                           publication_database=manager._editor_asset_database())
 
     def cancel(self) -> bool:
         """Only an unstarted install can be cancelled without a disk transaction.
@@ -326,6 +330,14 @@ class PluginInstallProgressService:
                     transaction.history.append(t("plugins.install_progress.complete"))
                 return
             if transaction.phase == "complete":
+                # The watcher can pick up the worker's files before we publish
+                # the package. Let the owner finish that write in normal frames
+                # before starting the package's catalog refresh.
+                database = transaction.publication_database
+                if database is not None and (
+                    database._watcher_import_pending or database.model_reimport_pending or database.refresh_pending
+                ):
+                    return
                 self._finish(True, "")
         except Exception as exc:
             Debug.log_error(f"Plugin operation failed for {transaction.label}: {type(exc).__name__}: {exc}")

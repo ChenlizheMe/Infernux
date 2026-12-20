@@ -1307,11 +1307,15 @@ class PluginManager(_PackageSourceMixin, _InstallPlanningMixin, _PythonDependenc
             paths[path_key(path)] = path
         return [paths[key] for key in sorted(paths)]
 
-    def _refresh_editor_assets(self) -> None:
+    def _editor_asset_database(self):
         if self.installation_only or threading.current_thread() is not threading.main_thread():
-            return
+            return None
         database = _asset_database(self.engine)
-        if database is not None and same_path(database.project_root, self.project_root):
+        return database if database is not None and same_path(database.project_root, self.project_root) else None
+
+    def _refresh_editor_assets(self) -> None:
+        database = self._editor_asset_database()
+        if database is not None:
             database.refresh()
 
     def _prune_package_directories(self, removed_paths: Iterable[str]) -> None:
