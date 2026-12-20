@@ -30,6 +30,7 @@ class Recovery(ParticleScript):
                                    bursts=(ParticleBurst(time=0.0, count=1),))
         def init(self, ctx, particles):
             particles.set_position((0.0, 0.0, 0.0))
+            particles.set_velocity((0.0, 0.0, 0.0))
             particles.set_size(2.0)
             particles.set_lifetime(1000.0)
         def update(self, ctx, particles):
@@ -92,6 +93,7 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
         scene = playback.enter_context(playing_particle_world(authoring_project, 64, 64, pipeline))
         component = scene.find("Particle").get_component(ParticleSystem)
         assert component.play()
+        first_execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
 
         @particle_callback(authoring_project)
         def after_draw():
@@ -100,14 +102,15 @@ def test_failed_particle_texture_recovers_without_recreating_emitter(engine, sce
                 assert time.monotonic() < deadline, colors
                 AssetManager.flush_pending_gpu_texture_reloads()
                 texture_rendered = False
+                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
                 if upload_baseline is not None and engine.completed_texture_gpu_upload_count > upload_baseline:
-                    execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
                     if publication_execution is None:
                         publication_execution = execution
                     texture_rendered = execution > publication_execution
-                # Deferred host frames also invoke this callback. Read the
-                # current target only after this world has published a Game image.
-                if ticket is None and engine.game_presentation_ready and (not colors or texture_rendered):
+                # A ready image at Play entry may still be the pre-spawn clear.
+                # Allow the same graph warmup as the other particle readbacks.
+                spawned = not colors and execution >= first_execution + 16
+                if ticket is None and engine.game_presentation_ready and (spawned or texture_rendered):
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
                     pixels = ticket.result_numpy()

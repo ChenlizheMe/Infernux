@@ -180,9 +180,13 @@ def _run_game(_data_root, _cache_root, _core_runtime_dir, _infernux_lib_dir,
     _mark_boot_phase("content_ready")
     _DEBUG_MODE = os.environ["_INFERNUX_PLAYER_DEBUG_BUILD"] == "1"
     if _DEBUG_MODE:
+        import faulthandler
+
         _debug_fh = open(os.path.join(_LOGS_DIR, _SAFE_GAME_NAME + "_debug.log"), "w", encoding="utf-8")
         sys.stdout = _debug_fh
         sys.stderr = _debug_fh
+        # Native faults bypass the Python exception handler in GUI Players.
+        faulthandler.enable(file=_debug_fh)
     if sys.platform == "win32":
         for _dll_dir in (
             _PLAYER_ROOT,
@@ -235,6 +239,7 @@ except BaseException as _exc:
 finally:
     try:
         if _debug_fh is not None:
+            faulthandler.disable()
             _debug_fh.close()
     finally:
         # The Player owns this process, including failed startup. Returning through

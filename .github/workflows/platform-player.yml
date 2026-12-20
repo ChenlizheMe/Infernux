@@ -191,6 +191,19 @@ jobs:
           python tests\acceptance\release_player_smoke.py (Join-Path $longRoot 'InfernuxPlatformFixture.exe') `
             --artifacts out\test-results\windows-release-artifacts
 
+      - name: Collect Windows Player crash location
+        if: failure()
+        shell: pwsh
+        run: |
+          $filter = @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 }
+          $faults = Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -eq 'InfernuxPlatformFixture.exe' } |
+            Select-Object TimeCreated, Message
+          if ($faults) {
+            New-Item -ItemType Directory -Path out/test-results -Force | Out-Null
+            $faults | Format-List | Out-String -Width 4096 | Tee-Object out/test-results/windows-player-faults.log
+          }
+
       - name: Upload Windows Player evidence
         if: always()
         uses: actions/upload-artifact@v4

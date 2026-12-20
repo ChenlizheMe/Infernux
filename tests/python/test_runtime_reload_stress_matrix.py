@@ -295,6 +295,10 @@ def test_cross_file_play_pause_step_reload_keeps_identity_and_switches_epoch(
     )
     from infernux.components._component_lifecycle import RuntimeExecutionScheduler
     scheduler = RuntimeExecutionScheduler(world_id=0)
+    # Drive admission from the same Play adapter as the reload transaction.
+    # A native host shut down by an earlier test no longer accepts frames.
+    scene_manager._can_continue_runtime_frame = lambda: manager.is_playing and not manager.is_paused
+    monkeypatch.setattr(scheduler, "_native_scene_manager", scene_manager)
     monkeypatch.setattr(a_first, "_game_object", objects[0])
     scheduler.register_component(a_first)
     scheduler.execute_phase("update", 0.016)

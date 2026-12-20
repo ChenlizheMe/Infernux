@@ -1088,9 +1088,9 @@ def test_synthetic_ctrl_click_edits_semantic_vector_axis(engine):
         state["gui_frame"] = frame
         state["frame"] += 1
         axis = _find_axis()
-        if not state["activated"] and axis:
-            assert axis["visible"] and axis["enabled"], axis
-            assert axis["has_click_point"], axis
+        # The first layout snapshot may precede the window's visible clip rect.
+        if (not state["activated"] and axis and axis["visible"] and axis["enabled"]
+                and axis["has_click_point"]):
             # The native registry supplies a point inside the visible item,
             # accounting for both window clipping and actual font geometry.
             x, y = (float(value) for value in axis["click_point"])
@@ -1129,7 +1129,8 @@ def test_synthetic_ctrl_click_edits_semantic_vector_axis(engine):
         engine.set_pre_scene_update_callback(None)
         engine.unregister_gui_renderable("test.synthetic_vector_axis")
 
-    assert state["axis"] is not None
+    assert state["axis"] is not None and state["axis"]["visible"] and state["axis"]["enabled"]
+    assert state["axis"]["has_click_point"]
     assert state["activated"] is True
     assert state["typed"] is True
     assert abs(probe.value[1] - 3.5) < 1e-6
