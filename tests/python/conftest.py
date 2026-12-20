@@ -71,11 +71,14 @@ def _reset_editor_interaction_state():
     )
 
     previous_core = EditorInteractionCore._instance
+    from infernux.core.asset_load_reporting import asset_load_error_presenter, set_asset_load_error_presenter
+    from infernux.engine.ui.asset_load_errors import AssetLoadErrors
     from infernux.engine.play_mode import PlayModeManager
     from infernux.engine.resources_manager import ResourcesManager
     from infernux.core.material import Material
     from infernux.renderstack.render_effect import RenderEffect
 
+    previous_errors = AssetLoadErrors.instance(), asset_load_error_presenter()
     previous_save_suppression = Material._suppress_auto_save, RenderEffect._suppress_auto_save
 
     # PlayModeManager is a process singleton, but most tests construct a
@@ -106,6 +109,9 @@ def _reset_editor_interaction_state():
         # need one create it explicitly and own it for that test.
         PlayModeManager._instance = None
         ResourcesManager._instance = previous_resources
+        # An inspector's mock database must not receive later import failures.
+        AssetLoadErrors._instance = previous_errors[0]
+        set_asset_load_error_presenter(previous_errors[1])
         # A failed transition test can deliberately leave its manager in a
         # recovery state. Its process-wide save policy belongs to that test.
         Material._suppress_auto_save, RenderEffect._suppress_auto_save = previous_save_suppression

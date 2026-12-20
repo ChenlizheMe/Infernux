@@ -47,7 +47,10 @@ def test_rigid_adjoint_matches_finite_difference_without_readback(compute_host, 
     out_p, out_v = (value.cpu().numpy() for value in outputs)
     np.testing.assert_allclose(out_p[0, :3], position[0, :3] + .05 * (velocity[0, :3] + .05 * acceleration[0, :3]))
     np.testing.assert_allclose(out_v[0, :3], velocity[0, :3] + .05 * acceleration[0, :3])
-    np.testing.assert_allclose(out_p[:, 3:], out_p[:, 3:] / np.linalg.norm(out_p[:, 3:], axis=-1, keepdims=True))
+    # Test the unit-length invariant directly. Renormalizing on the host
+    # introduces another rounding step for each float32 component.
+    lengths = np.linalg.norm(out_p[:, 3:], axis=-1)
+    np.testing.assert_allclose(lengths, 1.0, rtol=0, atol=np.finfo(out_p.dtype).eps)
 
     def objective(values):
         gpu = tuple(nn.tensor(value, device="gpu") for value in values)

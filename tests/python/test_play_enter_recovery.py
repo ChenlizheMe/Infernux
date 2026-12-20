@@ -294,7 +294,6 @@ def test_play_progress_uses_the_editor_status_bar(authoring_project, monkeypatch
             events.append((value, message))
         return set_status(message, value, *args, **kwargs)
 
-    monkeypatch.setattr(application, "_runtime_kind", role)
     monkeypatch.setattr(EngineStatus, "set", staticmethod(track_status))
     monkeypatch.setattr(busy_progress, "BusyProgress", lambda: pytest.fail("Play spawned a progress process"))
     state = authoring_project
@@ -304,8 +303,12 @@ def test_play_progress_uses_the_editor_status_bar(authoring_project, monkeypatch
         raise RuntimeError("Stop at the progress presentation boundary")
 
     monkeypatch.setattr(state.manager, "_save_scene_state", capture_preparation)
-    assert state.manager.enter_play_mode()
-    complete_transition(state)
+    # Restore the role before play_host unbinds the editor. Restoring it
+    # afterwards would leave the next test in an editor without an asset database.
+    with monkeypatch.context() as runtime:
+        runtime.setattr(application, "_runtime_kind", role)
+        assert state.manager.enter_play_mode()
+        complete_transition(state)
     assert state.manager.is_edit_mode and not state.native.is_playing()
     if role == "editor":
         assert isinstance(events[0], tuple) and events[-1] == "prepare"
