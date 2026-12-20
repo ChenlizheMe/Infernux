@@ -684,11 +684,21 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
             m_retainedScratch.push_back({key, std::move(oldEntry.contact)});
         }
         if (retainedReordered) {
-            std::stable_sort(m_retainedScratch.begin(), m_retainedScratch.end(), entryLess);
-            m_retainedScratch.erase(
-                std::unique(m_retainedScratch.begin(), m_retainedScratch.end(),
-                            [](const RetainedEntry &lhs, const RetainedEntry &rhs) { return lhs.key == rhs.key; }),
-                m_retainedScratch.end());
+            // RetainedEntry contains over-aligned Jolt poses. Sort pointers so the
+            // stable sort buffer never needs extended alignment on MSVC.
+            m_retainedOrder.clear();
+            m_retainedOrder.reserve(m_retainedScratch.size());
+            for (auto &entry : m_retainedScratch)
+                m_retainedOrder.push_back(&entry);
+            std::stable_sort(m_retainedOrder.begin(), m_retainedOrder.end(),
+                             [&](const auto *lhs, const auto *rhs) { return entryLess(*lhs, *rhs); });
+            m_previous.clear();
+            for (auto *entry : m_retainedOrder) {
+                if (m_previous.empty() || m_previous.back().key != entry->key)
+                    m_previous.push_back(std::move(*entry));
+            }
+            m_retainedOrder.clear();
+            m_previous.swap(m_retainedScratch);
         }
         for (auto &ret : m_retainedScratch) {
             ret.contact.manifold.pointOffset = frame.points.size();
@@ -716,6 +726,7 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
     JPH::ContactListener *m_material = nullptr;
     Reports::Policy m_policy;
     std::vector<RetainedEntry> m_history, m_previous, m_activeScratch, m_retainedScratch, m_nextScratch;
+    std::vector<RetainedEntry *> m_retainedOrder;
     std::vector<Reports::Frame> m_frames;
     struct alignas(64) SampleShard
     {

@@ -373,11 +373,11 @@ inline void SubmitManagedAtlasUpload(RhiDeviceT &rhiDevice, ResourceManagerT &re
     const auto ticket = submission->GetSubmissionTicket();
     texResource.SetUploadSubmission(ticket);
     rhiDevice.SetUploadSubmission(texResource.GetTexture(), ticket);
-    VkDescriptorSet descriptor{};
-    if constexpr (sizeof(VkDescriptorSet) == sizeof(uintptr_t) && std::is_pointer_v<VkDescriptorSet>)
-        descriptor = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(descriptorId));
-    else
-        descriptor = static_cast<VkDescriptorSet>(descriptorId);
+#if VK_USE_64_BIT_PTR_DEFINES
+    const auto descriptor = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(descriptorId));
+#else
+    const auto descriptor = static_cast<VkDescriptorSet>(descriptorId);
+#endif
     rhiDevice.GetDescriptorManager().SetExternalUploadSource(descriptor, ticket);
 }
 
