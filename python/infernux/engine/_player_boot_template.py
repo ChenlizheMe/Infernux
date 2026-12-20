@@ -1,4 +1,5 @@
 """Infernux Game — compiled entry point."""
+import faulthandler
 import os
 import sys
 import time
@@ -180,8 +181,6 @@ def _run_game(_data_root, _cache_root, _core_runtime_dir, _infernux_lib_dir,
     _mark_boot_phase("content_ready")
     _DEBUG_MODE = os.environ["_INFERNUX_PLAYER_DEBUG_BUILD"] == "1"
     if _DEBUG_MODE:
-        import faulthandler
-
         _debug_fh = open(os.path.join(_LOGS_DIR, _SAFE_GAME_NAME + "_debug.log"), "w", encoding="utf-8")
         sys.stdout = _debug_fh
         sys.stderr = _debug_fh
