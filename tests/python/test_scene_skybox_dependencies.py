@@ -254,16 +254,20 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
         engine.set_play_mode_rendering(True)
         world = manager._authoring_runtime_world_id
         first = engine._game_screen_status(world)["accepted_sequence"]
-        deadline = monotonic() + 180.0
+        # Each lighting change starts a fresh convergence window. On software
+        # Vulkan, the first two readbacks can consume most of the night budget.
+        phase_timeout = 180.0
+        deadline = monotonic() + phase_timeout
 
         def after_draw():
-            nonlocal ticket, first, before_strength_edit
+            nonlocal ticket, first, before_strength_edit, deadline
             try:
                 engine.request_full_speed_frame()
                 screen = engine._game_screen_status(world)
-                assert monotonic() < deadline, screen
                 phase = len(samples)
-                settled = screen["completed_sequence"] >= first + (32, 8, 64)[phase]
+                target = first + (32, 8, 64)[phase]
+                assert monotonic() < deadline, (phase, target, screen["completed_sequence"], ticket, screen)
+                settled = screen["completed_sequence"] >= target
                 if ticket is None and engine.game_presentation_ready and settled:
                     frame = engine.renderer_frame_snapshot
                     assert "Ray Diffuse Irradiance" in frame["game_render_graph_pass_names"]
@@ -287,6 +291,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
                         return
                     ticket = None
                     first = screen["accepted_sequence"]
+                    deadline = monotonic() + phase_timeout
             except BaseException as error:
                 errors.append(error)
                 engine.exit()

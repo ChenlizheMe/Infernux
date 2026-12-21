@@ -24,6 +24,9 @@ if (preflightCdpIndex >= 0 && preflightBrowserEngine !== "chromium") {
 const { chromium, firefox } = require("playwright");
 const { PNG } = require("pngjs");
 const canvasReadbacks = [];
+// Software WebGPU can spend tens of seconds draining the screen queue for a
+// single copy. Keep the compositor screenshot and game capture equally bounded.
+const captureTimeoutMs = 60000;
 
 function writeJsonAtomic(outputPath, payload) {
   if (!outputPath) return;
@@ -92,7 +95,7 @@ async function captureCanvas(canvas, outputPath) {
   if (!clip) throw new Error("The Player canvas has no visible bounds");
   // Read the compositor at its actual pixel density. Element screenshots
   // require CSS animation-frame stability before they capture the same area.
-  return canvas.page().screenshot({clip, path: outputPath});
+  return canvas.page().screenshot({clip, path: outputPath, timeout: captureTimeoutMs});
 }
 
 async function readCanvasFrame(canvas, live = false) {
@@ -100,7 +103,7 @@ async function readCanvasFrame(canvas, live = false) {
   // A page screenshot requests another browser compositor frame; on software
   // WebGPU that can time out while the game keeps presenting valid frames.
   // Keep a separate compositor gate and explicitly requested visual captures.
-  const {image, ...receipt} = await canvas.evaluate(async (target, live) => {
+  const {image, ...receipt} = await canvas.evaluate(async (target, {live, timeout}) => {
     const frame = () => globalThis.Module?._InfernuxWebGetAcceptanceFrame?.() ?? null;
     const started = performance.now();
     const frameBefore = frame();
@@ -119,7 +122,7 @@ async function readCanvasFrame(canvas, live = false) {
     captures.pending.add(id);
     try {
       while (row.status === "queued" || row.status === "capturing") {
-        if (performance.now() - started > 60000) {
+        if (performance.now() - started > timeout) {
           throw new Error(`Game capture ${id} timed out while ${row.status}`);
         }
         await new Promise(resolve => setTimeout(resolve, 16));
@@ -140,7 +143,7 @@ async function readCanvasFrame(canvas, live = false) {
       captures.pending.delete(id);
       captures.records.delete(id);
     }
-  }, live);
+  }, {live, timeout: captureTimeoutMs});
   const bitmap = PNG.sync.read(Buffer.from(image.slice(image.indexOf(",") + 1), "base64"));
   canvasReadbacks.push({...receipt, width: bitmap.width, height: bitmap.height});
   return bitmap;
