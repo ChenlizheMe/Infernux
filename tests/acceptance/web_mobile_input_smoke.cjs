@@ -95,18 +95,52 @@ async function captureCanvas(canvas, outputPath) {
   return canvas.page().screenshot({clip, path: outputPath});
 }
 
-async function readCanvasFrame(canvas) {
+async function readCanvasFrame(canvas, live = false) {
   // Color/visibility checks use the canvas's actual device-pixel bitmap.
   // A page screenshot requests another browser compositor frame; on software
   // WebGPU that can time out while the game keeps presenting valid frames.
   // Keep a separate compositor gate and explicitly requested visual captures.
-  const {image, ...receipt} = await canvas.evaluate(target => {
+  const {image, ...receipt} = await canvas.evaluate(async (target, live) => {
     const frame = () => globalThis.Module?._InfernuxWebGetAcceptanceFrame?.() ?? null;
     const started = performance.now();
     const frameBefore = frame();
-    const image = target.toDataURL("image/png");
-    return {image, frameBefore, frameAfter: frame(), started, finished: performance.now()};
-  });
+    if (!live) {
+      const image = target.toDataURL("image/png");
+      return {image, frameBefore, frameAfter: frame(), started, finished: performance.now()};
+    }
+    // WebGPU can discard the drawing buffer between presentations. Use the
+    // Player's PresentScreen capture queue to snapshot the next submitted game
+    // image in the same browser turn as the surface copy.
+    const captures = Module.infernuxCaptures ||= {next: 1, records: new Map(), pending: new Set(), encoding: 0};
+    const id = captures.next++;
+    const path = `/tmp/smoke-${id}.png`;
+    const row = {capture_id: id, source: "game", status: "queued", output_path: path};
+    captures.records.set(id, row);
+    captures.pending.add(id);
+    try {
+      while (row.status === "queued" || row.status === "capturing") {
+        if (performance.now() - started > 60000) {
+          throw new Error(`Game capture ${id} timed out while ${row.status}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 16));
+      }
+      if (row.status !== "completed") throw new Error(row.error || row.status);
+      const png = new Blob([Module.FS.readFile(path)], {type: "image/png"});
+      const image = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(png);
+      });
+      return {image, frameBefore, frameAfter: frame(), presentedFrame: row.engine_frame,
+        started, finished: performance.now()};
+    } finally {
+      if (row.status === "completed") Module.FS.unlink(path);
+      else row.status = "cancelled";
+      captures.pending.delete(id);
+      captures.records.delete(id);
+    }
+  }, live);
   const bitmap = PNG.sync.read(Buffer.from(image.slice(image.indexOf(",") + 1), "base64"));
   canvasReadbacks.push({...receipt, width: bitmap.width, height: bitmap.height});
   return bitmap;
@@ -162,10 +196,6 @@ function summarizeCanvasFrame(image) {
     lowerMeanLuminance: lowerLuminance / Math.max(1, lowerCount),
     quantizedColorCount: quantizedColors.size,
   };
-}
-
-async function measureCanvasFrame(canvas) {
-  return summarizeCanvasFrame(await readCanvasFrame(canvas));
 }
 
 function compareCanvasFrames(reference, candidate) {
@@ -591,7 +621,7 @@ async function main() {
       const captureFramePath = path.resolve(captureFrameOutput);
       fs.mkdirSync(path.dirname(captureFramePath), { recursive: true });
       await captureCanvas(canvas, captureFramePath);
-      const frame = await measureCanvasFrame(canvas);
+      const frame = summarizeCanvasFrame(await readCanvasFrame(canvas));
       if (frame.width !== expectedRenderWidth ||
           frame.height !== expectedRenderHeight) {
         throw new Error(JSON.stringify({
@@ -734,11 +764,12 @@ async function main() {
     if (!keyboardMapping.passed) {
       throw new Error(`Web keyboard mapping failed: ${JSON.stringify(keyboardMapping)}`);
     }
-    const cameraClear = verifyCameraClear ? await verifyWebCamera(page, () => readCanvasFrame(canvas), startupTimeout) : null;
+    const readGameFrame = () => readCanvasFrame(canvas, true);
+    const cameraClear = verifyCameraClear ? await verifyWebCamera(page, readGameFrame, startupTimeout) : null;
     if (cameraClear && !cameraClear.passed) {
       throw new Error(`Web camera clear failed: ${JSON.stringify(cameraClear)}`);
     }
-    const renderSettings = verifyRenderSettings ? await verifyWebRenderSettings(page, () => readCanvasFrame(canvas), startupTimeout) : null;
+    const renderSettings = verifyRenderSettings ? await verifyWebRenderSettings(page, readGameFrame, startupTimeout) : null;
     if (renderSettings && !renderSettings.passed) {
       throw new Error(`Web live render settings failed: ${JSON.stringify(renderSettings)}`);
     }
@@ -844,18 +875,18 @@ async function main() {
     let skyDifference = null;
     if (!skipFrameChecks) {
       await page.waitForTimeout(250);
-      frameBeforeActivation = await measureCanvasFrame(canvas);
+      frameBeforeActivation = summarizeCanvasFrame(await readGameFrame());
       await page.evaluate(() => {
         const loader = document.querySelector("#infernux-loader");
         if (loader) loader.style.visibility = "hidden";
       });
       await page.waitForTimeout(120);
-      const featureBaseline = await readCanvasFrame(canvas);
+      const featureBaseline = await readGameFrame();
       await setRenderDiagnostic(page, 1, false);
-      const shadowsDisabled = await readCanvasFrame(canvas);
+      const shadowsDisabled = await readGameFrame();
       await setRenderDiagnostic(page, 1, true);
       await setRenderDiagnostic(page, 0, false);
-      const skyDisabled = await readCanvasFrame(canvas);
+      const skyDisabled = await readGameFrame();
       await setRenderDiagnostic(page, 0, true);
       sceneFrame = summarizeCanvasFrame(featureBaseline);
       shadowDifference = compareCanvasFrames(featureBaseline, shadowsDisabled);
@@ -873,7 +904,7 @@ async function main() {
       return diagnostics.some((item) => item.includes("INFERNUX_WEB_AUDIO_READY"));
     }, null, { timeout: 30000 });
     await page.waitForTimeout(250);
-    const frameAfterActivation = skipFrameChecks ? null : await measureCanvasFrame(canvas);
+    const frameAfterActivation = skipFrameChecks ? null : summarizeCanvasFrame(await readGameFrame());
     let nativeMultitouch = null;
     if (verifyNativeMultitouch) {
       const touchSession = await page.context().newCDPSession(page);
@@ -1189,7 +1220,7 @@ async function main() {
       }
       fixtureUiClick = { x, y, marker: "INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY" };
     }
-    const frameAfterInput = skipFrameChecks ? null : await measureCanvasFrame(canvas);
+    const frameAfterInput = skipFrameChecks ? null : summarizeCanvasFrame(await readGameFrame());
     // Retain one actual screen-compositor gate, after the interactive/render
     // contracts have warmed the Player. Numeric edits above must not enqueue
     // another compositor copy for every color sample on software WebGPU.

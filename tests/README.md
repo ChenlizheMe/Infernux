@@ -17,6 +17,11 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Temporary authoring projects in shared tests should inject a physics settings
+recipient or restore the previous solver configuration. The pendulum momentum
+comparison fixes the Jolt baseline at 10 velocity steps and 4 position steps,
+with one collision step per 20 ms tick for both backends.
+
 Isolated simulation tests use `tests/isolated/runtime_play.py` to enter Play,
 create probes inside the runtime world, and wait for each requested fixed step
 to finish and publish. Run the contact mutation and body publication cases with
@@ -133,6 +138,12 @@ Player build and runtime commands. Work on a copy of
 `tests/fixtures/multiplatform_player` under `out/`. Its acceptance harnesses verify
 startup, input, rendered output and shutdown. Hardware audio/device acceptance
 remains separate from software-driver tests.
+
+For live Web Player checks, `web_mobile_input_smoke.cjs` requests the next game
+image from the Player capture queue during presentation. Inspect
+`canvasReadbacks[].presentedFrame` alongside the independent Chromium compositor
+sample. A paused capture reads the requested frame directly because the game
+will not submit another frame.
 
 Inspect pytest's `-ra` output: an unavailable platform, tool or device is not a
 successful validation. Keep reports and temporary probes under ignored `out/` or
