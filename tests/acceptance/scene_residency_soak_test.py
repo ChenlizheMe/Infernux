@@ -222,10 +222,27 @@ def main() -> int:
 
                 if phase == "exiting":
                     if play_mode.is_edit_mode:
-                        scene_files.unregister_loaded_scene(state["scene"])
-                        manager.unload_scene(state["scene"])
-                        state["scene"] = None
-                        state["phase"] = "empty_frame"
+                        assert not manager._runtime_world_ids
+                        state["retirement_deadline"] = time.monotonic() + 5.0
+                        state["phase"] = "retiring"
+                    return
+
+                if phase == "retiring":
+                    # The Play clone can still own all five materials after
+                    # Stop. Let normal owner turns retire it before the last
+                    # authoring Scene triggers the empty-world GPU drain.
+                    if frontend._world_runtimes:
+                        if time.monotonic() >= state["retirement_deadline"]:
+                            raise AssertionError(
+                                f"cycle {state['cycle']}: Play Worlds still retiring: "
+                                f"{tuple(frontend._world_runtimes)}"
+                            )
+                        return
+                    scene_files.unregister_loaded_scene(state["scene"])
+                    manager.unload_scene(state["scene"])
+                    state["scene"] = None
+                    state["phase"] = "empty_frame"
+                    state["retirement_deadline"] = time.monotonic() + 5.0
                     return
 
                 # A single collection may leave cyclic pybind proxy batches in
@@ -241,12 +258,11 @@ def main() -> int:
                 if retired > 32:
                     raise AssertionError(f"material retirement queue exceeded capacity: {retired}")
                 if retired:
-                    now = time.monotonic()
-                    deadline = state["retirement_deadline"]
-                    if deadline is None:
-                        state["retirement_deadline"] = now + 1.0
-                    elif now >= deadline:
-                        raise AssertionError(f"material descriptors still pending after unload: {retired}")
+                    if time.monotonic() >= state["retirement_deadline"]:
+                        raise AssertionError(
+                            f"cycle {state['cycle']}: material descriptors still pending after unload: "
+                            f"{retired}, runtime materials={residency['runtime_material_count']}"
+                        )
                     return
                 state["retirement_deadline"] = None
 

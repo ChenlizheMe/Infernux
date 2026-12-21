@@ -138,11 +138,14 @@ def test_terminal_capture_releases_signal_and_report_lifetimes(tmp_path):
 
 
 def test_expired_dead_client_releases_observations_without_frame_polling(tmp_path):
-    with host(tmp_path, lease=0.1) as (bridge, engine, state):
+    # Creation, initial observation and report registration are three real
+    # HTTP calls. The client only becomes idle after the last one returns.
+    with host(tmp_path, lease=1.0) as (bridge, engine, state):
         stopped = Event()
         bridge.queries.add_stop_listener(lambda _: stopped.set())
         watch = ready(engine)
         engine.report(watch, "disconnected", reports=9)
+        assert not stopped.is_set()
         assert stopped.wait(3), "An unreachable client must not leave a permanent world observer"
         assert watch not in bridge.queries._queries
         assert not bridge.reports._reports

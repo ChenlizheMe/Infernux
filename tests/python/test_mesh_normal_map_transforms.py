@@ -106,7 +106,9 @@ def test_uv0_normal_mapping_matches_cpu_baked_geometry(
         ticket = None
         failures = []
 
-        frames = GameFrames(engine, timeout=120.0)
+        # Include the cold deferred pipeline and all six sets of four
+        # transform/mesh uploads and pixel readbacks on software Vulkan.
+        frames = GameFrames(engine, timeout=180.0)
 
         def after_draw():
             nonlocal phase, frame, mesh_ready_execution, ticket
