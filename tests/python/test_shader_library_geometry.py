@@ -139,7 +139,8 @@ def test_authored_material_library_geometry(engine, scene, tmp_path, monkeypatch
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(case.pipeline)
         engine.set_play_mode_rendering(True)
-        phase = frame = changed = 0
+        phase = frame = 0
+        changed = None
         ticket = None
         failures = []
 
@@ -152,7 +153,15 @@ def test_authored_material_library_geometry(engine, scene, tmp_path, monkeypatch
                     return
                 frame += 1
                 assert frame < 400, case.results
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
+                # A retained output from the previous camera can already be
+                # presentation-ready at this resolution. Count only this graph.
+                graph = engine.get_camera_render_graph(case.camera.component_id)
+                if graph is None:
+                    return
+                execution = graph.execution_count
+                if changed is None or (phase == 0 and engine.pending_mesh_gpu_upload_count):
+                    changed = execution
+                    return
                 if ticket is None and engine.game_presentation_ready and execution >= changed + 6:
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:

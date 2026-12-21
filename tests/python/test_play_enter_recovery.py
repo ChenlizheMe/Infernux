@@ -75,7 +75,13 @@ def assert_authoring_restored(state):
     assert not Material._suppress_auto_save and not RenderEffect._suppress_auto_save
     assert AssetManager._runtime_data_asset_cache() is None
     assert state.host._runtime_world_session is None
-    assert not state.host._world_runtimes
+    assert not state.native._runtime_world_ids
+    # Stop must unpublish every World immediately. Graphical disposal is
+    # budgeted and can finish different Worlds on separate owner turns.
+    deadline = time.monotonic() + 10.0
+    while state.host._world_runtimes:
+        assert time.monotonic() < deadline, tuple(state.host._world_runtimes)
+        state.host.tick(0.0)
     assert not state.native._runtime_world_ids
     assert all(not domain.data_assets for domain in state.runtime_domains)
     assert state.native.get_scene_by_world_id(state.scene.world_id) is state.scene
