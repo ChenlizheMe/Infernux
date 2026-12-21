@@ -101,7 +101,6 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
         component = scene.find('Resident Particles').get_component(inx.ParticleSystem)
         component.set_parameter('drift', 0.0)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
-        changed = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
 
         @particle_callback(authoring_project)
         def after_draw():
@@ -111,8 +110,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                     return
                 frame += 1
                 assert frame < 1200, results
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
-                if ticket is None and engine.game_presentation_ready and execution >= changed + 12:
+                if ticket is None and frame >= changed + 12:
                     ticket = engine.request_render_target_readback(True)
                     request = component.request_gpu_view_diagnostics('game', retained.component_id)
                 elif ticket is not None and ticket.done:
@@ -124,6 +122,11 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                     half = pixels.shape[1] // 2
                     counts = [int(np.count_nonzero(pixels[:, side * half:(side + 1) * half, 0] > .9))
                               for side in (0, 1)]
+                    # A cold monitor can complete before its particle producer.
+                    # Establish the initial view pair before starting the 16 cycles.
+                    if not results and counts == [0, 0]:
+                        changed, ticket = frame, None
+                        return
                     runtime = component.runtime_diagnostics()
                     output = diagnostic['outputs'][0]
                     results.append(dict(phase=len(results), present=transient is not None, pixels=counts,
@@ -156,7 +159,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                         transient_owner, transient = camera(1)
                         assert transient.component_id not in seen_cameras
                         seen_cameras.add(transient.component_id)
-                    changed, ticket = execution, None
+                    changed, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
 

@@ -55,9 +55,13 @@ def particle_callback(state):
     return decorate
 
 
-def run_particle_frames(state, finished):
+def run_particle_frames(state, finished, *, frame_index=None):
     deadline = monotonic() + 60.0
+    previous = None
     while not finished():
         assert monotonic() < deadline, state.host.get_native_engine().renderer_frame_snapshot
-        # The normal component lifecycle consumes this caller-controlled delta.
-        state.host.tick(1.0 / 120.0)
+        # Identity probes must not age their burst while polling the same GPU frame.
+        current = frame_index() if frame_index is not None else None
+        advance = frame_index is None or current != previous
+        previous = current
+        state.host.tick(1.0 / 120.0 if advance else 0.0)

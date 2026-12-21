@@ -140,7 +140,7 @@ def test_live_skin_binding_follows_scene_moves_without_republishing(model, scene
                 errors.append(error)
 
         engine.set_post_draw_callback(after_draw)
-        run_particle_frames(authoring_project, lambda: errors or len(results) == 3)
+        run_particle_frames(authoring_project, lambda: errors or len(results) == 3, frame_index=lambda: frames)
         assert not errors, repr(errors)
         assert len(results) == 3
         baseline = results[0]["attributes"]["builtin.position"]
