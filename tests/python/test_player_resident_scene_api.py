@@ -118,10 +118,10 @@ def _configure_player_contract(session, catalog):
 def _activate_player(player_runtime):
     session = player_runtime.session
     assert session.activate()
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 30.0
     while session.state == "starting" and time.monotonic() < deadline:
         player_runtime.host.get_native_engine().tick(1.0 / 60.0)
-    assert session.is_playing, session.last_scene_error
+    assert session.is_playing, (session.state, session.last_scene_error)
 
 
 @pytest.fixture

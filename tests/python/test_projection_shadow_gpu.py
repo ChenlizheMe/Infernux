@@ -19,13 +19,16 @@ def test_effective_projection_shadow_pixels(engine, scene, tmp_path, path, kind)
     phase, ticket = 0, None
     phase_sequence = engine._game_screen_status(world)['accepted_sequence']
     failures, observations = [], []
-    deadline = time.monotonic() + 60
+    # Include cold pipeline creation in the first observation only.
+    deadline = time.monotonic() + 120
     try:
         def tick():
-            nonlocal phase, phase_sequence, ticket
+            nonlocal phase, phase_sequence, ticket, deadline
             try:
                 engine.request_full_speed_frame()
-                assert time.monotonic() < deadline
+                assert time.monotonic() < deadline, (
+                    case.phases[phase], phase_sequence, ticket, engine._game_screen_status(world),
+                )
                 if ticket is None:
                     screen = engine._game_screen_status(world)
                     if phase == 0 and engine.pending_mesh_gpu_upload_count:
@@ -39,6 +42,7 @@ def test_effective_projection_shadow_pixels(engine, scene, tmp_path, path, kind)
                     if phase == len(case.phases):
                         engine.exit()
                     else:
+                        deadline = time.monotonic() + 60
                         case.change(phase)
                         phase_sequence = engine._game_screen_status(world)['accepted_sequence']
                         ticket = None

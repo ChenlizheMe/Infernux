@@ -14,7 +14,9 @@ from infernux.lib import SceneManager, Vector3
 from infernux.particle import EmitterSettings, ParticleBurst, ParticleEmitterAsset, ParticleGraphAsset, ParticleParameter
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
 from tests.python.test_play_enter_recovery import authoring_project
-from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
+from tests.python.particle_gpu_fixture import (
+    playing_particle_world, particle_callback, run_particle_frames, wait_for_particle_residency,
+)
 from infernux.renderstack import RenderStackPipeline
 from test_model_animation_clips import model
 
@@ -80,6 +82,7 @@ def test_live_skin_binding_follows_scene_moves_without_republishing(model, scene
         # single burst. Subsequent scene moves must preserve its identity.
         run_particle_frames(authoring_project, completed.advance)
         component = scene.find("Particles").get_component(ParticleSystem)
+        wait_for_particle_residency(authoring_project, component)
         source_object = manager.get_scene("Particle skin source").find("Skin")
         destination = manager.get_scene("Particle skin destination")
         component.set_parameter("surface", ComponentRef(source_object.get_component("SkinnedMeshRenderer")))

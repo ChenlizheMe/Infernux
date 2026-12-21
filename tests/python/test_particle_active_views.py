@@ -39,6 +39,7 @@ def test_reserved_playing_paused_and_cleared_particle_views(engine, scene, tmp_p
     results, failures = [], []
     frames = GameFrames(engine)
     frame, changed, ticket = 0, 0, None
+    burst_request = None
     install_runtime_service('gpu-particles', engine)
     try:
         runtime_scene = runtime.enter_context(playing_particle_world(authoring_project, 128, 64, pipeline))
@@ -46,14 +47,30 @@ def test_reserved_playing_paused_and_cleared_particle_views(engine, scene, tmp_p
 
         @particle_callback(authoring_project)
         def after_draw():
-            nonlocal frame, changed, ticket
+            nonlocal frame, changed, ticket, burst_request
             try:
                 if not frames.advance():
                     return
                 frame += 1
-                assert frame < 160, results
+                assert frame < 160, (results, burst_request, component.runtime_diagnostics())
                 if frame < changed + 16:
                     return
+                phase = len(results)
+                # The cull passes can exist before the first dispatch of a new
+                # burst. Observe both particles before sampling the rendered view.
+                if phase in (1, 4) and ticket is None:
+                    if burst_request is None:
+                        burst_request = component.request_gpu_diagnostics(1)
+                        return
+                    diagnostic = component.poll_gpu_diagnostics(burst_request)
+                    if diagnostic['status'] == 'pending':
+                        return
+                    assert diagnostic['status'] == 'completed', diagnostic
+                    burst_request = None
+                    emitter = diagnostic['emitters'][0]
+                    if emitter['alive_count'] == 0:
+                        return
+                    assert emitter['alive_count'] == 2, emitter
                 if ticket is None:
                     ticket = engine.request_render_target_readback(True)
                     return
@@ -63,7 +80,6 @@ def test_reserved_playing_paused_and_cleared_particle_views(engine, scene, tmp_p
                 visible = int(np.count_nonzero(pixels[..., 0] > .9))
                 passes = engine.renderer_frame_snapshot['game_render_graph_pass_names']
                 culls = sum(name.startswith('GpuParticleCull/') for name in passes)
-                phase = len(results)
                 results.append((visible, culls))
                 assert (visible > 20 and culls == 3) if phase in (1, 2, 4) else (visible == 0 and culls == 0), results
                 if phase == 0:
@@ -73,13 +89,13 @@ def test_reserved_playing_paused_and_cleared_particle_views(engine, scene, tmp_p
                 elif phase == 2:
                     component.stop()
                 elif phase == 3:
-                    component.restart()
+                    assert component.restart()
                 changed, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
 
         engine.set_post_draw_callback(after_draw)
-        run_particle_frames(authoring_project, lambda: failures or len(results) == 5)
+        run_particle_frames(authoring_project, lambda: failures or len(results) == 5, frame_index=lambda: frame)
         if failures:
             raise failures[0]
     finally:

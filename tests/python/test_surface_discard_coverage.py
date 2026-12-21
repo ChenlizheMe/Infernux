@@ -37,7 +37,9 @@ def test_surface_discard_survives_material_alpha_clip_switch(engine, scene, tmp_
         ticket = None
         results, failures = [], []
 
-        frames = GameFrames(engine)
+        # A cold deferred pipeline can take over 60s before the first capture.
+        # Keep all eight execution windows and readbacks in the evidence.
+        frames = GameFrames(engine, timeout=180.0)
 
         def after_draw():
             nonlocal phase, frame, changed, ticket

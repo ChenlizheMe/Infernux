@@ -31,18 +31,25 @@ def _configure_forward_anti_aliasing(pipeline, samples):
 
 
 def _warm_completed_frames(engine, world, tick, count, camera_id):
-    deadline = monotonic() + 30
+    # A cold software Vulkan pipeline can take longer than the subsequent
+    # history warmup. Bound both total time and lack of execution progress.
+    end = monotonic() + 120
     graph = engine.get_camera_render_graph(camera_id)
     while graph is None:
-        assert monotonic() < deadline, engine._game_screen_status(world)
+        assert monotonic() < end, engine._game_screen_status(world)
         tick()
         graph = engine.get_camera_render_graph(camera_id)
     # Output sequence numbers identify publications, including a previous
     # camera's retained output. Warm this camera's actual graph executions.
-    target = graph.execution_count + count
-    while graph.execution_count < target:
-        assert monotonic() < deadline, engine._game_screen_status(world)
+    execution = graph.execution_count
+    target = execution + count
+    deadline = end
+    while execution < target:
+        assert monotonic() < deadline, (execution, target, engine._game_screen_status(world))
         tick()
+        if graph.execution_count > execution:
+            execution = graph.execution_count
+            deadline = min(end, monotonic() + 30)
     sequence = engine._game_screen_status(world)["accepted_sequence"]
     while engine._game_screen_status(world)["completed_sequence"] < sequence:
         assert monotonic() < deadline, engine._game_screen_status(world)

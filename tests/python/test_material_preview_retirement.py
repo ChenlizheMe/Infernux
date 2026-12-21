@@ -22,14 +22,14 @@ def pump_until(engine, check):
     engine.set_render_pipeline(pipeline)
     errors = []
     frame = 0
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 30
     try:
 
         def tick():
             nonlocal frame
             try:
                 frame += 1
-                assert time.monotonic() < deadline, engine.preview_task_snapshots
+                assert time.monotonic() < deadline, (frame, engine.preview_task_snapshots)
                 engine.request_full_speed_frame()
                 engine.pump_preview_tasks()
                 if check(frame):

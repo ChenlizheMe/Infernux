@@ -12,7 +12,9 @@ from infernux.lib import CameraClearFlags, ConsolePanel, Vector3, vec4f
 from infernux.particle import ParticleScriptCompiler
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
 from tests.python.test_play_enter_recovery import authoring_project
-from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
+from tests.python.particle_gpu_fixture import (
+    playing_particle_world, particle_callback, run_particle_frames, wait_for_particle_residency,
+)
 from tests.gpu.renderer_fixture import GameFrames
 from tests.gpu.shared_camera_gpu_test import MONITOR, Monitor
 from tests.python.test_particle_camera_layers import ParticleLayerPipeline, ParticleLayerRouter, layer_source
@@ -99,6 +101,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
         transient = transient_owner.get_component('Camera')
         seen_cameras = {transient.component_id}
         component = scene.find('Resident Particles').get_component(inx.ParticleSystem)
+        wait_for_particle_residency(authoring_project, component)
         component.set_parameter('drift', 0.0)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
 

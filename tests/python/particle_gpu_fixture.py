@@ -55,6 +55,16 @@ def particle_callback(state):
     return decorate
 
 
+def wait_for_particle_residency(state, component):
+    # Entering Play publishes the World before a cold particle pipeline
+    # necessarily has native controllers. Keep the one-shot burst at t=0.
+    deadline = monotonic() + 60.0
+    while not component.is_resident:
+        assert not component.last_compile_error, component.last_compile_error
+        assert monotonic() < deadline, component.runtime_diagnostics()
+        state.host.tick(0.0)
+
+
 def run_particle_frames(state, finished, *, frame_index=None):
     deadline = monotonic() + 60.0
     previous = None
