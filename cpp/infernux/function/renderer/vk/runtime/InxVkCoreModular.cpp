@@ -1107,12 +1107,6 @@ void InxVkCoreModular::CollectRetiredGpuResources()
 
 void InxVkCoreModular::DrainRetiredGpuResources(uint64_t timeoutNanoseconds)
 {
-    if (m_materialPipelineManagerInitialized) {
-        (void)m_materialPipelineManager.GetDescriptorManager().CollectExpiredRendererDescriptorSets();
-        (void)m_materialPipelineManager.CollectUnusedRenderData();
-    }
-    CollectUnusedMaterialTextureOwners();
-
     auto &queues = m_backend.Queues();
     const rhi::DeviceId deviceId = GetDeviceId();
     for (const rhi::QueueRole role : {rhi::QueueRole::Transfer, rhi::QueueRole::Compute, rhi::QueueRole::Graphics}) {
@@ -1125,6 +1119,14 @@ void InxVkCoreModular::DrainRetiredGpuResources(uint64_t timeoutNanoseconds)
         PollFrameSlot(slot, timeoutNanoseconds);
     if (timeoutNanoseconds > 0 && m_resourceManager.GetPendingAsyncGraphicsSubmissionCount() > 0)
         m_resourceManager.DrainAsyncGraphicsSubmissions();
+
+    // Completing a frame slot can release the last draw packet owning a
+    // material. Retire its descriptors before collecting the completed epoch.
+    if (m_materialPipelineManagerInitialized) {
+        (void)m_materialPipelineManager.GetDescriptorManager().CollectExpiredRendererDescriptorSets();
+        (void)m_materialPipelineManager.CollectUnusedRenderData();
+    }
+    CollectUnusedMaterialTextureOwners();
     CollectRetiredGpuResources();
 }
 

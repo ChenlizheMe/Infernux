@@ -590,7 +590,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Geometry or renderer dependencies can take several Host opportunities
     // to prepare. Keep their exact World source until this view consumes it.
     const auto *editorWorld = bridge.GetEditorViewedWorld();
-    const auto previousEditorFrame = bridge.AcquirePreparedEditorFrame();
+    // Borrow only for the reuse decision. A copy would pin the old Scene's
+    // materials past PrepareFrame and the empty-world drain below.
+    const auto &previousEditorFrame = bridge.AcquirePreparedEditorFrame();
     const bool reuseEditorPublication =
         sceneViewActive && editorWorld && sceneManager.IsRuntimeWorldManagementActive() && previousEditorFrame &&
         previousEditorFrame->WorldId() == editorWorld->id &&
