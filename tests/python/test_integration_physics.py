@@ -3596,7 +3596,11 @@ class TestCompoundCollider:
 def test_gpu_avbd_high_mass_ratio_pendulum_momentum_matches_cpu(scene, _physics_play, monkeypatch):
     import numpy as np
 
-    monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
+    # Use the native Jolt reference even when another project has applied its solver settings.
+    config = EngineConfig.get()
+    monkeypatch.setattr(config, "physics_collision_steps", 1)
+    monkeypatch.setattr(config, "physics_velocity_steps", 10)
+    monkeypatch.setattr(config, "physics_position_steps", 4)
     dt = 0.02
 
     ground = scene.create_game_object("FoundryGround")
