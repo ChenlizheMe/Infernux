@@ -96,7 +96,8 @@ renderer fallbacks.
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
 change journal. Stop must unpublish the Play Worlds immediately. The fixture
 waits for their deferred disposal before unloading the authoring scene, then
-allows the GPU to retire material descriptors before sampling memory. Each
+checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
+material descriptors before sampling memory. Each
 drain has a five-second limit within the 90-second CTest timeout.
 
 The Windows gate builds a pinned SwiftShader with patches in

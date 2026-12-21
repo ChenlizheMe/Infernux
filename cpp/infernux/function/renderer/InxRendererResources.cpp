@@ -488,6 +488,9 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.pendingReadbackBytes = transferStats.pendingReadbackBytes;
     snapshot.pendingReadbackCount = transferStats.pendingReadbackCount;
     snapshot.pendingGpuTransferCount = transferStats.pendingGpuTransferCount;
+    const auto &manager = SceneManager::Instance();
+    snapshot.emptyWorldDrainPending =
+        m_pendingEmptyWorldDrain && manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive();
     snapshot.uploadTimelineEnabled = transferStats.uploadTimelineEnabled;
     snapshot.timelineUploadPublicationCount = transferStats.timelineUploadPublicationCount;
     snapshot.deviceWaitIdleCount = m_vkCore->GetDeviceWaitIdleCount();

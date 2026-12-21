@@ -724,6 +724,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 result["pending_readback_bytes"] = snapshot.pendingReadbackBytes;
                 result["pending_readback_count"] = snapshot.pendingReadbackCount;
                 result["pending_gpu_transfer_count"] = snapshot.pendingGpuTransferCount;
+                result["empty_world_drain_pending"] = snapshot.emptyWorldDrainPending;
                 result["upload_timeline_enabled"] = snapshot.uploadTimelineEnabled;
                 result["timeline_upload_publication_count"] = snapshot.timelineUploadPublicationCount;
                 result["device_wait_idle_count"] = snapshot.deviceWaitIdleCount;

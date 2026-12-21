@@ -128,6 +128,7 @@ def main() -> int:
                 "cycle": 0,
                 "settle_frames": 0,
                 "retirement_deadline": None,
+                "skipped_drains": 0,
                 "scene": None,
             }
             # Store counters as packed integers. Keeping each sampled Python
@@ -257,11 +258,16 @@ def main() -> int:
                 peak_retired_descriptors = max(peak_retired_descriptors, retired)
                 if retired > 32:
                     raise AssertionError(f"material retirement queue exceeded capacity: {retired}")
-                if retired:
+                # A busy frame slot still pumps the post-draw callback. No
+                # descriptors have entered retirement yet on that path.
+                drain_pending = residency["empty_world_drain_pending"]
+                if drain_pending:
+                    state["skipped_drains"] += 1
+                if drain_pending or retired:
                     if time.monotonic() >= state["retirement_deadline"]:
                         raise AssertionError(
-                            f"cycle {state['cycle']}: material descriptors still pending after unload: "
-                            f"{retired}, runtime materials={residency['runtime_material_count']}"
+                            f"cycle {state['cycle']}: GPU drain pending={drain_pending}, "
+                            f"retiring descriptors={retired}, runtime materials={residency['runtime_material_count']}"
                         )
                     return
                 state["retirement_deadline"] = None
@@ -342,6 +348,7 @@ def main() -> int:
             # process-memory check still has the native residency evidence.
             print(
                 "Scene residency soak samples: "
+                f"callbacks_before_drain={state['skipped_drains']}, "
                 f"cycles={CYCLES}, rss={list(rss_samples)}, "
                 f"private={list(private_samples)}, "
                 f"pyblocks_tail={list(python_block_samples[-10:])}, "

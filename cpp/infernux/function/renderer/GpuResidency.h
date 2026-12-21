@@ -28,6 +28,7 @@ struct GpuResidencySnapshot
     uint64_t pendingReadbackBytes = 0;
     size_t pendingReadbackCount = 0;
     size_t pendingGpuTransferCount = 0;
+    bool emptyWorldDrainPending = false;
     bool uploadTimelineEnabled = false;
     uint64_t timelineUploadPublicationCount = 0;
     uint64_t deviceWaitIdleCount = 0;
