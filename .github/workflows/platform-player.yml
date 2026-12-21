@@ -730,6 +730,10 @@ jobs:
         run: python external/plugins/infernux_android/external/gradle/prepare.py --fetch --cache out/cache/gradle
 
       - name: Build Android Player and input instrumentation
+        # setup-gradle exports a runner home. Offline exports must read the
+        # same cache populated by prepare.py in the preceding step.
+        env:
+          GRADLE_USER_HOME: ${{ github.workspace }}/out/cache/gradle
         run: |
           conda activate infernux
           bash tests/acceptance/android_emulator_ci.sh \
