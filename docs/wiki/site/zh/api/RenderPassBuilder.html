@@ -338,11 +338,9 @@
 <p>渲染 Pass 构建器。链式 API 定义输入输出。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
-<p>全屏效果可用 <code>set_buffer("values", graph.import_buffer("values", gpu_buffer))</code>
-绑定现有 <code>inx.buffer(..., dtype="uint32", device="gpu")</code>。ShaderInfo 声明
-<code>Resources { BufferUInt values }</code>，GLSL 读取 <code>values.data[index]</code>。
-shader 资源声明与 <code>set_texture()</code>／<code>set_buffer()</code> 调用顺序应相同；此绑定会在同一
-RenderGraph 中声明 fragment 阶段的 storage 读取依赖，buffer 仍由计算运行时持有。</p>
+<p><strong>为全屏效果绑定 GPU 缓冲区</strong></p>
+<p>在 <code>.frag.py</code> 的 <code>shader.fullscreen</code> 子类中声明 <code>values = shader.input("Values", shader.Buffer[shader.uint])</code>，在 <code>main</code> 中通过 <code>self.values[index]</code> 读取元素。</p>
+<p>在渲染图中调用 <code>render_pass.set_buffer("values", graph.import_buffer("source_values", gpu_buffer))</code>。第一个参数对应着色器的字段名 <code>values</code>，<code>source_values</code> 是图内资源名。绑定会声明一次片元阶段的存储读取。保持缓冲区有效，直到使用它的绘制完成。参阅 <a href="Shader.html">Shader</a> 和 <a href="RenderGraph.html">RenderGraph</a>。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">构造函数<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>

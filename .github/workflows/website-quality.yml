@@ -95,10 +95,18 @@ jobs:
       - name: Check README and website evidence media
         run: node docs/tools/check-image-variants.mjs
 
-      - name: Test information checks and download selection
+      - name: Check navigation, roadmap, release data and visual regressions
         run: |
           node --test docs/tools/test-site-information.mjs
           node docs/tools/test-download-client.mjs
+          node docs/tools/test-roadmap-data.mjs
+          node docs/tools/test-i18n-bundles.mjs
+          node docs/tools/test-mobile-navigation.mjs
+          node docs/tools/test-responsive-contracts.mjs
+          node docs/tools/check-runtime-assets.mjs
+          node docs/tools/test-runtime-visual-state.mjs
+          node docs/tools/check-color-contrast.mjs
+          node docs/tools/verify-site.mjs
 
       - name: Upload validated website preview
         uses: actions/upload-artifact@v4

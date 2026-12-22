@@ -335,9 +335,10 @@
 </div>
 
 <h2 id="_1">描述<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
-<p>声明式渲染图。用 Pass 描述你想怎么画，引擎帮你调度。</p>
+<p>声明纹理、缓冲区和渲染通道，由引擎根据资源依赖调度执行。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>用 <code>create_texture()</code> 声明临时纹理，随后在 <a href="RenderPassBuilder.html">RenderPassBuilder</a> 上用 <code>write_color()</code> 或 <code>write_depth()</code> 指定写入目标。需要清除附件时调用 <code>set_clear()</code>。后续通道应使用同一个资源句柄声明读取，图才能追踪依赖关系。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">构造函数<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>

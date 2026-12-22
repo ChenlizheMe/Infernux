@@ -119,10 +119,10 @@ class InxComponent:
         """Called at a fixed time step (default 50 Hz).  Use for physics."""
         ...
     def physics_pre_step(self, fixed_delta_time: float) -> None:
-        """Called after Collider input is synchronized and before Jolt steps."""
+        """Called after Collider input is synchronized and before the physics backend steps."""
         ...
     def physics_post_step(self, fixed_delta_time: float) -> None:
-        """Called after Jolt results and Rigidbody transforms are published."""
+        """Called after the physics backend publishes results and Rigidbody transforms."""
         ...
     def animation_update(self, delta_time: float) -> None:
         """Evaluate animation after Update and before LateUpdate bone overrides."""

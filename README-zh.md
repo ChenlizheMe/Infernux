@@ -31,9 +31,9 @@
 
 ## 熔炉是什么？
 
-熔炉是一款 **用 Python 创作、由 C++ 运行** 的游戏引擎。玩法、编辑器工具、渲染管线与数值计算都用 Python 编写；C++ 运行时、Vulkan 渲染器和 Jolt 物理负责重活。同一个项目可以发布到 Windows、Linux、Android 和浏览器。
+熔炉是一款使用 **Python 脚本**和 **C++ 运行时**的开源游戏引擎。你可以用 Python 编写玩法、编辑器工具、渲染管线与计算内核。原生 Player 使用 Vulkan，Web Player 使用 WebGPU。
 
-它也朝着一个明确的目标构建：**3N，即神经网络原生（Neural Network-Native）引擎**。在多数引擎里，AI 是游戏做完后再接上去的插件；而在 3N 引擎里，世界是模型读得懂的数据，模拟是它能行动的场所，发布的游戏也是它能运行的地方。
+我们的目标是构建 **3N（神经网络原生）引擎**。模型与玩法代码可以读取同一份世界状态，选择动作，在多个并行的模拟世界中运行。部署计划见[神经计算路线图](https://infernux-engine.com/roadmap.html#tree-neural)。
 
 ```python
 import infernux as inx
@@ -73,7 +73,7 @@ class Spin(inx.InxComponent):
 
 ## 开始使用
 
-**直接使用引擎。** 安装 [InfernuxHub 0.4.8-3](https://infernux-engine.com/download.html)，选择引擎版本并创建项目。Hub 会替你管理 Python 环境与 Android 工具，无需安装原生编译器。然后跟着 [五步入门](https://infernux-engine.com/start.html) 写出第一个让方块旋转的组件，再学习 [系列课程](https://infernux-engine.com/learn.html) 或查阅 [API 参考](https://infernux-engine.com/wiki/site/zh/api/index.html)。
+**直接使用引擎。** 安装 [InfernuxHub 0.4.8-3](https://infernux-engine.com/download.html)，选择引擎版本并创建项目。Hub 会替你管理 Python 环境与 Android 工具，无需安装原生编译器。然后跟着 [五步入门](https://infernux-engine.com/start.html) 写出第一个让方块旋转的组件，再查看[组件生命周期回调](https://infernux-engine.com/wiki/site/zh/api/InxComponent.html) 或查阅 [API 参考](https://infernux-engine.com/wiki/site/zh/api/index.html)。
 
 已有 Hub？打开 **设置 → 检查更新**，选择 **更新并重启**。请在设置里确认完整的 Hub 版本；左侧栏只显示基础版本号。重新安装前，请从系统托盘退出 Hub，避免后台旧进程被重新唤醒。Hub 与引擎分别更新：当前使用 Hub **0.4.8-3** 搭配引擎 **0.4.8**。[Hub 更新说明与直接安装包](https://github.com/ChenlizheMe/Infernux/releases/tag/hub-v0.4.8-v3)。
 
@@ -106,7 +106,7 @@ Linux 上先运行 `scripts/setup/install_linux_dependencies.sh` 与 `bash scrip
 | 多世界并行步进与关节机器人批处理 | ✅ 已可用 | CPU 多世界真正并发推进，刚体/铰链/足端接触批量直连 |
 | 原生 CPU/Vulkan 神经执行与跨平台 Player 推理 | 🟡 进行中 | 原生 CPU/Vulkan 训练与推理已交付；全目标平台 Player 部署规划中 |
 
-十张交互式星图标出了 [路线图](https://infernux-engine.com/roadmap.html) 上的每个系统；版本说明见 [更新日志](UpdateLog-zh.md)。
+[路线图](https://infernux-engine.com/roadmap.html)跟踪主干进度，包括[光追漫反射间接光](https://infernux-engine.com/roadmap.html#node-rendering-5-6)、与 Jolt 并存的 [InxPhyGPU 刚体求解器](https://infernux-engine.com/roadmap.html#node-physics-0-0)和[场景预加载](https://infernux-engine.com/roadmap.html#node-foundation-1-9)。下载版已包含的功能请查阅对应版本的[更新日志](UpdateLog-zh.md)。
 
 ## 社区
 

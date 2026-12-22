@@ -338,7 +338,7 @@
 <p>查询、检查和重新导入 GPU 着色器资源。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
-<p>本页描述当前 Slang 渲染开发分支的接口。<code>infernux.core.Shader</code> 是宿主工具接口；<code>infernux.shader</code> 是 GPU 作者文件使用的声明与数学词表。</p>
+<p>主干的 Slang 工作流中，<code>infernux.core.Shader</code> 用于查询、检查与重新导入着色器。编写着色器时，使用 <code>infernux.shader</code> 中的类型、资源声明和数学函数。</p>
 <p>着色器写在独立的 <code>.frag.py</code>、<code>.vert.py</code>、<code>.shadingmodel.py</code> 和 <code>.shaderlib.py</code> 资源中。引擎静态分析这些文件并通过 Slang 生成目标程序。作者文件不作为普通组件模块导入，其中的函数在 GPU 上执行。</p>
 <p>资源通过 <code>shader_id</code> 声明逻辑名称，例如 <code>infernux/lit</code>。材质分别选择顶点和片段资源，选择器按名称中的 <code>/</code> 形成多级菜单。片段源不引用或固定一个顶点资源。资产 GUID 持有引用身份，逻辑名称负责查询和显示。</p>
 <!-- USER CONTENT END -->

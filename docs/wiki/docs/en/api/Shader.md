@@ -10,7 +10,7 @@ Query, check, and reimport GPU shader assets.
 
 <!-- USER CONTENT START --> description
 
-This page describes the current Slang rendering development branch. `infernux.core.Shader` is a host tooling API; `infernux.shader` supplies declarations and mathematics for static GPU author files.
+In the Slang workflow on the main branch, use `infernux.core.Shader` to inspect and reimport assets. Use `infernux.shader` for types, resource declarations and math inside a shader.
 
 Author programs in separate `.frag.py`, `.vert.py`, `.shadingmodel.py`, and `.shaderlib.py` assets. The engine analyzes these files statically and uses Slang to produce target programs. They are not imported as component modules, and their functions execute on the GPU.
 

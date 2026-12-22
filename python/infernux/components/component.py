@@ -524,7 +524,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     @_default_lifecycle_method
     def physics_pre_step(self, fixed_delta_time: float):
-        """Called after Collider input is synchronized and before Jolt steps.
+        """Called after Collider input is synchronized and before the physics backend steps.
 
         Use this boundary for batched custom-solver work and impulses that must
         affect the current fixed step. It uses the same immutable lifecycle
@@ -534,7 +534,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     @_default_lifecycle_method
     def physics_post_step(self, fixed_delta_time: float):
-        """Called after Jolt results and Rigidbody transforms are published.
+        """Called after the physics backend publishes results and Rigidbody transforms.
 
         Use this boundary to consume solved poses or schedule work for the next
         fixed step. Do not start a second physics loop from this callback.

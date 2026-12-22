@@ -336,9 +336,10 @@
 
 <p><strong>继承自:</strong> <a href="InxComponent.html">InxComponent</a></p>
 <h2 id="_1">描述<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
-<p>后处理效果栈。管理一系列后处理 Pass 的执行顺序。</p>
+<p>将效果资源绑定到当前场景渲染管线提供的阶段。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>先通过 <code>RenderStack.instance(scene)</code> 获取目标场景的效果栈。切换管线后若某个效果消失，请对照 <code>effect_stages</code> 和 <code>orphan_effect_slots</code>，检查新管线是否仍提供原来的插入阶段。绑定失败看 <code>effect_binding_error</code>，编译失败看 <code>effect_compile_errors</code>。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">属性<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>

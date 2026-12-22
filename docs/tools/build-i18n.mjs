@@ -92,7 +92,13 @@ function applyLanguage(lang) {
 }
 
 function toggleLanguage() {
-    applyLanguage(currentLang === 'en' ? 'zh' : 'en');
+    const next = currentLang === 'en' ? 'zh' : 'en';
+    if (requestedPageLanguage()) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('lang', next);
+        window.history.replaceState(window.history.state, '', url);
+    }
+    applyLanguage(next);
 }
 
 document.addEventListener('DOMContentLoaded', function() {

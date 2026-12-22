@@ -94,11 +94,11 @@
                     <div class="hero-copy">
                         <div class="hero-codename">
                             <span class="badge" data-i18n="home.hero.badge">3N · NEURAL NETWORK-NATIVE ENGINE · 0.4.8</span>
-                            <span data-i18n="home.hero.kicker">MIT licensed · open source · written in Python</span>
+                            <span data-i18n="home.hero.kicker">MIT license · Python scripting · C++ runtime</span>
                         </div>
                         <h1 class="hero-title" data-i18n="home.hero.title">The <span class="accent">forge</span> is lit. Come feed the fire.</h1>
                         <p class="hero-subtitle" data-i18n="hero.subtitle">Python writes the game. C++ runs it. Vulkan and WebGPU draw it. Neural networks are next to join it.</p>
-                        <p class="hero-description" data-i18n="home.hero.description">Infernux is an open-source game engine you write in Python. Scenes, rendering, physics, compute and editor tools are ready today. Next, it becomes a 3N engine (Neural Network-Native): neural networks that observe, learn and act inside the worlds you build.</p>
+                        <p class="hero-description" data-i18n="home.hero.description">Build games in Python with an open-source C++ engine. Edit a scene, simulate it in parallel worlds and train a model on CPU or Vulkan.</p>
                         <div class="hero-actions">
                             <a href="start.html" class="btn btn-primary">
                                 <i class="fas fa-rocket" aria-hidden="true"></i>
@@ -218,7 +218,7 @@
                         <div class="section-kicker" data-i18n="home.n3.kicker">WHAT IS 3N</div>
                         <h2 class="section-title" id="n3-title" data-i18n="home.n3.title">3N is a game engine where neural networks are native.</h2>
                     </div>
-                    <p class="section-intro" data-i18n="home.n3.intro">Most engines treat AI as a plugin, bolted on after the game is finished. A 3N engine is built for models from the first line: the world is data they can read, the simulation is a place where they can act, and the shipped game is somewhere they can run.</p>
+                    <p class="section-intro" data-i18n="home.n3.intro">In a Neural Network-Native engine, a model can read a simulated world and act on it. Here is what that means for a game and which parts we are still building.</p>
                 </div>
                 <div class="n3-board">
                     <div class="n3-type" aria-hidden="true">
@@ -231,8 +231,8 @@
                         <li class="n3-item">
                             <span class="n3-index" aria-hidden="true">01</span>
                             <span class="n3-word">NEURAL</span>
-                            <h3 data-i18n="home.n3.neural.title">Models are part of the cast</h3>
-                            <p data-i18n="home.n3.neural.body">A neural network lives in the scene like any component. It observes state, chooses actions, and is debugged in the same editor as your gameplay code.</p>
+                            <h3 data-i18n="home.n3.neural.title">From observations to actions</h3>
+                            <p data-i18n="home.n3.neural.body">A controller reads positions and velocities, runs inference and sends actions to the simulation. A learned policy can use the same world data as scripted gameplay.</p>
                         </li>
                         <li class="n3-item">
                             <span class="n3-index" aria-hidden="true">02</span>
@@ -243,8 +243,8 @@
                         <li class="n3-item">
                             <span class="n3-index" aria-hidden="true">03</span>
                             <span class="n3-word">NATIVE</span>
-                            <h3 data-i18n="home.n3.native.title">Built in, not bolted on</h3>
-                            <p data-i18n="home.n3.native.body">Inference, replay and deterministic stepping belong to the runtime itself, and ship with the Player on every target platform.</p>
+                            <h3 data-i18n="home.n3.native.title">Deployment across platforms</h3>
+                            <p data-i18n="home.n3.native.body">CPU and Vulkan support native inference. Full replay tools and model deployment across all Player targets remain on the roadmap.</p>
                         </li>
                     </ol>
                 </div>
@@ -304,7 +304,7 @@
                     <article class="pillar-card pillar-card-accent" data-reveal>
                         <div class="mini-tag" data-i18n="home.thesis.card3.era">STAGE 03 · NATIVE</div>
                         <h3 data-i18n="home.thesis.card3.title">Make neural systems part of the game</h3>
-                        <p data-i18n="home.thesis.card3.body">Next: model workflows, portable inference, deterministic replay and batched environments, ending in a model-powered game that ships on the target device.</p>
+                        <p data-i18n="home.thesis.card3.body">Native training and inference run on CPU and Vulkan. The next steps include replay diagnostics and deploying the same model across Player targets.</p>
                     </article>
                 </div>
             </section>
@@ -404,7 +404,7 @@
                     <article class="capability-card" data-reveal>
                         <div class="mini-tag" data-i18n="home.capabilities.render.tag">SUBSYSTEM · RENDER</div>
                         <h3 data-i18n="home.capabilities.render.title">Vulkan and WebGPU</h3>
-                        <p data-i18n="home.capabilities.render.body">Native Players use Vulkan; browser Players use WebGPU. Python defines the RenderStack and C++ runs the render graph. Shared scene and material data feed platform rendering, including lighting, shadows, UI, and particles.</p>
+                        <p data-i18n="home.capabilities.render.body">Describe passes in Python with RenderStack and RenderGraph. Native Players render with Vulkan and browser Players with WebGPU. The main branch adds ray-traced diffuse lighting with spherical harmonic filtering.</p>
                     </article>
                     <article class="capability-card" data-reveal>
                         <div class="mini-tag" data-i18n="home.capabilities.vfx.tag">SUBSYSTEM · GPU VFX</div>
@@ -413,8 +413,8 @@
                     </article>
                     <article class="capability-card" data-reveal>
                         <div class="mini-tag" data-i18n="home.capabilities.physics.tag">SUBSYSTEM · PHYSICS</div>
-                        <h3 data-i18n="home.capabilities.physics.title">Jolt physics</h3>
-                        <p data-i18n="home.capabilities.physics.body">Jolt: rigid bodies, colliders, scene queries, collision callbacks and layer filtering, with transforms kept in sync with the scene. Its jobs run on the engine's own thread pool instead of spawning threads of their own.</p>
+                        <h3 data-i18n="home.capabilities.physics.title">Rigid bodies and joints</h3>
+                        <p data-i18n="home.capabilities.physics.body">Use Jolt for CPU simulation. The main branch also includes InxPhyGPU, an AVBD solver for GPU rigid bodies. Check collider and joint support before switching backends.</p>
                     </article>
                     <article class="capability-card" data-reveal>
                         <div class="mini-tag" data-i18n="home.capabilities.animation.tag">PREVIEW · ANIMATION</div>
@@ -500,8 +500,8 @@
         </div>
     </footer>
 
-    <script defer src="js/i18n-index.js?v=6"></script>
-    <script defer src="js/i18n.js?v=21"></script>
+    <script defer src="js/i18n-index.js?v=7"></script>
+    <script defer src="js/i18n.js?v=22"></script>
     <script defer src="js/vendor/gsap.min.js?v=3.13.0"></script><script defer src="js/vendor/ScrollTrigger.min.js?v=3.13.0"></script><script defer src="js/main.js?v=16"></script><script defer src="js/motion.js?v=5"></script>
     <script defer src="js/docs-search.js?v=6"></script>
     <script defer src="js/home.js?v=2"></script>

@@ -10,11 +10,11 @@
 
 <!-- USER CONTENT START --> description
 
-全屏效果可用 `set_buffer("values", graph.import_buffer("values", gpu_buffer))`
-绑定现有 `inx.buffer(..., dtype="uint32", device="gpu")`。ShaderInfo 声明
-`Resources { BufferUInt values }`，GLSL 读取 `values.data[index]`。
-shader 资源声明与 `set_texture()`／`set_buffer()` 调用顺序应相同；此绑定会在同一
-RenderGraph 中声明 fragment 阶段的 storage 读取依赖，buffer 仍由计算运行时持有。
+**为全屏效果绑定 GPU 缓冲区**
+
+在 `.frag.py` 的 `shader.fullscreen` 子类中声明 `values = shader.input("Values", shader.Buffer[shader.uint])`，在 `main` 中通过 `self.values[index]` 读取元素。
+
+在渲染图中调用 `render_pass.set_buffer("values", graph.import_buffer("source_values", gpu_buffer))`。第一个参数对应着色器的字段名 `values`，`source_values` 是图内资源名。绑定会声明一次片元阶段的存储读取。保持缓冲区有效，直到使用它的绘制完成。参阅 [Shader](Shader.md) 和 [RenderGraph](RenderGraph.md)。
 
 <!-- USER CONTENT END -->
 

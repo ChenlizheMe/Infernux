@@ -70,10 +70,11 @@
     color: var(--text-soft); font: 700 11px var(--font-mono); letter-spacing: 0.06em;
 }
 .tree-page-tab::after {
-    content: attr(data-nodes) " NODES" / ""; grid-column: 2; color: var(--text-soft);
+    content: attr(data-goals) " GOALS" / ""; grid-column: 2; color: var(--text-soft);
     font: 600 10px var(--font-mono); letter-spacing: 0.12em;
 }
-.tree-page-tab:not([data-nodes])::after { content: none; }
+:where(html:lang(zh)) .tree-page-tab::after { content: attr(data-goals) " 项目标" / ""; }
+.tree-page-tab:not([data-goals])::after { content: none; }
 .tree-page-tab:hover,
 .tree-page-tab:focus-visible { color: var(--text); background: rgba(244, 234, 219, 0.04); }
 .tree-page-tab.is-active {
@@ -162,8 +163,9 @@
     display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; border-bottom: 1px solid var(--border-strong);
     color: var(--text-muted); font: 11px/1.6 var(--font-mono);
 }
-.map-telemetry { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; border: 1px solid var(--border-strong); background: var(--border-strong); }
+.map-telemetry { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 1px; border: 1px solid var(--border-strong); background: var(--border-strong); }
 .map-telemetry:empty { display: none; }
+.map-telemetry:not(:empty) + .map-count { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .telemetry-cell {
     position: relative; display: grid; gap: 2px; padding: 10px 12px 9px; background: linear-gradient(180deg, var(--bg-contrast), var(--bg-panel));
     box-shadow: inset 0 8px 18px rgba(0, 0, 0, 0.45);
@@ -353,6 +355,16 @@
 }
 
 /* --------------------------------------------- telemetry detail card */
+.goal-list { border-bottom: 1px solid var(--border-strong); background: var(--bg-panel); scroll-margin-top: 80px; }
+.goal-list summary { cursor: pointer; padding: 14px; font: 600 13px var(--font-mono); color: var(--accent-readable); }
+.goal-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 18px; padding: 0 14px 16px; }
+.goal-groups h3 { font: 700 14px/1.6 var(--font-mono); color: var(--text); }
+.goal-groups a, .map-detail a { color: var(--accent-readable); font: 13px/1.5 var(--font-mono); }
+.goal-groups a { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; }
+.goal-groups a[href^="#"] { border-top: 1px solid var(--border-strong); color: var(--text); overflow-wrap: anywhere; }
+.goal-groups a:hover, .map-detail a:hover { text-decoration: underline; }
+.goal-groups span { flex: 0 0 auto; color: var(--text-soft); font-size: 11px; }
+.goal-groups .state-live { color: var(--map-accent, var(--accent-readable)); }
 .map-detail {
     display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; gap: 14px; align-items: center;
     min-height: 56px; padding: 12px 14px; border-bottom: 1px solid var(--border-strong); border-left: 4px solid var(--accent-fill);
@@ -406,7 +418,6 @@
     .release-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .tree-workspace { grid-template-columns: 172px minmax(0, 1fr); }
     .map-hint { display: none; }
-    .map-telemetry { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .map-detail { grid-template-columns: auto auto minmax(0, 1fr); }
     .detail-meter { display: none; }
 }
@@ -434,11 +445,14 @@
     .roadmap-hero h1 { font-size: 3rem; }
     .roadmap-hero p { font-size: 15px; }
     .release-list { grid-template-columns: 1fr; }
-    .map-telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .map-search::before { display: none; }
+    .map-search input { padding-inline: 8px; }
+    .map-telemetry { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+    .goal-groups a { min-height: 44px; }
     .telemetry-cell b { font-size: 1.2rem; }
     .map-detail { grid-template-columns: auto minmax(0, 1fr); }
     .detail-code { grid-column: 2; justify-self: start; }
-    .detail-path, .detail-status, .detail-share { grid-column: 1 / -1; }
+    .detail-path, .detail-status, .detail-share, .map-detail a { grid-column: 1 / -1; }
 }
 @media (prefers-reduced-motion: reduce) {
     .tree-page-tab, .release-card { transition: none; }

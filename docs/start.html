@@ -115,11 +115,11 @@
                         <h2>Run a scene</h2>
                         <ol>
                             <li>Create or open a scene.</li>
-                            <li>If it is empty, drop in a Cube, a Camera and a light.</li>
+                            <li>In an empty scene, add a Cube, a Camera and a light. Frame the Cube in the Camera and check the Game view.</li>
                             <li>Save with <kbd>Ctrl</kbd> + <kbd>S</kbd>.</li>
                             <li>Press Play and watch the Game window.</li>
                         </ol>
-                        <p>Nothing on screen? Check that the scene has an enabled Camera, then read the <em>first</em> error in Console. The first one is almost always the real one.</p>
+                        <p>If the Game view is empty, check that the Camera is enabled and faces the Cube. Look for errors in Console. Press <strong>Stop</strong> before adding the script.</p>
                     </div>
                 </section>
 
@@ -127,7 +127,7 @@
                     <div class="start-step">5</div>
                     <div>
                         <h2>Write your first Python component</h2>
-                        <p>Create <code>Spin.py</code> in your project, then add <code>Spin</code> to a GameObject from the Inspector.</p>
+                        <p>Save the following code as <code>Assets/Scripts/Spin.py</code>. Select the Cube in Hierarchy and add <code>Spin</code> in the Inspector.</p>
                         <pre><code>import infernux as inx
 
 
@@ -136,12 +136,13 @@ class Spin(inx.InxComponent):
 
     def update(self, delta_time: float) -> None:
         self.transform.rotate(inx.Vector3(0.0, self.speed * delta_time, 0.0))</code></pre>
-                        <p>Save the scene and hit Play. The object turns, and <strong>Speed</strong> is right there in the Inspector, editable while the game runs. That is the whole loop: an ordinary Python class, one lifecycle method, and a field the editor knows how to show.</p>
+                        <p>Save the scene and press Play. Set <strong>Speed</strong> to 0 to stop the Cube, then to 180 to double its original speed. Press Stop and edit Speed in Edit mode to keep the value when you save.</p>
                     </div>
                 </section>
 
                 <section class="start-next">
                     <h2>Where to go from here</h2>
+                    <a href="wiki/site/en/api/InxComponent.html">Explore component callbacks</a>
                     <a href="wiki/site/en/api/index.html">Look up a scripting API</a>
                     <a href="https://infernux-engine.discourse.group/">Ask the community</a>
                     <a href="https://github.com/ChenlizheMe/Infernux/issues" target="_blank" rel="noopener">Report a bug</a>
@@ -195,14 +196,14 @@ class Spin(inx.InxComponent):
                 <section class="start-section">
                     <div class="start-step">4</div>
                     <div>
-                        <h2>跑起一个场景</h2>
+                        <h2>运行场景</h2>
                         <ol>
                             <li>新建或打开一个场景。</li>
-                            <li>如果它是空的，丢进去一个 Cube、一个 Camera 和一盏灯。</li>
+                            <li>若场景为空，添加一个 Cube、一个 Camera 和一盏灯。调整相机，让 Game 视图里能看到方块。</li>
                             <li>按 <kbd>Ctrl</kbd> + <kbd>S</kbd> 保存。</li>
-                            <li>点 Play，盯着 Game 窗口。</li>
+                            <li>点击 Play，在 Game 视图里检查画面。</li>
                         </ol>
-                        <p>什么都没有？先确认场景里有一个启用的 Camera，然后去 Console 看<em>第一条</em>错误。第一条几乎总是真正的那条。</p>
+                        <p>如果看不到方块，检查相机是否启用、是否朝向方块，再查看 Console 报错。添加脚本前先按 <strong>Stop</strong> 回到编辑模式。</p>
                     </div>
                 </section>
 
@@ -210,7 +211,7 @@ class Spin(inx.InxComponent):
                     <div class="start-step">5</div>
                     <div>
                         <h2>写下第一个 Python 组件</h2>
-                        <p>在项目里新建 <code>Spin.py</code>，然后在 Inspector 里把 <code>Spin</code> 挂到一个 GameObject 上。</p>
+                        <p>将下面的代码保存为 <code>Assets/Scripts/Spin.py</code>。在层级面板中选中 Cube，再从 Inspector 添加 <code>Spin</code> 组件。</p>
                         <pre><code>import infernux as inx
 
 
@@ -219,12 +220,13 @@ class Spin(inx.InxComponent):
 
     def update(self, delta_time: float) -> None:
         self.transform.rotate(inx.Vector3(0.0, self.speed * delta_time, 0.0))</code></pre>
-                        <p>保存场景，点 Play。物体转了起来，<strong>Speed</strong> 就在 Inspector 里，运行时也能随手改。整个循环就这么多：一个普通的 Python 类，一个生命周期方法，一个编辑器认得出来的字段。</p>
+                        <p>保存场景，点击 Play。将 <strong>Speed</strong> 调到 0，方块会停止旋转。再调到 180，转速会变为初始值的两倍。要保留新值，请在 Stop 后回到编辑模式修改并保存。</p>
                     </div>
                 </section>
 
                 <section class="start-next">
                     <h2>接下来去哪</h2>
+                    <a href="wiki/site/zh/api/InxComponent.html">查看组件生命周期回调</a>
                     <a href="wiki/site/zh/api/index.html">查脚本 API</a>
                     <a href="https://infernux-engine.discourse.group/">去社区问一句</a>
                     <a href="https://github.com/ChenlizheMe/Infernux/issues" target="_blank" rel="noopener">报个 Bug</a>
@@ -243,7 +245,7 @@ class Spin(inx.InxComponent):
         </div>
     </footer>
     <script src="js/i18n-start.js?v=2"></script>
-    <script src="js/i18n.js?v=21"></script>
+    <script src="js/i18n.js?v=22"></script>
     <script src="js/vendor/gsap.min.js?v=3.13.0"></script><script src="js/vendor/ScrollTrigger.min.js?v=3.13.0"></script><script src="js/main.js?v=16"></script><script src="js/motion.js?v=5"></script>
     <script src="js/docs-search.js?v=6"></script>
     <script src="js/bilingual-page.js?v=1"></script>

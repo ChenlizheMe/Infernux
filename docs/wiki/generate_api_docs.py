@@ -191,7 +191,24 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "get_component_in_parent": "在父对象中查找指定类型的组件。",
     },
     "InxComponent": {
-        "_class_": "用户脚本组件的基类，类似于 Unity 的 MonoBehaviour。",
+        "physics_pre_step": "在碰撞体输入同步完成后、物理后端开始求解前调用。",
+        "physics_post_step": "在物理后端发布模拟结果与刚体变换后调用。",
+        "on_collision_enter": "两个碰撞体开始接触时调用。",
+        "on_collision_stay": "两个碰撞体保持接触时，每个固定步调用。",
+        "on_collision_exit": "两个碰撞体分离时调用。",
+        "on_trigger_enter": "其他碰撞体进入触发区域时调用。",
+        "on_trigger_stay": "其他碰撞体停留在触发区域内时，每个固定步调用。",
+        "on_trigger_exit": "其他碰撞体离开触发区域时调用。",
+        "compare_tag": "检查所属游戏对象的标签是否匹配。",
+        "reserve_instances": "为批量创建组件预分配数值字段的存储空间。",
+        "on_mouse_enter": "指针进入物体时调用。",
+        "on_mouse_over": "指针停留在物体上时调用。",
+        "on_mouse_exit": "指针离开物体时调用。",
+        "on_mouse_down": "在物体上按下鼠标按钮时调用。",
+        "on_mouse_drag": "按住鼠标拖动物体时调用。",
+        "on_mouse_up": "在物体上按下鼠标按钮后，释放按钮时调用。",
+        "on_mouse_up_as_button": "在同一物体上按下并释放鼠标按钮时调用。",
+        "_class_": "自定义 Python 玩法组件的基类。",
         "game_object": "此组件附加到的 GameObject。",
         "transform": "附加到此 GameObject 的 Transform。",
         "enabled": "此组件是否已启用。",
@@ -225,6 +242,23 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "get_root_game_objects": "获取场景中所有根 GameObject。",
     },
     "SceneManager": {
+        "get_scene_by_name": "Get a loaded scene by its name.",
+        "get_scene_by_world_id": "按稳定的运行时世界 ID 查找已加载场景。",
+        "get_scene_by_build_index": "按构建列表索引查找已加载场景。",
+        "unload_scene": "卸载指定场景。",
+        "move_game_object_to_scene": "把根对象及其子树移动到另一已加载场景，保留对象身份。",
+        "wait_for_load_scene": "异步准备场景，就绪后自动切换。",
+        "prepare_scene": "在后台准备场景，等待显式激活。",
+        "is_scene_prepared": "检查待激活的场景能否发布。",
+        "activate_prepared_scene": "请求发布预加载的场景。",
+        "process_pending_load": "处理待执行的加载请求。",
+        "is_scene_load_pending": "检查是否有排队或执行中的场景加载请求。",
+        "get_scene_count_in_build_settings": "返回构建设置中的场景总数。",
+        "get_scene_name": "按构建索引获取场景名称。",
+        "get_scene_path": "按构建索引获取场景路径。",
+        "get_build_index": "按场景名称获取构建索引。",
+        "get_all_scene_names": "列出构建中的全部场景名称。",
+        "dont_destroy_on_load": "标记场景切换时要保留的对象。",
         "_class_": "运行时场景加载与卸载管理器。",
         "load_scene": "按名称或路径加载场景。",
         "get_active_scene": "获取当前活动场景。",
@@ -462,7 +496,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "draw_icon": "在指定位置绘制图标。",
     },
     "Rigidbody": {
-        "_class_": "刚体组件。让物体受物理引擎控制——牛顿看了都点头。",
+        "_class_": "刚体组件。控制物体的质量、速度、受力和运动约束。",
         "mass": "刚体质量（千克）。",
         "drag": "线性阻力。",
         "angular_drag": "角阻力。",
@@ -507,7 +541,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "center": "胶囊中心偏移。",
     },
     "MeshCollider": {
-        "_class_": "网格碰撞体。用真实网格做碰撞——精确但费性能。",
+        "_class_": "使用网格几何定义碰撞形状。",
         "convex": "是否使用凸包近似。",
     },
     "Physics": {
@@ -536,7 +570,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "play_one_shot": "播放一次性音效（不影响主 clip）。",
     },
     "AudioListener": {
-        "_class_": "音频监听器组件。场景中的耳朵——通常挂在主摄像机上。",
+        "_class_": "接收场景中的空间音频，通常挂在主摄像机上。",
         "enabled": "监听器是否启用。",
     },
     "AudioClip": {
@@ -550,7 +584,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "find": "按名称查找音频剪辑。",
     },
     "UICanvas": {
-        "_class_": "UI 画布组件。所有 UI 元素的根容器——UI 的舞台。",
+        "_class_": "UI 元素的根容器，定义画布的坐标空间与缩放方式。",
         "render_mode": "渲染模式。",
         "sort_order": "排序顺序。",
         "reference_resolution": "参考分辨率。",
@@ -570,7 +604,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "raycast_target": "是否响应射线检测。",
     },
     "UIButton": {
-        "_class_": "UI 按钮组件。用户点击的地方——程序员 Debug 的地方。",
+        "_class_": "按钮组件，响应点击并触发绑定的回调。",
         "on_click": "点击事件。",
         "interactable": "是否可交互。",
     },
@@ -593,7 +627,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "click_count": "点击次数。",
     },
     "Time": {
-        "_class_": "时间管理器。掌管每一帧的时间节奏——引擎的心跳。",
+        "_class_": "提供帧间隔、固定步长和时间缩放参数。",
         "time": "自游戏启动以来的时间（秒）。",
         "delta_time": "上一帧耗时（秒）。写游戏逻辑离不开它。",
         "fixed_delta_time": "固定更新时间间隔（秒）。",
@@ -605,7 +639,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
     },
     "Mathf": {
         "_class_": "数学工具类。常用数学函数大全。",
-        "PI": "π（3.14159...）——数学界的摇滚巨星。",
+        "PI": "圆周率 π，约为 3.14159。",
         "Infinity": "正无穷。",
         "Epsilon": "极小正数。",
         "Deg2Rad": "度转弧度系数。",
@@ -660,7 +694,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "predicate": "判断条件的可调用对象。",
     },
     "RenderGraph": {
-        "_class_": "声明式渲染图。用 Pass 描述你想怎么画，引擎帮你调度。",
+        "_class_": "声明纹理、缓冲区和渲染通道，由引擎根据资源依赖调度执行。",
         "add_pass": "添加一个渲染 Pass。",
         "create_texture": "创建临时纹理。",
         "import_texture": "导入外部纹理。",
@@ -676,7 +710,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "_class_": "渲染图中的临时纹理句柄。",
     },
     "RenderStack": {
-        "_class_": "后处理效果栈。管理一系列后处理 Pass 的执行顺序。",
+        "_class_": "将效果资源绑定到当前场景渲染管线提供的阶段。",
     },
     "RenderPass": {
         "_class_": "自定义渲染 Pass 的基类。",
@@ -691,7 +725,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "_class_": "全屏后处理效果基类。自定义后处理从这里继承。",
     },
     "BloomEffect": {
-        "_class_": "泛光效果。让亮处溢出光晕——梦幻感拉满。",
+        "_class_": "提取高亮区域并将模糊后的光晕叠加到画面。",
         "threshold": "亮度阈值。",
         "intensity": "泛光强度。",
         "scatter": "散射范围。",
@@ -701,7 +735,7 @@ ZH_SHORT: Dict[str, Dict[str, str]] = {
         "mode": "映射模式（ACES / Reinhard / Neutral 等）。",
     },
     "VignetteEffect": {
-        "_class_": "暗角效果。画面四周渐暗——电影感利器。",
+        "_class_": "降低画面边缘亮度，形成暗角。",
         "intensity": "暗角强度。",
         "smoothness": "过渡平滑度。",
     },

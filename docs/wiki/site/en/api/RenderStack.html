@@ -339,6 +339,7 @@ class in <b>infernux.renderstack</b>
 <p>Scene singleton that binds reusable Effect assets to pipeline stages.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Use <code>RenderStack.instance(scene)</code> to find the stack for a particular scene. If an effect disappears after a pipeline change, compare <code>effect_stages</code> and <code>orphan_effect_slots</code> to check whether its stage still exists. Inspect <code>effect_binding_error</code> for binding failures and <code>effect_compile_errors</code> for compilation failures.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="properties">Properties<a class="headerlink" href="#properties" title="Permanent link">&para;</a></h2>

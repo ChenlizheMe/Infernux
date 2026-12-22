@@ -338,6 +338,7 @@ class in <b>infernux.rendergraph</b>
 <p>A declarative render graph that defines texture resources and render passes.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Declare a transient texture with <code>create_texture()</code>. Use <code>write_color()</code> or <code>write_depth()</code> on <a href="RenderPassBuilder.html">RenderPassBuilder</a> to select the attachment and <code>set_clear()</code> to specify a clear value. Pass the same handle to subsequent readers so the graph can track dependencies.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="constructors">Constructors<a class="headerlink" href="#constructors" title="Permanent link">&para;</a></h2>

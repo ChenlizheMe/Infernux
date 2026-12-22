@@ -338,6 +338,13 @@ class in <b>infernux.scene</b>
 <p>Manages scene loading, unloading, and queries.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p><strong>Preload and switch scenes</strong></p>
+<ol>
+<li>Call <code>prepare_scene(scene)</code> once in Play mode or a Player. A return value of <code>True</code> means the request was accepted. The current scene keeps running.</li>
+<li>Check <code>is_scene_prepared()</code> on subsequent frames. Keep the frame loop running while you wait. If loading ends without a prepared scene, check the scene path and loading errors.</li>
+<li>At the transition point, call <code>activate_prepared_scene()</code>. A successful request allows publication. The first frame from the new camera may arrive later.</li>
+</ol>
+<p>The default <code>LoadSceneMode.SINGLE</code> replaces the current scene. Pass <code>infernux.scene.LoadSceneMode.ADDITIVE</code> when preparing a scene to keep existing scenes loaded. Use <code>set_active_scene()</code> to choose the destination for new objects and <code>unload_scene()</code> to release a particular scene.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="properties">Properties<a class="headerlink" href="#properties" title="Permanent link">&para;</a></h2>

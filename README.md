@@ -31,9 +31,9 @@
 
 ## What is Infernux?
 
-Infernux is a game engine where **Python is where you work** and **C++ is where it runs**. You write gameplay, editor tools, render pipelines and numerical code in Python; a C++ runtime, a Vulkan renderer and Jolt physics do the heavy lifting. The same project ships to Windows, Linux, Android and the browser.
+Infernux is an open-source game engine with **Python scripting** and a **C++ runtime**. Write gameplay, editor tools, render pipelines and numerical kernels in Python. Native Players use Vulkan and the Web Player uses WebGPU.
 
-It is also built toward a specific goal: **3N, a Neural Network-Native engine**. In most engines, AI is a plugin bolted on after the game is finished. In a 3N engine the world is data a model can read, the simulation is a place where it can act, and the shipped game is somewhere it can run.
+Our goal is a **3N (Neural Network-Native) engine**. A model can read the same world state as gameplay code, choose actions and run in parallel simulated worlds. See [the roadmap](https://infernux-engine.com/roadmap.html#tree-neural) for deployment plans.
 
 ```python
 import infernux as inx
@@ -73,7 +73,7 @@ Requirements and known limits per platform are in [SUPPORT.md](SUPPORT.md#platfo
 
 ## Get started
 
-**Use the engine.** Install [InfernuxHub 0.4.8-3](https://infernux-engine.com/download.html), pick an engine version and create a project. The Hub manages Python environments and Android tools for you; no native compiler is needed. Then follow the [five-step start](https://infernux-engine.com/start.html) to a component spinning a cube, continue with the [courses](https://infernux-engine.com/learn.html), and browse the [API reference](https://infernux-engine.com/wiki/site/en/api/index.html).
+**Use the engine.** Install [InfernuxHub 0.4.8-3](https://infernux-engine.com/download.html), pick an engine version and create a project. The Hub manages Python environments and Android tools for you; no native compiler is needed. Then follow the [five-step start](https://infernux-engine.com/start.html) to a component spinning a cube, explore [component callbacks](https://infernux-engine.com/wiki/site/en/api/InxComponent.html), and browse the [API reference](https://infernux-engine.com/wiki/site/en/api/index.html).
 
 Already have Hub? Open **Settings → Check for Updates**, then choose **Update and restart**. The full Hub version is shown in Settings; the sidebar only shows the base version. Before reinstalling, exit Hub from the system tray so an older background process does not reopen in place of the new version. Hub and engine versions are independent: use Hub **0.4.8-3** with engine **0.4.8**. [Hub release notes and direct installers](https://github.com/ChenlizheMe/Infernux/releases/tag/hub-v0.4.8-v3).
 
@@ -108,7 +108,7 @@ On Linux, run `scripts/setup/install_linux_dependencies.sh` and `bash scripts/se
 | Parallel multi-world stepping and articulated robot batches | ✅ Available | Concurrent CPU worlds and zero-glue rigid/hinge/contact batch exchange |
 | Native CPU/Vulkan neural execution and portable Player inference | 🟡 In progress | Native CPU/Vulkan training and inference ship today; cross-target Player deployment is planned |
 
-Ten interactive maps chart every system on the [roadmap](https://infernux-engine.com/roadmap.html). Release notes live in [UpdateLog.md](UpdateLog.md).
+The [roadmap](https://infernux-engine.com/roadmap.html) tracks the main branch. It includes [ray-traced diffuse GI](https://infernux-engine.com/roadmap.html#node-rendering-5-6), [InxPhyGPU rigid bodies](https://infernux-engine.com/roadmap.html#node-physics-0-0) alongside Jolt, and [scene preloading](https://infernux-engine.com/roadmap.html#node-foundation-1-9). Check the [release notes](UpdateLog.md) for features available in each download.
 
 ## Community
 

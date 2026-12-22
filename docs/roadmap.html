@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; form-action 'self'; upgrade-insecure-requests">
     <meta name="referrer" content="strict-origin-when-cross-origin">
-    <meta name="description" content="A visual roadmap for the Infernux engine.">
+    <meta name="description" content="Explore Infernux features on the main branch, planned improvements and research across ten engine systems.">
     <meta name="theme-color" content="#100d12">
     <meta name="color-scheme" content="dark">
     <link rel="canonical" href="https://infernux-engine.com/roadmap.html">
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="Infernux · 熔炉">
     <meta property="og:title" content="Infernux roadmap">
-    <meta property="og:description" content="Follow the engine systems as they take shape.">
+    <meta property="og:description" content="Compare implemented features, planned improvements and research across ten engine systems.">
     <meta property="og:url" content="https://infernux-engine.com/roadmap.html">
     <meta property="og:image" content="https://infernux-engine.com/assets/infernux-social-card.jpg">
     <meta property="og:image:type" content="image/jpeg">
@@ -21,7 +21,7 @@
     <meta property="og:image:alt" content="Infernux NASA Punk mission card with the editor and forge emblem">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="Infernux roadmap">
-    <meta name="twitter:description" content="Follow the engine systems as they take shape.">
+    <meta name="twitter:description" content="Compare implemented features, planned improvements and research across ten engine systems.">
     <meta name="twitter:image" content="https://infernux-engine.com/assets/infernux-social-card.jpg">
     <meta name="twitter:image:alt" content="Infernux NASA Punk mission card with the editor and forge emblem">
     <title>Infernux · 熔炉 — Roadmap</title>
@@ -32,7 +32,7 @@
     <link rel="stylesheet" href="css/style.css?v=27">
     <link rel="stylesheet" href="css/docs-search.css?v=3">
     <link rel="stylesheet" href="css/mission.css?v=3">
-    <link rel="stylesheet" href="css/roadmap.css?v=19">
+    <link rel="stylesheet" href="css/roadmap.css?v=20">
     <link rel="stylesheet" href="css/changelog.css?v=2">
     <link rel="stylesheet" href="css/fontawesome-subset.css?v=6.4.0">
 </head>
@@ -76,7 +76,7 @@
 
     <main class="page-shell roadmap-layout" id="main-content">
         <div class="container">
-            <section class="subpage-hero roadmap-hero"><div class="roadmap-hero-id"><span class="roadmap-hero-code" aria-hidden="true">FLIGHT PLAN · 3N PROGRAM · REV 041</span><h1 data-i18n="roadmap.hero.title">ROADMAP</h1></div><p data-i18n="roadmap.hero.description">An engine is too large for a single plan. Ten flight maps chart every system on the road to a 3N engine (Neural Network-Native), from the deterministic core to neural networks. Each node is one goal, marked with its honest status.</p></section>
+            <section class="subpage-hero roadmap-hero"><div class="roadmap-hero-id"><span class="roadmap-hero-code" aria-hidden="true">FLIGHT PLAN · MASTER</span><h1 data-i18n="roadmap.hero.title">ROADMAP</h1></div><p data-i18n="roadmap.hero.description">Explore the main branch by system. Check the changelog below for released features. Plans and research have no fixed release date.</p></section>
             <section class="tree-workspace" data-roadmap-app>
                 <nav class="tree-page-tabs" role="tablist" aria-label="Roadmap categories">
                     <button class="tree-page-tab is-active" role="tab" type="button" data-tree-page="foundation" aria-controls="tree-foundation" aria-selected="true" data-i18n="roadmap.galaxy.foundation.title">FOUNDATION</button>
@@ -93,7 +93,7 @@
                 <div class="map-main">
                 <div class="galaxy-toolbar">
                     <div class="map-search">
-                        <input type="search" data-roadmap-search data-i18n="roadmap.graph.search" data-i18n-aria-label="roadmap.graph.search" aria-label="Find a node in this map" placeholder="Find a node in this map" aria-controls="roadmap-results" autocomplete="off">
+                        <input type="search" data-roadmap-search data-i18n="roadmap.graph.search" data-i18n-aria-label="roadmap.graph.search" aria-label="Search by name or ID" placeholder="Search by name or ID" aria-controls="roadmap-results" autocomplete="off">
                         <div class="map-search-results" id="roadmap-results" data-roadmap-results hidden></div>
                     </div>
                     <span class="map-hint" data-i18n="roadmap.graph.hint">Drag to pan · scroll to zoom · click a branch to fly in</span>
@@ -108,7 +108,11 @@
                     <span class="map-count" data-roadmap-count></span>
                     <div class="map-legend"><span class="legend-live" data-i18n="roadmap.graph.live">Implemented</span><span class="legend-partial" data-i18n="roadmap.graph.partial">Partially implemented</span><span class="legend-progress" data-i18n="roadmap.graph.progress">In progress</span><span class="legend-planned" data-i18n="roadmap.graph.planned">Planned</span><span class="legend-future" data-i18n="roadmap.graph.future">Long-term research</span></div>
                 </div>
-                                <article class="tree-page galaxy-panel" id="tree-foundation" role="tabpanel" data-tree-panel="foundation" data-galaxy="foundation">
+                <details class="goal-list" data-goal-list hidden>
+                    <summary data-i18n="roadmap.graph.list">Browse goals and API links</summary>
+                    <div class="goal-groups"></div>
+                </details>
+                <article class="tree-page galaxy-panel" id="tree-foundation" role="tabpanel" data-tree-panel="foundation" data-galaxy="foundation">
                     <div class="galaxy-bar"><span class="galaxy-code">A / 01</span><h2 data-i18n="roadmap.galaxy.foundation.title">FOUNDATION</h2></div>
                     <div class="node-graph-shell" data-graph-canvas tabindex="0" aria-label="Interactive foundation star map. Drag to drift and use the wheel to zoom.">
                         <svg class="star-sky" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><g data-starfield></g></svg>
@@ -209,7 +213,7 @@
                     </div>
                 </article>
                 <div class="map-detail" data-roadmap-detail aria-live="polite"></div>
-                <p class="map-note" data-i18n="roadmap.graph.note">Category colour marks what ships today; charcoal marks what is still ahead. The arc around a branch shows how much of it is done, and only work that is actively under way pulses. Search across all ten maps, or click a branch to fly in.</p>
+                <p class="map-note" data-i18n="roadmap.graph.note">The arc shows the share of goals implemented in a branch. Each goal counts once, regardless of effort. Select a node to copy its address from the browser.</p>
                 </div>
             </section>
             <section class="roadmap-changelog" id="release-log"><header class="roadmap-changelog-heading"><h2 data-i18n="roadmap.changelog.title">CHANGELOG</h2></header>
@@ -246,9 +250,9 @@
         </div>
     </footer>
 
-    <script src="js/i18n-roadmap.js?v=11"></script>
-    <script src="js/i18n.js?v=21"></script>
-    <script src="js/vendor/gsap.min.js?v=3.13.0"></script><script src="js/vendor/ScrollTrigger.min.js?v=3.13.0"></script><script src="js/main.js?v=17"></script><script src="js/motion.js?v=5"></script><script src="js/roadmap-data.js?v=4"></script><script src="js/roadmap-layout.js?v=6"></script><script src="js/roadmap.js?v=16"></script><script src="js/bilingual-page.js?v=1"></script>
+    <script src="js/i18n-roadmap.js?v=12"></script>
+    <script src="js/i18n.js?v=22"></script>
+    <script src="js/vendor/gsap.min.js?v=3.13.0"></script><script src="js/vendor/ScrollTrigger.min.js?v=3.13.0"></script><script src="js/main.js?v=17"></script><script src="js/motion.js?v=5"></script><script src="js/roadmap-data.js?v=5"></script><script src="js/roadmap-layout.js?v=7"></script><script src="js/roadmap.js?v=17"></script><script src="js/bilingual-page.js?v=1"></script>
     <script src="js/docs-search.js?v=6"></script>
     <script type="application/ld+json">
     {

@@ -6,9 +6,11 @@
 
 ## 描述
 
-声明式渲染图。用 Pass 描述你想怎么画，引擎帮你调度。
+声明纹理、缓冲区和渲染通道，由引擎根据资源依赖调度执行。
 
 <!-- USER CONTENT START --> description
+
+用 `create_texture()` 声明临时纹理，随后在 [RenderPassBuilder](RenderPassBuilder.md) 上用 `write_color()` 或 `write_depth()` 指定写入目标。需要清除附件时调用 `set_clear()`。后续通道应使用同一个资源句柄声明读取，图才能追踪依赖关系。
 
 <!-- USER CONTENT END -->
 

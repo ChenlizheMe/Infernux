@@ -338,6 +338,13 @@
 <p>运行时场景加载与卸载管理器。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p><strong>预加载与切换</strong></p>
+<ol>
+<li>在 Play 或 Player 中调用一次 <code>prepare_scene(scene)</code>。返回 <code>True</code> 表示请求已接受，此时当前场景仍在运行。</li>
+<li>在后续帧用 <code>is_scene_prepared()</code> 检查进度。不要在循环中阻塞等待。若请求已结束且场景仍未准备好，检查场景路径和加载错误。</li>
+<li>到达切换点时调用 <code>activate_prepared_scene()</code>。返回成功表示已请求发布，目标相机的首帧可能稍后才完成。</li>
+</ol>
+<p>默认的 <code>LoadSceneMode.SINGLE</code> 会替换当前场景。要保留现有场景，请在准备时传入 <code>infernux.scene.LoadSceneMode.ADDITIVE</code>。用 <code>set_active_scene()</code> 选择新对象所属的场景，离开时用 <code>unload_scene()</code> 卸载指定场景。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">属性<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
@@ -380,11 +387,11 @@
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_by_world_id(world_id: int) → Optional[object]</code></td>
-<td>Get a loaded scene by its stable runtime World identity.</td>
+<td>按稳定的运行时世界 ID 查找已加载场景。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_by_build_index(build_index: int) → Optional[object]</code></td>
-<td>Get a loaded scene corresponding to a build-list entry.</td>
+<td>按构建列表索引查找已加载场景。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_at(index: int) → Optional[object]</code></td>
@@ -396,11 +403,11 @@
 </tr>
 <tr>
 <td><code>static SceneManager.unload_scene(scene: object) → None</code></td>
-<td>Unload one resident scene.</td>
+<td>卸载指定场景。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.move_game_object_to_scene(game_object: object, destination: object) → None</code></td>
-<td>Move a root hierarchy to another loaded Scene without cloning it.</td>
+<td>把根对象及其子树移动到另一已加载场景，保留对象身份。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.load_scene(scene: Union[int, str], mode: LoadSceneMode = ...) → bool</code></td>
@@ -408,27 +415,27 @@
 </tr>
 <tr>
 <td><code>static SceneManager.wait_for_load_scene(scene: Union[int, str], mode: LoadSceneMode = ...) → bool</code></td>
-<td>Prepare a scene asynchronously and switch when it is ready.</td>
+<td>异步准备场景，就绪后自动切换。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.prepare_scene(scene: Union[int, str], mode: LoadSceneMode = ...) → bool</code></td>
-<td>Prepare a scene asynchronously without publishing it.</td>
+<td>在后台准备场景，等待显式激活。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.is_scene_prepared() → bool</code></td>
-<td>Return whether a held scene is ready to publish.</td>
+<td>检查待激活的场景能否发布。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.activate_prepared_scene() → bool</code></td>
-<td>Publish the scene previously prepared by prepare_scene.</td>
+<td>请求发布预加载的场景。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.process_pending_load() → None</code></td>
-<td>Process any pending scene load request.</td>
+<td>处理待执行的加载请求。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.is_scene_load_pending() → bool</code></td>
-<td>Return whether a deferred runtime scene load is queued or executing.</td>
+<td>检查是否有排队或执行中的场景加载请求。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_count() → int</code></td>
@@ -436,27 +443,27 @@
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_count_in_build_settings() → int</code></td>
-<td>Get the number of scenes available through Build Settings.</td>
+<td>返回构建设置中的场景总数。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_name(build_index: int) → Optional[str]</code></td>
-<td>Get a scene name by build index.</td>
+<td>按构建索引获取场景名称。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_scene_path(build_index: int) → Optional[str]</code></td>
-<td>Get a scene file path by build index.</td>
+<td>按构建索引获取场景路径。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_build_index(name: str) → int</code></td>
-<td>Get the build index of a scene by name.</td>
+<td>按场景名称获取构建索引。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.get_all_scene_names() → List[str]</code></td>
-<td>Get a list of all scene names in the build.</td>
+<td>列出构建中的全部场景名称。</td>
 </tr>
 <tr>
 <td><code>static SceneManager.dont_destroy_on_load(game_object: object) → None</code></td>
-<td>Mark a game object so it survives scene loads.</td>
+<td>标记场景切换时要保留的对象。</td>
 </tr>
 </tbody>
 </table>

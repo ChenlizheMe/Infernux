@@ -6,12 +6,12 @@
 
 ## 描述
 
-用户脚本组件的基类，类似于 Unity 的 MonoBehaviour。
+自定义 Python 玩法组件的基类。
 
 <!-- USER CONTENT START --> description
 **状态：** Preview · **验证版本：** 0.4.8
 
-项目玩法组件应继承此基类。不要只阅读生命周期表；请先完成第一个组件。
+项目玩法组件应继承此基类。参阅[第一个组件](https://infernux-engine.com/start.html?lang=zh#first-script-zh)，了解如何挂载脚本并使用 Inspector。
 <!-- USER CONTENT END -->
 
 ## 构造函数
@@ -46,26 +46,26 @@
 
 | 方法 | 描述 |
 |------|------|
-| `physics_pre_step(fixed_delta_time: float) → None` | Called after Collider input is synchronized and before Jolt steps. |
-| `physics_post_step(fixed_delta_time: float) → None` | Called after Jolt results and Rigidbody transforms are published. |
-| `on_mouse_enter() → None` |  |
-| `on_mouse_over() → None` |  |
-| `on_mouse_exit() → None` |  |
-| `on_mouse_down() → None` |  |
-| `on_mouse_drag() → None` |  |
-| `on_mouse_up() → None` |  |
-| `on_mouse_up_as_button() → None` |  |
+| `physics_pre_step(fixed_delta_time: float) → None` | 在碰撞体输入同步完成后、物理后端开始求解前调用。 |
+| `physics_post_step(fixed_delta_time: float) → None` | 在物理后端发布模拟结果与刚体变换后调用。 |
+| `on_mouse_enter() → None` | 指针进入物体时调用。 |
+| `on_mouse_over() → None` | 指针停留在物体上时调用。 |
+| `on_mouse_exit() → None` | 指针离开物体时调用。 |
+| `on_mouse_down() → None` | 在物体上按下鼠标按钮时调用。 |
+| `on_mouse_drag() → None` | 按住鼠标拖动物体时调用。 |
+| `on_mouse_up() → None` | 在物体上按下鼠标按钮后，释放按钮时调用。 |
+| `on_mouse_up_as_button() → None` | 在同一物体上按下并释放鼠标按钮时调用。 |
 | `destroy() → None` | 销毁此组件或指定的 GameObject。 |
-| `on_collision_enter(collision: Any) → None` | Called when this collider starts touching another collider. |
-| `on_collision_stay(collision: Any) → None` | Called every fixed-update while two colliders remain in contact. |
-| `on_collision_exit(collision: Any) → None` | Called when two colliders stop touching. |
-| `on_trigger_enter(other: Any) → None` | Called when another collider enters this trigger volume. |
-| `on_trigger_stay(other: Any) → None` | Called every fixed-update while another collider is inside this trigger. |
-| `on_trigger_exit(other: Any) → None` | Called when another collider exits this trigger volume. |
+| `on_collision_enter(collision: Any) → None` | 两个碰撞体开始接触时调用。 |
+| `on_collision_stay(collision: Any) → None` | 两个碰撞体保持接触时，每个固定步调用。 |
+| `on_collision_exit(collision: Any) → None` | 两个碰撞体分离时调用。 |
+| `on_trigger_enter(other: Any) → None` | 其他碰撞体进入触发区域时调用。 |
+| `on_trigger_stay(other: Any) → None` | 其他碰撞体停留在触发区域内时，每个固定步调用。 |
+| `on_trigger_exit(other: Any) → None` | 其他碰撞体离开触发区域时调用。 |
 | `start_coroutine(generator: Any) → Coroutine` | 启动一个协程。 |
 | `stop_coroutine(coroutine: Coroutine) → None` | 停止一个协程。 |
 | `stop_all_coroutines() → None` | 停止所有协程。 |
-| `compare_tag(tag: str) → bool` | Returns True if the attached GameObject's tag matches. |
+| `compare_tag(tag: str) → bool` | 检查所属游戏对象的标签是否匹配。 |
 
 <!-- USER CONTENT START --> public_methods
 
@@ -75,7 +75,7 @@
 
 | 方法 | 描述 |
 |------|------|
-| `InxComponent.reserve_instances(count: int) → None` | Preallocate numeric-field storage for bulk component creation. |
+| `InxComponent.reserve_instances(count: int) → None` | 为批量创建组件预分配数值字段的存储空间。 |
 
 <!-- USER CONTENT START --> static_methods
 

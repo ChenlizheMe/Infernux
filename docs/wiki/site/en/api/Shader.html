@@ -338,7 +338,7 @@ class in <b>infernux.core</b>
 <p>Query, check, and reimport GPU shader assets.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
-<p>This page describes the current Slang rendering development branch. <code>infernux.core.Shader</code> is a host tooling API; <code>infernux.shader</code> supplies declarations and mathematics for static GPU author files.</p>
+<p>In the Slang workflow on the main branch, use <code>infernux.core.Shader</code> to inspect and reimport assets. Use <code>infernux.shader</code> for types, resource declarations and math inside a shader.</p>
 <p>Author programs in separate <code>.frag.py</code>, <code>.vert.py</code>, <code>.shadingmodel.py</code>, and <code>.shaderlib.py</code> assets. The engine analyzes these files statically and uses Slang to produce target programs. They are not imported as component modules, and their functions execute on the GPU.</p>
 <p>An asset declares a logical <code>shader_id</code>, such as <code>infernux/lit</code>. Materials select vertex and fragment assets independently. Selectors use <code>/</code> in IDs to build hierarchical menus; a fragment does not choose a vertex asset. Asset GUIDs retain reference identity, while logical IDs support lookup and display.</p>
 <!-- USER CONTENT END -->

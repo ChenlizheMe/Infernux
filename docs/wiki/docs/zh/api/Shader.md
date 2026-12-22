@@ -10,7 +10,7 @@
 
 <!-- USER CONTENT START --> description
 
-本页描述当前 Slang 渲染开发分支的接口。`infernux.core.Shader` 是宿主工具接口；`infernux.shader` 是 GPU 作者文件使用的声明与数学词表。
+主干的 Slang 工作流中，`infernux.core.Shader` 用于查询、检查与重新导入着色器。编写着色器时，使用 `infernux.shader` 中的类型、资源声明和数学函数。
 
 着色器写在独立的 `.frag.py`、`.vert.py`、`.shadingmodel.py` 和 `.shaderlib.py` 资源中。引擎静态分析这些文件并通过 Slang 生成目标程序。作者文件不作为普通组件模块导入，其中的函数在 GPU 上执行。
 
