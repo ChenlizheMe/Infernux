@@ -36,7 +36,15 @@ class UndoManager:
 
     def __init__(self, journal: Optional[EditorActionJournal] = None) -> None:
         self._journal = journal or EditorActionJournal(self.MAX_STACK_DEPTH)
-        self._is_executing: bool = False
+        self._scene_history = self._journal.scene_history
+        self._edit_journal: Optional[EditorActionJournal] = None
+        self._play_mode_session_active: bool = False
+        self._play_mode_session_explicit: bool = False
+        self._syncing_play_mode_session: bool = False
+        self._is_replay_executing: bool = False
+        self._auto_record_suppressed: bool = False
+        self._active_transactions: list = []
+        self._active_execution_frames: list[list[UndoCommand]] = []
         self._enabled: bool = True
         self._suppress_property_recording: bool = False
         self._on_state_changed: Optional[Callable[[], None]] = None
@@ -54,6 +62,7 @@ class UndoManager:
         self._user_action_origin = ActionOrigin.USER
         self._user_action_command_id = ""
         self._user_action_before_context: Optional[EditorContextSnapshot] = None
+        self._user_action_scene_epochs: tuple[tuple[str, int], ...] = ()
         UndoManager._instance = self
 
     @classmethod
@@ -62,16 +71,189 @@ class UndoManager:
 
     @property
     def action_journal(self) -> EditorActionJournal:
+        self._sync_play_mode_session()
         return self._journal
 
+    @property
+    def edit_action_journal(self) -> EditorActionJournal:
+        return self._edit_journal if self._edit_journal is not None else self._journal
+
+    @property
+    def is_play_mode_session_active(self) -> bool:
+        self._sync_play_mode_session()
+        return self._play_mode_session_active
+
+    def _enter_play_ledger(self, *, explicit: bool) -> None:
+        if self._play_mode_session_active:
+            if explicit:
+                self._play_mode_session_explicit = True
+            return
+
+        if self._pending_replay is not None:
+            try:
+                self.process_pending_replay()
+            except RuntimeError as exc:
+                from infernux.debug import Debug
+
+                Debug.log_suppressed("UndoManager._enter_play_ledger.pending_replay", exc)
+                self._pending_replay = None
+
+        try:
+            from infernux.engine.interaction import ContinuousEditService
+        except ImportError:
+            ContinuousEditService = None  # type: ignore[assignment]
+        if ContinuousEditService is not None:
+            ContinuousEditService.instance().commit_all()
+
+        try:
+            from infernux.engine.interaction.previews import close_editor_previews
+        except ImportError:
+            close_editor_previews = None  # type: ignore[assignment]
+        if close_editor_previews is not None:
+            close_editor_previews()
+
+        if self._user_action_depth > 0:
+            self._user_action_depth = 0
+            self._finish_user_action()
+
+        self._edit_journal = self._journal
+        self._journal = EditorActionJournal(self.MAX_STACK_DEPTH, scene_history=self._scene_history)
+        self._play_mode_session_active = True
+        self._play_mode_session_explicit = bool(explicit)
+        self._fire_state_changed()
+
+    def begin_play_mode_session(self) -> None:
+        """Commit active Edit gestures and route Play edits to an isolated ledger.
+
+        Edit-mode Undo and Redo entries remain frozen on ``_edit_journal`` so
+        Play-mode mutations never truncate Edit-mode's Redo stack.
+        """
+        self._enter_play_ledger(explicit=True)
+
+    def end_play_mode_session(self) -> None:
+        """Discard temporary Play-mode Undo history and restore Edit-mode ledger."""
+        if not self._play_mode_session_active:
+            return
+
+        self._pending_replay = None
+        self._user_action_depth = 0
+        self._user_action_id = ""
+        self._user_action_description = ""
+        self._user_action_origin = ActionOrigin.USER
+        self._user_action_command_id = ""
+        self._user_action_before_context = None
+
+        try:
+            from infernux.engine.interaction import ContinuousEditService
+        except ImportError:
+            ContinuousEditService = None  # type: ignore[assignment]
+        if ContinuousEditService is not None:
+            ContinuousEditService.instance().clear(commit=False)
+
+        was_explicit = self._play_mode_session_explicit
+        play_journal = self._journal
+        edit_journal = self._edit_journal
+        if edit_journal is not None:
+            self._journal = edit_journal
+            self._edit_journal = None
+        self._play_mode_session_active = False
+        self._play_mode_session_explicit = False
+
+        if not was_explicit and edit_journal is not None and not edit_journal.can_redo:
+            preserved_global = [
+                entry
+                for entry in play_journal.applied_entries()
+                if int(entry.runtime_world_id or 0) == 0
+            ]
+            if preserved_global:
+                preserved_ids = {id(entry) for entry in preserved_global}
+                play_journal._entries = [
+                    entry
+                    for entry in play_journal._entries
+                    if id(entry) not in preserved_ids
+                ]
+                play_journal._cursor = min(play_journal._cursor, len(play_journal._entries))
+                for entry in preserved_global:
+                    edit_journal.record(
+                        entry.action,
+                        before_context=entry.before_context,
+                        after_context=entry.after_context,
+                        origin=entry.origin,
+                        transaction_id=entry.transaction_id,
+                        operation_id=entry.operation_id,
+                        command_id=entry.command_id,
+                        runtime_world_id=0,
+                        scene_epochs=entry.scene_epochs,
+                    )
+
+        play_journal.clear()
+        self._fire_state_changed()
+
     @contextmanager
-    def suppress(self):
-        previous = self._is_executing
-        self._is_executing = True
+    def play_mode_session(self):
+        """Scoped Play-mode Undo ledger isolation."""
+        self.begin_play_mode_session()
         try:
             yield
         finally:
-            self._is_executing = previous
+            self.end_play_mode_session()
+
+    def _sync_play_mode_session(self) -> None:
+        """Synchronize Play ledger automatically when PlayModeManager transitions."""
+        self._drop_retired_pending_replay()
+        if self._syncing_play_mode_session:
+            return
+        try:
+            from infernux.engine.play_mode import PlayModeManager, PlayModeState
+        except ImportError:
+            return
+        pm = PlayModeManager.instance()
+        if pm is None:
+            return
+        # Entering the ledger commits outstanding gestures to the previous
+        # journal. Their record() calls must not recursively enter another one.
+        self._syncing_play_mode_session = True
+        try:
+            state = pm.state
+            if state in (PlayModeState.ENTERING, PlayModeState.PLAYING, PlayModeState.PAUSED):
+                if not self._play_mode_session_active:
+                    self._enter_play_ledger(explicit=False)
+            elif state is PlayModeState.EDIT:
+                if self._play_mode_session_active and not self._play_mode_session_explicit:
+                    self.end_play_mode_session()
+        finally:
+            self._syncing_play_mode_session = False
+
+    @staticmethod
+    def _is_auto_observer_command(cmd: UndoCommand) -> bool:
+        return type(cmd).__name__ in ("GlobalFocusCommand", "GlobalSelectionCommand")
+
+    @contextmanager
+    def suppress_auto_record(self):
+        """Suppress automatic observer recording without marking replay active."""
+        previous = self._auto_record_suppressed
+        self._auto_record_suppressed = True
+        try:
+            yield
+        finally:
+            self._auto_record_suppressed = previous
+
+    @contextmanager
+    def suppress(self):
+        with self._replay_scope():
+            yield
+
+    @contextmanager
+    def _replay_scope(self):
+        previous_replay = self._is_replay_executing
+        previous_suppress = self._auto_record_suppressed
+        self._is_replay_executing = True
+        self._auto_record_suppressed = True
+        try:
+            yield
+        finally:
+            self._auto_record_suppressed = previous_suppress
+            self._is_replay_executing = previous_replay
 
     @contextmanager
     def suppress_property_recording(self):
@@ -83,8 +265,16 @@ class UndoManager:
             self._suppress_property_recording = previous
 
     @property
+    def is_replay_executing(self) -> bool:
+        return self._is_replay_executing or self._pending_replay is not None
+
+    @property
+    def is_auto_record_suppressed(self) -> bool:
+        return self._auto_record_suppressed
+
+    @property
     def is_executing(self) -> bool:
-        return self._is_executing or self._pending_replay is not None
+        return self.is_replay_executing
 
     @property
     def is_replay_pending(self) -> bool:
@@ -96,19 +286,25 @@ class UndoManager:
 
     @property
     def can_undo(self) -> bool:
+        self._sync_play_mode_session()
+        self._drop_retired_pending_replay()
         return self._pending_replay is None and self._journal.can_undo
 
     @property
     def can_redo(self) -> bool:
+        self._sync_play_mode_session()
+        self._drop_retired_pending_replay()
         return self._pending_replay is None and self._journal.can_redo
 
     @property
     def undo_description(self) -> str:
+        self._sync_play_mode_session()
         entry = self._journal.peek_undo()
         return entry.action.description if entry is not None else ""
 
     @property
     def redo_description(self) -> str:
+        self._sync_play_mode_session()
         entry = self._journal.peek_redo()
         return entry.action.description if entry is not None else ""
 
@@ -142,6 +338,7 @@ class UndoManager:
         command_id: str = "",
     ):
         """Aggregate one user intent into one chronological journal entry."""
+        self._sync_play_mode_session()
         outermost = self._user_action_depth == 0
         if outermost:
             from infernux.engine.interaction.previews import close_editor_previews
@@ -156,6 +353,10 @@ class UndoManager:
             )
             self._user_action_command_id = str(command_id or "").strip()
             self._user_action_before_context = self._capture_context()
+            context = self._user_action_before_context
+            self._user_action_scene_epochs = self._scene_history.capture(
+                (context.scene.stable_id,) if context is not None and context.scene is not None else ()
+            )
         self._user_action_depth += 1
         try:
             yield self._user_action_id
@@ -168,8 +369,13 @@ class UndoManager:
     def transaction(self, description: str):
         from infernux.engine.interaction import EditorTransaction
 
-        transaction = EditorTransaction(description, rollback_scope=self.suppress)
-        with self.suppress():
+        self._sync_play_mode_session()
+        transaction = EditorTransaction(
+            description, rollback_scope=self.suppress,
+            capture_scene_epochs=self._capture_command_scene_epochs,
+            scene_epochs_current=self._scene_history.is_current,
+        )
+        with self.suppress_auto_record():
             try:
                 yield transaction
             except Exception as error:
@@ -199,7 +405,12 @@ class UndoManager:
         from infernux.debug import Debug
         from infernux.engine.interaction import current_action_origin
 
+        self._sync_play_mode_session()
         origin = ActionOrigin(current_action_origin() if origin is None else origin)
+
+        if self._auto_record_suppressed and self._is_auto_observer_command(cmd):
+            cmd.dispose()
+            return False
 
         if self._pending_replay is not None:
             if raise_errors:
@@ -214,6 +425,12 @@ class UndoManager:
             return False
 
         before_context = self._capture_context()
+        scene_epochs = self._capture_command_scene_epochs(cmd, before_context)
+        if not self._scene_history.is_current(scene_epochs):
+            cmd.dispose()
+            if raise_errors:
+                raise RuntimeError("editor action's scene owner has retired")
+            return False
         revision_target = self._scene_revision_target(cmd, origin)
         if not self._enabled:
             if origin != ActionOrigin.SYSTEM:
@@ -223,7 +440,8 @@ class UndoManager:
                 return False
             try:
                 inspector_revision = _inspector_snapshot_revision()
-                cmd.execute()
+                with self.suppress_auto_record():
+                    cmd.execute()
                 _bump_inspector_values(inspector_revision)
             except Exception as exc:
                 Debug.log_exception(exc)
@@ -234,19 +452,23 @@ class UndoManager:
             cmd.dispose()
             return True
 
-        self._is_executing = True
         inspector_revision = _inspector_snapshot_revision()
         try:
-            cmd.execute()
+            with self.suppress_auto_record():
+                cmd.execute()
         except Exception as exc:
             Debug.log_exception(exc)
             cmd.dispose()
             if raise_errors:
                 raise
             return False
-        finally:
-            self._is_executing = False
         _bump_inspector_values(inspector_revision)
+
+        if not self._scene_history.is_current(scene_epochs):
+            # A successful lifecycle handoff ended this command's owner while
+            # it executed. Never bind its revisions or undo it into a new scene.
+            cmd.dispose()
+            return True
 
         if self._suppress_property_recording and cmd._is_property_edit:
             cmd.dispose()
@@ -278,6 +500,7 @@ class UndoManager:
             origin=origin,
             transaction_id=transaction_id,
             operation_id=journal_command.operation_id,
+            scene_epochs=scene_epochs,
         )
         if origin is ActionOrigin.EXTERNAL:
             # External synchronization applies data but deliberately never
@@ -301,7 +524,11 @@ class UndoManager:
     ) -> bool:
         from infernux.engine.interaction import current_action_origin
 
+        self._sync_play_mode_session()
         origin = ActionOrigin(current_action_origin() if origin is None else origin)
+        if self._auto_record_suppressed and self._is_auto_observer_command(cmd):
+            cmd.dispose()
+            return False
         if self._pending_replay is not None:
             cmd.dispose()
             return False
@@ -313,6 +540,10 @@ class UndoManager:
             return False
 
         current_context = self._capture_context()
+        scene_epochs = self._capture_command_scene_epochs(cmd, current_context)
+        if not self._scene_history.is_current(scene_epochs):
+            cmd.dispose()
+            return False
         revision_target = self._scene_revision_target(cmd, origin)
         before_context = before_context or current_context
         after_context = after_context or current_context
@@ -342,13 +573,20 @@ class UndoManager:
             transaction_id=transaction_id,
             operation_id=journal_command.operation_id,
             command_id=command_id,
+            scene_epochs=scene_epochs,
         )
         return recorded
 
     def undo(self, *, defer: bool = False) -> None:
         """Request replay; GUI callers defer it to the owner-thread safe point."""
+        self._sync_play_mode_session()
         if self._pending_replay is not None:
             return
+        from infernux.engine.interaction import ContinuousEditService
+
+        # A drag/text gesture owns a live preview until it is journaled. Commit
+        # it before choosing the entry to undo, while authoring is still open.
+        ContinuousEditService.instance().commit_all()
         entry = self._journal.peek_undo()
         if entry is None:
             return
@@ -357,8 +595,12 @@ class UndoManager:
             self.process_pending_replay()
 
     def redo(self, *, defer: bool = False) -> None:
+        self._sync_play_mode_session()
         if self._pending_replay is not None:
             return
+        from infernux.engine.interaction import ContinuousEditService
+
+        ContinuousEditService.instance().commit_all()
         entry = self._journal.peek_redo()
         if entry is None:
             return
@@ -375,20 +617,57 @@ class UndoManager:
             return ContextRestoreStatus.READY
 
         from infernux.engine.interaction.previews import close_editor_previews
+        from infernux.lib import SceneManager, _Infernux
 
         close_editor_previews()
 
-        expected = (
-            self._journal.peek_undo()
-            if pending.direction == "undo"
-            else self._journal.peek_redo()
-        )
-        if expected is not pending.entry:
-            Debug.log_error("Undo/Redo journal changed while context restore was pending")
+        while pending is not None:
+            if not self._journal.is_entry_current(pending.entry):
+                self._pending_replay = None
+                return ContextRestoreStatus.READY
+            peek = self._journal.peek_undo if pending.direction == "undo" else self._journal.peek_redo
+            if peek() is not pending.entry:
+                Debug.log_error("Undo/Redo journal changed while context restore was pending")
+                self._pending_replay = None
+                return ContextRestoreStatus.FAILED
+
+            world_id = pending.entry.runtime_world_id
+            native = SceneManager.instance()
+            live_worlds = {native._authoring_runtime_world_id, *native._runtime_world_ids}
+            action_worlds = set(pending.entry.action._replay_runtime_world_ids())
+            if world_id:
+                action_worlds.add(world_id)
+            elif len(action_worlds) == 1:
+                world_id = next(iter(action_worlds))
+            if not action_worlds.issubset(live_worlds):
+                status = ContextRestoreStatus.DISCARD
+            elif world_id:
+                # The owner-thread safe point starts in the authoring world.
+                # Restore context and data with the world that created the entry.
+                with _Infernux._RuntimeWorldScope(world_id):
+                    status = self._advance_pending_replay(pending)
+            else:
+                status = self._advance_pending_replay(pending)
+            if status is not ContextRestoreStatus.DISCARD:
+                return status
+
+            self._journal.discard_replay_entry(pending.direction, pending.entry)
             self._pending_replay = None
-            return ContextRestoreStatus.FAILED
+            self._fire_state_changed()
+            next_entry = peek()
+            if next_entry is None:
+                return ContextRestoreStatus.READY
+            pending = self._pending_replay = _PendingReplay(pending.direction, next_entry)
+
+        return ContextRestoreStatus.READY
+
+    def _advance_pending_replay(self, pending: _PendingReplay) -> ContextRestoreStatus:
+        from infernux.debug import Debug
 
         while self._pending_replay is pending:
+            if not self._journal.is_entry_current(pending.entry):
+                self._pending_replay = None
+                return ContextRestoreStatus.READY
             is_undo = pending.direction == "undo"
             if pending.stage == "prepare":
                 context = (
@@ -399,21 +678,11 @@ class UndoManager:
                     context,
                     "prepare_undo" if is_undo else "prepare_redo",
                 )
-                if status is ContextRestoreStatus.PENDING:
-                    return status
-                if status is ContextRestoreStatus.DISCARD:
-                    self._journal.discard_replay_entry(pending.direction, pending.entry)
+                if not self._journal.is_entry_current(pending.entry):
                     self._pending_replay = None
-                    self._fire_state_changed()
-                    next_entry = (
-                        self._journal.peek_undo()
-                        if pending.direction == "undo"
-                        else self._journal.peek_redo()
-                    )
-                    if next_entry is None:
-                        return ContextRestoreStatus.READY
-                    self._pending_replay = _PendingReplay(pending.direction, next_entry)
-                    return self.process_pending_replay()
+                    return ContextRestoreStatus.READY
+                if status in (ContextRestoreStatus.PENDING, ContextRestoreStatus.DISCARD):
+                    return status
                 if status is ContextRestoreStatus.FAILED:
                     self._pending_replay = None
                     return status
@@ -432,6 +701,9 @@ class UndoManager:
                     context,
                     "undo_complete" if is_undo else "redo_complete",
                 )
+                if not self._journal.is_entry_current(pending.entry):
+                    self._pending_replay = None
+                    return ContextRestoreStatus.READY
                 if status is ContextRestoreStatus.PENDING:
                     return status
                 if status is ContextRestoreStatus.FAILED:
@@ -481,17 +753,15 @@ class UndoManager:
         ) if compensate else (
             pending.entry.action.undo if is_undo else pending.entry.action.redo
         )
-        self._is_executing = True
         inspector_revision = _inspector_snapshot_revision()
         try:
-            callback()
+            with self._replay_scope():
+                callback()
             _bump_inspector_values(inspector_revision)
             return True
         except Exception as exc:
             Debug.log_exception(exc)
             return False
-        finally:
-            self._is_executing = False
 
     def clear(self) -> None:
         if self._pending_replay is not None:
@@ -500,6 +770,74 @@ class UndoManager:
             raise RuntimeError("cannot clear Undo/Redo history during an active user action")
         self._journal.clear()
         self._fire_state_changed()
+
+    def discard_retired_world_entries(self) -> None:
+        from infernux.lib import SceneManager
+
+        native = SceneManager.instance()
+        live = {native._authoring_runtime_world_id, *native._runtime_world_ids}
+        dropped = self._journal.discard_retired_world_entries(live)
+        pending = self._pending_replay
+        if pending is not None and any(entry is pending.entry for entry in dropped):
+            self._pending_replay = None
+        if dropped:
+            self._fire_state_changed()
+
+    def retire_scene_history(self, retired_stable_ids) -> None:
+        """End only the supplied successfully retired scene incarnations.
+
+        No history/session traversal or callbacks run at the scene publication
+        boundary. Query caches and replay/gesture guards observe the new epoch.
+        """
+        self._scene_history.retire(retired_stable_ids)
+
+    def _drop_retired_pending_replay(self) -> None:
+        pending = self._pending_replay
+        if pending is not None and not self._journal.is_entry_current(pending.entry):
+            self._pending_replay = None
+
+    def capture_document_scene_epochs(self, document_id: str):
+        from infernux.engine.interaction import DocumentKind, DocumentRegistry
+
+        locator = DocumentRegistry.instance().locate(document_id) if document_id else None
+        owners = (locator.stable_id,) if locator is not None and locator.key_hint.kind is DocumentKind.SCENE else ()
+        return self._scene_history.capture(owners)
+
+    def _capture_command_scene_epochs(self, cmd: UndoCommand, context=None):
+        """Freeze authoritative document owners before execution, including composites."""
+        captured = getattr(cmd, "_scene_history_epochs", None)
+        if captured is not None:
+            return captured
+        from infernux.engine.interaction import DocumentKind
+        from infernux.engine.undo._base import CompoundCommand
+        from infernux.engine.undo._document_commands import DocumentRevisionCommand
+
+        if isinstance(cmd, CompoundCommand):
+            epochs = {stamp for child in cmd._commands
+                      for stamp in self._capture_command_scene_epochs(child, context)}
+        elif isinstance(cmd, DocumentRevisionCommand):
+            epochs = set(self._capture_command_scene_epochs(cmd.inner_command, context))
+            locator = cmd.document_locator
+            if locator.key_hint.kind is DocumentKind.SCENE:
+                epochs.update(self._scene_history.capture((locator.stable_id,)))
+        else:
+            document_epochs = self.capture_document_scene_epochs(str(getattr(cmd, "_document_id", "") or ""))
+            owners = {owner for owner, _epoch in document_epochs}
+            if cmd.uses_scene_world():
+                world_ids = cmd.scene_world_ids()
+                for world_id in world_ids:
+                    target = self._scene_revision_target_for_world(world_id)
+                    if target is not None and target[1].key_hint.kind is DocumentKind.SCENE:
+                        owners.add(target[1].stable_id)
+                if not owners and 0 in world_ids and context is not None and context.scene is not None:
+                    owners.add(context.scene.stable_id)
+            epochs = set(self._scene_history.capture(owners))
+        cmd._scene_history_epochs = tuple(sorted(epochs))
+        return cmd._scene_history_epochs
+
+    @staticmethod
+    def _owned_context(context, scene_epochs):
+        return context.for_scene_owners(frozenset(owner for owner, _epoch in scene_epochs)) if context is not None else None
 
     def shutdown(self) -> None:
         """Release journal callbacks and the process-wide manager identity."""
@@ -565,7 +903,13 @@ class UndoManager:
         transaction_id: str = "",
         operation_id: str = "",
         command_id: str = "",
+        scene_epochs: tuple[tuple[str, int], ...] = (),
     ) -> bool:
+        from infernux.lib import SceneManager
+
+        runtime_world_id = SceneManager.instance()._current_runtime_world_id if cmd.uses_scene_world() and cmd.scene_world_ids() else 0
+        before_context = self._owned_context(before_context, scene_epochs)
+        after_context = self._owned_context(after_context, scene_epochs)
         isolate_from_user_action = bool(getattr(cmd, "separates_history", False))
         if self.is_user_action_active and not isolate_from_user_action:
             operation_id = self._user_action_id
@@ -582,6 +926,8 @@ class UndoManager:
             transaction_id=transaction_id,
             operation_id=operation_id,
             command_id=command_id,
+            runtime_world_id=runtime_world_id,
+            scene_epochs=scene_epochs,
         )
         if not result.recorded:
             return False
@@ -606,6 +952,7 @@ class UndoManager:
         origin = self._user_action_origin
         command_id = self._user_action_command_id
         before_context = self._user_action_before_context
+        operation_scene_epochs = self._user_action_scene_epochs
         after_context = self._capture_context()
         self._user_action_id = ""
         self._user_action_description = ""
@@ -614,27 +961,38 @@ class UndoManager:
         self._user_action_before_context = None
 
         entries = self._journal.operation_entries(operation_id)
+        self._user_action_scene_epochs = ()
         if len(entries) == 1:
             if not entries[0].action.preserves_explicit_context:
-                entries[0].before_context = before_context
-                entries[0].after_context = after_context
+                entries[0].before_context = self._owned_context(before_context, entries[0].scene_epochs)
+                entries[0].after_context = self._owned_context(after_context, entries[0].scene_epochs)
         elif len(entries) > 1:
+            scene_epochs = tuple({stamp for entry in entries for stamp in entry.scene_epochs})
             command = CompoundCommand(
                 [entry.action for entry in entries],
                 description=description,
+                world_ids=[int(entry.runtime_world_id or 0) for entry in entries],
             )
             command.bind_operation_id(operation_id)
             self._journal.replace_operation(
                 operation_id,
                 command,
-                before_context=before_context,
-                after_context=after_context,
+                before_context=self._owned_context(before_context, scene_epochs),
+                after_context=self._owned_context(after_context, scene_epochs),
                 origin=origin,
                 transaction_id=operation_id,
                 command_id=command_id,
             )
-        elif (
-            origin is not ActionOrigin.EXTERNAL
+        else:
+            before_scene = before_context.scene.stable_id if before_context is not None and before_context.scene is not None else ""
+            after_scene = after_context.scene.stable_id if after_context is not None and after_context.scene is not None else ""
+            if before_scene != after_scene or not self._scene_history.is_current(operation_scene_epochs):
+                # Scene navigation ends its context-only user intent. A panel
+                # focus change accompanying the handoff is not another action.
+                return
+        if (
+            not entries
+            and origin is not ActionOrigin.EXTERNAL
             and before_context is not None
             and after_context is not None
             and before_context != after_context
@@ -682,7 +1040,7 @@ class UndoManager:
             return None
 
     def _scene_revision_target(self, cmd: UndoCommand, origin: ActionOrigin):
-        if not bool(cmd.marks_dirty) or origin is ActionOrigin.EXTERNAL:
+        if not bool(cmd.marks_dirty) or not cmd.uses_scene_world() or origin is ActionOrigin.EXTERNAL:
             return None
         try:
             from infernux.engine.play_mode import PlayModeManager, PlayModeState

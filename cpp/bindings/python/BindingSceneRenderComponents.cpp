@@ -1,5 +1,7 @@
 #include "BindingSceneInternal.h"
+#include "JsonPyBridge.h"
 #include "MatrixPyBridge.h"
+#include "core/math/ViewportRect.h"
 #include "function/renderer/rhi/RhiRenderTexture.h"
 #include "function/scene/Camera.h"
 #include "function/scene/Light.h"
@@ -266,30 +268,68 @@ void BindSkinnedMeshRenderer(py::module_ &m)
         .def("clear_animation_blend", &SkinnedMeshRenderer::ClearAnimationBlend, "Clear runtime pose blending state")
         .def(
             "submit_pose_stack",
-            [](SkinnedMeshRenderer &sr, const py::list &layers) {
-                std::vector<PoseStackLayer> stack;
+            [](SkinnedMeshRenderer &sr, const py::sequence &layers) {
+                struct InternedKeys
+                {
+                    PyObject *takeName = PyUnicode_InternFromString("take_name");
+                    PyObject *sourceModelGuid = PyUnicode_InternFromString("source_model_guid");
+                    PyObject *time = PyUnicode_InternFromString("time");
+                    PyObject *weight = PyUnicode_InternFromString("weight");
+                    PyObject *additive = PyUnicode_InternFromString("additive");
+                    PyObject *loop = PyUnicode_InternFromString("loop");
+                    PyObject *boneMask = PyUnicode_InternFromString("bone_mask");
+                    PyObject *blendGroup = PyUnicode_InternFromString("blend_group");
+                    PyObject *groupWeight = PyUnicode_InternFromString("group_weight");
+                };
+                static const InternedKeys keys;
+                const auto readString = [](PyObject *val, std::string &out) {
+                    if (PyUnicode_Check(val)) {
+                        Py_ssize_t sz = 0;
+                        if (const char *utf8 = PyUnicode_AsUTF8AndSize(val, &sz)) {
+                            out.assign(utf8, static_cast<size_t>(sz));
+                            return;
+                        }
+                    }
+                    out = py::reinterpret_borrow<py::object>(val).cast<std::string>();
+                };
+                thread_local std::vector<PoseStackLayer> stack;
+                stack.clear();
                 stack.reserve(py::len(layers));
                 for (const auto &item : layers) {
-                    py::dict d = item.cast<py::dict>();
+                    PyObject *obj = item.ptr();
+                    py::dict fallbackDict;
+                    if (!PyDict_Check(obj)) {
+                        fallbackDict = item.cast<py::dict>();
+                        obj = fallbackDict.ptr();
+                    }
                     PoseStackLayer layer;
-                    if (d.contains("take_name"))
-                        layer.takeName = d["take_name"].cast<std::string>();
-                    if (d.contains("source_model_guid"))
-                        layer.sourceModelGuid = d["source_model_guid"].cast<std::string>();
-                    if (d.contains("time"))
-                        layer.timeSeconds = d["time"].cast<float>();
-                    if (d.contains("weight"))
-                        layer.weight = d["weight"].cast<float>();
-                    if (d.contains("additive"))
-                        layer.additive = d["additive"].cast<bool>();
-                    if (d.contains("loop"))
-                        layer.loop = d["loop"].cast<bool>();
-                    if (d.contains("bone_mask"))
-                        layer.boneMask = d["bone_mask"].cast<std::vector<std::string>>();
-                    if (d.contains("blend_group"))
-                        layer.blendGroup = d["blend_group"].cast<std::string>();
-                    if (d.contains("group_weight"))
-                        layer.groupWeight = d["group_weight"].cast<float>();
+                    if (PyObject *v = PyDict_GetItem(obj, keys.takeName))
+                        readString(v, layer.takeName);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.sourceModelGuid))
+                        readString(v, layer.sourceModelGuid);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.time))
+                        layer.timeSeconds = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyObject *v = PyDict_GetItem(obj, keys.weight))
+                        layer.weight = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyObject *v = PyDict_GetItem(obj, keys.additive))
+                        layer.additive = (v == Py_True) || (v != Py_False && PyObject_IsTrue(v) == 1);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.loop))
+                        layer.loop = (v == Py_True) || (v != Py_False && PyObject_IsTrue(v) == 1);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.boneMask)) {
+                        if (PyList_CheckExact(v) && PyList_GET_SIZE(v) == 0) {
+                            // Empty bone mask fast path
+                        } else if (PyTuple_CheckExact(v) && PyTuple_GET_SIZE(v) == 0) {
+                            // Empty tuple fast path
+                        } else {
+                            layer.boneMask = py::reinterpret_borrow<py::object>(v).cast<std::vector<std::string>>();
+                        }
+                    }
+                    if (PyObject *v = PyDict_GetItem(obj, keys.blendGroup))
+                        readString(v, layer.blendGroup);
+                    if (PyObject *v = PyDict_GetItem(obj, keys.groupWeight))
+                        layer.groupWeight = static_cast<float>(PyFloat_AsDouble(v));
+                    if (PyErr_Occurred())
+                        throw py::error_already_set();
                     stack.push_back(std::move(layer));
                 }
                 sr.SubmitPoseStack(stack);
@@ -398,7 +438,15 @@ void BindLight(py::module_ &m)
         .def_property_readonly("shadow_bias", &Light::GetShadowBias, "Engine-managed shadow depth bias")
         .def_property_readonly("shadow_normal_bias", &Light::GetShadowNormalBias, "Engine-managed shadow normal bias")
         .def_property("shadow_softness", &Light::GetShadowSoftness, &Light::SetShadowSoftness,
-                      "Soft-shadow filter radius in shadow-map texels")
+                      "Apparent light size; 1 is the real sun's angular radius")
+        .def_property("sun", &Light::IsSun, &Light::SetSun,
+                      "The scene's single Sun; marking one clears every other Light's flag")
+        .def_property(
+            "sun_color_gradient", [](const Light &light) { return JsonToPython(light.GetSunColorGradientDocument()); },
+            [](Light &light, PythonDocument document) { light.SetSunColorGradientDocument(document.value); },
+            "The Sun's linear color over 24 hours as a Gradient document; replaces color while this is the Sun")
+        .def_property("time_of_day", &Light::GetTimeOfDay, &Light::SetTimeOfDay,
+                      "Hour (0-24) picking the Sun's color and the sky's; the direction stays the transform's")
 
         // Influence domains are orthogonal to the GameObject layer mask.
         .def_property("affect_geometry", &Light::GetAffectGeometry, &Light::SetAffectGeometry,
@@ -560,6 +608,14 @@ void BindCamera(py::module_ &m)
         // Screen dimensions (read-only, set by renderer)
         .def_property_readonly("pixel_width", &Camera::GetPixelWidth, "Render target width in pixels")
         .def_property_readonly("pixel_height", &Camera::GetPixelHeight, "Render target height in pixels")
+        // Internal World.Input metadata; no ambient/global render target lookup.
+        .def(
+            "_raster_viewport_rect",
+            [](const Camera &c, uint32_t width, uint32_t height) {
+                const auto rect = RasterViewportRect(c.GetRect(), width, height);
+                return py::make_tuple(rect.x, rect.y, rect.z, rect.w);
+            },
+            py::arg("output_width"), py::arg("output_height"))
         // Coordinate conversion
         .def(
             "screen_to_world_point",

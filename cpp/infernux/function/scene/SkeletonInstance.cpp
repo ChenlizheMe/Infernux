@@ -5,6 +5,7 @@
 #include "Ragdoll.h"
 #include "Scene.h"
 #include "SceneManager.h"
+#include "SkeletonPhysicsPoseRead.h"
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
 #include <core/math/TransformPose.h>
@@ -110,10 +111,18 @@ void SkeletonInstance::OnHierarchyPublished()
 
 SkeletonInstance::~SkeletonInstance()
 {
-    SceneManager::Instance().ReleaseSkeletonBones(this, m_registeredBones);
+    ReleasePoseBindings();
     for (auto *renderer : m_renderers)
         renderer->ForgetSkeleton(this);
     AssetDependencyGraph::Instance().ClearRuntimeDependenciesOf(GetInstanceGuid());
+}
+
+void SkeletonInstance::ReleasePoseBindings()
+{
+    SceneManager::Instance().ReleaseSkeletonBones(this, m_registeredBones);
+    m_registeredBones.clear();
+    m_nodes.clear();
+    m_poseDirty = false;
 }
 
 void SkeletonInstance::OnModelAssetEvent(const std::string &guid, AssetEvent event)
@@ -280,14 +289,58 @@ void SkeletonInstance::RebuildHierarchy()
     SetSourceModelGuid(m_sourceModelGuid);
 }
 
+bool SkeletonInstance::IsBoundHierarchyCurrent(const GameObject &root, const Scene &scene) const
+{
+    if (!m_model || m_nodes.empty() || !m_bindingError.empty() || m_registeredBones.size() != m_nodes.size() ||
+        m_nodes.size() != m_model->skeleton.nodes.size() || m_nodes.front().worldId != scene.GetWorldId())
+        return false;
+    for (size_t index = 0; index < m_registeredBones.size(); ++index) {
+        Transform *bone = m_registeredBones[index];
+        const GameObject *owner = bone ? bone->GetGameObject() : nullptr;
+        if (!owner || owner->IsDestroying() || scene.IsPendingDestroy(owner) || bone->GetHandle() != m_nodes[index])
+            return false;
+        const int parent = m_model->skeleton.nodes[index].parent;
+        const GameObject *expected =
+            parent < 0 ? &root : m_registeredBones[static_cast<size_t>(parent)]->GetGameObject();
+        if (owner->GetParent() != expected || owner->GetModelSourceGuid() != m_sourceModelGuid ||
+            owner->GetModelSourcePath().empty() ||
+            (owner->GetAllComponents().size() > 1 && owner->GetComponent<SkeletonInstance>() != nullptr))
+            return false;
+    }
+    size_t matchingCount = 0;
+    const auto countMatching = [&](const auto &self, const GameObject &object) -> bool {
+        if (object.IsDestroying() || scene.IsPendingDestroy(&object))
+            return true;
+        if (&object != &root) {
+            if (object.GetAllComponents().size() > 1 && object.GetComponent<SkeletonInstance>())
+                return true;
+            if (object.GetModelSourceGuid() == m_sourceModelGuid && !object.GetModelSourcePath().empty()) {
+                ++matchingCount;
+                if (matchingCount > m_registeredBones.size())
+                    return false;
+            }
+        }
+        for (const auto &child : object.GetChildren()) {
+            if (!self(self, *child))
+                return false;
+        }
+        return true;
+    };
+    return countMatching(countMatching, root) && matchingCount == m_registeredBones.size();
+}
+
 void SkeletonInstance::RefreshBindings() const
 {
     const auto *root = GetGameObject();
     const auto *scene = root ? root->GetScene() : nullptr;
     if (m_model && scene &&
         (m_nodes.empty() || m_nodes.front().worldId != scene->GetWorldId() ||
-         m_boundStructureVersion != scene->GetStructureVersion()))
-        const_cast<SkeletonInstance *>(this)->BindHierarchy(false);
+         m_boundStructureVersion != scene->GetStructureVersion())) {
+        if (IsBoundHierarchyCurrent(*root, *scene))
+            m_boundStructureVersion = scene->GetStructureVersion();
+        else
+            const_cast<SkeletonInstance *>(this)->BindHierarchy(false);
+    }
 }
 
 void SkeletonInstance::EnsureBindings() const
@@ -395,39 +448,76 @@ void SkeletonInstance::MarkPoseDirty()
     }
 }
 
+std::vector<Transform *> SkeletonInstance::GetPresentationPoseDependencies() const
+{
+    if (!m_poseDirty || m_renderers.empty())
+        return {};
+    const auto *root = GetGameObject();
+    const auto *scene = root ? root->GetScene() : nullptr;
+    if (!scene || scene->IsPendingDestroy(root))
+        return {};
+    RefreshBindings();
+    return m_bindingError.empty() ? m_registeredBones : std::vector<Transform *>{};
+}
+
 void SkeletonInstance::PublishRenderPoses()
 {
     if (!m_poseDirty)
         return;
-    const auto *scene = GetGameObject()->GetScene();
-    if (scene && scene->IsPendingDestroy(GetGameObject())) {
+    const auto *root = GetGameObject();
+    const auto *scene = root ? root->GetScene() : nullptr;
+    if (scene && scene->IsPendingDestroy(root)) {
         m_poseDirty = false;
         return;
     }
     if (m_model && scene &&
         (m_nodes.empty() || m_nodes.front().worldId != scene->GetWorldId() ||
-         m_boundStructureVersion != scene->GetStructureVersion()))
-        BindHierarchy(false);
+         m_boundStructureVersion != scene->GetStructureVersion())) {
+        if (IsBoundHierarchyCurrent(*root, *scene))
+            m_boundStructureVersion = scene->GetStructureVersion();
+        else
+            BindHierarchy(false);
+    }
     if (!m_bindingError.empty()) {
         for (auto *renderer : m_renderers)
             renderer->InvalidateSkeletonPose();
         m_poseDirty = false;
         return;
     }
-    const auto matrices = GetRootSpaceMatrices();
+    if (m_renderers.empty()) {
+        m_poseDirty = false;
+        return;
+    }
+    std::optional<SkeletonPhysicsPoseRead> reading;
+    if (HasPhysicsPoseDependency())
+        reading.emplace(m_registeredBones, SkeletonPhysicsPoseRead::Space::Local);
+    m_rootSpaceMatricesScratch.resize(m_nodes.size());
+    for (size_t index = 0; index < m_nodes.size(); ++index) {
+        const auto local = ResolveBoundBone(index)->GetLocalMatrix();
+        const auto parent = m_model->skeleton.nodes[index].parent;
+        m_rootSpaceMatricesScratch[index] = parent >= 0 ? m_rootSpaceMatricesScratch[parent] * local : local;
+    }
     for (auto *renderer : m_renderers)
-        renderer->PublishSkeletonPalette(matrices);
+        renderer->PublishSkeletonPalette(m_rootSpaceMatricesScratch);
     m_poseDirty = false;
+}
+
+Transform *SkeletonInstance::ResolveBoundBone(size_t index) const
+{
+    const auto *scene = GetGameObject()->GetScene();
+    if (index >= m_nodes.size())
+        (void)m_nodes.at(index);
+    Transform *bone = scene && index < m_registeredBones.size() ? m_registeredBones[index] : nullptr;
+    auto *owner = bone ? bone->GetGameObject() : nullptr;
+    if (!owner || owner->IsDestroying() || scene->IsPendingDestroy(owner))
+        throw std::runtime_error("Skeleton bone was removed; rebuild the hierarchy before using this skeleton");
+    return bone;
 }
 
 Transform *SkeletonInstance::ResolveBone(size_t index) const
 {
     EnsureBindings();
-    const auto *scene = GetGameObject()->GetScene();
-    auto *bone = scene ? dynamic_cast<Transform *>(scene->ResolveComponent(m_nodes.at(index))) : nullptr;
-    if (!bone)
-        throw std::runtime_error("Skeleton bone was removed; rebuild the hierarchy before using this skeleton");
-    return bone;
+    return ResolveBoundBone(index);
 }
 
 Transform *SkeletonInstance::GetRootBone() const
@@ -461,16 +551,18 @@ std::vector<Transform *> SkeletonInstance::GetBones() const
     std::vector<Transform *> bones;
     bones.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        bones.push_back(ResolveBone(index));
+        bones.push_back(ResolveBoundBone(index));
     return bones;
 }
 
 std::vector<std::string> SkeletonInstance::GetBoneNames() const
 {
     std::vector<std::string> names;
-    if (m_model)
+    if (m_model) {
+        names.reserve(m_model->skeleton.nodes.size());
         for (const auto &node : m_model->skeleton.nodes)
             names.push_back(node.name);
+    }
     return names;
 }
 
@@ -478,18 +570,26 @@ std::vector<int> SkeletonInstance::GetParentIndices() const
 {
     EnsureBindings();
     std::vector<int> parents;
-    if (m_model)
+    if (m_model) {
+        parents.reserve(m_model->skeleton.nodes.size());
         for (const auto &node : m_model->skeleton.nodes)
             parents.push_back(node.parent);
+    }
     return parents;
 }
 
 std::vector<glm::mat4> SkeletonInstance::GetBindLocalMatrices() const
 {
     std::vector<glm::mat4> matrices;
-    for (const auto &pose : m_bindPose)
-        matrices.push_back(glm::translate(glm::mat4(1), pose.translation) * glm::mat4_cast(pose.rotation) *
-                           glm::scale(glm::mat4(1), pose.scale));
+    matrices.reserve(m_bindPose.size());
+    for (const auto &pose : m_bindPose) {
+        glm::mat4 local = glm::mat4_cast(pose.rotation);
+        local[0] *= pose.scale.x;
+        local[1] *= pose.scale.y;
+        local[2] *= pose.scale.z;
+        local[3] = glm::vec4(pose.translation, 1.0f);
+        matrices.push_back(local);
+    }
     return matrices;
 }
 
@@ -497,8 +597,9 @@ std::vector<glm::mat4> SkeletonInstance::GetWorldMatrices() const
 {
     EnsureBindings();
     std::vector<glm::mat4> matrices;
+    matrices.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        matrices.push_back(ResolveBone(index)->GetWorldMatrix());
+        matrices.push_back(ResolveBoundBone(index)->GetWorldMatrix());
     return matrices;
 }
 
@@ -508,7 +609,7 @@ std::vector<glm::mat4> SkeletonInstance::GetLocalMatrices() const
     std::vector<glm::mat4> matrices;
     matrices.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        matrices.push_back(ResolveBone(index)->GetLocalMatrix());
+        matrices.push_back(ResolveBoundBone(index)->GetLocalMatrix());
     return matrices;
 }
 
@@ -528,7 +629,7 @@ void SkeletonInstance::ResetToBindPose()
     EnsureBindings();
     m_animationPose = m_bindPose;
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        ApplyPose(*ResolveBone(index), m_bindPose[index]);
+        ApplyPose(*ResolveBoundBone(index), m_bindPose[index]);
     ++m_poseEpoch;
 }
 

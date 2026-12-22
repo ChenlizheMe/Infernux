@@ -231,8 +231,9 @@ void RegisterTweenNumericsBindings(py::module_ &module)
 {
     py::register_exception<tween::NumericOverflow>(module, "_TweenNumericOverflow", PyExc_OverflowError);
     py::class_<ui::ScreenRect>(module, "_ScreenRectGeometry")
-        .def(py::init<ui::ScreenRect::Rect, double, ui::ScreenRect::Point>(), py::arg("rect"), py::arg("rotation"),
-             py::arg("pivot") = ui::ScreenRect::Point{.5, .5})
+        .def(py::init<ui::ScreenRect::Rect, double, ui::ScreenRect::Point, ui::ScreenRect::Point>(), py::arg("rect"),
+             py::arg("rotation"), py::arg("pivot") = ui::ScreenRect::Point{.5, .5},
+             py::arg("scale") = ui::ScreenRect::Point{1, 1})
         .def_property_readonly("rect", &ui::ScreenRect::GetRect)
         .def_property_readonly("center", &ui::ScreenRect::Center)
         .def_property_readonly("pivot_position", &ui::ScreenRect::PivotPosition)
@@ -380,8 +381,7 @@ void RegisterTweenNumericsBindings(py::module_ &module)
         "_tween_impulse_durations",
         [](float duration, int vibrato, bool fadeOut) {
             const int count = tween::ImpulseIterations(duration, vibrato);
-            // Two simple float loops are much cheaper than ease/path evaluation.
-            // Tiny recipes must not hand the GIL to a busy worker during startup.
+            // Keep the GIL for short loops to avoid delaying startup.
             const bindings::NumericWorkScope work(static_cast<size_t>(count), 1u << 18);
             return tween::ImpulseDurations(duration, count, fadeOut);
         },

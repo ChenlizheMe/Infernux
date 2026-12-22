@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <stdexcept>
 
 namespace infernux::vk
 {
@@ -28,8 +29,11 @@ constexpr size_t RoleIndex(rhi::QueueRole role) noexcept
 
 thread_local const SubmissionReadScope *SubmissionReadScope::s_current = nullptr;
 
-SubmissionReadScope::SubmissionReadScope(VkCommandBuffer commands, SubmissionReads &reads) noexcept
-    : m_commands(commands), m_reads(reads), m_previous(s_current)
+SubmissionReadScope::SubmissionReadScope(VkCommandBuffer commands, SubmissionReads &reads,
+                                         const VulkanQueueManager &queues, rhi::QueueRole consumer,
+                                         ResidentProducerTelemetry &telemetry) noexcept
+    : m_commands(commands), m_reads(reads), m_queues(queues), m_consumer(consumer), m_telemetry(telemetry),
+      m_previous(s_current)
 {
     s_current = this;
 }
@@ -47,6 +51,37 @@ SubmissionReads *SubmissionReadScope::Current(VkCommandBuffer commands) noexcept
 SubmissionReads *SubmissionReadScope::Current() noexcept
 {
     return s_current ? &s_current->m_reads : nullptr;
+}
+
+void SubmissionReadScope::RequireVisibleWrites(VkCommandBuffer commands, const SubmissionReads &writes)
+{
+    auto *scope = s_current;
+    if (!scope || scope->m_commands != commands)
+        throw std::logic_error("Resident producer requires its active submission recording scope");
+    VkPipelineStageFlags source = 0;
+    VkPipelineStageFlags destination = 0;
+    for (const auto &write : writes.reads) {
+        if (!write.producer.IsValid())
+            continue;
+        const auto point = scope->m_queues.DependencyFor(write.producer, scope->m_consumer);
+        if (point.semaphore != VK_NULL_HANDLE) {
+            scope->m_reads.Add(write.producer, write.stages);
+        } else {
+            source |= ProducerWriteStages(write.producer.queue);
+            destination |= write.stages;
+        }
+        if (write.producer.queue == rhi::QueueRole::Compute) {
+            auto &telemetry = scope->m_telemetry;
+            telemetry.computeSerial = (std::max)(telemetry.computeSerial, write.producer.serial);
+            telemetry.computeWaitPending |= point.pending;
+        }
+    }
+    if (destination) {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        vkCmdPipelineBarrier(commands, source, destination, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
 }
 
 VulkanSubmissionExecutor::~VulkanSubmissionExecutor()
@@ -71,19 +106,19 @@ bool VulkanSubmissionExecutor::Initialize(VkDeviceContext &device, VulkanQueueMa
         }
     }
 
+    constexpr std::array roles{rhi::QueueRole::Graphics, rhi::QueueRole::Compute, rhi::QueueRole::Transfer,
+                               rhi::QueueRole::Present};
+    uint32_t maxLane = 0;
+    for (const auto role : roles) {
+        const auto lane = queues.GetSnapshot(role).nativeLane;
+        m_roleLanes[RoleIndex(role)] = lane;
+        if (lane != UINT32_MAX)
+            maxLane = (std::max)(maxLane, lane);
+    }
     if (device.IsTimelineSemaphoreEnabled()) {
-        uint32_t maxLane = 0;
-        for (const rhi::QueueRole role :
-             {rhi::QueueRole::Graphics, rhi::QueueRole::Compute, rhi::QueueRole::Transfer, rhi::QueueRole::Present}) {
-            const uint32_t lane = queues.GetSnapshot(role).nativeLane;
-            if (lane != UINT32_MAX)
-                maxLane = (std::max)(maxLane, lane);
-        }
         m_laneTimelines.resize(static_cast<size_t>(maxLane) + 1);
-
-        for (const auto role :
-             {rhi::QueueRole::Graphics, rhi::QueueRole::Compute, rhi::QueueRole::Transfer, rhi::QueueRole::Present}) {
-            const auto lane = queues.GetSnapshot(role).nativeLane;
+        for (const auto role : roles) {
+            const auto lane = m_roleLanes[RoleIndex(role)];
             if (lane < m_laneTimelines.size())
                 m_laneTimelines[lane] = queues.GetDependencyTimeline(role);
         }
@@ -96,8 +131,10 @@ void VulkanSubmissionExecutor::Destroy() noexcept
     if (m_device != VK_NULL_HANDLE) {
         for (FrameState &frame : m_frames) {
             for (RolePool &role : frame.roles) {
-                if (role.pool != VK_NULL_HANDLE)
-                    vkDestroyCommandPool(m_device, role.pool, nullptr);
+                for (CommandPoolSlice &slice : role.slices) {
+                    if (slice.pool != VK_NULL_HANDLE)
+                        vkDestroyCommandPool(m_device, slice.pool, nullptr);
+                }
             }
         }
     }
@@ -125,12 +162,18 @@ bool VulkanSubmissionExecutor::CreatePools(FrameState &frame)
 
         VkCommandPoolCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        // Rotate across kCommandPoolRingSize command pools per slot and implicitly reset
+        // individual VkCommandBuffers in vkBeginCommandBuffer to avoid periodic ~10 ms
+        // NVIDIA WDDM command-slab trim stalls under sustained high-FPS reuse.
+        createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         createInfo.queueFamilyIndex = snapshot.family;
         RolePool &target = frame.roles[RoleIndex(role)];
         target.uploads = std::make_unique<VulkanCommandUploads>(m_deviceContext->GetRhiDevice());
-        if (vkCreateCommandPool(m_device, &createInfo, nullptr, &target.pool) != VK_SUCCESS)
-            return false;
+        for (CommandPoolSlice &slice : target.slices) {
+            if (vkCreateCommandPool(m_device, &createInfo, nullptr, &slice.pool) != VK_SUCCESS)
+                return false;
+        }
+        target.active = true;
     }
     return true;
 }
@@ -140,21 +183,24 @@ VkCommandBuffer VulkanSubmissionExecutor::AcquireCommandBuffer(FrameState &frame
     if (role == rhi::QueueRole::Present || role == rhi::QueueRole::Count)
         return VK_NULL_HANDLE;
     RolePool &owner = frame.roles[RoleIndex(role)];
-    if (owner.pool == VK_NULL_HANDLE)
+    if (!owner.active)
         return VK_NULL_HANDLE;
-    if (owner.cursor < owner.buffers.size())
-        return owner.buffers[owner.cursor++];
+    CommandPoolSlice &slice = owner.slices[owner.activeSlice];
+    if (slice.pool == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    if (slice.cursor < slice.buffers.size())
+        return slice.buffers[slice.cursor++];
 
     VkCommandBufferAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool = owner.pool;
+    allocInfo.commandPool = slice.pool;
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     allocInfo.commandBufferCount = 1;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     if (vkAllocateCommandBuffers(m_device, &allocInfo, &commandBuffer) != VK_SUCCESS)
         return VK_NULL_HANDLE;
-    owner.buffers.push_back(commandBuffer);
-    ++owner.cursor;
+    slice.buffers.push_back(commandBuffer);
+    ++slice.cursor;
     return commandBuffer;
 }
 
@@ -185,6 +231,12 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
     } unsubmitted{frame};
     if (plan.batches.empty() || !recorder)
         return output;
+    auto completionSignals = sync.publishedBatches;
+    const bool elideInternalSignals = !completionSignals.empty();
+    if (elideInternalSignals && completionSignals.size() != plan.batches.size()) {
+        INXLOG_ERROR("Published batch signals must match the Vulkan submission plan");
+        return output;
+    }
     const auto firstGraphics = std::find_if(plan.batches.begin(), plan.batches.end(),
                                             [](const auto &batch) { return batch.queue == rhi::QueueRole::Graphics; });
     if (sync.completionFence == VK_NULL_HANDLE || sync.completionEpoch == rhi::InvalidSubmissionSerial) {
@@ -192,46 +244,70 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
         return output;
     }
     const bool hasGraphics = firstGraphics != plan.batches.end();
-    if (!hasGraphics && (sync.imageAvailable != VK_NULL_HANDLE || sync.renderFinished != VK_NULL_HANDLE)) {
-        INXLOG_ERROR("Presentation synchronization requires Graphics work");
+    const bool hasPresentation = sync.presentationWork != 0;
+    if (hasPresentation != (sync.imageAvailable != VK_NULL_HANDLE) ||
+        hasPresentation != (sync.renderFinished != VK_NULL_HANDLE)) {
+        INXLOG_ERROR("Presentation synchronization requires a work item and both swapchain semaphores");
         return output;
+    }
+    size_t presentationBatch = plan.batches.size();
+    if (hasPresentation) {
+        for (size_t index = 0; index < plan.batches.size(); ++index) {
+            const auto &batch = plan.batches[index];
+            const auto matches = std::count(batch.workItems.begin(), batch.workItems.end(), sync.presentationWork);
+            if (matches == 0)
+                continue;
+            if (matches != 1 || presentationBatch != plan.batches.size() || batch.queue != rhi::QueueRole::Graphics) {
+                INXLOG_ERROR("Presentation work must belong to exactly one Graphics batch");
+                return output;
+            }
+            presentationBatch = index;
+        }
+        if (presentationBatch == plan.batches.size()) {
+            INXLOG_ERROR("Presentation work is missing from the submission plan");
+            return output;
+        }
+        if (elideInternalSignals)
+            completionSignals[presentationBatch] = 1;
     }
 
     const auto joinRole = hasGraphics ? rhi::QueueRole::Graphics : plan.batches.back().queue;
-    const uint32_t joinLane = m_queues->GetSnapshot(joinRole).nativeLane;
+    const auto laneFor = [this](rhi::QueueRole role) { return m_roleLanes[RoleIndex(role)]; };
+    const uint32_t joinLane = laneFor(joinRole);
     std::vector<bool> coveredByTerminal(plan.batches.size(), false);
-    const auto markCovered = [&](auto &&self, uint32_t batchIndex) -> void {
-        if (batchIndex >= plan.batches.size() || coveredByTerminal[batchIndex])
-            return;
-        coveredByTerminal[batchIndex] = true;
+    coveredByTerminal.back() = true;
+    std::array<bool, static_cast<size_t>(rhi::QueueRole::Count)> coveredLanes{};
+    bool needsTerminalJoin = false;
+    // A covered batch covers earlier work on its native lane, including
+    // logical roles that alias that VkQueue. Propagate only earlier edges.
+    for (size_t batchIndex = plan.batches.size(); batchIndex-- > 0;) {
         const auto &batch = plan.batches[batchIndex];
-        if (batch.queuePredecessor != rhi::InvalidSubmissionBatchIndex)
-            self(self, batch.queuePredecessor);
-        for (const auto &dependency : batch.waitsFor)
-            self(self, dependency.sourceBatch);
-
-        // Submission order is also execution order for logical roles that
-        // alias one native VkQueue.
-        const uint32_t lane = m_queues->GetSnapshot(batch.queue).nativeLane;
-        for (uint32_t previous = 0; previous < batchIndex; ++previous) {
-            if (m_queues->GetSnapshot(plan.batches[previous].queue).nativeLane == lane)
-                self(self, previous);
+        const auto lane = laneFor(batch.queue);
+        if (!coveredByTerminal[batchIndex] && !coveredLanes[lane]) {
+            needsTerminalJoin = true;
+            continue;
         }
-    };
-    markCovered(markCovered, static_cast<uint32_t>(plan.batches.size() - 1));
-    const bool needsTerminalJoin =
-        std::any_of(coveredByTerminal.begin(), coveredByTerminal.end(), [](bool covered) { return !covered; });
-    const uint32_t terminalLane =
-        needsTerminalJoin ? joinLane : m_queues->GetSnapshot(plan.batches.back().queue).nativeLane;
+        coveredLanes[lane] = true;
+        for (const auto &dependency : batch.waitsFor)
+            if (dependency.sourceBatch < batchIndex)
+                coveredByTerminal[dependency.sourceBatch] = true;
+    }
+    const uint32_t terminalLane = needsTerminalJoin ? joinLane : laneFor(plan.batches.back().queue);
     bool hasCrossQueueDependency = false;
     for (size_t batchIndex = 0; batchIndex < plan.batches.size(); ++batchIndex) {
         const auto &batch = plan.batches[batchIndex];
-        const uint32_t targetLane = m_queues->GetSnapshot(batch.queue).nativeLane;
+        const uint32_t targetLane = laneFor(batch.queue);
+        // A successful host submit accepts the entire reserved range. Its tail
+        // completes unpublished inner tickets even if a later host submit fails.
+        if (elideInternalSignals &&
+            (batchIndex + 1 == plan.batches.size() || plan.batches[batchIndex + 1].queue != batch.queue))
+            completionSignals[batchIndex] = 1;
         for (const auto &dependency : batch.waitsFor) {
             if (dependency.sourceBatch < plan.batches.size() &&
-                m_queues->GetSnapshot(plan.batches[dependency.sourceBatch].queue).nativeLane != targetLane) {
+                laneFor(plan.batches[dependency.sourceBatch].queue) != targetLane) {
                 hasCrossQueueDependency = true;
-                break;
+                if (elideInternalSignals)
+                    completionSignals[dependency.sourceBatch] = 1;
             }
         }
         // A fallback terminal join needs timeline visibility for independent
@@ -246,9 +322,14 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
 
     frame.submittedTickets.reserve(plan.batches.size() + (needsTerminalJoin ? 1u : 0u));
     for (RolePool &role : frame.roles) {
-        role.cursor = 0;
-        if (role.pool != VK_NULL_HANDLE && vkResetCommandPool(m_device, role.pool, 0) != VK_SUCCESS)
-            return output;
+        if (!role.active)
+            continue;
+        CommandPoolSlice &prevSlice = role.slices[role.activeSlice];
+        if (prevSlice.cursor != 0) {
+            prevSlice.cursor = 0;
+            role.activeSlice = (role.activeSlice + 1u) % static_cast<uint32_t>(role.slices.size());
+        }
+        role.slices[role.activeSlice].cursor = 0;
     }
 
     std::vector<rhi::SubmissionTicket> tickets;
@@ -281,7 +362,7 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
         commands.push_back(commandBuffer);
         VulkanCommandUploads::Scope uploadScope(*frame.roles[RoleIndex(batch.queue)].uploads, commandBuffer);
         SubmissionReads reads;
-        SubmissionReadScope readScope(commandBuffer, reads);
+        SubmissionReadScope readScope(commandBuffer, reads, *m_queues, batch.queue, output.residentProducers);
 
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -357,24 +438,18 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
             signalValues[index] = tickets[index].serial;
     }
     output.completionTicket = tickets.back();
+    // Allocate publication metadata before any queue accepts work.
+    output.batchTickets.assign(tickets.begin(), tickets.begin() + plan.batches.size());
 
-    size_t firstGraphicsBatch = plan.batches.size();
-    size_t lastGraphicsBatch = plan.batches.size();
-    for (size_t index = 0; index < plan.batches.size(); ++index) {
-        if (plan.batches[index].queue == rhi::QueueRole::Graphics) {
-            if (firstGraphicsBatch == plan.batches.size())
-                firstGraphicsBatch = index;
-            lastGraphicsBatch = index;
-        }
-    }
+    const size_t firstGraphicsBatch = static_cast<size_t>(firstGraphics - plan.batches.begin());
     const size_t previousFrameWaitBatch = (sync.previousFrameWaitAtFirstBatch || !hasGraphics) ? 0 : firstGraphicsBatch;
-    std::vector<bool> laneSubmitted((std::max)(m_laneTimelines.size(), static_cast<size_t>(4)), false);
+    std::array<bool, static_cast<size_t>(rhi::QueueRole::Count)> laneSubmitted{};
     std::array<bool, static_cast<size_t>(rhi::QueueRole::Count)> roleSubmitted{};
 
     std::vector<VkSubmitInfo> submits(plan.batches.size());
     for (size_t batchIndex = 0; batchIndex < plan.batches.size(); ++batchIndex) {
         const rhi::SubmissionBatch &batch = plan.batches[batchIndex];
-        const uint32_t targetLane = m_queues->GetSnapshot(batch.queue).nativeLane;
+        const uint32_t targetLane = laneFor(batch.queue);
         auto &storage = batchSync[batchIndex];
         auto &waits = storage.dependencies.semaphores;
         auto &waitStages = storage.dependencies.stages;
@@ -384,14 +459,14 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
             storage.dependencies.Add({semaphore, value, stages});
             usesTimeline |= value != 0;
         };
-        if (batchIndex == firstGraphicsBatch && sync.imageAvailable != VK_NULL_HANDLE) {
+        if (batchIndex == presentationBatch) {
             addWait(sync.imageAvailable, 0, sync.imageAvailableStages);
         }
         if (batchIndex == previousFrameWaitBatch && sync.previousFrameTimeline != VK_NULL_HANDLE &&
             sync.previousFrameTimelineValue != 0) {
             addWait(sync.previousFrameTimeline, sync.previousFrameTimelineValue, sync.previousFrameStages);
         }
-        const bool firstOnLane = targetLane < laneSubmitted.size() && !laneSubmitted[targetLane];
+        const bool firstOnLane = !laneSubmitted[targetLane];
         for (const auto &producer : sync.producers) {
             const bool firstConsumer = producer.consumer == rhi::QueueRole::Count
                                            ? firstOnLane
@@ -400,12 +475,12 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
                 addWait(producer.timeline, producer.value, producer.stages);
         }
 
-        std::vector<uint64_t> laneWaitValues(m_laneTimelines.size(), 0);
-        std::vector<VkPipelineStageFlags> laneWaitStages(m_laneTimelines.size(), 0);
+        std::array<uint64_t, static_cast<size_t>(rhi::QueueRole::Count)> laneWaitValues{};
+        std::array<VkPipelineStageFlags, static_cast<size_t>(rhi::QueueRole::Count)> laneWaitStages{};
         const auto addLaneWait = [&](uint32_t sourceBatch, VkPipelineStageFlags stages) {
             if (sourceBatch >= batchIndex || sourceBatch >= plan.batches.size())
                 return false;
-            const uint32_t sourceLane = m_queues->GetSnapshot(plan.batches[sourceBatch].queue).nativeLane;
+            const uint32_t sourceLane = laneFor(plan.batches[sourceBatch].queue);
             if (sourceLane == targetLane)
                 return true;
             if (sourceLane >= m_laneTimelines.size() || signalValues[sourceBatch] == 0)
@@ -431,7 +506,7 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
             }
         }
 
-        for (size_t lane = 0; lane < laneWaitValues.size(); ++lane) {
+        for (size_t lane = 0; lane < m_laneTimelines.size(); ++lane) {
             if (laneWaitValues[lane] == 0)
                 continue;
             addWait(m_laneTimelines[lane], laneWaitValues[lane],
@@ -440,7 +515,7 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
 
         auto &signals = storage.signals;
         auto &signalSubmitValues = storage.signalValues;
-        if (batchIndex == lastGraphicsBatch && sync.renderFinished != VK_NULL_HANDLE) {
+        if (batchIndex == presentationBatch) {
             signals.push_back(sync.renderFinished);
             signalSubmitValues.push_back(0);
         }
@@ -466,8 +541,7 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
         submitInfo.pSignalSemaphores = signals.data();
 
         // The first consumer on each lane carries its external dependencies.
-        if (targetLane < laneSubmitted.size())
-            laneSubmitted[targetLane] = true;
+        laneSubmitted[targetLane] = true;
         roleSubmitted[RoleIndex(batch.queue)] = true;
     }
 
@@ -478,7 +552,7 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
     if (needsTerminalJoin) {
         std::vector<uint64_t> joinedLaneValues(m_laneTimelines.size(), 0);
         for (size_t batchIndex = 0; batchIndex < plan.batches.size(); ++batchIndex) {
-            const uint32_t lane = m_queues->GetSnapshot(plan.batches[batchIndex].queue).nativeLane;
+            const uint32_t lane = laneFor(plan.batches[batchIndex].queue);
             if (lane == joinLane || lane >= joinedLaneValues.size())
                 continue;
             joinedLaneValues[lane] = (std::max)(joinedLaneValues[lane], signalValues[batchIndex]);
@@ -498,9 +572,9 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
     const auto failSubmission = [&](VkResult result) {
         reservations.CancelRemaining();
         if (output.submittedBatchCount) {
-            (void)m_queues->WaitIdleForAllQueues();
-            for (const auto &accepted : frame.submittedTickets)
-                m_queues->MarkCompleted(accepted);
+            output.failureDrainResult = m_queues->WaitIdleForAllQueues();
+            if (output.failureDrainResult != VK_SUCCESS)
+                result = output.failureDrainResult;
         }
         output.result = result;
         return output;
@@ -511,8 +585,10 @@ VulkanSubmissionExecutor::ExecuteResult VulkanSubmissionExecutor::Execute(uint32
             continue;
         const size_t groupFirst = reservations.next;
         const VkFence fence = finalBatch && !needsTerminalJoin ? sync.completionFence : VK_NULL_HANDLE;
-        const VkResult result = m_queues->SubmitReserved(tickets[groupFirst], submits.data() + groupFirst,
-                                                         static_cast<uint32_t>(batchIndex + 1 - groupFirst), fence);
+        const auto *signals = elideInternalSignals ? completionSignals.data() + groupFirst : nullptr;
+        const VkResult result =
+            m_queues->SubmitReserved(tickets[groupFirst], submits.data() + groupFirst,
+                                     static_cast<uint32_t>(batchIndex + 1 - groupFirst), fence, signals);
         if (result != VK_SUCCESS)
             return failSubmission(result);
         output.submittedBatchCount = reservations.next = batchIndex + 1;

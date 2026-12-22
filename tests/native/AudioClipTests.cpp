@@ -2,6 +2,7 @@
 #include <function/audio/AudioStreamDecoder.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
 #include <platform/filesystem/InxPath.h>
+#include <platform/filesystem/InxPack.h>
 
 #include <algorithm>
 #include <array>
@@ -126,6 +127,30 @@ int main()
         try { decoder.Seek(frames); }
         catch (const std::out_of_range &) { rejected = true; }
         assert(rejected);
+    }
+    {
+        const auto archive = path.parent_path() / "infernux_audio_clip_vfs.inxpkg";
+        const auto logicalRoot = path.parent_path() / "infernux_audio_clip_virtual_content";
+        const auto logicalWave = logicalRoot / "Assets/audio.wav";
+        infernux::inxpack::Write(archive, {{"Assets/audio.wav", path}});
+        auto &registry = infernux::vfs::VfsRegistry::Instance();
+        registry.MountInxPack(infernux::FromFsPath(logicalRoot), archive, 100, true, "audio-clip-vfs-test");
+        {
+            infernux::AudioStreamDecoder decoder(infernux::FromFsPath(logicalWave));
+            if (decoder.FrameCount() != frames || decoder.SampleRate() != 48000 || decoder.Channels() != 2)
+                throw std::runtime_error("mounted audio decoder lost the WAV header");
+            decoder.Seek(frames - 17);
+            std::vector<float> samples(34);
+            if (decoder.Read(samples.data(), 17) != 17)
+                throw std::runtime_error("mounted audio decoder could not read a tail range");
+            registry.Unmount("audio-clip-vfs-test");
+            decoder.Seek(1);
+            if (decoder.Read(samples.data(), 1) != 1 || samples[0] != -999.0f / 32768.0f)
+                throw std::runtime_error("mounted audio decoder did not retain its source after unmount");
+        }
+        if (std::filesystem::exists(logicalWave))
+            throw std::runtime_error("mounted audio decoder extracted its source file");
+        std::filesystem::remove(archive);
     }
     std::filesystem::remove(path);
     return 0;

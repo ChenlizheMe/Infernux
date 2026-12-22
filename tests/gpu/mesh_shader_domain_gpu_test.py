@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.lib import ConsolePanel, InxMaterial, LightShadows, SceneManager, Vector3
 
@@ -16,7 +17,7 @@ def main():
     parser.add_argument('--pipeline', choices=('forward', 'forward_plus', 'deferred'), default='forward')
     parser.add_argument('--proof', type=Path)
     args = parser.parse_args()
-    wrong_pair = ('Fullscreen Triangle', 'Fullscreen Blit') if args.domain == 'Fullscreen' else ('Particle Sprite', 'Particle Unlit')
+    wrong_pair = ('infernux/standard', 'infernux/internal/fullscreen_blit') if args.domain == 'Fullscreen' else ('infernux/standard', 'infernux/particle/unlit')
     proof = {'package': inx.__file__, 'domain': args.domain, 'pipeline': args.pipeline, 'phases': [],
              'scope': 'Independent temporary project GPU readbacks, cold rejection, valid Mesh recovery and rejected edit with previous valid pipeline. No live Editor pixels.'}
     failures = []
@@ -40,13 +41,16 @@ def main():
             pipeline.shadow_resolution = 256
             if args.pipeline != 'deferred':
                 pipeline.msaa_samples = 1
+            else:
+                # This test compares the retained publication byte for byte.
+                pipeline.temporal_aa = False
             frontend.set_render_pipeline(pipeline)
             scene = SceneManager.instance().get_active_scene()
             for obj in scene.get_root_objects():
                 scene.destroy_game_object(obj)
             camera = scene.create_game_object('Domain Camera')
             camera.transform.position = Vector3(0, 0, -5)
-            camera.add_component('Camera')
+            camera.add_component('Camera').dithering = False
             sun = scene.create_game_object('Domain Sun')
             sun.transform.euler_angles = Vector3(35, 25, 0)
             sun.add_component('Light').shadows = LightShadows.Hard
@@ -58,7 +62,7 @@ def main():
                 np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32),
                 np.array([0, 2, 1, 0, 3, 2], dtype=np.uint32), 'Domain Quad')
             material = InxMaterial.create_default_unlit()
-            material.set_color('baseColor', 1., .1, .05, 1.)
+            material.set_color('base_color', 1., .1, .05, 1.)
             material.vert_shader_name, material.frag_shader_name = wrong_pair
             renderer.set_material(0, material)
             native.set_game_camera_enabled(True)
@@ -66,9 +70,13 @@ def main():
             phase = frames = changed = 0
             ticket = baseline = None
 
+            game_frames = GameFrames(native, timeout=110.0)
+
             def after_draw():
                 nonlocal phase, frames, changed, ticket, baseline, completed
                 try:
+                    if not game_frames.advance():
+                        return
                     frames += 1
                     if ticket is None and frames >= changed + 10:
                         ticket = frontend.request_render_target_readback(True)
@@ -76,9 +84,12 @@ def main():
                         pixels = ticket.result_numpy().copy().astype(np.float32)
                         entries = console._get_visible_log_snapshot(2000)
                         diagnostics = [e for e in entries if 'Material shader domain mismatch:' in e['message']]
-                        expected = "uses domain '" + args.domain + "', but MeshRenderer geometry requires domain 'Mesh'"
-                        assert len(diagnostics) == 1 and expected in diagnostics[0]['message'], diagnostics[:3]
-                        assert diagnostics[0]['count'] == 1, diagnostics
+                        expected = "expected Mesh, got " + args.domain
+                        rejected = phases[phase] in ('cold_rejection', 'rejected_edit')
+                        assert len(diagnostics) == int(rejected), diagnostics[:3]
+                        if rejected:
+                            assert expected in diagnostics[0]['message'], diagnostics
+                            assert diagnostics[0]['count'] == 1, diagnostics
                         unexpected = [e for e in entries if e['level'] in ('ERROR', 'FATAL', 'WARN', 'WARNING')
                                       and e not in diagnostics]
                         assert not unexpected, unexpected[:5]
@@ -105,7 +116,7 @@ def main():
                             native.exit()
                             return
                         phase += 1
-                        pair = wrong_pair if phases[phase] == 'rejected_edit' else ('Standard', 'Unlit')
+                        pair = wrong_pair if phases[phase] == 'rejected_edit' else ('infernux/standard', 'infernux/unlit')
                         material.vert_shader_name, material.frag_shader_name = pair
                         changed = frames
                         ticket = None

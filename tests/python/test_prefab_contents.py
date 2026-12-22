@@ -20,10 +20,10 @@ class ContentsProbe(InxComponent):
     _calls = []
 
     def awake(self):
-        type(self)._calls.append("awake")
+        type(self)._calls.append((self.game_object.scene.world_id, "awake"))
 
     def update(self, delta_time):
-        type(self)._calls.append("update")
+        type(self)._calls.append((self.game_object.scene.world_id, "update"))
 
 
 @pytest.fixture
@@ -196,7 +196,7 @@ def test_load_edit_save_unload_keeps_active_world_and_identity(contents_project,
             scheduler.execute_frame(0.02, 0.016)
         finally:
             scheduler.clear()
-        assert ContentsProbe._calls == []
+        assert all(owner != world for owner, _phase in ContentsProbe._calls), ContentsProbe._calls
         with pytest.raises(ValueError, match="must be loaded"):
             manager.set_active_scene(root.scene)
         with pytest.raises(ValueError, match="preview Scene boundary"):
@@ -480,13 +480,12 @@ def test_prefab_history_does_not_recreate_deleted_or_replace_new_asset(contents_
         assert path.read_bytes() == replacement
 
 
-@pytest.mark.parametrize("interrupt_publish,closed_count", [(False, 1), (True, 2)])
-def test_prefab_history_restores_closed_scene_owners_additively(
+@pytest.mark.parametrize("closed_count", [0, 1, 2])
+def test_prefab_history_requires_all_affected_scenes_to_remain_open(
     contents_project,
     scene,
     monkeypatch,
     closed_count,
-    interrupt_publish,
 ):
     from infernux.engine.prefab_manager import instantiate_prefab
     from infernux.engine.scene_manager import SceneFileManager
@@ -501,6 +500,8 @@ def test_prefab_history_restores_closed_scene_owners_additively(
     registry = DocumentRegistry.instance()
     path = folder / "ClosedScenes.prefab"
     make_asset(scene, path)
+    # Isolate the multi-scene save from the independent asset creation.
+    UndoManager.instance().clear()
     source_before = path.read_bytes()
     guid = database.get_guid_from_path(str(path))
     owners = []
@@ -525,40 +526,50 @@ def test_prefab_history_restores_closed_scene_owners_additively(
             files.scene_for_document(doc_id).find_by_id(obj_id).serialize_document() for doc_id, obj_id, _, _ in owners
         ]
 
-        def close_owners():
-            for doc_id, _, _, _ in owners[:closed_count]:
+        if closed_count:
+            for doc_id, _, _, world_id in owners[:closed_count]:
                 world = files.scene_for_document(doc_id)
                 assert files.unregister_loaded_scene(world)
-                world_id = world.world_id
                 manager.unload_scene(world)
-
                 assert manager.get_scene_by_world_id(world_id) is None
 
-        close_owners()
-        if interrupt_publish:
-            from infernux.engine import prefab_overrides
-
-            publish = prefab_overrides._publish_applied_prefab
-            calls = []
-
-            def interrupted_publish(prepared):
-                calls.append(len(prepared))
-                if len(calls) == 1:
-                    assert publish(prepared[:1])
-                    for _, _, plan in prepared[1:]:
-                        plan.discard()
-                    return False
-                return publish(prepared)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(prefab_overrides, "_publish_applied_prefab", interrupted_publish)
-                editor.undo(defer=False)
-            assert len(calls) == 2
+            # A retired participant invalidates the entire multi-scene edit.
+            editor.undo(defer=False)
             assert path.read_bytes() == source_after
-            for (doc_id, obj_id, _, _), expected in zip(owners, after):
-                assert files.scene_for_document(doc_id).find_by_id(obj_id).serialize_document() == expected
-                assert registry.require(doc_id).is_dirty
-            assert UndoManager.instance().undo_description == "Save Prefab Asset"
+            for index, (doc_id, obj_id, _, _) in enumerate(owners):
+                world = files.scene_for_document(doc_id)
+                if index < closed_count:
+                    assert world is None
+                else:
+                    assert world.find_by_id(obj_id).serialize_document() == after[index]
+                    assert registry.require(doc_id).is_dirty
+            assert manager.get_active_scene() is active
+            assert active.serialize_document() == active_before
+            return
+
+        from infernux.engine import prefab_overrides
+
+        publish = prefab_overrides._publish_applied_prefab
+        calls = []
+
+        def interrupted_publish(prepared):
+            calls.append(len(prepared))
+            if len(calls) == 1:
+                assert publish(prepared[:1])
+                for _, _, plan in prepared[1:]:
+                    plan.discard()
+                return False
+            return publish(prepared)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(prefab_overrides, "_publish_applied_prefab", interrupted_publish)
+            editor.undo(defer=False)
+        assert len(calls) == 2
+        assert path.read_bytes() == source_after
+        for (doc_id, obj_id, _, _), expected in zip(owners, after):
+            assert files.scene_for_document(doc_id).find_by_id(obj_id).serialize_document() == expected
+            assert registry.require(doc_id).is_dirty
+        assert UndoManager.instance().undo_description == "Save Prefab Asset"
         editor.undo(defer=False)
         assert path.read_bytes() == source_before
         for doc_id, obj_id, before, old_world in owners:
@@ -566,12 +577,9 @@ def test_prefab_history_restores_closed_scene_owners_additively(
             assert world is not None
             assert world.find_by_id(obj_id).serialize_document() == before
             assert not registry.require(doc_id).is_dirty
-            if doc_id in [item[0] for item in owners[:closed_count]]:
-                assert world.world_id != old_world
+            assert world.world_id == old_world
         assert manager.get_active_scene() is active
         assert active.serialize_document() == active_before
-        # Redo also restores closed owners, not just worlds reopened by Undo.
-        close_owners()
         editor.redo(defer=False)
         assert path.read_bytes() == source_after
         for (doc_id, obj_id, _, _), expected in zip(owners, after):

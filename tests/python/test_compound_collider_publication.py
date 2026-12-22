@@ -1,7 +1,8 @@
 """Compound membership publishes matching shape, sensor state and query identity."""
 import pytest
 
-from infernux.lib import Physics, SceneManager, Vector3
+from infernux.lib import Physics, Vector3
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 
 def cast(x, triggers=True):
@@ -83,7 +84,8 @@ def test_trigger_only_to_mixed_compound_accepts_solid_queries(scene, solid_first
 
 
 @pytest.mark.parametrize("operation", ["enable_solid", "remove_last_solid", "disable_last_solid"])
-def test_compound_membership_controls_actual_falling_body(scene, operation):
+def test_compound_membership_controls_actual_falling_body(simulation, operation):
+    scene = simulation.scene
     ground = scene.create_game_object("Mutable ground")
     floor = ground.add_component("BoxCollider")
     floor.size = Vector3(8, 1, 8)
@@ -91,10 +93,12 @@ def test_compound_membership_controls_actual_falling_body(scene, operation):
     sensor.center, sensor.is_trigger = Vector3(6, 0, 0), True
     if operation == "enable_solid":
         floor.enabled = False
+        Physics.sync_transforms()
         assert cast(6) is not None and cast(0) is None
         floor.enabled = True
     else:
         sensor.enabled = False
+        Physics.sync_transforms()
         assert cast(0) is not None
         if operation == "remove_last_solid":
             assert ground.remove_component(floor)
@@ -104,11 +108,9 @@ def test_compound_membership_controls_actual_falling_body(scene, operation):
     ball.transform.position = Vector3(0, 3, 0)
     rigidbody = ball.add_component("Rigidbody")
     ball.add_component("SphereCollider")
-    manager = SceneManager.instance()
-    manager.play()
-    manager.pause()
+    Physics.sync_transforms()
     for _ in range(90):
-        manager.step(1 / 60)
+        simulation.fixed()
     if operation == "enable_solid":
         assert rigidbody.position.y == pytest.approx(1, abs=.08)
     else:
@@ -116,7 +118,8 @@ def test_compound_membership_controls_actual_falling_body(scene, operation):
 
 
 @pytest.mark.parametrize("operation", ["remove", "disable", "deactivate", "destroy_owner", "move_shape", "remove_member", "keep"])
-def test_sleeping_body_wakes_when_last_support_shape_retires(scene, operation):
+def test_sleeping_body_wakes_when_last_support_shape_retires(simulation, operation):
+    scene = simulation.scene
     ground = scene.create_game_object("Retiring support")
     floor = ground.add_component("BoxCollider")
     floor.size = Vector3(8, 1, 8)
@@ -127,11 +130,9 @@ def test_sleeping_body_wakes_when_last_support_shape_retires(scene, operation):
     ball.transform.position = Vector3(0, 2, 0)
     body = ball.add_component("Rigidbody")
     ball.add_component("SphereCollider")
-    manager = SceneManager.instance()
-    manager.play()
-    manager.pause()
+    Physics.sync_transforms()
     for _ in range(240):
-        manager.step(1 / 60)
+        simulation.fixed()
     assert body.position.y == pytest.approx(1, abs=.08)
     body.sleep()
     assert body.is_sleeping()
@@ -149,8 +150,9 @@ def test_sleeping_body_wakes_when_last_support_shape_retires(scene, operation):
         scene.process_pending_destroys()
     elif operation == "move_shape":
         floor.center = Vector3(12, 0, 0)
+    Physics.sync_transforms()
     for _ in range(60):
-        manager.step(1 / 60)
+        simulation.fixed()
     if operation == "keep":
         assert body.position.y == pytest.approx(1, abs=.08)
         assert body.is_sleeping()
@@ -158,22 +160,23 @@ def test_sleeping_body_wakes_when_last_support_shape_retires(scene, operation):
         assert body.position.y < -2
 
 
-def test_expanding_shape_wakes_sleepers_in_new_bounds(scene):
+def test_expanding_shape_wakes_sleepers_in_new_bounds(simulation):
+    scene = simulation.scene
     ground = scene.create_game_object("Expanded geometry")
     shape = ground.add_component("BoxCollider")
     shape.center = Vector3(-12, 0, 0)
+    Physics.sync_transforms()
     assert cast(-12) is not None
     ball = scene.create_game_object("Sleeping obstacle")
     body = ball.add_component("Rigidbody")
     body.use_gravity = False
     ball.add_component("SphereCollider")
-    manager = SceneManager.instance()
-    manager.play()
-    manager.pause()
-    manager.step(1 / 60)
+    Physics.sync_transforms()
+    simulation.fixed()
     body.sleep()
     assert body.is_sleeping()
     shape.center = Vector3(0, 0, 0)
+    Physics.sync_transforms()
     assert not body.is_sleeping()
 
 

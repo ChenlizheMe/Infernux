@@ -33,14 +33,19 @@ SemanticTypeDescriptor ParseType(const nlohmann::json &document)
     return type;
 }
 
+nlohmann::json FieldDocument(const SemanticFieldDescriptor &field)
+{
+    return {{"property_path", field.propertyPath},
+            {"value_type", field.valueType},
+            {"read_only", field.readOnly},
+            {"attributes", field.attributes}};
+}
+
 nlohmann::json TypeDocument(const SemanticTypeDescriptor &type)
 {
     auto fields = nlohmann::json::array();
     for (const auto &field : type.fields)
-        fields.push_back({{"property_path", field.propertyPath},
-                          {"value_type", field.valueType},
-                          {"read_only", field.readOnly},
-                          {"attributes", field.attributes}});
+        fields.push_back(FieldDocument(field));
     return {{"type_guid", type.typeGuid},
             {"readable_id", type.readableId},
             {"owner", type.owner},
@@ -59,6 +64,14 @@ nlohmann::json TypeDocument(const SemanticTypeDescriptor &type)
 struct SnapshotView
 {
     SemanticTypeRegistry::Snapshot snapshot;
+
+    const SemanticTypeDescriptor &Type(const std::string &guid) const
+    {
+        const auto found = snapshot->types.find(guid);
+        if (found == snapshot->types.end())
+            throw py::key_error(guid);
+        return *found->second;
+    }
 };
 } // namespace
 
@@ -76,11 +89,14 @@ void RegisterSemanticCatalogBindings(py::module_ &module)
                                    std::sort(ids.begin(), ids.end());
                                    return ids;
                                })
-        .def("type_document", [](const SnapshotView &view, const std::string &guid) {
-            const auto found = view.snapshot->types.find(guid);
-            if (found == view.snapshot->types.end())
-                throw py::key_error(guid);
-            return JsonToPython(TypeDocument(*found->second));
+        .def("type_document", [](const SnapshotView &view,
+                                 const std::string &guid) { return JsonToPython(TypeDocument(view.Type(guid))); })
+        .def("field_document", [](const SnapshotView &view, const std::string &guid, const std::string &fieldId) {
+            for (const auto &field : view.Type(guid).fields) {
+                if (field.attributes.at("field_id") == fieldId)
+                    return JsonToPython(FieldDocument(field));
+            }
+            throw py::key_error(guid + "." + fieldId);
         });
     py::class_<SemanticTypeRegistry::PreparedPublication>(module, "_SemanticCatalogPublication")
         .def_property_readonly("candidate",

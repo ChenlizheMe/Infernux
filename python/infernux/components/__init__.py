@@ -34,6 +34,8 @@ from .builtin import (
     CapsuleCollider,
     CylinderCollider,
     MeshCollider,
+    HeightfieldCollider,
+    PhysicsBody,
     Rigidbody,
     RigidbodyConstraints,
     CollisionDetectionMode,
@@ -82,7 +84,11 @@ from .fields import (
     NonSerialized,
     HDR,
     Color,
+    FixedShape,
+    Precision,
+    canonical_float32,
 )
+from .adaptive_list import AdaptiveListProxy
 
 # ``infernux.Space`` is the native transform-space enum. Keep the Inspector
 # layout marker available explicitly as ``components.Space``, while exporting
@@ -154,6 +160,8 @@ __all__ = [
     "CapsuleCollider",
     "CylinderCollider",
     "MeshCollider",
+    "HeightfieldCollider",
+    "PhysicsBody",
     "Rigidbody",
     "RigidbodyConstraints",
     "CollisionDetectionMode",

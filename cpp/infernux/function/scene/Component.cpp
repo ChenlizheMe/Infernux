@@ -2,9 +2,11 @@
 #include "ComponentDocumentValidation.h"
 #include "ComponentFactory.h"
 #include "GameObject.h"
+#include "RuntimeWorld.h"
 #include "Scene.h"
 #include "SceneManager.h"
 #include "Transform.h"
+#include "WorldStoreBundle.h"
 #include <algorithm>
 #include <atomic>
 #include <core/log/InxLog.h>
@@ -37,9 +39,10 @@ void Component::EnsureNextComponentID(uint64_t id)
 
 Component::Component()
     : m_wasEnabled(false), m_componentId(GenerateComponentID()),
-      m_lifetimeGeneration(s_nextComponentLifetimeGeneration.fetch_add(1, std::memory_order_relaxed))
+      m_lifetimeGeneration(s_nextComponentLifetimeGeneration.fetch_add(1, std::memory_order_relaxed)),
+      m_registry(WorldStoreBundle::Active().components)
 {
-    GetInstanceRegistry()[m_componentId] = this;
+    m_registry->entries[m_componentId] = this;
 }
 
 Component::~Component()
@@ -49,23 +52,39 @@ Component::~Component()
 
 void Component::UnregisterIfOwner()
 {
-    auto &registry = GetInstanceRegistry();
+    if (!m_registry)
+        return;
+    auto &registry = m_registry->entries;
     const auto entry = registry.find(m_componentId);
     if (entry != registry.end() && entry->second == this)
         registry.erase(entry);
 }
 
+void Component::MigrateToRegistry(const std::shared_ptr<ComponentRegistry> &targetRegistry)
+{
+    if (!targetRegistry || m_registry == targetRegistry)
+        return;
+    UnregisterIfOwner();
+    m_registry = targetRegistry;
+    if (m_componentId != 0)
+        m_registry->entries[m_componentId] = this;
+}
+
 Component::Component(Component &&other) noexcept
     : m_gameObject(other.m_gameObject), m_enabled(other.m_enabled), m_wasEnabled(other.m_wasEnabled),
-      m_hasAwake(other.m_hasAwake), m_hasStarted(other.m_hasStarted), m_hasDestroyed(other.m_hasDestroyed),
-      m_isBeingDestroyed(other.m_isBeingDestroyed), m_executionOrder(other.m_executionOrder),
-      m_componentId(other.m_componentId), m_prefabSourceId(std::exchange(other.m_prefabSourceId, 0)),
-      m_prefabSourceGuid(std::move(other.m_prefabSourceGuid)), m_lifetimeGeneration(other.m_lifetimeGeneration)
+      m_preparationReady(other.m_preparationReady), m_hasAwake(other.m_hasAwake), m_hasStarted(other.m_hasStarted),
+      m_hasDestroyed(other.m_hasDestroyed), m_isBeingDestroyed(other.m_isBeingDestroyed),
+      m_executionOrder(other.m_executionOrder), m_componentId(other.m_componentId),
+      m_prefabSourceId(std::exchange(other.m_prefabSourceId, 0)),
+      m_prefabSourceGuid(std::move(other.m_prefabSourceGuid)), m_lifetimeGeneration(other.m_lifetimeGeneration),
+      m_registry(other.m_registry ? other.m_registry : WorldStoreBundle::Active().components)
 {
     // Update registry to point to this new address
-    GetInstanceRegistry()[m_componentId] = this;
+    if (m_componentId != 0)
+        m_registry->entries[m_componentId] = this;
     other.m_componentId = 0;
     other.m_lifetimeGeneration = 0;
+    other.m_registry.reset();
 }
 
 Component &Component::operator=(Component &&other) noexcept
@@ -75,6 +94,7 @@ Component &Component::operator=(Component &&other) noexcept
         m_gameObject = other.m_gameObject;
         m_enabled = other.m_enabled;
         m_wasEnabled = other.m_wasEnabled;
+        m_preparationReady = other.m_preparationReady;
         m_hasAwake = other.m_hasAwake;
         m_hasStarted = other.m_hasStarted;
         m_hasDestroyed = other.m_hasDestroyed;
@@ -84,9 +104,12 @@ Component &Component::operator=(Component &&other) noexcept
         m_prefabSourceId = std::exchange(other.m_prefabSourceId, 0);
         m_prefabSourceGuid = std::move(other.m_prefabSourceGuid);
         m_lifetimeGeneration = other.m_lifetimeGeneration;
-        GetInstanceRegistry()[m_componentId] = this;
+        m_registry = other.m_registry ? other.m_registry : WorldStoreBundle::Active().components;
+        if (m_componentId != 0)
+            m_registry->entries[m_componentId] = this;
         other.m_componentId = 0;
         other.m_lifetimeGeneration = 0;
+        other.m_registry.reset();
     }
     return *this;
 }
@@ -128,6 +151,8 @@ bool Component::IsComponentType(const std::string &typeName) const
 
 void Component::CallAwake()
 {
+    if (!m_preparationReady)
+        return;
     if (const Scene *scene = m_gameObject ? m_gameObject->GetScene() : nullptr;
         scene && (scene->IsPreview() || (!scene->IsPlaying() && !WantsEditModeLifecycle())))
         return;
@@ -153,7 +178,7 @@ void Component::CallAwake()
 
 void Component::CallStart()
 {
-    if (m_hasStarted || m_hasDestroyed) {
+    if (m_hasStarted || m_hasDestroyed || !m_preparationReady) {
         return;
     }
     m_hasStarted = true;
@@ -164,7 +189,7 @@ void Component::CallOnEnable()
 {
     if (m_gameObject && m_gameObject->GetScene() && m_gameObject->GetScene()->IsPreview())
         return;
-    if (!m_hasAwake || m_wasEnabled || m_hasDestroyed) {
+    if (!m_hasAwake || m_wasEnabled || m_hasDestroyed || !m_preparationReady) {
         return;
     }
     m_wasEnabled = true;
@@ -187,6 +212,10 @@ void Component::CallOnDestroy()
     }
 
     m_isBeingDestroyed = true;
+    if (m_gameObject) {
+        if (Scene *scene = m_gameObject->GetScene())
+            scene->BumpComponentLifetimeVersion();
+    }
 
     if (m_wasEnabled) {
         CallOnDisable();
@@ -197,9 +226,17 @@ void Component::CallOnDestroy()
     OnDestroy();
 }
 
+void Component::NotifyPresentationChanged() const
+{
+    if (!m_gameObject)
+        return;
+    SceneManager::Instance().NotifyAuthorPresentationChanged(m_gameObject);
+}
+
 void Component::CallOnValidate()
 {
     OnValidate();
+    NotifyPresentationChanged();
 }
 
 void Component::CallReset()
@@ -218,6 +255,7 @@ void Component::SetEnabled(bool enabled)
     }
 
     m_enabled = enabled;
+    NotifyPresentationChanged();
 
     // Enabled components enter or leave scene queries (camera discovery in
     // particular), so cached query results must observe this state change.
@@ -267,7 +305,9 @@ void Component::SetComponentID(uint64_t id)
     UnregisterIfOwner();
     m_componentId = id;
     EnsureNextComponentID(id);
-    GetInstanceRegistry()[m_componentId] = this;
+    if (!m_registry)
+        m_registry = WorldStoreBundle::Active().components;
+    m_registry->entries[m_componentId] = this;
     InvalidateGameObjectLifecycleCaches(m_gameObject);
 }
 
@@ -278,17 +318,28 @@ void Component::ReserveRegistry(size_t n)
 
 Component *Component::FindByComponentId(uint64_t id)
 {
-    auto &reg = GetInstanceRegistry();
-    auto it = reg.find(id);
-    return it != reg.end() ? it->second : nullptr;
+    if (id == 0)
+        return nullptr;
+    auto &active = GetInstanceRegistry();
+    if (const auto it = active.find(id); it != active.end())
+        return it->second;
+
+    // Owner-thread cross-world lookup preserves global document ID collision detection.
+    if (SceneManager *manager = WorldStoreBundle::PublishedSceneManager(); manager && manager->IsOwnerThreadOrUnset()) {
+        if (Component *found = manager->FindComponentAcrossWorlds(id))
+            return found;
+    }
+    auto &fallback = WorldStoreBundle::Fallback().components->entries;
+    if (&fallback != &active) {
+        if (const auto it = fallback.find(id); it != fallback.end())
+            return it->second;
+    }
+    return nullptr;
 }
 
 std::unordered_map<uint64_t, Component *> &Component::GetInstanceRegistry()
 {
-    // Intentionally leaked — Component destructors erase from this map and
-    // may run late in explicit Cleanup; static teardown order must not matter.
-    static auto *s_registry = new std::unordered_map<uint64_t, Component *>();
-    return *s_registry;
+    return WorldStoreBundle::Active().components->entries;
 }
 
 Transform *Component::GetTransform() const

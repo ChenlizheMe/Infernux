@@ -66,11 +66,7 @@ class CppProperty:
 
 
 class BuiltinComponent(InxComponent):
-    """Base class for Python wrappers around C++ built-in components.
-
-    Subclasses MUST set ``_cpp_type_name`` to the C++ component's registered
-    type name (e.g. ``"Light"``, ``"MeshRenderer"``, ``"Camera"``).
-    """
+    """Wrap a built-in C++ component identified by its registered ``_cpp_type_name``."""
 
     _cpp_type_name: str
     _cpp_component: Optional[Any]

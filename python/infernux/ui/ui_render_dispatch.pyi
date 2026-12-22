@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable, Optional, Tuple
 
 
-def register_ui_renderer(component_cls_name: str, backend: str, fn: Callable) -> None:
+def register_ui_renderer(component_cls_name: str, backend: str, fn: Callable, *, retain_commands: bool = ...) -> None:
     """Register a renderer function for a UI component type.
 
     Args:
@@ -40,7 +40,7 @@ def runtime_ui_revision(
     scene: Any, canvases: Any, width: int, height: int,
     texture_generation: int = 0,
     world_elements: Any = (), persistent_scene: Any = None,
-    runtime_scenes: Any = None,
+    runtime_scenes: Any = None, *, dependencies: Any = None,
 ) -> int: ...
 
 

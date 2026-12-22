@@ -15,6 +15,11 @@ from infernux.renderstack.render_stack_pipeline import RenderStackPipeline as Re
 from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline as DefaultForwardPipeline
 from infernux.renderstack.default_forward_plus_pipeline import DefaultForwardPlusPipeline as DefaultForwardPlusPipeline
 from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline as DefaultDeferredPipeline
+from infernux.renderstack.default_ray_tracer import DefaultRayTracer as DefaultRayTracer, RaySurfaceGuides as RaySurfaceGuides
+from infernux.renderstack.ray_tracer import (
+    RayTracer as RayTracer, RayTracingContext as RayTracingContext, RayTracingQuality as RayTracingQuality,
+    RayTracingResult as RayTracingResult, RayTracingSignal as RayTracingSignal,
+)
 from infernux.renderstack.injection_point import InjectionPoint as InjectionPoint
 from infernux.renderstack.effect_stage import EffectStage as EffectStage
 from infernux.renderstack.effect_stage import EffectScope as EffectScope
@@ -51,6 +56,7 @@ from infernux.renderstack.pixelation_effect import PixelationSampling as Pixelat
 from infernux.renderstack.tonemapping_effect import ToneMappingEffect as ToneMappingEffect
 from infernux.renderstack.vignette_effect import VignetteEffect as VignetteEffect
 from infernux.renderstack.color_adjustments_effect import ColorAdjustmentsEffect as ColorAdjustmentsEffect
+from infernux.renderstack.channel_mixer_effect import ChannelMixerEffect as ChannelMixerEffect
 from infernux.renderstack.chromatic_aberration_effect import ChromaticAberrationEffect as ChromaticAberrationEffect
 from infernux.renderstack.film_grain_effect import FilmGrainEffect as FilmGrainEffect
 from infernux.renderstack.motion_blur_effect import MotionBlurEffect as MotionBlurEffect
@@ -78,6 +84,13 @@ __all__ = [
     "DefaultForwardPipeline",
     "DefaultForwardPlusPipeline",
     "DefaultDeferredPipeline",
+    "RayTracer",
+    "DefaultRayTracer",
+    "RayTracingContext",
+    "RayTracingQuality",
+    "RayTracingResult",
+    "RayTracingSignal",
+    "RaySurfaceGuides",
     "InjectionPoint",
     "EffectStage",
     "EffectScope",
@@ -114,6 +127,7 @@ __all__ = [
     "ToneMappingEffect",
     "VignetteEffect",
     "ColorAdjustmentsEffect",
+    "ChannelMixerEffect",
     "ChromaticAberrationEffect",
     "FilmGrainEffect",
     "MotionBlurEffect",

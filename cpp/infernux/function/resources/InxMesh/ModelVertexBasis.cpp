@@ -1,7 +1,7 @@
 #include "ModelVertexBasis.h"
 #include "MeshImportSettings.h"
+#include "ModelImportBridge.h"
 
-#include <assimp/SpatialSort.h>
 #include <assimp/scene.h>
 #include <mikktspace.h>
 
@@ -136,7 +136,7 @@ void CalculateNormals(aiMesh &mesh, const MeshImportSettings &settings)
     // Same source-position tolerance as the previous importer, including UV
     // seams. Do not merge by UV or material values when calculating normals.
     const auto epsilon = (maximum - minimum).Length() * ai_real(1.e-4);
-    Assimp::SpatialSort spatial(mesh.mVertices, mesh.mNumVertices, sizeof(aiVector3D));
+    ScopedSpatialSort spatial(mesh.mVertices, mesh.mNumVertices);
     auto normals = std::make_unique<aiVector3D[]>(mesh.mNumVertices);
     const bool smoothAll = settings.normalSmoothingAngle >= 175.0f;
     const auto limit = std::cos(settings.normalSmoothingAngle * 0.017453292519943295);
@@ -145,10 +145,7 @@ void CalculateNormals(aiMesh &mesh, const MeshImportSettings &settings)
     for (unsigned int i = 0; i < mesh.mNumVertices; ++i) {
         if (smoothAll && assigned[i])
             continue;
-        if (epsilon > 0)
-            spatial.FindPositions(mesh.mVertices[i], epsilon, neighbors);
-        else
-            spatial.FindIdenticalPositions(mesh.mVertices[i], neighbors);
+        spatial.Query(mesh.mVertices[i], epsilon, !(epsilon > 0), neighbors);
         aiVector3D sum;
         for (const auto other : neighbors) {
             const bool sameSourceGroup = sourceNormals.empty() || sourceNormals[i] * sourceNormals[other] >= 0.99999f;

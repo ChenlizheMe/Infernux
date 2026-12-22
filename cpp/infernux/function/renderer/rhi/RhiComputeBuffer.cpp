@@ -1,8 +1,11 @@
 #include "RhiComputeBuffer.h"
 #include "RhiComputeKernel.h"
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace infernux::rhi
 {
@@ -30,7 +33,7 @@ BufferDesc ComputeStorageDesc(const ComputeHost &host, ComputeBufferDesc desc, B
         throw std::overflow_error("Compute buffer byte size exceeds the addressable range");
     return {desc.GetByteSize(),
             BufferUsageFlags::Storage | BufferUsageFlags::Uniform | BufferUsageFlags::Vertex |
-                BufferUsageFlags::TransferSource | BufferUsageFlags::TransferDestination | usage,
+                BufferUsageFlags::TransferSource | BufferUsageFlags::TransferDestination | desc.usage | usage,
             BufferMemory::DeviceLocal,
             nullptr,
             0,
@@ -110,7 +113,7 @@ std::shared_ptr<ComputeBuffer> ComputeBuffer::TryCreatePrivate(ComputeHost &host
 
 std::shared_ptr<ComputeBuffer> ComputeBuffer::TryCreateGraphBuffer(ComputeHost &host, ComputeBufferDesc desc)
 {
-    return TryCreate(host, desc, BufferUsageFlags::Indirect, true);
+    return TryCreate(host, desc, BufferUsageFlags::None, true);
 }
 
 std::shared_ptr<ComputeBuffer> ComputeBuffer::TryCreate(ComputeHost &host, ComputeBufferDesc desc,
@@ -135,6 +138,16 @@ void ComputeBuffer::PublishStorage()
     m_host.device.PublishPrivateBuffer(GetBuffer());
 }
 
+void ComputeBuffer::EnableOverwriteStorageReuse() noexcept
+{
+    m_state->m_reuseOverwrites = true;
+}
+
+void ComputeBuffer::EnableDisjointRingStorageReuse() noexcept
+{
+    m_state->m_disjointRingReuse = true;
+}
+
 std::shared_ptr<ComputeBuffer> ComputeBuffer::Freeze()
 {
     if (IsFrozen())
@@ -156,7 +169,7 @@ ComputeBuffer::~ComputeBuffer() = default;
 
 uint64_t ComputeBuffer::GetByteSize() const noexcept
 {
-    return GetAllocation()->GetByteSize();
+    return m_state->m_allocation->GetByteSize();
 }
 
 const ComputeBufferDesc &ComputeBuffer::GetDesc() const noexcept
@@ -166,7 +179,7 @@ const ComputeBufferDesc &ComputeBuffer::GetDesc() const noexcept
 
 BufferHandle ComputeBuffer::GetBuffer() const noexcept
 {
-    return GetAllocation()->GetBuffer();
+    return m_state->m_allocation->GetBuffer();
 }
 
 ComputeHost &ComputeBuffer::GetHost() noexcept
@@ -182,6 +195,9 @@ const ComputeHost &ComputeBuffer::GetHost() const noexcept
 void ComputeBuffer::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const
 {
     GetAllocation()->AppendRetainedStorage(blocks);
+    for (const auto &spare : m_state->m_overwriteSpares)
+        if (spare)
+            spare->AppendRetainedStorage(blocks);
 }
 
 void ComputeBufferAllocation::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const
@@ -214,13 +230,13 @@ void ComputeBufferAllocation::RecordUpload(ComputeRecordingContext &context, uin
 
 SubmissionTicket ComputeBuffer::GetLastWriteSubmission() const noexcept
 {
-    return GetAllocation()->GetLastWriteSubmission();
+    return m_state->m_allocation->GetLastWriteSubmission();
 }
 
 bool ComputeBuffer::HasInitializedRange(uint64_t offset, uint64_t byteSize) const
 {
     ValidateRange(offset, byteSize);
-    return GetAllocation()->HasInitializedRange(offset, byteSize);
+    return m_state->m_allocation->HasInitializedRange(offset, byteSize);
 }
 
 bool ComputeBufferAllocation::HasInitializedRange(uint64_t offset, uint64_t byteSize) const
@@ -233,6 +249,79 @@ std::vector<uint8_t> ComputeBuffer::GetData(uint64_t offset, uint64_t byteSize)
 {
     auto result = ReadComputeBatch(m_host, {{shared_from_this(), offset, byteSize}});
     return std::move(result.front());
+}
+
+namespace
+{
+template <class Add, class Submit>
+void TransferCheckpointBatches(const std::vector<ComputeBufferRead> &ranges, Add add, Submit submit)
+{
+    constexpr uint64_t maxBytes = 8ull * 1024 * 1024;
+    uint64_t pendingBytes = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        for (uint64_t offset = 0; offset < ranges[i].byteSize;) {
+            const auto count = std::min(maxBytes - pendingBytes, ranges[i].byteSize - offset);
+            add(i, offset, count);
+            offset += count;
+            pendingBytes += count;
+            if (pendingBytes == maxBytes) {
+                submit();
+                pendingBytes = 0;
+            }
+        }
+    }
+    if (pendingBytes)
+        submit();
+}
+} // namespace
+
+std::vector<std::vector<uint8_t>> CaptureComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges)
+{
+    std::vector<std::vector<uint8_t>> result;
+    result.reserve(ranges.size());
+    for (const auto &range : ranges)
+        result.emplace_back(static_cast<size_t>(range.byteSize));
+    std::vector<ComputeBufferRead> reads;
+    std::vector<uint8_t *> destinations;
+    TransferCheckpointBatches(
+        ranges,
+        [&](size_t i, uint64_t offset, uint64_t count) {
+            const auto &range = ranges[i];
+            reads.push_back({range.buffer, range.offset + offset, count});
+            destinations.push_back(result[i].data() + offset);
+        },
+        [&] {
+            const auto values = ReadComputeBatch(host, std::exchange(reads, {}));
+            for (size_t i = 0; i < values.size(); ++i)
+                std::memcpy(destinations[i], values[i].data(), values[i].size());
+            destinations.clear();
+        });
+    return result;
+}
+
+SubmissionTicket RestoreComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges,
+                                      const std::vector<std::vector<uint8_t>> &bytes)
+{
+    if (bytes.size() != ranges.size())
+        throw std::invalid_argument("Compute checkpoint range count does not match its data");
+    for (size_t i = 0; i < ranges.size(); ++i)
+        if (bytes[i].size() != ranges[i].byteSize)
+            throw std::invalid_argument("Compute checkpoint range size does not match its data");
+    std::vector<ComputeBufferUpdate> updates;
+    SubmissionTicket ticket;
+    TransferCheckpointBatches(
+        ranges,
+        [&](size_t i, uint64_t offset, uint64_t count) {
+            const auto &range = ranges[i];
+            const auto *first = bytes[i].data() + offset;
+            updates.push_back({range.buffer, range.offset + offset, {first, first + count}});
+        },
+        [&] {
+            auto packet = PrepareComputeBatch(host, std::exchange(updates, {}), {});
+            ticket = packet->Submit();
+            packet->GetCompletion().Wait();
+        });
+    return ticket;
 }
 
 ComputeReadback::ComputeReadback(ComputeHost &host, std::shared_ptr<ComputeBuffer> source, uint64_t offset,
@@ -249,6 +338,15 @@ ComputeReadback::ComputeReadback(ComputeHost &host, std::shared_ptr<ComputeBuffe
 
 std::shared_ptr<BufferResource> ComputeReadback::AllocateStaging(bool managed)
 {
+    if (const auto &services = m_host.GetServices(); services && services->alive) {
+        const uint64_t maxReusableBytes = std::max<uint64_t>(m_byteSize * 2, 4096);
+        for (const auto &entry : services->readbackPool) {
+            if (entry && entry.use_count() == 1 && entry->GetByteSize() >= m_byteSize &&
+                entry->GetByteSize() <= maxReusableBytes) {
+                return entry;
+            }
+        }
+    }
     const BufferDesc desc{
         m_byteSize, BufferUsageFlags::TransferDestination, BufferMemory::Readback, nullptr, 0, kComputeBufferQueues};
     const auto handle = m_host.device.CreatePrivateBuffer(desc, managed);
@@ -262,6 +360,17 @@ std::shared_ptr<BufferResource> ComputeReadback::AllocateStaging(bool managed)
     } catch (...) {
         m_host.device.Release(*handle);
         throw;
+    }
+    if (const auto &services = m_host.GetServices(); services && services->alive && m_byteSize <= 4ull * 1024 * 1024) {
+        constexpr size_t kMaxPooledReadbacks = 48;
+        if (services->readbackPool.size() >= kMaxPooledReadbacks) {
+            auto evict = std::find_if(services->readbackPool.begin(), services->readbackPool.end(),
+                                      [](const auto &item) { return !item || item.use_count() == 1; });
+            if (evict != services->readbackPool.end())
+                *evict = staging;
+        } else {
+            services->readbackPool.push_back(staging);
+        }
     }
     m_host.Queue().RecordStagingAllocation();
     return staging;
@@ -283,11 +392,13 @@ void ComputeReadback::Record(ComputeRecordingContext &context) const
     }
 }
 
-std::shared_ptr<ComputeReadback::Storage> ComputeReadback::Attach(SubmissionTicket ticket) noexcept
+std::shared_ptr<ComputeReadback::Storage>
+ComputeReadback::Attach(SubmissionTicket ticket, const std::shared_ptr<ComputeExecutionReceipt> &receipt) noexcept
 {
     if (m_cancelled)
         return {};
     m_ticket = ticket;
+    m_receipt = receipt;
     m_sourceWriteSubmission = m_storage->source->GetLastWriteSubmission();
     m_source.reset();
     return m_storage;
@@ -319,13 +430,7 @@ void ComputeReadback::Storage::AppendRetainedStorage(std::vector<ComputeStorageB
 
 bool ComputeReadback::IsComplete()
 {
-    if (!m_complete && m_ticket.IsValid() && m_host.Queue().IsComplete(m_ticket)) {
-        m_complete = true;
-        if (m_storage)
-            m_storage->source.reset();
-        m_source.reset();
-    }
-    return m_complete;
+    return m_ticket.IsValid() && ObserveCompletion(false);
 }
 
 void ComputeReadback::Wait()
@@ -334,12 +439,15 @@ void ComputeReadback::Wait()
         throw std::logic_error("Compute readback was cancelled");
     if (!m_ticket.IsValid())
         throw std::logic_error("Compute readback has not been accepted");
-    if (m_complete)
-        return;
-    m_host.Queue().Wait(m_ticket);
-    m_complete = true;
-    m_storage->source.reset();
-    m_source.reset();
+    (void)ObserveCompletion(true);
+}
+
+bool ComputeReadback::ObserveCompletion(bool wait)
+{
+    const bool complete = ComputeCompletion::Observe(m_host, m_ticket, *m_receipt, wait);
+    if (complete && m_storage)
+        m_storage->source.reset();
+    return complete;
 }
 
 std::vector<uint8_t> ComputeReadback::GetData()
@@ -353,15 +461,24 @@ void ComputeReadback::ReadInto(void *destination, uint64_t byteSize)
 {
     if (!destination || byteSize != m_byteSize)
         throw std::invalid_argument("Compute readback destination must match its exact byte size");
+    ReadPrefixInto(destination, byteSize);
+}
+
+void ComputeReadback::ReadPrefixInto(void *destination, uint64_t byteSize)
+{
+    if (byteSize > m_byteSize || (byteSize != 0 && !destination))
+        throw std::invalid_argument("Compute readback prefix exceeds its byte size");
     if (m_cancelled)
         throw std::logic_error("Compute readback was cancelled");
     if (!m_storage)
         throw std::logic_error("Compute readback data has already been consumed");
     m_host.RequireAlive();
     Wait();
-    if (!m_host.device.ReadBuffer(m_storage->staging->GetBuffer(), 0, destination, m_byteSize))
-        throw std::runtime_error("Failed to read completed compute readback storage");
-    m_host.Queue().RecordHostMap();
+    if (byteSize != 0) {
+        if (!m_host.device.ReadBuffer(m_storage->staging->GetBuffer(), 0, destination, byteSize))
+            throw std::runtime_error("Failed to read completed compute readback storage");
+        m_host.Queue().RecordHostMap();
+    }
     m_storage.reset();
 }
 

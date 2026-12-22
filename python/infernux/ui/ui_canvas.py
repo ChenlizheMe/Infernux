@@ -30,6 +30,14 @@ from .enums import RenderMode, UIScaleMode, ScreenMatchMode
 from .ui_render_revision import is_unchanged_ui_value, mark_runtime_ui_dirty
 
 
+def _canvas_metrics(canvas, width: float, height: float) -> tuple[float, float, float, float, float]:
+    """Resolve raster scale and logical size from one CanvasScaler evaluation."""
+    scale_x, scale_y, text_scale = canvas.compute_scale(width, height)
+    logical_width = max(1.0, float(width) / max(scale_x, 1e-6))
+    logical_height = max(1.0, float(height) / max(scale_y, 1e-6))
+    return scale_x, scale_y, text_scale, logical_width, logical_height
+
+
 @disallow_multiple
 @add_component_menu("UI/Canvas")
 class UICanvas(InxUIComponent):
@@ -55,14 +63,14 @@ class UICanvas(InxUIComponent):
     def rebuild_layout(self, canvas_width=None, canvas_height=None):
         """Publish this canvas's resolved layout into native rectangle channels."""
         from ._layout_driver import rebuild_canvas
-        return rebuild_canvas(self, canvas_width, canvas_height, force=True)
+        return rebuild_canvas(self, self._get_elements(), canvas_width, canvas_height, force=True)
 
     def _prepare_native_layout(self, measure_text, width, height, text_scale):
         from ._layout_driver import rebuild_canvas, release_layout
         from .ui_frame import UIFrame
         from .enums import UILayoutDirection
         if not self.enabled or not self.game_object.active_in_hierarchy:
-            return release_layout(self)
+            return release_layout(self, canvas=self)
         elements = self._get_elements()
         if self.__dict__.get('_layout_frame_members') is not elements:
             self._layout_frames = tuple(element for element in elements if isinstance(element, UIFrame))
@@ -77,11 +85,11 @@ class UICanvas(InxUIComponent):
         if member is None:
             if not any(frame.layout_direction != UILayoutDirection.None_ for frame in self._layout_frames):
                 return False
-        return rebuild_canvas(self, width, height, measure_text=measure_text, text_scale=text_scale)
+        return rebuild_canvas(self, elements, width, height, measure_text=measure_text, text_scale=text_scale)
 
     def on_disable(self):
         from ._layout_driver import release_layout
-        release_layout(self)
+        release_layout(self, canvas=self)
 
     sort_order: int = int_field(0, range=(-1000, 1000), tooltip="Render order (lower = earlier)")
     target_camera: GameObjectRef = serialized_field(
@@ -167,11 +175,14 @@ class UICanvas(InxUIComponent):
         unchanged = is_unchanged_ui_value(self, name, value)
         super().__setattr__(name, value)
         if not name.startswith("_") and not unchanged:
-            if name in ('reference_width', 'reference_height'):
-                owner = self._try_get_game_object()
-                if owner is not None and owner.transform._has_rect_layout:
-                    from ._rect_transform import _bind_canvas
-                    _bind_canvas(self)
+            owner = self._try_get_game_object()
+            # Scene preflight deserializes detached components. Attaching a
+            # Canvas publishes its fields and membership to the owning scene.
+            if owner is None:
+                return
+            if name in ('reference_width', 'reference_height') and owner.transform._has_rect_layout:
+                from ._rect_transform import _bind_canvas
+                _bind_canvas(self)
             mark_runtime_ui_dirty()
             if name == "sort_order":
                 self._publish_canvas_membership_change()
@@ -230,11 +241,7 @@ class UICanvas(InxUIComponent):
         not a fixed rectangle that should be centered and cropped. Anchors
         resolve against the current screen divided by that scale.
         """
-        scale_x, scale_y, _ = self.compute_scale(screen_w, screen_h)
-        return (
-            max(1.0, float(screen_w) / max(scale_x, 1e-6)),
-            max(1.0, float(screen_h) / max(scale_y, 1e-6)),
-        )
+        return _canvas_metrics(self, screen_w, screen_h)[3:]
 
     def pixel_adjust_rect(self, rect, scale_x: float, scale_y: float) -> tuple:
         """Project a logical rect to render pixels, snapping its edges when enabled.
@@ -283,6 +290,8 @@ class UICanvas(InxUIComponent):
             self._elements_owner = go
             self._cached_elements = None
         version = self._element_dependencies.poll()
+        if self._cached_elements is not None and version == self._cached_elements_version:
+            return self._cached_elements
         topology = self._element_dependencies.topology_revision
         if self._cached_elements is None or topology != self.__dict__.get('_elements_topology'):
             self._cached_elements = tuple(self.iter_ui_elements())
@@ -290,8 +299,8 @@ class UICanvas(InxUIComponent):
             self._cached_elements_revision += 1
             from .inx_ui_screen_component import _invalidate_rect_cache
 
-            _invalidate_rect_cache()
-        elif version != self._cached_elements_version:
+            _invalidate_rect_cache(canvas=self)
+        else:
             from .inx_ui_screen_component import _invalidate_rect_cache
             from .ui_render_revision import _invalidate_ui_command_groups
 
@@ -299,9 +308,13 @@ class UICanvas(InxUIComponent):
             # branch needs new commands.
             _invalidate_rect_cache(layout=False)
             mark_runtime_ui_dirty(self)
-            pending = list(dict.fromkeys(self._element_dependencies.policy_changes))
+            pending = list(self._element_dependencies.policy_changes)
+            visited = set()
             while pending:
                 owner = pending.pop()
+                if owner in visited:
+                    continue
+                visited.add(owner)
                 for component in owner.get_py_components():
                     _invalidate_ui_command_groups(component)
                 pending.extend(owner.get_children())
@@ -405,7 +418,13 @@ class UICanvas(InxUIComponent):
                     scene.temporal_discontinuity_revision, id(elements), policy)
         if self.__dict__.get('_hit_topology') != topology:
             self._hit_elements = tuple(element for element in elements if element.raycast_target)
-            self._hit_geometry = create_ui_transform_dependencies([e.game_object for e in self._hit_elements], [])
+            tracked = {}
+            for element in self._hit_elements:
+                go = element.game_object
+                tracked[go.id] = go
+                for ancestor in element._layout_ancestors():
+                    tracked.setdefault(ancestor.id, ancestor)
+            self._hit_geometry = create_ui_transform_dependencies(list(tracked.values()), [])
             self._hit_topology = topology
             self._hit_pose = None
             self._hit_key = None

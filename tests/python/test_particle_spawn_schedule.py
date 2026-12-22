@@ -54,6 +54,25 @@ def test_controller_reserves_ids_for_gpu_queued_bursts():
     assert second.spawn_base_id == 64
 
 
+def test_pause_retains_output_until_reset_and_migration_preserves_it():
+    controller = GpuParticleEmitterController(_combined_settings(), playing=False)
+    assert not controller.tick(0.0).render
+    controller.play()
+    assert controller.tick(0.5).render
+    controller.pause()
+    checkpoint = controller._checkpoint()
+    paused = controller.tick(0.5)
+    assert paused.render and not paused.simulate
+    assert controller.simulation_step == 1
+    migrated = controller.migrate_to(_combined_settings())
+    assert migrated.tick(0.5).render
+    assert not migrated.tick(0.5, enabled=False).render
+    controller.reset(playing=False)
+    assert not controller.tick(0.5).render
+    controller._restore(checkpoint)
+    assert controller.tick(0.5).render
+
+
 def test_instance_seed_is_stable_and_independent_from_emitter_seed():
     settings = EmitterSettings(
         capacity=64,

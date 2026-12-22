@@ -378,19 +378,12 @@ class GizmosCollector:
                 continue  # Colliders etc. — nothing to show, nothing selected
 
             # --- c) Determine which GOs to iterate ---
-            if icon_color is not None:
-                # Icon types: use the per-type GO cache (O(1) after first frame)
+            if icon_color is not None or always_show_cls:
+                # Icon & always-visible built-in gizmos: use the structure-versioned GO cache (O(1) after first frame)
                 matching = self._get_icon_instances(scenes, type_name)
-            elif not always_show_cls and selected_ancestors:
+            else:
                 # Selection-only gizmos: only visit selected + descendant objects
                 matching = self._selected_matches
-            else:
-                # Always-visible gizmos span the complete loaded editor world.
-                matching = [
-                    go
-                    for loaded_scene in scenes
-                    for go in loaded_scene.get_all_objects()
-                ]
 
             for go in matching:
                 # Gizmos follow GameObject.activeInHierarchy, not activeSelf.
@@ -598,12 +591,18 @@ class GizmosCollector:
         if not isinstance(scenes, (tuple, list)):
             scenes = (scenes,)
 
-        # Build this type's cache entry via a one-time loaded-world walk.
+        # Build this type's cache entry via native component lookup when available.
         result: List = []
         for scene in scenes:
-            for go in scene.get_all_objects():
-                if go.get_cpp_component(type_name) is not None:
-                    result.append(go)
+            finder = getattr(scene, "find_objects_with_component", None)
+            if finder is not None:
+                found = finder(type_name)
+                if found:
+                    result.extend(found)
+            else:
+                for go in scene.get_all_objects():
+                    if go.get_cpp_component(type_name) is not None:
+                        result.append(go)
 
         self._icon_cache[type_name] = result
         self._cache_built.add(type_name)

@@ -40,9 +40,7 @@ from infernux.engine.build import (
     platform_support_catalog,
 )
 from infernux.engine.project_context import get_project_root
-from infernux.engine.game_builder import (
-    BuildOutputDirectoryError,
-)
+from infernux.engine.build.contracts import BuildOutputDirectoryError
 from infernux.engine.i18n import t
 from infernux.engine.interaction import (
     BoundPanelCommand,
@@ -56,6 +54,7 @@ from .editor_panel import EditorPanel
 from .dpi import scaled_editor_metric
 from .panel_registry import editor_panel
 from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .inspector_utils import field_label, render_section_kicker
 from ._dialogs import pick_folder_dialog, pick_file_dialog
 
 
@@ -146,8 +145,6 @@ class BuildSettingsPanel(EditorPanel):
 
         # Build state
         self._building: bool = False
-        self._build_progress: float = 0.0
-        self._build_message: str = ""
         self._build_cancelled: bool = False
         self._build_error: Optional[str] = None
         self._build_output_dir: Optional[str] = None
@@ -280,6 +277,9 @@ class BuildSettingsPanel(EditorPanel):
         self._lto = data["lto"]
         self._splash_items = list(data["splash_items"])
         self._render_output = dict(data["render_output"])
+        self._frame_pacing = dict(data["frame_pacing"])
+        self._editor_vsync = data["editor_vsync"]
+        self._player_initial_world_count = data["player_initial_world_count"]
 
     def _capture_build_settings(self) -> dict:
         return normalize_build_settings({
@@ -293,6 +293,9 @@ class BuildSettingsPanel(EditorPanel):
             "lto": self._lto,
             "splash_items": self._splash_items,
             "render_output": self._render_output,
+            "frame_pacing": self._frame_pacing,
+            "editor_vsync": self._editor_vsync,
+            "player_initial_world_count": self._player_initial_world_count,
         }, project_path=get_project_root())
 
     def _save(self):
@@ -431,8 +434,6 @@ class BuildSettingsPanel(EditorPanel):
                     ctx.separator()
                     self._render_display_section(ctx)
                     ctx.separator()
-                    self._render_game_output_section(ctx)
-                    ctx.separator()
                     self._render_splash_section(ctx)
                     ctx.separator()
                     self._render_scene_section(ctx)
@@ -478,7 +479,12 @@ class BuildSettingsPanel(EditorPanel):
             return
 
         if not selected_id:
-            selected_id = str(target.id) if target is not None else target_ids[0]
+            from infernux.engine.build.host_player_export import current_host_platform
+
+            host_id = f"{current_host_platform()}-x64"
+            selected_id = str(target.id) if target is not None else (
+                host_id if host_id in target_ids else target_ids[0]
+            )
             self._build_target = selected_id
             self._save()
         selected_index = target_ids.index(selected_id)
@@ -509,7 +515,7 @@ class BuildSettingsPanel(EditorPanel):
             self._build_target = next_id
             self._save()
 
-        selected = target_by_id.get(next_id)
+        target_by_id.get(next_id)
         selected_support = support_by_id.get(next_id)
         if selected_support is not None:
             ctx.dummy(0.0, _metric(ctx, 4.0))
@@ -562,10 +568,9 @@ class BuildSettingsPanel(EditorPanel):
     # ------------------------------------------------------------------
 
     def _render_output_section(self, ctx):
-        ctx.label(t("build.game_name"))
+        field_label(ctx, t("build.game_name"), ctx.inspector_label_width())
         root = get_project_root()
         placeholder = os.path.basename(root) if root else "MyGame"
-        ctx.set_next_item_width(_metric(ctx, 300.0))
         new_name = ctx.text_input("##game_name", self._game_name, 256)
         ctx.record_semantic_item(
             "text_input",
@@ -577,8 +582,12 @@ class BuildSettingsPanel(EditorPanel):
         if new_name != self._game_name:
             self._game_name = new_name
             self._save()
-        ctx.same_line(0, _metric(ctx, 20.0))
-        new_debug = ctx.checkbox(t("build.debug_mode") + "##debug_mode", self._debug_mode)
+        if not self._game_name:
+            ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DISABLED)
+            ctx.text_wrapped(t("build.game_name_hint").format(name=placeholder))
+            ctx.pop_style_color(1)
+        field_label(ctx, t("build.debug_mode"), ctx.inspector_label_width())
+        new_debug = ctx.checkbox_field("##debug_mode", self._debug_mode)
         ctx.record_semantic_item(
             "checkbox",
             t("build.debug_mode"),
@@ -589,8 +598,8 @@ class BuildSettingsPanel(EditorPanel):
         if new_debug != self._debug_mode:
             self._debug_mode = new_debug
             self._save()
-        ctx.same_line(0, _metric(ctx, 20.0))
-        new_lto = ctx.checkbox(t("build.lto") + "##lto", self._lto)
+        field_label(ctx, t("build.lto"), ctx.inspector_label_width())
+        new_lto = ctx.checkbox_field("##lto", self._lto)
         ctx.record_semantic_item(
             "checkbox", t("build.lto"), True, "build_settings.lto", bool_value=new_lto
         )
@@ -601,17 +610,14 @@ class BuildSettingsPanel(EditorPanel):
         # capabilities by the exporter. It is deliberately not a packaging
         # checkbox: users should not be able to produce a Player whose
         # runtime backend contradicts its platform.
-        ctx.same_line(0, _metric(ctx, 20.0))
-        ctx.label(t("build.jit_runtime_automatic"))
-        if not self._game_name:
-            ctx.same_line()
-            ctx.push_style_color(ImGuiCol.Text, 0.5, 0.5, 0.5, 1.0)
-            ctx.label(t("build.game_name_hint").format(name=placeholder))
-            ctx.pop_style_color(1)
+        ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DISABLED)
+        ctx.text_wrapped(t("build.jit_runtime_automatic"))
+        ctx.pop_style_color(1)
 
-        ctx.label(t("build.output_directory"))
+        gap = _metric(ctx, Theme.INSPECTOR_INLINE_BTN_GAP)
+        field_label(ctx, t("build.output_directory"), ctx.inspector_label_width())
         ctx.set_next_item_width(
-            ctx.get_content_region_avail_width() - _metric(ctx, 84.0)
+            ctx.get_content_region_avail_width() - _metric(ctx, 80.0) - gap
         )
         new_val = ctx.text_input("##output_dir", self._output_dir, 512)
         ctx.record_semantic_item(
@@ -624,7 +630,7 @@ class BuildSettingsPanel(EditorPanel):
         if new_val != self._output_dir:
             self._output_dir = new_val
             self._save()
-        ctx.same_line()
+        ctx.same_line(0, gap)
         browse_output_label = t("build.browse")
         ctx.button(
             browse_output_label + "##browse_out",
@@ -634,17 +640,17 @@ class BuildSettingsPanel(EditorPanel):
         ctx.record_semantic_item(
             "button", browse_output_label, True, "build_settings.output_dir.browse"
         )
-        ctx.push_style_color(ImGuiCol.Text, 0.5, 0.5, 0.5, 1.0)
-        ctx.label(t("build.output_directory_hint"))
+        ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DISABLED)
+        ctx.text_wrapped(t("build.output_directory_hint"))
         ctx.pop_style_color(1)
 
-        ctx.label(t("build.icon"))
+        field_label(ctx, t("build.icon"), ctx.inspector_label_width())
         icon_path = self._asset_path_for_guid(self._icon_guid)
         clear_btn_w = _metric(ctx, 80.0) if self._icon_guid else 0.0
         icon_input_w = (
             ctx.get_content_region_avail_width()
-            - _metric(ctx, 84.0)
-            - (clear_btn_w + (_metric(ctx, 4.0) if clear_btn_w else 0.0))
+            - _metric(ctx, 80.0) - gap
+            - (clear_btn_w + gap if clear_btn_w else 0.0)
         )
         ctx.set_next_item_width(max(_metric(ctx, 120.0), icon_input_w))
         new_icon = ctx.text_input("##build_icon", icon_path, 512)
@@ -660,7 +666,7 @@ class BuildSettingsPanel(EditorPanel):
                 self._accept_icon_path(new_icon)
             else:
                 self._clear_icon_path()
-        ctx.same_line()
+        ctx.same_line(0, gap)
         browse_icon_label = t("build.browse")
         ctx.button(
             browse_icon_label + "##browse_icon",
@@ -671,7 +677,7 @@ class BuildSettingsPanel(EditorPanel):
             "button", browse_icon_label, True, "build_settings.icon.browse"
         )
         if self._icon_guid:
-            ctx.same_line(0, _metric(ctx, 4.0))
+            ctx.same_line(0, gap)
             clear_icon_label = t("build.clear_icon")
             ctx.button(
                 clear_icon_label + "##clear_icon",
@@ -682,8 +688,8 @@ class BuildSettingsPanel(EditorPanel):
                 "button", clear_icon_label, True, "build_settings.icon.clear"
             )
         else:
-            ctx.push_style_color(ImGuiCol.Text, 0.5, 0.5, 0.5, 1.0)
-            ctx.label("  " + t("build.icon_hint"))
+            ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DISABLED)
+            ctx.text_wrapped(t("build.icon_hint"))
             ctx.pop_style_color(1)
 
     def _browse_output_dir(self):
@@ -771,17 +777,23 @@ class BuildSettingsPanel(EditorPanel):
                 reserved=(),
             )
         except KeyError:
-            return
+            from infernux.engine.build.host_player_export import desktop_window_options
+
+            descriptors = desktop_window_options(target_id)
+            configured = self._platform_options.get(target_id, {})
+            values = {option.key: option.normalize(configured.get(option.key, option.default))
+                      for option in descriptors}
         visible = tuple(item for item in descriptors if item.is_visible(values))
         if not visible:
             return
-        ctx.label(t("build.platform_options"))
+        render_section_kicker(ctx, t("build.platform_options"))
         for option in visible:
             label = t(option.label) if option.label.startswith("build.") else option.label
             semantic_id = f"build_settings.platform_options.{target_id}.{option.key}"
             current = values[option.key]
             changed = False
             following = current
+            field_label(ctx, label, ctx.inspector_label_width())
             if option.kind is BuildOptionKind.ENUM:
                 choice_values = [item.value for item in option.choices]
                 choice_labels = [
@@ -797,16 +809,14 @@ class BuildSettingsPanel(EditorPanel):
                 )
                 changed = following != current
             elif option.kind is BuildOptionKind.BOOLEAN:
-                following = bool(ctx.checkbox(
-                    label + f"##platform_{option.key}", bool(current)
+                following = bool(ctx.checkbox_field(
+                    f"##platform_{option.key}", bool(current)
                 ))
                 ctx.record_semantic_item(
                     "checkbox", label, True, semantic_id, bool_value=following
                 )
                 changed = following != current
             elif option.kind is BuildOptionKind.INTEGER:
-                ctx.label(label)
-                ctx.set_next_item_width(_metric(ctx, 180.0))
                 following = int(ctx.input_int(
                     f"##platform_{option.key}", int(current), option.step,
                 ))
@@ -820,7 +830,6 @@ class BuildSettingsPanel(EditorPanel):
                 )
                 changed = following != current
             else:
-                ctx.label(label)
                 following = ctx.text_input(
                     f"##platform_{option.key}", str(current), 512
                 )
@@ -849,10 +858,28 @@ class BuildSettingsPanel(EditorPanel):
     # GAME OUTPUT
     # ------------------------------------------------------------------
 
+    def _render_frame_pacing_section(self, ctx):
+        render_section_kicker(ctx, t("build.frame_pacing"))
+        pacing = self._frame_pacing
+        field_label(ctx, t("build.vsync"), ctx.inspector_label_width())
+        vsync = bool(ctx.checkbox_field("##build_vsync", pacing["vsync"]))
+        ctx.record_semantic_item("checkbox", t("build.vsync"), True,
+                                 "build_settings.frame_pacing.vsync", bool_value=vsync)
+        field_label(ctx, t("build.max_fps"), ctx.inspector_label_width())
+        max_fps = max(0, int(ctx.input_int("##build_max_fps", pacing["max_fps"], 1)))
+        ctx.record_semantic_item("int_input", t("build.max_fps"), True,
+                                 "build_settings.frame_pacing.max_fps", numeric_value=float(max_fps))
+        ctx.text_wrapped(t("build.frame_pacing_details"))
+        following = {"vsync": vsync, "max_fps": max_fps}
+        if following != pacing:
+            self._frame_pacing = following
+            self._save()
+
     def _render_game_output_section(self, ctx):
-        ctx.label(t("build.render_output"))
+        render_section_kicker(ctx, t("build.render_output"))
         fixed = self._render_output["width"] > 0
-        following = bool(ctx.checkbox(t("build.fixed_render_resolution"), fixed))
+        field_label(ctx, t("build.fixed_render_resolution"), ctx.inspector_label_width())
+        following = bool(ctx.checkbox_field("##fixed_render_resolution", fixed))
         ctx.record_semantic_item("checkbox", t("build.fixed_render_resolution"), True,
                                  "build_settings.fixed_render_resolution", bool_value=following)
         if following != fixed:
@@ -860,9 +887,7 @@ class BuildSettingsPanel(EditorPanel):
             self._save()
         if following:
             for key in ("width", "height"):
-                ctx.label(t(f"build.render_{key}"))
-                ctx.same_line()
-                ctx.set_next_item_width(_metric(ctx, 120.0))
+                field_label(ctx, t(f"build.render_{key}"), ctx.inspector_label_width())
                 value = max(1, min(16384, int(ctx.input_int(f"##render_{key}", self._render_output[key], 1))))
                 ctx.record_semantic_item("int_input", t(f"build.render_{key}"), True,
                                          f"build_settings.render_{key}", numeric_value=float(value))
@@ -870,9 +895,7 @@ class BuildSettingsPanel(EditorPanel):
                     self._render_output[key] = value
                     self._save()
         modes = ["linear", "nearest"]
-        ctx.label(t("build.presentation_filter"))
-        ctx.same_line()
-        ctx.set_next_item_width(_metric(ctx, 180.0))
+        field_label(ctx, t("build.presentation_filter"), ctx.inspector_label_width())
         index = int(ctx.combo("##presentation_filter", modes.index(self._render_output["filter"]),
                               [t("build.filter_linear"), t("build.filter_nearest")]))
         ctx.record_semantic_item("combo", t("build.presentation_filter"), True,
@@ -1167,7 +1190,10 @@ class BuildSettingsPanel(EditorPanel):
                 "build_settings.status",
                 string_value="building",
             )
-            progress_message = self._build_message or t("build.building")
+            from .engine_status import EngineStatus
+
+            progress_message, progress, _ = EngineStatus.get(source="build")
+            progress_message = progress_message or t("build.building")
             ctx.record_semantic_item(
                 "status",
                 "Build progress message",
@@ -1183,10 +1209,10 @@ class BuildSettingsPanel(EditorPanel):
                     "Build progress",
                     False,
                     "build_settings.progress",
-                    numeric_value=float(self._build_progress),
+                    numeric_value=max(0.0, progress),
                 )
-                self._render_wrapped_message(ctx, progress_message)
-                ctx.progress_bar(self._build_progress, -1.0, _metric(ctx, 20.0), "")
+                from .editor_modal import render_editor_activity_card
+                render_editor_activity_card(ctx, progress_message, progress if progress >= 0.0 else None)
             else:
                 self._render_wrapped_message(ctx, progress_message)
             cancel_label = t("build.cancel")
@@ -1424,38 +1450,6 @@ class BuildSettingsPanel(EditorPanel):
         message = self._format_output_directory_error(exc)
         self._build_error = message
 
-    def _on_build_progress(self, message: str, fraction: float):
-        self._build_message = message
-        self._build_progress = fraction
-        from infernux.engine.ui.engine_status import EngineStatus
-        # The Build Settings window owns the only determinate slider.
-        # The status bar keeps a text pulse so the editor is not frozen-looking
-        # when the utility window is behind another panel.
-        EngineStatus.set(
-            message or "Building player...",
-            -1.0,
-            kind="activity",
-            source="build",
-            priority=20,
-        )
-        if self._cancel_event.is_set():
-            raise BuildCancelled()
-
-    def _prepare_asset_catalog_for_build(self) -> dict:
-        """Publish a durable asset catalog before the worker reads the project.
-
-        Asset writes intentionally invalidate ``Library/AssetIndex.json`` until
-        the native database has observed the new disk state.  Build startup is
-        an ownership boundary: finish coalesced writes and rebuild the derived
-        catalog on the editor thread before handing immutable inputs to the
-        background builder.
-        """
-        database = self.services.asset_database
-        project_root = get_project_root()
-        from infernux.engine.player_build_preflight import publish_player_asset_catalog
-
-        return publish_player_asset_catalog(project_root, database)
-
     def _make_build_request(self, catalog, target_id: str) -> BuildRequest:
         cancellation = BuildCancellationToken()
         self._build_cancellation = cancellation
@@ -1488,17 +1482,12 @@ class BuildSettingsPanel(EditorPanel):
         )
 
     def _on_platform_build_progress(self, progress) -> None:
-        self._build_message = progress.message or "Building player..."
-        self._build_progress = max(
-            self._build_progress,
-            build_progress_fraction(progress),
-        )
-        from infernux.engine.ui.engine_status import EngineStatus
+        from .engine_status import EngineStatus
 
+        _, previous, _ = EngineStatus.get(source="build")
         EngineStatus.set(
-            self._build_message,
-            -1.0,
-            kind="activity",
+            progress.message or t("build.building"),
+            max(previous, build_progress_fraction(progress)),
             source="build",
             priority=20,
         )
@@ -1532,69 +1521,6 @@ class BuildSettingsPanel(EditorPanel):
             raise RuntimeError(f"Built Player launcher is missing: {launcher}")
         subprocess.Popen([launcher], cwd=output)
 
-    def _begin_asset_catalog_for_build(self):
-        """Begin durable writes without blocking the build button callback."""
-        from infernux.core.assets import AssetManager
-
-        AssetManager.begin_asset_write_flush()
-        return {"database": None, "catalog_started": False, "stage": "writes"}
-
-    def _poll_asset_catalog_for_build(self, state):
-        """Advance durability and the worker-backed scan between frames."""
-        from infernux.core.assets import AssetManager
-        from infernux.renderstack.discovery import discover_effect_features
-
-        if not AssetManager.asset_writes_idle():
-            state["stage"] = "writes"
-            return None
-        database = state.get("database")
-        if database is None:
-            # Feature discovery has to import Python provider modules on the
-            # editor thread, but it now occurs after the modal was presented
-            # and never competes with a synchronous filesystem flush.
-            discover_effect_features()
-            database = self.services.asset_database
-            if database is None:
-                raise RuntimeError("The editor asset database is unavailable")
-            database.begin_refresh()
-            state["database"] = database
-            state["catalog_started"] = True
-            state["stage"] = "scan"
-            return None
-        if database.refresh_pending and not database.try_commit_refresh():
-            state["stage"] = "scan"
-            return None
-        state["stage"] = "index"
-        database.flush_derived_index()
-        index_path = str(getattr(database, "asset_index_path", "") or "")
-        if not index_path or not os.path.isfile(index_path):
-            raise RuntimeError(
-                "The editor could not publish the current Library/AssetIndex.json"
-            )
-        from infernux.engine.runtime_artifact_catalog import load_asset_index
-
-        project_root = get_project_root()
-        if not project_root:
-            raise RuntimeError("No project root found")
-        from infernux.particle.artifact import ParticleArtifactRegistry
-
-        try:
-            ParticleArtifactRegistry.ensure_project_compiled(
-                project_root,
-                raise_on_error=True,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"Particle artifact compile failed: {exc}") from exc
-        database.flush_derived_index()
-        # Snapshot now. A later document transaction can invalidate
-        # AssetIndex.json before the worker starts; the frozen entries are
-        # the published catalog, not the live file.
-        from infernux.engine.player_build_preflight import capture_player_build_inputs
-
-        return capture_player_build_inputs(
-            project_root, load_asset_index(project_root), path=index_path,
-        )
-
     def _do_build(self, *, run_after: bool) -> bool:
         if self._building:
             return False
@@ -1607,8 +1533,6 @@ class BuildSettingsPanel(EditorPanel):
             self._build_error = "Build And Run is available only for the current desktop target"
             return False
         self._building = True
-        self._build_progress = 0.0
-        self._build_message = "Starting build..."
         self._build_cancelled = False
         self._build_error = None
         self._build_output_dir = None
@@ -1617,7 +1541,7 @@ class BuildSettingsPanel(EditorPanel):
         self._active_build_target = target_id
         from infernux.engine.ui.engine_status import EngineStatus
         EngineStatus.set(
-            self._build_message,
+            t("build.preflight.title"),
             -1.0,
             kind="activity",
             source="build",
@@ -1732,6 +1656,11 @@ class BuildSettingsPanel(EditorPanel):
                 self._build_cancelled = message == "Build preparation cancelled"
                 if not self._build_cancelled:
                     self._build_error = message or "Build preparation failed"
+                EngineStatus.flash(
+                    t("build.cancelled") if self._build_cancelled else self._build_error,
+                    duration=2.5, kind="warning" if self._build_cancelled else "error",
+                    source="build", priority=20,
+                )
                 return
             if result in (None, "", {}):
                 _fail_preflight(RuntimeError("The asset catalog was not published"))
@@ -1739,14 +1668,12 @@ class BuildSettingsPanel(EditorPanel):
             _prepare_and_start(result)
 
         if not BuildPreflightProgressService.instance().begin(
-            begin_scan=self._begin_asset_catalog_for_build,
-            poll_scan=self._poll_asset_catalog_for_build,
             complete=_complete_preflight,
         ):
             self._building = False
             self._active_build_target = ""
             self._build_error = "Another editor transaction is already running"
-            EngineStatus.flash(self._build_error, 0.0, duration=2.5, kind="warning")
+            EngineStatus.flash(self._build_error, 0.0, duration=2.5, kind="warning", source="build", priority=20)
             return False
         return True
 

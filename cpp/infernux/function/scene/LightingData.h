@@ -3,8 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <function/renderer/SunSky.h>
 #include <function/renderer/lighting/ShadowFrame.h>
 #include <glm/glm.hpp>
+#include <memory>
 #include <vector>
 
 namespace infernux
@@ -14,6 +16,9 @@ namespace infernux
 class Scene;
 class Light;
 class Camera;
+struct RenderLightingSource;
+struct LightSamplingDistribution;
+struct RenderViewData;
 
 // ============================================================================
 // Light Data Structures for GPU (std140 layout compatible)
@@ -163,13 +168,11 @@ struct alignas(16) SimpleLightingUBO
 /**
  * @brief Shader-compatible Lighting UBO structure.
  *
- * This structure EXACTLY matches the layout in lit.frag shader.
+ * This structure matches InxLightingData in SlangLightingModule.h.
  * Use this for GPU upload to ensure byte-perfect alignment.
  *
- * The matching GLSL declaration is generated from
- * resources/shaders/_templates/lighting_ubo.glsl. Compile-time
- * member and
- * record assertions below guard the shared std140 contract.
+ * Compile-time member and record assertions below guard the shared
+ * uniform-buffer layout used by the native lighting module.
  */
 struct alignas(16) ShaderLightingUBO
 {
@@ -189,8 +192,15 @@ struct alignas(16) ShaderLightingUBO
     SpotLightData spotLights[MAX_SPOT_LIGHTS];
     AreaLightData areaLights[MAX_AREA_LIGHTS];
 
-    glm::uvec4 shadowViewHeader; ///< x = view count, y = atlas size, zw = generation
+    glm::uvec4 shadowViewHeader; ///< x = view count, y = atlas size, w = screen shadow light index + 1 or 0
     ShadowViewGpuData shadowViews[lighting::MaxShadowViews];
+    glm::vec4 environmentPanorama{0.0f, 0.0f, 0.0f, -1.0f}; ///< RGB multiplier, turns or -1 when unbound
+    glm::vec4 sunDirectionSize{0.0f, 1.0f, 0.0f, -1.0f};    ///< xyz toward the sun, angular radius or -1 without a Sun
+    glm::vec4 sunRadiance{0.0f};                            ///< linear RGB * intensity, w = sky disc brightness
+    glm::vec4 skyHorizon{0.0f};                             ///< SkyLight::horizon (w = time of day)
+    glm::vec4 skyZenith{0.0f};                              ///< SkyLight::zenith (w = dome night factor)
+    glm::vec4 skyGround{0.0f};                              ///< SkyLight::ground (w = SkySeason)
+    glm::vec4 skyTint{1.0f};                                ///< SkyLight::tint
 };
 
 // Compile-time size verification
@@ -248,12 +258,14 @@ struct CanonicalLightSnapshot
     uint64_t generation = 0;
     std::vector<CanonicalLightData> directionalLights;
     std::vector<CanonicalLightData> localLights;
+    std::shared_ptr<const LightSamplingDistribution> sampling;
 
     void Clear(uint64_t nextGeneration)
     {
         generation = nextGeneration;
         directionalLights.clear();
         localLights.clear();
+        sampling.reset();
     }
 
     void Add(const CanonicalLightData &light)
@@ -314,6 +326,7 @@ class SceneLightCollector
      * @param cameraPosition Camera world position for light sorting
      */
     void CollectLights(Scene *scene, const glm::vec3 &cameraPosition = glm::vec3(0.0f));
+    void CollectLights(const RenderLightingSource &source, const glm::vec3 &cameraPosition);
 
     /**
      * @brief Clear all collected light data.
@@ -370,17 +383,19 @@ class SceneLightCollector
      * stable practical cascades. Spot, point and area
      * lights contribute one or more local views to the same
      * atlas.
-     * Must be called AFTER CollectLights() and BEFORE BuildShaderLightingUBO().
+     * Call after CollectLights() and before BuildShaderLightingUBO().
      *
      * @param scene         Active scene context (nullptr clears shadow views)
      * @param cameraPos     Camera world position
      * @param shadowMapResolution  Shadow atlas resolution (e.g. 4096)
-     * @param camera        Camera whose frustum drives cascade fitting (nullptr = active camera)
+     * @param camera        Explicit view camera; nullptr uses the default view frustum
      * @param
      * visibleDepthRange Camera-space depth occupied by this camera's visible renderers
      */
-    void ComputeShadowVP(Scene *scene, const glm::vec3 &cameraPos, float shadowMapResolution,
-                         const Camera *camera = nullptr, const lighting::ShadowDepthRange &visibleDepthRange = {});
+    void ComputeShadowVP(Scene *scene, const glm::vec3 &cameraPos, float shadowMapResolution, const Camera *camera,
+                         const lighting::ShadowDepthRange &visibleDepthRange = {});
+    void ComputeShadowVP(const RenderLightingSource &source, const RenderViewData &view, float shadowMapResolution,
+                         const lighting::ShadowDepthRange &visibleDepthRange = {});
 
     [[nodiscard]] const lighting::ShadowFrame &GetShadowFrame() const noexcept
     {
@@ -472,25 +487,6 @@ class SceneLightCollector
     void PublishCanonicalGeneration();
 
     /**
-     * @brief Add a directional light to the collection.
-     */
-    void AddDirectionalLight(const Light *light);
-
-    /**
-     * @brief Add a point light to the collection.
-     */
-    void AddPointLight(const Light *light, const glm::vec3 &worldPosition);
-
-    /**
-     * @brief Add a spot light to the collection.
-     */
-    void AddSpotLight(const Light *light, const glm::vec3 &worldPosition, const glm::vec3 &worldDirection);
-
-    void AddAreaLight(const Light *light, const glm::vec3 &worldPosition, const glm::vec3 &worldDirection);
-
-    void AddCanonicalLight(const Light *light, const glm::vec3 &worldPosition, const glm::vec3 &worldDirection);
-
-    /**
      * @brief Sort point lights by importance (distance to camera, intensity).
      */
     void SortPointLightsByImportance(const glm::vec3 &cameraPosition);
@@ -512,6 +508,9 @@ class SceneLightCollector
 
     // Light counts
     uint32_t m_directionalLightCount = 0;
+    glm::vec4 m_sunDirectionSize{0.0f, 1.0f, 0.0f, -1.0f};
+    glm::vec4 m_sunRadiance{0.0f};
+    SkyLight m_sky;
     uint32_t m_pointLightCount = 0;
     uint32_t m_spotLightCount = 0;
     uint32_t m_areaLightCount = 0;

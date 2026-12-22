@@ -7,6 +7,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from infernux.plugins.platform_releases import PLAYER_SOURCE_REVISION
 from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 
@@ -113,6 +115,8 @@ def _toolchain(tmp_path: Path) -> dict[str, str]:
 
 
 def _write_native_payload(root: Path, *, abi: str) -> Path:
+    from infernux.lib import _Infernux
+
     payload = importlib.import_module("infernux_android.native_payload")
     native = root / abi / "jniLibs"
     native.mkdir(parents=True)
@@ -124,6 +128,7 @@ def _write_native_payload(root: Path, *, abi: str) -> Path:
                 "engine_version": ENGINE_VERSION,
                 "engine_release": ENGINE_RELEASE,
                 "engine_source_revision": PLAYER_SOURCE_REVISION,
+                "shader_author_contract": _Infernux._shader_author_contract(),
                 "platform": "android",
                 "abi": abi,
                 "python_abi": "cp313",
@@ -169,9 +174,12 @@ def test_android_native_payload_stages_without_build_tools(monkeypatch, tmp_path
     (native / "libInfernuxOld.so").write_bytes(b"stale")
     (native / "libpython3.13.so").write_bytes(b"Hub-owned")
     (source / "x86_64/jniLibs/libInfernuxOld.so").write_bytes(b"stale source")
+    for name in ("libInfernuxModelImport.so", "libassimp.so"):
+        (source / "x86_64/jniLibs" / name).write_bytes(b"editor-only")
     (source / "x86_64/jniLibs/libmain.so.meta").write_bytes(b"editor-only")
     module.stage_native_payload(source, staging, abi="x86_64")
     assert {p.name for p in native.iterdir()} == set(module.NATIVE_LIBRARIES) | {"libpython3.13.so"}
+    assert not {"libInfernuxModelImport.so", "libassimp.so"} & {p.name for p in native.iterdir()}
     assert (native / "libpython3.13.so").read_bytes() == b"Hub-owned"
     assert (staging / "app/src/main/java/org/libsdl/app/SDLActivity.java").is_file()
     input_connection = staging / "app/src/main/java/org/libsdl/app/SDLInputConnection.java"
@@ -181,6 +189,18 @@ def test_android_native_payload_stages_without_build_tools(monkeypatch, tmp_path
     activity_text = (staging / "app/src/main/java/org/libsdl/app/SDLActivity.java").read_text(encoding="utf-8")
     assert "imm.restartInput(mTextEdit);" in activity_text
     assert "mTextEdit.post(() ->" in activity_text
+
+
+def test_android_native_payload_rejects_mismatched_cook_compiler(monkeypatch, tmp_path):
+    _android_module(monkeypatch)
+    module = importlib.import_module("infernux_android.native_payload")
+    root = _write_native_payload(tmp_path / "player", abi="arm64-v8a")
+    manifest_path = root / "arm64-v8a/Player.inxmanifest"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shader_author_contract"] += "/different-author-modules"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Slang shader contract"):
+        module.inspect_native_payload(root, abi="arm64-v8a")
 
 
 def test_android_exporter_registration_plan_and_removal(monkeypatch, tmp_path):
@@ -268,12 +288,13 @@ def test_android_build_discovers_a_kit_installed_after_plugin_startup(monkeypatc
     missing = exporter.doctor(request)
     assert not missing.available and missing.details["android_support_root"] == str(root)
     _toolchain(root)
+    (root / "gradle-dependencies/modules-2/files-2.1/com.android.tools.build/gradle").mkdir(parents=True)
     for abi in ("arm64-v8a", "x86_64"):
         _stamp_android_python_prefix(module, root / "python" / abi, abi=abi)
     (root / platform_support.ANDROID_SUPPORT_MANIFEST).write_text(json.dumps({
         "$schema": platform_support.ANDROID_SUPPORT_SCHEMA, "kind": platform_support.ANDROID_SUPPORT_KIND,
         "version": platform_support.ANDROID_SUPPORT_VERSION, "host": platform_support._host_id(),
-        "paths": {"sdk": "sdk", "jdk": "jdk", "gradle": "gradle",
+        "paths": {"sdk": "sdk", "jdk": "jdk", "gradle": "gradle", "gradle_dependencies": "gradle-dependencies",
                   "python": {"arm64-v8a": "python/arm64-v8a", "x86_64": "python/x86_64"}},
     }), encoding="utf-8")
     _write_native_payload(tmp_path / "player", abi="arm64-v8a")
@@ -327,10 +348,12 @@ def test_android_compute_aot_is_requested_from_shared_cook(monkeypatch, tmp_path
         request,
         tmp_path / "staging",
         tmp_path / "engine-package",
+        tmp_path / "player",
         "arm64-v8a",
     )
 
     assert captured["gpu_compute_aot"] is True
+    assert captured["player_runtime_root"] == tmp_path / "player/arm64-v8a"
 
 
 def test_android_portrait_release_host_uses_authored_dpi_and_bundle(monkeypatch, tmp_path):
@@ -575,12 +598,12 @@ def test_android_engine_staging_excludes_desktop_runtime_payloads(
     bootstrap.write_text("def run_platform_player(): pass\n", encoding="utf-8")
     public_api = package / "__init__.py"
     public_api.write_text("__version__ = '0.4.1'\n", encoding="utf-8")
-    shader = package / "resources/shaders/standard.vert"
+    shader = package / "resources/shaders/standard.vert.py"
     shader.parent.mkdir(parents=True)
-    shader.write_text("void main() {}\n", encoding="utf-8")
-    shader_template = package / "resources/shaders/_templates/surface_main.glsl"
-    shader_template.parent.mkdir()
-    shader_template.write_text("void main() {}\n", encoding="utf-8")
+    shader.write_text("import infernux.shader as shader\n", encoding="utf-8")
+    shader_library = package / "resources/shaders/lib/surface.shaderlib.py"
+    shader_library.parent.mkdir()
+    shader_library.write_text("import infernux.shader as shader\n", encoding="utf-8")
     component_source = package / "components/_component_native.py"
     component_source.parent.mkdir()
     component_source.write_text("class ComponentNativeMixin: pass\n", encoding="utf-8")
@@ -589,6 +612,7 @@ def test_android_engine_staging_excludes_desktop_runtime_payloads(
         package / "_runtime_modules/Parallel.inxmod",
         package / "resources/official_packages/default.inxpkg",
         package / "resources/player_runtime/InfernuxPlayerHost.exe",
+        package / "lib/InxPhyGpu.bin",
         package / "templates/project/EmptyProject.json",
         package / "test/test_runtime.py",
         package / "engine/platform_player_bootstrap.pyi",
@@ -615,8 +639,8 @@ def test_android_engine_staging_excludes_desktop_runtime_payloads(
     assert (destination / "__init__.py").read_text(encoding="utf-8") == public_api.read_text(encoding="utf-8")
     assert (destination / "engine/platform_player_bootstrap.py").is_file()
     assert Path(importlib.util.cache_from_source(str(destination / "engine/platform_player_bootstrap.py"))).is_file()
-    assert (destination / "resources/shaders/standard.vert").is_file()
-    assert (destination / "resources/shaders/_templates/surface_main.glsl").is_file()
+    for resource in (shader, shader_library):
+        assert (destination / resource.relative_to(package)).read_bytes() == resource.read_bytes()
     assert (destination / "components/_component_native.py").read_text(
         encoding="utf-8"
     ) == component_source.read_text(encoding="utf-8")

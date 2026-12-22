@@ -1,15 +1,16 @@
 import gc
 import math
 import os
-import time
+import sys
 import weakref
 from typing import TYPE_CHECKING
 
+from infernux import lib
 from infernux.lib import Infernux, InxGUIRenderable, LogLevel, RuntimeMode, lib_dir
+from infernux.engine.runtime_world_host import RuntimeWorldHost
 from infernux.engine.project_context import set_project_root
 from infernux.engine.path_utils import safe_path as _safe_path
 from infernux.debug import Debug
-from infernux.engine.runtime_change_journal import RuntimeChangeDomain, RuntimeFrameBarrier
 
 if TYPE_CHECKING:
     from infernux.engine.play_mode import PlayModeManager
@@ -31,7 +32,7 @@ def _runtime_acceptance_services():
     return _RUNTIME_ACCEPTANCE_TYPE, _APPLICATION_TYPE
 
 
-class Engine():
+class Engine(RuntimeWorldHost):
     def __init__(self, engine_log_level=LogLevel.Info, mode=RuntimeMode.Graphical):
         from infernux.engine.runtime_dispatch import bind_runtime_dispatch_owner
 
@@ -43,34 +44,31 @@ class Engine():
             else "editor"
         )
         self._engine = Infernux(_safe_path(lib_dir), self._mode)
-        self._frame_work = self._engine.frame_work
+        self._initialize_work_runtime(self._engine.frame_work)
         if not _PLAYER_MODE:
             from infernux.engine.model_import.toolchain import configure_database
             configure_database(self._engine.get_asset_database())
+            # The asset layer publishes mutations to editor previews through
+            # this observer instead of importing editor UI itself.
+            from infernux.core.asset_editor_hooks import set_asset_editor_observer
+            from infernux.engine.ui.asset_editor_observer import EditorAssetObserver
+            set_asset_editor_observer(EditorAssetObserver())
         self.set_log_level(engine_log_level)
         self._gui_objects = {}
         self._play_mode_manager = None
+        self._initial_game_warmup = None
         self._player_runtime = None
+        self._requested_present_mode = None
+        self._editor_present_mode_before_play = None
         # Editor and Player share one on-demand Python dispatch plan. Native
         # SceneManager consumes its revision/count summary and owns phase order;
         # Python retains arbitrary user callables and publishes a new immutable
         # snapshot only when component structure changes.
-        from infernux.components._component_lifecycle import RuntimeExecutionScheduler
-        self._runtime_scheduler = RuntimeExecutionScheduler(
-            name=self._application_role,
-            native_bridge=True,
-        )
-        self._runtime_scene_manager = None
-        self._last_native_transform_serial = None
+        self._initialize_world_runtime(self._application_role)
         self._render_pipeline = None  # prevents GC of pybind11 trampoline
-        self._last_frame_time = time.time()
-        # CPU range ownership is lazy: no compiler/GPU host is loaded at idle.
-        self._cpu_range_tasks = set()
-        self._cpu_range_accepting = False
-        self._cpu_work_owner = None
-        self._result_consumers = []
-        self._graph_event_signals = None
         self._gizmos_collector = None  # lazy-init GizmosCollector
+        # Standalone graphical hosts render the Scene target unless explicitly
+        # hidden; EditorBootstrap gates this off until SceneViewPanel presents.
         self._scene_view_visible = self._mode == RuntimeMode.Graphical and not _PLAYER_MODE
         # Authoritative Scene View Gizmos switch. Keep this Python-side so it
         # gates user callbacks and geometry construction before any native or
@@ -135,14 +133,15 @@ class Engine():
         }
         return aliases.get(text)
 
-    def _apply_startup_present_mode(self):
+    def _apply_startup_present_mode(self, default=None):
         raw = os.environ.get("INFERNUX_PRESENT_MODE")
-        if raw is None:
-            return
-        mode = self._parse_present_mode(raw)
-        if mode is None:
-            raise ValueError(f"Invalid INFERNUX_PRESENT_MODE value: {raw!r}")
-        self.set_present_mode(mode)
+        mode = default
+        if raw is not None:
+            mode = self._parse_present_mode(raw)
+            if mode is None:
+                raise ValueError(f"Invalid INFERNUX_PRESENT_MODE value: {raw!r}")
+        if mode is not None:
+            self.set_present_mode(mode)
 
     def _apply_startup_play_fps_cap(self):
         raw = os.environ.get("INFERNUX_PLAYER_FPS_CAP")
@@ -188,9 +187,23 @@ class Engine():
             set_project_root(project_path)
 
             if graphical:
+                from infernux.engine.build_settings import load_build_settings, normalize_build_settings
+
+                if player:
+                    player_settings = normalize_build_settings(load_build_settings(project_path))
+                    pacing = player_settings["frame_pacing"]
+                    self._engine.set_play_fps_cap(pacing["max_fps"])
+                    default_present_mode = 2 if pacing["vsync"] else 0
+                else:
+                    try:
+                        settings = load_build_settings(project_path)
+                    except FileNotFoundError:
+                        settings = {}
+                    editor_vsync = normalize_build_settings(settings, project_path=project_path)["editor_vsync"]
+                    default_present_mode = 2 if editor_vsync else 0
+                self._apply_startup_present_mode(default_present_mode)
                 if player:
                     self.pump_events()
-                self._apply_startup_present_mode()
                 self._apply_startup_play_fps_cap()
                 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 
@@ -204,23 +217,30 @@ class Engine():
                     self._resources_manager = ResourcesManager(
                         project_path=project_path, engine=self._engine)
 
+            from infernux.host.commands import MainThreadCommandQueue
+
+            command_queue = MainThreadCommandQueue.instance()
+            command_queue.bind_owner_thread()
             AssetManager.initialize(self)
             if player:
                 from infernux.engine.player_runtime import PlayerRuntimeSession
 
+                command_queue.set_wake_callback(self._engine.request_full_speed_frame)
                 self._player_runtime = PlayerRuntimeSession(
                     asset_database=self.get_asset_database(),
                     native_engine=self._engine,
                     scheduler=self._runtime_scheduler,
+                    initial_world_count=player_settings['player_initial_world_count'],
                 )
             else:
                 from infernux.engine.play_mode import PlayModeManager
-                from infernux.host import MainThreadCommandQueue
 
                 self._play_mode_manager = PlayModeManager()
                 self._play_mode_manager.set_asset_database(self.get_asset_database())
                 self._play_mode_manager._native_engine = self._engine
-                MainThreadCommandQueue.instance().set_wake_callback(
+                if graphical:
+                    self._play_mode_manager.add_state_change_listener(self._preserve_editor_present_mode)
+                command_queue.set_wake_callback(
                     self._engine.request_editor_wake if graphical else None)
                 if not graphical:
                     self._initialize_headless_authoring(project_path)
@@ -229,98 +249,22 @@ class Engine():
                 from infernux.renderstack import RenderStackPipeline
 
                 self.set_render_pipeline(RenderStackPipeline())
+                self._install_graphical_maintenance()
             self._cpu_range_accepting = True
         except BaseException:
             self.exit()
             raise
 
-    def _cpu_work(self, budget=None):
-        from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
-        assert_runtime_owner_thread()
-        from infernux.engine.cpu_continuation import CpuWorkOwner
-        owner = self._cpu_work_owner
-        if owner is None:
-            owner = CpuWorkOwner(self, budget)
-            self._cpu_work_owner = owner
-        elif budget is not None:
-            owner.configure_budget(budget)
-        owner.wake()
-        return owner
+    def _request_full_speed_frame(self):
+        if self._mode != RuntimeMode.Headless:
+            self._engine.request_full_speed_frame()
 
-    @property
-    def work_budget(self):
-        """Shared host-work limits for compute and IO.
+    def _prepare_world_render_assets(self, identity):
+        if self._engine.has_renderer:
+            from infernux.engine.runtime_screen_ui import prepare_world_ui_assets
 
-        Assign a new Budget to tune running work. Accepted work keeps its
-        completion ticket; increasing an allowance takes effect next frame.
-        Individual submit calls inherit this policy when budget is omitted.
-        """
-        return self._cpu_work().budget
-
-    @work_budget.setter
-    def work_budget(self, budget):
-        self._cpu_work().set_budget(budget)
-
-    @property
-    def _service_opportunity(self):
-        return self._frame_work.opportunity
-
-    def _wake_cpu_request(self, owner, request):
-        try:
-            if self._mode != RuntimeMode.Headless:
-                self._engine.request_full_speed_frame()
-        except BaseException:
-            owner._cancel(request, "failed", "initial owner wake failed")
-            owner._retire(request)
-            raise
-        return request
-
-    def _request_nn_inference(self, model, x, *, window_opportunities, budget=None, result_device=None):
-        """Continue a cold-prepared CPU or GPU forward on the shared owner."""
-        owner = self._cpu_work(budget)
-        request = owner.release_nn(model, x, window_opportunities=window_opportunities, result_device=result_device)
-        return self._wake_cpu_request(owner, request)
-
-    def _request_nn_training(self, model, x, target, optimizer, *, window_opportunities, record_loss=False, budget=None,
-                             result_device=None, objective="mse", clear_grad=False):
-        """Continue one prepared MLP step; GPU local VJP remains a whole operation."""
-        owner = self._cpu_work(budget)
-        request = owner.release_training(model, x, target, optimizer,
-            window_opportunities=window_opportunities, record_loss=record_loss, result_device=result_device,
-            objective=objective, clear_grad=clear_grad)
-        return self._wake_cpu_request(owner, request)
-
-    def _apply_result(self, request, targets, apply, *, boundary, required):
-        from infernux.engine.cpu_continuation import CpuRequest
-        from infernux.execution import ResultConsumer, _active_result_boundary, capture_execution_scope
-        from infernux.lib import SceneManager
-        if not isinstance(request, CpuRequest) or request._owner() is not self._cpu_work_owner:
-            raise TypeError('a result consumer requires a request from this Engine')
-        if not callable(apply):
-            raise TypeError('a result consumer requires an application callback')
-        targets = tuple(targets)
-        if not targets:
-            raise ValueError('a result consumer requires its target components')
-        manager = SceneManager.instance()
-        if boundary == 'physics' and not manager.is_playing():
-            raise RuntimeError('physics result application requires a Play world')
-        scope = capture_execution_scope()
-        if (required and boundary == 'render' and (scope is None or scope.state != 'paused')
-                and _active_result_boundary.get() == boundary and
-                self._cpu_work_owner._waits_for_render_input(request)):
-            raise ValueError('result dependency cycle: the active boundary prevents its input render submission')
-        consumer = ResultConsumer(request, targets, apply, manager, boundary=boundary, required=required)
-        self._result_consumers.append(consumer)
-        manager._set_result_consumers_present(True)
-        if boundary != 'physics' and (required or request.done):
-            manager._retain_step_frame()
-        return consumer
-
-    def _retire_result_consumers(self):
-        from infernux.lib import SceneManager
-        manager = SceneManager.instance()
-        self._result_consumers[:] = [consumer for consumer in self._result_consumers if consumer._current(manager)]
-        manager._set_result_consumers_present(bool(self._result_consumers))
+            self._engine._prepare_scene_render_assets(identity, wait_for_mesh_uploads=True)
+            prepare_world_ui_assets(self, int(identity))
 
     def _initialize_headless_authoring(self, project_path) -> None:
         """Create the non-visual editor services required for authoring.
@@ -354,7 +298,7 @@ class Engine():
             scene_files.set_engine(self.get_native_engine())
             core.document_open.register(
                 DocumentKind.SCENE,
-                lambda locator: scene_files.restore_document_locator(locator),
+                scene_files.open_document_locator,
                 replace=True,
             )
             HierarchyCreationService.instance().configure(
@@ -376,7 +320,27 @@ class Engine():
         it from those callbacks; it is not driven from a second per-frame
         Python traversal.
         """
+        from infernux.lib import SceneManager, _Infernux
+        from contextlib import contextmanager
+        from infernux.host.commands import MainThreadCommandQueue
+        if not _PLAYER_MODE:
+            from infernux.core.assets import AssetManager
+            from infernux.engine.undo import UndoManager
+        from infernux.runtime_services import _external_update_snapshot, _dispatch_updates
+
         engine_ref = weakref.ref(self)
+
+        @contextmanager
+        def _command_batch():
+            engine = engine_ref()
+            work = engine._frame_work
+            work.begin_scope()
+            try:
+                with _Infernux._RuntimeWorldScope(SceneManager.instance()._authoring_runtime_world_id):
+                    with engine._authoring_scheduler.change_journal.transaction():
+                        yield
+            finally:
+                work.end_scope()
 
         def _pre_scene_tick(delta_time):
             engine = engine_ref()
@@ -385,41 +349,43 @@ class Engine():
                 # Reload, queued scene work, and deserialization share the
                 # owner-thread safe point. Typed changes merge here and become
                 # visible when SceneManager begins the runtime frame.
-                with engine._runtime_scheduler.change_journal.transaction():
-                    if not _PLAYER_MODE:
-                        from infernux.core.assets import AssetManager
-                        from infernux.host import MainThreadCommandQueue
-
-                        # Edit may have resumed after the last frame's model
-                        # publication. Apply it before queued authoring can
-                        # instantiate another root from that same revision.
-                        AssetManager.flush_model_instance_sync()
-                        # MCP authoring can retire script dispatch entries.
-                        # Drain before begin_native_frame, never from pre-GUI
-                        # while that frame still owns the old dispatch epoch.
-                        MainThreadCommandQueue.instance().drain()
-                        from infernux.engine.undo import UndoManager
-
-                        # History may restore a scene and publish script types.
-                        # UI callbacks only enqueue replay; never restore that
-                        # graph while a native frame owns the dispatch epoch.
-                        undo = UndoManager.instance()
-                        if undo is not None:
-                            undo.process_pending_replay()
-                    if engine._mode == RuntimeMode.Headless:
-                        engine._tick_headless_maintenance()
-                    engine.tick_play_mode(float(delta_time))
+                with _Infernux._RuntimeWorldScope(SceneManager.instance()._authoring_runtime_world_id):
+                    with engine._authoring_scheduler.change_journal.transaction():
+                        if not _PLAYER_MODE:
+                            # Edit may have resumed after the last frame's model
+                            # publication. Apply it before queued authoring can
+                            # instantiate another root from that same revision.
+                            AssetManager.flush_model_instance_sync()
+                            # MCP authoring can retire script dispatch entries.
+                            # Drain before begin_native_frame, never from pre-GUI
+                            # while that frame still owns the old dispatch epoch.
+                            # The shared queue drains below for both host roles.
+                            # History may restore a scene and publish script types.
+                            # UI callbacks only enqueue replay; never restore that
+                            # graph while a native frame owns the dispatch epoch.
+                            undo = UndoManager.instance()
+                            if undo is not None:
+                                undo.process_pending_replay()
+                        if engine._mode == RuntimeMode.Headless:
+                            engine._tick_headless_maintenance()
+                work = engine._frame_work
+                MainThreadCommandQueue.instance().drain(
+                    max_commands=None, batch_scope=_command_batch,
+                    can_continue=lambda: work.active and work.accepting and work.remaining(background=True) > 0)
+                session = engine._runtime_world_session
+                if session is not None:
+                    session.pump()
+                engine.tick_play_mode(float(delta_time))
                 # The native frame owner drives registered sources after this
                 # authoring point, before runtime phase preparation below.
                 host = getattr(engine, "_infernux_compute_host", None)
                 if engine._cpu_range_tasks or host is not None:
                     engine._frame_work.begin_scope()
                     try:
-                        engine._cpu_work()
+                        engine._prepare_work_sources()
                     finally:
                         engine._frame_work.end_scope()
-                from infernux.runtime_services import _update_snapshot, _dispatch_updates
-                engine._clock_callbacks = _update_snapshot()
+                engine._clock_callbacks = _external_update_snapshot(engine)
                 engine._clock_delta = float(delta_time)
                 if engine._clock_callbacks['service_update']:
                     _dispatch_updates(engine._clock_callbacks['service_update'], delta_time, delta_time,
@@ -430,13 +396,15 @@ class Engine():
             if engine is None:
                 return
             if not _PLAYER_MODE:
-                from infernux.core.assets import AssetManager
+                try:
+                    from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
 
+                    if PostGuiMutationQueue.instance().drain() > 0:
+                        engine._request_full_speed_frame()
+                except ImportError:
+                    pass
                 AssetManager.flush_model_instance_sync()
-            scheduler = getattr(engine, "_runtime_scheduler", None)
-            prepare_frame = getattr(scheduler, "prepare_frame", None)
-            if callable(prepare_frame):
-                prepare_frame()
+            if engine._prepare_runtime_world_schedulers():
                 # A paused Step is intentionally executed outside the
                 # authoring transaction above.  This is the single owner
                 # safe point where the runtime journal may be consumed.
@@ -444,193 +412,104 @@ class Engine():
                 if not _PLAYER_MODE and play_mode_manager is not None:
                     play_mode_manager.process_pending_step()
 
-        self._engine._set_runtime_frame_callbacks(_pre_scene_tick, _prepare_runtime_frame)
+        def _observe_paused_step():
+            manager = getattr(engine_ref(), "_play_mode_manager", None)
+            return manager is not None and manager._observe_pending_step()
 
-        from infernux.lib import SceneManager
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        self._engine._set_runtime_frame_callbacks(_pre_scene_tick, _prepare_runtime_frame,
+                                                  None if _PLAYER_MODE else _observe_paused_step)
 
-        scene_manager = SceneManager.instance()
-        self._runtime_scene_manager = scene_manager
-        self._last_native_transform_serial = int(
-            scene_manager.get_global_transform_serial()
-        )
-        scheduler = self._runtime_scheduler
-        def _begin_native_frame():
-            scheduler.begin_native_frame()
-            engine = engine_ref()
-            if engine is None or not scene_manager._is_executing_step():
+        self._install_runtime_world_callbacks()
+
+    def _runtime_is_closing(self):
+        return self._engine.exit_requested
+
+    def _retire_world_presentation(self, identity):
+        if self._screen_ui_submission is not None:
+            self._screen_ui_submission.retire_world(identity)
+        from infernux.engine.runtime_input_state import discard_world_pointer_state
+
+        for view in tuple(vars(self).get("_runtime_input_views", ())):
+            discard_world_pointer_state(view, identity)
+        pending = vars(self).get("_runtime_input_cancellations")
+        if pending:
+            for _view, worlds in pending:
+                worlds.discard(identity)
+            pending[:] = [entry for entry in pending if entry[1]]
+
+    @property
+    def _needs_runtime_input_callback(self) -> bool:
+        from infernux.lib import RuntimeMode
+        if getattr(self, "_mode", None) != RuntimeMode.Headless:
+            return True
+        return bool(vars(self).get("_runtime_input_views") or vars(self).get("_runtime_input_cancellations"))
+
+    def _track_runtime_input_view(self, view):
+        self.__dict__.setdefault("_runtime_input_views", weakref.WeakSet()).add(view)
+        dispatcher = getattr(self, "_runtime_input_dispatcher", None)
+        sm = getattr(self, "_runtime_scene_manager", None)
+        if dispatcher is not None and sm is not None:
+            sm.set_runtime_input_callback(dispatcher)
+
+    def _defer_runtime_input_cancel(self, view):
+        """Retain only an engine view-close event until each affected World runs."""
+        worlds = set(getattr(view, "_world_pointer_states", ()))
+        if not worlds:
+            return
+        pending = self.__dict__.setdefault("_runtime_input_cancellations", [])
+        for existing_view, identities in pending:
+            if existing_view is view:
+                identities.update(worlds)
                 return
-            from infernux.execution import step_execution, capture_step_permission
-            with step_execution():
-                for consumer in tuple(engine._result_consumers):
-                    if (consumer.boundary != 'physics' and (consumer.required or consumer.request.done)
-                            and consumer._current(scene_manager)
-                            and consumer._scope is not None and consumer._scope.state == 'stepping'):
-                        consumer.request._owner()._permit_step(consumer.request, capture_step_permission())
-                        scene_manager._retain_step_frame()
+        pending.append((view, worlds))
 
-        scene_manager.set_runtime_lifecycle_callbacks(
-            _begin_native_frame,
-            lambda delta: scheduler.execute_native_phase("fixed_update", delta),
-            lambda delta: scheduler.execute_native_phase("update", delta),
-            lambda delta: scheduler.execute_native_phase("late_update", delta),
-            scheduler.execute_native_editor_update,
-            scheduler.end_native_frame,
-        )
-        def _consume_native_barrier(barrier):
-            engine = engine_ref()
-            if engine is None:
-                return None
-            return engine._consume_runtime_frame_barrier(RuntimeFrameBarrier.from_native(barrier))
+    def _dispatch_runtime_input(self):
+        """Called once by native WorldFrame.Input with its owner/sample active."""
+        pending = self.__dict__.get("_runtime_input_cancellations")
+        if pending:
+            from infernux.lib import InputManager
+            world = int(InputManager.instance()._read_world_id)
+            for old_view, worlds in tuple(pending):
+                if world in worlds:
+                    worlds.remove(world)  # Settle before author callbacks; failures cannot replay it.
+                    old_view.cancel_runtime_input()
+            pending[:] = [entry for entry in pending if entry[1]]
+        if _PLAYER_MODE:
+            reference = getattr(self, "_runtime_input_view", None)
+            view = reference() if reference is not None else None
+        else:
+            from infernux.engine.ui.window_manager import WindowManager
+            manager = WindowManager.instance()
+            view = manager.get_window_instance("game_view") if manager is not None else None
+        if view is not None:
+            view.process_runtime_input()
 
-        scene_manager.set_runtime_frame_barrier_callback(_consume_native_barrier)
-        def _consume_results(barrier):
-            engine = engine_ref()
-            if engine is None:
-                return True
-            if not engine._runtime_scheduler.resume_native_result_boundary(barrier):
-                return False
-            boundary = {'PHYSICS_SIMULATION': 'physics', 'RENDER_EXTRACTION': 'render'}.get(barrier.name)
-            if boundary is None:
-                return True
-            state = scene_manager.simulation_epoch, scene_manager.is_playing(), scene_manager.is_paused()
-            ready = True
-            blocked = set()
-            waiting = set()
-            suspended = set()
-            index = 0
-            while index < len(engine._result_consumers):
-                consumer = engine._result_consumers[index]
-                index += 1
-                if consumer.boundary == 'render_input' and boundary == 'render':
-                    resolution = consumer._resolve(scene_manager)
-                    if resolution is not None:
-                        consumer._consume(scene_manager, resolution[1])
-                    continue
-                if consumer.boundary != boundary:
-                    continue
-                resolution = consumer._resolve(
-                    scene_manager,
-                    require_body_ready=boundary == 'physics' and (consumer.required or consumer.request.done),
-                    collect=consumer.request.status == 'published',
-                )
-                if resolution is None:
-                    continue
-                targets_ready, targets = resolution
-                if not consumer.required and not consumer.request.done:
-                    waiting.update(consumer._target_keys)
-                    continue
-                if boundary == 'physics' and consumer._step > scene_manager.fixed_step_index:
-                    continue
-                # The control phase publishes newly created bodies after this
-                # gate. Preserve target order without waiting on that phase.
-                if consumer._suspended() or not targets_ready:
-                    (suspended if consumer.required else waiting).update(consumer._target_keys)
-                    continue
-                if suspended.intersection(consumer._target_keys):
-                    suspended.update(consumer._target_keys)
-                    continue
-                if not consumer.required and waiting.intersection(consumer._target_keys):
-                    waiting.update(consumer._target_keys)
-                    continue
-                if blocked.intersection(consumer._target_keys) or not consumer._consume(scene_manager, targets):
-                    blocked.update(consumer._target_keys)
-                    ready = False
-                if state != (scene_manager.simulation_epoch, scene_manager.is_playing(), scene_manager.is_paused()):
-                    return False
-            return ready
-        scene_manager.set_runtime_result_consumer_callback(_consume_results)
-        scene_manager._set_result_consumers_present(bool(self._result_consumers))
-        scheduler.bind_native_bridge(scene_manager)
-
-    def _consume_runtime_frame_barrier(self, barrier):
-        if not isinstance(barrier, RuntimeFrameBarrier):
-            barrier = RuntimeFrameBarrier(barrier)
-        if barrier in (RuntimeFrameBarrier.RENDER_SUBMITTED, RuntimeFrameBarrier.RENDER_PRESENTED):
-            from infernux.runtime_services import _dispatch_updates
-            changes = None
-            if barrier == RuntimeFrameBarrier.RENDER_SUBMITTED:
-                changes = self._runtime_scheduler.consume_runtime_changes(barrier)
-                if self._graph_event_signals is not None:
-                    from infernux.rendergraph.events import _dispatch_graph_events
-                    _dispatch_graph_events(self)
-            callbacks = self._clock_callbacks[barrier.value]
-            if callbacks:
-                _dispatch_updates(callbacks, self._clock_delta, self._clock_delta, gameplay_phase=False)
-            return changes
-        if barrier == RuntimeFrameBarrier.SNAPSHOT_PUBLICATION:
-            scene_manager = getattr(self, "_runtime_scene_manager", None)
-            getter = getattr(scene_manager, "get_global_transform_serial", None)
-            if callable(getter):
-                current_serial = int(getter())
-                previous_serial = getattr(
-                    self,
-                    "_last_native_transform_serial",
-                    None,
-                )
-                self._last_native_transform_serial = current_serial
-                if previous_serial is not None and current_serial != previous_serial:
-                    journal = self._runtime_scheduler.change_journal
-                    journal.publish(RuntimeChangeDomain.TRANSFORM_LOCAL, broad=True)
-                    journal.publish(RuntimeChangeDomain.TRANSFORM_WORLD, broad=True)
-        changes = self._runtime_scheduler.consume_native_barrier(barrier)
-        if barrier == RuntimeFrameBarrier.TRANSFORM_TO_PHYSICS:
-            if changes is not None:
-                self._runtime_scheduler.execute_native_phase(
-                    "physics_pre_step",
-                    float(self._runtime_scene_manager.get_fixed_time_step()),
-                )
-        elif barrier == RuntimeFrameBarrier.ANIMATION_EVALUATION:
-            if changes is not None:
-                self._runtime_scheduler.execute_native_phase(
-                    "animation_update", self._runtime_scene_manager.get_frame_delta_time(),
-                )
-        elif barrier == RuntimeFrameBarrier.PHYSICS_TO_TRANSFORM:
-            if changes is not None:
-                self._runtime_scheduler.execute_native_phase(
-                    "physics_post_step",
-                    float(self._runtime_scene_manager.get_fixed_time_step()),
-                )
-            # Simulation-owned pose anchors join the same authoritative
-            # physics-to-Transform publication point as native rigidbodies.
-            # The Transform frame cache is still active here, so publication
-            # is applied atomically before Update/LateUpdate and rendering.
-            from infernux.compute import _poll_transform_bindings
-            _poll_transform_bindings()
-        if barrier == RuntimeFrameBarrier.RENDER_EXTRACTION:
-            scene_manager = getattr(self, "_runtime_scene_manager", None)
-            if scene_manager is not None and (
-                not scene_manager.is_playing() or scene_manager.is_paused()
-            ):
-                # Edit mode and paused Play have no physics barrier. Keep the
-                # same Transform-anchor authority exchange alive immediately
-                # before their render extraction so W/E/R remains interactive.
-                from infernux.compute import _poll_transform_bindings
-                _poll_transform_bindings()
-            # Gizmos describe the exact world which is about to render.  This
-            # barrier is after FixedUpdate/physics/Update/LateUpdate and after
-            # their compute submissions, but before render-list extraction.
-            if (
-                getattr(self, "_scene_view_visible", False)
-                and getattr(self, "_show_gizmos", True)
-            ):
-                now = time.monotonic()
-                is_playing = bool(scene_manager and scene_manager.is_playing())
-                interval = (
-                    self._gizmo_collect_interval_play
-                    if is_playing
-                    else self._gizmo_collect_interval_edit
-                )
-                if interval <= 0.0 or now >= self._next_gizmo_collect_time:
-                    self._tick_gizmos()
-                    self._next_gizmo_collect_time = now + interval
-            else:
-                self._clear_uploaded_gizmos()
-        return changes
+    def _on_render_extraction(self):
+        scene_manager = self._runtime_scene_manager
+        # Gizmos describe the exact world which is about to render.  This
+        # barrier is after FixedUpdate/physics/Update/LateUpdate and after
+        # their compute submissions, but before render-list extraction.
+        if (
+            getattr(self, "_scene_view_visible", False)
+            and getattr(self, "_show_gizmos", True)
+        ):
+            now = self._runtime_scene_manager.get_realtime_since_startup()
+            is_playing = bool(scene_manager and scene_manager.is_playing())
+            interval = (
+                self._gizmo_collect_interval_play
+                if is_playing
+                else self._gizmo_collect_interval_edit
+            )
+            if interval <= 0.0 or now >= self._next_gizmo_collect_time:
+                self._tick_gizmos()
+                self._next_gizmo_collect_time = now + interval
+        else:
+            self._clear_uploaded_gizmos()
 
     @staticmethod
     def _apply_project_settings(project_path):
         from infernux.physics import settings as physics_settings
+        from infernux.engine.platform_player_bootstrap import project_file_exists
 
         settings = physics_settings.load(project_path)
         physics_settings.apply(settings)
@@ -639,13 +518,16 @@ class Engine():
         from infernux.lib import TagLayerManager
 
         tag_layers = TagLayerManager.instance()
-        if os.path.exists(tag_layer_path):
-            if not tag_layers.load_from_file(_safe_path(tag_layer_path)):
+        if project_file_exists(tag_layer_path):
+            if not tag_layers.load_from_file(tag_layer_path):
                 raise RuntimeError(f"Invalid tag/layer settings document: {tag_layer_path}")
         elif not tag_layers.deserialize(TagLayerManager.serialize_defaults()):
             raise RuntimeError("The runtime rejected its tag/layer defaults")
     
     def run(self):
+        from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
+
+        assert_runtime_owner_thread()
         if self._mode == RuntimeMode.Headless:
             self._run_native_loop()
             return
@@ -653,14 +535,13 @@ class Engine():
         if self._resources_manager and not self._resources_manager.is_running():
             self._resources_manager.start()
 
-        # Install a pre-GUI callback so that DeferredTaskRunner steps
-        # (which may mutate the scene via deserialize) execute BEFORE
-        # any ImGui panel renders.  This prevents panels from accessing
-        # destroyed pybind11 objects during play-mode Stop.
-        # No per-step exception swallowing here: a failure in frame
-        # maintenance is a real bug and propagates to the C++ DrawFrame
-        # boundary, which logs it loudly. Fabricating a "healthy" frame by
-        # skipping broken steps only hides corruption.
+        self._run_native_loop()
+
+    def _install_graphical_maintenance(self):
+        # Run deferred scene updates before ImGui panels read the scene.
+        # This lets play-mode Stop destroy and restore objects before the panels
+        # access their wrappers.
+        # The native DrawFrame boundary reports exceptions from this callback.
         def _pre_gui_tick():
             if not _PLAYER_MODE:
                 from infernux.engine.deferred_task import DeferredTaskRunner
@@ -671,9 +552,8 @@ class Engine():
                 if manager is not None:
                     manager.process_pending_actions()
                     manager.sync_native_gui_focus()
-                    game_view = manager.get_window_instance("game_view")
-                    if game_view is not None:
-                        game_view.process_runtime_input()
+                    # Focus/Stop/editor maintenance stays live. World pointer
+                    # callbacks run from _dispatch_runtime_input below.
         self._engine.set_pre_gui_callback(_pre_gui_tick)
 
         # Install the frame-owner callback: after GPU submission when rendered,
@@ -682,28 +562,9 @@ class Engine():
         # between frames, sandwiched by SDL_PumpEvents() in C++.  This prevents
         # Windows from flagging the application as "Not Responding" during long
         # scene loads that previously ran inside BuildFrame().
-        _asset_import_progress = None
-        _build_preflight_progress = None
-        _plugin_install_progress = None
-        _plugin_reload_progress = None
         if not _PLAYER_MODE:
             from infernux.engine.interaction import DocumentRegistry as _DocumentRegistry
-            from infernux.engine.ui.asset_import_progress import (
-                AssetImportProgressService,
-            )
-            from infernux.engine.ui.build_preflight_progress import (
-                BuildPreflightProgressService,
-            )
-            from infernux.engine.ui.plugin_reload_progress import (
-                PluginReloadProgressService,
-            )
-            from infernux.engine.ui.plugin_install_progress import (
-                PluginInstallProgressService,
-            )
-            _asset_import_progress = AssetImportProgressService.instance()
-            _build_preflight_progress = BuildPreflightProgressService.instance()
-            _plugin_install_progress = PluginInstallProgressService.instance()
-            _plugin_reload_progress = PluginReloadProgressService.instance()
+            from infernux.engine.interaction import EditorInteractionCore
 
         from infernux.engine.runtime_event_queue import drain as _drain_runtime_events
         from infernux.core.assets import AssetManager as _AssetManager
@@ -717,20 +578,20 @@ class Engine():
             # Drain them only after native GUI drawing and present have
             # released the current renderable traversal.
             _drain_runtime_events()
-            if _plugin_install_progress is not None:
-                _plugin_install_progress.post_present_tick()
-            if _plugin_reload_progress is not None:
-                _plugin_reload_progress.post_present_tick()
-            if _build_preflight_progress is not None:
-                _build_preflight_progress.post_present_tick()
-            if _asset_import_progress is not None:
-                _asset_import_progress.post_present_tick()
+            if not _PLAYER_MODE:
+                core = EditorInteractionCore.instance()
+                if core is not None:
+                    core.modals.advance_presented_work()
             _AssetManager.flush_pending_gpu_texture_reloads()
             if not _PLAYER_MODE and not playing:
                 # Asset persistence is an editor service, not a panel
                 # rendering side effect.  Play has no authoring writes, so the
                 # per-frame persistence/deferred-load polls are pure overhead.
                 _AssetManager.flush_scheduled_saves()
+            if not _PLAYER_MODE:
+                # Authoring documents have independent lifetimes from the
+                # simulated World. Keep saves and close confirmations moving
+                # while Play is running, including writes accepted before Play.
                 _AssetManager.poll_pending_asset_writes()
                 _DocumentRegistry.instance().process_pending_saves()
                 _DocumentRegistry.instance().process_deferred_saves()
@@ -740,9 +601,10 @@ class Engine():
                 sfm = SceneFileManager.instance()
                 if sfm is not None:
                     sfm.poll_deferred_load()
+            if self._initial_game_warmup is not None:
+                if next(self._initial_game_warmup, None) is None:
+                    self._initial_game_warmup = None
         self._engine.set_post_draw_callback(_post_draw_tick)
-
-        self._run_native_loop()
 
     def _run_native_loop(self):
         import signal
@@ -770,11 +632,8 @@ class Engine():
         gc_was_enabled = gc.isenabled()
         previous_threshold = gc.get_threshold()
         if gc_was_enabled:
-            # Startup objects never change again; freezing them keeps the
-            # per-frame collector focused on live scene/editor garbage. The
-            # larger gen0 budget removes the ~700-allocation default cadence.
-            gc.collect()
-            gc.freeze()
+            # Startup includes the first editable Scene. Its cycles must
+            # remain collectible when another Scene replaces it.
             gc.set_threshold(50_000, 20, 20)
         try:
             self._engine.run()
@@ -819,41 +678,23 @@ class Engine():
     def request_exit(self):
         """Request a safe close, preserving graphical Editor confirmations."""
         if self._mode == RuntimeMode.Graphical and self._application_role == "editor":
+            from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
             from infernux.engine.scene_manager import SceneFileManager
 
+            assert_runtime_owner_thread()
             manager = SceneFileManager.instance()
             if manager is not None:
-                # A failure here must NOT silently fall through to a hard
-                # exit: that would bypass the unsaved-changes confirmation.
+                # Keep the unsaved-changes confirmation in effect if this fails.
                 manager.request_close()
                 return
         if self._engine:
             self._engine.exit()
     
-    def tick_play_mode(self, external_delta_time: float | None = None):
-        """
-        Called each frame to update play mode timing only.
-        Lifecycle updates are driven by C++.
-        """
-        current_time = time.time()
-        delta_time = (
-            current_time - self._last_frame_time
-            if external_delta_time is None
-            else float(external_delta_time)
-        )
-        self._last_frame_time = current_time
+    def tick_play_mode(self, delta_time: float):
+        """Prepare Python services; the native scene driver owns game time."""
+        current_time = self._runtime_scene_manager.get_realtime_since_startup()
 
-        # Process pending script reloads on the main thread, but throttle polling.
         pmm = self._play_mode_manager
-        rm = self._resources_manager
-        if rm and current_time >= self._next_reload_poll_time and not (pmm and pmm.is_restoring):
-            rm.process_pending_reloads()
-            if pmm is not None and (pmm.is_paused or pmm.is_edit_mode):
-                from infernux.components.particle_system import ParticleSystem
-
-                ParticleSystem._refresh_idle_gpu_publications()
-            self._next_reload_poll_time = current_time + self._reload_poll_interval
-        
         player_runtime = self._player_runtime
         is_playing = (
             player_runtime.is_playing
@@ -861,11 +702,36 @@ class Engine():
             else pmm is not None and pmm.is_playing
         )
 
-        # The editor owns play transitions through PlayModeManager. Headless
-        # callers may drive the native SceneManager directly, so keep Time
-        # valid for that composition as well.
+        # Settle completed DocumentStore tickets and scheduled Edit-mode saves
+        # before polling the watcher so delayed self-write notifications
+        # observe the current durable file state and self-write history.
+        if not _PLAYER_MODE:
+            from infernux.core.assets import AssetManager as _AssetManager
+            from infernux.engine.interaction import DocumentRegistry as _DocumentRegistry
+
+            if not is_playing and (pmm is None or pmm.is_edit_mode):
+                self._flush_pending_material_saves()
+                _AssetManager.flush_scheduled_saves()
+            _AssetManager.poll_pending_asset_writes()
+            _DocumentRegistry.instance().process_pending_saves()
+            _DocumentRegistry.instance().process_deferred_saves()
+
+        # Process pending script reloads on the main thread, but throttle polling.
+        rm = self._resources_manager
+        if rm and current_time >= self._next_reload_poll_time and not (pmm and pmm.is_restoring):
+            from infernux.lib import SceneManager, _Infernux
+            with _Infernux._RuntimeWorldScope(SceneManager.instance()._authoring_runtime_world_id):
+                rm.process_pending_reloads()
+            if pmm is not None and (pmm.is_paused or pmm.is_edit_mode):
+                from infernux.components.particle_system import ParticleSystem
+
+                ParticleSystem._refresh_idle_gpu_publications()
+            self._next_reload_poll_time = current_time + self._reload_poll_interval
+
+        # Scene transactions precede native frame admission. Headless
+        # callers use the same native clock without a Python timing hook.
         if player_runtime is not None:
-            player_runtime.tick(delta_time)
+            player_runtime.prepare_frame()
             if player_runtime.is_playing:
                 self._tick_runtime_acceptance(delta_time)
             else:
@@ -873,25 +739,12 @@ class Engine():
                 if RuntimeAcceptance.is_active():
                     RuntimeAcceptance.reset()
         elif is_playing:
-            pmm.tick(delta_time)
+            pmm.prepare_frame()
             self._tick_runtime_acceptance(delta_time)
         else:
             RuntimeAcceptance, _ = _runtime_acceptance_services()
             if RuntimeAcceptance.is_active():
                 RuntimeAcceptance.reset()
-            # Graphical Editor play state is authoritative in PlayModeManager.
-            # Only headless composition may drive the native SceneManager
-            # directly, so avoid two native queries on every editor frame.
-            if self._mode == RuntimeMode.Headless:
-                from infernux.lib import SceneManager
-                native_scene_manager = SceneManager.instance()
-                if native_scene_manager.is_playing() and not native_scene_manager.is_paused():
-                    from infernux.timing import Time
-                    Time._tick(delta_time)
-
-        # Flush throttled material saves — skip during play mode
-        if not is_playing and (pmm is None or pmm.is_edit_mode):
-            self._flush_pending_material_saves()
 
         return delta_time
 
@@ -1023,14 +876,6 @@ class Engine():
         """Get the standalone Player runtime session, if active."""
         return self._player_runtime
 
-    def get_runtime_execution_scheduler(self):
-        """Get the shared phase-plan service for diagnostics and profiling."""
-        return self._runtime_scheduler
-
-    def get_runtime_change_journal(self):
-        """Return the typed invalidation stream shared by Editor and Player."""
-        return self._runtime_scheduler.change_journal
-
     def set_before_exit_callback(self, callback):
         """Register a callback invoked right before native engine cleanup."""
         self._before_exit_callback = callback
@@ -1052,19 +897,17 @@ class Engine():
             plugin_manager.shutdown()
     
     def exit(self):
-        """
-        Clean up and exit the engine completely.
+        """Stop play mode and drain pending resource events before native teardown.
 
-        Shutdown order keeps all file-system commits ahead of native teardown:
-          0. Force-stop play mode (destroy Python components cleanly)
-          1. Stop ResourcesManager and drain coalesced events on the main thread
-          2. C++ Cleanup (GPU drain + resource destruction)
+        Native teardown waits for GPU work and releases engine resources.
         """
         if self._engine is None:
             return
 
         from infernux.application import Application
+        from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
 
+        assert_runtime_owner_thread()
         if Application._current_engine() is not self:
             # Construction or a rejected native claim never acquired Python
             # services. Do not close another host's plugins, queue or assets.
@@ -1075,6 +918,18 @@ class Engine():
 
         self._engine._require_cleanup_boundary()
 
+        # Release the loopback automation transport before native services are
+        # torn down; queued requests then fail as engine.closed instead of
+        # observing a half-destroyed world.
+        import sys as _sys
+
+        automation = _sys.modules.get("infernux.host.bridge")
+        if automation is not None:
+            try:
+                automation.stop()
+            except Exception as exc:
+                Debug.log_error(f"Automation stopped with cleanup errors: {exc}")
+
         # Dirty-panel decisions are completed by SceneFileManager's non-blocking
         # Editor modal before native close is confirmed. This call is now only a
         # teardown audit and must never open a platform dialog.
@@ -1084,6 +939,18 @@ class Engine():
             and not self._confirm_dirty_panels_before_exit()
         ):
             return
+
+        if self._initial_game_warmup is not None:
+            warmup, self._initial_game_warmup = self._initial_game_warmup, None
+            warmup.close()
+
+        if not _PLAYER_MODE:
+            from infernux.engine.scene_manager import SceneFileManager
+            files = SceneFileManager.instance()
+            if files is not None:
+                files._scene_program_preparation.cancel_all()
+                if files._scene_shader_hints is not None:
+                    files._scene_shader_hints.close()
 
         if not _PLAYER_MODE:
             from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService
@@ -1098,22 +965,7 @@ class Engine():
             except Exception as exc:
                 Debug.log_suppressed("Engine.exit.before_exit_callback", exc)
 
-        cpu_owner = self._cpu_work_owner
-        for consumer in self._result_consumers:
-            consumer.cancel()
-        self._result_consumers.clear()
-        if cpu_owner is not None:
-            cpu_owner.shutdown_begin()
-        self._cpu_range_accepting = False
-        if self._cpu_range_tasks:
-            from infernux.cpu_execution import _shutdown_cpu_ranges
-
-            _shutdown_cpu_ranges(self)
-        if cpu_owner is not None:
-            # The common owner waits only for its already accepted GPU tickets
-            # here, while the host is live; normal frame retirement never waits.
-            cpu_owner.shutdown_finish()
-            self._cpu_work_owner = None
+        self._shutdown_work_runtime()
 
         # 0. If still in play mode, tear down Python components before C++
         #    objects are destroyed.  Without this, the C++ renderer
@@ -1139,13 +991,10 @@ class Engine():
             AssetManager.flush_all_asset_writes()
             self._resources_manager.cleanup()
 
+        from infernux.lib import SceneManager
+        SceneManager.instance()._collect_retired_runtime_worlds()
         self._shutdown_plugins_for_exit()
 
-        if self._runtime_scene_manager is not None:
-            self._runtime_scene_manager.clear_runtime_lifecycle_callbacks()
-            self._runtime_scheduler.unbind_native_bridge()
-            self._runtime_scene_manager = None
-        self._runtime_scheduler.clear()
         self._graph_event_signals = None
 
         if not _PLAYER_MODE:
@@ -1196,16 +1045,8 @@ class Engine():
             finally:
                 self._headless_undo_manager = None
 
-        # Native AssetDatabase/AssetRegistry bindings become dangling as soon
-        # as C++ cleanup starts. Release Python caches while those objects are
-        # still alive so a later standalone builder cannot dereference stale
-        # pybind wrappers left by a temporary headless preflight.
-        try:
-            from infernux.core.assets import AssetManager
-
-            AssetManager.release_engine(self)
-        except Exception as exc:
-            Debug.log_suppressed("Engine.exit.AssetManager", exc)
+        # The final author-World retirement callback releases Python asset
+        # bindings after every Scene callback and before native loader teardown.
 
         # 2. C++ Cleanup — destroys renderer, Vulkan device, etc.
         if self._engine:
@@ -1213,8 +1054,12 @@ class Engine():
 
             _release_engine_resources()
             self._engine.cleanup()
-            if self._player_runtime is not None:
-                self._player_runtime.release_content()
+        if self._runtime_scene_manager is not None:
+            self._authoring_scheduler.unbind_native_bridge()
+            self._runtime_scene_manager = None
+        self._authoring_scheduler.clear()
+        if self._player_runtime is not None:
+            self._player_runtime.release_content()
         
         # Clear all references
         self._gui_objects.clear()
@@ -1244,30 +1089,26 @@ class Engine():
             from infernux.lib import SceneManager as _NativeSceneMgr
             sm = _NativeSceneMgr.instance()
             if sm:
+                if pmm.state in (PlayModeState.PLAYING, PlayModeState.PAUSED):
+                    from infernux.components._component_lifecycle import dispatch_application_lifecycle
+                    dispatch_application_lifecycle(
+                        "on_application_quit",
+                        world_ids=sm._runtime_world_ids,
+                    )
                 sm.stop()
         except Exception as exc:
             Debug.log_suppressed("Engine._shutdown_play_mode.SceneManager.stop", exc)
 
-        # 2. Destroy all live Python components (on_destroy + GC helpers)
-        try:
-            from infernux.components.component import InxComponent
-            for comp_list in list(InxComponent._active_instances.values()):
-                for comp in list(comp_list):
-                    try:
-                        comp._call_on_destroy()
-                    except Exception as exc:
-                        Debug.log_suppressed(
-                            f"Engine._shutdown_play_mode.on_destroy[{type(comp).__name__}]",
-                            exc,
-                        )
-            InxComponent._clear_all_instances()
-        except Exception as exc:
-            Debug.log_suppressed("Engine._shutdown_play_mode.clear_all_instances", exc)
+        # Native scene retirement dispatches OnDisable/OnDestroy under each real
+        # owner. Its Python companion outlives pending shared-service receipts.
+        if pmm._runtime_world_session is not None:
+            pmm._runtime_world_session.close()
+            pmm._runtime_world_session = None
 
         # 3. Flip state to EDIT so nothing else treats us as playing
         pmm._state = PlayModeState.EDIT
         from infernux.core.assets import AssetManager
-        AssetManager._end_play_data_asset_isolation()
+
 
     def _confirm_dirty_panels_before_exit(self) -> bool:
         """Audit dirty state after native close confirmation without prompting."""
@@ -1286,8 +1127,14 @@ class Engine():
             Debug.log_suppressed("Engine._confirm_dirty_panels_before_exit", exc)
             return True
 
-    def set_gui_font(self, font_path, font_size=18):
-        self._engine.set_gui_font(_safe_path(font_path), font_size)
+    def set_gui_fonts(self, ui_font_path, ui_cjk_font_path, mono_font_path, font_size=18):
+        """Install ``ui`` (ui face + merged CJK face) as the default font and ``mono`` for numbers/code."""
+        self._engine.set_gui_fonts(
+            _safe_path(ui_font_path),
+            _safe_path(ui_cjk_font_path),
+            _safe_path(mono_font_path),
+            font_size,
+        )
 
     def set_gui_player_mode(self, enabled: bool):
         """Skip DockSpace/layout overhead in standalone player builds."""
@@ -1324,20 +1171,13 @@ class Engine():
 
     @staticmethod
     def _is_editor_panel_renderable(gui_object) -> bool:
-        panel_types = []
-        try:
-            from infernux.engine.ui.editor_panel import EditorPanel
-
-            panel_types.append(EditorPanel)
-        except ImportError:
-            pass
-        try:
-            from infernux.lib import EditorPanel as NativeEditorPanel
-
-            panel_types.append(NativeEditorPanel)
-        except ImportError:
-            pass
-        return bool(panel_types) and isinstance(gui_object, tuple(panel_types))
+        native_panel = getattr(lib, "EditorPanel", None)
+        if native_panel is not None and isinstance(gui_object, native_panel):
+            return True
+        # A Python panel already loaded its defining module when it was created.
+        module = sys.modules.get("infernux.engine.ui.editor_panel")
+        panel = getattr(module, "EditorPanel", None)
+        return panel is not None and isinstance(gui_object, panel)
 
     def _register_gui_unchecked(
         self, name: str, gui_object: InxGUIRenderable, *, priority: int = 0
@@ -1421,7 +1261,28 @@ class Engine():
     def set_present_mode(self, mode: int):
         """Set swapchain present mode: 0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED."""
         if self._engine:
-            self._engine.set_present_mode(int(mode))
+            self._requested_present_mode = int(mode)
+            self._engine.set_present_mode(self._requested_present_mode)
+
+    def _set_editor_vsync(self, enabled: bool) -> None:
+        mode = 2 if enabled else 0
+        self.set_present_mode(mode)
+        if self._editor_present_mode_before_play is not None:
+            self._editor_present_mode_before_play = (mode, int(enabled))
+
+    def _preserve_editor_present_mode(self, event):
+        from infernux.engine.play_mode import PlayModeState
+
+        if event.new_state is PlayModeState.ENTERING:
+            mode = self._requested_present_mode
+            self._editor_present_mode_before_play = (
+                self.get_present_mode() if mode is None else mode, self._engine.get_v_sync_count(),
+            )
+        elif event.new_state is PlayModeState.EDIT and self._editor_present_mode_before_play is not None:
+            mode, count = self._editor_present_mode_before_play
+            self.set_present_mode(mode)
+            self._engine.set_v_sync_count(count)
+            self._editor_present_mode_before_play = None
 
     def get_present_mode(self) -> int:
         """Get current swapchain present mode: 0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED."""
@@ -1475,6 +1336,18 @@ class Engine():
     # Scene Render Target API - for offscreen scene rendering
     # ========================================================================
 
+    def _editor_scene_presentation(self):
+        """Return (texture_id, pixel_world_id, interactive, ready_world_id) for Scene View."""
+        if self._engine and self._engine.has_renderer:
+            return self._engine._editor_scene_presentation()
+        return (0, 0, False, 0)
+
+    def _get_scene_view_error(self) -> str:
+        """Return any active native Scene View rendering error message."""
+        if self._engine and self._engine.has_renderer:
+            return str(self._engine._get_scene_view_error() or "")
+        return ""
+
     def get_scene_texture_id(self) -> int:
         """Get scene render target texture ID for ImGui display."""
         if self._engine:
@@ -1501,6 +1374,12 @@ class Engine():
             return self._engine.get_game_texture_id()
         return 0
 
+    def get_game_live_texture_id(self) -> int:
+        """Get zero-lag same-submission live game render target texture ID for ImGui display."""
+        if self._engine:
+            return self._engine.get_game_live_texture_id()
+        return 0
+
     def get_game_render_target_generation(self) -> int:
         """Return the native Game target generation used by retained UI handles."""
         if self._engine:
@@ -1513,6 +1392,24 @@ class Engine():
             self._screen_ui_submission.set_target_size(width, height)
         if self._engine:
             self._engine.resize_game_render_target(width, height, point_filter)
+
+    def _request_game_screen(self, consumer, world, width, height, *, nearest=False, required=False, hidden=False):
+        self._engine._request_game_screen(consumer, world, width, height, nearest, required, hidden)
+
+    def _release_game_screen(self, consumer):
+        self._engine._release_game_screen(consumer)
+
+    def _acquire_game_screen(self, world):
+        return self._engine._acquire_game_screen(world)
+
+    def _game_screen_live_image(self, world):
+        return self._engine._game_screen_live_image(int(world))
+
+    def _game_screen_image(self, sample):
+        return self._engine._game_screen_image(sample)
+
+    def _game_screen_status(self, world):
+        return self._engine._game_screen_status(world)
 
     def request_render_target_readback(self, game_view: bool = True):
         """Return a readback ticket. Host opportunities materialize its CPU result after GPU completion."""
@@ -1540,11 +1437,7 @@ class Engine():
             self._engine.set_game_camera_enabled(enabled)
 
     def get_last_game_render_ms(self) -> float:
-        """Get last frame's game view render time (CPU command recording) in ms.
-
-        Measures ONLY the game camera render pipeline, excluding editor panels,
-        scene view, etc.  Use this for a game-only FPS counter.
-        """
+        """Return the previous Game camera CPU command-recording time in milliseconds."""
         if self._engine:
             return self._engine.get_last_game_render_ms()
         return 0.0
@@ -1669,10 +1562,8 @@ class Engine():
         else:
             pipeline = asset_or_pipeline
 
-        # MUST keep a Python-side reference! Without this, the Python wrapper
-        # gets GC'd (ref count → 0), pybind11 removes the C++ → Python mapping
-        # from registered_instances, and get_override() can't find the Python
-        # object → "pure virtual function" error.
+        # Retain the Python pipeline while native code calls its overrides.
+        # pybind11 removes the override lookup when the wrapper is collected.
         from infernux.engine.runtime_screen_ui_pipeline import (
             RuntimeScreenUIRenderPipeline,
         )

@@ -8,6 +8,7 @@
  * coupled to Infernux scheduling.  core/threading remains Jolt-independent.
  */
 
+#include <Jolt/Core/FixedSizeFreeList.h>
 #include <Jolt/Core/JobSystem.h>
 
 #include <core/threading/JobSystem.h>
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -63,6 +65,9 @@ class InfernuxJoltJobSystemAdapter final : public JPH::JobSystem
         return m_caughtExceptions.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] std::exception_ptr TakeFirstException() noexcept;
+    void RethrowIfFailed();
+
   protected:
     void QueueJob(JPH::JobSystem::Job *job) override;
     void QueueJobs(JPH::JobSystem::Job **jobs, uint32_t count) override;
@@ -72,8 +77,8 @@ class InfernuxJoltJobSystemAdapter final : public JPH::JobSystem
     class AdapterJob;
     class BarrierImpl;
 
-    void QueueOne(AdapterJob *job);
-    void RecordCaughtException() noexcept;
+    void QueueOne(AdapterJob *job, bool notifyWaiters);
+    void RecordCaughtException(std::exception_ptr exception) noexcept;
     void NotifyProgress();
 
     infernux::JobSystem *m_jobSystem = nullptr;
@@ -81,16 +86,22 @@ class InfernuxJoltJobSystemAdapter final : public JPH::JobSystem
     uint32_t m_maxBarriers = 0;
     uint32_t m_maxConcurrency = 0;
 
+    std::unique_ptr<JPH::FixedSizeFreeList<AdapterJob>> m_jobPool;
     mutable std::mutex m_stateMutex;
-    TaskGroup *m_activeFrameGroup = nullptr;
-    bool m_sequentialFrame = false;
+    std::atomic<TaskGroup *> m_activeFrameGroup{nullptr};
+    std::atomic<bool> m_sequentialFrame{false};
     std::vector<std::unique_ptr<BarrierImpl>> m_barriers;
+    std::vector<BarrierImpl *> m_freeBarriers;
     std::atomic<bool> m_accepting{true};
     std::atomic<uint32_t> m_liveJobs{0};
+    std::atomic<uint32_t> m_capacityWaiters{0};
+    std::atomic<uint32_t> m_barrierWaiters{0};
+    std::atomic<uint32_t> m_abandonedWrappers{0};
     std::atomic<uint64_t> m_caughtExceptions{0};
+    std::exception_ptr m_firstException;
     std::condition_variable m_jobCapacityCv;
     std::condition_variable m_progressCv;
-    uint64_t m_progress = 0;
+    std::atomic<uint64_t> m_progress{0};
 };
 
 } // namespace infernux

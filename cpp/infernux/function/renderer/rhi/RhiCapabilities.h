@@ -149,6 +149,7 @@ struct DeviceLimits
     uint32_t maxTextureDimension3D = 0;
     uint32_t maxTextureArrayLayers = 0;
     uint32_t maxColorAttachments = 0;
+    uint32_t maxColorAttachmentBytesPerSample = 0;
     uint32_t maxPushConstantBytes = 0;
     uint32_t maxBindingLayouts = 0;
     uint32_t maxSampledTexturesPerStage = 0;
@@ -158,6 +159,7 @@ struct DeviceLimits
     uint32_t maxComputeWorkgroupCount[3] = {};
     uint32_t maxComputeWorkgroupSize[3] = {};
     uint32_t maxComputeWorkgroupInvocations = 0;
+    uint32_t maxComputeWorkgroupStorageSize = 0;
 };
 
 struct DeviceFeatures
@@ -168,6 +170,8 @@ struct DeviceFeatures
     bool independentComputeQueue = false;
     bool dedicatedTransferQueue = false;
     bool multisampleTextureCopies = false;
+    bool partialDepthTextureCopies = false;
+    bool sampleRateShading = false;
 };
 
 /// Backend-neutral limits and feature declarations. Shared compute, particle,
@@ -181,14 +185,36 @@ struct PortableCaps final
     bool timelineCompletion = false;
     bool storageTextures = false;
     bool shaderFloat16 = false;
+    bool shaderInt8 = false;
     bool shaderInt16 = false;
     bool shaderInt64 = false;
     bool shaderFloat64 = false;
     bool shaderFloat32Preserve = false;
+    bool storageBuffer16BitAccess = false;
+    bool uniformAndStorageBuffer16BitAccess = false;
+    bool storageBuffer8BitAccess = false;
+    bool vulkanMemoryModel = false;
+    bool vulkanMemoryModelDeviceScope = false;
+    bool shaderBufferFloat32Atomics = false;
+    bool shaderBufferFloat32AtomicAdd = false;
+    bool shaderSharedFloat32AtomicAdd = false;
+    bool cooperativeMatrix = false;
+    bool cooperativeMatrixFp16AccFp32_16x16x16 = false;
+    bool cooperativeMatrixFp16AccFp16_16x16x16 = false;
+    bool cooperativeVector = false;
+    bool cooperativeVectorFp16 = false;
+    bool cooperativeVectorTraining = false;
+    uint32_t subgroupSize = 0;
+    uint32_t minSubgroupSize = 0;
+    uint32_t maxSubgroupSize = 0;
+    bool subgroupComputeArithmetic = false;
+    bool subgroupComputeShuffle = false;
+    bool subgroupComputeBallot = false;
     uint32_t maxWorkgroupSize[3] = {};
     uint32_t maxWorkgroupInvocations = 0;
     /// Maximum byte range of one storage-buffer binding, not a binding count.
     uint64_t maxStorageBufferBinding = 0;
+    uint64_t maxBufferSize = 0;
     uint32_t pushConstantBytes = 0;
     bool mappableReadback = false;
     bool externalMemory = false;

@@ -21,6 +21,7 @@ from collections import defaultdict
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
+from infernux._source_kinds import is_static_program_source
 from ..core.asset_types import MESH_EXTENSIONS
 
 from .path_utils import resolved_path
@@ -57,6 +58,7 @@ from .python_abi import (
     LINUX_PYTHON_SHARED_PREFIX,
     PYTHON_VERSION,
     WINDOWS_PYTHON_DLL,
+    is_editor_only_native_library,
     is_windows_libffi_dll,
     player_native_library_filenames,
 )
@@ -84,6 +86,7 @@ if sys.platform == "win32":
         WINDOWS_PYTHON_DLL,
         "_ctypes.pyd",
         "_InfernuxBootstrap.pyd",
+        "InfernuxPlayer.dll",
         "infernux/lib/InfernuxFoundation.dll",
         "stdlib/encodings/__init__.pyc",
         "stdlib/encodings/aliases.pyc",
@@ -159,11 +162,8 @@ def _is_raw_model_source_path(path: str) -> bool:
     """Return whether *path* names an interchange model source."""
 
     return Path(path).suffix.casefold() in RAW_MODEL_SOURCE_SUFFIXES
-# Runtime.inxrt contains the engine's own shader programs.  This is the only
-# author-source exception: project Content remains subject to the source gate.
-RUNTIME_BUILTIN_SHADER_SUFFIXES = frozenset(
-    {".glsl", ".vert", ".frag", ".shadingmodel"}
-)
+# The resident compiler consumes static GPU programs as text. Host Python
+# remains bytecode; static programs stay in the controlled runtime asset roots.
 RUNTIME_BUILTIN_SHADER_PREFIX = "infernux/resources/shaders/"
 # Authoring documents with these suffixes are forbidden as direct Player
 # payloads. Cooked copies may retain the suffix only under the GUID-addressed
@@ -357,21 +357,24 @@ def _is_builtin_runtime_shader_entry(relative_archive: str, entry_name: str) -> 
     """Return whether an entry is the explicitly controlled built-in shader path."""
 
     return (
-        relative_archive.endswith("/Runtime.inxrt")
-        and entry_name.startswith(RUNTIME_BUILTIN_SHADER_PREFIX)
-        and Path(entry_name).suffix.casefold() in RUNTIME_BUILTIN_SHADER_SUFFIXES
+        relative_archive.endswith(("/Runtime.inxrt", "/Content.inxpkg"))
+        and _is_builtin_runtime_shader_path(entry_name)
     )
+
+
+def _is_builtin_runtime_shader_path(path: str) -> bool:
+    return path.startswith(RUNTIME_BUILTIN_SHADER_PREFIX) and is_static_program_source(path)
 
 
 def _is_project_runtime_shader_entry(relative_archive: str, entry_name: str) -> bool:
-    """Allow packed project GLSL consumed by the runtime shader linker."""
+    """Keep packed program inputs available to the resident compiler."""
 
     normalized = entry_name.replace("\\", "/")
-    return (
-        relative_archive.endswith("/Content.inxpkg")
-        and normalized.casefold().startswith("library/artifacts/blob/")
-        and Path(normalized).suffix.casefold() in RUNTIME_BUILTIN_SHADER_SUFFIXES
-    )
+    return relative_archive.endswith("/Content.inxpkg") and _is_project_runtime_shader_path(normalized)
+
+
+def _is_project_runtime_shader_path(path: str) -> bool:
+    return path.casefold().startswith("library/artifacts/blob/") and is_static_program_source(path)
 
 
 def _has_player_host_identity(executable_path: Path) -> bool:
@@ -990,6 +993,16 @@ def audit_player_package(
         f"{data_relative}/Runtime.inxrt::{path}: editor service is not a Player payload"
         for path in runtime_editor_services
     )
+    runtime_editor_native_libs = sorted(
+        path
+        for path in runtime_entry_paths
+        if path.casefold().startswith("infernux/lib/")
+        and is_editor_only_native_library(Path(path).name)
+    )
+    forbidden.extend(
+        f"{data_relative}/Runtime.inxrt::{path}: editor authoring library is not a Player payload"
+        for path in runtime_editor_native_libs
+    )
     runtime_required_native_files = set(RUNTIME_REQUIRED_NATIVE_FILES)
     runtime_required_native_files.update(
         conditional
@@ -1410,6 +1423,12 @@ def audit_player_package(
         )
 
     source_replacement_gaps: list[str] = []
+    scene_mesh_dependencies = {
+        dependency
+        for artifact in catalog_by_id.values()
+        if artifact.get("logical_type") in {"scene_artifact", "prefab_artifact"}
+        for dependency in artifact.get("dependencies", ())
+    }
     compiled_asset_types = {
         "document_artifact",
         "physic_material_artifact",
@@ -1443,6 +1462,12 @@ def audit_player_package(
             continue
         source_asset = artifact.get("source_asset")
         if not isinstance(source_asset, dict):
+            # A content-addressed mesh can be shared by several scenes and
+            # prefabs. Their dependency edges own it without a separate GUID.
+            if (artifact.get("logical_type") == "mesh_artifact"
+                    and str(artifact.get("runtime_path", "")).startswith("Library/Artifacts/Mesh/Inline/")
+                    and artifact_id in scene_mesh_dependencies):
+                continue
             source_replacement_gaps.append(
                 f"compiled artifact has no source AssetIndex binding: {artifact_id}"
             )

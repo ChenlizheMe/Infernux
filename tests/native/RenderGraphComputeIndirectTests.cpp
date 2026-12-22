@@ -1,17 +1,21 @@
-#include <function/renderer/InxVkCoreModular.h>
+#include "PreparedVulkanGraphFixture.h"
+#include "ParticleGraphicsFixtures.h"
+#include "SlangShaderFixture.h"
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
+#include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <function/renderer/RendererList.h>
 #include <function/renderer/lighting/ForwardPlusLightGrid.h>
-#include <function/renderer/particle/ParticleGpuBillboardRenderer.h>
 #include <function/renderer/particle/ParticleGpuBounds.h>
 #include <function/renderer/particle/ParticleGpuCollisionScene.h>
 #include <function/renderer/particle/ParticleGpuCuller.h>
-#include <function/renderer/particle/ParticleGpuDrawRegistry.h>
+#include <function/renderer/particle/ParticleViewGraph.h>
 #include <function/renderer/particle/ParticleGpuMigrator.h>
+#include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
-#include <function/renderer/particle/ParticleRenderGraph.h>
+#include <function/renderer/vk/runtime/particle/ParticleRenderGraph.h>
 #include <function/renderer/particle/ParticleSceneSources.h>
-#include <function/renderer/shader/ShaderReflection.h>
-#include <function/renderer/vk/RenderGraph.h>
+#include <function/renderer/vk/runtime/shader/ShaderReflection.h>
+#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VkPipelineManager.h>
@@ -22,9 +26,10 @@
 #include <function/renderer/vk/VulkanSubmissionExecutor.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
-#include <function/resources/InxFileLoader/InxShaderLoader.hpp>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/MeshLoader.h>
+#include <function/resources/ShaderAsset/SlangCompiler.h>
+#include <function/resources/ShaderAsset/SlangNativeModule.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -37,10 +42,10 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <thread>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #include <vk_mem_alloc.h>
 
@@ -58,9 +63,9 @@ using infernux::rhi::ComputePipelineHandle;
 using infernux::rhi::ShaderModuleHandle;
 using infernux::vk::DeviceConfig;
 using infernux::vk::PassBuilder;
-using infernux::vk::PassCullReason;
+using PassCullReason = infernux::GraphPassRetention;
 using infernux::vk::RenderContext;
-using infernux::vk::RenderGraph;
+using infernux::vk::VulkanGraphBindings;
 using infernux::vk::ResourceHandle;
 using infernux::vk::VkDeviceContext;
 using infernux::vk::VkPipelineManager;
@@ -71,7 +76,8 @@ struct TestResources
     VkDeviceContext context;
     infernux::vk::VkResourceManager resources;
     VkPipelineManager pipelines;
-    RenderGraph graph;
+    infernux::RhiRenderGraph graphExecution;
+    infernux::test::PreparedVulkanGraph graph{graphExecution};
 
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkQueryPool queryPool = VK_NULL_HANDLE;
@@ -85,7 +91,7 @@ struct TestResources
     infernux::rhi::SamplerHandle sampledTextureSamplerHandle;
 
     bool PublishParticleGraph(infernux::particle::ParticleGpuSystemManager &manager,
-                               const infernux::particle::GpuParticleGraphProgram &program, std::string *error)
+                              const infernux::particle::GpuParticleGraphProgram &program, std::string *error)
     {
         using Status = infernux::particle::GpuParticlePublicationStatus;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -171,22 +177,6 @@ struct BufferReadback
     }
 };
 
-std::vector<uint32_t> ReadSpirv(const std::filesystem::path &path)
-{
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
-    if (!stream)
-        return {};
-
-    const auto byteCount = stream.tellg();
-    if (byteCount <= 0 || (byteCount % static_cast<std::streamoff>(sizeof(uint32_t))) != 0)
-        return {};
-
-    std::vector<uint32_t> code(static_cast<size_t>(byteCount) / sizeof(uint32_t));
-    stream.seekg(0);
-    stream.read(reinterpret_cast<char *>(code.data()), byteCount);
-    return stream ? code : std::vector<uint32_t>{};
-}
-
 std::vector<char> SpirvBytes(const std::vector<uint32_t> &words)
 {
     std::vector<char> bytes(words.size() * sizeof(uint32_t));
@@ -199,9 +189,22 @@ std::vector<uint32_t> SpirvWords(const std::vector<char> &bytes)
 {
     if (bytes.size() < 5 * sizeof(uint32_t) || bytes.size() % sizeof(uint32_t) != 0)
         return {};
+
     std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
     std::memcpy(words.data(), bytes.data(), bytes.size());
     return words;
+}
+
+infernux::ShaderTargetCode CompileTestComputeTarget(std::string source, const char *path)
+{
+    return infernux::CompileSlangNativeModule({"native_compute_fixture", path, std::move(source)},
+                                              infernux::ShaderCodeTarget::SpirV);
+}
+
+std::vector<uint32_t> CompileTestCompute(std::string source, const char *path)
+{
+    const auto target = CompileTestComputeTarget(std::move(source), path);
+    return SpirvWords(target.entries.front().code);
 }
 
 bool Require(bool condition, const char *message)
@@ -214,8 +217,9 @@ bool Require(bool condition, const char *message)
 bool VerifyRhiBufferUpload(TestResources &resources)
 {
     const std::array<uint32_t, 8> source = {3, 5, 8, 13, 21, 34, 55, 89};
-    auto ticket =
-        resources.resources.BeginBufferUpload({source.data(), sizeof(source), infernux::rhi::BufferUsageFlags::Storage});
+    auto ticket = resources.resources.BeginBufferUpload(
+        {source.data(), sizeof(source), infernux::rhi::BufferUsageFlags::Storage,
+         infernux::rhi::QueueAccessFlags::Graphics | infernux::rhi::QueueAccessFlags::Compute});
     resources.resources.DrainBufferUploads();
     if (!Require(ticket && resources.resources.TryPublishBufferUpload(ticket),
                  "DeviceLocal RHI buffer upload did not publish"))
@@ -226,6 +230,18 @@ bool VerifyRhiBufferUpload(TestResources &resources)
                  "Published RHI buffer resource is invalid"))
         return false;
     const auto handle = resident->GetBuffer();
+    auto &device = resources.context.GetRhiDevice();
+    const auto &queues = resources.context.GetQueueIndices();
+    if (queues.graphicsFamily != queues.computeFamily) {
+        const auto alias = device.RegisterBuffer(handle);
+        const bool shared = device.IsBufferConcurrentFor(handle, *queues.graphicsFamily) &&
+                            device.IsBufferConcurrentFor(handle, *queues.computeFamily) &&
+                            device.IsBufferConcurrentFor(alias, *queues.graphicsFamily) &&
+                            device.IsBufferConcurrentFor(alias, *queues.computeFamily);
+        device.Release(alias);
+        if (!Require(shared, "Uploaded buffer or its alias lost actual Graphics/Compute sharing membership"))
+            return false;
+    }
     std::weak_ptr<infernux::rhi::BufferResource> weakResident = resident;
     if (!Require(resources.context.GetRhiDevice().Resolve(handle) == ticket->GetBuffer()->GetBuffer(),
                  "Published RHI buffer does not resolve to the uploaded Vulkan allocation"))
@@ -322,7 +338,8 @@ bool VerifyGpuParticleMigration(TestResources &resources,
     if (!Require(migrator.Create(rhi, migrationDesc), "GPU particle migrator creation failed"))
         return false;
 
-    RenderGraph migrationGraph;
+    infernux::RhiRenderGraph migrationGraphExecution;
+    infernux::test::PreparedVulkanGraph migrationGraph{migrationGraphExecution};
     migrationGraph.Initialize(&resources.context);
     ResourceHandle sourceState;
     ResourceHandle sourceCounter;
@@ -359,13 +376,13 @@ bool VerifyGpuParticleMigration(TestResources &resources,
         destinationState = builder.WriteStorageBuffer(destinationState);
         destinationFreeList = builder.WriteStorageBuffer(destinationFreeList);
         destinationCounter = builder.ReadWrite(destinationCounter, infernux::rhi::PipelineStage::ComputeShader);
-        (void)builder.WriteStorageBuffer(builder.ImportBuffer("ParticleMigrationAliveIndices", destinationAliveIndices,
-                                                              destinationFreeListBytes));
+        (void)builder.WriteStorageBuffer(
+            builder.ImportBuffer("ParticleMigrationAliveIndices", destinationAliveIndices, destinationFreeListBytes));
         aliveControl = builder.ReadWrite(aliveControl, infernux::rhi::PipelineStage::ComputeShader);
         return [&](RenderContext &context) { migrator.RecordMigrate(context.GetComputeCommandEncoder()); };
     });
     if (!Require(migrationGraph.Compile(), "GPU particle migration RenderGraph compilation failed") ||
-        !Require(migrationGraph.GetExecutionPassNames() ==
+        !Require(migrationGraph.CompiledGraph().CompiledPassNames() ==
                      std::vector<std::string>{"ParticleMigration/Reset", "ParticleMigration/Migrate"},
                  "GPU particle migration pass ordering is incorrect"))
         return false;
@@ -404,21 +421,14 @@ bool VerifyGpuParticleMigration(TestResources &resources,
         vkDestroyCommandPool(resources.context.GetDevice(), commandPool, nullptr);
         return false;
     }
-    migrationGraph.Execute(commandBuffer);
+    infernux::test::RecordPreparedGraph(migrationGraphExecution, migrationGraph, commandBuffer);
 
     const std::array<infernux::rhi::BufferHandle, 5> destinations = {
-        destinationStateBuffer,
-        destinationFreeListBuffer,
-        destinationCounterBuffer,
-        destinationAliveIndices,
-        destinationAliveControl,
+        destinationStateBuffer,  destinationFreeListBuffer, destinationCounterBuffer,
+        destinationAliveIndices, destinationAliveControl,
     };
     const std::array<VkDeviceSize, 5> destinationBytes = {
-        destinationStateBytes,
-        destinationFreeListBytes,
-        counterBytes,
-        destinationFreeListBytes,
-        aliveControlBytes,
+        destinationStateBytes, destinationFreeListBytes, counterBytes, destinationFreeListBytes, aliveControlBytes,
     };
     const std::array<VkDeviceSize, 5> readbackOffsets = {
         0,
@@ -487,8 +497,10 @@ bool VerifyGpuParticleMigration(TestResources &resources,
                 sizeof(migratedCounters));
     std::array<uint32_t, 2> liveSlots{};
     std::array<uint32_t, 2> liveCounts{};
-    std::memcpy(liveSlots.data(), static_cast<const uint8_t *>(readback.mapped) + readbackOffsets[3], sizeof(liveSlots));
-    std::memcpy(liveCounts.data(), static_cast<const uint8_t *>(readback.mapped) + readbackOffsets[4], sizeof(liveCounts));
+    std::memcpy(liveSlots.data(), static_cast<const uint8_t *>(readback.mapped) + readbackOffsets[3],
+                sizeof(liveSlots));
+    std::memcpy(liveCounts.data(), static_cast<const uint8_t *>(readback.mapped) + readbackOffsets[4],
+                sizeof(liveCounts));
     std::sort(liveSlots.begin(), liveSlots.end());
     const bool migrationMatches =
         migratedStates == expectedStates && migratedFreeList[0] == 1 && liveSlots == std::array<uint32_t, 2>{0, 2} &&
@@ -511,43 +523,40 @@ bool VerifyGpuParticleMigration(TestResources &resources,
         "GPU particle migration did not preserve fields, apply defaults, rebuild live/free slots, or count drops");
 }
 
-bool VerifyVectorFieldSampling(TestResources &resources, infernux::InxShaderLoader &compiler)
+bool VerifyVectorFieldSampling(TestResources &resources)
 {
     constexpr uint32_t sampleCount = 5;
     constexpr VkDeviceSize outputBytes = sampleCount * 4 * sizeof(float);
     const std::array<float, 2 * 2 * 2 * 4> texels = {
         1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0, 19, 20, 21, 0, 22, 23, 24, 0,
     };
-    const std::string source = R"(#version 450
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
-layout(std430, set = 0, binding = 0) writeonly buffer OutputBuffer { vec4 values[]; } output_buffer;
-layout(set = 0, binding = 1) uniform sampler3D linear_clamp_field;
-layout(set = 0, binding = 2) uniform sampler3D nearest_clamp_field;
-layout(set = 0, binding = 3) uniform sampler3D nearest_repeat_field;
-
-vec3 simulation_to_field(vec3 position) {
-    return vec3(position.x * 0.5 + 0.25, position.y, position.z);
+    const std::string source = R"(
+[[vk::binding(0, 0)]] RWStructuredBuffer<float4> output_buffer;
+[[vk::binding(1, 0)]] Sampler3D<float4> linear_clamp_field;
+[[vk::binding(2, 0)]] Sampler3D<float4> nearest_clamp_field;
+[[vk::binding(3, 0)]] Sampler3D<float4> nearest_repeat_field;
+float3 simulation_to_field(float3 position) { return float3(position.x * 0.5 + 0.25, position.y, position.z); }
+float3 field_to_simulation(float3 value) {
+    return mul(float3x3(0.0, -1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.5), value) * 1.5;
 }
-
-vec3 field_to_simulation(vec3 value) {
-    return mat3(vec3(0.0, 2.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 0.0, 0.5)) * value * 1.5;
+float3 sample_zero_linear(float3 position) {
+    float3 uvw = simulation_to_field(position);
+    if (any(uvw < float3(0.0)) || any(uvw > float3(1.0))) return float3(0.0);
+    return field_to_simulation(linear_clamp_field.SampleLevel(uvw, 0.0).xyz);
 }
-
-vec3 sample_zero_linear(vec3 position) {
-    vec3 uvw = simulation_to_field(position);
-    if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return vec3(0.0);
-    return field_to_simulation(texture(linear_clamp_field, uvw).xyz);
-}
-
+[shader("compute")]
+[numthreads(1, 1, 1)]
 void main() {
-    output_buffer.values[0] = vec4(sample_zero_linear(vec3(0.5, 0.5, 0.5)), 1.0);
-    output_buffer.values[1] = vec4(sample_zero_linear(vec3(-1.0, 0.5, 0.5)), 1.0);
-    output_buffer.values[2] = vec4(field_to_simulation(texture(nearest_clamp_field, vec3(1.25, 0.25, 0.75)).xyz), 1.0);
-    output_buffer.values[3] = vec4(field_to_simulation(texture(nearest_repeat_field, vec3(1.25, 0.25, 0.75)).xyz), 1.0);
-    output_buffer.values[4] = vec4(sample_zero_linear(vec3(0.0, 0.25, 0.75)), 1.0);
+    output_buffer[0] = float4(sample_zero_linear(float3(0.5, 0.5, 0.5)), 1.0);
+    output_buffer[1] = float4(sample_zero_linear(float3(-1.0, 0.5, 0.5)), 1.0);
+    output_buffer[2] = float4(field_to_simulation(nearest_clamp_field.SampleLevel(float3(1.25, 0.25, 0.75), 0.0).xyz), 1.0);
+    output_buffer[3] = float4(field_to_simulation(nearest_repeat_field.SampleLevel(float3(1.25, 0.25, 0.75), 0.0).xyz), 1.0);
+    output_buffer[4] = float4(sample_zero_linear(float3(0.0, 0.25, 0.75)), 1.0);
 }
 )";
-    const auto shaderWords = SpirvWords(compiler.CompileComputeGlsl(source, "Tests/VectorFieldSampling.comp"));
+    const auto program = infernux::CompileSlangNativeModule(
+        {"vector_field_sampling", "Tests/VectorFieldSampling.slang", source}, infernux::ShaderCodeTarget::SpirV);
+    const auto shaderWords = SpirvWords(program.entries.front().code);
     if (!Require(!shaderWords.empty(), "Failed to compile Vector Field sampling fixture"))
         return false;
 
@@ -776,14 +785,11 @@ void main() {
 #include "ParticleSceneSourceTests.h"
 #include "ParticleSpawnInputTests.h"
 #include "ParticleSurfaceSnapshotTests.h"
-#include "RhiBufferUpdateTests.h"
 #include "RenderGraphTransientBufferTests.h"
+#include "RhiBufferUpdateTests.h"
 
-bool Run(const std::filesystem::path &computePath, const std::filesystem::path &vertexPath,
-         const std::filesystem::path &fragmentPath, const std::filesystem::path &reflectionPath,
-         const std::filesystem::path &particleComputePath, const std::filesystem::path &particleVertexPath,
-         const std::filesystem::path &particleFragmentPath, const std::filesystem::path &particleTexturedVertexPath,
-         const std::filesystem::path &particleTexturedFragmentPath)
+bool Run(const std::filesystem::path &computePath, const std::filesystem::path &reflectionPath,
+         const std::filesystem::path &particleComputePath, infernux::rhi::ComputePipelinePreparation &unpublished)
 {
     using BufferUsage = infernux::rhi::BufferUsageFlags;
     TestResources resources;
@@ -812,28 +818,26 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
 
     const VkDevice device = resources.context.GetDevice();
-    resources.pipelines.Initialize(device);
+    resources.pipelines.Initialize(resources.context);
     resources.graph.Initialize(&resources.context);
 
-    const auto computeCode = ReadSpirv(computePath);
-    const auto vertexCode = ReadSpirv(vertexPath);
-    const auto fragmentCode = ReadSpirv(fragmentPath);
-    const auto reflectionCode = ReadSpirv(reflectionPath);
-    const auto particleComputeCode = ReadSpirv(particleComputePath);
-    const auto particleVertexCode = ReadSpirv(particleVertexPath);
-    const auto particleFragmentCode = ReadSpirv(particleFragmentPath);
-    const auto particleTexturedVertexCode = ReadSpirv(particleTexturedVertexPath);
-    const auto particleTexturedFragmentCode = ReadSpirv(particleTexturedFragmentPath);
-    if (!Require(!computeCode.empty() && !vertexCode.empty() && !fragmentCode.empty() && !reflectionCode.empty() &&
-                     !particleComputeCode.empty() && !particleVertexCode.empty() && !particleFragmentCode.empty() &&
-                     !particleTexturedVertexCode.empty() && !particleTexturedFragmentCode.empty(),
-                 "Failed to read generated SPIR-V test shaders"))
-        return false;
+    const auto computeTarget = infernux::test::CompileSlangFixture(computePath);
+    const auto computeCode = SpirvWords(computeTarget.entries.front().code);
+    const auto reflectionTarget = infernux::test::CompileSlangFixture(reflectionPath);
+    const auto particleComputeCode = infernux::test::CompileSlangFixture(particleComputePath);
+    auto particleResetSource = infernux::test::ReadSlangFixture(particleComputePath);
+    particleResetSource.name += "_reset";
+    particleResetSource.source = "#define INX_FIXTURE_ALIVE_DISPATCH\n" + particleResetSource.source;
+    const auto particleResetCode =
+        infernux::CompileSlangNativeModule(std::move(particleResetSource), infernux::ShaderCodeTarget::SpirV);
+    auto particleTargets = std::make_shared<infernux::particle::ParticleSimulationTargets>();
+    particleTargets->fill(particleComputeCode);
+    (*particleTargets)[static_cast<size_t>(infernux::particle::GpuKernelStage::Bootstrap)] = particleResetCode;
+    (*particleTargets)[static_cast<size_t>(infernux::particle::GpuKernelStage::RenderReset)] = particleResetCode;
 
-    infernux::InxShaderLoader sortCompiler(false, true, false, true, false, true, false, false, false, false);
-    if (!VerifyForwardPlusTileCoverage(resources, sortCompiler))
+    if (!VerifyForwardPlusTileCoverage(resources))
         return false;
-    if (!VerifyVectorFieldSampling(resources, sortCompiler))
+    if (!VerifyVectorFieldSampling(resources))
         return false;
     const std::array<std::string_view, 5> sortSources = {
         infernux::particle::GpuParticleSortShaderSources::Small(),
@@ -842,42 +846,38 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         infernux::particle::GpuParticleSortShaderSources::Scan(),
         infernux::particle::GpuParticleSortShaderSources::Scatter(),
     };
-    if (!Require(sortSources[0].find("layout(local_size_x = 256)") != std::string_view::npos &&
-                     sortSources[0].find("shared uvec2 shared_keys[INX_SMALL_SORT_CAPACITY]") !=
-                         std::string_view::npos &&
-                     sortSources[0].find("INX_SMALL_SORT_VALUES_PER_LANE = 4u") != std::string_view::npos &&
-                     sortSources[0].find("for (uint k = 2u; k <= INX_SMALL_SORT_CAPACITY; k <<= 1u)") !=
-                         std::string_view::npos,
-                 "Small particle sort shader contract is not the 256-lane/1024-entry bitonic path"))
-        return false;
-    std::array<std::vector<uint32_t>, 5> sortCode;
+    std::array<infernux::particle::CompiledParticleShader, 5> sortCode;
     for (size_t index = 0; index < sortSources.size(); ++index) {
-        sortCode[index] = SpirvWords(sortCompiler.CompileComputeGlsl(
-            std::string(sortSources[index]), "Tests/ParticleSort" + std::to_string(index) + ".comp"));
-        if (!Require(!sortCode[index].empty(), "Failed to compile GPU particle sort fixture"))
+        auto program = infernux::CompileSlangNativeModule(
+            {"particle_sort", "Tests/ParticleSort" + std::to_string(index) + ".slang", std::string(sortSources[index])},
+            infernux::ShaderCodeTarget::SpirV);
+        sortCode[index] = std::make_shared<const infernux::ShaderTargetCode>(std::move(program));
+        if (!Require(infernux::particle::IsCompiledParticleShaderValid(sortCode[index]),
+                     "Failed to compile GPU particle sort fixture"))
             return false;
     }
     const infernux::particle::GpuParticleSortProgram sortProgram = {
-        {sortCode[0].data(), sortCode[0].size()}, {sortCode[1].data(), sortCode[1].size()},
-        {sortCode[2].data(), sortCode[2].size()}, {sortCode[3].data(), sortCode[3].size()},
-        {sortCode[4].data(), sortCode[4].size()},
+        sortCode[0], sortCode[1], sortCode[2], sortCode[3], sortCode[4],
     };
     const std::array<std::string_view, 3> cullSources = {
         infernux::particle::GpuParticleCullShaderSources::Reset(),
         infernux::particle::GpuParticleCullShaderSources::Cull(),
         infernux::particle::GpuParticleCullShaderSources::Finalize(),
     };
-    std::array<std::vector<uint32_t>, 3> cullCode;
+    std::array<infernux::particle::CompiledParticleShader, 3> cullCode;
     for (size_t index = 0; index < cullSources.size(); ++index) {
-        cullCode[index] = SpirvWords(sortCompiler.CompileComputeGlsl(
-            std::string(cullSources[index]), "Tests/ParticleCull" + std::to_string(index) + ".comp"));
-        if (!Require(!cullCode[index].empty(), "Failed to compile GPU particle cull fixture"))
+        auto program = infernux::CompileSlangNativeModule(
+            {"particle_cull", "Tests/ParticleCull" + std::to_string(index) + ".slang", std::string(cullSources[index])},
+            infernux::ShaderCodeTarget::SpirV);
+        cullCode[index] = std::make_shared<const infernux::ShaderTargetCode>(std::move(program));
+        if (!Require(infernux::particle::IsCompiledParticleShaderValid(cullCode[index]),
+                     "Failed to compile GPU particle cull fixture"))
             return false;
     }
     const infernux::particle::GpuParticleCullProgram cullProgram = {
-        {cullCode[0].data(), cullCode[0].size()},
-        {cullCode[1].data(), cullCode[1].size()},
-        {cullCode[2].data(), cullCode[2].size()},
+        cullCode[0],
+        cullCode[1],
+        cullCode[2],
     };
     if (!VerifyParticleCullConservation(resources, cullProgram))
         return false;
@@ -886,82 +886,80 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         infernux::particle::GpuParticleBoundsShaderSources::Reset(),
         infernux::particle::GpuParticleBoundsShaderSources::Reduce(),
     };
-    std::array<std::vector<uint32_t>, 3> boundsCode;
+    std::array<infernux::particle::CompiledParticleShader, 3> boundsCode;
     for (size_t index = 0; index < boundsSources.size(); ++index) {
-        boundsCode[index] = SpirvWords(sortCompiler.CompileComputeGlsl(
-            std::string(boundsSources[index]), "Tests/ParticleBounds" + std::to_string(index) + ".comp"));
-        if (!Require(!boundsCode[index].empty(), "Failed to compile GPU particle bounds fixture"))
+        auto program = infernux::CompileSlangNativeModule({"particle_bounds",
+                                                           "Tests/ParticleBounds" + std::to_string(index) + ".slang",
+                                                           std::string(boundsSources[index])},
+                                                          infernux::ShaderCodeTarget::SpirV);
+        boundsCode[index] = std::make_shared<const infernux::ShaderTargetCode>(std::move(program));
+        if (!Require(infernux::particle::IsCompiledParticleShaderValid(boundsCode[index]),
+                     "Failed to compile GPU particle bounds fixture"))
             return false;
     }
     const infernux::particle::GpuParticleBoundsProgram boundsProgram = {
-        {boundsCode[0].data(), boundsCode[0].size()},
-        {boundsCode[1].data(), boundsCode[1].size()},
-        {boundsCode[2].data(), boundsCode[2].size()},
+        boundsCode[0],
+        boundsCode[1],
+        boundsCode[2],
     };
     const std::array<std::string_view, 2> migrationSources = {
         infernux::particle::GpuParticleMigrationShaderSources::Reset(),
         infernux::particle::GpuParticleMigrationShaderSources::Migrate(),
     };
-    std::array<std::vector<uint32_t>, 2> migrationCode;
+    std::array<infernux::particle::CompiledParticleShader, 2> migrationCode;
     for (size_t index = 0; index < migrationSources.size(); ++index) {
-        migrationCode[index] = SpirvWords(sortCompiler.CompileComputeGlsl(
-            std::string(migrationSources[index]), "Tests/ParticleMigration" + std::to_string(index) + ".comp"));
-        if (!Require(!migrationCode[index].empty(), "Failed to compile GPU particle migration fixture"))
+        auto program = infernux::CompileSlangNativeModule({"particle_migration",
+                                                           "Tests/ParticleMigration" + std::to_string(index) + ".slang",
+                                                           std::string(migrationSources[index])},
+                                                          infernux::ShaderCodeTarget::SpirV);
+        migrationCode[index] = std::make_shared<const infernux::ShaderTargetCode>(std::move(program));
+        if (!Require(infernux::particle::IsCompiledParticleShaderValid(migrationCode[index]),
+                     "Failed to compile GPU particle migration fixture"))
             return false;
     }
     const infernux::particle::GpuParticleMigrationProgram migrationProgram = {
-        {migrationCode[0].data(), migrationCode[0].size()},
-        {migrationCode[1].data(), migrationCode[1].size()},
+        migrationCode[0],
+        migrationCode[1],
     };
     const std::array<std::string_view, 2> spawnSources = {
         infernux::particle::GpuParticleSpawnShaderSources::Advance(),
         infernux::particle::GpuParticleSpawnShaderSources::Prepare(),
     };
-    if (!Require(spawnSources[1].find("uint requested = playing ? pc.cpuSpawnCount : 0u;") != std::string_view::npos &&
-                     spawnSources[1].find("capacityCounters.freeCount") != std::string_view::npos &&
-                     spawnSources[1].find("min(pc.capacity, capacityCounters.freeCount)") != std::string_view::npos &&
-                     spawnSources[1].find("metadata[base + 0u] = accepted;") != std::string_view::npos &&
-                     spawnSources[1].find("metadata[base + 7u] = accepted;") != std::string_view::npos,
-                 "Particle spawn reset discarded the restart frame's fresh CPU burst"))
-        return false;
-    std::array<std::vector<uint32_t>, 2> spawnCode;
+    std::array<infernux::particle::CompiledParticleShader, 2> spawnCode;
     for (size_t index = 0; index < spawnSources.size(); ++index) {
-        spawnCode[index] = SpirvWords(sortCompiler.CompileComputeGlsl(
-            std::string(spawnSources[index]), "Tests/ParticleSpawn" + std::to_string(index) + ".comp"));
-        if (!Require(!spawnCode[index].empty(), "Failed to compile GPU particle spawn-domain fixture"))
+        auto program = infernux::CompileSlangNativeModule({"particle_spawn",
+                                                           "Tests/ParticleSpawn" + std::to_string(index) + ".slang",
+                                                           std::string(spawnSources[index])},
+                                                          infernux::ShaderCodeTarget::SpirV);
+        spawnCode[index] = std::make_shared<const infernux::ShaderTargetCode>(std::move(program));
+        if (!Require(infernux::particle::IsCompiledParticleShaderValid(spawnCode[index]),
+                     "Failed to compile GPU particle spawn-domain fixture"))
             return false;
     }
     const infernux::particle::GpuParticleSpawnProgram spawnProgram = {
-        {spawnCode[0].data(), spawnCode[0].size()},
-        {spawnCode[1].data(), spawnCode[1].size()},
+        spawnCode[0],
+        spawnCode[1],
     };
     if (!VerifyGpuParticleMigration(resources, migrationProgram))
         return false;
-    if (!VerifyParticleMeshMetadata(resources, sortCompiler, spawnProgram, boundsProgram))
+    if (!VerifyParticleMeshMetadata(resources, spawnProgram, boundsProgram))
         return false;
-    if (!VerifyParticleRuntimeInputSnapshots(resources, sortCompiler, spawnProgram))
+    if (!VerifyParticleRuntimeInputSnapshots(resources, spawnProgram))
         return false;
-    if (!VerifyParticleSpawnInputSnapshots(resources, sortCompiler, spawnProgram))
+    if (!VerifyParticleSpawnInputSnapshots(resources, spawnProgram))
         return false;
-    if (!VerifyParticleSurfaceSnapshots(resources, sortCompiler))
+    if (!VerifyParticleSurfaceSnapshots(resources))
         return false;
-    if (!VerifyParticleCollisionUploads(resources, sortCompiler))
+    if (!VerifyParticleCollisionUploads(resources))
         return false;
-    auto initialLinkedParticleProgram = std::make_shared<infernux::ShaderProgramArtifact>();
-    initialLinkedParticleProgram->key = {{"Tests/ParticleSprite", "Tests/ParticleSurface"}, 10};
-    initialLinkedParticleProgram->domain = infernux::ShaderProgramDomain::ParticleSprite;
-    initialLinkedParticleProgram->compatibilitySignature = 41;
-    infernux::ShaderProgramArtifact::PassVariant initialLinkedParticleForward;
-    initialLinkedParticleForward.compatibilitySignature = initialLinkedParticleProgram->compatibilitySignature;
-    initialLinkedParticleForward.vertexSpirv = SpirvBytes(particleVertexCode);
-    initialLinkedParticleForward.fragmentSpirv = SpirvBytes(particleFragmentCode);
-    initialLinkedParticleProgram->variants.push_back(std::move(initialLinkedParticleForward));
-    infernux::ShaderProgramArtifact::PassVariant initialLinkedParticleMotion;
-    initialLinkedParticleMotion.target = infernux::ShaderCompileTarget::Motion;
-    initialLinkedParticleMotion.compatibilitySignature = initialLinkedParticleProgram->compatibilitySignature;
-    initialLinkedParticleMotion.vertexSpirv = SpirvBytes(particleVertexCode);
-    initialLinkedParticleMotion.fragmentSpirv = SpirvBytes(particleFragmentCode);
-    initialLinkedParticleProgram->variants.push_back(std::move(initialLinkedParticleMotion));
+    auto initialLinkedParticleProgram =
+        std::make_shared<infernux::ShaderProgramArtifact>(*infernux::particle_test::Surface());
+    initialLinkedParticleProgram->key.revision = 10;
+    initialLinkedParticleProgram->variants.erase(
+        std::remove_if(
+            initialLinkedParticleProgram->variants.begin(), initialLinkedParticleProgram->variants.end(),
+            [](const auto &variant) { return variant.target == infernux::ShaderCompileTarget::ForwardPlus; }),
+        initialLinkedParticleProgram->variants.end());
     if (!Require(initialLinkedParticleProgram->IsValid(), "Initial linked particle test artifact is invalid"))
         return false;
 
@@ -969,9 +967,10 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     particleDeletionQueue.BindSerialSource([] { return infernux::rhi::SubmissionSerial{1}; });
     infernux::particle::ParticleGpuDrawRegistry particleDrawRegistry;
     infernux::particle::ParticleGpuSystemManager particleSystems;
-    if (!Require(particleSystems.Initialize(resources.context, resources.pipelines, resources.resources,
-                                            particleDeletionQueue, particleDrawRegistry, {}, {}, {}, sortProgram,
-                                            cullProgram, boundsProgram, migrationProgram, spawnProgram),
+    if (!Require(infernux::particle::InitializeVulkanParticleGpuSystemManager(
+                     particleSystems, resources.context, resources.pipelines, resources.resources,
+                     particleDeletionQueue, particleDrawRegistry, {}, {}, {}, sortProgram, cullProgram, boundsProgram,
+                     migrationProgram, spawnProgram, {}, {}, infernux::particle_test::GeometryPrograms()),
                  "GPU particle system manager initialization failed"))
         return false;
     if (!Require(!particleSystems.HasPendingGpuWork(),
@@ -993,14 +992,10 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     managedProgram.ownerLayerMask = 1u << 4u;
     managedProgram.artifactRevision = 1;
     managedProgram.stableId = "managed-emitter";
-    managedProgram.capacity = 32;
+    managedProgram.capacity = infernux::particle::ParticleGpuSorter::SmallSortCapacity + 1;
     managedProgram.stateStride = 16;
-    for (auto &kernel : managedProgram.kernels)
-        kernel = particleComputeCode;
-    managedProgram.billboardVertexShader = particleVertexCode;
-    managedProgram.billboardPickingFragmentShader = particleFragmentCode;
-    managedProgram.billboardMotionVertexShader = particleVertexCode;
-    managedProgram.billboardMotionFragmentShader = particleFragmentCode;
+    managedProgram.shaderTargets = particleTargets;
+
     infernux::particle::GpuParticleOutputProgram primaryOutput;
     primaryOutput.id = 911;
     primaryOutput.stableId = "managed-primary";
@@ -1013,14 +1008,14 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     primaryMaterialState.depthWriteEnable = false;
     primaryOutput.material->SetRenderState(primaryMaterialState);
     managedProgram.outputs.push_back(primaryOutput);
-    if (!VerifyParticleDomainRetention(resources, sortCompiler, managedProgram, sortProgram, cullProgram, boundsProgram,
+    if (!VerifyParticleDomainRetention(resources, managedProgram, sortProgram, cullProgram, boundsProgram,
                                        migrationProgram, spawnProgram))
         return false;
-    if (!VerifyParticleSceneSources(resources, sortCompiler, managedProgram, sortProgram, cullProgram, boundsProgram,
-                                   migrationProgram, spawnProgram))
+    if (!VerifyParticleSceneSources(resources, managedProgram, sortProgram, cullProgram, boundsProgram,
+                                    migrationProgram, spawnProgram))
         return false;
-    if (!VerifyParticleFrameSnapshots(resources, sortCompiler, managedProgram, sortProgram, cullProgram, boundsProgram,
-                                     migrationProgram, spawnProgram))
+    if (!VerifyParticleFrameSnapshots(resources, managedProgram, sortProgram, cullProgram, boundsProgram,
+                                      migrationProgram, spawnProgram))
         return false;
     std::string managedError;
     auto publishManagedGraph = [&](std::vector<infernux::particle::GpuParticleEmitterProgram> emitters,
@@ -1034,7 +1029,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const bool initialPublicationSucceeded = publishManagedGraph({managedProgram});
     if (!Require(initialPublicationSucceeded, managedError.c_str()) ||
         !Require(particleSystems.Size() == 1 && particleSystems.Contains(managedProgram.id) &&
-                     particleSystems.ActiveArtifactRevision(managedProgram.id) == 1 && particleDrawRegistry.Size() == 1,
+                     particleSystems.ActiveArtifactRevision(managedProgram.id) == 1 && particleDrawRegistry.Size() == 0,
                  "GPU particle system was not published atomically"))
         return false;
     if (!Require(!particleSystems.RequiresCollisionScene(),
@@ -1056,17 +1051,10 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
     const auto residentParticleTelemetry = particleSystems.TelemetrySnapshot();
     if (!Require(residentParticleTelemetry.systemCount == 1 && residentParticleTelemetry.outputCount == 1 &&
-                     residentParticleTelemetry.totalCapacity == 32 &&
+                     residentParticleTelemetry.totalCapacity == managedProgram.capacity &&
                      residentParticleTelemetry.scheduledSystemCount == 0,
                  "GPU particle resident telemetry is incorrect before scheduling"))
         return false;
-    const auto initialManagedEntries = particleDrawRegistry.SnapshotShared(3000, 3100);
-    if (!Require(initialManagedEntries->size() == 1 && (*initialManagedEntries)[0].ownerLayerMask == 1u << 4u &&
-                     !particleSystems.ActiveStateWasPreserved(managedProgram.id),
-                 "Initial GPU particle publication reported a preserved state"))
-        return false;
-    const auto initialManagedInstances = (*initialManagedEntries)[0].instances;
-    const auto initialManagedIndirect = (*initialManagedEntries)[0].indirectArguments;
     const auto primarySemantics = particleSystems.ActiveOutputSemantics(managedProgram.id, primaryOutput.id);
     if (!Require(primarySemantics && !primarySemantics->receiveSceneLighting && !primarySemantics->receiveShadows &&
                      primarySemantics->sortMode == infernux::particle::ParticleSortMode::FrontToBack,
@@ -1095,21 +1083,22 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                  "Custom lit ParticleSprite publication silently replaced the linked program"))
         return false;
 
-    auto linkedParticleProgram = std::make_shared<infernux::ShaderProgramArtifact>();
-    linkedParticleProgram->key = {{"Tests/ParticleSprite", "Tests/ParticleSurface"}, 11};
-    linkedParticleProgram->domain = infernux::ShaderProgramDomain::ParticleSprite;
-    linkedParticleProgram->compatibilitySignature = 41;
-    infernux::ShaderProgramArtifact::PassVariant linkedParticleForward;
-    linkedParticleForward.compatibilitySignature = linkedParticleProgram->compatibilitySignature;
-    linkedParticleForward.vertexSpirv = SpirvBytes(particleVertexCode);
-    linkedParticleForward.fragmentSpirv = SpirvBytes(particleFragmentCode);
-    linkedParticleProgram->variants.push_back(std::move(linkedParticleForward));
-    infernux::ShaderProgramArtifact::PassVariant linkedParticleMotion;
-    linkedParticleMotion.target = infernux::ShaderCompileTarget::Motion;
-    linkedParticleMotion.compatibilitySignature = linkedParticleProgram->compatibilitySignature;
-    linkedParticleMotion.vertexSpirv = SpirvBytes(particleVertexCode);
-    linkedParticleMotion.fragmentSpirv = SpirvBytes(particleFragmentCode);
-    linkedParticleProgram->variants.push_back(std::move(linkedParticleMotion));
+    infernux::particle::GpuParticleFrameRequest initialDraw;
+    initialDraw.frameIndex = 1;
+    initialDraw.simulate = false;
+    if (!Require(particleSystems.BeginFrame(managedProgram.id, initialDraw, {}),
+                 "Initial GPU particle draw request failed"))
+        return false;
+    const auto initialManagedEntries = particleDrawRegistry.SnapshotShared(3000, 3100);
+    if (!Require(initialManagedEntries->size() == 1 && initialManagedEntries->front().ownerLayerMask == 1u << 4u &&
+                     !particleSystems.ActiveStateWasPreserved(managedProgram.id),
+                 "Initial GPU particle frame did not publish its draw metadata"))
+        return false;
+    const auto initialManagedInstances = initialManagedEntries->front().instances;
+    const auto initialManagedIndirect = initialManagedEntries->front().indirectArguments;
+
+    auto linkedParticleProgram = std::make_shared<infernux::ShaderProgramArtifact>(*infernux::particle_test::Surface());
+    linkedParticleProgram->key.revision = 11;
     if (!Require(linkedParticleProgram->IsValid(), "Linked particle test artifact is invalid"))
         return false;
     const uint64_t drawRevisionBeforeMaterialRefresh = particleDrawRegistry.Revision();
@@ -1133,6 +1122,16 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
             "Invalid GPU particle material disturbed the last-known-good renderer")) {
         return false;
     }
+    auto incompleteParticleProgram = std::make_shared<infernux::ShaderProgramArtifact>(*linkedParticleProgram);
+    incompleteParticleProgram->key.revision = 13;
+    incompleteParticleProgram->compilation.reset();
+    if (!Require(incompleteParticleProgram->IsValid() &&
+                     !particleSystems.RefreshMaterialProgram(primaryOutput.material, incompleteParticleProgram,
+                                                             &managedError) &&
+                     particleDrawRegistry.Revision() == drawRevisionBeforeRejectedMaterial &&
+                     particleSystems.ActiveArtifactRevision(managedProgram.id) == 1,
+                 "Incomplete GPU particle material changed the active renderer"))
+        return false;
     (void)particleDeletionQueue.Collect(1);
     if (!Require(particleDeletionQueue.PendingCount() == 0,
                  "GPU particle material retirement did not complete after its submission"))
@@ -1218,7 +1217,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     companionProgram.outputs[0].material->SetRenderQueue(3200);
     if (!Require(publishManagedGraph({companionProgram}) && particleSystems.Size() == 2 &&
                      particleSystems.Contains(companionProgram.id) &&
-                     particleSystems.ActiveOutputCount(companionProgram.id) == 1 && particleDrawRegistry.Size() == 3 &&
+                     particleSystems.ActiveOutputCount(companionProgram.id) == 1 && particleDrawRegistry.Size() == 2 &&
                      particleDeletionQueue.PendingCount() == 2,
                  "GPU particle batch did not publish a valid companion emitter"))
         return false;
@@ -1233,7 +1232,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(!publishManagedGraph({candidateManagedProgram, invalidCompanion}) &&
                      particleSystems.ActiveArtifactRevision(managedProgram.id) == 2 &&
                      particleSystems.ActiveArtifactRevision(companionProgram.id) == 2 &&
-                     particleDrawRegistry.Size() == 3 && particleDeletionQueue.PendingCount() == 2,
+                     particleDrawRegistry.Size() == 2 && particleDeletionQueue.PendingCount() == 2,
                  "Failed GPU particle batch disturbed its last-known-good emitters"))
         return false;
 
@@ -1268,7 +1267,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
     const auto scheduledParticleTelemetry = particleSystems.TelemetrySnapshot();
     if (!Require(scheduledParticleTelemetry.systemCount == 1 && scheduledParticleTelemetry.outputCount == 2 &&
-                     scheduledParticleTelemetry.totalCapacity == 32 &&
+                     scheduledParticleTelemetry.totalCapacity == managedProgram.capacity &&
                      scheduledParticleTelemetry.lastScheduledFrame == managedFrame.frameIndex &&
                      scheduledParticleTelemetry.scheduledSystemCount == 1 &&
                      scheduledParticleTelemetry.simulatingSystemCount == 1 &&
@@ -1309,9 +1308,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const auto managedEntry = managedEntries->front();
 
     ShaderReflection computeReflection;
-    if (!Require(computeReflection.Reflect(computeCode, VK_SHADER_STAGE_COMPUTE_BIT),
-                 "Generated compute SPIR-V reflection failed"))
-        return false;
+    computeReflection.LoadTargetLayout(computeTarget, computeTarget.entries.front().name);
     const auto &storageBuffers = computeReflection.GetStorageBuffers();
     const auto reflectedBindings = computeReflection.GetDescriptorSetLayoutBindings(0);
     if (!Require(storageBuffers.size() == 1 && storageBuffers[0].set == 0 && storageBuffers[0].binding == 0 &&
@@ -1328,9 +1325,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
 
     ShaderReflection storageReflection;
-    if (!Require(storageReflection.Reflect(reflectionCode, VK_SHADER_STAGE_COMPUTE_BIT),
-                 "Storage resource reflection fixture failed"))
-        return false;
+    storageReflection.LoadTargetLayout(reflectionTarget, reflectionTarget.entries.front().name);
     const auto &reflectedBuffers = storageReflection.GetStorageBuffers();
     const auto &reflectedImages = storageReflection.GetStorageImages();
     const auto &reflectedSampled = storageReflection.GetSampledImages();
@@ -1364,10 +1359,10 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const auto outputImage = std::find_if(reflectedImages.begin(), reflectedImages.end(),
                                           [](const auto &info) { return info.binding == 3; });
     if (!Require(inputBuffer != reflectedBuffers.end() && inputBuffer->readOnly &&
-                     outputBuffer != reflectedBuffers.end() && outputBuffer->writeOnly &&
-                     inputImage != reflectedImages.end() && inputImage->readOnly &&
-                     outputImage != reflectedImages.end() && outputImage->writeOnly,
-                 "Storage access qualifiers were not preserved by reflection"))
+                     outputBuffer != reflectedBuffers.end() && !outputBuffer->readOnly &&
+                     inputImage != reflectedImages.end() && !inputImage->writeOnly &&
+                     outputImage != reflectedImages.end() && !outputImage->readOnly,
+                 "Storage access differs from the declared Slang resource types"))
         return false;
     if (!Require(storageReflection.GetUsedDescriptorSets() == std::vector<uint32_t>({1, 2, 3}),
                  "Storage reflection descriptor set discovery is incomplete"))
@@ -1393,8 +1388,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     particleDesc.collisionSceneMeshVertices = particleCollisionMeshVertices;
     particleDesc.collisionSceneMeshIndices = particleCollisionMeshIndices;
     particleDesc.collisionSceneMeshBvhNodes = particleCollisionMeshBvhNodes;
-    for (auto &kernel : particleDesc.kernels)
-        kernel = {particleComputeCode.data(), particleComputeCode.size()};
+    particleDesc.shaderTargets = particleTargets.get();
+
     infernux::particle::ParticleGpuRuntime particleRuntime;
     if (!Require(particleRuntime.Create(rhi, particleDesc), "Particle GPU runtime creation failed"))
         return false;
@@ -1408,7 +1403,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     particleBoundsDesc.program = boundsProgram;
     if (!Require(particleBounds.Create(rhi, particleBoundsDesc), "Particle GPU bounds creation failed"))
         return false;
-    infernux::particle::ParticleGpuCuller managedViewCuller;
+    auto managedCuller = std::make_shared<infernux::particle::ParticleGpuCuller>();
+    const auto &managedViewCuller = *managedCuller;
     infernux::particle::GpuParticleCullerDesc managedCullerDesc;
     managedCullerDesc.capacity = managedEntry.capacity;
     managedCullerDesc.vertexCount = 6;
@@ -1419,12 +1415,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     managedCullerDesc.bounds = managedEntry.bounds;
     managedCullerDesc.simulationControl = particleRuntime.SimulationControlBuffer();
     managedCullerDesc.program = cullProgram;
-    if (!Require(managedViewCuller.Create(rhi, managedCullerDesc), "Managed particle view culler creation failed"))
+    if (!Require(managedCuller->Create(rhi, managedCullerDesc), "Managed particle view culler creation failed"))
         return false;
     infernux::particle::ParticleGpuCuller offscreenViewCuller;
     if (!Require(offscreenViewCuller.Create(rhi, managedCullerDesc), "Offscreen particle view culler creation failed"))
         return false;
-    infernux::particle::ParticleGpuSorter managedViewSorter;
+    auto managedSorter = std::make_shared<infernux::particle::ParticleGpuSorter>();
+    const auto &managedViewSorter = *managedSorter;
     infernux::particle::GpuParticleSorterDesc managedSorterDesc;
     managedSorterDesc.capacity = managedEntry.capacity;
     managedSorterDesc.visibility = particleRuntime.VisibilityBuffer();
@@ -1432,18 +1429,19 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     managedSorterDesc.sourceIndices = managedViewCuller.VisibleIndexBuffer();
     managedSorterDesc.dispatchArguments = managedViewCuller.SortDispatchBuffer();
     managedSorterDesc.program = sortProgram;
-    if (!Require(managedViewSorter.Create(rhi, managedSorterDesc), "Managed particle view sorter creation failed"))
+    if (!Require(managedSorter->Create(rhi, managedSorterDesc), "Managed particle view sorter creation failed"))
         return false;
     infernux::particle::ParticleRenderGraph particleGraph;
     infernux::particle::ParticleGpuGraphSpawnDomain particleSpawnDomain;
-    infernux::particle::ParticleGpuGraphSpawnDomain::GraphResources particleSpawnResources;
+    infernux::particle::ParticleSpawnGraphResources particleSpawnResources;
     if (!Require(particleSpawnDomain.Create(rhi, 4200, 1, spawnProgram, {0u, 0u, 0u, 0u}),
                  "Particle graph spawn domain creation failed") ||
         !Require(particleSpawnDomain.RegisterEmitter(0, particleRuntime),
                  "Particle graph spawn-domain emitter registration failed") ||
         !Require(particleSpawnDomain.SetEmitterAcceptingBurstRequests(0, true),
                  "Particle graph spawn-domain acceptance update failed") ||
-        !Require(particleSpawnDomain.Attach(resources.graph, "Particle/TestGraph", particleSpawnResources),
+        !Require(infernux::particle::AttachParticleSpawnDomain<VulkanGraphBindings>(
+                     particleSpawnDomain, resources.graph, "Particle/TestGraph", particleSpawnResources),
                  "Particle graph spawn-domain RenderGraph attachment failed"))
         return false;
     infernux::particle::GpuParticleFrameRequest particleFrame;
@@ -1456,14 +1454,6 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     ResourceHandle indirectArguments;
     ResourceHandle discardedRewrite;
     ResourceHandle copiedIndirectArguments;
-    ResourceHandle managedInstances;
-    ResourceHandle managedSourceIndirectArguments;
-    ResourceHandle managedSourceIndices;
-    ResourceHandle managedBounds;
-    ResourceHandle managedSimulationControl;
-    ResourceHandle managedVisibleIndices;
-    ResourceHandle managedIndirectArguments;
-    ResourceHandle managedSortDispatchArguments;
     ResourceHandle offscreenInstances;
     ResourceHandle offscreenSourceIndirectArguments;
     ResourceHandle offscreenSourceIndices;
@@ -1472,18 +1462,14 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     ResourceHandle offscreenVisibleIndices;
     ResourceHandle offscreenIndirectArguments;
     ResourceHandle offscreenSortDispatchArguments;
-    std::array<ResourceHandle, 2> managedSortKeys;
-    std::array<ResourceHandle, 2> managedSortIndices;
-    ResourceHandle managedSortHistograms;
-    ResourceHandle managedSortBlockOffsets;
-    ResourceHandle managedSortGlobalOffsets;
     ResourceHandle particleTexture;
     ResourceHandle colorTarget;
-    infernux::particle::ParticleGpuBillboardRenderer billboardRenderer;
-    infernux::particle::GpuBillboardViewConstants billboardView;
+    infernux::particle::ParticleGpuRenderer billboardRenderer;
+    infernux::particle::GpuParticleViewConstants billboardView;
     infernux::MaterialPassPipelineDescriptor billboardPass;
     infernux::rhi::RenderTargetLayoutHandle billboardTargetLayout;
-    infernux::particle::GpuParticlePerViewBindings particlePerView;
+    infernux::particle_test::ViewResources particleView(rhi);
+    const auto particlePerView = particleView.bindings;
     bool billboardRecorded = false;
     RendererList emptyRendererList;
     std::vector<DrawCall> populatedDrawCalls(1);
@@ -1520,9 +1506,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
     resources.graph.AddTransferPass("CopyIndirectArguments", [&](PassBuilder &builder) {
         builder.TransferRead(indirectArguments);
-        copiedIndirectArguments =
-            builder.CreateBuffer("CopiedIndirectArguments", sizeof(VkDrawIndirectCommand),
-                                 BufferUsage::TransferDestination | BufferUsage::Indirect);
+        copiedIndirectArguments = builder.CreateBuffer("CopiedIndirectArguments", sizeof(VkDrawIndirectCommand),
+                                                       BufferUsage::TransferDestination | BufferUsage::Indirect);
         copiedIndirectArguments = builder.TransferWrite(copiedIndirectArguments);
         return [&](RenderContext &context) {
             context.GetTransferCommandEncoder().CopyBuffer(context.GetBufferHandle(indirectArguments),
@@ -1531,7 +1516,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         };
     });
 
-    if (!Require(particleGraph.Attach(resources.graph, particleRuntime, particleBounds, particleSpawnDomain,
+    if (!Require(particleGraph.Attach<VulkanGraphBindings>(resources.graph, particleRuntime, particleBounds, particleSpawnDomain,
                                       particleSpawnResources, 0, "Particle/TestEmitter"),
                  "Particle RenderGraph attachment failed"))
         return false;
@@ -1551,80 +1536,42 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
     const auto particleOutputs = particleGraph.Outputs();
 
-    resources.graph.AddComputePass("ManagedParticleCull/Reset", [&](PassBuilder &builder) {
-        const uint64_t elementBytes = static_cast<uint64_t>(managedEntry.capacity) * sizeof(uint32_t);
-        managedInstances = builder.ImportBuffer("ManagedParticleInstances", managedEntry.instances,
-                                                static_cast<uint64_t>(managedEntry.capacity) *
-                                                    infernux::particle::ParticleGpuRuntime::RenderInstanceStride);
-        managedSourceIndirectArguments =
-            builder.ImportBuffer("ManagedParticleSourceIndirect", managedEntry.indirectArguments, 16);
-        managedSourceIndices =
-            builder.ImportBuffer("ManagedParticleSourceIndices", particleRuntime.RenderIndexBuffer(), elementBytes);
-        managedBounds = builder.ImportBuffer("ManagedParticleBounds", managedEntry.bounds,
-                                             infernux::particle::ParticleGpuBounds::BoundsBufferBytes);
-        managedSimulationControl =
-            builder.ImportBuffer("ManagedParticleSimulationControl", particleRuntime.SimulationControlBuffer(),
-                                 sizeof(infernux::particle::GpuParticleSimulationControl));
-        managedVisibleIndices =
-            builder.ImportBuffer("ManagedParticleVisibleIndices", managedViewCuller.VisibleIndexBuffer(), elementBytes);
-        managedIndirectArguments =
-            builder.ImportBuffer("ManagedParticleViewIndirect", managedViewCuller.DrawIndirectBuffer(), 16);
-        managedSortDispatchArguments =
-            builder.ImportBuffer("ManagedParticleSortDispatch", managedViewCuller.SortDispatchBuffer(),
-                                 sizeof(infernux::particle::GpuParticleCullDispatchState));
-        resources.graph.SetResourceInitialState(managedInstances, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSourceIndirectArguments, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSourceIndices, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedBounds, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSimulationControl, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedVisibleIndices, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedIndirectArguments, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSortDispatchArguments, infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        builder.ReadStorageBuffer(managedSourceIndirectArguments);
-        builder.ReadStorageBuffer(managedBounds);
-        managedSimulationControl =
-            builder.ReadWrite(managedSimulationControl, infernux::rhi::PipelineStage::ComputeShader);
-        managedIndirectArguments = builder.WriteStorageBuffer(managedIndirectArguments);
-        managedSortDispatchArguments = builder.WriteStorageBuffer(managedSortDispatchArguments);
-        return [&](RenderContext &context) {
-            managedViewCuller.RecordReset(context.GetComputeCommandEncoder(), managedFrustum);
-        };
-    });
-    resources.graph.AddComputePass("ManagedParticleCull/Cull", [&](PassBuilder &builder) {
-        builder.ReadStorageBuffer(managedInstances);
-        builder.ReadStorageBuffer(managedSourceIndirectArguments);
-        builder.ReadStorageBuffer(managedSourceIndices);
-        builder.ReadIndirectBuffer(managedSortDispatchArguments);
-        builder.ReadStorageBuffer(managedSortDispatchArguments);
-        managedVisibleIndices = builder.WriteStorageBuffer(managedVisibleIndices);
-        managedIndirectArguments =
-            builder.ReadWrite(managedIndirectArguments, infernux::rhi::PipelineStage::ComputeShader);
-        return [&](RenderContext &context) {
-            managedViewCuller.RecordCull(context.GetComputeCommandEncoder(), managedFrustum);
-        };
-    });
-    resources.graph.AddComputePass("ManagedParticleCull/Finalize", [&](PassBuilder &builder) {
-        managedIndirectArguments =
-            builder.ReadWrite(managedIndirectArguments, infernux::rhi::PipelineStage::ComputeShader);
-        managedSortDispatchArguments = builder.WriteStorageBuffer(managedSortDispatchArguments);
-        return [&](RenderContext &context) { managedViewCuller.RecordFinalize(context.GetComputeCommandEncoder()); };
-    });
+    using ParticleSlot = infernux::particle::ParticleViewBuffer;
+    const auto managedWork = std::make_shared<const infernux::particle::ParticleViewGraphEmitter>(
+        infernux::particle::MakeParticleViewGraphEmitter(managedEntry, managedCuller, managedSorter));
+    if (!Require(managedWork->stages.size() == 4 + 3 * infernux::particle::ParticleGpuSorter::PassCount,
+                 "Managed particle view test must cover every radix stage"))
+        return false;
+    auto &program = resources.graphExecution.PreparedProgram();
+    uint32_t viewLayers = UINT32_MAX;
+    const auto managedResources = infernux::particle::DeclareParticleViewGraph(
+        program, managedWork,
+        [&](const std::string &prefix, ParticleSlot, const infernux::particle::ParticleViewBufferBinding &binding) {
+            const auto resource = resources.graph.ImportBuffer(prefix + binding.name, binding.handle,
+                                                               binding.bytes, binding.graphLocal);
+            resources.graph.SetResourceInitialState(resource, infernux::rhi::TextureLayout::Undefined,
+                                                    binding.initialAccess, binding.initialStage, binding.initialQueue);
+            return resource;
+        },
+        [&](const std::string &name) { return resources.graph.AddComputePass(name, {}).id; },
+        [&](const void *) { return viewLayers; },
+        [&](const void *, auto) {
+            infernux::particle::ParticleViewFrame frame{managedFrustum, {}, viewLayers};
+            frame.view[0] = frame.view[5] = frame.view[10] = frame.view[15] = 1.0f;
+            return frame;
+        });
+    viewLayers = 0;
+    const auto reset = program.FindPass(managedWork->stages[0].name);
+    const auto cull = program.FindPass(managedWork->stages[1].name);
+    if (!Require(program.PassWork(reset).Enabled() && !program.PassWork(cull).Enabled(),
+                 "Masked particle view must reset its counters and skip culling"))
+        return false;
+    viewLayers = UINT32_MAX;
+    const auto managedBuffer = [&](ParticleSlot slot) { return managedResources[static_cast<size_t>(slot)]; };
+    const auto managedInstances = managedBuffer(ParticleSlot::Instances);
+    const auto managedIndirectArguments = managedBuffer(managedWork->IndirectArguments(true));
+    const auto managedSortedIndices = managedBuffer(managedWork->RenderIndices(true));
+
     resources.graph.AddComputePass("OffscreenParticleCull/Reset", [&](PassBuilder &builder) {
         const uint64_t elementBytes = static_cast<uint64_t>(managedEntry.capacity) * sizeof(uint32_t);
         offscreenInstances = builder.ImportBuffer("OffscreenParticleInstances", managedEntry.instances,
@@ -1678,91 +1625,6 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
             offscreenViewCuller.RecordCull(context.GetComputeCommandEncoder(), offscreenFrustum);
         };
     });
-    resources.graph.AddComputePass("ManagedParticleSort/Generate", [&](PassBuilder &builder) {
-        const uint64_t elementBytes = static_cast<uint64_t>(managedEntry.capacity) * sizeof(uint32_t);
-        const uint64_t blockBytes = static_cast<uint64_t>(managedViewSorter.BlockCount()) *
-                                    infernux::particle::ParticleGpuSorter::Radix * sizeof(uint32_t);
-        managedSortKeys = {
-            builder.ImportBuffer("ManagedParticleSortKeys0", managedViewSorter.KeyBuffer(0), elementBytes),
-            builder.ImportBuffer("ManagedParticleSortKeys1", managedViewSorter.KeyBuffer(1), elementBytes),
-        };
-        managedSortIndices = {
-            builder.ImportBuffer("ManagedParticleSortIndices0", managedViewSorter.IndexBuffer(0), elementBytes),
-            builder.ImportBuffer("ManagedParticleSortIndices1", managedViewSorter.IndexBuffer(1), elementBytes),
-        };
-        managedSortHistograms =
-            builder.ImportBuffer("ManagedParticleSortHistograms", managedViewSorter.HistogramBuffer(), blockBytes);
-        managedSortBlockOffsets =
-            builder.ImportBuffer("ManagedParticleSortBlockOffsets", managedViewSorter.BlockOffsetBuffer(), blockBytes);
-        managedSortGlobalOffsets =
-            builder.ImportBuffer("ManagedParticleSortGlobalOffsets", managedViewSorter.GlobalOffsetBuffer(),
-                                 infernux::particle::ParticleGpuSorter::Radix * sizeof(uint32_t));
-        resources.graph.SetResourceInitialState(managedSortKeys[0], infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderWrite,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSortKeys[1], infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderRead,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        resources.graph.SetResourceInitialState(managedSortIndices[0], infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderRead,
-                                                infernux::rhi::PipelineStage::VertexShader);
-        resources.graph.SetResourceInitialState(managedSortIndices[1], infernux::rhi::TextureLayout::Undefined,
-                                                infernux::rhi::Access::ShaderRead,
-                                                infernux::rhi::PipelineStage::ComputeShader);
-        for (const auto handle : {managedSortHistograms, managedSortBlockOffsets, managedSortGlobalOffsets})
-            resources.graph.SetResourceInitialState(handle, infernux::rhi::TextureLayout::Undefined,
-                                                    infernux::rhi::Access::ShaderRead,
-                                                    infernux::rhi::PipelineStage::ComputeShader);
-        builder.ReadStorageBuffer(managedInstances);
-        builder.ReadStorageBuffer(managedIndirectArguments);
-        builder.ReadStorageBuffer(managedVisibleIndices);
-        builder.ReadIndirectBuffer(managedSortDispatchArguments);
-        managedSortKeys[0] = builder.WriteStorageBuffer(managedSortKeys[0]);
-        managedSortIndices[0] = builder.WriteStorageBuffer(managedSortIndices[0]);
-        return [&](RenderContext &context) {
-            std::array<float, 16> view{};
-            view[0] = view[5] = view[10] = view[15] = 1.0f;
-            managedViewSorter.RecordGenerate(context.GetComputeCommandEncoder(), view,
-                                             infernux::particle::ParticleSortMode::FrontToBack);
-        };
-    });
-    for (uint32_t passIndex = 0; passIndex < infernux::particle::ParticleGpuSorter::PassCount; ++passIndex) {
-        const uint32_t input = passIndex % 2u;
-        const uint32_t output = 1u - input;
-        const std::string prefix = "ManagedParticleSort/Radix" + std::to_string(passIndex);
-        resources.graph.AddComputePass(prefix + "/Histogram", [&, passIndex, input](PassBuilder &builder) {
-            builder.ReadStorageBuffer(managedIndirectArguments);
-            builder.ReadStorageBuffer(managedSortKeys[input]);
-            builder.ReadIndirectBuffer(managedSortDispatchArguments);
-            managedSortHistograms = builder.WriteStorageBuffer(managedSortHistograms);
-            return [&, passIndex](RenderContext &context) {
-                managedViewSorter.RecordHistogram(context.GetComputeCommandEncoder(), passIndex);
-            };
-        });
-        resources.graph.AddComputePass(prefix + "/Scan", [&, passIndex](PassBuilder &builder) {
-            builder.ReadStorageBuffer(managedSortHistograms);
-            builder.ReadStorageBuffer(managedSortDispatchArguments);
-            managedSortBlockOffsets = builder.WriteStorageBuffer(managedSortBlockOffsets);
-            managedSortGlobalOffsets = builder.WriteStorageBuffer(managedSortGlobalOffsets);
-            return [&, passIndex](RenderContext &context) {
-                managedViewSorter.RecordScan(context.GetComputeCommandEncoder(), passIndex);
-            };
-        });
-        resources.graph.AddComputePass(prefix + "/Scatter", [&, passIndex, input, output](PassBuilder &builder) {
-            builder.ReadStorageBuffer(managedIndirectArguments);
-            builder.ReadStorageBuffer(managedSortKeys[input]);
-            builder.ReadStorageBuffer(managedSortIndices[input]);
-            builder.ReadStorageBuffer(managedSortBlockOffsets);
-            builder.ReadStorageBuffer(managedSortGlobalOffsets);
-            builder.ReadIndirectBuffer(managedSortDispatchArguments);
-            managedSortKeys[output] = builder.WriteStorageBuffer(managedSortKeys[output]);
-            managedSortIndices[output] = builder.WriteStorageBuffer(managedSortIndices[output]);
-            return [&, passIndex](RenderContext &context) {
-                managedViewSorter.RecordScatter(context.GetComputeCommandEncoder(), passIndex);
-            };
-        });
-    }
-
     resources.graph.AddPass("ParticleTexture", [&](PassBuilder &builder) {
         particleTexture = builder.CreateTexture("ParticleTexture", 1, 1, VK_FORMAT_R8G8B8A8_UNORM);
         particleTexture = builder.WriteColor(particleTexture);
@@ -1777,7 +1639,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         builder.ReadStorageBuffer(particleOutputs.instances, infernux::rhi::PipelineStage::VertexShader);
         builder.ReadIndirectBuffer(particleOutputs.indirectArguments);
         builder.ReadStorageBuffer(managedInstances, infernux::rhi::PipelineStage::VertexShader);
-        builder.ReadStorageBuffer(managedSortIndices[0], infernux::rhi::PipelineStage::VertexShader);
+        builder.ReadStorageBuffer(managedSortedIndices, infernux::rhi::PipelineStage::VertexShader);
         builder.ReadIndirectBuffer(managedIndirectArguments);
         colorTarget = builder.CreateTexture("IndirectColor", 16, 16, VK_FORMAT_R8G8B8A8_UNORM);
         colorTarget = builder.WriteColor(colorTarget);
@@ -1789,11 +1651,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
             auto &encoder = context.GetGraphicsCommandEncoder();
             billboardRecorded = billboardRenderer.RecordDraw(encoder, billboardPass,
                                                              context.GetBufferHandle(particleOutputs.indirectArguments),
-                                                             billboardView, {}, {}, true, particlePerView);
-            billboardRecorded = managedRenderer->RecordDraw(
-                                    encoder, billboardPass, context.GetBufferHandle(managedIndirectArguments),
-                                    billboardView, managedViewSorter.SortedIndices(), {}, true, particlePerView) &&
-                                billboardRecorded;
+                                                             billboardView, particlePerView);
+            billboardRecorded =
+                managedRenderer->RecordDraw(encoder, billboardPass, context.GetBufferHandle(managedIndirectArguments),
+                                            billboardView, particlePerView, managedViewSorter.SortedIndices()) &&
+                billboardRecorded;
             encoder.DrawIndirect(context.GetBufferHandle(copiedIndirectArguments));
             vkCmdEndQuery(context.GetCommandBuffer(), resources.queryPool, 0);
         };
@@ -1825,13 +1687,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
     if (!Require(resources.graph.Compile(), "RenderGraph compilation failed"))
         return false;
-    const auto indirectContract = resources.graph.GetPassRenderingContract("IndirectDraw");
+    const auto indirectContract = resources.graph.CompiledGraph().PassRenderingContract("IndirectDraw");
     if (!Require(indirectContract.found && !indirectContract.culled && indirectContract.attachments.IsValid() &&
                      indirectContract.attachments.colorFormatCount == 1 &&
                      indirectContract.attachments.colorFormats[0] == infernux::rhi::PixelFormat::RGBA8UNorm,
                  "RenderGraph did not publish the compiled graphics attachment contract"))
         return false;
-    const auto signature = resources.graph.GetPassRenderingSignature("IndirectDraw");
+    const auto signature = resources.graph.CompiledGraph().PassRenderingContract("IndirectDraw").attachments;
     if (!Require(signature.IsValid() && signature.colorFormatCount == 1 &&
                      signature.colorFormats[0] == infernux::rhi::PixelFormat::RGBA8UNorm,
                  "Geometry pass did not publish its attachment signature"))
@@ -1866,31 +1728,22 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(resources.sampledTextureGroup.IsValid(), "RHI combined texture sampler bind group creation failed"))
         return false;
 
-    const auto executionNames = resources.graph.GetExecutionPassNames();
-    constexpr size_t sortGenerateIndex = 18;
-    constexpr size_t sortTailIndex = sortGenerateIndex + infernux::particle::ParticleGpuSorter::PassCount * 3;
-    constexpr size_t expectedExecutionCount = sortTailIndex + 5;
-    const auto finalRadixScatter =
-        "ManagedParticleSort/Radix" + std::to_string(infernux::particle::ParticleGpuSorter::PassCount - 1) + "/Scatter";
+    const auto executionNames = resources.graph.CompiledGraph().CompiledPassNames();
+    const auto position = [&](const std::string &name) {
+        return std::find(executionNames.begin(), executionNames.end(), name) - executionNames.begin();
+    };
+    const auto indirectDraw = position("IndirectDraw");
     const bool executionOrderValid =
-        executionNames.size() == expectedExecutionCount &&
-        executionNames[0] == "Particle/TestGraph/SpawnDomainAdvance" && executionNames[1] == "BuildIndirectArguments" &&
-        executionNames[2] == "CopyIndirectArguments" && executionNames[3] == "Particle/TestEmitter/Bootstrap" &&
-        executionNames[4] == "Particle/TestEmitter/VisibilityPrepare" &&
-        executionNames[5] == "Particle/TestEmitter/SpawnPrepare" && executionNames[6] == "Particle/TestEmitter/Init" &&
-        executionNames[7] == "Particle/TestEmitter/AlivePrepareUpdate" &&
-        executionNames[8] == "Particle/TestEmitter/Update" && executionNames[9] == "Particle/TestEmitter/RenderReset" &&
-        executionNames[10] == "Particle/TestEmitter/Rendering" &&
-        executionNames[11] == "Particle/TestEmitter/BoundsReset" &&
-        executionNames[12] == "Particle/TestEmitter/BoundsReduce" &&
-        executionNames[13] == "ManagedParticleCull/Reset" && executionNames[14] == "ManagedParticleCull/Cull" &&
-        executionNames[15] == "ManagedParticleCull/Finalize" && executionNames[16] == "OffscreenParticleCull/Reset" &&
-        executionNames[17] == "OffscreenParticleCull/Cull" &&
-        executionNames[sortGenerateIndex] == "ManagedParticleSort/Generate" &&
-        executionNames[sortTailIndex] == finalRadixScatter && executionNames[sortTailIndex + 1] == "ParticleTexture" &&
-        executionNames[sortTailIndex + 2] == "IndirectDraw" &&
-        executionNames[sortTailIndex + 3] == "SkipEmptyRendererList" &&
-        executionNames[sortTailIndex + 4] == "RunPopulatedRendererList";
+        executionNames.size() == managedWork->stages.size() + 19 &&
+        position("Particle/TestGraph/SpawnDomainAdvance") < position("Particle/TestEmitter/Init") &&
+        position("BuildIndirectArguments") < position("CopyIndirectArguments") &&
+        position("CopyIndirectArguments") < indirectDraw &&
+        position("Particle/TestEmitter/BoundsReduce") < position(managedWork->stages.front().name) &&
+        std::is_sorted(managedWork->stages.begin(), managedWork->stages.end(),
+                       [&](const auto &left, const auto &right) { return position(left.name) < position(right.name); }) &&
+        position(managedWork->stages.back().name) < indirectDraw &&
+        position("OffscreenParticleCull/Reset") < position("OffscreenParticleCull/Cull") &&
+        position("ParticleTexture") < indirectDraw;
     if (!executionOrderValid) {
         std::cerr << "RenderGraph execution order (" << executionNames.size() << " passes):\n";
         for (size_t index = 0; index < executionNames.size(); ++index)
@@ -2003,8 +1856,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const auto upload3DTicket = resources.resources.BeginTextureUpload(upload3DRequest);
     resources.resources.DrainBufferUploads();
     if (!Require(upload2DTicket && resources.resources.TryPublishTextureUpload(upload2DTicket) &&
-                     upload2DTicket->GetTexture()->IsValid() &&
-                     upload3DTicket && resources.resources.TryPublishTextureUpload(upload3DTicket) &&
+                     upload2DTicket->GetTexture()->IsValid() && upload3DTicket &&
+                     resources.resources.TryPublishTextureUpload(upload3DTicket) &&
                      upload3DTicket->GetTexture()->IsValid() &&
                      rhi.Resolve(upload2DTicket->GetTexture()->GetTexture()) != VK_NULL_HANDLE &&
                      rhi.Resolve(upload3DTicket->GetTexture()->GetTexture()) != VK_NULL_HANDLE,
@@ -2028,6 +1881,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     resources.computeHandle = rhi.CreateComputePipeline(computeDesc);
     if (!Require(resources.computeHandle.IsValid(), "RHI compute pipeline creation failed"))
         return false;
+    unpublished = deviceApi.PrepareComputePipeline(computeDesc);
+    if (unpublished.completion.IsValid())
+        infernux::JobSystem::Get().WaitPassiveCompletion(unpublished.completion);
+    if (!Require(unpublished.publish && unpublished.IsReady(), "Compute pipeline preparation did not finish"))
+        return false;
 
     infernux::rhi::BindGroupDesc groupDesc;
     groupDesc.layout = resources.computeBindingLayout;
@@ -2040,37 +1898,16 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(resources.computeGroup.IsValid(), "RHI compute bind group creation failed"))
         return false;
 
-    infernux::particle::GpuBillboardRendererDesc billboardDesc;
-    auto billboardShaderProgram = std::make_shared<infernux::ShaderProgramArtifact>();
-    billboardShaderProgram->key = {{"Tests/ParticleTextured", "Tests/ParticleTexturedSurface"}, 1};
-    billboardShaderProgram->domain = infernux::ShaderProgramDomain::ParticleSprite;
-    billboardShaderProgram->compatibilitySignature = 42;
-    infernux::ShaderProgramPropertyBinding billboardTextureProperty;
-    billboardTextureProperty.name = "texSampler";
-    billboardTextureProperty.type = "texture2d";
-    billboardTextureProperty.textureDefault = "white";
-    billboardTextureProperty.stages = infernux::ShaderProgramStageMask::Fragment;
-    billboardTextureProperty.textureSlot = 0;
-    billboardShaderProgram->properties.push_back(std::move(billboardTextureProperty));
-    infernux::ShaderProgramArtifact::PassVariant billboardForward;
-    billboardForward.compatibilitySignature = billboardShaderProgram->compatibilitySignature;
-    billboardForward.vertexSpirv = SpirvBytes(particleTexturedVertexCode);
-    billboardForward.fragmentSpirv = SpirvBytes(particleTexturedFragmentCode);
-    billboardShaderProgram->variants.push_back(billboardForward);
-    auto billboardMotion = billboardForward;
-    billboardMotion.target = infernux::ShaderCompileTarget::Motion;
-    billboardShaderProgram->variants.push_back(std::move(billboardMotion));
-    billboardDesc.vertexShader = {particleTexturedVertexCode.data(), particleTexturedVertexCode.size()};
-    billboardDesc.motionVertexShader = {particleTexturedVertexCode.data(), particleTexturedVertexCode.size()};
-    billboardDesc.motionFragmentShader = {particleTexturedFragmentCode.data(), particleTexturedFragmentCode.size()};
-    billboardDesc.shaderProgram = std::move(billboardShaderProgram);
+    infernux::particle::GpuParticleRendererDesc billboardDesc;
+    billboardDesc.geometry = infernux::particle_test::GeometryPrograms()[0];
+    billboardDesc.surface = infernux::particle_test::Surface(true);
     billboardDesc.instances = particleRuntime.InstanceBuffer();
     billboardDesc.renderIndices = particleRuntime.RenderIndexBuffer();
-    billboardDesc.fallbackMaterial.blendEnabled = false;
+    billboardDesc.materialState.blendEnabled = false;
     billboardDesc.textureResolver = [&](const std::string &, const std::string &bindingName,
                                         infernux::particle::GpuParticleTextureRequest request) {
         assert(request == infernux::particle::GpuParticleTextureRequest::Poll);
-        if (bindingName != "texSampler")
+        if (bindingName != "albedo_map")
             return infernux::particle::GpuBillboardTextureLease{};
         const auto texture = rhi.RegisterTextureView(resources.graph.ResolveTextureView(particleTexture));
         const auto sampler = rhi.RegisterSampler(resources.sampledTextureSampler);
@@ -2088,21 +1925,15 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                                                             texture, sampler, std::move(slot), std::move(publication)};
     };
     billboardPass.colorFormats = {infernux::rhi::PixelFormat::RGBA8UNorm};
-    billboardView.viewProjection[0] = 1.0f;
-    billboardView.viewProjection[5] = 1.0f;
-    billboardView.viewProjection[10] = 1.0f;
-    billboardView.viewProjection[15] = 1.0f;
     billboardView.cameraRight[0] = 1.0f;
     billboardView.cameraUp[1] = 1.0f;
     if (!Require(resources.computeGroup.IsValid() && resources.computeHandle.IsValid() &&
                      billboardRenderer.Create(rhi, billboardDesc),
                  "Typed RHI particle billboard creation failed"))
         return false;
-    particlePerView.layout = rhi.CreateBindingLayout({});
-    infernux::rhi::BindGroupDesc particlePerViewGroupDesc;
-    particlePerViewGroupDesc.layout = particlePerView.layout;
-    particlePerView.group = rhi.CreateBindGroup(particlePerViewGroupDesc);
-    if (!Require(particlePerView.IsValid(), "Particle per-view fixture binding creation failed"))
+    if (!Require(particlePerView.layout.IsValid() && particlePerView.group.IsValid() &&
+                     particlePerView.globals.IsValid(),
+                 "Particle per-view fixture binding creation failed"))
         return false;
 
     rhi.Release(resources.computeShader);
@@ -2140,7 +1971,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS, "Command buffer begin failed"))
         return false;
     vkCmdResetQueryPool(commandBuffer, resources.queryPool, 0, 1);
-    particleSystems.Execute(commandBuffer);
+    particleSystems.Execute(infernux::rhi::CommandRecordingHandle{commandBuffer});
     infernux::vk::VulkanTransferCommandContext inputTransferContext;
     const auto inputTransfer = rhi.MakeTransferCommandEncoder(inputTransferContext, commandBuffer);
     if (!Require(particleSpawnDomain.RecordPendingUploads(inputTransfer) &&
@@ -2152,7 +1983,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     inputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                          &inputBarrier, 0, nullptr, 0, nullptr);
-    resources.graph.Execute(commandBuffer);
+    infernux::test::RecordPreparedGraph(resources.graphExecution, resources.graph, commandBuffer);
     BufferReadback particleReadback;
     if (!Require(particleReadback.Create(resources.context.GetVmaAllocator(), 56),
                  "Particle cull readback buffer creation failed"))
@@ -2254,7 +2085,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         managerBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vkBeginCommandBuffer(commandBuffer, &managerBeginInfo) != VK_SUCCESS)
             return Require(false, failureMessage);
-        particleSystems.Execute(commandBuffer);
+        particleSystems.Execute(infernux::rhi::CommandRecordingHandle{commandBuffer});
         if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS)
             return Require(false, failureMessage);
         VkFence managerFence = VK_NULL_HANDLE;
@@ -2450,13 +2281,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     particleDeletionQueue.FlushAll();
 
     billboardRenderer.Destroy();
-    rhi.Release(particlePerView.group);
-    rhi.Release(particlePerView.layout);
     resources.graph.Destroy();
     particleSpawnDomain.Destroy();
-    managedViewSorter.Destroy();
+    managedSorter->Destroy();
     offscreenViewCuller.Destroy();
-    managedViewCuller.Destroy();
+    managedCuller->Destroy();
     particleBounds.Destroy();
     particleRuntime.Destroy();
     rhi.Release(particleCollisionHeader);
@@ -2467,7 +2296,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     rhi.Release(particleCollisionMeshIndices);
     rhi.Release(particleCollisionMeshBvhNodes);
 
-    RenderGraph rootGraph;
+    infernux::RhiRenderGraph rootGraphExecution;
+    infernux::test::PreparedVulkanGraph rootGraph{rootGraphExecution};
     rootGraph.Initialize(&resources.context);
     auto recordRootGraph = [&] {
         rootGraph.AddComputePass("Unreachable", [](PassBuilder &) { return [](RenderContext &) {}; });
@@ -2484,14 +2314,14 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     recordRootGraph();
     if (!Require(rootGraph.Compile(), "Side-effect root graph failed to compile"))
         return false;
-    if (!Require(rootGraph.GetStructuralCacheHitCount() == 0 && rootGraph.GetStructuralCacheMissCount() == 1,
+    if (!Require(rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Hits() == 0 && rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Misses() == 1,
                  "First structural compilation did not populate the cache"))
         return false;
-    const auto rootExecution = rootGraph.GetExecutionPassNames();
+    const auto rootExecution = rootGraph.CompiledGraph().CompiledPassNames();
     if (!Require(rootExecution == std::vector<std::string>{"ExplicitSideEffect", "ExternalWrite"},
                  "Side-effect or external-write culling roots are incorrect"))
         return false;
-    const auto rootInfos = rootGraph.GetPassCompileInfos();
+    const auto rootInfos = rootGraph.CompiledGraph().PassCompileInfos();
     if (!Require(rootInfos.size() == 3 && rootInfos[0].culled && rootInfos[0].reason == PassCullReason::Unreachable &&
                      !rootInfos[1].culled && rootInfos[1].reason == PassCullReason::SideEffect &&
                      !rootInfos[2].culled && rootInfos[2].reason == PassCullReason::ExternalWrite,
@@ -2502,12 +2332,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     recordRootGraph();
     if (!Require(rootGraph.Compile(), "Repeated side-effect root graph failed to compile"))
         return false;
-    if (!Require(rootGraph.GetStructuralCacheHitCount() == 1 && rootGraph.GetStructuralCacheMissCount() == 1 &&
-                     rootGraph.GetExecutionPassNames() == rootExecution,
+    if (!Require(rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Hits() == 1 && rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Misses() == 1 &&
+                     rootGraph.CompiledGraph().CompiledPassNames() == rootExecution,
                  "Identical graph rebuild did not reuse structural dependency analysis"))
         return false;
 
-    RenderGraph motionCullingGraph;
+    infernux::RhiRenderGraph motionCullingGraphExecution;
+    infernux::test::PreparedVulkanGraph motionCullingGraph{motionCullingGraphExecution};
     motionCullingGraph.Initialize(&resources.context);
     const auto sceneColor = motionCullingGraph.RegisterTransientTexture("SceneColor", 4, 4, VK_FORMAT_R8G8B8A8_UNORM);
     const auto motionTexture = motionCullingGraph.RegisterTransientTexture("Motion", 4, 4, VK_FORMAT_R16G16_SFLOAT);
@@ -2524,7 +2355,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     });
     motionCullingGraph.SetOutput(sceneColorVersion);
     if (!Require(motionCullingGraph.Compile(), "Unused motion graph failed to compile") ||
-        !Require(motionCullingGraph.GetExecutionPassNames() == std::vector<std::string>{"SceneColorPass"},
+        !Require(motionCullingGraph.CompiledGraph().CompiledPassNames() == std::vector<std::string>{"SceneColorPass"},
                  "Unconsumed motion output was not culled"))
         return false;
 
@@ -2536,13 +2367,14 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     });
     if (!Require(rootGraph.Compile(), "Changed root graph failed to compile"))
         return false;
-    const auto changedRootExecution = rootGraph.GetExecutionPassNames();
-    if (!Require(rootGraph.GetStructuralCacheHitCount() == 1 && rootGraph.GetStructuralCacheMissCount() == 2 &&
+    const auto changedRootExecution = rootGraph.CompiledGraph().CompiledPassNames();
+    if (!Require(rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Hits() == 1 && rootGraph.CompiledGraph().PreparedProgram().StructureCompiler().Misses() == 2 &&
                      changedRootExecution.size() == 3 && changedRootExecution.back() == "NewSideEffect",
                  "Changed graph structure incorrectly reused a cached dependency analysis"))
         return false;
 
-    RenderGraph typedResourceGraph;
+    infernux::RhiRenderGraph typedResourceGraphExecution;
+    infernux::test::PreparedVulkanGraph typedResourceGraph{typedResourceGraphExecution};
     typedResourceGraph.Initialize(&resources.context);
     auto registeredBuffer = typedResourceGraph.RegisterTransientBuffer(
         "RegisteredStorage", 64, BufferUsage::Storage | BufferUsage::TransferDestination);
@@ -2558,10 +2390,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
     infernux::rhi::BufferDesc externalAliasDesc;
     externalAliasDesc.byteSize = 128;
-    externalAliasDesc.usage = infernux::rhi::BufferUsageFlags::Storage |
-                              infernux::rhi::BufferUsageFlags::TransferDestination;
+    externalAliasDesc.usage =
+        infernux::rhi::BufferUsageFlags::Storage | infernux::rhi::BufferUsageFlags::TransferDestination;
     const auto externalAliasBuffer = rhi.CreateBuffer(externalAliasDesc);
-    RenderGraph externalAliasGraph;
+    infernux::RhiRenderGraph externalAliasGraphExecution;
+    infernux::test::PreparedVulkanGraph externalAliasGraph{externalAliasGraphExecution};
     externalAliasGraph.Initialize(&resources.context);
     ResourceHandle externalAliasWrite;
     ResourceHandle externalAliasRead;
@@ -2579,22 +2412,22 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     });
     if (!Require(externalAliasWrite.IsValid() && externalAliasRead == externalAliasWrite &&
                      externalAliasGraph.GetResourceCount() == 1 && externalAliasGraph.Compile() &&
-                     externalAliasGraph.GetExecutionPassNames() ==
+                     externalAliasGraph.CompiledGraph().CompiledPassNames() ==
                          std::vector<std::string>{"WriteExternalAlias", "ReadExternalAlias"},
                  "Repeated external buffer imports did not preserve one latest-version dependency chain"))
         return false;
     externalAliasGraph.Destroy();
     rhi.Release(externalAliasBuffer);
 
-    RenderGraph bufferAliasGraph;
+    infernux::RhiRenderGraph bufferAliasGraphExecution;
+    infernux::test::PreparedVulkanGraph bufferAliasGraph{bufferAliasGraphExecution};
     bufferAliasGraph.Initialize(&resources.context);
     constexpr VkDeviceSize aliasBufferBytes = 64 * 1024;
-    const auto firstAliasBuffer = bufferAliasGraph.RegisterTransientBuffer("FirstAliasBuffer", aliasBufferBytes,
-                                                                           BufferUsage::Storage);
-    const auto aliasBridge =
-        bufferAliasGraph.RegisterTransientBuffer("AliasBridge", 16, BufferUsage::Storage);
-    const auto secondAliasBuffer = bufferAliasGraph.RegisterTransientBuffer("SecondAliasBuffer", aliasBufferBytes,
-                                                                            BufferUsage::Storage);
+    const auto firstAliasBuffer =
+        bufferAliasGraph.RegisterTransientBuffer("FirstAliasBuffer", aliasBufferBytes, BufferUsage::Storage);
+    const auto aliasBridge = bufferAliasGraph.RegisterTransientBuffer("AliasBridge", 16, BufferUsage::Storage);
+    const auto secondAliasBuffer =
+        bufferAliasGraph.RegisterTransientBuffer("SecondAliasBuffer", aliasBufferBytes, BufferUsage::Storage);
     ResourceHandle firstAliasVersion;
     ResourceHandle aliasBridgeVersion;
     ResourceHandle secondAliasVersion;
@@ -2625,9 +2458,11 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                  "Transient buffers reused an allocation without a compiled alias dependency"))
         return false;
 
-    RenderGraph deferredReleaseGraph;
+    infernux::RhiRenderGraph deferredReleaseGraphExecution;
+    infernux::test::PreparedVulkanGraph deferredReleaseGraph{deferredReleaseGraphExecution};
     deferredReleaseGraph.Initialize(&resources.context);
-    const auto deferredBuffer = deferredReleaseGraph.RegisterTransientBuffer("DeferredBuffer", 256, BufferUsage::Storage);
+    const auto deferredBuffer =
+        deferredReleaseGraph.RegisterTransientBuffer("DeferredBuffer", 256, BufferUsage::Storage);
     ResourceHandle deferredBufferVersion;
     deferredReleaseGraph.AddComputePass("WriteDeferredBuffer", [&](PassBuilder &builder) {
         deferredBufferVersion = builder.WriteStorageBuffer(deferredBuffer);
@@ -2650,7 +2485,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return false;
     rhi.UseSubmissionSerials([] { return infernux::rhi::SubmissionSerial{0}; });
 
-    RenderGraph presentGraph;
+    infernux::RhiRenderGraph presentGraphExecution;
+    infernux::test::PreparedVulkanGraph presentGraph{presentGraphExecution};
     presentGraph.Initialize(&resources.context);
     auto presentTexture = presentGraph.RegisterTransientTexture("PresentTexture", 4, 4, VK_FORMAT_R8G8B8A8_UNORM);
     ResourceHandle presentVersion;
@@ -2665,16 +2501,17 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     });
     if (!Require(presentGraph.Compile(), "Present graph failed to compile"))
         return false;
-    if (!Require(presentGraph.GetExecutionPassNames() == std::vector<std::string>{"ProducePresentTexture", "Present"},
+    if (!Require(presentGraph.CompiledGraph().CompiledPassNames() == std::vector<std::string>{"ProducePresentTexture", "Present"},
                  "Present access did not retain its producer dependency"))
         return false;
-    const auto presentInfos = presentGraph.GetPassCompileInfos();
+    const auto presentInfos = presentGraph.CompiledGraph().PassCompileInfos();
     if (!Require(presentInfos.size() == 2 && presentInfos[1].type == infernux::vk::PassType::Present &&
                      presentInfos[1].reason == PassCullReason::SideEffect,
                  "Present pass did not report its typed side-effect root"))
         return false;
 
-    RenderGraph outlineGraph;
+    infernux::RhiRenderGraph outlineGraphExecution;
+    infernux::test::PreparedVulkanGraph outlineGraph{outlineGraphExecution};
     outlineGraph.Initialize(&resources.context);
     auto outlineScene = outlineGraph.RegisterTransientTexture("OutlineScene", 32, 32, VK_FORMAT_R16G16B16A16_SFLOAT);
     auto outlineMask = outlineGraph.RegisterTransientTexture("OutlineMask", 32, 32, VK_FORMAT_R8G8B8A8_UNORM);
@@ -2689,14 +2526,12 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     outlineGraph.AddPass("__EditorOutlineMask", [&](PassBuilder &builder) {
         writtenMask = builder.WriteColor(outlineMask);
         builder.SetClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(32, 32);
         return [](RenderContext &) {};
     });
     outlineGraph.AddPass("__EditorOutlineComposite", [&](PassBuilder &builder) {
         builder.Read(writtenMask, infernux::rhi::PipelineStage::FragmentShader);
         outlinedScene = builder.WriteColor(outlineScene);
-        builder.SetDepthTest(false);
         builder.SetRenderArea(32, 32);
         return [](RenderContext &) {};
     });
@@ -2707,13 +2542,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     outlineGraph.SetOutput(outlinedScene);
     if (!Require(outlineGraph.Compile(), "Graph-owned outline topology failed to compile"))
         return false;
-    if (!Require(outlineGraph.GetExecutionPassNames() == std::vector<std::string>{"Scene", "__EditorOutlineMask",
+    if (!Require(outlineGraph.CompiledGraph().CompiledPassNames() == std::vector<std::string>{"Scene", "__EditorOutlineMask",
                                                                                   "__EditorOutlineComposite",
                                                                                   "__SceneOutputExport"},
                  "Graph-owned outline mask/composite/export ordering is incorrect"))
         return false;
-    const auto outlineMaskContract = outlineGraph.GetPassRenderingContract("__EditorOutlineMask");
-    const auto outlineCompositeContract = outlineGraph.GetPassRenderingContract("__EditorOutlineComposite");
+    const auto outlineMaskContract = outlineGraph.CompiledGraph().PassRenderingContract("__EditorOutlineMask");
+    const auto outlineCompositeContract = outlineGraph.CompiledGraph().PassRenderingContract("__EditorOutlineComposite");
     if (!Require(outlineMaskContract.found && !outlineMaskContract.culled &&
                      outlineMaskContract.attachments.IsValid() && outlineCompositeContract.found &&
                      !outlineCompositeContract.culled && outlineCompositeContract.attachments.IsValid(),
@@ -2723,12 +2558,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     VkImageFormatProperties graphImageLimits{};
     if (!Require(vkGetPhysicalDeviceImageFormatProperties(
                      resources.context.GetPhysicalDevice(), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-                     VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                     0, &graphImageLimits) == VK_SUCCESS,
+                     VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                     &graphImageLimits) == VK_SUCCESS,
                  "RenderGraph image format limits query failed"))
         return false;
     const auto rejectsImage = [&](uint32_t width, VkSampleCountFlagBits samples) {
-        RenderGraph rejected;
+        infernux::RhiRenderGraph rejectedExecution;
+        infernux::test::PreparedVulkanGraph rejected{rejectedExecution};
         rejected.Initialize(&resources.context);
         ResourceHandle output;
         rejected.AddPass("UnsupportedImage", [&](PassBuilder &builder) {
@@ -2750,7 +2586,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
             return false;
     }
 
-    RenderGraph sparseMrtGraph;
+    infernux::RhiRenderGraph sparseMrtGraphExecution;
+    infernux::test::PreparedVulkanGraph sparseMrtGraph{sparseMrtGraphExecution};
     sparseMrtGraph.Initialize(&resources.context);
     ResourceHandle sparseMrtOutput;
     sparseMrtGraph.AddPass("SparseMrt", [&](PassBuilder &builder) {
@@ -2763,7 +2600,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(!sparseMrtGraph.Compile(), "Sparse MRT slots were not rejected"))
         return false;
 
-    RenderGraph sampledDepthGraph;
+    infernux::RhiRenderGraph sampledDepthGraphExecution;
+    infernux::test::PreparedVulkanGraph sampledDepthGraph{sampledDepthGraphExecution};
     sampledDepthGraph.Initialize(&resources.context);
     ResourceHandle sceneDepth;
     ResourceHandle softParticleColor;
@@ -2786,18 +2624,19 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(sampledDepthGraph.Compile(),
                  "Read-only depth attachment could not also be sampled by a soft-particle pass"))
         return false;
-    if (!Require(sampledDepthGraph.GetExecutionPassNames() ==
+    if (!Require(sampledDepthGraph.CompiledGraph().CompiledPassNames() ==
                      std::vector<std::string>{"WriteSceneDepth", "ReadDepthAndSampleForParticles"},
                  "Soft-particle scene-depth dependency did not retain its producer"))
         return false;
-    const auto readOnlyDepthContract = sampledDepthGraph.GetPassRenderingContract("ReadDepthAndSampleForParticles");
+    const auto readOnlyDepthContract = sampledDepthGraph.CompiledGraph().PassRenderingContract("ReadDepthAndSampleForParticles");
     if (!Require(readOnlyDepthContract.found && !readOnlyDepthContract.culled && readOnlyDepthContract.depthReadOnly &&
                      readOnlyDepthContract.depthAttachment == sceneDepth &&
                      readOnlyDepthContract.attachments.depthFormat == infernux::rhi::PixelFormat::D32SFloat,
                  "Read-only pass did not retain its explicitly declared depth attachment"))
         return false;
 
-    RenderGraph resolvedDepthGraph;
+    infernux::RhiRenderGraph resolvedDepthGraphExecution;
+    infernux::test::PreparedVulkanGraph resolvedDepthGraph{resolvedDepthGraphExecution};
     resolvedDepthGraph.Initialize(&resources.context);
     ResourceHandle multisampledDepth;
     ResourceHandle resolvedDepth;
@@ -2827,12 +2666,13 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(resolvedDepthGraph.Compile(),
                  "MSAA scene depth could not resolve through a backend-neutral storage texture"))
         return false;
-    if (!Require(resolvedDepthGraph.GetExecutionPassNames() ==
+    if (!Require(resolvedDepthGraph.CompiledGraph().CompiledPassNames() ==
                      std::vector<std::string>{"WriteMultisampledDepth", "ResolveDepth", "SampleResolvedDepth"},
                  "Resolved scene-depth dependency did not retain its compute producer"))
         return false;
 
-    RenderGraph dynamicMsaaGraph;
+    infernux::RhiRenderGraph dynamicMsaaGraphExecution;
+    infernux::test::PreparedVulkanGraph dynamicMsaaGraph{dynamicMsaaGraphExecution};
     dynamicMsaaGraph.Initialize(&resources.context);
     ResourceHandle dynamicMsaaColor;
     ResourceHandle dynamicMsaaDepth;
@@ -2854,7 +2694,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     dynamicMsaaGraph.SetOutput(dynamicResolvedColor);
     if (!Require(dynamicMsaaGraph.Compile(), "Dynamic Rendering MSAA resolve graph failed to compile"))
         return false;
-    const auto dynamicMsaaSignature = dynamicMsaaGraph.GetPassRenderingSignature("DynamicMsaaGeometry");
+    const auto dynamicMsaaSignature = dynamicMsaaGraph.CompiledGraph().PassRenderingContract("DynamicMsaaGeometry").attachments;
     if (!Require(dynamicMsaaSignature.IsValid() && dynamicMsaaSignature.samples == infernux::rhi::SampleCount::Four &&
                      dynamicMsaaSignature.colorFormats[0] == infernux::rhi::PixelFormat::RGBA16SFloat &&
                      dynamicMsaaSignature.depthFormat == infernux::rhi::PixelFormat::D32SFloat,
@@ -2863,7 +2703,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
     const auto compileQueueOwnershipFixture = [&](const infernux::vk::NativeQueueBinding &computeBinding,
                                                   const infernux::vk::NativeQueueBinding &graphicsBinding,
-                                                  RenderGraph &graph) {
+                                                  infernux::test::PreparedVulkanGraph &graph) {
         std::array<infernux::vk::NativeQueueBinding, static_cast<size_t>(infernux::rhi::QueueRole::Count)> topology{};
         topology[static_cast<size_t>(infernux::rhi::QueueRole::Graphics)] = graphicsBinding;
         topology[static_cast<size_t>(infernux::rhi::QueueRole::Compute)] = computeBinding;
@@ -2872,9 +2712,9 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
         graph.Initialize(&resources.context);
         graph.SetQueueTopology(topology);
-        const auto storage = graph.RegisterTransientBuffer(
-            "QueueOwnershipStorage", 64,
-            BufferUsage::Storage | BufferUsage::TransferSource | BufferUsage::TransferDestination);
+        const auto storage = graph.RegisterTransientBuffer("QueueOwnershipStorage", 64,
+                                                           BufferUsage::Storage | BufferUsage::TransferSource |
+                                                               BufferUsage::TransferDestination);
         ResourceHandle produced;
         graph.AddComputePass("QueueOwnershipProducer", [&](PassBuilder &builder) {
             produced = builder.WriteStorageBuffer(storage);
@@ -2888,35 +2728,43 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
         return graph.Compile();
     };
 
-    RenderGraph sameLaneGraph;
+    infernux::RhiRenderGraph sameLaneGraphExecution;
+    infernux::test::PreparedVulkanGraph sameLaneGraph{sameLaneGraphExecution};
     if (!Require(compileQueueOwnershipFixture({0, 0}, {0, 0}, sameLaneGraph),
                  "Same-lane queue ownership fixture failed to compile") ||
-        !Require(sameLaneGraph.GetSubmissionPlan().batches.size() == 2,
+        !Require(sameLaneGraph.CompiledGraph().SubmissionPlan().batches.size() == 2,
                  "Logical Compute/Graphics work did not remain explicit batches") ||
-        !Require(sameLaneGraph.GetQueueOwnershipTransfers().empty(),
+        !Require(sameLaneGraph.CompiledGraph().QueueOwnershipTransfers().empty(),
                  "Aliased native queue lanes incorrectly emitted an ownership transfer"))
         return false;
 
-    RenderGraph sameFamilyGraph;
+    infernux::RhiRenderGraph sameFamilyGraphExecution;
+    infernux::test::PreparedVulkanGraph sameFamilyGraph{sameFamilyGraphExecution};
     if (!Require(compileQueueOwnershipFixture({0, 1}, {0, 0}, sameFamilyGraph),
-                 "Same-family queue ownership fixture failed to compile") ||
-        !Require(sameFamilyGraph.GetQueueOwnershipTransfers().empty(),
-                 "Queues in one family incorrectly emitted an ownership transfer") ||
-        !Require(!sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.empty() &&
-                     sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().sourceBatch == 0 &&
-                     (sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().waitStages &
+                 "Same-family queue ownership fixture failed to compile"))
+        return false;
+    const auto &sameFamilyTransfers = sameFamilyGraph.CompiledGraph().QueueOwnershipTransfers();
+    if (!Require(sameFamilyTransfers.size() == 1 &&
+                     sameFamilyTransfers.front().sourceBatch == infernux::rhi::InvalidSubmissionBatchIndex &&
+                     sameFamilyTransfers.front().targetBatch == 0 && sameFamilyTransfers.front().sourceFamily == 0 &&
+                     sameFamilyTransfers.front().targetFamily == 0,
+                 "Independent lanes in one family must only schedule the previous execution's handoff") ||
+        !Require(!sameFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.empty() &&
+                     sameFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.front().sourceBatch == 0 &&
+                     (sameFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.front().waitStages &
                       infernux::rhi::PipelineStage::AllCommands) == infernux::rhi::PipelineStage::None,
                  "Same-family independent lanes lost their timeline dependency"))
         return false;
 
-    RenderGraph crossFamilyGraph;
+    infernux::RhiRenderGraph crossFamilyGraphExecution;
+    infernux::test::PreparedVulkanGraph crossFamilyGraph{crossFamilyGraphExecution};
     if (!Require(compileQueueOwnershipFixture({1, 1}, {0, 0}, crossFamilyGraph),
                  "Cross-family queue ownership fixture failed to compile") ||
-        !Require(crossFamilyGraph.GetQueueOwnershipTransfers().size() == 2,
+        !Require(crossFamilyGraph.CompiledGraph().QueueOwnershipTransfers().size() == 2,
                  "Cross-family resource use must compile both the forward and replay ownership transfers"))
         return false;
-    const auto &queueTransfer = crossFamilyGraph.GetQueueOwnershipTransfers().front();
-    const auto &replayTransfer = crossFamilyGraph.GetQueueOwnershipTransfers().back();
+    const auto &queueTransfer = crossFamilyGraph.CompiledGraph().QueueOwnershipTransfers().front();
+    const auto &replayTransfer = crossFamilyGraph.CompiledGraph().QueueOwnershipTransfers().back();
     if (!Require(replayTransfer.sourceBatch == infernux::rhi::InvalidSubmissionBatchIndex &&
                      replayTransfer.targetBatch == 0 && replayTransfer.sourceFamily == 0 &&
                      replayTransfer.targetFamily == 1,
@@ -2927,9 +2775,9 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(queueTransfer.sourceBatch == 0 && queueTransfer.targetBatch == 1 && queueTransfer.sourceFamily == 1 &&
                      queueTransfer.targetFamily == 0,
                  "Cross-family ownership transfer metadata is incomplete") ||
-        !Require(!crossFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.empty() &&
-                     crossFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().sourceBatch == 0 &&
-                     (crossFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().waitStages &
+        !Require(!crossFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.empty() &&
+                     crossFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.front().sourceBatch == 0 &&
+                     (crossFamilyGraph.CompiledGraph().SubmissionPlan().batches[1].waitsFor.front().waitStages &
                       infernux::rhi::PipelineStage::AllCommands) != infernux::rhi::PipelineStage::None,
                  "Cross-family ownership transfer lost its timeline dependency"))
         return false;
@@ -2938,7 +2786,8 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     // both sides of an overwrite without a copy, because it would need to run
     // both before and after that overwrite. Reject the cycle instead of
     // silently falling back to declaration order.
-    RenderGraph invalidVersionGraph;
+    infernux::RhiRenderGraph invalidVersionGraphExecution;
+    infernux::test::PreparedVulkanGraph invalidVersionGraph{invalidVersionGraphExecution};
     invalidVersionGraph.Initialize(&resources.context);
     ResourceHandle firstVersion;
     ResourceHandle secondVersion;
@@ -2970,9 +2819,18 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
 int main(int argc, char **argv)
 {
-    if (argc != 10) {
-        std::cerr << "Expected compute, vertex, fragment, reflection, and particle SPIR-V paths\n";
+    std::cout << std::unitbuf;
+    if (argc != 4) {
+        std::cerr << "Expected compute, reflection, and particle Slang fixture paths\n";
         return 2;
     }
-    return Run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9]) ? 0 : 1;
+    try {
+        infernux::rhi::ComputePipelinePreparation unpublished;
+        if (!Run(argv[1], argv[2], argv[3], unpublished))
+            return 1;
+        return Require(!unpublished.publish().IsValid(), "Retired device published a prepared pipeline") ? 0 : 1;
+    } catch (const std::exception &error) {
+        std::cerr << "RenderGraph GPU test failed: " << error.what() << '\n';
+        return 1;
+    }
 }

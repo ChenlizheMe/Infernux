@@ -94,7 +94,7 @@ def main():
         path.write_text(source, encoding="utf-8", newline="\n")
     i18n_path = DOCS / "tools/i18n-source.json"
     translations = read_json(i18n_path)
-    for lang, dictionary in translations.items():
+    for _lang, dictionary in translations.items():
         for key, value in dictionary.items():
             dictionary[key] = value.replace(previous, version)
     i18n_path.write_text(json.dumps(translations, ensure_ascii=False, indent=4) + "\n", encoding="utf-8", newline="\n")
@@ -126,7 +126,6 @@ def main():
     run("node", "docs/tools/build-api-diff.mjs", "--record-current")
     run("node", "docs/tools/build-release-notes.mjs")
     run("node", "docs/tools/normalize-i18n-fallbacks.mjs")
-    run(sys.executable, "docs/tools/build-learning-guides.py")
     run(sys.executable, "docs/tools/build-changelog.py")
     run("node", "docs/tools/build-i18n.mjs")
     os.environ["DOCS_SOURCE_COMMIT"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import zlib
 from typing import Tuple
 
@@ -18,6 +19,24 @@ def safe_mtime_ns(path: str) -> int:
 
 
 def texture_stamp(path: str, *tags: str) -> int:
+    from infernux.engine.platform_player_bootstrap import mounted_project_vfs
+
+    registry = mounted_project_vfs(path)
+    if registry is not None:
+        entry = registry.stat(path)
+        if entry is None:
+            return 0
+        # Packaged content is immutable. Its validated archive identity
+        # replaces mutable filesystem mtimes as the texture generation.
+        identity = (
+            os.environ.get("_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256", ""),
+            entry.mount_id,
+            entry.virtual_path,
+            entry.archive_file_offset,
+            entry.raw_bytes,
+            tags,
+        )
+        return int.from_bytes(hashlib.sha256(repr(identity).encode("utf-8")).digest()[:8], "little") or 1
     image_mtime = safe_mtime_ns(path)
     meta_mtime = safe_mtime_ns(f"{path}.meta")
     stamp = int((image_mtime ^ ((meta_mtime * 2654435761) & _U64)) & _U64)

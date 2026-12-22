@@ -20,6 +20,7 @@ from infernux.engine.interaction import (
 class _IOTicket:
     status: str = "pending"
     error: str = ""
+    committed_file_state: object = None
 
     @property
     def is_complete(self) -> bool:

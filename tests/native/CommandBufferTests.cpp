@@ -35,33 +35,19 @@ int main()
     material->SetFloatArray("_Curve", {0.0F, 0.5F, 1.0F});
     material->SetVector4Array("_Palette", {{1.0F, 0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F, 1.0F}});
 
-    // Unsupported target changes fail at recording, preserving the already
-    // accepted stream and leaving subsequent supported commands usable.
-    CommandBuffer targets("target-contract");
-    const auto target = CAMERA_TARGET_HANDLE;
-    targets.DrawMesh(mesh, glm::mat4(1.0F), material);
-    for (int entry = 0; entry < 5; ++entry) {
-        bool rejected = false;
-        try {
-            if (entry == 0)
-                targets.SetRenderTarget(target);
-            else if (entry == 1)
-                targets.SetRenderTarget(target, CAMERA_TARGET_HANDLE);
-            else if (entry == 2)
-                targets.ClearRenderTarget(true, true, 1, 0, 0, 1);
-            else if (entry == 3)
-                targets.GetTemporaryRT(64, 64);
-            else
-                targets.ReleaseTemporaryRT(target);
-        } catch (const std::logic_error &error) {
-            rejected = std::string(error.what()).find("RenderGraph") != std::string::npos;
-        }
-        assert(rejected && targets.GetCommandCount() == 1);
+    CommandBuffer buffer("draw-contract");
+    buffer.DrawMesh(mesh, glm::mat4(1.0F), material);
+    bool invalidPassRejected = false;
+    try {
+        buffer.DrawMesh(mesh, glm::mat4(1.0F), material, 0, 1);
+    } catch (const std::out_of_range &) {
+        invalidPassRejected = true;
     }
-    targets.DrawMesh(mesh, glm::mat4(1.0F), material);
-    assert(targets.GetCommandCount() == 2);
-    targets.Clear();
-    assert(targets.GetCommandCount() == 0);
+    assert(invalidPassRejected && buffer.GetCommandCount() == 1);
+    buffer.DrawMesh(mesh, glm::mat4(1.0F), material);
+    assert(buffer.GetCommandCount() == 2);
+    buffer.Clear();
+    assert(buffer.GetCommandCount() == 0);
 
     DrawParameterBlock parameters;
     parameters.SetColor("_BaseColor", {1.0F, 0.0F, 0.0F, 1.0F});
@@ -80,7 +66,7 @@ int main()
     parameters.SetColor("_BaseColor", {0.0F, 1.0F, 0.0F, 1.0F});
     commands.DrawMesh(mesh, glm::mat4(1.0F), material, 0, 0, &parameters);
     commands.DrawMesh(mesh, glm::mat4(1.0F), material, 0, 0, &parameters);
-    const auto &recorded = std::get<DrawMeshParams>(commands.GetCommands().at(0).data);
+    const auto &recorded = commands.GetCommands().at(0);
     assert(recorded.parameterBlock);
     const auto captured = recorded.parameterBlock->properties.at("_BaseColor");
     assert(std::get<glm::vec4>(captured.value) == glm::vec4(1.0F, 0.0F, 0.0F, 1.0F));
@@ -98,8 +84,8 @@ int main()
     assert(recorded.geometry);
     assert(recorded.vertices == &recorded.geometry->vertices);
     assert(recorded.indices == &recorded.geometry->indices);
-    const auto &second = std::get<DrawMeshParams>(commands.GetCommands().at(1).data);
-    const auto &third = std::get<DrawMeshParams>(commands.GetCommands().at(2).data);
+    const auto &second = commands.GetCommands().at(1);
+    const auto &third = commands.GetCommands().at(2);
     assert(second.parameterBlock && third.parameterBlock);
     assert(second.parameterBlock == third.parameterBlock); // stable identity preserves instancing
     assert(second.parameterBlock != recorded.parameterBlock);
@@ -113,11 +99,8 @@ int main()
     const auto publicationBatchCount = [&] {
         const RendererParameterBlock *previous = nullptr;
         size_t count = 0;
-        for (const auto &command : commands.GetCommands()) {
-            const auto *draw = std::get_if<DrawMeshParams>(&command.data);
-            if (!draw)
-                continue;
-            const auto *publication = draw->parameterBlock.get();
+        for (const auto &draw : commands.GetCommands()) {
+            const auto *publication = draw.parameterBlock.get();
             if (publication != previous) {
                 ++count;
                 previous = publication;
@@ -136,12 +119,9 @@ int main()
     const auto measureBatches = [](const CommandBuffer &buffer) {
         const RendererParameterBlock *previous = nullptr;
         size_t batches = 0;
-        for (const auto &command : buffer.GetCommands()) {
-            const auto *draw = std::get_if<DrawMeshParams>(&command.data);
-            if (!draw)
-                continue;
-            if (draw->parameterBlock.get() != previous) {
-                previous = draw->parameterBlock.get();
+        for (const auto &draw : buffer.GetCommands()) {
+            if (draw.parameterBlock.get() != previous) {
+                previous = draw.parameterBlock.get();
                 ++batches;
             }
         }
@@ -170,7 +150,7 @@ int main()
               << "ms/1 batch, per-draw=" << std::chrono::duration<double, std::milli>(dynamicElapsed).count() << "ms/"
               << measuredDrawCount << " batches\n";
 
-    // Failed writes do not poison the last complete publication.
+    // A failed write leaves the previous complete publication available.
     bool rejectedNonFinite = false;
     try {
         parameters.SetFloat("_BaseColor", std::numeric_limits<float>::quiet_NaN());
@@ -179,7 +159,7 @@ int main()
     }
     assert(rejectedNonFinite);
     commands.DrawMesh(mesh, glm::mat4(1.0F), material, 0, 0, &parameters);
-    const auto &afterRejected = std::get<DrawMeshParams>(commands.GetCommands().at(3).data);
+    const auto &afterRejected = commands.GetCommands().at(3);
     assert(afterRejected.parameterBlock == second.parameterBlock);
     assert(publicationBatchCount() == 2);
 

@@ -1,4 +1,6 @@
 #pragma once
+
+#include <function/renderer/RenderPoseBuffer.h>
 #define GLM_FORCE_RADIANS
 #ifndef GLM_FORCE_DEPTH_ZERO_TO_ONE
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -56,6 +58,7 @@ enum class MeshGeometryView : uint8_t
 };
 
 inline constexpr char BuiltinMeshGuidPrefix[] = "builtin-mesh:";
+inline constexpr char CachedMeshGuidPrefix[] = "cached-mesh:";
 
 inline bool IsBuiltinMeshGuid(std::string_view guid)
 {
@@ -150,7 +153,7 @@ static constexpr uint32_t kGPUSkinFlagEnabled = 1u;
 
 struct UniformBufferObject
 {
-    alignas(16) glm::mat4 model;
+    alignas(16) glm::mat4 viewProj;
     alignas(16) glm::mat4 view;
     alignas(16) glm::mat4 proj;
     alignas(16) glm::mat4 previousViewProj;
@@ -160,7 +163,8 @@ struct UniformBufferObject
     // rendered in the same frame with different clipping planes.
     // x = near, y = far, z = 1 / far, w = near / far
     alignas(16) glm::vec4 projectionParams{0.01f, 5000.0f, 0.0002f, 0.000002f};
-    // x = 1 - far / near, y = far / near, z = x / far, w = y / far
+    // Reversed-Z linearization from depth::LinearizationParams. Perspective
+    // eye depth is 1 / (z * deviceDepth + w); the shared policy owns the formula.
     alignas(16) glm::vec4 zBufferParams{1.0f, 0.0f, 0.0f, 0.0f};
 };
 
@@ -181,6 +185,7 @@ struct DrawCall
     uint32_t indexCount = 0;               // Number of indices to draw
     int32_t vertexStart = 0;               // Base vertex offset (for submesh rendering)
     glm::mat4 worldMatrix{1.0f};           // Object's world transform matrix
+    RenderPoseBinding devicePose;          // Optional immutable GPU model/bounds value
     std::shared_ptr<InxMaterial> material; // Owns the material for the lifetime of cached/render-thread draw calls
     // Immutable per-renderer values layered over material defaults. This is
     // parameter state only; shader and fixed-function pipeline state remain
@@ -190,11 +195,13 @@ struct DrawCall
     uint64_t objectId = 0;        // Compatibility key for buffer lookup and picking
     uint64_t pickingObjectId = 0; // Optional scene owner exposed by picking passes
     uint32_t layerMask = 1u;      // Owning GameObject layer bit for per-light culling masks
+    uint32_t surfaceId = 0;       // Surface slot in this render world's publication; zero is background
     RenderDrawIdentity identity;  // Stable source identity across scene/component lifetimes
     bool frustumVisible = true;   // Whether object passed main-camera frustum culling
     bool castsShadows = true;     // Whether the source renderer participates in shadow passes
     bool receivesShadows = true;  // Per-renderer light visibility, independent of the shared material
     bool isStatic = false;        // Standard GameObject static contract; skinned renderers remain dynamic
+    bool isLineGeometry = false;  // Camera-facing LineRenderer ribbon stream using LINE_VERTEX_MARKER
     AABB worldBounds;             // World-space bounding box for shadow cascade culling
 
     // Per-object mesh data pointers

@@ -1,3 +1,6 @@
+#include <function/renderer/RenderPoseBuffer.h>
+#include <function/renderer/RenderViewHistory.h>
+#include <function/renderer/lighting/ViewLighting.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -25,8 +28,18 @@
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <memory>
+#include <optional>
 
 using namespace infernux;
+
+static CameraDrawCallResult CullView(SceneRenderBridge &bridge, Camera *camera, bool shadows = false)
+{
+    auto frame = bridge.AcquirePreparedFrameForCamera(camera->GetComponentID());
+    assert(frame);
+    const auto *view = frame->FindView(camera->GetComponentID());
+    assert(view);
+    return bridge.CullAndBuildForView(*view, std::move(frame), shadows);
+}
 
 static void TestAnimatedBoundsInvalidateBothCameraCaches(AssetRegistry &registry, SceneManager &manager)
 {
@@ -106,12 +119,12 @@ static void TestAnimatedBoundsInvalidateBothCameraCaches(AssetRegistry &registry
         assert(glm::length(translatedMin - localMin - offset) < 1.0e-5f);
         assert(glm::length(translatedMax - localMax - offset) < 1.0e-5f);
         bridge.PrepareFrame(false);
-        const auto nearResult = bridge.CullAndBuildForCamera(nearCamera, false);
-        const auto farResult = bridge.CullAndBuildForCamera(farCamera, false);
+        const auto nearResult = CullView(bridge, nearCamera, false);
+        const auto farResult = CullView(bridge, farCamera, false);
         assert(contains(nearResult) == visibleFromNear);
         assert(contains(farResult) == !visibleFromNear);
         assert(contains(nearResult) == visibleFromNear); // The second camera does not modify the first list.
-        const auto cached = bridge.CullAndBuildForCamera(nearCamera, false);
+        const auto cached = CullView(bridge, nearCamera, false);
         assert(cached.visibleListRevision == nearResult.visibleListRevision);
         assert(contains(cached) == visibleFromNear);
     };
@@ -136,6 +149,10 @@ static void TestAnimatedBoundsInvalidateBothCameraCaches(AssetRegistry &registry
 static void TestResidentLightShadows(SceneManager &manager)
 {
     for (auto type : {LightType::Directional, LightType::Spot, LightType::Point, LightType::Area}) {
+        // Keep both loaded Scenes, their camera and the persistent light in
+        // one real runtime owner, including the final post-Stop shadow check.
+        auto &runtimeWorld = manager.BeginRuntimeWorld();
+        std::optional<WorldExecutionScope> runtimeScope(std::in_place, &runtimeWorld);
         Scene *sceneA = manager.CreateScene("ShadowWorldA");
         Scene *sceneB = manager.CreateScene("ShadowWorldB");
         Scene *preview = manager.CreatePreviewScene("ShadowPreview");
@@ -156,6 +173,8 @@ static void TestResidentLightShadows(SceneManager &manager)
         Light *lightA = makeLight(sceneA, 1u);
         Light *lightB = makeLight(sceneB, 2u);
         makeLight(preview, 4u);
+        const bool published = manager.PublishRuntimeWorld(runtimeWorld.id);
+        assert(published);
         const uint64_t idA = lightA->GetGameObject()->GetID();
         const uint64_t idB = lightB->GetGameObject()->GetID();
         const uint32_t viewCount = type == LightType::Directional ? 4u : type == LightType::Spot ? 1u : 6u;
@@ -237,6 +256,9 @@ static void TestResidentLightShadows(SceneManager &manager)
         check(true, false);
         manager.UnloadAllScenes();
         assert(manager.GetActiveLights().empty());
+        runtimeScope.reset();
+        const bool retired = manager.CollectRetiredRuntimeWorlds();
+        assert(retired);
     }
 }
 
@@ -357,12 +379,14 @@ static void TestRetiredCameraMaterials(SceneManager &manager)
         auto *renderer = object->AddComponent<MeshRenderer>();
         renderer->SetSharedPrimitiveMesh(PrimitiveMeshes::GetCubeVertices(), PrimitiveMeshes::GetCubeIndices(), "Cube");
         auto material = std::make_shared<InxMaterial>("TransientCameraMaterial");
-        std::weak_ptr<InxMaterial> retiredMaterial = material;
+        std::weak_ptr<InxMaterial> retiredAuthor = material;
         renderer->SetMaterial(0, material);
         material.reset();
         bridge.PrepareFrame(false);
-        auto result = bridge.CullAndBuildForCamera(camera, true);
+        auto result = CullView(bridge, camera, true);
         assert(result.visibleDrawCallsRef && result.visibleDrawCallsRef->size() == 1);
+        std::weak_ptr<InxMaterial> retiredMaterial = result.visibleDrawCallsRef->front().material;
+        assert(retiredMaterial.lock() != retiredAuthor.lock());
         // An explicitly retained immutable publication must remain usable.
         auto consumer = result.worldOwner;
         const auto *borrowedVisible = result.visibleDrawCallsRef;
@@ -382,6 +406,7 @@ static void TestRetiredCameraMaterials(SceneManager &manager)
             bridge.PrepareFrame(false);
             (void)bridge.BuildDrawCalls();
         }
+        assert(retiredAuthor.expired());
         assert(!retiredMaterial.expired());
         assert(consumer->DrawCalls().drawCalls.front().material == retiredMaterial.lock());
         assert(borrowedVisible->size() == 1 && borrowedVisible->front().material == retiredMaterial.lock());
@@ -397,8 +422,53 @@ static void TestRetiredCameraMaterials(SceneManager &manager)
     }
 }
 
+static void TestViewLightingPublication()
+{
+    auto world = std::make_shared<RenderLightingSource>();
+    auto &sun = world->lights.emplace_back();
+    sun.id = 42;
+    sun.shadows = 1;
+    sun.direction = glm::normalize(glm::vec3(1, -2, 1));
+    RenderViewData camera;
+    camera.valid = true;
+    camera.position = {};
+    camera.projection = glm::perspectiveLH_ZO(glm::radians(60.0f), 1.0f, 150.0f, 0.1f);
+
+    std::vector<DrawCall> scene(1), authored(1);
+    scene.front().worldBounds = {{-1, -1, 4}, {1, 1, 8}};
+    authored.front().worldBounds = {{-1, -1, 22}, {1, 1, 32}};
+    lighting::ViewLighting first, second;
+    assert(first.Prepare(world, camera, 1024, {scene}));
+    const auto nearOnly = first.Lights().GetShadowFrame().views.back().splitFar;
+    const auto revision = first.Revision();
+    assert(!first.Prepare(world, camera, 1024, {scene}) && first.Revision() == revision);
+    assert(second.Prepare(world, camera, 1024, {scene, authored}));
+    assert(second.Lights().GetShadowFrame().views.back().splitFar > nearOnly);
+    assert(first.Lights().GetShadowFrame().views.back().splitFar == nearOnly);
+
+    authored.front().frustumVisible = false;
+    assert(second.Prepare(world, camera, 1024, {scene, authored}));
+    assert(second.Lights().GetShadowFrame().views.back().splitFar == nearOnly);
+    authored.front().frustumVisible = true;
+    authored.front().devicePose.value = std::make_shared<const RenderPoseValue>();
+    assert(second.Prepare(world, camera, 1024, {scene, authored}));
+    assert(second.Lights().GetShadowFrame().views.back().splitFar > 32.0f);
+    assert(second.Prepare(world, camera, 0, {scene, authored}));
+    assert(second.Lights().GetShadowFrame().views.empty());
+
+    const auto newWorld = std::make_shared<RenderLightingSource>(*world);
+    newWorld->lights.front().intensity = 3.0f;
+    assert(first.Prepare(newWorld, camera, 1024, {scene}));
+    assert(first.Lights().GetCanonicalLightSnapshot().directionalLights.front().colorIntensity.w == 3.0f);
+    camera.position.x += 1.0f;
+    camera.view[3][0] -= 1.0f;
+    assert(first.Prepare(newWorld, camera, 1024, {scene}));
+    assert(!first.Prepare(newWorld, camera, 1024, {scene}));
+}
+
 int main()
 {
+    TestViewLightingPublication();
     auto &registry = AssetRegistry::Instance();
     registry.Initialize(std::make_unique<AssetDatabase>());
     registry.RegisterLoader(ResourceType::Mesh, std::make_unique<MeshLoader>());
@@ -432,6 +502,10 @@ int main()
     manager.Stop();
     manager.UnloadAllScenes();
 
+    auto &viewBridge = SceneRenderBridge::Instance();
+    assert(!viewBridge.GetEditorViewedWorld());
+    viewBridge.SetEditorViewedWorld(manager.AuthoringWorld().id);
+    assert(viewBridge.GetEditorViewedWorld() == &manager.AuthoringWorld());
     TestRetiredCameraMaterials(manager);
 
     Scene *scene = manager.CreateScene("IndependentCameraCulling");
@@ -462,8 +536,8 @@ int main()
 
     SceneRenderBridge &bridge = SceneRenderBridge::Instance();
     bridge.PrepareFrame(false);
-    CameraDrawCallResult leftResult = bridge.CullAndBuildForCamera(leftCamera, false);
-    CameraDrawCallResult rightResult = bridge.CullAndBuildForCamera(rightCamera, false);
+    CameraDrawCallResult leftResult = CullView(bridge, leftCamera, false);
+    CameraDrawCallResult rightResult = CullView(bridge, rightCamera, false);
     assert(leftResult.visibleListRevision != 0);
     assert(rightResult.visibleListRevision != 0);
     assert(leftResult.visibleDrawCallsRef && leftResult.visibleDrawCallsRef->size() == 2);
@@ -475,26 +549,52 @@ int main()
     // The second camera must not mutate the first camera's cached list.
     assert(std::any_of(leftResult.visibleDrawCallsRef->begin(), leftResult.visibleDrawCallsRef->end(),
                        [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
-    CameraDrawCallResult leftCachedResult = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult leftCachedResult = CullView(bridge, leftCamera, false);
     assert(leftCachedResult.visibleDrawCallsRef && leftCachedResult.visibleDrawCallsRef->size() == 2);
     assert(std::any_of(leftCachedResult.visibleDrawCallsRef->begin(), leftCachedResult.visibleDrawCallsRef->end(),
                        [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
     assert(leftCachedResult.visibleListRevision == leftResult.visibleListRevision);
+
+    // Reflection camera layer masks belong to its selected renderer list.
+    // The immutable World list deliberately still contains the excluded mesh
+    // with frustumVisible=true and cannot be used as this view's read set.
+    leftCube->SetLayer(2);
+    leftCamera->SetCullingMask(~(uint32_t{1} << 2));
+    bridge.PrepareFrame(false);
+    auto maskedFrame = bridge.AcquirePreparedFrameForCamera(leftCamera->GetComponentID());
+    const auto worldMesh = std::find_if(maskedFrame->DrawCalls().drawCalls.begin(),
+                                      maskedFrame->DrawCalls().drawCalls.end(),
+                                      [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); });
+    assert(worldMesh != maskedFrame->DrawCalls().drawCalls.end() && worldMesh->frustumVisible);
+    const auto maskedResult = CullView(bridge, leftCamera, false);
+    const auto &maskedDraws = maskedResult.visibleDrawCallsRef ? *maskedResult.visibleDrawCallsRef
+                                                              : maskedResult.visibleDrawCalls;
+    assert(std::none_of(maskedDraws.begin(), maskedDraws.end(),
+                        [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); }));
+    leftCube->SetLayer(0);
+    leftCamera->SetCullingMask(~uint32_t{0});
+    bridge.PrepareFrame(false);
+    leftResult = CullView(bridge, leftCamera, false);
+    rightResult = CullView(bridge, rightCamera, false);
 
     // Renderer-local material parameters are dynamic draw payload, not camera
     // visibility. A camera-local compact list must patch the immutable block
     // from the newest RenderWorld publication before reusing its cull result.
     MeshRenderer *leftRenderer = leftCube->GetComponent<MeshRenderer>();
     // A custom near plane affects native culling without altering the other
-    // camera; reset restores the ordinary projection immediately.
+    // camera; the next publication adopts either the override or its reset.
     const auto originalLeftProjection = leftCamera->GetProjectionMatrix();
     leftCamera->SetProjectionMatrix(leftCamera->CalculateObliqueMatrix(glm::vec4(0, 0, 1, -6)));
-    const auto clippedLeft = bridge.CullAndBuildForCamera(leftCamera, false);
+    bridge.PrepareFrame(false);
+    const auto clippedLeft = CullView(bridge, leftCamera, false);
     assert(clippedLeft.visibleDrawCallsRef);
     assert(std::none_of(clippedLeft.visibleDrawCallsRef->begin(), clippedLeft.visibleDrawCallsRef->end(),
                         [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
-    const auto untouchedRight = bridge.CullAndBuildForCamera(rightCamera, false);
+    const auto untouchedRight = CullView(bridge, rightCamera, false);
     assert(untouchedRight.visibleListRevision == rightResult.visibleListRevision);
+    assert(untouchedRight.visibleDrawCallsRef == rightResult.visibleDrawCallsRef);
+    assert(untouchedRight.worldOwner->ContentRevision() == rightResult.worldOwner->ContentRevision());
+    assert(untouchedRight.worldOwner->MeshMaterialRevision() == rightResult.worldOwner->MeshMaterialRevision());
 
     auto clonedLeft = leftCamera->Clone();
     const auto *clonedCamera = static_cast<const Camera *>(clonedLeft.get());
@@ -502,14 +602,16 @@ int main()
     assert(clonedCamera->GetProjectionMatrix() == leftCamera->GetProjectionMatrix());
     leftCamera->ResetProjectionMatrix();
     assert(leftCamera->GetProjectionMatrix() == originalLeftProjection);
-    const auto restoredLeft = bridge.CullAndBuildForCamera(leftCamera, false);
+    bridge.PrepareFrame(false);
+    const auto restoredLeft = CullView(bridge, leftCamera, false);
     assert(std::any_of(restoredLeft.visibleDrawCallsRef->begin(), restoredLeft.visibleDrawCallsRef->end(),
                        [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
 
     // A view override can look elsewhere without mutating the scene Transform.
     leftCamera->SetViewMatrix(rightCamera->GetViewMatrix());
     leftCamera->SetInvertCulling(true);
-    const auto overridden = bridge.CullAndBuildForCamera(leftCamera, false);
+    bridge.PrepareFrame(false);
+    const auto overridden = CullView(bridge, leftCamera, false);
     assert(overridden.visibleDrawCallsRef);
     assert(std::any_of(overridden.visibleDrawCallsRef->begin(), overridden.visibleDrawCallsRef->end(),
                        [rightCube](const DrawCall &draw) { return draw.objectId == rightCube->GetID(); }));
@@ -523,15 +625,19 @@ int main()
     assert(viewCloneCamera->GetViewMatrix() == rightCamera->GetViewMatrix());
     assert(viewCloneCamera->GetCameraToWorldMatrix() == leftCamera->GetCameraToWorldMatrix());
     assert(!rightCamera->HasCustomViewMatrix() && !rightCamera->GetInvertCulling());
-    const auto stillRight = bridge.CullAndBuildForCamera(rightCamera, false);
+    const auto stillRight = CullView(bridge, rightCamera, false);
     assert(stillRight.visibleListRevision == untouchedRight.visibleListRevision);
     leftCamera->ResetViewMatrix();
     leftCamera->SetInvertCulling(false);
 
     auto sharedMaterial = InxMaterial::CreateDefaultLit();
+    // This CPU culling fixture authors its own parameter declaration; shader
+    // defaults are supplied by the renderer's compiler boundary in a project.
+    sharedMaterial->SetColor("base_color", glm::vec4(1.0f));
+    sharedMaterial->SetFloat("metallic", 0.0f);
     leftRenderer->SetMaterial(0, sharedMaterial);
     bridge.PrepareFrame(false);
-    CameraDrawCallResult leftMaterialAssigned = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult leftMaterialAssigned = CullView(bridge, leftCamera, false);
     const auto findLeftDraw = [leftCube](const CameraDrawCallResult &result) -> const DrawCall * {
         if (!result.visibleDrawCallsRef)
             return nullptr;
@@ -548,38 +654,39 @@ int main()
     leftRenderer->SetCastShadows(false);
     leftRenderer->SetReceivesShadows(false);
     bridge.PrepareFrame(false);
-    const auto noShadows = bridge.CullAndBuildForCamera(leftCamera, false);
+    const auto noShadows = CullView(bridge, leftCamera, false);
     const DrawCall *shadowDisabled = findLeftDraw(noShadows);
     assert(shadowDisabled && !shadowDisabled->castsShadows && !shadowDisabled->receivesShadows);
     leftRenderer->SetCastShadows(true);
     leftRenderer->SetReceivesShadows(true);
     bridge.PrepareFrame(false);
-    const auto restoredShadows = bridge.CullAndBuildForCamera(leftCamera, false);
+    const auto restoredShadows = CullView(bridge, leftCamera, false);
     const DrawCall *shadowRestored = findLeftDraw(restoredShadows);
     assert(shadowRestored && shadowRestored->castsShadows && shadowRestored->receivesShadows);
     bool rejectedNonFiniteOverride = false;
     try {
-        leftRenderer->SetParameter(0, "baseColor", glm::vec4(0.1f, std::numeric_limits<float>::infinity(), 0.2f, 1.0f),
+        leftRenderer->SetParameter(0, "base_color", glm::vec4(0.1f, std::numeric_limits<float>::infinity(), 0.2f, 1.0f),
                                    false);
     } catch (const std::invalid_argument &) {
         rejectedNonFiniteOverride = true;
     }
     assert(rejectedNonFiniteOverride && !leftRenderer->GetParameterBlock(0));
-    leftRenderer->SetParameter(0, "baseColor", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
+    leftRenderer->SetParameter(0, "base_color", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
     const auto stableRuntimePublication = leftRenderer->GetParameterBlock(0);
     assert(stableRuntimePublication);
-    leftRenderer->SetParameter(0, "baseColor", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
+    leftRenderer->SetParameter(0, "base_color", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
     assert(leftRenderer->GetParameterBlock(0) == stableRuntimePublication);
-    leftRenderer->SetParameter(0, "baseColor", glm::vec4(0.8f, 0.2f, 0.1f, 1.0f), false, "animation");
+    leftRenderer->SetParameter(0, "base_color", glm::vec4(0.8f, 0.2f, 0.1f, 1.0f), false, "animation");
     const auto laterOwnerPublication = leftRenderer->GetParameterBlock(0);
     assert(laterOwnerPublication && laterOwnerPublication != stableRuntimePublication);
     // Repeating script's own value is not a no-op after another owner wrote
     // the field: actual write order remains authoritative.
-    leftRenderer->SetParameter(0, "baseColor", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
+    leftRenderer->SetParameter(0, "base_color", glm::vec4(0.1f, 0.8f, 0.2f, 1.0f), false);
     assert(leftRenderer->GetParameterBlock(0) != laterOwnerPublication);
-    assert(std::get<glm::vec4>(leftRenderer->GetParameter(0, "baseColor")->value) == glm::vec4(0.1f, 0.8f, 0.2f, 1.0f));
+    assert(std::get<glm::vec4>(leftRenderer->GetParameter(0, "base_color")->value) ==
+           glm::vec4(0.1f, 0.8f, 0.2f, 1.0f));
     bridge.PrepareFrame(false);
-    CameraDrawCallResult leftParameterChanged = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult leftParameterChanged = CullView(bridge, leftCamera, false);
     const DrawCall *afterParameter = findLeftDraw(leftParameterChanged);
     assert(afterParameter && afterParameter->parameterBlock);
     assert(afterParameter->parameterBlock == leftRenderer->GetParameterBlock(0));
@@ -617,28 +724,28 @@ int main()
     twoSlotRenderer->SetMeshAsset(twoSlotMeshGuid, twoSlotMesh);
     twoSlotRenderer->SetMaterial(0, sharedMaterial);
     twoSlotRenderer->SetMaterial(1, sharedMaterial);
-    twoSlotRenderer->SetParameter(0, "baseColor", glm::vec4(0.8f, 0.1f, 0.1f, 1.0f), true);
-    twoSlotRenderer->SetParameter(1, "baseColor", glm::vec4(0.1f, 0.8f, 0.1f, 1.0f), true);
+    twoSlotRenderer->SetParameter(0, "base_color", glm::vec4(0.8f, 0.1f, 0.1f, 1.0f), true);
+    twoSlotRenderer->SetParameter(1, "base_color", glm::vec4(0.1f, 0.8f, 0.1f, 1.0f), true);
     const auto stablePersistentPublication = twoSlotRenderer->GetParameterBlock(1);
-    twoSlotRenderer->SetParameter(1, "baseColor", glm::vec4(0.1f, 0.8f, 0.1f, 1.0f), true);
+    twoSlotRenderer->SetParameter(1, "base_color", glm::vec4(0.1f, 0.8f, 0.1f, 1.0f), true);
     assert(twoSlotRenderer->GetParameterBlock(1) == stablePersistentPublication);
     twoSlotRenderer->SetParameter(1, "metallic", 0.65f, false, "play-runtime");
     auto rendererClone = twoSlotRenderer->Clone();
     auto *clonedRenderer = static_cast<MeshRenderer *>(rendererClone.get());
-    assert(clonedRenderer->GetParameter(1, "baseColor", true));
+    assert(clonedRenderer->GetParameter(1, "base_color", true));
     assert(!clonedRenderer->GetParameter(1, "metallic"));
     const auto serializedRenderer = twoSlotRenderer->SerializeDocument();
     assert(serializedRenderer.contains("parameterOverrides"));
-    assert(serializedRenderer["parameterOverrides"][1].contains("baseColor"));
+    assert(serializedRenderer["parameterOverrides"][1].contains("base_color"));
     assert(!serializedRenderer["parameterOverrides"][1].contains("metallic"));
     MeshRenderer restoredRenderer;
     assert(restoredRenderer.DeserializeDocument(serializedRenderer));
-    assert(restoredRenderer.GetParameter(1, "baseColor", true));
+    assert(restoredRenderer.GetParameter(1, "base_color", true));
     assert(!restoredRenderer.GetParameter(1, "metallic"));
     assert(twoSlotRenderer->RemoveParameter(1, "metallic", false, "play-runtime"));
     const auto slotOneBlock = twoSlotRenderer->GetParameterBlock(1);
     bridge.PrepareFrame(false);
-    CameraDrawCallResult twoSlotResult = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult twoSlotResult = CullView(bridge, leftCamera, false);
     std::vector<const DrawCall *> twoSlotDraws;
     for (const DrawCall &draw : *twoSlotResult.visibleDrawCallsRef) {
         if (draw.objectId == twoSlotObject->GetID())
@@ -650,29 +757,31 @@ int main()
     assert(twoSlotDraws[0]->materialSlot == 0 &&
            twoSlotDraws[0]->parameterBlock == twoSlotRenderer->GetParameterBlock(0));
     assert(twoSlotDraws[1]->materialSlot == 1 && twoSlotDraws[1]->parameterBlock == slotOneBlock);
-    assert(twoSlotDraws[0]->material == sharedMaterial && twoSlotDraws[1]->material == sharedMaterial);
+    assert(twoSlotDraws[0]->material == twoSlotDraws[1]->material);
+    assert(twoSlotDraws[0]->material != sharedMaterial);
+    assert(twoSlotDraws[0]->material->IsRenderPublication());
 
     auto texturedMaterial = sharedMaterial->Clone();
-    texturedMaterial->SetTextureGuid("texSampler", "white");
+    texturedMaterial->SetTextureGuid("albedo_map", "white");
     twoSlotRenderer->SetMaterial(0, texturedMaterial);
-    twoSlotRenderer->SetParameter(0, "texSampler", std::string("white"), false, "gameplay");
+    twoSlotRenderer->SetParameter(0, "albedo_map", std::string("white"), false, "gameplay");
     const auto textureBlockBeforeReload = twoSlotRenderer->GetParameterBlock(0);
     twoSlotRenderer->OnParameterTextureAssetEvent("white", AssetEvent::Modified);
     const auto textureBlockAfterReload = twoSlotRenderer->GetParameterBlock(0);
     assert(textureBlockAfterReload && textureBlockAfterReload != textureBlockBeforeReload);
-    assert(std::get<std::string>(textureBlockAfterReload->properties.at("texSampler").value) == "white");
+    assert(std::get<std::string>(textureBlockAfterReload->properties.at("albedo_map").value) == "white");
     // A delete publishes another generation while already captured draw data
     // retains the prior generation until its GPU submission can retire.
     twoSlotRenderer->OnParameterTextureAssetEvent("white", AssetEvent::Deleted);
     const auto textureBlockAfterDelete = twoSlotRenderer->GetParameterBlock(0);
     assert(textureBlockAfterDelete && textureBlockAfterDelete != textureBlockAfterReload);
-    assert(std::get<std::string>(textureBlockBeforeReload->properties.at("texSampler").value) == "white");
-    assert(std::get<std::string>(textureBlockAfterReload->properties.at("texSampler").value) == "white");
-    assert(twoSlotRenderer->RemoveParameter(0, "texSampler", false, "gameplay"));
+    assert(std::get<std::string>(textureBlockBeforeReload->properties.at("albedo_map").value) == "white");
+    assert(std::get<std::string>(textureBlockAfterReload->properties.at("albedo_map").value) == "white");
+    assert(twoSlotRenderer->RemoveParameter(0, "albedo_map", false, "gameplay"));
 
-    assert(twoSlotRenderer->RemoveParameter(0, "baseColor", true));
+    assert(twoSlotRenderer->RemoveParameter(0, "base_color", true));
     bridge.PrepareFrame(false);
-    CameraDrawCallResult oneSlotRemoved = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult oneSlotRemoved = CullView(bridge, leftCamera, false);
     twoSlotDraws.clear();
     for (const DrawCall &draw : *oneSlotRemoved.visibleDrawCallsRef) {
         if (draw.objectId == twoSlotObject->GetID())
@@ -689,7 +798,7 @@ int main()
     // cached submission, or Game View will keep the first (bind) pose.
     manager.NotifyMeshRendererContentChanged(leftRenderer);
     bridge.PrepareFrame(false);
-    CameraDrawCallResult leftContentChanged = bridge.CullAndBuildForCamera(leftCamera, false);
+    CameraDrawCallResult leftContentChanged = CullView(bridge, leftCamera, false);
     assert(leftContentChanged.visibleDrawCallsRef);
     assert(std::any_of(leftContentChanged.visibleDrawCallsRef->begin(), leftContentChanged.visibleDrawCallsRef->end(),
                        [leftCube](const DrawCall &draw) { return draw.objectId == leftCube->GetID(); }));
@@ -699,7 +808,7 @@ int main()
     // Transform must not leave the old world bounds in the camera cache.
     dynamicLine->SetPositions({glm::vec3(99.5f, 0.0f, 0.0f), glm::vec3(100.5f, 0.0f, 0.0f)});
     bridge.PrepareFrame(false);
-    CameraDrawCallResult rightAfterLineMove = bridge.CullAndBuildForCamera(rightCamera, false);
+    CameraDrawCallResult rightAfterLineMove = CullView(bridge, rightCamera, false);
     assert(rightAfterLineMove.visibleDrawCallsRef);
     assert(
         std::any_of(rightAfterLineMove.visibleDrawCallsRef->begin(), rightAfterLineMove.visibleDrawCallsRef->end(),
@@ -819,8 +928,7 @@ int main()
     GameObject *importRoot = scene->CreateGameObject("ImportedCharacter");
     importRoot->SetParent(importParent, false);
     importRoot->GetTransform()->SetLocalPosition({1.0f, 0.5f, -0.25f});
-    importRoot->GetTransform()->SetLocalRotation(
-        glm::angleAxis(glm::radians(-21.0f), glm::vec3(0.0f, 0.0f, 1.0f)));
+    importRoot->GetTransform()->SetLocalRotation(glm::angleAxis(glm::radians(-21.0f), glm::vec3(0.0f, 0.0f, 1.0f)));
     auto *skeleton = importRoot->AddComponent<SkeletonInstance>();
     skeleton->SetSourceModelGuid(importedGuid);
     GameObject *importChild = scene->CreateGameObject("ImportedNearNode");
@@ -859,18 +967,72 @@ int main()
     offscreenCaster->SetLayer(2);
     leftCamera->SetCullingMask(1u);
     bridge.PrepareFrame(false);
-    const auto maskedShadows = bridge.CullAndBuildForCamera(leftCamera, true);
+    const auto maskedShadows = CullView(bridge, leftCamera, true);
     assert(maskedShadows.visibleDrawCallsRef && maskedShadows.shadowDrawCallsRef);
     assert(std::none_of(maskedShadows.visibleDrawCallsRef->begin(), maskedShadows.visibleDrawCallsRef->end(),
                         [offscreenCaster](const DrawCall &draw) { return draw.objectId == offscreenCaster->GetID(); }));
     assert(std::any_of(maskedShadows.shadowDrawCallsRef->begin(), maskedShadows.shadowDrawCallsRef->end(),
                        [offscreenCaster](const DrawCall &draw) { return draw.objectId == offscreenCaster->GetID(); }));
-    const auto cachedMaskedShadows = bridge.CullAndBuildForCamera(leftCamera, true);
+    const auto cachedMaskedShadows = CullView(bridge, leftCamera, true);
     assert(cachedMaskedShadows.visibleListRevision == maskedShadows.visibleListRevision);
     assert(cachedMaskedShadows.shadowDrawCallsRef == maskedShadows.shadowDrawCallsRef);
     assert(cachedMaskedShadows.shadowListRevision == maskedShadows.shadowListRevision);
     assert(cachedMaskedShadows.shadowListRevision != 0);
-    const auto withoutShadows = bridge.CullAndBuildForCamera(leftCamera, false);
+
+    // Shadow buffer readiness uses this publication revision: an off-camera
+    // object can enter light demand by changing its cast flag, pose or layer
+    // while its own mesh bindings remain unchanged. The whole-world mesh
+    // identity may change because unrelated private inline meshes acquire new
+    // captured storage while these old publications are retained.
+    const auto findOffscreenShadow = [offscreenCaster](const CameraDrawCallResult &result) -> const DrawCall & {
+        assert(result.shadowDrawCallsRef);
+        const auto found =
+            std::find_if(result.shadowDrawCallsRef->begin(), result.shadowDrawCallsRef->end(),
+                         [offscreenCaster](const DrawCall &draw) { return draw.objectId == offscreenCaster->GetID(); });
+        assert(found != result.shadowDrawCallsRef->end());
+        return *found;
+    };
+    const auto sameCasterGeometry = [&](const CameraDrawCallResult &result) {
+        const auto &original = findOffscreenShadow(maskedShadows);
+        const auto &current = findOffscreenShadow(result);
+        assert(current.objectId == original.objectId);
+        assert(current.meshVertices == original.meshVertices && current.meshIndices == original.meshIndices);
+        assert(current.meshVertexBuffer == original.meshVertexBuffer);
+        assert(current.meshAssetGuid == original.meshAssetGuid && current.meshRuntimeVersion == original.meshRuntimeVersion);
+        assert(current.meshUsesDetachedStorage == original.meshUsesDetachedStorage);
+        assert(current.meshIndexFormat == original.meshIndexFormat && current.meshGeometryView == original.meshGeometryView);
+    };
+    auto *offscreenRenderer = offscreenCaster->GetComponent<MeshRenderer>();
+    assert(offscreenRenderer && findOffscreenShadow(maskedShadows).castsShadows);
+    offscreenRenderer->SetCastShadows(false);
+    bridge.PrepareFrame(false);
+    const auto disabledCaster = CullView(bridge, leftCamera, true);
+    assert(disabledCaster.shadowListRevision != maskedShadows.shadowListRevision);
+    sameCasterGeometry(disabledCaster);
+    assert(!findOffscreenShadow(disabledCaster).castsShadows);
+    assert(findOffscreenShadow(maskedShadows).castsShadows);
+
+    offscreenRenderer->SetCastShadows(true);
+    bridge.PrepareFrame(false);
+    const auto enabledCaster = CullView(bridge, leftCamera, true);
+    assert(enabledCaster.shadowListRevision != disabledCaster.shadowListRevision);
+    sameCasterGeometry(enabledCaster);
+    assert(findOffscreenShadow(enabledCaster).castsShadows);
+
+    offscreenCaster->GetTransform()->SetPosition({-4.0f, 3.0f, -2.5f});
+    bridge.PrepareFrame(false);
+    const auto movedCaster = CullView(bridge, leftCamera, true);
+    assert(movedCaster.shadowListRevision != enabledCaster.shadowListRevision);
+    sameCasterGeometry(movedCaster);
+    assert(findOffscreenShadow(movedCaster).worldBounds.min != findOffscreenShadow(enabledCaster).worldBounds.min);
+
+    offscreenCaster->SetLayer(3);
+    bridge.PrepareFrame(false);
+    const auto relayeredCaster = CullView(bridge, leftCamera, true);
+    assert(relayeredCaster.shadowListRevision != movedCaster.shadowListRevision);
+    sameCasterGeometry(relayeredCaster);
+    assert(findOffscreenShadow(relayeredCaster).layerMask != findOffscreenShadow(movedCaster).layerMask);
+    const auto withoutShadows = CullView(bridge, leftCamera, false);
     assert(!withoutShadows.shadowDrawCallsRef && withoutShadows.shadowDrawCalls.empty());
     leftCamera->SetCullingMask(0xFFFFFFFFu);
     scene->DestroyGameObject(offscreenCaster);
@@ -882,6 +1044,16 @@ int main()
     TestAnimatedBoundsInvalidateBothCameraCaches(registry, manager);
     TestResidentLightShadows(manager);
     TestEffectiveProjectionShadowCoverage(manager);
+    RenderViewData zoom;
+    zoom.projection = glm::perspective(glm::radians(40.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+    auto next = zoom;
+    next.projection = glm::perspective(glm::radians(40.05f), 16.0f / 9.0f, 0.1f, 100.0f);
+    assert(!IsRenderViewCut(zoom, next));
+    next.projection = glm::perspective(glm::radians(70.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+    assert(IsRenderViewCut(zoom, next));
+    next = zoom;
+    ++next.temporalHistoryRevision;
+    assert(IsRenderViewCut(zoom, next));
     registry.Shutdown();
     return 0;
 }

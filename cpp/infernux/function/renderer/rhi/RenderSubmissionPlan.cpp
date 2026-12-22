@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace infernux::rhi
 {
@@ -14,6 +13,25 @@ bool SameBatchIdentity(const SubmissionBatch &batch, const SubmissionWorkItem &i
 {
     return batch.device == item.device && batch.queue == item.queue && batch.domain == item.domain &&
            batch.view == item.view;
+}
+
+bool CoversWaitStages(PipelineStage existing, PipelineStage required) noexcept
+{
+    // A wait with no explicit stage is lowered conservatively by the queue.
+    if (existing == PipelineStage::None || HasAny(existing, PipelineStage::AllCommands))
+        return true;
+    if (required == PipelineStage::None || HasAny(required, PipelineStage::AllCommands))
+        return false;
+    if (HasAny(existing, PipelineStage::AllGraphics))
+        existing = existing | PipelineStage::DrawIndirect | PipelineStage::VertexInput | PipelineStage::VertexShader |
+                   PipelineStage::FragmentShader | PipelineStage::EarlyDepth | PipelineStage::LateDepth |
+                   PipelineStage::ColorOutput;
+    return (existing & required) == required;
+}
+
+PipelineStage MergeWaitStages(PipelineStage first, PipelineStage second) noexcept
+{
+    return first == PipelineStage::None || second == PipelineStage::None ? PipelineStage::None : first | second;
 }
 
 } // namespace
@@ -51,21 +69,28 @@ ComposedSubmissionRange SubmissionPlanComposer::Append(const SubmissionPlan &sou
     for (size_t index = 0; index < source.batches.size(); ++index) {
         const SubmissionBatch &batch = source.batches[index];
         std::vector<uint32_t> dependencies;
+        std::vector<PipelineStage> dependencyWaitStages;
         dependencies.reserve(batch.waitsFor.size() + externalDependencies.size() + 1);
+        dependencyWaitStages.reserve(dependencies.capacity());
         if (batch.queuePredecessor != InvalidSubmissionBatchIndex && batch.queuePredecessor < source.batches.size()) {
             dependencies.push_back(result.workItems[batch.queuePredecessor]);
+            dependencyWaitStages.push_back(PipelineStage::None);
             hasInternalPredecessor[index] = true;
             hasInternalConsumer[batch.queuePredecessor] = true;
         }
 
-        PipelineStage waitStages = PipelineStage::None;
         for (const SubmissionBatchDependency &dependency : batch.waitsFor) {
             if (dependency.sourceBatch >= source.batches.size())
                 continue;
             const uint32_t sourceWorkItem = result.workItems[dependency.sourceBatch];
-            if (std::find(dependencies.begin(), dependencies.end(), sourceWorkItem) == dependencies.end())
+            const auto prior = std::find(dependencies.begin(), dependencies.end(), sourceWorkItem);
+            if (prior == dependencies.end()) {
                 dependencies.push_back(sourceWorkItem);
-            waitStages = waitStages | dependency.waitStages;
+                dependencyWaitStages.push_back(dependency.waitStages);
+            } else {
+                auto &stages = dependencyWaitStages[prior - dependencies.begin()];
+                stages = MergeWaitStages(stages, dependency.waitStages);
+            }
             hasInternalPredecessor[index] = true;
             hasInternalConsumer[dependency.sourceBatch] = true;
         }
@@ -74,15 +99,13 @@ ComposedSubmissionRange SubmissionPlanComposer::Append(const SubmissionPlan &sou
             dependencies.insert(dependencies.end(), externalDependencies.begin(), externalDependencies.end());
             // These dependencies precede the whole graph (including ownership
             // acquires and initial image transitions), not just shader work.
-            if (!externalDependencies.empty())
-                waitStages = PipelineStage::AllCommands;
+            dependencyWaitStages.resize(dependencies.size(), PipelineStage::AllCommands);
             result.roots.push_back(result.workItems[index]);
         }
-        if (waitStages == PipelineStage::None)
-            waitStages = batch.queue == QueueRole::Compute ? PipelineStage::ComputeShader : PipelineStage::AllCommands;
 
-        m_workItems.push_back({result.workItems[index], batch.device, batch.queue, batch.domain, batch.view, waitStages,
-                               std::move(dependencies), true, batch.diagnosticName});
+        m_workItems.push_back({result.workItems[index], batch.device, batch.queue, batch.domain, batch.view,
+                               PipelineStage::AllCommands, std::move(dependencies), true, batch.diagnosticName,
+                               std::move(dependencyWaitStages)});
     }
 
     for (size_t index = 0; index < source.batches.size(); ++index) {
@@ -107,6 +130,7 @@ bool BuildSubmissionPlan(const std::vector<SubmissionWorkItem> &workItems, Submi
     std::unordered_map<uint32_t, uint32_t> itemToBatch;
     itemToBatch.reserve(workItems.size());
     std::unordered_map<uint64_t, uint32_t> previousQueueBatch;
+    std::vector<SubmissionBatchDependency> waits;
 
     for (const SubmissionWorkItem &item : workItems) {
         if (item.device == InvalidDeviceId) {
@@ -124,14 +148,60 @@ bool BuildSubmissionPlan(const std::vector<SubmissionWorkItem> &workItems, Submi
             output.Clear();
             return false;
         }
+        const bool hasDependencyStages = !item.dependencyWaitStages.empty();
+        if (hasDependencyStages && item.dependencyWaitStages.size() != item.dependencies.size()) {
+            error = "submission work item " + std::to_string(item.id) + " has mismatched dependency stages";
+            output.Clear();
+            return false;
+        }
 
-        if (output.batches.empty() || item.forceBatchBoundary || !SameBatchIdentity(output.batches.back(), item)) {
+        waits.clear();
+        for (size_t index = 0; index < item.dependencies.size(); ++index) {
+            const uint32_t dependencyId = item.dependencies[index];
+            const auto sourceMapping = itemToBatch.find(dependencyId);
+            if (sourceMapping == itemToBatch.end()) {
+                error = "submission work item " + std::to_string(item.id) + " depends on unknown or later item " +
+                        std::to_string(dependencyId);
+                output.Clear();
+                return false;
+            }
+            const auto source = sourceMapping->second;
+            const auto &sourceBatch = output.batches[source];
+            if (sourceBatch.device != item.device) {
+                error = "submission dependency " + std::to_string(dependencyId) + " -> " + std::to_string(item.id) +
+                        " crosses devices without an explicit transfer";
+                output.Clear();
+                return false;
+            }
+            if (sourceBatch.queue == item.queue)
+                continue;
+            const auto stages = hasDependencyStages ? item.dependencyWaitStages[index] : item.waitStages;
+            const auto existing = std::find_if(waits.begin(), waits.end(),
+                                               [source](const auto &wait) { return wait.sourceBatch == source; });
+            if (existing == waits.end())
+                waits.push_back({source, stages});
+            else
+                existing->waitStages = MergeWaitStages(existing->waitStages, stages);
+        }
+
+        // A later pass must not broaden the wait in front of earlier work.
+        const auto requiresNewWait = [&](const SubmissionBatch &batch) {
+            return std::any_of(waits.begin(), waits.end(), [&](const auto &wait) {
+                return std::none_of(batch.waitsFor.begin(), batch.waitsFor.end(), [&](const auto &existing) {
+                    return existing.sourceBatch == wait.sourceBatch &&
+                           CoversWaitStages(existing.waitStages, wait.waitStages);
+                });
+            });
+        };
+        if (output.batches.empty() || item.forceBatchBoundary || !SameBatchIdentity(output.batches.back(), item) ||
+            requiresNewWait(output.batches.back())) {
             SubmissionBatch batch;
             batch.index = static_cast<uint32_t>(output.batches.size());
             batch.device = item.device;
             batch.queue = item.queue;
             batch.domain = item.domain;
             batch.view = item.view;
+            batch.waitsFor = waits;
 
             const uint64_t queueKey = (static_cast<uint64_t>(item.device) << 8u) | static_cast<uint64_t>(item.queue);
             const auto previous = previousQueueBatch.find(queueKey);
@@ -149,39 +219,6 @@ bool BuildSubmissionPlan(const std::vector<SubmissionWorkItem> &workItems, Submi
             targetBatch.diagnosticName += item.diagnosticName;
         }
         itemToBatch.emplace(item.id, targetBatch.index);
-
-        for (const uint32_t dependencyId : item.dependencies) {
-            const auto sourceMapping = itemToBatch.find(dependencyId);
-            if (sourceMapping == itemToBatch.end()) {
-                error = "submission work item " + std::to_string(item.id) + " depends on unknown or later item " +
-                        std::to_string(dependencyId);
-                output.Clear();
-                return false;
-            }
-
-            const uint32_t sourceBatchIndex = sourceMapping->second;
-            if (sourceBatchIndex == targetBatch.index)
-                continue;
-            const SubmissionBatch &sourceBatch = output.batches[sourceBatchIndex];
-            if (sourceBatch.device != targetBatch.device) {
-                error = "submission dependency " + std::to_string(dependencyId) + " -> " + std::to_string(item.id) +
-                        " crosses devices without an explicit transfer";
-                output.Clear();
-                return false;
-            }
-            if (sourceBatch.queue == targetBatch.queue)
-                continue;
-
-            const auto existing = std::find_if(targetBatch.waitsFor.begin(), targetBatch.waitsFor.end(),
-                                               [&](const SubmissionBatchDependency &dependency) {
-                                                   return dependency.sourceBatch == sourceBatchIndex;
-                                               });
-            if (existing == targetBatch.waitsFor.end()) {
-                targetBatch.waitsFor.push_back({sourceBatchIndex, item.waitStages});
-            } else {
-                existing->waitStages = existing->waitStages | item.waitStages;
-            }
-        }
     }
 
     return true;
@@ -192,18 +229,7 @@ SubmissionPlanStatistics AnalyzeSubmissionPlan(const SubmissionPlan &plan)
     SubmissionPlanStatistics result;
     result.batchCount = static_cast<uint32_t>(plan.batches.size());
     const size_t count = plan.batches.size();
-    std::vector<std::vector<bool>> ancestors(count, std::vector<bool>(count, false));
-
-    const auto inherit = [&](size_t batchIndex, uint32_t predecessor) {
-        if (predecessor >= batchIndex || predecessor >= count)
-            return;
-        ancestors[batchIndex][predecessor] = true;
-        for (size_t ancestor = 0; ancestor < count; ++ancestor)
-            ancestors[batchIndex][ancestor] = ancestors[batchIndex][ancestor] || ancestors[predecessor][ancestor];
-    };
-
-    for (size_t index = 0; index < count; ++index) {
-        const SubmissionBatch &batch = plan.batches[index];
+    for (const auto &batch : plan.batches) {
         switch (batch.queue) {
         case QueueRole::Graphics:
             ++result.graphicsBatchCount;
@@ -217,8 +243,22 @@ SubmissionPlanStatistics AnalyzeSubmissionPlan(const SubmissionPlan &plan)
         default:
             break;
         }
-        inherit(index, batch.queuePredecessor);
         result.crossQueueDependencyCount += static_cast<uint32_t>(batch.waitsFor.size());
+    }
+    if (!result.computeBatchCount || !result.graphicsBatchCount)
+        return result;
+
+    std::vector<std::vector<bool>> ancestors(count, std::vector<bool>(count, false));
+    const auto inherit = [&](size_t batchIndex, uint32_t predecessor) {
+        if (predecessor >= batchIndex)
+            return;
+        ancestors[batchIndex][predecessor] = true;
+        for (size_t ancestor = 0; ancestor < predecessor; ++ancestor)
+            ancestors[batchIndex][ancestor] = ancestors[batchIndex][ancestor] || ancestors[predecessor][ancestor];
+    };
+    for (size_t index = 0; index < count; ++index) {
+        const auto &batch = plan.batches[index];
+        inherit(index, batch.queuePredecessor);
         for (const SubmissionBatchDependency &dependency : batch.waitsFor)
             inherit(index, dependency.sourceBatch);
     }

@@ -41,8 +41,7 @@ pybind11::dict ToPythonInstantiationIds(const InstantiationIds &ids);
 
 using FloatArray = pybind11::array_t<float, pybind11::array::c_style | pybind11::array::forcecast>;
 
-// Shared creation helpers retain one primitive cache and one implementation of
-// model identity resolution across renderer and Scene bindings.
+// Shared creation helpers retain one primitive cache across Scene bindings.
 void GetPrimitiveMeshData(PrimitiveType type, const std::vector<Vertex> *&outVertices,
                           const std::vector<uint32_t> *&outIndices, const char *&outDefaultName);
 std::shared_ptr<InxMesh> GetBuiltinPrimitiveMeshAsset(const std::string &name);
@@ -52,9 +51,7 @@ pybind11::list CreatePrimitiveObjectsBatch(Scene *scene, PrimitiveType type, siz
 pybind11::object InstantiateGameObjectsBatch(Scene &scene, GameObject *source, const FloatArray &positions,
                                              const std::optional<FloatArray> &rotations,
                                              const std::optional<FloatArray> &scales, GameObject *parent,
-                                             bool instantiateInWorldSpace, bool returnObjects);
-std::string GetModelSubresourceId(const std::shared_ptr<const InxResourceMeta> &meta,
-                                  const std::vector<std::string> &path);
+                                             bool instantiateInWorldSpace, bool returnObjects, bool returnIds);
 GameObject *CreateModelObject(Scene *scene, const std::string &guid, const std::string &name);
 
 void BindUITransformDependencies(pybind11::module_ &m);

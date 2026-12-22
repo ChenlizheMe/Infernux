@@ -4,19 +4,15 @@ from __future__ import annotations
 
 import copy
 import fnmatch
-import inspect
 import re
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping
-
-from jsonschema import Draft202012Validator, SchemaError, ValidationError
-
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
 OPERATION_SCHEMA_ID = "infernux.operation"
 ENGINE_OPERATION_OWNER = "infernux/engine"
@@ -119,11 +115,21 @@ def capability_granted(required: str, granted: Iterable[str]) -> bool:
     return False
 
 
+# Grant sets of the local automation Host. Operations declare
+# ``<domain>.read`` or ``<domain>.write``; plugin operations choose their own
+# domain, so the Host grants the two access tiers for every domain rather
+# than enumerating domains. Observations only evaluate queries and therefore
+# hold the read tier alone. Any other capability tier is never granted.
+AUTOMATION_READ_CAPABILITIES: tuple[str, ...] = ("*.read",)
+AUTOMATION_CAPABILITIES: tuple[str, ...] = ("*.read", "*.write")
+
+
 class OperationRegistry:
     _instance: "OperationRegistry | None" = None
 
     def __init__(self) -> None:
         self._operations: dict[str, Operation] = {}
+        self._providers = {}
         self._revision = 0
         self._lock = threading.RLock()
         self._listeners: dict[str, Callable[[Mapping[str, object]], None]] = {}
@@ -140,6 +146,12 @@ class OperationRegistry:
             return self._revision
 
     def register(self, operation: Operation) -> bool:
+        from jsonschema import Draft202012Validator, SchemaError
+        from infernux.engine.reload.owners import owner_for
+
+        provider = owner_for(operation.handler)
+        if provider is not None and provider.closed:
+            raise OperationError("operation.unavailable", "Cannot register a retired source provider")
         try:
             Draft202012Validator.check_schema(_json_value(operation.schema.input_schema))
             Draft202012Validator.check_schema(_json_value(operation.schema.output_schema))
@@ -163,8 +175,11 @@ class OperationRegistry:
                         f"Operation is already owned by {current.owner}: {operation.schema.id}",
                     )
             self._operations[key] = operation
+            self._providers[key] = provider
             self._revision += 1
             revision = self._revision
+        if provider is not None:
+            provider.add_cleanup(lambda: self._retire_operation(operation))
         self._notify(
             {
                 "revision": revision,
@@ -175,12 +190,25 @@ class OperationRegistry:
         )
         return True
 
+    def _retire_operation(self, operation):
+        key = operation.schema.id.casefold()
+        with self._lock:
+            if self._operations.get(key) is not operation:
+                return
+            del self._operations[key]
+            del self._providers[key]
+            self._revision += 1
+            revision = self._revision
+        self._notify({"revision": revision, "action": "unregistered",
+                      "operations": [operation.schema.id], "owner": operation.owner})
+
     def unregister_owner(self, owner: str) -> int:
         with self._lock:
             keys = [key for key, value in self._operations.items() if value.owner == owner]
             operation_ids = [self._operations[key].schema.id for key in keys]
             for key in keys:
                 del self._operations[key]
+                del self._providers[key]
             if keys:
                 self._revision += 1
             revision = self._revision
@@ -201,6 +229,8 @@ class OperationRegistry:
         token = uuid.uuid4().hex
         with self._lock:
             self._listeners[token] = callback
+        from infernux.engine.reload.owners import own_cleanup
+        own_cleanup(callback, lambda: self.unsubscribe(token))
         return token
 
     def unsubscribe(self, token: str) -> bool:
@@ -268,8 +298,13 @@ class OperationRegistry:
         *,
         capabilities: Iterable[str] = (),
         expected_kind: OperationKind | str | None = None,
+        expected_provider: Operation | None = None,
     ) -> object:
-        operation = self.get(operation_id)
+        with self._lock:
+            operation = self.get(operation_id)
+            if expected_provider is not None and operation is not expected_provider:
+                raise OperationError("operation.provider_changed", "The selected operation provider was retired")
+            owner = self._providers[operation.schema.id.casefold()]
         if expected_kind and operation.schema.kind != OperationKind(expected_kind):
             raise OperationError(
                 "operation.kind_mismatch",
@@ -289,12 +324,24 @@ class OperationRegistry:
             )
         payload = dict(arguments or {})
         _validate_arguments(payload, operation.schema.input_schema)
+        from contextlib import nullcontext
+
+        def invoke():
+            with self._lock:
+                if self._operations.get(operation.schema.id) is not operation:
+                    raise OperationError("operation.provider_changed", "The selected operation provider was retired")
+            if owner is not None and not owner.active:
+                raise OperationError("operation.unavailable", f"Current provider is unavailable: {operation_id}")
+            with owner.enter() if owner is not None else nullcontext():
+                return operation.handler(**payload)
+
         try:
-            inspect.signature(operation.handler).bind(**payload)
-        except TypeError as exc:
-            raise OperationError("operation.invalid_arguments", str(exc)) from exc
-        try:
-            result = operation.handler(**payload)
+            if operation.schema.thread == "owner":
+                from .operation_support import on_editor
+
+                result = on_editor(operation.schema.id, invoke)
+            else:
+                result = invoke()
             _validate_result(result, operation.schema.output_schema)
             return result
         except OperationError:
@@ -303,6 +350,10 @@ class OperationRegistry:
             raise OperationError(
                 "operation.failed", f"{type(exc).__name__}: {exc}"
             ) from exc
+        finally:
+            if operation.schema.kind is not OperationKind.QUERY:
+                from .queries import emit_signal
+                emit_signal("world.changed", {"operation": operation.schema.id})
 
     def execute_batch(
         self,
@@ -340,6 +391,18 @@ class _Job:
     future: Future
 
 
+class _JobExecutor(Protocol):
+    def __call__(
+        self,
+        operation_id: str,
+        arguments: Mapping[str, object],
+        /,
+        *,
+        capabilities: tuple[str, ...],
+        expected_provider: Operation,
+    ) -> object: ...
+
+
 class OperationJobRegistry:
     """Bounded asynchronous operation execution owned by one Host service."""
 
@@ -350,6 +413,8 @@ class OperationJobRegistry:
         max_workers: int = 4,
         max_jobs: int = 256,
     ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
         self.registry = registry
         self._max_jobs = max(1, int(max_jobs))
         self._executor = ThreadPoolExecutor(
@@ -365,10 +430,14 @@ class OperationJobRegistry:
         arguments: Mapping[str, object] | None = None,
         *,
         capabilities: Iterable[str] = (),
-        execute: Callable[..., object] | None = None,
+        execute: _JobExecutor | None = None,
         on_done: Callable[[Future], None] | None = None,
     ) -> str:
-        """Preserve caller context and notify retirement, including queued cancellation."""
+        """Preserve caller context and the provider selected when the job is queued.
+
+        A custom executor must pass the expected provider to the operation registry.
+        """
+        provider = self.registry.get(operation_id)
         with self._lock:
             if not self._accepting:
                 raise OperationError("job.stopped", "Operation job service is stopping")
@@ -391,12 +460,14 @@ class OperationJobRegistry:
                     f"Operation job service reached its {self._max_jobs}-job capacity",
                 )
             job_id = uuid.uuid4().hex
+            callback = self.registry.execute if execute is None else execute
             future = self._executor.submit(
                 copy_context().run,
-                self.registry.execute if execute is None else execute,
+                callback,
                 operation_id,
                 dict(arguments or {}),
                 capabilities=tuple(capabilities),
+                expected_provider=provider,
             )
             self._jobs[job_id] = _Job(job_id, operation_id, time.time(), future)
         if on_done is not None:
@@ -466,6 +537,8 @@ def _json_value(value):
 
 
 def _validate_arguments(arguments: Mapping[str, object], schema: Mapping[str, object]) -> None:
+    from jsonschema import Draft202012Validator, ValidationError
+
     try:
         Draft202012Validator(_json_value(schema)).validate(_json_value(arguments))
     except ValidationError as exc:
@@ -483,6 +556,8 @@ def _validate_result(result: object, schema: Mapping[str, object]) -> None:
 
 
 __all__ = [
+    "AUTOMATION_CAPABILITIES",
+    "AUTOMATION_READ_CAPABILITIES",
     "OPERATION_SCHEMA_ID",
     "Operation",
     "OperationError",

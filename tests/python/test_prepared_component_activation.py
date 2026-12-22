@@ -9,6 +9,8 @@ from infernux.engine.component_restore import (
     deserialize_scene_document_transactionally,
 )
 from infernux.lib import AssetRegistry, SceneManager
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
+
 
 
 SOURCE = '''from infernux.components import InxComponent, serialized_field
@@ -55,7 +57,7 @@ def script(tmp_path):
 
 @pytest.mark.parametrize('prepared', [False, True])
 @pytest.mark.parametrize('edit_callbacks', [False, True])
-def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, prepared, edit_callbacks):
+def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, prepared, edit_callbacks, _physics_play):
     from infernux.components import InxComponent
 
     manager = SceneManager.instance()
@@ -87,8 +89,13 @@ def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, p
         owner.active = True
         assert events == []
 
-    manager.play()
-    expected = [('awake', False), ('enable', False)] if edit_callbacks else [('awake', True), ('enable', True)]
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        assert runtime.find("LifecycleBoundary") is not None
+        _physics_play.frames(1)
+    # Play owns a separate live instance, even for edit-mode scripts.
+    expected = [('awake', False), ('enable', False)] if edit_callbacks else []
+    expected += [('awake', True), ('enable', True)]
     assert events == expected + [('start', True)]
 
 
@@ -97,11 +104,10 @@ def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, p
     ('keep', True), ('keep', False), ('disable', True), ('enable', False),
     ('enable_disable', True), ('owner_disable', True), ('error', True),
 ])
-def test_publication_keeps_lifecycle_decisions(scene, script, drive, decision, authored):
+def test_publication_keeps_lifecycle_decisions(simulation, script, drive, decision, authored):
     path, guid, database = script
     manager = SceneManager.instance()
-    manager.play()
-    manager.pause()
+    scene = simulation.scene
     owner = scene.create_game_object('PreparedOwner')
     instance = load_and_create_component(str(path), asset_database=database,
                                          script_guid=guid, type_name='PreparedDecision')
@@ -139,8 +145,7 @@ def test_publication_keeps_lifecycle_decisions(scene, script, drive, decision, a
         # A full Scene transaction publishes an unstarted world. The runtime
         # scene service explicitly starts that world before its first frame.
         manager._start_scene_for_play(scene)
-    for _ in range(2):
-        manager.step(1.0 / 60.0)
+    simulation.frames(2)
     if expected_enabled and owner.active:
         expected_events += ['start', 'update', 'update']
     assert component.events == expected_events
@@ -150,8 +155,13 @@ def test_publication_keeps_lifecycle_decisions(scene, script, drive, decision, a
     component.decision = 'keep'
     component.enabled = True
     owner.active = True
-    for _ in range(2):
-        manager.step(1.0 / 60.0)
+    simulation.frames(2)
     assert component.events.count('awake') == 1
+    if decision == 'error':
+        # A failed Awake must not be bypassed by toggling enabled.
+        assert not component.enabled
+        assert component.events == ['awake']
+        assert str(component._initialization_error) == "expected prepared Awake failure"
+        return
     assert component.events.count('start') == 1
     assert component.events.count('update') == (4 if expected_enabled and decision != 'owner_disable' else 2)

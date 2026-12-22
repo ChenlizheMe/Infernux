@@ -2,12 +2,14 @@
 
 #include <function/renderer/InxRenderStruct.h>
 #include <function/resources/InxMaterial/MaterialProperty.h>
+#include <platform/filesystem/FileRevision.h>
 
 #include <glm/glm.hpp>
 
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,6 +21,7 @@ namespace infernux
 class InxSkinnedMesh;
 class InxMaterial;
 class InxResourceMeta;
+class ModelMeshIdentityIndex;
 
 /**
  * @brief A contiguous range within a shared vertex/index buffer.
@@ -31,7 +34,7 @@ struct SubMesh
 {
     uint32_t indexStart = 0;  ///< First index in the parent index array
     uint32_t indexCount = 0;  ///< Number of indices (must be a multiple of 3)
-    uint32_t vertexStart = 0; ///< First vertex in the parent vertex array (base-vertex offset)
+    uint32_t vertexStart = 0; ///< First vertex in the submesh's range; indices already address the parent array
     uint32_t vertexCount = 0; ///< Number of vertices referenced by this submesh
 
     uint32_t materialSlot = 0; ///< Material slot index (0-based, maps to MeshRenderer.materials[])
@@ -246,10 +249,9 @@ class InxMesh
     {
         return m_importedScale;
     }
-    void SetImportMetadata(std::shared_ptr<const InxResourceMeta> metadata) noexcept
-    {
-        m_importMetadata = std::move(metadata);
-    }
+    void SetImportMetadata(std::shared_ptr<const InxResourceMeta> metadata);
+    [[nodiscard]] const std::vector<std::string> *FindModelMeshPath(const std::string &identity) const;
+    [[nodiscard]] std::string FindModelMeshIdentity(const std::vector<std::string> &path) const;
     [[nodiscard]] const std::shared_ptr<const InxResourceMeta> &GetImportMetadata() const noexcept
     {
         return m_importMetadata;
@@ -425,6 +427,9 @@ class InxMesh
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
 
   private:
+    friend class AssetRegistry;
+    friend class MeshArtifact;
+
     std::string m_name;
     std::string m_guid;
     std::string m_filePath;
@@ -438,6 +443,8 @@ class InxMesh
     std::vector<ImportedModelNode> m_modelNodes;
     std::shared_ptr<const InxSkinnedMesh> m_skinnedData;
     std::shared_ptr<const InxResourceMeta> m_importMetadata;
+    std::shared_ptr<const ModelMeshIdentityIndex> m_modelMeshIdentities;
+    std::optional<FileRevision> m_primaryArtifactRevision;
     MeshIndexFormat m_indexFormat = MeshIndexFormat::Auto;
     MeshCompression m_compression = MeshCompression::Off;
     bool m_cpuReadable = true;

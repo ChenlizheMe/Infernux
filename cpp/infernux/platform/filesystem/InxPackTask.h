@@ -16,9 +16,8 @@ class FrameWorkOwner;
 
 namespace infernux::inxpack
 {
-/// One archive cursor driven by the existing IO worker domain. Resident
-/// inputs are immutable spans. Their owners stay alive until accepted work
-/// has retired, including when the task is destroyed while it is active.
+/// One archive writer on the IO domain. An inline host advances one bounded
+/// step per grant. Borrowed inputs stay alive until accepted work retires.
 class WriteTask
 {
   public:
@@ -64,8 +63,8 @@ class WriteTask
     void Dispatch(bool publish, size_t maximum, uint64_t targetNs = 0, bool handoff = false);
 };
 
-/// One read cursor on the IO worker domain. An entry fills a private buffer,
-/// produces bounded windows, or materializes a file for the native loader.
+/// One read cursor on the IO domain. Worker pools can stream between owner
+/// opportunities. An inline host advances one bounded window per grant.
 class ReadTask
 {
   public:

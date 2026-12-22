@@ -8,14 +8,11 @@
  * class with Raycast/RaycastAll methods.
  */
 
-// Jolt types are no longer exposed in collider headers — no Jolt include needed here
-// Except for gravity API which accesses PhysicsSystem directly.
-#include <Jolt/Jolt.h>
-#include <Jolt/Physics/PhysicsSystem.h>
-
 #include "BindingRegistration.h"
 #include "function/renderer/rhi/RhiComputeBuffer.h"
 #include "function/renderer/rhi/RhiComputeKernel.h"
+#include "function/renderer/rhi/RhiCpuComputeWork.h"
+#include "function/scene/ArticulationBody.h"
 #include "function/scene/BoxCollider.h"
 #include "function/scene/CapsuleCollider.h"
 #include "function/scene/Collider.h"
@@ -24,8 +21,10 @@
 #include "function/scene/DistanceJoint.h"
 #include "function/scene/FixedJoint.h"
 #include "function/scene/GameObject.h"
+#include "function/scene/HeightfieldCollider.h"
 #include "function/scene/HingeJoint.h"
 #include "function/scene/MeshCollider.h"
+#include "function/scene/PhysicsBody.h"
 #include "function/scene/Ragdoll.h"
 #include "function/scene/Rigidbody.h"
 #include "function/scene/SceneManager.h"
@@ -36,9 +35,12 @@
 #include "function/scene/SwingTwistJoint.h"
 #include "function/scene/TagLayerManager.h"
 #include "function/scene/physics/HingeJointBatch.h"
-#include "function/scene/physics/PhysicsContactListener.h"
+#include "function/scene/physics/PhysicsContactTypes.h"
+#include "function/scene/physics/PhysicsDeviceBufferRange.h"
+#include "function/scene/physics/PhysicsDeviceQueryOutput.h"
 #include "function/scene/physics/PhysicsWorld.h"
-#include <core/config/EngineConfig.h>
+#include "function/scene/physics/inxphygpu/InxPhyGpuConstraintAdjoint.h"
+#include "function/scene/physics/inxphygpu/InxPhyGpuStepBuilder.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -55,6 +57,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
+#include <tuple>
+#include <variant>
 
 namespace py = pybind11;
 
@@ -66,6 +70,41 @@ class ComponentBindingRegistry;
 
 namespace
 {
+struct RecordedConstraintWorld
+{
+    std::shared_ptr<const physics::inxphygpu::InxPhyGpuConstraintTape> tape;
+    uint32_t world;
+    uint64_t fixedStep;
+};
+
+std::optional<RecordedConstraintWorld> LatestRecordedConstraintWorld()
+{
+    uint32_t world = 0;
+    uint64_t fixedStep = 0;
+    auto tape = PhysicsWorld::Instance().GetInxPhyGpuConstraintTape(world, fixedStep);
+    if (!tape)
+        return std::nullopt;
+    return RecordedConstraintWorld{std::move(tape), world, fixedStep};
+}
+
+physics::inxphygpu::detail::StepBuilder InxPhyGpuAdjointBuilder(rhi::ComputeHost &host)
+{
+    const auto language = host.device.GetShaderSourceLanguage();
+    if (language != rhi::ShaderSourceLanguage::SpirV && language != rhi::ShaderSourceLanguage::Wgsl)
+        throw std::invalid_argument("Unsupported InxPhyGPU adjoint shader target");
+    const auto target = language == rhi::ShaderSourceLanguage::SpirV ? ShaderCodeTarget::SpirV : ShaderCodeTarget::Wgsl;
+    return {host, target, 1};
+}
+
+auto CreateInxPhyGpuAdjointKernels(rhi::ComputeHost &host, std::string_view module, std::string_view forward,
+                                   std::initializer_list<uint32_t> forwardBindings, std::string_view backward,
+                                   std::initializer_list<uint32_t> backwardBindings)
+{
+    auto builder = InxPhyGpuAdjointBuilder(host);
+    return std::make_pair(builder.Kernel(module, forward, forwardBindings),
+                          builder.Kernel(module, backward, backwardBindings));
+}
+
 uint32_t ResolveQueryLayerMask(const std::optional<uint32_t> &mask)
 {
     return mask ? *mask : PhysicsWorld::GetDefaultQueryLayerMask();
@@ -117,7 +156,7 @@ py::array GetPointVelocities(const Rigidbody &body, py::array points, py::array 
 void RequireDirectionAndDistance(const glm::vec3 &direction, float maxDistance)
 {
     RequireFinite(direction, "direction");
-    if (glm::dot(direction, direction) <= 1e-12f)
+    if (direction.x == 0 && direction.y == 0 && direction.z == 0)
         throw std::invalid_argument("direction must be non-zero");
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f)
         throw std::invalid_argument("max_distance must be finite and greater than zero");
@@ -147,16 +186,28 @@ py::array_t<T> RaycastBatchOutput(py::dict &output, const char *name, py::ssize_
     return py::reinterpret_borrow<py::array_t<T>>(value);
 }
 
-py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, float maxDistance,
-                      std::optional<uint32_t> requestedMask, bool queryTriggers, bool profileEnabled)
+void RequireDisjointRaycastBatchOutputs(const std::array<py::array, 9> &outputs, py::ssize_t count)
 {
-    const uint32_t layerMask = ResolveQueryLayerMask(requestedMask);
-    const auto profileNowNs = []() noexcept {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-    };
-    const uint64_t validationStartNs = profileEnabled ? profileNowNs() : 0;
+    if (count == 0)
+        return;
+    for (size_t index = 0; index < outputs.size(); ++index) {
+        const auto &array = outputs[index];
+        const auto begin = reinterpret_cast<uintptr_t>(array.data());
+        const auto bytes = static_cast<size_t>(count) * array.itemsize() *
+                           (array.ndim() == 2 ? static_cast<size_t>(array.shape(1)) : 1u);
+        for (size_t other = 0; other < index; ++other) {
+            const auto &previous = outputs[other];
+            const auto previousBegin = reinterpret_cast<uintptr_t>(previous.data());
+            const auto previousBytes = static_cast<size_t>(count) * previous.itemsize() *
+                                       (previous.ndim() == 2 ? static_cast<size_t>(previous.shape(1)) : 1u);
+            if (begin < previousBegin + previousBytes && previousBegin < begin + bytes)
+                throw py::value_error("Raycast batch output fields must not overlap");
+        }
+    }
+}
+
+const float *ValidateRaycastBatchInputs(const py::array &origins, const py::array &directions, float maxDistance)
+{
     RequireRaycastBatchInput(origins, "origins");
     RequireRaycastBatchInput(directions, "directions");
     if (origins.shape(0) != directions.shape(0))
@@ -178,7 +229,7 @@ py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, 
         const double lengthSq = static_cast<double>(direction.x) * direction.x +
                                 static_cast<double>(direction.y) * direction.y +
                                 static_cast<double>(direction.z) * direction.z;
-        if (!std::isfinite(lengthSq) || lengthSq <= 1e-12)
+        if (lengthSq == 0)
             throw std::invalid_argument("direction must be non-zero");
         directionsAlreadyNormalized = directionsAlreadyNormalized && lengthSq == 1.0;
     }
@@ -199,6 +250,23 @@ py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, 
         normalizedDirectionData = normalizedDirections.data();
     }
 
+    return normalizedDirectionData;
+}
+
+py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, float maxDistance,
+                      std::optional<uint32_t> requestedMask, bool queryTriggers, bool profileEnabled)
+{
+    const uint32_t layerMask = ResolveQueryLayerMask(requestedMask);
+    const auto profileNowNs = []() noexcept {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    };
+    const uint64_t validationStartNs = profileEnabled ? profileNowNs() : 0;
+    const float *normalizedDirectionData = ValidateRaycastBatchInputs(origins, directions, maxDistance);
+    const auto count = origins.shape(0);
+    const auto *originData = static_cast<const float *>(origins.data());
+
     auto hit = RaycastBatchOutput<uint8_t>(output, "hit", count);
     auto point = RaycastBatchOutput<float>(output, "point", count, 3);
     auto normal = RaycastBatchOutput<float>(output, "normal", count, 3);
@@ -208,6 +276,10 @@ py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, 
     auto triangleIndex = RaycastBatchOutput<uint32_t>(output, "triangle_index", count);
     auto colliderId = RaycastBatchOutput<uint64_t>(output, "collider_id", count);
     auto gameObjectId = RaycastBatchOutput<uint64_t>(output, "game_object_id", count);
+    // Each field publishes a different value. Reject aliases before syncing
+    // authoring state or writing any caller storage; capacity tails are untouched.
+    RequireDisjointRaycastBatchOutputs(
+        {hit, point, normal, distance, bodyId, subShapeId, triangleIndex, colliderId, gameObjectId}, count);
     const uint64_t validationEndNs = profileEnabled ? profileNowNs() : 0;
 
     static thread_local std::vector<RaycastHit> nativeHits;
@@ -218,21 +290,22 @@ py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, 
     RaycastBatchProfile nativeProfile;
     PhysicsWorld &physics = PhysicsWorld::Instance();
     const uint64_t syncStartNs = profileEnabled ? profileNowNs() : 0;
-    const bool synchronizedOnOwner = physics.PrepareRaycastBatchQuery();
+    const bool synchronizedOnOwner = count != 0 && physics.PrepareRaycastBatchQuery();
     const uint64_t syncNs = profileEnabled && synchronizedOnOwner ? profileNowNs() - syncStartNs : 0;
-    // Owner-thread authored state was published above while the GIL and engine
-    // owner context were intact. Background Python threads deliberately skip
-    // that step and consume the last complete epoch. The native batch below
-    // touches neither Python nor SceneManager, so releasing the GIL is safe.
-    const auto dispatchNative = [&] {
+    // GPU queries execute on the engine owner. Publishing author inputs above
+    // and decoding the same frozen generation below preserves ordinary return
+    // semantics; releasing the GIL does not change the calling thread.
+    auto dispatchNative = [&,
+                           capturedCpuEpoch = count != 0 ? physics.CaptureCpuRaycastBatchQuery() : nullptr]() mutable {
+        // The writer may be waiting with the GIL held. Release the CPU read
+        // epoch before gil_scoped_release attempts to reacquire that lock.
+        auto cpuEpoch = std::move(capturedCpuEpoch);
         physics.RaycastBatchPublished(originData, normalizedDirectionData, static_cast<size_t>(count), maxDistance,
                                       nativeHits.data(), nativeMask.data(), layerMask, queryTriggers, &queryGeneration,
-                                      profileEnabled ? &nativeProfile : nullptr, true);
+                                      profileEnabled ? &nativeProfile : nullptr, true, cpuEpoch);
     };
-    // Short/medium batches already fan out through the native JobSystem.
-    // Retaining the caller's GIL avoids a second, scheduler-dependent wait to
-    // reacquire it after sub-millisecond native work. Very large calls still
-    // release it so unrelated Python services remain responsive.
+    // The GPU handles the ray lanes. Retain the GIL for short calls to avoid
+    // reacquisition latency; large calls let unrelated Python services run.
     constexpr py::ssize_t kReleaseGilRayCount = 65'536;
     if (count >= kReleaseGilRayCount) {
         py::gil_scoped_release release;
@@ -278,9 +351,10 @@ py::dict RaycastBatch(py::array origins, py::array directions, py::dict output, 
     output[py::str("query_generation")] = py::int_(queryGeneration);
     if (profileEnabled) {
         const uint64_t publishNs = profileNowNs() - publishStartNs;
-        const uint64_t broadphaseNs = nativeProfile.joltQueryCpuNs > nativeProfile.narrowPhaseCpuNs
-                                          ? nativeProfile.joltQueryCpuNs - nativeProfile.narrowPhaseCpuNs
-                                          : 0;
+        const uint64_t broadphaseNs =
+            nativeProfile.narrowPhaseCpuNs != 0 && nativeProfile.joltQueryCpuNs > nativeProfile.narrowPhaseCpuNs
+                ? nativeProfile.joltQueryCpuNs - nativeProfile.narrowPhaseCpuNs
+                : 0;
         constexpr double kNsToMs = 1.0 / 1'000'000.0;
         py::dict profile;
         profile["input_validation_ms"] = py::float_((validationEndNs - validationStartNs) * kNsToMs);
@@ -330,28 +404,61 @@ struct RigidbodyStateField
     const char *name;
     PhysicsStateFields field;
     py::ssize_t components;
+    std::optional<PhysicsDeviceQueryField> deviceField{};
 };
 
 constexpr RigidbodyStateField kRigidbodyStateFields[] = {
-    {"position", PhysicsStateFields::Position, 3},
-    {"center_of_mass", PhysicsStateFields::CenterOfMass, 3},
-    {"linear_velocity", PhysicsStateFields::LinearVelocity, 3},
-    {"angular_velocity", PhysicsStateFields::AngularVelocity, 3},
-    {"inverse_mass", PhysicsStateFields::InverseMass, 3},
-    {"rotation", PhysicsStateFields::Rotation, 4},
-    {"inverse_inertia", PhysicsStateFields::InverseInertia, 9},
+    {"position", PhysicsStateFields::Position, 3, PhysicsDeviceQueryField::MotionPosition},
+    {"center_of_mass", PhysicsStateFields::CenterOfMass, 3, PhysicsDeviceQueryField::MotionCenterOfMass},
+    {"linear_velocity", PhysicsStateFields::LinearVelocity, 3, PhysicsDeviceQueryField::MotionLinearVelocity},
+    {"angular_velocity", PhysicsStateFields::AngularVelocity, 3, PhysicsDeviceQueryField::MotionAngularVelocity},
+    {"inverse_mass", PhysicsStateFields::InverseMass, 3, PhysicsDeviceQueryField::MotionInverseMass},
+    {"rotation", PhysicsStateFields::Rotation, 4, PhysicsDeviceQueryField::MotionRotation},
+    {"inverse_inertia", PhysicsStateFields::InverseInertia, 9, PhysicsDeviceQueryField::MotionInverseInertia},
     {"body_id", PhysicsStateFields::BodyId, 1},
     {"shape_revision", PhysicsStateFields::ShapeRevision, 1},
 };
 
-py::dict GetRigidbodyStates(const std::vector<Rigidbody *> &bodies, py::object output, py::object fields)
+void RequireRigidbodyBatchBodies(const std::vector<Rigidbody *> &bodies)
 {
-    const auto count = static_cast<py::ssize_t>(bodies.size());
-    const bool create = output.is_none();
-    if (!create && !py::isinstance<py::dict>(output))
-        throw py::type_error("Rigidbody state output must be a dictionary of writable arrays");
+    for (const auto *body : bodies)
+        if (!body)
+            throw py::value_error("rigidbodies must not contain None");
+}
+
+using RigidbodyStateSource = std::variant<ObjectHandle, Rigidbody *>;
+
+std::vector<Rigidbody *> ResolveRigidbodyStateSources(const std::vector<RigidbodyStateSource> &sources)
+{
+    PhysicsWorld::Instance().RequireOwnerThread();
+    std::vector<Rigidbody *> bodies;
+    bodies.reserve(sources.size());
+    for (const auto &source : sources) {
+        if (const auto *handle = std::get_if<ObjectHandle>(&source)) {
+            // Compare the full identity before reading any physics state. Each
+            // input can belong to a different scene, regardless of the current world.
+            auto *component = Component::FindByComponentId(handle->id);
+            if (!component || !handle->IsValid() || component->GetHandle() != *handle) {
+                PyErr_SetString(PyExc_ReferenceError, "Rigidbody is not bound to a live native component");
+                throw py::error_already_set();
+            }
+            auto *body = dynamic_cast<Rigidbody *>(component);
+            if (!body)
+                throw py::type_error("Rigidbody state requires Rigidbody components");
+            bodies.push_back(body);
+        } else {
+            auto *body = std::get<Rigidbody *>(source);
+            if (!body)
+                throw py::value_error("rigidbodies must not contain None");
+            bodies.push_back(body);
+        }
+    }
+    return bodies;
+}
+
+std::vector<const RigidbodyStateField *> SelectRigidbodyStateFields(const py::object &fields, uint32_t &mask)
+{
     std::vector<const RigidbodyStateField *> selected;
-    uint32_t mask = 0;
     if (fields.is_none()) {
         for (const auto &field : kRigidbodyStateFields)
             if (HasPhysicsStateField(PhysicsStateFields::All, field.field))
@@ -375,166 +482,460 @@ py::dict GetRigidbodyStates(const std::vector<Rigidbody *> &bodies, py::object o
             selected.push_back(field);
         }
     }
-    py::dict result = create ? py::dict() : py::reinterpret_borrow<py::dict>(output);
-    if (!create && !fields.is_none() && result.size() != selected.size())
-        throw py::value_error("Selected Rigidbody state output must contain exactly the requested fields");
+    return selected;
+}
+
+struct RigidbodyStateArrayWriter
+{
     struct Writer
     {
         const RigidbodyStateField *field;
         py::array owner;
         void *data;
     };
+    py::dict result;
+    py::ssize_t count;
+    uint32_t mask = 0;
     std::vector<Writer> writers;
-    writers.reserve(selected.size());
-    for (const auto *field : selected) {
-        std::vector<py::ssize_t> shape{count};
-        if (field->field == PhysicsStateFields::InverseInertia) {
-            shape.push_back(3);
-            shape.push_back(3);
-        } else if (field->components > 1) {
-            shape.push_back(field->components);
-        }
-        py::array array = field->field == PhysicsStateFields::BodyId
-                              ? py::array(RigidbodyStateArray<uint32_t>(result, field->name, shape, create))
-                          : field->field == PhysicsStateFields::ShapeRevision
-                              ? py::array(RigidbodyStateArray<uint64_t>(result, field->name, shape, create))
-                              : py::array(RigidbodyStateArray<float>(result, field->name, shape, create));
-        for (const auto &writer : writers) {
-            const auto first = reinterpret_cast<uintptr_t>(array.data());
-            const auto other = reinterpret_cast<uintptr_t>(writer.owner.data());
-            const auto writtenBytes = count * field->components * array.itemsize();
-            const auto otherWrittenBytes = count * writer.field->components * writer.owner.itemsize();
-            if (writtenBytes && otherWrittenBytes && first < other + otherWrittenBytes && other < first + writtenBytes)
-                throw py::value_error("Rigidbody state output fields must not overlap");
-        }
-        auto *data = array.mutable_data();
-        writers.push_back({field, std::move(array), data});
+
+    RigidbodyStateArrayWriter(py::ssize_t rowCount, py::object output, py::object fields) : count(rowCount)
+    {
+        const auto selected = SelectRigidbodyStateFields(fields, mask);
+        Build(output, selected, !fields.is_none());
     }
-    for (py::ssize_t row = 0; row < count; ++row) {
-        if (!bodies[row])
-            throw py::value_error("rigidbodies must not contain None");
-        const auto state = bodies[row]->GetMotionState(static_cast<PhysicsStateFields>(mask));
-        for (const auto &writer : writers) {
-            const auto field = writer.field->field;
-            if (field == PhysicsStateFields::BodyId) {
-                static_cast<uint32_t *>(writer.data)[row] = state.bodyId;
-                continue;
+
+    RigidbodyStateArrayWriter(py::ssize_t rowCount, py::object output,
+                              const std::vector<const RigidbodyStateField *> &selected, bool strict, uint32_t fieldMask)
+        : count(rowCount), mask(fieldMask)
+    {
+        Build(output, selected, strict);
+    }
+
+    void Build(const py::object &output, const std::vector<const RigidbodyStateField *> &selected, bool strict)
+    {
+        const bool create = output.is_none();
+        if (!create && !py::isinstance<py::dict>(output))
+            throw py::type_error("Rigidbody state output must be a dictionary of writable arrays");
+        result = create ? py::dict() : py::reinterpret_borrow<py::dict>(output);
+        if (!create && strict && result.size() != selected.size())
+            throw py::value_error("Selected Rigidbody state output must contain exactly the requested fields");
+        writers.reserve(selected.size());
+        for (const auto *field : selected) {
+            std::vector<py::ssize_t> shape{count};
+            if (field->field == PhysicsStateFields::InverseInertia) {
+                shape.push_back(3);
+                shape.push_back(3);
+            } else if (field->components > 1) {
+                shape.push_back(field->components);
             }
-            if (field == PhysicsStateFields::ShapeRevision) {
-                static_cast<uint64_t *>(writer.data)[row] = state.shapeRevision;
-                continue;
+            py::array array = field->field == PhysicsStateFields::BodyId
+                                  ? py::array(RigidbodyStateArray<uint32_t>(result, field->name, shape, create))
+                              : field->field == PhysicsStateFields::ShapeRevision
+                                  ? py::array(RigidbodyStateArray<uint64_t>(result, field->name, shape, create))
+                                  : py::array(RigidbodyStateArray<float>(result, field->name, shape, create));
+            for (const auto &writer : writers) {
+                const auto first = reinterpret_cast<uintptr_t>(array.data());
+                const auto other = reinterpret_cast<uintptr_t>(writer.owner.data());
+                const auto writtenBytes = count * field->components * array.itemsize();
+                const auto otherWrittenBytes = count * writer.field->components * writer.owner.itemsize();
+                if (writtenBytes && otherWrittenBytes && first < other + otherWrittenBytes &&
+                    other < first + writtenBytes)
+                    throw py::value_error("Rigidbody state output fields must not overlap");
             }
-            auto *destination = static_cast<float *>(writer.data) + row * writer.field->components;
-            const glm::vec3 *vector;
-            switch (field) {
-            case PhysicsStateFields::Position:
-                vector = &state.position;
-                break;
-            case PhysicsStateFields::CenterOfMass:
-                vector = &state.centerOfMass;
-                break;
-            case PhysicsStateFields::LinearVelocity:
-                vector = &state.linearVelocity;
-                break;
-            case PhysicsStateFields::AngularVelocity:
-                vector = &state.angularVelocity;
-                break;
-            case PhysicsStateFields::InverseMass:
-                vector = &state.inverseMass;
-                break;
-            case PhysicsStateFields::Rotation:
-                for (int axis = 0; axis < 4; ++axis)
-                    destination[axis] = state.rotation[axis];
-                continue;
-            case PhysicsStateFields::InverseInertia:
+            auto *data = array.mutable_data();
+            writers.push_back({field, std::move(array), data});
+        }
+    }
+
+    py::dict Write(const std::vector<PhysicsBodyMotionState> &states)
+    {
+        return WriteRows(states.size(), [&](size_t row) -> const auto & { return states[row]; });
+    }
+
+    template <class StateAt> py::dict WriteRows(size_t size, StateAt stateAt)
+    {
+        if (size != static_cast<size_t>(count))
+            throw std::logic_error("Rigidbody state batch does not match its requested row count");
+        for (py::ssize_t row = 0; row < count; ++row) {
+            const auto &state = stateAt(static_cast<size_t>(row));
+            for (const auto &writer : writers) {
+                const auto field = writer.field->field;
+                if (field == PhysicsStateFields::BodyId) {
+                    static_cast<uint32_t *>(writer.data)[row] = state.bodyId;
+                    continue;
+                }
+                if (field == PhysicsStateFields::ShapeRevision) {
+                    static_cast<uint64_t *>(writer.data)[row] = state.shapeRevision;
+                    continue;
+                }
+                auto *destination = static_cast<float *>(writer.data) + row * writer.field->components;
+                const glm::vec3 *vector;
+                switch (field) {
+                case PhysicsStateFields::Position:
+                    vector = &state.position;
+                    break;
+                case PhysicsStateFields::CenterOfMass:
+                    vector = &state.centerOfMass;
+                    break;
+                case PhysicsStateFields::LinearVelocity:
+                    vector = &state.linearVelocity;
+                    break;
+                case PhysicsStateFields::AngularVelocity:
+                    vector = &state.angularVelocity;
+                    break;
+                case PhysicsStateFields::InverseMass:
+                    vector = &state.inverseMass;
+                    break;
+                case PhysicsStateFields::Rotation:
+                    for (int axis = 0; axis < 4; ++axis)
+                        destination[axis] = state.rotation[axis];
+                    continue;
+                case PhysicsStateFields::InverseInertia:
+                    for (int axis = 0; axis < 3; ++axis)
+                        for (int column = 0; column < 3; ++column)
+                            destination[axis * 3 + column] = state.inverseInertia[column][axis];
+                    continue;
+                default:
+                    throw std::logic_error("Invalid Rigidbody state writer");
+                }
                 for (int axis = 0; axis < 3; ++axis)
-                    for (int column = 0; column < 3; ++column)
-                        destination[axis * 3 + column] = state.inverseInertia[column][axis];
-                continue;
-            default:
-                throw std::logic_error("Invalid Rigidbody state writer");
+                    destination[axis] = (*vector)[axis];
             }
-            for (int axis = 0; axis < 3; ++axis)
-                destination[axis] = (*vector)[axis];
+        }
+        return result;
+    }
+};
+
+py::dict GetRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py::object output, py::object fields)
+{
+    RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sources.size()), output, fields);
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    const auto batch = PhysicsWorld::Instance().GatherRigidbodyStates(
+        bodies, static_cast<PhysicsStateFields>(writer.mask), false, true);
+    return writer.Write(batch.states);
+}
+
+struct CachedRigidbodySequenceSelection
+{
+    std::vector<PyObject *> wrapperPtrs;
+    std::vector<PyTypeObject *> wrapperTypes;
+    std::vector<uint8_t> isDirectNative;
+    std::vector<ObjectHandle> handles;
+    std::vector<Rigidbody *> bodies;
+    std::vector<const RigidbodyStateField *> selectedFields;
+    uint32_t mask = 0;
+    bool explicitFields = false;
+    PhysicsRigidbodyStateSelection selection;
+};
+
+ObjectHandle ExtractWrapperNativeHandle(PyObject *item, uint8_t *outDirectNative = nullptr)
+{
+    if (py::isinstance<Rigidbody>(py::handle(item))) {
+        auto *body = py::cast<Rigidbody *>(py::handle(item));
+        if (!body)
+            throw py::value_error("rigidbodies must not contain None");
+        if (outDirectNative)
+            *outDirectNative = 1;
+        return body->GetHandle();
+    }
+    if (outDirectNative)
+        *outDirectNative = 0;
+    static PyObject *const attrName = PyUnicode_InternFromString("_native_handle");
+    PyObject *borrowed = nullptr;
+    if (PyObject **dictPtr = _PyObject_GetDictPtr(item)) {
+        if (*dictPtr)
+            borrowed = PyDict_GetItem(*dictPtr, attrName);
+    }
+    py::object owned;
+    if (!borrowed) {
+        PyObject *fetched = PyObject_GetAttr(item, attrName);
+        if (!fetched)
+            throw py::error_already_set();
+        owned = py::reinterpret_steal<py::object>(fetched);
+        borrowed = owned.ptr();
+    }
+    if (borrowed == Py_None) {
+        PyErr_Format(PyExc_ReferenceError, "%s is not bound to a live native component", Py_TYPE(item)->tp_name);
+        throw py::error_already_set();
+    }
+    return py::cast<ObjectHandle>(py::handle(borrowed));
+}
+
+py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::object fields)
+{
+    auto &physics = PhysicsWorld::Instance();
+    physics.RequireOwnerThread();
+    PyObject *seqPtr = sequence.ptr();
+    const bool isFastSeq = PyList_CheckExact(seqPtr) || PyTuple_CheckExact(seqPtr);
+    if (!isFastSeq) {
+        py::list items(sequence);
+        seqPtr = items.ptr();
+        return GetRigidbodyStatesSequence(items, output, fields);
+    }
+    const py::ssize_t count = PySequence_Fast_GET_SIZE(seqPtr);
+    PyObject **items = PySequence_Fast_ITEMS(seqPtr);
+    uint32_t mask = 0;
+    const auto selectedFields = SelectRigidbodyStateFields(fields, mask);
+    const bool explicitFields = !fields.is_none();
+    RigidbodyStateArrayWriter writer(count, output, selectedFields, explicitFields, mask);
+    if (count == 0) {
+        const std::vector<PhysicsBodyMotionState> empty;
+        return writer.Write(empty);
+    }
+
+    static CachedRigidbodySequenceSelection cache;
+    bool hit = cache.wrapperPtrs.size() == static_cast<size_t>(count) && cache.mask == mask &&
+               cache.explicitFields == explicitFields && cache.selectedFields == selectedFields;
+    if (hit) {
+        static PyObject *const attrName = PyUnicode_InternFromString("_native_handle");
+        for (py::ssize_t i = 0; i < count; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            PyObject *item = items[i];
+            if (item != cache.wrapperPtrs[idx] || Py_TYPE(item) != cache.wrapperTypes[idx]) {
+                hit = false;
+                break;
+            }
+            Rigidbody *body = cache.bodies[idx];
+            const ObjectHandle &expectedHandle = cache.handles[idx];
+            if (!cache.isDirectNative[idx]) {
+                PyObject **dictPtr = _PyObject_GetDictPtr(item);
+                PyObject *borrowed = (dictPtr && *dictPtr) ? PyDict_GetItem(*dictPtr, attrName) : nullptr;
+                if (!borrowed || borrowed == Py_None || !py::isinstance<ObjectHandle>(py::handle(borrowed))) {
+                    hit = false;
+                    break;
+                }
+                const auto &handle = py::cast<const ObjectHandle &>(py::handle(borrowed));
+                if (!(handle == expectedHandle)) {
+                    hit = false;
+                    break;
+                }
+            }
+            if (Component::FindByComponentId(expectedHandle.id) != static_cast<Component *>(body) ||
+                !(body->GetHandle() == expectedHandle) || !body->IsEnabled() || body->IsDestroyed() ||
+                !body->GetGameObject()) {
+                hit = false;
+                break;
+            }
         }
     }
-    return result;
+
+    if (hit) {
+        try {
+            if (auto states = physics.ReadPreparedRigidbodyStates(cache.selection))
+                return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+            const auto batch =
+                physics.GatherRigidbodyStates(cache.bodies, static_cast<PhysicsStateFields>(mask), false, true);
+            return writer.Write(batch.states);
+        } catch (...) {
+            hit = false;
+        }
+    }
+
+    std::vector<RigidbodyStateSource> sources;
+    sources.reserve(static_cast<size_t>(count));
+    std::vector<ObjectHandle> handles;
+    handles.reserve(static_cast<size_t>(count));
+    std::vector<PyTypeObject *> wrapperTypes;
+    wrapperTypes.reserve(static_cast<size_t>(count));
+    std::vector<uint8_t> isDirectNative(static_cast<size_t>(count), 0);
+    for (py::ssize_t i = 0; i < count; ++i) {
+        ObjectHandle handle = ExtractWrapperNativeHandle(items[i], &isDirectNative[static_cast<size_t>(i)]);
+        handles.push_back(handle);
+        wrapperTypes.push_back(Py_TYPE(items[i]));
+        sources.emplace_back(handle);
+    }
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    const auto batch = physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true);
+
+    try {
+        cache.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+        cache.wrapperPtrs.assign(items, items + count);
+        cache.wrapperTypes = std::move(wrapperTypes);
+        cache.isDirectNative = std::move(isDirectNative);
+        cache.handles = std::move(handles);
+        cache.bodies = bodies;
+        cache.selectedFields = selectedFields;
+        cache.mask = mask;
+        cache.explicitFields = explicitFields;
+    } catch (...) {
+        cache = {};
+    }
+    return writer.Write(batch.states);
 }
 
-template <typename T> std::vector<uint8_t> ComputeBytes(const std::vector<T> &values)
+struct PreparedRigidbodyStateRead
 {
-    std::vector<uint8_t> result(values.size() * sizeof(T));
-    if (!result.empty())
-        std::memcpy(result.data(), values.data(), result.size());
+    PhysicsRigidbodyStateSelection selection;
+    std::vector<RigidbodyStateSource> sources;
+    std::vector<const RigidbodyStateField *> fields;
+    bool explicitFields = false;
+
+    void Prepare() const
+    {
+        PhysicsWorld::Instance().PrepareRigidbodyStates(selection);
+    }
+
+    py::dict Read(py::object output) const
+    {
+        RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sources.size()), output, fields, explicitFields,
+                                         static_cast<uint32_t>(selection.fields));
+        auto &physics = PhysicsWorld::Instance();
+        // Array validation has already run. Writing uses only native pointers
+        // and cannot replace the owner-thread publication behind the rows.
+        if (auto states = physics.ReadPreparedRigidbodyStates(selection))
+            return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+        const auto batch =
+            physics.GatherRigidbodyStates(ResolveRigidbodyStateSources(sources), selection.fields, false, true);
+        return writer.Write(batch.states);
+    }
+};
+
+PreparedRigidbodyStateRead PrepareRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py::object fields)
+{
+    PreparedRigidbodyStateRead result;
+    uint32_t mask = 0;
+    result.fields = SelectRigidbodyStateFields(fields, mask);
+    result.explicitFields = !fields.is_none();
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    result.selection = PhysicsWorld::Instance().SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+    result.sources.reserve(bodies.size());
+    for (const auto *body : bodies)
+        result.sources.emplace_back(body->GetHandle());
+    result.Prepare();
     return result;
 }
 
-std::shared_ptr<rhi::ComputeBuffer> ComputeOutput(py::dict &output, const char *name, rhi::ComputeScalarType scalarType,
-                                                  uint8_t lanes, uint64_t elementCount, rhi::ComputeHost *&host)
+// The public Buffer supplies the allocation, byte offset and logical length of its view.
+using ComputeView = std::tuple<std::shared_ptr<rhi::ComputeBuffer>, uint64_t, uint64_t>;
+
+void RequireComputeView(const ComputeView &view, const char *name, rhi::ComputeScalarType scalarType, uint8_t lanes,
+                        rhi::ComputeHost *&host)
+{
+    const auto &[buffer, offset, capacity] = view;
+    if (!buffer)
+        throw py::value_error(std::string("GPU physics buffer '") + name + "' is closed");
+    const auto &desc = buffer->GetDesc();
+    const uint64_t stride = lanes * sizeof(uint32_t);
+    const auto size = buffer->GetByteSize();
+    const bool lanesCompatible = (desc.lanes == lanes) || (desc.lanes == 1);
+    if (desc.scalarType != scalarType || !lanesCompatible || offset % stride || offset > size ||
+        capacity > (size - offset) / stride)
+        throw py::value_error(std::string("GPU physics buffer '") + name + "' has the wrong type or capacity");
+    if (host && !host->SharesServicesWith(buffer->GetHost()))
+        throw py::value_error("GPU physics buffers must belong to the same compute host");
+    host = &buffer->GetHost();
+}
+
+PhysicsDeviceBufferRange ComputeOutputRange(py::dict &output, const char *name, rhi::ComputeScalarType scalarType,
+                                            uint8_t lanes, uint64_t elementCount, rhi::ComputeHost *&host)
 {
     const auto key = py::str(name);
     if (!output.contains(key))
         throw py::value_error(std::string("GPU state output is missing '") + name + "'");
-    auto buffer = py::cast<std::shared_ptr<rhi::ComputeBuffer>>(output[key]);
-    if (!buffer)
-        throw py::value_error(std::string("GPU state output '") + name + "' must not be None");
-    const auto &desc = buffer->GetDesc();
-    if (desc.scalarType != scalarType || desc.lanes != lanes || desc.elementCount < elementCount)
+    auto view = py::cast<ComputeView>(output[key]);
+    RequireComputeView(view, name, scalarType, lanes, host);
+    auto &[buffer, offset, capacity] = view;
+    if (buffer->IsFrozen())
+        throw py::value_error(std::string("GPU physics output '") + name + "' must be writable");
+    const uint64_t stride = lanes * sizeof(uint32_t);
+    if (elementCount > capacity)
         throw py::value_error(std::string("GPU state output '") + name + "' has the wrong type or capacity");
-    if (host && !host->SharesServicesWith(buffer->GetHost()))
-        throw py::value_error("GPU state outputs must belong to the same compute host");
-    host = &buffer->GetHost();
-    return buffer;
+    return {std::move(buffer), offset, offset + capacity * stride};
 }
 
-void AppendRigidbodyStateBufferUpdates(const std::vector<Rigidbody *> &bodies, py::dict output,
-                                       std::vector<rhi::ComputeBufferUpdate> &updates, rhi::ComputeHost *&host)
+PhysicsDeviceQueryOutput ComputeOutput(py::dict &output, const char *name, PhysicsDeviceQueryField field,
+                                       rhi::ComputeScalarType scalarType, uint8_t lanes, uint64_t elementCount,
+                                       rhi::ComputeHost *&host)
 {
-    const auto count = static_cast<uint64_t>(bodies.size());
-    auto position = ComputeOutput(output, "position", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto center = ComputeOutput(output, "center_of_mass", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto linear = ComputeOutput(output, "linear_velocity", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto angular = ComputeOutput(output, "angular_velocity", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto mass = ComputeOutput(output, "inverse_mass", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto rotation = ComputeOutput(output, "rotation", rhi::ComputeScalarType::Float32, 4, count, host);
-    auto inertia = ComputeOutput(output, "inverse_inertia", rhi::ComputeScalarType::Float32, 1, count * 9, host);
-    if (count == 0)
-        return;
-
-    std::vector<float> positions(count * 3), centers(count * 3), linears(count * 3), angulars(count * 3);
-    std::vector<float> masses(count * 3), rotations(count * 4), inertias(count * 9);
-    for (uint64_t row = 0; row < count; ++row) {
-        if (!bodies[row])
-            throw py::value_error("rigidbodies must not contain None");
-        const auto state = bodies[row]->GetMotionState();
-        for (uint64_t axis = 0; axis < 3; ++axis) {
-            positions[row * 3 + axis] = state.position[axis];
-            centers[row * 3 + axis] = state.centerOfMass[axis];
-            linears[row * 3 + axis] = state.linearVelocity[axis];
-            angulars[row * 3 + axis] = state.angularVelocity[axis];
-            masses[row * 3 + axis] = state.inverseMass[axis];
-            for (uint64_t column = 0; column < 3; ++column)
-                inertias[row * 9 + axis * 3 + column] = state.inverseInertia[column][axis];
-        }
-        for (uint64_t axis = 0; axis < 4; ++axis)
-            rotations[row * 4 + axis] = state.rotation[axis];
-    }
-    updates.push_back({position, 0, ComputeBytes(positions)});
-    updates.push_back({center, 0, ComputeBytes(centers)});
-    updates.push_back({linear, 0, ComputeBytes(linears)});
-    updates.push_back({angular, 0, ComputeBytes(angulars)});
-    updates.push_back({mass, 0, ComputeBytes(masses)});
-    updates.push_back({rotation, 0, ComputeBytes(rotations)});
-    updates.push_back({inertia, 0, ComputeBytes(inertias)});
+    auto range = ComputeOutputRange(output, name, scalarType, lanes, elementCount, host);
+    PhysicsDeviceQueryOutput binding{field, std::move(range.buffer)};
+    binding.byteOffset = range.byteOffset;
+    binding.byteEnd = range.byteEnd;
+    return binding;
 }
 
-void WriteRigidbodyStateBuffers(const std::vector<Rigidbody *> &bodies, py::dict output)
+PhysicsDeviceRayOutputs RaycastExports(py::dict &output, uint64_t count, rhi::ComputeHost *&host)
+{
+    using Scalar = rhi::ComputeScalarType;
+    return {
+        ComputeOutputRange(output, "point", Scalar::Float32, 3, count, host),
+        ComputeOutputRange(output, "normal", Scalar::Float32, 3, count, host),
+        ComputeOutputRange(output, "distance", Scalar::Float32, 1, count, host),
+        ComputeOutputRange(output, "hit", Scalar::UInt32, 1, count, host),
+    };
+}
+
+py::dict PublishRaycastInto(py::dict output, uint64_t count, const PhysicsRigidbodyBatchSource &source)
+{
+    output["world_id"] = source.worldId;
+    output["simulation_epoch"] = source.simulationEpoch;
+    output["fixed_step_index"] = source.fixedStepIndex;
+    output["query_generation"] = source.numericalGeneration;
+    output["count"] = count;
+    return output;
+}
+
+py::dict RaycastInto(py::array origins, py::array directions, py::dict output, float maxDistance,
+                     std::optional<uint32_t> requestedMask, bool queryTriggers)
+{
+    const auto layers = ResolveQueryLayerMask(requestedMask);
+    const auto *normalized = ValidateRaycastBatchInputs(origins, directions, maxDistance);
+    const auto count = static_cast<uint64_t>(origins.shape(0));
+    rhi::ComputeHost *host = nullptr;
+    auto exports = RaycastExports(output, count, host);
+    return PublishRaycastInto(output, count,
+                              PhysicsWorld::Instance().RaycastInto(static_cast<const float *>(origins.data()),
+                                                                   normalized, count, maxDistance, exports, layers,
+                                                                   queryTriggers));
+}
+
+py::dict RaycastFromDevice(const ComputeView &origins, const ComputeView &directions, py::dict output,
+                           float maxDistance, std::optional<uint32_t> requestedMask, bool queryTriggers)
+{
+    if (!std::isfinite(maxDistance) || maxDistance <= 0.0f)
+        throw py::value_error("max_distance must be finite and greater than zero");
+    const auto count = std::get<2>(origins);
+    if (count != std::get<2>(directions))
+        throw py::value_error("origins and directions must have the same row count");
+    rhi::ComputeHost *host = nullptr;
+    const auto operand = [&](const ComputeView &view, const char *name) {
+        RequireComputeView(view, name, rhi::ComputeScalarType::Float32, 3, host);
+        const auto &[buffer, offset, rows] = view;
+        return PhysicsDeviceBufferRange{buffer, offset, offset + rows * 3 * sizeof(float)};
+    };
+    const auto originView = operand(origins, "origins");
+    const auto directionView = operand(directions, "directions");
+    auto exports = RaycastExports(output, count, host);
+    return PublishRaycastInto(output, count,
+                              PhysicsWorld::Instance().RaycastInto(originView, directionView, count, maxDistance,
+                                                                   exports, ResolveQueryLayerMask(requestedMask),
+                                                                   queryTriggers));
+}
+
+std::vector<PhysicsDeviceQueryOutput> RigidbodyStateExports(py::dict output, uint64_t count, rhi::ComputeHost *&host,
+                                                            const py::object &fields = py::none())
+{
+    uint32_t mask = 0;
+    const auto selection = SelectRigidbodyStateFields(fields, mask);
+    std::vector<PhysicsDeviceQueryOutput> exports;
+    exports.reserve(selection.size());
+    for (const auto *field : selection) {
+        if (!field->deviceField)
+            throw py::value_error(std::string("Rigidbody field requires a CPU output: ") + field->name);
+        const bool matrix = field->components == 9;
+        exports.push_back(ComputeOutput(output, field->name, *field->deviceField, rhi::ComputeScalarType::Float32,
+                                        static_cast<uint8_t>(matrix ? 1 : field->components),
+                                        matrix ? count * 9 : count, host));
+    }
+    return exports;
+}
+
+void WriteRigidbodyStateBuffers(const std::vector<RigidbodyStateSource> &sources, py::dict output, py::object fields)
 {
     rhi::ComputeHost *host = nullptr;
-    std::vector<rhi::ComputeBufferUpdate> updates;
-    AppendRigidbodyStateBufferUpdates(bodies, output, updates, host);
-    if (!updates.empty())
-        rhi::SubmitComputeBatch(*host, std::move(updates), {});
+    auto exports = RigidbodyStateExports(output, sources.size(), host, fields);
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    (void)PhysicsWorld::Instance().GatherRigidbodyStates(bodies, PhysicsStateFields::All, false, true, exports);
 }
 
 py::dict GetContactEvents()
@@ -547,6 +948,7 @@ py::dict GetContactEvents()
     py::array_t<float> contactPoints({count, py::ssize_t(3)});
     py::array_t<float> contactNormals({count, py::ssize_t(3)});
     py::array_t<float> relativeVelocities({count, py::ssize_t(3)});
+    py::array_t<float> contactSeparations(count);
 
     auto eventTypes = type.mutable_unchecked<1>();
     auto bodies = bodyIds.mutable_unchecked<2>();
@@ -554,9 +956,11 @@ py::dict GetContactEvents()
     auto points = contactPoints.mutable_unchecked<2>();
     auto normals = contactNormals.mutable_unchecked<2>();
     auto velocities = relativeVelocities.mutable_unchecked<2>();
+    auto separations = contactSeparations.mutable_unchecked<1>();
     for (py::ssize_t index = 0; index < count; ++index) {
         const auto &event = events[static_cast<size_t>(index)];
         eventTypes(index) = static_cast<uint8_t>(event.type);
+        separations(index) = event.contactSeparation;
         bodies(index, 0) = event.bodyIdA;
         bodies(index, 1) = event.bodyIdB;
         subShapes(index, 0) = event.subShapeIdA;
@@ -568,13 +972,37 @@ py::dict GetContactEvents()
         }
     }
 
+    py::array_t<uint64_t> colliderIds({count, py::ssize_t(2)}), colliderGenerations({count, py::ssize_t(2)});
+    py::array_t<uint32_t> substeps(count), features(count);
+    auto colliders = colliderIds.mutable_unchecked<2>();
+    auto generations = colliderGenerations.mutable_unchecked<2>();
+    auto steps = substeps.mutable_unchecked<1>();
+    auto featureValues = features.mutable_unchecked<1>();
+    for (py::ssize_t index = 0; index < count; ++index) {
+        const auto &record = events[static_cast<size_t>(index)];
+        colliders(index, 0) = record.colliderIdA;
+        colliders(index, 1) = record.colliderIdB;
+        generations(index, 0) = record.colliderGenerationA;
+        generations(index, 1) = record.colliderGenerationB;
+        steps(index) = record.substep;
+        featureValues(index) = record.feature;
+    }
+    const auto identity = PhysicsWorld::Instance().GetContactStreamIdentity();
     py::dict result;
+    result["world_id"] = identity.worldId;
+    result["simulation_epoch"] = identity.simulationEpoch;
+    result["fixed_step_index"] = identity.fixedStepIndex;
+    result["collider_ids"] = std::move(colliderIds);
+    result["collider_generations"] = std::move(colliderGenerations);
+    result["substep"] = std::move(substeps);
+    result["feature"] = std::move(features);
     result["type"] = std::move(type);
     result["body_ids"] = std::move(bodyIds);
     result["sub_shape_ids"] = std::move(subShapeIds);
     result["contact_point"] = std::move(contactPoints);
     result["contact_normal"] = std::move(contactNormals);
     result["relative_velocity"] = std::move(relativeVelocities);
+    result["contact_separation"] = std::move(contactSeparations);
     return result;
 }
 
@@ -604,12 +1032,40 @@ py::dict GetContactImpulses()
             impulseValues(index, axis) = impulse.impulse[axis];
         }
     }
+    py::array_t<uint64_t> colliderIds({count, py::ssize_t(2)}), colliderGenerations({count, py::ssize_t(2)});
+    py::array_t<uint32_t> substeps(count), features(count);
+    auto colliders = colliderIds.mutable_unchecked<2>();
+    auto generations = colliderGenerations.mutable_unchecked<2>();
+    auto steps = substeps.mutable_unchecked<1>();
+    auto featureValues = features.mutable_unchecked<1>();
+    for (py::ssize_t index = 0; index < count; ++index) {
+        const auto &record = impulses[static_cast<size_t>(index)];
+        colliders(index, 0) = record.colliderIdA;
+        colliders(index, 1) = record.colliderIdB;
+        generations(index, 0) = record.colliderGenerationA;
+        generations(index, 1) = record.colliderGenerationB;
+        steps(index) = record.substep;
+        featureValues(index) = record.feature;
+    }
+    py::array_t<uint32_t> pointIndices(count);
+    auto pointIndexValues = pointIndices.mutable_unchecked<1>();
+    for (py::ssize_t index = 0; index < count; ++index)
+        pointIndexValues(index) = impulses[static_cast<size_t>(index)].pointIndex;
+    const auto identity = PhysicsWorld::Instance().GetContactStreamIdentity();
     py::dict result;
+    result["world_id"] = identity.worldId;
+    result["simulation_epoch"] = identity.simulationEpoch;
+    result["fixed_step_index"] = identity.fixedStepIndex;
+    result["collider_ids"] = std::move(colliderIds);
+    result["collider_generations"] = std::move(colliderGenerations);
+    result["substep"] = std::move(substeps);
+    result["feature"] = std::move(features);
     result["body_ids"] = std::move(bodyIds);
     result["sub_shape_ids"] = std::move(subShapeIds);
     result["contact_point"] = std::move(points);
     result["contact_normal"] = std::move(normals);
     result["impulse"] = std::move(values);
+    result["point_index"] = std::move(pointIndices);
     return result;
 }
 
@@ -638,31 +1094,8 @@ py::array BoxStateArray(py::dict &result, const char *name, const py::dtype &dty
     return value;
 }
 
-struct RigidbodyBoxEntry
+py::dict WriteRigidbodyBoxArrays(const std::vector<PhysicsRigidbodyBoxState> &entries, py::object output)
 {
-    uint64_t bodyIndex;
-    PhysicsBoxShapeState shape;
-};
-
-std::vector<RigidbodyBoxEntry> CollectRigidbodyBoxStates(const std::vector<Rigidbody *> &bodies, bool queryTriggers)
-{
-    std::vector<RigidbodyBoxEntry> entries;
-    auto &world = PhysicsWorld::Instance();
-    for (uint64_t index = 0; index < bodies.size(); ++index) {
-        auto *body = bodies[index];
-        if (!body)
-            throw py::value_error("rigidbodies must not contain None");
-        (void)body->GetMotionState(PhysicsStateFields::None);
-        for (const auto &shape : world.GetBodyBoxShapeStates(body->GetBodyId(), queryTriggers))
-            entries.push_back({index, shape});
-    }
-    return entries;
-}
-
-py::dict GetRigidbodyBoxStates(const std::vector<Rigidbody *> &bodies, py::object output, bool queryTriggers)
-{
-    const auto entries = CollectRigidbodyBoxStates(bodies, queryTriggers);
-
     const auto count = static_cast<py::ssize_t>(entries.size());
     const bool create = output.is_none();
     if (!create && !py::isinstance<py::dict>(output))
@@ -702,87 +1135,80 @@ py::dict GetRigidbodyBoxStates(const std::vector<Rigidbody *> &bodies, py::objec
     return result;
 }
 
-uint64_t AppendRigidbodyBoxStateBufferUpdates(const std::vector<Rigidbody *> &bodies, py::dict output,
-                                              bool queryTriggers, std::vector<rhi::ComputeBufferUpdate> &updates,
-                                              rhi::ComputeHost *&host)
+py::dict GetRigidbodyBoxStates(const std::vector<RigidbodyStateSource> &sources, py::object output, bool queryTriggers)
 {
-    const auto entries = CollectRigidbodyBoxStates(bodies, queryTriggers);
-
-    const auto count = static_cast<uint64_t>(entries.size());
-    auto bodyIndex = ComputeOutput(output, "body_index", rhi::ComputeScalarType::Int32, 1, count, host);
-    auto center = ComputeOutput(output, "center", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto rotation = ComputeOutput(output, "rotation", rhi::ComputeScalarType::Float32, 4, count, host);
-    auto extents = ComputeOutput(output, "half_extents", rhi::ComputeScalarType::Float32, 3, count, host);
-    auto friction = ComputeOutput(output, "friction", rhi::ComputeScalarType::Float32, 1, count, host);
-    auto bounce = ComputeOutput(output, "bounciness", rhi::ComputeScalarType::Float32, 1, count, host);
-    if (count == 0)
-        return 0;
-
-    std::vector<int32_t> indices(count);
-    std::vector<float> centers(count * 3), rotations(count * 4), halfExtents(count * 3), frictions(count),
-        bounces(count);
-    for (uint64_t row = 0; row < count; ++row) {
-        const auto &entry = entries[row];
-        const auto &worldCenter = entry.shape.center;
-        const auto &worldRotation = entry.shape.rotation;
-        const auto &halfExtent = entry.shape.halfExtents;
-        indices[row] = static_cast<int32_t>(entry.bodyIndex);
-        for (uint64_t axis = 0; axis < 3; ++axis) {
-            centers[row * 3 + axis] = worldCenter[axis];
-            halfExtents[row * 3 + axis] = halfExtent[axis];
-        }
-        rotations[row * 4] = worldRotation.x;
-        rotations[row * 4 + 1] = worldRotation.y;
-        rotations[row * 4 + 2] = worldRotation.z;
-        rotations[row * 4 + 3] = worldRotation.w;
-        frictions[row] = entry.shape.friction;
-        bounces[row] = entry.shape.bounciness;
-    }
-    updates.push_back({bodyIndex, 0, ComputeBytes(indices)});
-    updates.push_back({center, 0, ComputeBytes(centers)});
-    updates.push_back({rotation, 0, ComputeBytes(rotations)});
-    updates.push_back({extents, 0, ComputeBytes(halfExtents)});
-    updates.push_back({friction, 0, ComputeBytes(frictions)});
-    updates.push_back({bounce, 0, ComputeBytes(bounces)});
-    return count;
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    const auto batch =
+        PhysicsWorld::Instance().GatherRigidbodyStates(bodies, PhysicsStateFields::None, true, queryTriggers);
+    return WriteRigidbodyBoxArrays(batch.boxes, output);
 }
 
-uint64_t WriteRigidbodyBoxStateBuffers(const std::vector<Rigidbody *> &bodies, py::dict output, bool queryTriggers)
+std::vector<PhysicsDeviceQueryOutput> RigidbodyBoxExports(py::dict output, rhi::ComputeHost *&host)
+{
+    using Field = PhysicsDeviceQueryField;
+    using Scalar = rhi::ComputeScalarType;
+    // The device collector determines the exact Box prefix. The common export
+    // continuation validates that prefix against every retained target capacity.
+    return {
+        ComputeOutput(output, "body_index", Field::ShapeBodyIndex, Scalar::Int32, 1, 0, host),
+        ComputeOutput(output, "center", Field::ShapeCenter, Scalar::Float32, 3, 0, host),
+        ComputeOutput(output, "rotation", Field::ShapeRotation, Scalar::Float32, 4, 0, host),
+        ComputeOutput(output, "half_extents", Field::ShapeHalfExtents, Scalar::Float32, 3, 0, host),
+        ComputeOutput(output, "friction", Field::ShapeFriction, Scalar::Float32, 1, 0, host),
+        ComputeOutput(output, "bounciness", Field::ShapeBounciness, Scalar::Float32, 1, 0, host),
+    };
+}
+
+uint64_t WriteRigidbodyBoxStateBuffers(const std::vector<RigidbodyStateSource> &sources, py::dict output,
+                                       bool queryTriggers)
 {
     rhi::ComputeHost *host = nullptr;
-    std::vector<rhi::ComputeBufferUpdate> updates;
-    const auto count = AppendRigidbodyBoxStateBufferUpdates(bodies, output, queryTriggers, updates, host);
-    if (!updates.empty())
-        rhi::SubmitComputeBatch(*host, std::move(updates), {});
-    return count;
+    auto exports = RigidbodyBoxExports(output, host);
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    return PhysicsWorld::Instance()
+        .GatherRigidbodyStates(bodies, PhysicsStateFields::None, true, queryTriggers, exports)
+        .boxCount;
 }
 
-uint64_t WriteRigidbodyStateAndBoxStateBuffers(const std::vector<Rigidbody *> &bodies, py::dict stateOutput,
+uint64_t WriteRigidbodyStateAndBoxStateBuffers(const std::vector<RigidbodyStateSource> &sources, py::dict stateOutput,
                                                py::dict boxOutput, bool queryTriggers)
 {
     rhi::ComputeHost *host = nullptr;
-    std::vector<rhi::ComputeBufferUpdate> updates;
-    AppendRigidbodyStateBufferUpdates(bodies, stateOutput, updates, host);
-    const auto boxCount = AppendRigidbodyBoxStateBufferUpdates(bodies, boxOutput, queryTriggers, updates, host);
-    if (!updates.empty())
-        rhi::SubmitComputeBatch(*host, std::move(updates), {});
-    return boxCount;
+    auto exports = RigidbodyStateExports(stateOutput, sources.size(), host);
+    auto boxes = RigidbodyBoxExports(boxOutput, host);
+    exports.insert(exports.end(), std::make_move_iterator(boxes.begin()), std::make_move_iterator(boxes.end()));
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    return PhysicsWorld::Instance()
+        .GatherRigidbodyStates(bodies, PhysicsStateFields::All, true, queryTriggers, exports)
+        .boxCount;
+}
+
+void RequireRigidbodyQueryBounds(const glm::vec3 &minimum, const glm::vec3 &maximum)
+{
+    RequireFinite(minimum, "minimum");
+    RequireFinite(maximum, "maximum");
+    if (minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z)
+        throw py::value_error("minimum must not exceed maximum on any axis");
+}
+
+py::list RigidbodyBatchObjects(const PhysicsRigidbodyStateBatch &batch)
+{
+    py::list result;
+    for (auto *body : batch.bodies)
+        result.append(py::cast(body, py::return_value_policy::reference));
+    return result;
 }
 
 py::tuple QueryRigidbodyBoxStateBuffers(const glm::vec3 &minimum, const glm::vec3 &maximum,
                                         std::optional<uint32_t> requestedMask, bool queryTriggers, py::dict output)
 {
     const uint32_t layerMask = ResolveQueryLayerMask(requestedMask);
-    RequireFinite(minimum, "minimum");
-    RequireFinite(maximum, "maximum");
-    if (minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z)
-        throw py::value_error("minimum must not exceed maximum on any axis");
-    auto bodies = PhysicsWorld::Instance().QueryRigidbodiesInBounds(minimum, maximum, layerMask, queryTriggers);
-    const auto count = WriteRigidbodyBoxStateBuffers(bodies, output, queryTriggers);
-    py::list result;
-    for (auto *body : bodies)
-        result.append(py::cast(body, py::return_value_policy::reference));
-    return py::make_tuple(result, count);
+    RequireRigidbodyQueryBounds(minimum, maximum);
+    rhi::ComputeHost *host = nullptr;
+    auto exports = RigidbodyBoxExports(output, host);
+    const auto batch = PhysicsWorld::Instance().GatherRigidbodyStatesInBounds(
+        minimum, maximum, layerMask, queryTriggers, PhysicsStateFields::None, true, exports);
+    return py::make_tuple(RigidbodyBatchObjects(batch), batch.boxCount);
 }
 
 py::tuple QueryRigidbodyStateAndBoxStateBuffers(const glm::vec3 &minimum, const glm::vec3 &maximum,
@@ -790,21 +1216,14 @@ py::tuple QueryRigidbodyStateAndBoxStateBuffers(const glm::vec3 &minimum, const 
                                                 py::dict stateOutput, py::dict boxOutput)
 {
     const uint32_t layerMask = ResolveQueryLayerMask(requestedMask);
-    RequireFinite(minimum, "minimum");
-    RequireFinite(maximum, "maximum");
-    if (minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z)
-        throw py::value_error("minimum must not exceed maximum on any axis");
-    const auto bodies = PhysicsWorld::Instance().QueryRigidbodiesInBounds(minimum, maximum, layerMask, queryTriggers);
+    RequireRigidbodyQueryBounds(minimum, maximum);
     rhi::ComputeHost *host = nullptr;
-    std::vector<rhi::ComputeBufferUpdate> updates;
-    AppendRigidbodyStateBufferUpdates(bodies, stateOutput, updates, host);
-    const auto boxCount = AppendRigidbodyBoxStateBufferUpdates(bodies, boxOutput, queryTriggers, updates, host);
-    if (!updates.empty())
-        rhi::SubmitComputeBatch(*host, std::move(updates), {});
-    py::list result;
-    for (auto *body : bodies)
-        result.append(py::cast(body, py::return_value_policy::reference));
-    return py::make_tuple(result, boxCount);
+    auto exports = RigidbodyStateExports(stateOutput, 0, host);
+    auto boxes = RigidbodyBoxExports(boxOutput, host);
+    exports.insert(exports.end(), std::make_move_iterator(boxes.begin()), std::make_move_iterator(boxes.end()));
+    const auto batch = PhysicsWorld::Instance().GatherRigidbodyStatesInBounds(
+        minimum, maximum, layerMask, queryTriggers, PhysicsStateFields::All, true, exports);
+    return py::make_tuple(RigidbodyBatchObjects(batch), batch.boxCount);
 }
 
 py::tuple QueryRigidbodyStateAndBoxStateArrays(const glm::vec3 &minimum, const glm::vec3 &maximum,
@@ -812,17 +1231,13 @@ py::tuple QueryRigidbodyStateAndBoxStateArrays(const glm::vec3 &minimum, const g
                                                py::dict stateOutput, py::dict boxOutput)
 {
     const uint32_t layerMask = ResolveQueryLayerMask(requestedMask);
-    RequireFinite(minimum, "minimum");
-    RequireFinite(maximum, "maximum");
-    if (minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z)
-        throw py::value_error("minimum must not exceed maximum on any axis");
-    const auto bodies = PhysicsWorld::Instance().QueryRigidbodiesInBounds(minimum, maximum, layerMask, queryTriggers);
-    GetRigidbodyStates(bodies, stateOutput, py::none());
-    const auto boxes = GetRigidbodyBoxStates(bodies, boxOutput, queryTriggers);
-    py::list result;
-    for (auto *body : bodies)
-        result.append(py::cast(body, py::return_value_policy::reference));
-    return py::make_tuple(result, py::cast<uint64_t>(boxes[py::str("count")]));
+    RequireRigidbodyQueryBounds(minimum, maximum);
+    const auto batch = PhysicsWorld::Instance().GatherRigidbodyStatesInBounds(
+        minimum, maximum, layerMask, queryTriggers, PhysicsStateFields::All, true);
+    RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(batch.states.size()), stateOutput, py::none());
+    writer.Write(batch.states);
+    WriteRigidbodyBoxArrays(batch.boxes, boxOutput);
+    return py::make_tuple(RigidbodyBatchObjects(batch), batch.boxCount);
 }
 
 void ResetRigidbodies(const std::vector<Rigidbody *> &bodies, const py::dict &input)
@@ -870,10 +1285,10 @@ void ApplyRigidbodyImpulseValues(const std::vector<Rigidbody *> &bodies, const f
             throw py::value_error("Impulse buffers must contain finite values");
     // Reject invalid public input before any body receives feedback.
     const auto fields = expectedShapeRevisions ? PhysicsStateFields::ShapeRevision : PhysicsStateFields::None;
+    RequireRigidbodyBatchBodies(bodies);
+    const auto batch = PhysicsWorld::Instance().GatherRigidbodyStates(bodies, fields, false, true);
     for (py::ssize_t row = 0; row < count; ++row) {
-        if (!bodies[row])
-            throw py::value_error("rigidbodies must not contain None");
-        const auto state = bodies[row]->GetMotionState(fields);
+        const auto &state = batch.states[static_cast<size_t>(row)];
         if (expectedBodyIds && state.bodyId != expectedBodyIds[row])
             throw py::value_error("Rigidbody feedback body identity has changed");
         if (expectedShapeRevisions && state.shapeRevision != expectedShapeRevisions[row])
@@ -914,14 +1329,46 @@ void ApplyRigidbodyImpulses(const std::vector<Rigidbody *> &bodies,
     if (!expectedShapeRevisions.is_none() && expectedBodyIds.is_none())
         throw py::value_error("expected_shape_revisions requires expected_body_ids");
     // The original Python arguments retain these arrays through the full call.
+    py::array_t<uint32_t> expectedIdsArray;
+    py::array_t<uint64_t> expectedRevisionsArray;
     const uint32_t *ids = nullptr;
     const uint64_t *revisions = nullptr;
-    if (!expectedBodyIds.is_none())
-        ids = ExpectedRigidbodyIdentity<uint32_t>(expectedBodyIds, count, "expected_body_ids").data();
-    if (!expectedShapeRevisions.is_none())
-        revisions =
-            ExpectedRigidbodyIdentity<uint64_t>(expectedShapeRevisions, count, "expected_shape_revisions").data();
+    if (!expectedBodyIds.is_none()) {
+        expectedIdsArray = ExpectedRigidbodyIdentity<uint32_t>(expectedBodyIds, count, "expected_body_ids");
+        ids = expectedIdsArray.data();
+    }
+    if (!expectedShapeRevisions.is_none()) {
+        expectedRevisionsArray =
+            ExpectedRigidbodyIdentity<uint64_t>(expectedShapeRevisions, count, "expected_shape_revisions");
+        revisions = expectedRevisionsArray.data();
+    }
     ApplyRigidbodyImpulseValues(bodies, linear.data(), angular.data(), ids, revisions);
+}
+
+void ApplyRigidbodyPackedImpulseBuffer(const std::vector<Rigidbody *> &bodies,
+                                       const std::shared_ptr<rhi::ComputeBuffer> &packed, uint64_t byteOffset,
+                                       py::object expectedBodyIds, py::object expectedShapeRevisions)
+{
+    if (!packed)
+        throw py::value_error("Impulse buffer must not be None");
+    if (!expectedShapeRevisions.is_none() && expectedBodyIds.is_none())
+        throw py::value_error("expected_shape_revisions requires expected_body_ids");
+    RequireRigidbodyBatchBodies(bodies);
+    const auto count = static_cast<py::ssize_t>(bodies.size());
+    py::array_t<uint32_t> expectedIdsArray;
+    py::array_t<uint64_t> expectedRevisionsArray;
+    const uint32_t *ids = nullptr;
+    const uint64_t *revisions = nullptr;
+    if (!expectedBodyIds.is_none()) {
+        expectedIdsArray = ExpectedRigidbodyIdentity<uint32_t>(expectedBodyIds, count, "expected_body_ids");
+        ids = expectedIdsArray.data();
+    }
+    if (!expectedShapeRevisions.is_none()) {
+        expectedRevisionsArray =
+            ExpectedRigidbodyIdentity<uint64_t>(expectedShapeRevisions, count, "expected_shape_revisions");
+        revisions = expectedRevisionsArray.data();
+    }
+    PhysicsWorld::Instance().ApplyDeviceImpulses(bodies, packed, static_cast<size_t>(byteOffset), ids, revisions);
 }
 
 void ApplyRigidbodyImpulseBuffers(const std::vector<Rigidbody *> &bodies,
@@ -940,6 +1387,7 @@ void ApplyRigidbodyImpulseBuffers(const std::vector<Rigidbody *> &bodies,
         throw py::value_error("Impulse GPU buffers must belong to the same compute host");
     if (count == 0)
         return;
+    RequireRigidbodyBatchBodies(bodies);
     const auto byteSize = count * sizeof(float) * 3;
     const auto values = rhi::ReadComputeBatch(linear->GetHost(), {{linear, 0, byteSize}, {angular, 0, byteSize}});
     std::vector<float> linearValues(static_cast<size_t>(count) * 3);
@@ -1015,6 +1463,13 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def_property_readonly(
             "collider", [](const CollisionInfo &c) { return c.target.GetCollider(); },
             py::return_value_policy::reference, "The other Collider involved in the collision")
+        .def_property_readonly(
+            "collider_id",
+            [](const CollisionInfo &c) {
+                const auto *collider = c.target.GetCollider();
+                return collider ? collider->GetComponentID() : uint64_t{0};
+            },
+            "Other Collider component ID, or zero if it no longer exists")
         .def_property_readonly(
             "game_object",
             [collisionTransform](const CollisionInfo &c) {
@@ -1126,7 +1581,9 @@ void RegisterPhysicsBindings(py::module_ &m)
                 RequireFinite(point, "point");
                 return PhysicsWorld::Instance().ClosestPointOnCollider(collider, point);
             },
-            "point"_a, "Return the closest world-space point on this collider; an interior point is unchanged")
+            "point"_a,
+            "Return the closest world-space point on this collider. Convex colliders preserve interior "
+            "points. Non-convex meshes use triangle surfaces.")
         .def("serialize", &Collider::Serialize)
         .def("deserialize", &Collider::Deserialize, "json_str"_a);
 
@@ -1177,6 +1634,21 @@ void RegisterPhysicsBindings(py::module_ &m)
                       "Direction axis: 0=X, 1=Y, 2=Z")
         .def("serialize", &CylinderCollider::Serialize)
         .def("deserialize", &CylinderCollider::Deserialize, "json_str"_a);
+
+    // ====================================================================
+    // HeightfieldCollider
+    // ====================================================================
+    NativeClass<HeightfieldCollider, Collider>(m, "HeightfieldCollider")
+        .def(py::init<>())
+        .def_property("size", &HeightfieldCollider::GetSize, &HeightfieldCollider::SetSize,
+                      "Full X/Z footprint and Y height scale")
+        .def_property_readonly("sample_count", &HeightfieldCollider::GetSampleCount)
+        .def_property("heights", &HeightfieldCollider::GetHeights, &HeightfieldCollider::SetHeightSamples,
+                      "Normalized row-major elevations; assigning a complete square grid sets sample_count")
+        .def("set_heights", &HeightfieldCollider::SetHeights, "heights"_a, "sample_count"_a,
+             "Replace an even square grid of at least four samples per side")
+        .def("serialize", &HeightfieldCollider::Serialize)
+        .def("deserialize", &HeightfieldCollider::Deserialize, "json_str"_a);
 
     // ====================================================================
     // MeshCollider
@@ -1274,7 +1746,9 @@ void RegisterPhysicsBindings(py::module_ &m)
     // ====================================================================
     // Rigidbody component (Unity: Rigidbody)
     // ====================================================================
-    NativeClass<Rigidbody, Component>(m, "Rigidbody")
+    NativeClass<PhysicsBody, Component>(m, "PhysicsBody");
+
+    NativeClass<Rigidbody, PhysicsBody>(m, "Rigidbody")
         .def(py::init<>())
         // ---- Serialized properties ----
         .def_property("mass", &Rigidbody::GetMass, &Rigidbody::SetMass, "Mass in kilograms (default 1)")
@@ -1293,9 +1767,18 @@ void RegisterPhysicsBindings(py::module_ &m)
                                 "rotation"_a = properties->rotation);
             },
             "Explicit unit-scale mass properties, or None for geometry-derived properties.")
+        .def_property_readonly("inertia_tensor", &Rigidbody::GetInertiaTensor,
+                               "Accepted computed principal moments; rotation locks use world axes independently.")
+        .def_property_readonly(
+            "inertia_tensor_rotation", &Rigidbody::GetInertiaTensorRotation,
+            "Accepted computed principal frame relative to the body; available after model acceptance.")
         .def_property("drag", &Rigidbody::GetDrag, &Rigidbody::SetDrag, "Linear drag (default 0)")
+        .def_property("linear_damping", &Rigidbody::GetDrag, &Rigidbody::SetDrag,
+                      "Linear damping (Unity 6.7 alias for drag, default 0)")
         .def_property("angular_drag", &Rigidbody::GetAngularDrag, &Rigidbody::SetAngularDrag,
                       "Angular drag (default 0.05)")
+        .def_property("angular_damping", &Rigidbody::GetAngularDrag, &Rigidbody::SetAngularDrag,
+                      "Angular damping (Unity 6.7 alias for angular_drag, default 0.05)")
         .def_property("use_gravity", &Rigidbody::GetUseGravity, &Rigidbody::SetUseGravity,
                       "Use gravity? (default true)")
         .def_property("is_kinematic", &Rigidbody::IsKinematic, &Rigidbody::SetIsKinematic,
@@ -1360,6 +1843,10 @@ void RegisterPhysicsBindings(py::module_ &m)
             "velocity", [](Rigidbody *rb) { return rb->GetVelocity(); },
             [](Rigidbody *rb, const glm::vec3 &v) { rb->SetVelocity(v); }, "Linear velocity in world space")
         .def_property(
+            "linear_velocity", [](Rigidbody *rb) { return rb->GetVelocity(); },
+            [](Rigidbody *rb, const glm::vec3 &v) { rb->SetVelocity(v); },
+            "Linear velocity in world space (Unity 6.7 alias for velocity)")
+        .def_property(
             "angular_velocity", [](Rigidbody *rb) { return rb->GetAngularVelocity(); },
             [](Rigidbody *rb, const glm::vec3 &v) { rb->SetAngularVelocity(v); }, "Angular velocity in world space")
         // ---- Read-only world info ----
@@ -1406,11 +1893,49 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def("serialize", &Rigidbody::Serialize)
         .def("deserialize", &Rigidbody::Deserialize, "json_str"_a);
 
+    py::enum_<ArticulationJointType>(m, "ArticulationJointType")
+        .value("Fixed", ArticulationJointType::Fixed)
+        .value("Revolute", ArticulationJointType::Revolute)
+        .value("Prismatic", ArticulationJointType::Prismatic)
+        .value("Spherical", ArticulationJointType::Spherical)
+        .export_values();
+
+    NativeClass<ArticulationBody, Rigidbody>(m, "ArticulationBody")
+        .def(py::init<>())
+        .def_property(
+            "joint_type", [](const ArticulationBody &ab) { return static_cast<int>(ab.GetJointType()); },
+            [](ArticulationBody &ab, int v) { ab.SetJointType(static_cast<ArticulationJointType>(v)); })
+        .def_property("immovable", &ArticulationBody::IsImmovable, &ArticulationBody::SetImmovable)
+        .def_property("anchor_position", &ArticulationBody::GetAnchorPosition, &ArticulationBody::SetAnchorPosition)
+        .def_property("joint_axis", &ArticulationBody::GetJointAxis, &ArticulationBody::SetJointAxis)
+        .def_property("stiffness", &ArticulationBody::GetStiffness, &ArticulationBody::SetStiffness)
+        .def_property("damping", &ArticulationBody::GetDamping, &ArticulationBody::SetDamping)
+        .def_property("target_position", &ArticulationBody::GetTargetPosition, &ArticulationBody::SetTargetPosition)
+        .def_property("armature", &ArticulationBody::GetArmature, &ArticulationBody::SetArmature)
+        .def_property("use_limits", &ArticulationBody::GetUseLimits, &ArticulationBody::SetUseLimits)
+        .def_property("lower_limit", &ArticulationBody::GetLowerLimit, &ArticulationBody::SetLowerLimit)
+        .def_property("upper_limit", &ArticulationBody::GetUpperLimit, &ArticulationBody::SetUpperLimit)
+        .def_property_readonly("is_root", &ArticulationBody::IsArticulationRoot)
+        .def_property_readonly("dof_count", &ArticulationBody::GetDofCount);
+
     NativeClass<Joint, Component>(m, "Joint")
         .def_property("anchor", &Joint::GetAnchor, &Joint::SetAnchor)
         .def_property("connected_body", &Joint::GetConnectedBody, &Joint::SetConnectedBody,
                       py::return_value_policy::reference)
-        .def_property("enable_collision", &Joint::GetEnableCollision, &Joint::SetEnableCollision);
+        .def_property("enable_collision", &Joint::GetEnableCollision, &Joint::SetEnableCollision)
+        .def_property("break_force", &Joint::GetBreakForce, &Joint::SetBreakForce,
+                      "Break force in N; zero disables it.")
+        .def_property("break_torque", &Joint::GetBreakTorque, &Joint::SetBreakTorque,
+                      "Break torque in N m; zero disables it.")
+        .def_property("report_reaction", &Joint::GetReportReaction, &Joint::SetReportReaction,
+                      "Record solved reactions even when both break thresholds are disabled.")
+        .def_property_readonly("is_broken", &Joint::QueryIsBroken)
+        .def_property_readonly("reaction_force", &Joint::GetReactionForce,
+                               "Peak signed world-space force on the owner at the joint anchor, in N.")
+        .def_property_readonly("reaction_torque", &Joint::GetReactionTorque,
+                               "Peak signed world-space couple on the owner, in N m.")
+        .def("_read_inspector_motion",
+             [](const Joint &joint) { return PhysicsWorld::Instance().ReadJointInspectorMotion(joint); });
 
     py::enum_<JointMotorMode>(m, "JointMotorMode")
         .value("Off", JointMotorMode::Off)
@@ -1568,12 +2093,11 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def("serialize", &SliderJoint::Serialize)
         .def("deserialize", &SliderJoint::Deserialize, "json_str"_a);
 
-    py::class_<HingeJointBatch>(m, "HingeJointBatch")
+    py::class_<HingeJointBatch>(m, "_HingeJointBatch")
         .def(py::init<const std::vector<HingeJoint *> &>(), "joints"_a)
         .def("__len__", &HingeJointBatch::Size)
-        .def_property_readonly("world_id", &HingeJointBatch::GetWorldId)
+        .def_property_readonly("world_id", &HingeJointBatch::GetRuntimeWorldId)
         .def_property_readonly("simulation_epoch", &HingeJointBatch::GetSimulationEpoch)
-        .def("validate", &HingeJointBatch::Validate)
         .def(
             "read_motion",
             [](const HingeJointBatch &batch, py::array output) {
@@ -1603,7 +2127,206 @@ void RegisterPhysicsBindings(py::module_ &m)
     // ====================================================================
     // Physics static class (Unity: Physics.Raycast)
     // ====================================================================
+    py::class_<PhysicsParticipantOutput, std::shared_ptr<PhysicsParticipantOutput>>(m, "_PhysicsParticipantOutput")
+        .def_property_readonly("done", &PhysicsParticipantOutput::IsDone)
+        .def_property_readonly("ready", &PhysicsParticipantOutput::IsReady)
+        .def_property_readonly("error", &PhysicsParticipantOutput::Error)
+        .def_property_readonly("device",
+                               [](const PhysicsParticipantOutput &value) { return value.cpu ? "cpu" : "gpu"; })
+        .def_property_readonly(
+            "shape", [](const PhysicsParticipantOutput &value) { return py::make_tuple(value.layout.elementCount); })
+        .def_property_readonly("dtype",
+                               [](const PhysicsParticipantOutput &value) {
+                                   switch (value.layout.scalarType) {
+                                   case rhi::ComputeScalarType::Float32:
+                                       return "float32";
+                                   case rhi::ComputeScalarType::Int32:
+                                       return "int32";
+                                   case rhi::ComputeScalarType::UInt32:
+                                       return "uint32";
+                                   case rhi::ComputeScalarType::Int64:
+                                       return "int64";
+                                   }
+                                   throw std::logic_error("Unknown participant scalar type");
+                               })
+        .def_property_readonly("storage_byte_size",
+                               [](const PhysicsParticipantOutput &value) { return value.layout.GetByteSize(); })
+        .def_property_readonly("storage_buffer", [](const PhysicsParticipantOutput &value) { return value.storage; })
+        .def_property_readonly("value", [](const PhysicsParticipantOutput &value) { return value.value; })
+        .def_property_readonly(
+            "cpu_array",
+            [](const PhysicsParticipantOutput &value) -> py::object {
+                if (!value.cpuValue)
+                    return py::none();
+                auto owner = std::make_unique<std::shared_ptr<const rhi::TensorBuffer>>(value.cpuValue);
+                const auto *data = (*owner)->GetCpuDataPtr();
+                const auto dtype = py::dtype(rhi::TensorDTypeName((*owner)->GetDType()));
+                py::capsule base(owner.get(), [](void *ptr) {
+                    delete static_cast<std::shared_ptr<const rhi::TensorBuffer> *>(ptr);
+                });
+                owner.release();
+                py::array array(dtype, {static_cast<py::ssize_t>(value.layout.elementCount)},
+                                {static_cast<py::ssize_t>(value.layout.GetScalarBytes())}, data, base);
+                array.attr("setflags")(false);
+                return array;
+            })
+        .def_property_readonly("token",
+                               [](const PhysicsParticipantOutput &value) {
+                                   return py::make_tuple(value.worldId, value.participantGeneration, value.token);
+                               })
+        .def_property_readonly(
+            "identity",
+            [](const PhysicsParticipantOutput &value) -> py::object {
+                if (!value.IsReady())
+                    return py::none();
+                const auto submission = [](rhi::SubmissionTicket ticket) -> py::object {
+                    if (!ticket.IsValid())
+                        return py::none();
+                    return py::make_tuple(ticket.device, static_cast<uint32_t>(ticket.queue), ticket.serial);
+                };
+                py::dict result;
+                result["world_id"] = value.worldId;
+                result["component"] =
+                    py::make_tuple(value.componentId, value.componentGeneration, value.componentSceneId);
+                result["participant_generation"] = value.participantGeneration;
+                result["simulation_epoch"] = value.simulationEpoch;
+                result["fixed_step_index"] = value.fixedStepIndex;
+                result["is_fixed_step"] = value.isFixedStep;
+                result["name"] = value.name;
+                result["offset"] = value.offset;
+                result["count"] = value.layout.elementCount;
+                result["source_byte_offset"] = value.sourceByteOffset;
+                result["scalar_bytes"] = value.layout.GetScalarBytes();
+                result["dtype"] = value.layout.scalarType == rhi::ComputeScalarType::Float32  ? "float32"
+                                  : value.layout.scalarType == rhi::ComputeScalarType::Int32  ? "int32"
+                                  : value.layout.scalarType == rhi::ComputeScalarType::UInt32 ? "uint32"
+                                                                                              : "int64";
+                result["shape"] = py::make_tuple(value.layout.elementCount);
+                result["lanes"] = value.layout.lanes;
+                result["source_write_submission"] = submission(value.sourceWrite);
+                result["copy_submission"] = submission(value.copySubmission);
+                return std::move(result);
+            })
+        .def("cancel", &PhysicsParticipantOutput::Cancel)
+        .def("fail", &PhysicsParticipantOutput::Fail);
+    py::class_<PhysicsParticipant, std::shared_ptr<PhysicsParticipant>>(m, "_PhysicsParticipant")
+        .def_property_readonly("ready", &PhysicsParticipant::IsReady)
+        .def("close", &PhysicsParticipant::Retire)
+        .def("capture_output", &PhysicsParticipant::CaptureOutput, "name"_a, "offset"_a, "count"_a)
+        .def("set_count", &PhysicsParticipant::SetCount)
+        .def("set_control", [](PhysicsParticipant &owner, const std::string &name, py::bytes value) {
+            const std::string bytes = value;
+            owner.SetControl(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
+        });
+
+    py::class_<PreparedRigidbodyStateRead>(m, "_RigidbodyStateSelection")
+        .def("prepare", &PreparedRigidbodyStateRead::Prepare)
+        .def("read", &PreparedRigidbodyStateRead::Read, "output"_a = py::none());
+
+    py::class_<RecordedConstraintWorld>(m, "_RecordedConstraintWorld")
+        .def_property_readonly("dofs", [](const RecordedConstraintWorld &record) { return record.tape->dofs; })
+        .def_property_readonly("row_capacity",
+                               [](const RecordedConstraintWorld &record) { return record.tape->rowCapacity; })
+        .def_property_readonly("substep_count",
+                               [](const RecordedConstraintWorld &record) { return record.tape->substeps.size(); })
+        .def_readonly("fixed_step", &RecordedConstraintWorld::fixedStep)
+        .def("prepare_adjoint",
+             [](const RecordedConstraintWorld &record, rhi::ComputeHost &host, uint32_t substep,
+                const std::shared_ptr<rhi::ComputeBuffer> &seed, uint32_t iterations, float tolerance) {
+                 PhysicsWorld::Instance().RequireOwnerThread();
+                 auto result = physics::inxphygpu::PrepareConstraintAdjoint(host, *record.tape, record.world, substep,
+                                                                            seed, iterations, tolerance);
+                 return std::make_tuple(std::move(result.batch), std::move(result.forceGradient),
+                                        std::move(result.referenceGradient), std::move(result.diagnostics));
+             });
+
     py::class_<PhysicsWorld, std::unique_ptr<PhysicsWorld, py::nodelete>>(m, "Physics")
+        .def_static("_prepare_startup_gpu_programs", [](const std::string &archive) {
+            auto &world = PhysicsWorld::Instance();
+            world.LoadGpuProgramArchive(archive);
+            world.PrepareStartupGpuPrograms();
+        }, py::arg("archive"))
+        .def_static("_poll_startup_gpu_programs", [] {
+            return PhysicsWorld::Instance().PollStartupGpuPrograms();
+        }, py::call_guard<py::gil_scoped_release>())
+        .def_static("_prepare_scene_programs", [](Scene *scene) {
+            return PhysicsWorld::Instance().PrepareScenePrograms(scene);
+        }, py::arg("scene"), py::call_guard<py::gil_scoped_release>())
+        .def_static("_record_constraint_tape", [](bool enabled) {
+            PhysicsWorld::Instance().SetInxPhyGpuConstraintRecording(enabled);
+        })
+        .def_static("_latest_constraint_step", &LatestRecordedConstraintWorld)
+        .def_static("_get_constraint_tape", []() -> py::object {
+            auto record = LatestRecordedConstraintWorld();
+            if (!record)
+                return py::none();
+            const auto &tape = record->tape;
+            using physics::inxphygpu::ConstraintTapeBuffer;
+            constexpr std::array names{"settings", "counts", "rows", "columns", "row_states",
+                                       "contacts", "mass", "mass_topology", "transpose_offsets", "transpose_entries"};
+            static_assert(names.size() == static_cast<size_t>(ConstraintTapeBuffer::Count));
+            py::list substeps;
+            for (const auto &buffers : tape->substeps) {
+                py::dict substep;
+                for (size_t field = 0; field < buffers.size(); ++field)
+                    if (buffers[field])
+                        substep[names[field]] = py::cast(buffers[field]);
+                substeps.append(std::move(substep));
+            }
+            py::dict result;
+            result["world_row"] = record->world;
+            result["fixed_step"] = record->fixedStep;
+            result["worlds"] = tape->worlds;
+            result["dofs"] = tape->dofs;
+            result["row_capacity"] = tape->rowCapacity;
+            result["column_capacity"] = tape->columnCapacity;
+            result["substeps"] = std::move(substeps);
+            return result;
+        })
+        .def_static("_scene_rigid_step_kernels", [](rhi::ComputeHost &host) {
+            return CreateInxPhyGpuAdjointKernels(host, "scene_step_adjoint", "rigid_step_forward", {0, 1, 2, 3, 4, 5, 6},
+                                                "rigid_step_backward", {0, 1, 2, 3, 4, 7, 8, 9, 10, 11});
+        })
+        .def_static("_contact_force_adjoint_kernels", [](rhi::ComputeHost &host, bool coulomb) {
+            return CreateInxPhyGpuAdjointKernels(host, "contact_force_adjoint",
+                                                coulomb ? "coulomb_force" : "elliptic_force", {0, 1, 2, 3},
+                                                coulomb ? "coulomb_force_backward" : "elliptic_force_backward",
+                                                {0, 1, 2, 4, 5, 6, 7});
+        })
+        .def_static("_constraint_adjoint_kernels", [](rhi::ComputeHost &host) {
+            auto builder = InxPhyGpuAdjointBuilder(host);
+            constexpr auto module = "constraint_adjoint";
+            return std::make_tuple(
+                builder.Kernel(module, "project_constraint_direction", {0, 1, 2, 3, 4, 5}),
+                builder.Kernel(module, "apply_constraint_curvature", {0, 1, 2, 6, 7, 8, 9}),
+                builder.Kernel(module, "gather_stationarity_direction", {0, 4, 10, 11, 12, 13, 14, 15}));
+        })
+        .def_static("_register_participant", [](const Component &component, PhysicsParticipant::Recipes recipes,
+                                                const std::map<std::string, std::pair<std::shared_ptr<rhi::ComputeBuffer>, py::bytes>> &controls,
+                                                uint32_t count, const std::vector<Rigidbody *> &rigidbodies,
+                                                const PhysicsParticipant::ExchangeStates &exchangeStates) {
+            PhysicsParticipant::Controls decoded;
+            for (const auto &[name, value] : controls) {
+                const std::string bytes = value.second;
+                decoded.emplace(name, PhysicsParticipantControl{value.first, {bytes.begin(), bytes.end()}});
+            }
+            return PhysicsWorld::Instance().RegisterParticipant(component, std::move(recipes), std::move(decoded), count,
+                                                                 rigidbodies, exchangeStates);
+        })
+        .def_static("_register_cpu_participant", [](const Component &component, PhysicsParticipant::CpuRecipes recipes,
+                                                    const std::map<std::string, std::pair<std::shared_ptr<rhi::TensorBuffer>, py::bytes>> &controls,
+                                                    uint32_t count, const std::vector<Rigidbody *> &rigidbodies,
+                                                    const PhysicsParticipant::ExchangeStates &exchangeStates) {
+            PhysicsParticipant::CpuControls decoded;
+            for (const auto &[name, value] : controls) {
+                const std::string bytes = value.second;
+                decoded.emplace(name, PhysicsParticipantCpuControl{value.first, {bytes.begin(), bytes.end()}});
+            }
+            return PhysicsWorld::Instance().RegisterCpuParticipant(component, std::move(recipes), std::move(decoded),
+                                                                    count, rigidbodies, exchangeStates);
+        })
+        .def_static("_participants_ready", [] { return PhysicsWorld::Instance().ServiceParticipantPreparation(); })
+        .def_static("_service_participant_outputs", [] { return PhysicsWorld::Instance().ServiceParticipantOutputs(); })
         .def_static(
             "compute_penetration",
             [](const Collider &a, const glm::vec3 &pa, const glm::quat &qa, const Collider &b, const glm::vec3 &pb,
@@ -1616,30 +2339,33 @@ void RegisterPhysicsBindings(py::module_ &m)
             },
             "collider_a"_a, "position_a"_a, "rotation_a"_a, "collider_b"_a, "position_b"_a, "rotation_b"_a,
             "Pure primitive geometry query at supplied world poses; returns None or separation/contact data")
+        .def_static("prepare_rigidbody_states", &PrepareRigidbodyStates, "rigidbodies"_a, "fields"_a = py::none(),
+                    "Prepare the next fixed step's CPU motion observation for these bodies")
         .def_static("get_rigidbody_states", &GetRigidbodyStates, "rigidbodies"_a, "output"_a = py::none(),
                     "fields"_a = py::none(),
                     "Write selected solver fields in input body order; None selects the seven float fields")
+        .def_static("_get_rigidbody_states_seq", &GetRigidbodyStatesSequence, "rigidbodies"_a, "output"_a = py::none(),
+                    "fields"_a = py::none(),
+                    "Fast C++ sequence path for get_rigidbody_states")
         .def_static("reset_rigidbodies", &ResetRigidbodies, "rigidbodies"_a, "state"_a,
                     "Reset resident body poses/velocities and solver history between completed fixed steps")
         .def_static("_write_rigidbody_state_buffers", &WriteRigidbodyStateBuffers, "rigidbodies"_a, "output"_a,
-                    "Upload current solver state directly into resident GPU buffers")
+                    "fields"_a = py::none(),
+                    "Gather solver state on GPU and write resident buffers under one immutable snapshot")
         .def_static("_write_rigidbody_state_and_box_state_buffers", &WriteRigidbodyStateAndBoxStateBuffers,
                     "rigidbodies"_a, "state_output"_a, "box_output"_a, "query_triggers"_a = false,
-                    "Upload rigidbody solver state and flattened BoxCollider descriptors in one compute submission")
+                    "Gather rigidbody and flattened BoxCollider state under one immutable GPU snapshot")
         .def_static("get_rigidbody_box_states", &GetRigidbodyBoxStates, "rigidbodies"_a, "output"_a = py::none(),
                     "query_triggers"_a = false,
                     "Write flattened world-space BoxCollider descriptors and source body indices")
         .def_static("_write_rigidbody_box_state_buffers", &WriteRigidbodyBoxStateBuffers, "rigidbodies"_a, "output"_a,
-                    "query_triggers"_a = false,
-                    "Upload flattened BoxCollider descriptors directly into resident GPU buffers")
-        .def_static(
-            "_query_rigidbody_box_state_buffers", &QueryRigidbodyBoxStateBuffers, "minimum"_a, "maximum"_a,
-            "layer_mask"_a, "query_triggers"_a, "output"_a,
-            "Query broad-phase candidates and upload their flattened BoxCollider descriptors in one native pass")
-        .def_static(
-            "_query_rigidbody_state_and_box_state_buffers", &QueryRigidbodyStateAndBoxStateBuffers, "minimum"_a,
-            "maximum"_a, "layer_mask"_a, "query_triggers"_a, "state_output"_a, "box_output"_a,
-            "Query candidates and upload authoritative rigidbody plus BoxCollider state in one compute submission")
+                    "query_triggers"_a = false, "Gather flattened BoxCollider descriptors on GPU into resident buffers")
+        .def_static("_query_rigidbody_box_state_buffers", &QueryRigidbodyBoxStateBuffers, "minimum"_a, "maximum"_a,
+                    "layer_mask"_a, "query_triggers"_a, "output"_a,
+                    "Query candidates and write their flattened BoxCollider state from the same GPU snapshot")
+        .def_static("_query_rigidbody_state_and_box_state_buffers", &QueryRigidbodyStateAndBoxStateBuffers, "minimum"_a,
+                    "maximum"_a, "layer_mask"_a, "query_triggers"_a, "state_output"_a, "box_output"_a,
+                    "Query candidates and write rigidbody plus BoxCollider state from one immutable GPU snapshot")
         .def_static("_query_rigidbody_state_and_box_state_arrays", &QueryRigidbodyStateAndBoxStateArrays, "minimum"_a,
                     "maximum"_a, "layer_mask"_a, "query_triggers"_a, "state_output"_a, "box_output"_a,
                     "Query candidates and write authoritative rigidbody plus BoxCollider state into CPU arrays")
@@ -1650,6 +2376,53 @@ void RegisterPhysicsBindings(py::module_ &m)
         .def_static("_apply_rigidbody_impulse_buffers", &ApplyRigidbodyImpulseBuffers, "rigidbodies"_a,
                     "linear_impulses"_a, "angular_impulses"_a,
                     "Read resident GPU feedback buffers together and apply their valid body prefix")
+        .def_static("_apply_rigidbody_packed_impulse_buffer", &ApplyRigidbodyPackedImpulseBuffer, "rigidbodies"_a,
+                    "packed_impulses"_a, "byte_offset"_a = uint64_t{0}, "expected_body_ids"_a = py::none(),
+                    "expected_shape_revisions"_a = py::none(),
+                    "Queue packed 6-float-per-body GPU impulses directly on InxPhyGpu or fallback on CPU Jolt")
+        .def_static(
+            "_get_articulation_counts",
+            [](const std::vector<ArticulationBody *> &links) {
+                return PhysicsWorld::Instance().GetArticulationGeneralizedCounts(links);
+            },
+            "links"_a)
+        .def_static(
+            "_read_articulation_states",
+            [](const std::vector<ArticulationBody *> &links) {
+                auto [qpos, qvel] = PhysicsWorld::Instance().ReadArticulationGeneralizedStates(links);
+                py::array_t<float> qpArr(static_cast<py::ssize_t>(qpos.size()));
+                py::array_t<float> qvArr(static_cast<py::ssize_t>(qvel.size()));
+                if (!qpos.empty())
+                    std::memcpy(qpArr.mutable_data(), qpos.data(), qpos.size() * sizeof(float));
+                if (!qvel.empty())
+                    std::memcpy(qvArr.mutable_data(), qvel.data(), qvel.size() * sizeof(float));
+                return py::make_tuple(std::move(qpArr), std::move(qvArr));
+            },
+            "links"_a)
+        .def_static(
+            "_write_articulation_state_buffers",
+            [](const std::vector<ArticulationBody *> &links, const std::shared_ptr<rhi::ComputeBuffer> &qposOut,
+               uint64_t qposByteOffset, const std::shared_ptr<rhi::ComputeBuffer> &qvelOut, uint64_t qvelByteOffset) {
+                PhysicsWorld::Instance().WriteArticulationGeneralizedStateBuffers(
+                    links, qposOut, static_cast<size_t>(qposByteOffset), qvelOut, static_cast<size_t>(qvelByteOffset));
+            },
+            "links"_a, "qpos_out"_a, "qpos_byte_offset"_a, "qvel_out"_a, "qvel_byte_offset"_a)
+        .def_static(
+            "_apply_articulation_force_buffer",
+            [](const std::vector<ArticulationBody *> &links, const std::shared_ptr<rhi::ComputeBuffer> &qfrcIn,
+               uint64_t byteOffset) {
+                PhysicsWorld::Instance().ApplyArticulationGeneralizedForceBuffer(
+                    links, qfrcIn, static_cast<size_t>(byteOffset));
+            },
+            "links"_a, "qfrc_in"_a, "byte_offset"_a = uint64_t{0})
+        .def_static(
+            "_apply_articulation_forces_host",
+            [](const std::vector<ArticulationBody *> &links,
+               py::array_t<float, py::array::c_style | py::array::forcecast> forces) {
+                PhysicsWorld::Instance().ApplyArticulationGeneralizedForcesHost(
+                    links, forces.data(), static_cast<size_t>(forces.size()));
+            },
+            "links"_a, "forces"_a)
         .def_static(
             "set_contact_event_stream_enabled",
             [](bool enabled, bool includeTriggers) {
@@ -1701,6 +2474,18 @@ void RegisterPhysicsBindings(py::module_ &m)
             },
             "origin"_a, "direction"_a, "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(),
             "query_triggers"_a = true, "Cast a ray. Returns RaycastHit or None.")
+        .def_static(
+            "_sample_pointer_hover",
+            [](const glm::vec3 &origin, const glm::vec3 &direction, uint32_t layers) {
+                RaycastHit hit;
+                const bool ready = PhysicsWorld::Instance().SamplePointerHover(origin, direction, layers, hit);
+                return py::make_tuple(ready, ready && hit.bodyId != UINT32_MAX ? py::cast(hit) : py::none());
+            })
+        .def_static("_cancel_pointer_hover", [] { PhysicsWorld::Instance().CancelPointerHover(); })
+        .def_static("raycast_into", &RaycastInto, "origins"_a.noconvert(), "directions"_a.noconvert(), "output"_a,
+                    "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(), "query_triggers"_a = true)
+        .def_static("raycast_into", &RaycastFromDevice, "origins"_a.noconvert(), "directions"_a.noconvert(),
+                    "output"_a, "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(), "query_triggers"_a = true)
         .def_static("raycast_batch", &RaycastBatch, "origins"_a.noconvert(), "directions"_a.noconvert(), "output"_a,
                     "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(), "query_triggers"_a = true,
                     "profile"_a = false,
@@ -1824,26 +2609,10 @@ void RegisterPhysicsBindings(py::module_ &m)
             "query_triggers"_a = true, "Cast a capsule and return closest RaycastHit or None.")
         // ---- Gravity ----
         .def_static(
-            "get_gravity",
-            []() -> glm::vec3 {
-                auto *sys = PhysicsWorld::Instance().GetJoltSystem();
-                if (!sys)
-                    return EngineConfig::Get().physicsGravity;
-                JPH::Vec3 g = sys->GetGravity();
-                return glm::vec3(g.GetX(), g.GetY(), g.GetZ());
-            },
-            "Get the global gravity vector.")
+            "get_gravity", [] { return PhysicsWorld::Instance().GetGravity(); }, "Get the global gravity vector.")
         .def_static(
-            "set_gravity",
-            [](const glm::vec3 &g) {
-                if (!std::isfinite(g.x) || !std::isfinite(g.y) || !std::isfinite(g.z))
-                    throw std::invalid_argument("gravity components must be finite");
-                EngineConfig::Get().physicsGravity = g;
-                auto *sys = PhysicsWorld::Instance().GetJoltSystem();
-                if (sys)
-                    sys->SetGravity(JPH::Vec3(g.x, g.y, g.z));
-            },
-            "gravity"_a, "Set the global gravity vector.")
+            "set_gravity", [](const glm::vec3 &gravity) { PhysicsWorld::Instance().SetGravity(gravity); }, "gravity"_a,
+            "Set the global gravity vector.")
         // ---- Ignore layer collision ----
         .def_static(
             "ignore_layer_collision",
@@ -1881,7 +2650,7 @@ void RegisterPhysicsBindings(py::module_ &m)
             "_sync_dragged_transforms",
             []() {
                 auto &manager = SceneManager::Instance();
-                manager.SyncTransforms(manager.IsPlaying() ? manager.GetFixedTimeStep() : 0.0f);
+                manager.SyncDraggedTransforms(manager.IsPlaying() && !manager.IsPaused() ? manager.GetFixedTimeStep() : 0.0f);
             },
             "Editor-only drag drive: publish transform targets with contact velocity during play.")
         .def_static(

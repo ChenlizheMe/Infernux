@@ -3,15 +3,16 @@
 #include <chrono>
 #include <cstdint>
 #include <function/renderer/rhi/RenderViewContext.h>
+#include <functional>
 #include <memory>
 #include <string>
 
 namespace infernux
 {
 class FrameWorkOwner;
-namespace vk
+namespace rhi
 {
-class ImageReadbackTicket;
+class TextureReadbackTicket;
 }
 
 enum class CaptureSource
@@ -67,7 +68,7 @@ class CaptureService
                                    uint64_t engineFrame, std::string outputPath);
     /// Attach a readback produced by the requested render frame. The captured
     /// frame replaces the request-time frame in the returned metadata.
-    [[nodiscard]] bool AttachReadback(uint64_t captureId, std::shared_ptr<vk::ImageReadbackTicket> ticket,
+    [[nodiscard]] bool AttachReadback(uint64_t captureId, std::shared_ptr<rhi::TextureReadbackTicket> ticket,
                                       uint64_t engineFrame);
     /// Fail before file publication, or cancel a still-queued file write.
     /// A write already executing is resolved by its actual IO result.
@@ -80,11 +81,13 @@ class CaptureService
     /// capture is independent of later source resizes while its file is written.
     void InvalidateSource(CaptureSource source, uint64_t sourceGeneration);
     [[nodiscard]] bool HasPending() const noexcept;
+    void SetCompletionCallback(std::function<void(uint64_t)> callback);
 
   private:
     void Poll();
     struct Impl;
     std::unique_ptr<Impl> m_impl;
+    std::function<void(uint64_t)> m_completion;
 };
 
 } // namespace infernux

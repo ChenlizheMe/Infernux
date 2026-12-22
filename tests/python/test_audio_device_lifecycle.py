@@ -29,6 +29,29 @@ def make_clip(tmp_path):
     return clip
 
 
+def test_stop_accepts_a_cached_source_after_its_owner_is_retired(scene, tmp_path):
+    clip = make_clip(tmp_path)
+    owner = scene.create_game_object("Retiring music")
+    source = owner.add_component("AudioSource")
+    surviving_owner = scene.create_game_object("Surviving music")
+    surviving = surviving_owner.add_component("AudioSource")
+    for track in (source, surviving):
+        track.set_track_clip(0, clip)
+        track.loop = True
+        track.play()
+    assert source.is_track_playing(0) and surviving.is_track_playing(0)
+
+    scene._remove_game_object_immediately(owner)
+    source.stop()
+    source.stop_all()
+    source.stop_one_shots()
+    assert not source.is_valid
+    assert not source.is_track_playing(0)
+    assert surviving.is_track_playing(0)
+    surviving.stop()
+    assert not surviving.is_track_playing(0)
+
+
 def test_device_restarts_preserve_listener_selection_and_standby_ownership(scene):
     audio = AudioEngine.instance()
     owners = [scene.create_game_object(name) for name in ("first listener", "standby listener")]

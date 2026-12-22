@@ -15,6 +15,7 @@ Discovery strategies:
 from __future__ import annotations
 
 import ast
+from infernux._source_kinds import is_host_python_source
 import importlib.util
 import os
 from infernux.engine.path_utils import is_path_within, path_key
@@ -158,7 +159,7 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
             if filename.startswith("_"):
                 continue
             full = os.path.join(dirpath, filename)
-            if filename.endswith(".py"):
+            if is_host_python_source(filename):
                 sources.append((full, _read_source_inheritance(full)))
             elif filename.endswith(".pyc"):
                 bytecode.append(full)
@@ -181,8 +182,7 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
                 if normalized not in selected_paths:
                     selected_paths.add(normalized)
                     selected.append(file_path)
-    # Packaged projects contain only curated bytecode, which cannot be
-    # inspected cheaply. Preserve the existing unconditional player behavior.
+    # Players load packaged bytecode, so skip source-level discovery there.
     selected.extend(bytecode)
     return selected
 
@@ -199,6 +199,25 @@ def invalidate_discovery_cache(source_path: str | None = None) -> None:
         _loaded_script_stamps.pop(path_key(source_path), None)
     for conflicts in _catalog_name_conflicts.values():
         conflicts.clear()
+
+
+def retire_rejected_discovery_source(source_path: str, error: str) -> bool:
+    """Drop the failed source from the pipeline/pass/effect catalog."""
+    from infernux.renderstack.render_effect_compiler import (
+        _registered_effect_source_paths, _retire_source_effect_features,
+    )
+
+    key = path_key(source_path)
+    name = _loaded_script_modules.get(key)
+    if name is None and key not in _registered_effect_source_paths():
+        return False
+    if name is not None:
+        sys.modules.pop(name, None)
+    _retire_source_effect_features(source_path)
+    _loaded_scripts.discard(key)
+    _script_import_failures[key] = error
+    invalidate_discovery_cache(source_path)
+    return True
 
 
 def discovery_import_failures() -> dict[str, str]:
@@ -233,7 +252,8 @@ def discovery_name_conflicts(kind: str = "pipeline") -> dict[str, tuple[str, ...
     return dict(_catalog_name_conflicts[kind])
 
 
-def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified") -> bool:
+def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified", *,
+                                     published_pipeline: bool | None = None) -> bool:
     """Return whether one script mutation can change the pipeline catalog.
 
     Ordinary component scripts must not trigger project-wide pipeline
@@ -251,6 +271,10 @@ def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modifi
         # A deleted or moved pipeline source can no longer be inspected, but
         # the discovery cache still remembers that it previously contributed.
         return True
+    if published_pipeline is not None:
+        # ModuleBatch has inspected the actual declarations of this accepted
+        # source. Reopening disk could classify different, unaccepted bytes.
+        return published_pipeline
     if str(event_type or "").lower() == "deleted" or not os.path.isfile(file_path):
         _pipeline_source_classification.pop(normalized, None)
         return False
@@ -358,7 +382,7 @@ def discover_effect_features() -> None:
                 # .effect feature never silently vanishes after cooking.
                 candidates.append(full)
                 continue
-            if not filename.endswith(".py"):
+            if not is_host_python_source(filename):
                 continue
             try:
                 with open(full, "r", encoding="utf-8", errors="ignore") as stream:
@@ -407,12 +431,16 @@ def _known_project_sources(search_root: str) -> list[str]:
 
 def _import_source_paths(paths) -> None:
     """Import explicit project source paths through the shared discovery cache."""
+    from infernux.components.script_loader import _bind_reload_source_owner, get_script_error_by_path
+    from infernux.engine.path_utils import resolved_path
+    from infernux.engine.reload.modules import coordinator_for_path
+
     _prune_deleted_loaded_scripts()
     for full in paths:
         fn = os.path.basename(full)
         is_pyc = fn.endswith(".pyc")
         norm = path_key(full)
-        if norm in _loading_script_paths:
+        if norm in _loading_script_paths or (not is_pyc and get_script_error_by_path(full)):
             continue
         try:
             stat = os.stat(full)
@@ -421,6 +449,17 @@ def _import_source_paths(paths) -> None:
         stamp = (stat.st_mtime_ns, stat.st_size)
 
         if norm in _loaded_scripts and _loaded_script_stamps.get(norm) == stamp:
+            continue
+
+        coordinator = coordinator_for_path(full)
+        state = coordinator.states.get(resolved_path(full)) if coordinator is not None else None
+        if state is not None:
+            if state.status == "active":
+                record = coordinator.graph.module_for_path(full)
+                _loaded_scripts.add(norm)
+                _loaded_script_modules[norm] = record.id.module_name
+                _loaded_script_stamps[norm] = stamp
+                _script_import_failures.pop(norm, None)
             continue
 
         mod_name = _loaded_script_modules.get(norm)
@@ -450,10 +489,11 @@ def _import_source_paths(paths) -> None:
                             code = compile(stream.read(), full, "exec", dont_inherit=True)
                         exec(code, mod.__dict__)
             except Exception as exc:
-                if previous is None:
-                    sys.modules.pop(mod_name, None)
-                else:
-                    sys.modules[mod_name] = previous
+                sys.modules.pop(mod_name, None)
+                if previous is not None:
+                    from infernux.components.script_loader import _retire_reload_source_owner
+                    _retire_reload_source_owner(full, module_name=mod_name)
+                retire_rejected_discovery_source(full, str(exc))
                 _loaded_scripts.discard(norm)
                 _script_import_failures[norm] = f"{type(exc).__name__}: {exc}"
                 continue
@@ -464,6 +504,7 @@ def _import_source_paths(paths) -> None:
                 # or restoration of its previous published namespace.
                 invalidate_discovery_cache()
             _loaded_scripts.add(norm)
+            _bind_reload_source_owner(full, mod_name, mod)
             _loaded_script_modules[norm] = mod_name
             _loaded_script_stamps[norm] = stamp
             _script_import_failures.pop(norm, None)
@@ -486,7 +527,7 @@ def _prune_deleted_loaded_scripts() -> None:
         _script_import_failures.pop(norm, None)
         _retire_source_effect_features(norm)
         mod_name = _loaded_script_modules.pop(norm, "")
-        if mod_name:
+        if mod_name.startswith("_infernux_disc_"):
             sys.modules.pop(mod_name, None)
 
 
@@ -505,7 +546,9 @@ def _collect_subclasses(
             continue
         visited.add(cls)
         pending.extend(cls.__subclasses__())
-        name = getattr(cls, name_attr, "")
+        # A derived implementation can be used directly without publishing a
+        # second catalog entry under its parent's name.
+        name = vars(cls).get(name_attr)
         if name and not name.startswith("_") and _is_live_class(cls):
             candidates.setdefault(name, []).append(cls)
     conflicts: dict[str, tuple[str, ...]] = {}
@@ -545,21 +588,15 @@ def _is_live_class(cls: type) -> bool:
             return False
         if cls.__module__ != published_module:
             return False
-    # In player/packaged builds there is no hot-reload, so every loaded
-    # class is live by definition.
-    if os.environ.get("_INFERNUX_PLAYER_MODE"):
-        return True
-    if not src:
-        return True
-    if not os.path.exists(src):
+    # Cooked modules can have a VFS origin with no host file. Their published
+    # namespace still changes when the next scene imports its scripts.
+    if src and not os.environ.get("_INFERNUX_PLAYER_MODE") and not os.path.exists(src):
         return False
-    if any(value is cls for value in vars(mod).values()):
-        return True
     owner = mod
     for part in cls.__qualname__.split("."):
         if part == "<locals>":
-            return False
+            return any(value is cls for value in vars(mod).values())
         owner = getattr(owner, part, None)
         if owner is None:
-            return False
+            return any(value is cls for value in vars(mod).values())
     return owner is cls

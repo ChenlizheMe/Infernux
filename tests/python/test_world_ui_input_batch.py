@@ -17,7 +17,7 @@ from infernux.engine.runtime_screen_ui import (
 )
 from infernux.engine.runtime_event_queue import clear as clear_runtime_events
 from infernux.engine.runtime_event_queue import drain as drain_runtime_events
-from infernux.ui.ui_event_system import UIEventProcessor, UIPointerFrame
+from infernux.ui.ui_event_system import UIEventProcessor, UIPointerFrame, _mouse_pointer_frames
 from infernux.ui.ui_event_data import PointerType
 
 
@@ -32,7 +32,9 @@ def control(scene, kind=UIButton, position=(0, 0, 0)):
 
 
 def camera(origin=(0, 0, 5), direction=(0, 0, -1), mask=0xFFFFFFFF):
-    return SimpleNamespace(culling_mask=mask, screen_point_to_ray=lambda *_: (Vector3(*origin), Vector3(*direction)))
+    return SimpleNamespace(culling_mask=mask,
+                           _raster_viewport_rect=lambda width, height: (0, 0, int(width), int(height)),
+                           screen_point_to_ray=lambda *_: (Vector3(*origin), Vector3(*direction)))
 
 
 def map_pointer(surfaces, view=None):
@@ -98,6 +100,29 @@ def test_scene_mouse_hit_without_world_plane_intersection(scene, monkeypatch, wo
     assert len(positions) == int(world_ui)
 
 
+def test_decorative_world_text_skips_pointer_occlusion_but_stays_pickable(scene, monkeypatch):
+    from infernux.lib import Physics as NativePhysics
+    from infernux.physics import Physics
+
+    obj, text = control(scene, UIText)
+    text.raycast_target = False
+    obj.add_component("BoxCollider")
+    hit = NativePhysics.raycast(Vector3(0, 0, 5), Vector3(0, 0, -1))
+    assert hit is not None and hit.game_object.id == obj.id
+    surfaces = collect_runtime_ui_input_surfaces(scene)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Decorative world text must not issue a pointer query")
+
+    monkeypatch.setattr(Physics, "raycast", unexpected)
+    monkeypatch.setattr(Physics, "raycast_all", unexpected)
+    view = camera()
+    view.screen_point_to_ray = unexpected
+    assert math.isnan(map_pointer(surfaces, view)[0][0])
+    assert math.isnan(map_runtime_ui_pointers(surfaces, view, ((0, 0),), 1920, 1080)[0][0][0])
+    assert pick_world_ui_object_ids(scene, (0, 0, 5), (0, 0, -1)) == (obj.id,)
+
+
 def test_world_ui_touch_contacts_share_one_physics_query_batch(scene, monkeypatch):
     from infernux.physics import Physics
 
@@ -141,6 +166,7 @@ def test_touch_batch_keeps_each_pointers_own_max_distance(scene, monkeypatch):
     surfaces = collect_runtime_ui_input_surfaces(scene)
     view = SimpleNamespace(
         culling_mask=0xFFFFFFFF,
+        _raster_viewport_rect=lambda width, height: (0, 0, int(width), int(height)),
         screen_point_to_ray=lambda screen_x, *_args: (
             Vector3(0, 0, 5 if screen_x == 0 else 10),
             Vector3(0, 0, -1),
@@ -193,6 +219,30 @@ def test_screen_ui_blocks_the_whole_touch_query_batch(scene, monkeypatch):
     )
     assert len(mapped) == 2
     assert all(len(positions) == 2 for positions in mapped)
+
+
+def test_screen_hit_is_reused_for_dispatch(scene, monkeypatch):
+    canvas_object = scene.create_game_object("Screen Canvas")
+    canvas = UICanvas()
+    canvas_object.add_py_component(canvas)
+    obj, button = control(scene)
+    obj.set_parent(canvas_object)
+    button.set_rect(0.0, 0.0, button.width, button.height, 1920.0, 1080.0)
+    raycast = UICanvas.raycast
+    calls = []
+
+    def counted(self, x, y):
+        calls.append((x, y))
+        return raycast(self, x, y)
+
+    monkeypatch.setattr(UICanvas, "raycast", counted)
+    surfaces = collect_runtime_ui_input_surfaces(scene)
+    positions, hit = map_runtime_ui_pointer(surfaces, camera(), 10, 10, 1920, 1080, include_scene_hit=True)
+    assert hit is None
+    processor = UIEventProcessor()
+    processor.process_pointers(surfaces, _mouse_pointer_frames(positions, ((True, True, False),)), 0.016)
+    assert len(calls) == 1
+    assert processor._last_pointer_debug["hit_object"] == obj.name
 
 
 def test_ignore_raycast_solid_occludes_world_ui_but_is_not_mouse_target(scene, monkeypatch):

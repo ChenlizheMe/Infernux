@@ -22,11 +22,57 @@ if(INFERNUX_BUILD_TESTS)
             ${CMAKE_SOURCE_DIR}/cpp/infernux ${CMAKE_SOURCE_DIR}/external)
     endfunction()
 
+    infernux_add_native_test(infernux_slang_compiler_tests tests/native/SlangCompilerTests.cpp)
+    target_link_libraries(infernux_slang_compiler_tests PRIVATE InfernuxShaderCompiler)
+    add_test(NAME infernux.slang_compiler COMMAND infernux_slang_compiler_tests)
+    set_tests_properties(infernux.slang_compiler PROPERTIES TIMEOUT 60)
+    infernux_add_native_test(infernux_slang_graphics_tests tests/native/SlangGraphicsTests.cpp)
+    target_link_libraries(infernux_slang_graphics_tests PRIVATE InfernuxShaderCompiler InfernuxVulkanBackend SDL3::SDL3)
+    add_test(NAME infernux.slang_graphics COMMAND infernux_slang_graphics_tests)
+    set_tests_properties(infernux.slang_graphics PROPERTIES
+        LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
+    if(WIN32)
+        set_tests_properties(infernux.slang_compiler infernux.slang_graphics PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${INFERNUX_SLANG_TARGET}>")
+    endif()
+
     add_library(infernux_runtime_test_support INTERFACE)
     target_link_libraries(infernux_runtime_test_support INTERFACE
         InfernuxRuntime
         pybind11::embed
     )
+
+    infernux_add_native_test(infernux_scene_material_pass_vulkan_tests tests/native/SceneMaterialPassVulkanTests.cpp)
+    target_link_libraries(infernux_scene_material_pass_vulkan_tests PRIVATE infernux_runtime_test_support InfernuxShaderCompiler)
+    add_test(NAME infernux.scene_material_pass_vulkan COMMAND infernux_scene_material_pass_vulkan_tests)
+    set_tests_properties(infernux.scene_material_pass_vulkan PROPERTIES
+        LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
+
+    infernux_add_native_test(infernux_rhi_render_host_tests tests/native/RhiRenderHostTests.cpp)
+    target_link_libraries(infernux_rhi_render_host_tests PRIVATE infernux_runtime_test_support InfernuxShaderCompiler SDL3::SDL3)
+    add_test(NAME infernux.rhi_render_host COMMAND infernux_rhi_render_host_tests)
+    set_tests_properties(infernux.rhi_render_host PROPERTIES
+        LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
+
+    infernux_add_native_test(infernux_render_graph_schedule_tests tests/native/RenderGraphScheduleTests.cpp)
+    target_link_libraries(infernux_render_graph_schedule_tests PRIVATE infernux_runtime_test_support)
+    add_test(NAME infernux.render_graph_schedule COMMAND infernux_render_graph_schedule_tests)
+
+    infernux_add_native_test(infernux_ray_geometry_tests
+        tests/native/RayGeometryTests.cpp
+        cpp/infernux/function/renderer/raytracing/RayGeometry.cpp
+        cpp/infernux/function/renderer/raytracing/RayWideBvh.cpp)
+    target_link_libraries(infernux_ray_geometry_tests PRIVATE InfernuxFoundation glm::glm)
+    add_test(NAME infernux.ray_geometry COMMAND infernux_ray_geometry_tests)
+
+    infernux_add_native_test(infernux_scene_document_read_cache_tests
+        tests/native/SceneDocumentReadCacheTests.cpp
+        cpp/infernux/function/scene/SceneDocumentReadCache.cpp)
+    target_link_libraries(infernux_scene_document_read_cache_tests PRIVATE InfernuxFoundation)
+    add_test(NAME infernux.scene_document_read_cache COMMAND infernux_scene_document_read_cache_tests)
 
     infernux_add_native_test(infernux_path_tests
         tests/native/PathTests.cpp
@@ -36,6 +82,13 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_text_segments_tests tests/native/TextSegmentsTests.cpp)
     target_link_libraries(infernux_text_segments_tests PRIVATE InfernuxFoundation)
     add_test(NAME infernux.text_segments COMMAND infernux_text_segments_tests)
+
+    infernux_add_native_test(infernux_frame_work_owner_tests tests/native/FrameWorkOwnerTests.cpp)
+    target_link_libraries(infernux_frame_work_owner_tests PRIVATE InfernuxFoundation)
+    add_test(NAME infernux.frame_work_owner COMMAND infernux_frame_work_owner_tests)
+
+    infernux_add_native_test(infernux_contact_readback_prefix_tests tests/native/InxPhyGpuContactReadbackTests.cpp)
+    add_test(NAME infernux.contact_readback_prefix COMMAND infernux_contact_readback_prefix_tests)
 
     infernux_add_native_test(infernux_world_ui_occlusion_plan_tests
         tests/native/WorldUIOcclusionPlanTests.cpp
@@ -54,45 +107,23 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_scene_icon_picking_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.scene_icon_picking COMMAND infernux_scene_icon_picking_tests)
 
-    set(_material_texture_readiness_vert "${CMAKE_CURRENT_BINARY_DIR}/MaterialTextureReadiness.vert.spv")
-    set(_material_texture_readiness_frag "${CMAKE_CURRENT_BINARY_DIR}/MaterialTextureReadiness.frag.spv")
-    foreach(_stage IN ITEMS vert frag)
-        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/MaterialTextureReadiness.${_stage}.spv"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-                "${CMAKE_SOURCE_DIR}/tests/native/shaders/MaterialTextureReadiness.${_stage}"
-                -o "${CMAKE_CURRENT_BINARY_DIR}/MaterialTextureReadiness.${_stage}.spv"
-            DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/MaterialTextureReadiness.${_stage}"
-            VERBATIM)
-    endforeach()
     infernux_add_native_test(infernux_material_texture_readiness_vulkan_tests
-        tests/native/MaterialTextureReadinessVulkanTests.cpp
-        "${_material_texture_readiness_vert}" "${_material_texture_readiness_frag}")
-    target_link_libraries(infernux_material_texture_readiness_vulkan_tests PRIVATE infernux_runtime_test_support)
+        tests/native/MaterialTextureReadinessVulkanTests.cpp)
+    target_link_libraries(infernux_material_texture_readiness_vulkan_tests
+        PRIVATE infernux_runtime_test_support InfernuxShaderCompiler)
     add_test(NAME infernux.material_texture_readiness_vulkan
-        COMMAND infernux_material_texture_readiness_vulkan_tests
-            "${_material_texture_readiness_vert}" "${_material_texture_readiness_frag}")
+        COMMAND infernux_material_texture_readiness_vulkan_tests)
     set_tests_properties(infernux.material_texture_readiness_vulkan PROPERTIES
         LABELS "requires_vulkan_device" TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error:")
 
-    foreach(_stage IN ITEMS vert frag)
-        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.${_stage}.spv"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-                "${CMAKE_SOURCE_DIR}/tests/native/shaders/MaterialPublication.${_stage}"
-                -o "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.${_stage}.spv"
-            DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/MaterialPublication.${_stage}"
-            VERBATIM)
-    endforeach()
     infernux_add_native_test(infernux_material_publication_vulkan_tests
-        tests/native/MaterialPublicationVulkanTests.cpp
-        "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.vert.spv"
-        "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.frag.spv")
-    target_link_libraries(infernux_material_publication_vulkan_tests PRIVATE infernux_runtime_test_support)
+        tests/native/MaterialPublicationVulkanTests.cpp)
+    target_link_libraries(infernux_material_publication_vulkan_tests PRIVATE infernux_runtime_test_support InfernuxShaderCompiler)
     foreach(_frames RANGE 1 4)
         foreach(_mode IN ITEMS recorded queued)
             add_test(NAME infernux.material_publication_${_frames}_${_mode}
                 COMMAND infernux_material_publication_vulkan_tests
-                    "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.vert.spv"
-                    "${CMAKE_CURRENT_BINARY_DIR}/MaterialPublication.frag.spv" "${_frames}" "${_mode}")
+                    "${_frames}" "${_mode}")
             set_tests_properties(infernux.material_publication_${_frames}_${_mode} PROPERTIES
                 LABELS "requires_vulkan_device" TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error:")
         endforeach()
@@ -100,13 +131,12 @@ if(INFERNUX_BUILD_TESTS)
 
     infernux_add_native_test(infernux_web_index_packing_tests
         tests/native/WebIndexPackingTests.cpp
-        external/plugins/infernux_web/native/WebIndexPacking.cpp
+        cpp/infernux/function/renderer/MeshIndexPacking.cpp
     )
     target_include_directories(infernux_web_index_packing_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/cpp/infernux
         ${CMAKE_SOURCE_DIR}/external
         ${CMAKE_SOURCE_DIR}/external/glm
-        ${CMAKE_SOURCE_DIR}/external/plugins/infernux_web/native
     )
     add_test(NAME infernux.web_index_packing COMMAND infernux_web_index_packing_tests)
 
@@ -204,17 +234,17 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_text_layout_tests PRIVATE imgui InfernuxFoundation)
     add_test(NAME infernux.text_layout COMMAND infernux_text_layout_tests)
 
-    infernux_add_native_test(infernux_shader_source_dependency_tests tests/native/ShaderSourceDependencyTests.cpp)
-    target_link_libraries(infernux_shader_source_dependency_tests PRIVATE infernux_runtime_test_support)
-    target_compile_definitions(infernux_shader_source_dependency_tests PRIVATE
-        INFERNUX_TEST_SHADER_ROOT="${CMAKE_SOURCE_DIR}/python/infernux/resources/shaders")
-    add_test(NAME infernux.shader_source_dependencies COMMAND infernux_shader_source_dependency_tests)
-
     infernux_add_native_test(infernux_selectable_row_tests tests/native/SelectableRowTests.cpp)
     target_include_directories(infernux_selectable_row_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/cpp/infernux ${CMAKE_SOURCE_DIR}/external/imgui_for_infernux)
     target_link_libraries(infernux_selectable_row_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.selectable_row COMMAND infernux_selectable_row_tests)
+
+    infernux_add_native_test(infernux_inspector_selection_lifetime_tests tests/native/InspectorSelectionLifetimeTests.cpp)
+    target_include_directories(infernux_inspector_selection_lifetime_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/cpp/infernux ${CMAKE_SOURCE_DIR}/external/imgui_for_infernux)
+    target_link_libraries(infernux_inspector_selection_lifetime_tests PRIVATE infernux_runtime_test_support)
+    add_test(NAME infernux.inspector_selection_lifetime COMMAND infernux_inspector_selection_lifetime_tests)
 
     infernux_add_native_test(infernux_editor_window_bounds_tests tests/native/EditorWindowBoundsTests.cpp)
     target_include_directories(infernux_editor_window_bounds_tests PRIVATE
@@ -308,6 +338,7 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_window_sizing_policy_tests
         tests/native/WindowSizingPolicyTests.cpp
     )
+    target_link_libraries(infernux_window_sizing_policy_tests PRIVATE InfernuxFoundation SDL3::SDL3 Vulkan::Vulkan)
     add_test(NAME infernux.window_sizing_policy COMMAND infernux_window_sizing_policy_tests)
 
     infernux_add_native_test(infernux_android_presentation_lifecycle_tests
@@ -378,7 +409,7 @@ if(INFERNUX_BUILD_TESTS)
         cpp/infernux/function/renderer/lighting/CanonicalLightGpuBuffer.cpp
         cpp/infernux/function/renderer/lighting/ForwardPlusLightGrid.cpp
     )
-    target_link_libraries(infernux_canonical_light_snapshot_tests PRIVATE glm::glm)
+    target_link_libraries(infernux_canonical_light_snapshot_tests PRIVATE glm::glm InfernuxShaderCompiler InfernuxRenderCore)
     # Match the runtime GLM conventions so shadow math is tested under the
     # exact same handedness and clip-depth range the engine renders with.
     target_compile_definitions(infernux_canonical_light_snapshot_tests PRIVATE
@@ -392,6 +423,10 @@ if(INFERNUX_BUILD_TESTS)
     )
     target_link_libraries(infernux_render_instance_history_tests PRIVATE glm::glm)
     add_test(NAME infernux.render_instance_history COMMAND infernux_render_instance_history_tests)
+    infernux_add_native_test(infernux_vulkan_instance_stream_storage_tests
+        tests/native/VulkanInstanceStreamStorageTests.cpp
+    )
+    add_test(NAME infernux.vulkan_instance_stream_storage COMMAND infernux_vulkan_instance_stream_storage_tests)
 
     infernux_add_native_test(infernux_material_pass_pipeline_tests
         tests/native/MaterialPassPipelineTests.cpp
@@ -451,17 +486,13 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_compute_resource_lifetime_tests PRIVATE InfernuxRenderCore)
     add_test(NAME infernux.compute_resource_lifetime COMMAND infernux_compute_resource_lifetime_tests)
 
-    set(_compute_dispatch_limits_spirv "${CMAKE_CURRENT_BINARY_DIR}/ComputeDispatchLimits.comp.spv")
-    add_custom_command(OUTPUT "${_compute_dispatch_limits_spirv}"
-        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-            "${CMAKE_SOURCE_DIR}/tests/native/shaders/ComputeDispatchLimits.comp"
-            -o "${_compute_dispatch_limits_spirv}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/ComputeDispatchLimits.comp" VERBATIM)
+    set(_compute_dispatch_fixture "${CMAKE_SOURCE_DIR}/tests/native/shaders/compute_dispatch_limits.comp.slang")
     infernux_add_native_test(infernux_compute_dispatch_limits_vulkan_tests
-        tests/native/ComputeDispatchLimitsVulkanTests.cpp "${_compute_dispatch_limits_spirv}")
-    target_link_libraries(infernux_compute_dispatch_limits_vulkan_tests PRIVATE infernux_runtime_test_support)
+        tests/native/ComputeDispatchLimitsVulkanTests.cpp)
+    target_link_libraries(infernux_compute_dispatch_limits_vulkan_tests PRIVATE
+        infernux_runtime_test_support InfernuxShaderCompiler)
     add_test(NAME infernux.compute_dispatch_limits_vulkan
-        COMMAND infernux_compute_dispatch_limits_vulkan_tests "${_compute_dispatch_limits_spirv}")
+        COMMAND infernux_compute_dispatch_limits_vulkan_tests "${_compute_dispatch_fixture}")
     set_tests_properties(infernux.compute_dispatch_limits_vulkan PROPERTIES
         LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
@@ -491,7 +522,7 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_vulkan_startup_lifecycle_tests tests/native/VulkanStartupLifecycleTests.cpp)
     target_link_libraries(infernux_vulkan_startup_lifecycle_tests PRIVATE infernux_runtime_test_support)
     foreach(_stage IN ITEMS default rejected_init instance_failure instance_only missing_surface
-            surface_only surface_suspend device_ready destroy_twice presentation_resize)
+            surface_only surface_suspend device_ready destroy_twice presentation_resize presentation_graph)
         add_test(NAME infernux.vulkan_startup.${_stage}
             COMMAND infernux_vulkan_startup_lifecycle_tests ${_stage})
         set_tests_properties(infernux.vulkan_startup.${_stage} PROPERTIES
@@ -512,18 +543,14 @@ if(INFERNUX_BUILD_TESTS)
             FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
     endforeach()
 
-    set(_buffer_upload_consumer_spirv "${CMAKE_CURRENT_BINARY_DIR}/BufferUploadConsumer.comp.spv")
-    add_custom_command(OUTPUT "${_buffer_upload_consumer_spirv}"
-        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-            "${CMAKE_SOURCE_DIR}/tests/native/shaders/BufferUploadConsumer.comp"
-            -o "${_buffer_upload_consumer_spirv}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/BufferUploadConsumer.comp" VERBATIM)
+    set(_buffer_upload_fixture "${CMAKE_SOURCE_DIR}/tests/native/shaders/buffer_upload_consumer.comp.slang")
     infernux_add_native_test(infernux_vulkan_buffer_upload_consumer_tests
-        tests/native/VulkanBufferUploadConsumerTests.cpp "${_buffer_upload_consumer_spirv}")
-    target_link_libraries(infernux_vulkan_buffer_upload_consumer_tests PRIVATE InfernuxVulkanBackend)
+        tests/native/VulkanBufferUploadConsumerTests.cpp)
+    target_link_libraries(infernux_vulkan_buffer_upload_consumer_tests PRIVATE
+        InfernuxVulkanBackend InfernuxShaderCompiler)
     foreach(_case IN ITEMS async_graphics async_compute sync_graphics sync_compute invalid_none invalid_unknown)
         add_test(NAME infernux.buffer_upload_consumer.${_case}
-            COMMAND infernux_vulkan_buffer_upload_consumer_tests "${_buffer_upload_consumer_spirv}" ${_case})
+            COMMAND infernux_vulkan_buffer_upload_consumer_tests "${_buffer_upload_fixture}" ${_case})
         set_tests_properties(infernux.buffer_upload_consumer.${_case} PROPERTIES
             LABELS "requires_vulkan_device" TIMEOUT 45 RUN_SERIAL TRUE
             ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
@@ -563,6 +590,9 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_runtime_frame_barrier_tests
         tests/native/RuntimeFrameBarrierTests.cpp
     )
+    get_filename_component(_physics_archive_directory "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}" DIRECTORY)
+    target_compile_definitions(infernux_runtime_frame_barrier_tests PRIVATE
+        INFERNUX_TEST_PHYSICS_ARCHIVE_DIR="${_physics_archive_directory}")
     target_link_libraries(infernux_runtime_frame_barrier_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.runtime_frame_barrier COMMAND infernux_runtime_frame_barrier_tests)
 
@@ -591,7 +621,11 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_blend_model_import_tests
         tests/native/BlendModelImportTests.cpp
     )
-    target_link_libraries(infernux_blend_model_import_tests PRIVATE infernux_runtime_test_support)
+    target_link_libraries(infernux_blend_model_import_tests PRIVATE
+        infernux_runtime_test_support
+        assimp::assimp
+    )
+    add_dependencies(infernux_blend_model_import_tests InfernuxModelImport)
     target_compile_definitions(infernux_blend_model_import_tests PRIVATE
         INFERNUX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
@@ -623,106 +657,34 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_particle_surface_recovery_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.particle_surface_recovery COMMAND infernux_particle_surface_recovery_tests)
 
-    set(INFERNUX_COMPUTE_INDIRECT_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/tests/shaders")
-    set(INFERNUX_COMPUTE_INDIRECT_SHADER_SOURCES
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderGraphComputeIndirect.comp"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderGraphComputeIndirect.vert"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderGraphComputeIndirect.frag"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ShaderReflectionStorage.comp"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ParticleGpuFixture.comp"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ParticleGpuBillboard.vert"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ParticleGpuBillboard.frag"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ParticleGpuTexturedBillboard.vert"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/ParticleGpuTexturedBillboard.frag"
-    )
-    set(INFERNUX_COMPUTE_INDIRECT_SHADER_OUTPUTS)
-    foreach(_shader_source IN LISTS INFERNUX_COMPUTE_INDIRECT_SHADER_SOURCES)
-        get_filename_component(_shader_name "${_shader_source}" NAME)
-        set(_shader_output "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/${_shader_name}.spv")
-        add_custom_command(
-            OUTPUT "${_shader_output}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V "${_shader_source}" -o "${_shader_output}"
-            DEPENDS "${_shader_source}"
-            VERBATIM
-        )
-        list(APPEND INFERNUX_COMPUTE_INDIRECT_SHADER_OUTPUTS "${_shader_output}")
-    endforeach()
-    add_custom_target(infernux_render_graph_compute_indirect_shaders
-        DEPENDS ${INFERNUX_COMPUTE_INDIRECT_SHADER_OUTPUTS}
-    )
-
     infernux_add_native_test(infernux_render_graph_compute_indirect_tests
         tests/native/RenderGraphComputeIndirectTests.cpp
     )
-    add_dependencies(infernux_render_graph_compute_indirect_tests infernux_render_graph_compute_indirect_shaders)
     target_link_libraries(infernux_render_graph_compute_indirect_tests PRIVATE
         infernux_runtime_test_support
+        InfernuxShaderCompiler
         GPUOpen::VulkanMemoryAllocator
     )
     add_test(NAME infernux.render_graph_compute_indirect
         COMMAND infernux_render_graph_compute_indirect_tests
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RenderGraphComputeIndirect.comp.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RenderGraphComputeIndirect.vert.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RenderGraphComputeIndirect.frag.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ShaderReflectionStorage.comp.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ParticleGpuFixture.comp.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ParticleGpuBillboard.vert.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ParticleGpuBillboard.frag.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ParticleGpuTexturedBillboard.vert.spv"
-            "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/ParticleGpuTexturedBillboard.frag.spv"
+            "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderGraphComputeIndirect.comp.slang"
+            "${CMAKE_SOURCE_DIR}/tests/native/shaders/ShaderReflectionStorage.comp.slang"
+            "${CMAKE_SOURCE_DIR}/tests/native/shaders/particle_gpu_fixture.comp.slang"
     )
     set_tests_properties(infernux.render_graph_compute_indirect PROPERTIES
         LABELS "requires_vulkan_device"
         TIMEOUT 180
     )
 
-    set(_render_texture_sample "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RenderTextureSample.comp.spv")
-    add_custom_command(OUTPUT "${_render_texture_sample}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-            "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderTextureSample.comp" -o "${_render_texture_sample}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/RenderTextureSample.comp" VERBATIM)
-    set(_fullscreen_state_shaders)
-    foreach(_stage vert frag)
-        set(_state_shader "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/FullscreenRasterState.${_stage}.spv")
-        add_custom_command(OUTPUT "${_state_shader}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-                "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenRasterState.${_stage}" -o "${_state_shader}"
-            DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenRasterState.${_stage}" VERBATIM)
-        list(APPEND _fullscreen_state_shaders "${_state_shader}")
-    endforeach()
-    set(_fullscreen_sample_shaders)
-    foreach(_operation Write Read)
-        set(_sample_shader "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/FullscreenSample${_operation}.frag.spv")
-        add_custom_command(OUTPUT "${_sample_shader}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-                "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenSample${_operation}.frag" -o "${_sample_shader}"
-            DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenSample${_operation}.frag" VERBATIM)
-        list(APPEND _fullscreen_sample_shaders "${_sample_shader}")
-    endforeach()
-    set(_fullscreen_storage_shader "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/FullscreenStorageRead.frag.spv")
-    add_custom_command(OUTPUT "${_fullscreen_storage_shader}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-            "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenStorageRead.frag" -o "${_fullscreen_storage_shader}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenStorageRead.frag" VERBATIM)
-    set(_fullscreen_volume_shader "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/FullscreenVolumeRead.frag.spv")
-    add_custom_command(OUTPUT "${_fullscreen_volume_shader}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V
-            "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenVolumeRead.frag" -o "${_fullscreen_volume_shader}"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tests/native/shaders/FullscreenVolumeRead.frag" VERBATIM)
+    set(_render_texture_sample "${CMAKE_SOURCE_DIR}/tests/native/shaders/render_texture_sample.comp.slang")
     infernux_add_native_test(infernux_render_texture_vulkan_tests
-        tests/native/RenderTextureVulkanTests.cpp "${_render_texture_sample}" ${_fullscreen_state_shaders}
-        ${_fullscreen_sample_shaders} "${_fullscreen_storage_shader}" "${_fullscreen_volume_shader}")
-    target_link_libraries(infernux_render_texture_vulkan_tests PRIVATE infernux_runtime_test_support)
+        tests/native/RenderTextureVulkanTests.cpp)
+    target_link_libraries(infernux_render_texture_vulkan_tests PRIVATE
+        infernux_runtime_test_support InfernuxShaderCompiler)
     add_test(NAME infernux.render_texture_vulkan COMMAND infernux_render_texture_vulkan_tests
-        "${_render_texture_sample}" ${_fullscreen_state_shaders} ${_fullscreen_sample_shaders}
-        "${_fullscreen_storage_shader}" "${_fullscreen_volume_shader}")
-    set_tests_properties(infernux.render_texture_vulkan PROPERTIES
+        "${_render_texture_sample}")
+    add_test(NAME infernux.texture_region_vulkan COMMAND infernux_render_texture_vulkan_tests --sample-regions)
+    set_tests_properties(infernux.render_texture_vulkan infernux.texture_region_vulkan PROPERTIES
         LABELS "requires_vulkan_device" TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error:")
 
     infernux_add_native_test(infernux_screen_ui_vulkan_tests tests/native/ScreenUIVulkanTests.cpp)
@@ -733,32 +695,11 @@ if(INFERNUX_BUILD_TESTS)
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 
     infernux_add_native_test(infernux_render_graph_queue_replay_tests
-        tests/native/RenderGraphQueueReplayTests.cpp "${_render_texture_sample}")
-    set(_renderer_parameter_shader_sources
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RendererParameterBuffer.comp"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RendererParameterBuffer.vert"
-        "${CMAKE_SOURCE_DIR}/tests/native/shaders/RendererParameterBuffer.frag")
-    set(_renderer_parameter_shader_outputs)
-    foreach(_shader_source IN LISTS _renderer_parameter_shader_sources)
-        get_filename_component(_shader_name "${_shader_source}" NAME)
-        set(_shader_output "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/${_shader_name}.spv")
-        add_custom_command(
-            OUTPUT "${_shader_output}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}"
-            COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V "${_shader_source}" -o "${_shader_output}"
-            DEPENDS "${_shader_source}"
-            VERBATIM)
-        list(APPEND _renderer_parameter_shader_outputs "${_shader_output}")
-    endforeach()
-    add_custom_target(infernux_renderer_parameter_shaders
-        DEPENDS ${_renderer_parameter_shader_outputs})
-    add_dependencies(infernux_render_graph_queue_replay_tests infernux_renderer_parameter_shaders)
-    target_link_libraries(infernux_render_graph_queue_replay_tests PRIVATE infernux_runtime_test_support)
+        tests/native/RenderGraphQueueReplayTests.cpp)
+    target_link_libraries(infernux_render_graph_queue_replay_tests
+        PRIVATE infernux_runtime_test_support InfernuxShaderCompiler)
     add_test(NAME infernux.render_graph_queue_replay COMMAND infernux_render_graph_queue_replay_tests
-        "${_render_texture_sample}"
-        "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RendererParameterBuffer.comp.spv"
-        "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RendererParameterBuffer.vert.spv"
-        "${INFERNUX_COMPUTE_INDIRECT_SHADER_DIR}/RendererParameterBuffer.frag.spv")
+        "${_render_texture_sample}")
     set_tests_properties(infernux.render_graph_queue_replay PROPERTIES
         LABELS "requires_vulkan_device" TIMEOUT 60
         FAIL_REGULAR_EXPRESSION "\\[ERROR\\]|Validation Error:"
@@ -819,9 +760,6 @@ if(INFERNUX_BUILD_TESTS)
         tests/native/MaterialRenderStateVulkanTests.cpp
     )
     target_link_libraries(infernux_material_render_state_vulkan_tests PRIVATE Vulkan::Vulkan glm::glm)
-    target_compile_definitions(infernux_material_render_state_vulkan_tests PRIVATE
-        INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME=1
-    )
     add_test(NAME infernux.material_render_state_vulkan COMMAND infernux_material_render_state_vulkan_tests)
 
     infernux_add_native_test(infernux_mesh_artifact_tests
@@ -830,7 +768,7 @@ if(INFERNUX_BUILD_TESTS)
         cpp/infernux/function/resources/InxMesh/InxMesh.cpp
         cpp/infernux/function/resources/InxSkinnedMesh/InxSkinnedMesh.cpp
     )
-    target_link_libraries(infernux_mesh_artifact_tests PRIVATE InfernuxFoundation Vulkan::Vulkan glm::glm)
+    target_link_libraries(infernux_mesh_artifact_tests PRIVATE InfernuxAssetRuntime InfernuxFoundation Vulkan::Vulkan glm::glm)
     add_test(NAME infernux.mesh_artifact COMMAND infernux_mesh_artifact_tests)
 
     infernux_add_native_test(infernux_skinned_mesh_artifact_tests
@@ -845,6 +783,7 @@ if(INFERNUX_BUILD_TESTS)
         tests/native/TextureArtifactTests.cpp
         cpp/infernux/function/resources/InxTexture/TextureArtifact.cpp
     )
+    target_link_libraries(infernux_texture_artifact_tests PRIVATE InfernuxFoundation)
     add_test(NAME infernux.texture_artifact COMMAND infernux_texture_artifact_tests)
 
     infernux_add_native_test(infernux_texture_processor_tests
@@ -886,28 +825,6 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_vector_field_importer_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.vector_field_importer COMMAND infernux_vector_field_importer_tests)
 
-    infernux_add_native_test(infernux_shader_asset_tests
-        tests/native/ShaderAssetTests.cpp
-    )
-    target_link_libraries(infernux_shader_asset_tests PRIVATE infernux_runtime_test_support)
-    add_test(NAME infernux.shader_asset COMMAND infernux_shader_asset_tests)
-
-    infernux_add_native_test(infernux_shader_info_schema_tests
-        tests/native/ShaderInfoSchemaTests.cpp
-    )
-    target_link_libraries(infernux_shader_info_schema_tests PRIVATE infernux_runtime_test_support)
-    target_compile_definitions(infernux_shader_info_schema_tests PRIVATE
-        INFERNUX_TEST_SHADER_ROOT="${CMAKE_SOURCE_DIR}/python/infernux/resources/shaders"
-    )
-    add_test(NAME infernux.shader_info_schema COMMAND infernux_shader_info_schema_tests)
-
-    infernux_add_native_test(infernux_shader_stage_linker_tests tests/native/ShaderStageLinkerTests.cpp)
-    target_link_libraries(infernux_shader_stage_linker_tests PRIVATE infernux_runtime_test_support)
-    target_compile_definitions(infernux_shader_stage_linker_tests PRIVATE
-        INFERNUX_TEST_SHADER_ROOT="${CMAKE_SOURCE_DIR}/python/infernux/resources/shaders"
-    )
-    add_test(NAME infernux.shader_stage_linker COMMAND infernux_shader_stage_linker_tests)
-
     add_test(
         NAME infernux.headless
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/acceptance/headless_smoke_test.py
@@ -944,9 +861,6 @@ if(INFERNUX_BUILD_TESTS)
         infernux.asset_database_refresh
         infernux.material_document
         infernux.vector_field_importer
-        infernux.shader_asset
-        infernux.shader_info_schema
-        infernux.shader_stage_linker
         PROPERTIES RESOURCE_LOCK infernux_runtime_process
     )
 
@@ -1085,7 +999,7 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_mesh_domain_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
             )
@@ -1114,7 +1028,7 @@ if(INFERNUX_BUILD_TESTS)
     set_tests_properties(infernux.deformed_pbr_lighting_gpu PROPERTIES
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
         LABELS "requires_vulkan_device"
-        TIMEOUT 60
+        TIMEOUT 510
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
     foreach(_skinned_contract deformed_tangent_frame deformed_shadow motion_blur)
@@ -1129,6 +1043,11 @@ if(INFERNUX_BUILD_TESTS)
             ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
             LABELS "requires_vulkan_device" TIMEOUT 60 RUN_SERIAL TRUE
             FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
+        if(_skinned_contract STREQUAL "deformed_shadow")
+            # Both deformation audits compile five pipeline/MSAA combinations
+            # and compare all 15 scale variants on software Vulkan.
+            set_tests_properties(${_skinned_test} PROPERTIES TIMEOUT 510)
+        endif()
     endforeach()
     foreach(_skin_instances 1 2)
         set(_skin_motion_test "infernux.skinned_motion_${_skin_instances}_gpu")
@@ -1163,6 +1082,16 @@ if(INFERNUX_BUILD_TESTS)
         TIMEOUT 60
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
+    )
+    add_test(NAME infernux.presentation_sequence_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/presentation_sequence_gpu_test.py
+    )
+    set_tests_properties(infernux.presentation_sequence_gpu PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+        LABELS "requires_vulkan_device"
+        TIMEOUT 60
+        RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD"
     )
     foreach(_shared_camera_pipeline forward forward_plus deferred)
         set(_shared_camera_test "infernux.shared_camera_${_shared_camera_pipeline}_gpu")
@@ -1256,7 +1185,7 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_transparency_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD")
         endforeach()
@@ -1329,20 +1258,17 @@ if(INFERNUX_BUILD_TESTS)
             set_tests_properties(${_bloom_test} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
                 LABELS "requires_vulkan_device"
-                TIMEOUT 45
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
             )
         endforeach()
     endforeach()
-    # Deferred Bloom validates two slot orders and four MSAA transitions. CPU
-    # Vulkan on hosted runners needs time to finish every pixel assertion.
-    set_tests_properties(infernux.bloom_chain_deferred_layer_gpu infernux.bloom_chain_deferred_route_gpu
-        PROPERTIES TIMEOUT 120)
+    # Software Vulkan compiles both Forward+ and Deferred during this test.
     set_tests_properties(infernux.mixed_deferred_coverage_gpu PROPERTIES
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
         LABELS "requires_vulkan_device"
-        TIMEOUT 45
+        TIMEOUT 120
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
     )
@@ -1385,30 +1311,6 @@ if(INFERNUX_BUILD_TESTS)
         )
     endforeach()
 
-    if(TARGET infernux_gpu_jit_compiler)
-        foreach(contract compiler bit)
-            add_test(NAME infernux.compute_${contract}_contract
-                # The nested Taichi compiler project has its own explicit
-                # configuration, which can differ from the outer multi-config
-                # tree (for example RelWithDebInfo).  Use that shared value
-                # instead of letting CTest point at a directory it never
-                # produces.
-                COMMAND ${INFERNUX_GPU_JIT_BINARY_DIR}/tests/${INFERNUX_GPU_JIT_BUILD_CONFIG}/infernux_${contract}_contract_tests${CMAKE_EXECUTABLE_SUFFIX})
-            set_tests_properties(infernux.compute_${contract}_contract PROPERTIES
-                LABELS "compiler" TIMEOUT 30)
-        endforeach()
-        add_test(
-            NAME infernux.compute_compiler_only
-            COMMAND ${Python3_EXECUTABLE}
-                ${INFERNUX_GPU_JIT_SOURCE_DIR}/tests/infernux/compiler_only_kernel.py
-                ${INFERNUX_GPU_JIT_INSTALL_ROOT}/infernux/_compiler/taichi/_vendor/taichi
-        )
-        set_tests_properties(infernux.compute_compiler_only PROPERTIES
-            LABELS "compiler"
-            TIMEOUT 30
-        )
-    endif()
-
     add_test(
         NAME infernux.compute_buffer_gpu
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_buffer_gpu_test.py
@@ -1429,15 +1331,45 @@ if(INFERNUX_BUILD_TESTS)
         NAME infernux.compute_physics_exchange_gpu
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_physics_exchange_gpu_test.py
     )
+    add_test(
+        NAME infernux.compute_pose_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_pose_gpu_test.py
+    )
+    add_test(
+        NAME infernux.compute_dynamic_scalar_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_dynamic_scalar_gpu_test.py
+    )
+    add_test(
+        NAME infernux.skinned_culling_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/skinned_culling_gpu_test.py
+    )
+    add_test(
+        NAME infernux.world_ray_geometry_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/world_ray_geometry_gpu_test.py
+    )
+    add_test(
+        NAME infernux.world_ray_deformation_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/world_ray_deformation_gpu_test.py
+    )
+    add_test(
+        NAME infernux.device_pose_shadow_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/device_pose_shadow_gpu_test.py
+    )
     set_tests_properties(
         infernux.compute_buffer_gpu
         infernux.compute_kernel_gpu
         infernux.compute_mesh_gpu
         infernux.compute_gizmo_gpu
         infernux.compute_physics_exchange_gpu
+        infernux.compute_pose_gpu
+        infernux.compute_dynamic_scalar_gpu
+        infernux.skinned_culling_gpu
+        infernux.world_ray_geometry_gpu
+        infernux.world_ray_deformation_gpu
+        infernux.device_pose_shadow_gpu
         PROPERTIES
         FAIL_REGULAR_EXPRESSION "Validation Error:"
-        ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;INFERNUX_GPU_JIT_VENDOR_DIR=${INFERNUX_GPU_JIT_INSTALL_ROOT}/infernux/_compiler/taichi/_vendor/taichi"
+        ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>"
         LABELS "requires_vulkan_device"
         TIMEOUT 60
         RUN_SERIAL TRUE

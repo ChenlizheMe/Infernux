@@ -41,10 +41,10 @@
   ],
   "shortcuts": [
     {
-      "name": "Tutorials for Infernux",
-      "short_name": "Tutorials",
-      "description": "Open the quick start and complete learning courses.",
-      "url": "/tutorials.html",
+      "name": "Get started with Infernux",
+      "short_name": "Get started",
+      "description": "Install InfernuxHub and run your first Python component.",
+      "url": "/start.html",
       "icons": [
         {
           "src": "/assets/infernux-icon-192.png",

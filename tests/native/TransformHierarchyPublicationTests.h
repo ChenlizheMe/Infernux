@@ -11,9 +11,72 @@
 #include <iostream>
 #include <stdexcept>
 
+inline void TestTransformScalePublication(infernux::Scene &scene)
+{
+    using namespace infernux;
+    auto &store = TransformECSStore::Instance();
+    auto *parent = scene.CreateGameObject("ScalePublicationParent");
+    auto *object = scene.CreateGameObject("ScalePublicationTarget");
+    parent->GetTransform()->SetLocalTRS(glm::vec3(3, 4, 5), glm::vec3(0), glm::vec3(2, 3, 4));
+    const glm::vec3 position(1.2f, 0.5f, -9.0f), scale(-40, 80, 1);
+    for (const bool nested : {false, true}) {
+        object->SetParent(nested ? parent : nullptr, false);
+        for (const bool readBeforeCommit : {false, true}) {
+            for (int method = 0; method < 3; ++method) {
+                for (const int order : {1, 0, 2}) {
+                    auto *transform = object->GetTransform();
+                    transform->SetLocalTRS(position, glm::vec3(0), glm::vec3(1));
+                    store.BeginFrameCache();
+                    const auto serial = store.GetGlobalTransformSerial();
+                    if (order == 1)
+                        transform->SetLocalPosition(position + glm::vec3(1));
+                    if (method == 0)
+                        transform->SetLocalScale(scale);
+                    else if (method == 1)
+                        transform->SetWorldScale(scale *
+                                                 (nested ? parent->GetTransform()->GetWorldScale() : glm::vec3(1)));
+                    else {
+                        Transform *batch[] = {transform};
+                        store.ScatterLocalScales(batch, &scale.x, 1);
+                    }
+                    if (order == 2)
+                        transform->SetLocalPosition(position + glm::vec3(1));
+                    const auto check = [&] {
+                        const glm::vec3 localPosition = position + (order ? glm::vec3(1) : glm::vec3(0));
+                        glm::mat4 expected(1);
+                        expected[0][0] = scale.x;
+                        expected[1][1] = scale.y;
+                        expected[2][2] = scale.z;
+                        expected[3] = glm::vec4(localPosition, 1);
+                        if (nested)
+                            expected = parent->GetTransform()->GetWorldMatrix() * expected;
+                        const auto &actual = transform->GetWorldMatrix();
+                        for (int column = 0; column < 4; ++column)
+                            if (glm::length(actual[column] - expected[column]) > 2e-4f)
+                                throw std::runtime_error(
+                                    "frame publication lost authored scale or combined position/scale");
+                    };
+                    if (readBeforeCommit)
+                        check();
+                    if (store.EndFrameCache())
+                        throw std::runtime_error("scale authoring was reported as a physics publication");
+                    check();
+                    if (store.GetGlobalTransformSerial() <= serial)
+                        throw std::runtime_error("authored scale did not publish a Transform revision");
+                    store.BeginFrameCache();
+                    (void)store.EndFrameCache();
+                    check();
+                }
+            }
+        }
+    }
+    std::cout << "SCALE_PUBLICATION root/nested local/world/batch=passed combined=passed subsequent_frame=passed\n";
+}
+
 inline void TestTransformHierarchyPublication(infernux::Scene &scene)
 {
     using namespace infernux;
+    TestTransformScalePublication(scene);
     auto &store = TransformECSStore::Instance();
     std::array<GameObject *, 3> objects{};
     for (size_t i = 0; i < objects.size(); ++i)
@@ -41,10 +104,14 @@ inline void TestTransformHierarchyPublication(infernux::Scene &scene)
                 object->GetTransform()->SetLocalRotation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
             }
             store.BeginFrameCache();
+            std::array<glm::vec3, 3> authoredLocalPositions{};
             for (const int i : order) {
                 auto *transform = objects[i]->GetTransform();
                 if (authored) {
                     transform->SetWorldPosition(targets[i]);
+                    if (glm::length(transform->GetWorldPosition() - targets[i]) > 2e-5f)
+                        throw std::runtime_error("authored world position was not resolved against its parent");
+                    authoredLocalPositions[i] = transform->GetLocalPosition();
                     transform->SetWorldRotation(rotations[i]);
                     if (std::abs(glm::dot(transform->GetWorldRotation(), rotations[i])) < 1.0f - 2e-5f)
                         throw std::runtime_error("authored world rotation was not resolved against its parent");
@@ -53,18 +120,23 @@ inline void TestTransformHierarchyPublication(infernux::Scene &scene)
                                                         true);
                 }
             }
-            // Authored rotation resolves at the setter. Subsequent parent writes
-            // affect the child, while solver world rotations stay pinned.
+            // Authored poses resolve at each setter. A child follows subsequent
+            // parent writes, while solver world position/rotation stay pinned.
+            auto expectedPositions = targets;
             auto expectedRotations = rotations;
             if (authored) {
-                for (size_t i = 0; i < objects.size(); ++i)
+                for (size_t i = 0; i < objects.size(); ++i) {
+                    if (glm::length(objects[i]->GetTransform()->GetLocalPosition() - authoredLocalPositions[i]) > 2e-5f)
+                        throw std::runtime_error("later parent write reinterpreted an authored local position");
+                    expectedPositions[i] = objects[i]->GetTransform()->GetWorldPosition();
                     expectedRotations[i] = objects[i]->GetTransform()->GetWorldRotation();
+                }
             }
             if (store.EndFrameCache() == authored)
                 throw std::runtime_error("frame publication lost mutation origin");
             for (size_t i = 0; i < objects.size(); ++i) {
                 const auto *transform = objects[i]->GetTransform();
-                if (glm::length(transform->GetWorldPosition() - targets[i]) > 2e-5f ||
+                if (glm::length(transform->GetWorldPosition() - expectedPositions[i]) > 2e-5f ||
                     std::abs(glm::dot(transform->GetWorldRotation(), expectedRotations[i])) < 1.0f - 2e-5f)
                     throw std::runtime_error("world pose depends on frame-cache write order");
             }

@@ -66,6 +66,9 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         self._selected_element_cache_scene_key = None
         self._selected_element_cache = None
         self._dragging: bool = False
+        self._drag_moved = False
+        self._drag_origins = ()
+        self._active_edit_targets = ()
         self._drag_start_x: float = 0.0
         self._drag_start_y: float = 0.0
         self._drag_elem_start_x: float = 0.0
@@ -95,10 +98,9 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         self._settings_loaded: bool = False
         self._active_alignment_guides: list[tuple[str, float, float, float]] = []
 
-        # ── Click-through cycling state (Unity/ScenePanel-style) ──
-        self._pick_cycle_candidates: list = []
-        self._pick_cycle_index: int = -1
-        self._pick_cycle_last_canvas_pos: tuple[float, float] = (-1.0, -1.0)
+        self._last_pick = None
+        self._pending_pick = None
+        self._marquee = None
 
         # ── Multi-canvas layout ──
         self._canvas_panel_positions: dict = {}   # {go_id: [wx, wy]} workspace coords
@@ -219,6 +221,8 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         focus if the object is inside a canvas tree.
         """
         self._finish_element_manipulation(commit=True)
+        self._pending_pick = None
+        self._marquee = None
         if go is None:
             self._clear_interaction_state()
             return
@@ -246,6 +250,9 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
     def _clear_interaction_state(self):
         """Reset transient manipulation state without owning selection."""
         self._finish_element_manipulation(commit=True)
+        self._pending_pick = None
+        self._last_pick = None
+        self._marquee = None
         self._invalidate_selected_element_cache()
         self._dragging = False
         self._resizing = False
@@ -529,76 +536,22 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         _GAP = _metric(ctx, Theme.UI_EDITOR_TOOLBAR_GAP)
         _SEC = _metric(ctx, Theme.UI_EDITOR_TOOLBAR_SECTION_GAP)
 
-        ctx.label(f"Canvas: {canvas_go.name}")
+        ctx.label(t("ui_editor.canvas_name").format(name=canvas_go.name))
         ctx.same_line(0, _SEC)
 
-        native = self._engine.get_native_engine() if self._engine else None
-        _ICO_SZ = _metric(ctx, Theme.EDITOR_ICON_SIZE)
-
-        # ── Create Canvas button ──
-        ctx.button(
-            "Canvas",
-            self._create_canvas,
-            width=_metric(ctx, 72.0),
-            height=_ICO_SZ + _metric(ctx, 8.0),
+        from .igui import IGUI
+        actions = (
+            ("canvas", "ui_editor.tooltip_canvas", self._create_canvas),
+            ("frame", "ui_editor.tooltip_frame", lambda: self._create_frame_element(canvas_go)),
+            ("text", "ui_editor.tooltip_text", lambda: self._create_text_element(canvas_go)),
+            ("image", "ui_editor.tooltip_image", lambda: self._create_image_element(canvas_go)),
+            ("button", "ui_editor.tooltip_button", lambda: self._create_button_element(canvas_go)),
         )
-        if ctx.is_item_hovered():
-            ctx.set_tooltip(t("ui_editor.tooltip_canvas"))
-
-        ctx.same_line(0, _GAP)
-        ctx.button(
-            "Frame",
-            lambda: self._create_frame_element(canvas_go),
-            width=_metric(ctx, 62.0),
-            height=_ICO_SZ + _metric(ctx, 8.0),
-        )
-        if ctx.is_item_hovered():
-            ctx.set_tooltip(t("ui_editor.tooltip_frame"))
-
-        ctx.same_line(0, _GAP)
-        tid_text = EditorIcons.get(native, Theme.ICON_IMG_UI_TEXT)
-        if tid_text:
-            if ctx.image_button("##add_text", tid_text, _ICO_SZ, _ICO_SZ):
-                self._create_text_element(canvas_go)
-        else:
-            ctx.button(
-                "T",
-                lambda: self._create_text_element(canvas_go),
-                width=_ICO_SZ + _metric(ctx, 8.0),
-                height=_ICO_SZ + _metric(ctx, 8.0),
-            )
-        if ctx.is_item_hovered():
-            ctx.set_tooltip(t("ui_editor.tooltip_text"))
-
-        ctx.same_line(0, _GAP)
-        tid_img = EditorIcons.get(native, Theme.ICON_IMG_UI_IMAGE)
-        if tid_img:
-            if ctx.image_button("##add_image", tid_img, _ICO_SZ, _ICO_SZ):
-                self._create_image_element(canvas_go)
-        else:
-            ctx.button(
-                "Img",
-                lambda: self._create_image_element(canvas_go),
-                width=_ICO_SZ + _metric(ctx, 8.0),
-                height=_ICO_SZ + _metric(ctx, 8.0),
-            )
-        if ctx.is_item_hovered():
-            ctx.set_tooltip(t("ui_editor.tooltip_image"))
-
-        ctx.same_line(0, _GAP)
-        tid_btn = EditorIcons.get(native, Theme.ICON_IMG_UI_BUTTON)
-        if tid_btn:
-            if ctx.image_button("##add_button", tid_btn, _ICO_SZ, _ICO_SZ):
-                self._create_button_element(canvas_go)
-        else:
-            ctx.button(
-                "Btn",
-                lambda: self._create_button_element(canvas_go),
-                width=_ICO_SZ + _metric(ctx, 8.0),
-                height=_ICO_SZ + _metric(ctx, 8.0),
-            )
-        if ctx.is_item_hovered():
-            ctx.set_tooltip(t("ui_editor.tooltip_button"))
+        for index, (icon, tip, callback) in enumerate(actions):
+            if index:
+                ctx.same_line(0, _GAP)
+            if IGUI.icon_button(ctx, f"##create_{icon}", icon, tooltip=t(tip), kind="ghost", width=28, height=26):
+                callback()
 
         ctx.same_line(0, _SEC // 2)
         zoom_pct = int(self._zoom * 100)
@@ -656,13 +609,13 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         self._draw_selection_overlay(
             ctx, focused_canvas, foc_origin_x, foc_origin_y,
             foc_ref_w, foc_ref_h, area)
+        self._draw_marquee(ctx, inp)
         ctx.pop_draw_list_clip_rect()
 
         self._update_hover_cursor(ctx, area_hovered, inp.mouse_x, inp.mouse_y)
         self._handle_canvas_click(
-            ctx, inp, all_canvases,
+            inp, all_canvases,
             hovered_canvas_id, hovered_elem, hovered_all,
-            foc_origin_x, foc_origin_y,
             area_min_x, area_min_y,
         )
 
@@ -762,8 +715,16 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
 
         if self._dragging:
             if inp.lmb_down:
-                dx = (inp.mouse_x - self._drag_start_x) / self._zoom
-                dy = (inp.mouse_y - self._drag_start_y) / self._zoom
+                dx = inp.mouse_x - self._drag_start_x
+                dy = inp.mouse_y - self._drag_start_y
+                if not self._drag_moved:
+                    if math.hypot(dx, dy) < _metric(inp.ctx, 4.0):
+                        return
+                    self._drag_moved = True
+                    self._pending_pick = None
+                    self._last_pick = None
+                dx /= self._zoom
+                dy /= self._zoom
                 if inp.ctrl_down:
                     if abs(dx) >= abs(dy):
                         dy = 0.0
@@ -772,7 +733,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
                 snap = self._drag_snap_step()
                 new_vis_x = round((self._drag_elem_start_x + dx) / snap) * snap
                 new_vis_y = round((self._drag_elem_start_y + dy) / snap) * snap
-                if focused_canvas is not None:
+                if focused_canvas is not None and len(self._drag_origins) == 1:
                     new_vis_x, new_vis_y = self._apply_alignment_snapping(
                         focused_canvas, self._selected_element_comp,
                         new_vis_x, new_vis_y, foc_ref_w, foc_ref_h,
@@ -785,6 +746,9 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
                 self._finish_element_manipulation(commit=True)
                 self._dragging = False
                 self._active_alignment_guides = []
+                pending, self._pending_pick = self._pending_pick, None
+                if pending is not None:
+                    self._select_element(pending)
         elif not self._resizing and not self._rotating:
             self._active_alignment_guides = []
 
@@ -907,7 +871,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
                     and (is_focused or not self._focused_canvas_id)):
                 cmx, cmy = self._screen_to_canvas(inp.mouse_x, inp.mouse_y, origin_x, origin_y)
                 if 0.0 <= cmx <= ref_w and 0.0 <= cmy <= ref_h:
-                    _all = canvas.raycast_all(
+                    _all = self._editor_hits(canvas,
                         cmx, cmy, pick_tol, ref_w, ref_h,
                     )
                     if _all:
@@ -916,7 +880,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
 
         if is_focused and is_active and not hovered_elem:
             cmx, cmy = self._screen_to_canvas(inp.mouse_x, inp.mouse_y, origin_x, origin_y)
-            _all = canvas.raycast_all(
+            _all = self._editor_hits(canvas,
                 cmx, cmy, pick_tol, ref_w, ref_h,
             )
             if _all:
@@ -933,8 +897,9 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         area_min_x, area_min_y, area_max_x, area_max_y = area
         elements = list(canvas.iter_ui_elements())
 
-        selected_element = self._selected_element_comp
-        selected_object_id = self._element_object_id(selected_element)
+        from infernux.engine.interaction import SelectionService
+
+        selected_object_ids = set(SelectionService.instance().scene_object_ids())
         hovered_object_id = self._element_object_id(hovered_elem)
         clear_rect_cache(_pc())
 
@@ -959,7 +924,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
 
             element_object_id = self._element_object_id(elem)
             is_hovered = bool(element_object_id and element_object_id == hovered_object_id)
-            is_selected = bool(element_object_id and element_object_id == selected_object_id)
+            is_selected = element_object_id in selected_object_ids
 
             cx0 = max(s_x, area_min_x)
             cy0 = max(s_y, area_min_y)
@@ -1012,7 +977,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             cmx, cmy = self._screen_to_canvas(inp.mouse_x, inp.mouse_y, foc_ox, foc_oy)
             ref_w = float(cv.reference_width)
             ref_h = float(cv.reference_height)
-            _all = cv.raycast_all(
+            _all = self._editor_hits(cv,
                 cmx, cmy, pick_tol, ref_w, ref_h,
             )
             if _all:
@@ -1023,6 +988,42 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             break
         return hovered_canvas_id, hovered_elem, hovered_all
 
+    @staticmethod
+    def _editable_elements(canvas):
+        for element in canvas._get_elements():
+            if element.game_object.active_in_hierarchy and element.enabled:
+                yield element
+
+    def _editor_hits(self, canvas, x, y, tolerance, width, height):
+        """Pick visible authoring geometry independently of runtime event targeting."""
+        hits = {}
+        for element in reversed(tuple(self._editable_elements(canvas))):
+            object_id = element.game_object.id
+            if object_id in hits:
+                continue
+            clip = element.get_effective_clip_rect(width, height)
+            if clip is not None and not (clip[0] <= x <= clip[2] and clip[1] <= y <= clip[3]):
+                continue
+            if element._resolved_rect_geometry(width, height).contains((x, y), tolerance):
+                hits[object_id] = element
+        return list(hits.values())
+
+    def _selected_ui_elements(self, canvas):
+        from infernux.engine.interaction import SelectionService
+
+        selected_ids = set(SelectionService.instance().scene_object_ids())
+        elements = {}
+        if canvas is not None and selected_ids:
+            for element in self._editable_elements(canvas):
+                if element.game_object.id in selected_ids:
+                    elements.setdefault(element.game_object.id, element)
+        return elements
+
+    def _draw_element_outline(self, ctx, corners):
+        for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1]):
+            ctx.draw_line(ax, ay, bx, by, *Theme.UI_EDITOR_ELEMENT_SELECT,
+                          _metric(ctx, Theme.UI_EDITOR_SELECT_LINE_W))
+
     def _draw_selection_overlay(self, ctx, focused_canvas,
                                 foc_origin_x, foc_origin_y,
                                 foc_ref_w, foc_ref_h, area):
@@ -1030,20 +1031,22 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         area_min_x, area_min_y, area_max_x, area_max_y = area
         self._handle_positions = []
         self._draw_alignment_guides(ctx, foc_origin_x, foc_origin_y)
-        if self._selected_element_comp is not None and focused_canvas is not None:
-            sel = self._selected_element_comp
+        selected = tuple(self._selected_ui_elements(focused_canvas).values())
+        self._selection_geometry = None
+        if len(selected) > 1:
+            for element in selected:
+                corners = [self._canvas_to_screen(x, y, foc_origin_x, foc_origin_y)
+                           for x, y in element.get_rotated_corners(foc_ref_w, foc_ref_h)]
+                self._draw_element_outline(ctx, corners)
+        elif selected:
+            sel = selected[0]
             self._selection_geometry = self._get_oriented_box_screen(
                 sel, foc_ref_w, foc_ref_h, foc_origin_x, foc_origin_y)
             corners = self._selection_geometry['corners']
             _HS = _metric(ctx, Theme.UI_EDITOR_HANDLE_SIZE)
             self._handle_positions = [(cx - _HS, cy - _HS) for cx, cy in corners]
 
-            for idx in range(4):
-                ax, ay = corners[idx]
-                bx, by = corners[(idx + 1) % 4]
-                ctx.draw_line(ax, ay, bx, by,
-                              *Theme.UI_EDITOR_ELEMENT_SELECT,
-                              _metric(ctx, Theme.UI_EDITOR_SELECT_LINE_W))
+            self._draw_element_outline(ctx, corners)
 
             top_mid_x, top_mid_y = self._selection_geometry['top_mid']
             rotate_x, rotate_y = self._selection_geometry['rotate_handle']
@@ -1070,12 +1073,8 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         else:
             self._selection_geometry = None
 
-    def _begin_element_interaction(self, inp, all_canvases, hovered_canvas_id,
-                                    hovered_elem, foc_origin_x, foc_origin_y,
-                                    area_min_x, area_min_y):
+    def _begin_element_interaction(self, inp, all_canvases, hovered_canvas_id, hovered_all):
         """Start resize / rotate / drag on the selected element, or select a new one."""
-        foc_origin_x, foc_origin_y = self._get_focused_canvas_origin(
-            area_min_x, area_min_y, all_canvases)
         _, focused_canvas = self._get_focused_canvas(all_canvases)
         if focused_canvas is not None:
             foc_ref_w = float(focused_canvas.reference_width)
@@ -1117,115 +1116,140 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             self._rotate_start_angle = math.degrees(
                 math.atan2(inp.mouse_y - center_y, inp.mouse_x - center_x))
             self._rotate_start_rotation = float(sel.get_layout_rotation())
-        elif clicked_kind == "inside" and self._selected_element_comp is not None:
-            sel = self._selected_element_comp
-            if not self._begin_element_manipulation("drag", sel):
-                return
-            self._dragging = True
-            self._drag_start_x = inp.mouse_x
-            self._drag_start_y = inp.mouse_y
-            drag_x, drag_y, _, _ = sel.get_visual_rect(foc_ref_w, foc_ref_h)
-            self._drag_elem_start_x = drag_x
-            self._drag_elem_start_y = drag_y
-        elif hovered_elem is not None:
-            self._select_element(hovered_elem)
-            if not self._begin_element_manipulation("drag", hovered_elem):
-                return
-            self._dragging = True
-            self._drag_start_x = inp.mouse_x
-            self._drag_start_y = inp.mouse_y
-            drag_x, drag_y, _, _ = hovered_elem.get_visual_rect(foc_ref_w, foc_ref_h)
-            self._drag_elem_start_x = drag_x
-            self._drag_elem_start_y = drag_y
-        elif hovered_canvas_id:
-            for cgo, _cv in all_canvases:
-                if cgo.id == hovered_canvas_id:
-                    self._select_canvas(cgo)
-                    break
+        elif hovered_all:
+            self._begin_pick_drag(inp, focused_canvas, hovered_all, foc_ref_w, foc_ref_h)
         else:
-            self._select_element(None)
+            self._last_pick = None
+            self._marquee = (hovered_canvas_id, inp.mouse_x, inp.mouse_y, False, None)
+
+    def _begin_pick_drag(self, inp, canvas, hits, width, height):
+        selected = self._selected_ui_elements(canvas)
+        hit_ids = tuple(element.game_object.id for element in hits)
+        anchor = next((selected[object_id] for object_id in hit_ids if object_id in selected), None)
+        if anchor is None:
+            anchor = hits[0]
+            self._select_element(anchor)
+            selected = {anchor.game_object.id: anchor}
+
+        previous = self._last_pick
+        at_same_point = (previous is not None and previous[0] == hit_ids
+                         and math.hypot(inp.mouse_x - previous[1], inp.mouse_y - previous[2])
+                         <= _metric(inp.ctx, 4.0))
+        if len(selected) == 1 and len(hits) > 1 and (at_same_point or inp.lmb_double_clicked):
+            index = hit_ids.index(anchor.game_object.id)
+            self._pending_pick = hits[(index + 1) % len(hits)]
+        self._last_pick = (hit_ids, inp.mouse_x, inp.mouse_y)
+
+        # Moving an ancestor already moves each of its selected descendants.
+        elements = tuple(element for element in selected.values()
+                         if not self._has_selected_ancestor(element.game_object, selected))
+        if not self._begin_element_manipulation("drag", anchor, elements=elements):
+            self._pending_pick = None
+            return
+        self._dragging = True
+        self._drag_moved = False
+        self._drag_start_x, self._drag_start_y = inp.mouse_x, inp.mouse_y
+        self._drag_elem_start_x, self._drag_elem_start_y = anchor.get_visual_rect(width, height)[:2]
+        self._drag_origins = tuple((element, *element.get_visual_rect(width, height)[:2]) for element in elements)
+
+    @staticmethod
+    def _has_selected_ancestor(game_object, selected):
+        parent = game_object.get_parent()
+        while parent is not None:
+            if parent.id in selected:
+                return True
+            parent = parent.get_parent()
+        return False
+
+    def _draw_marquee(self, ctx, inp):
+        if self._marquee is None or not inp.lmb_down:
+            return
+        _, start_x, start_y, _, _ = self._marquee
+        left, right = sorted((start_x, inp.mouse_x))
+        top, bottom = sorted((start_y, inp.mouse_y))
+        color = Theme.UI_EDITOR_ELEMENT_SELECT
+        ctx.draw_filled_rect(left, top, right, bottom, *color[:3], 0.12, 0.0)
+        ctx.draw_rect(left, top, right, bottom, *color, _metric(ctx, 1.0), 0.0)
+
+    def _finish_marquee(self, inp, all_canvases, area_min_x, area_min_y):
+        from infernux.engine.interaction import SelectionService
+
+        (canvas_id, sx, sy, additive, clicked), self._marquee = self._marquee, None
+        canvas_entry = next(((go, canvas) for go, canvas in all_canvases if go.id == canvas_id), None)
+        selection = SelectionService.instance()
+        if math.hypot(inp.mouse_x - sx, inp.mouse_y - sy) < _metric(inp.ctx, 4.0):
+            if clicked is not None:
+                selection.toggle_scene_object(clicked.game_object.id, owner_id=self.WINDOW_TYPE_ID)
+            elif not additive:
+                self._select_canvas(canvas_entry[0] if canvas_entry is not None else None)
+            return
+        if canvas_entry is None:
+            return
+        go, canvas = canvas_entry
+        ox, oy = self._canvas_panel_positions.get(go.id, (0.0, 0.0))
+        ox, oy = area_min_x + ox * self._zoom, area_min_y + oy * self._zoom
+        x0, y0 = self._screen_to_canvas(sx, sy, ox, oy)
+        x1, y1 = self._screen_to_canvas(inp.mouse_x, inp.mouse_y, ox, oy)
+        left, right = sorted((x0, x1))
+        top, bottom = sorted((y0, y1))
+        width, height = canvas.reference_width, canvas.reference_height
+        ids = [element.game_object.id for element in self._editable_elements(canvas)
+               if all(left <= x <= right and top <= y <= bottom
+                      for x, y in element.get_rotated_corners(width, height))]
+        selection.box_select_scene_objects(ids, additive=additive, owner_id=self.WINDOW_TYPE_ID)
 
     def _handle_canvas_click(
-        self, ctx, inp, all_canvases,
+        self, inp, all_canvases,
         hovered_canvas_id, hovered_elem, hovered_all,
-        foc_origin_x, foc_origin_y,
         area_min_x, area_min_y,
     ):
-        """Dispatch canvas-area click: element cycling, canvas drag, resize/rotate/move."""
-        _cycle_trigger = (
-            (inp.lmb_double_clicked or (inp.ctrl_down and inp.lmb_clicked))
-            and not inp.space_down and hovered_all and len(hovered_all) > 1
-        )
-        if _cycle_trigger:
-            _CYCLE_TOL = 3.0 / self._zoom
-            cx, cy = self._screen_to_canvas(inp.mouse_x, inp.mouse_y,
-                                            foc_origin_x, foc_origin_y)
-            lx, ly = self._pick_cycle_last_canvas_pos
-            same_spot = (abs(cx - lx) < _CYCLE_TOL and abs(cy - ly) < _CYCLE_TOL)
-            candidate_ids = tuple(self._element_object_id(item) for item in hovered_all)
-            previous_ids = tuple(
-                self._element_object_id(item) for item in self._pick_cycle_candidates
+        """Dispatch selection and manipulation within the canvas area."""
+        if self._marquee is not None:
+            if not inp.lmb_down:
+                self._finish_marquee(inp, all_canvases, area_min_x, area_min_y)
+            return
+        if not inp.lmb_clicked or inp.space_down:
+            return
+        if inp.ctrl_down and hovered_elem is not None:
+            from infernux.engine.interaction import SelectionService
+
+            self._last_pick = None
+            SelectionService.instance().toggle_scene_object(
+                hovered_elem.game_object.id, owner_id=self.WINDOW_TYPE_ID,
             )
-            if same_spot and previous_ids == candidate_ids:
-                self._pick_cycle_index = (self._pick_cycle_index + 1) % len(hovered_all)
-            else:
-                self._pick_cycle_candidates = hovered_all
-                selected_id = self._element_object_id(self._selected_element_comp)
-                cur_idx = next(
-                    (
-                        index
-                        for index, element in enumerate(hovered_all)
-                        if selected_id
-                        and self._element_object_id(element) == selected_id
-                    ),
-                    -1,
+            return
+        if inp.shift_down and hovered_canvas_id:
+            self._last_pick = None
+            self._marquee = (hovered_canvas_id, inp.mouse_x, inp.mouse_y, True, hovered_elem)
+            return
+        if hovered_canvas_id and not hovered_elem:
+            for cgo, cv in all_canvases:
+                if cgo.id != hovered_canvas_id:
+                    continue
+                wx, wy = self._canvas_panel_positions.get(cgo.id, (0.0, 0.0))
+                header = inp.mouse_y < round(area_min_y + wy * self._zoom + self._pan_y)
+                if header or not any(cv.iter_ui_elements()):
+                    self._dragging_canvas = True
+                    self._drag_canvas_id = cgo.id
+                    self._drag_canvas_start_mx = inp.mouse_x
+                    self._drag_canvas_start_my = inp.mouse_y
+                    self._drag_canvas_start_wx = wx
+                    self._drag_canvas_start_wy = wy
+                    self._select_canvas(cgo)
+                    return
+                break
+
+        from infernux.engine.interaction import EditorInteractionCore
+
+        core = EditorInteractionCore.instance()
+        if core is None:
+            raise RuntimeError("UI Editor interaction requires Interaction Core")
+        with core.user_action("Select UI Editor Target"):
+            if hovered_canvas_id:
+                self._set_focused_canvas_id(
+                    hovered_canvas_id, record_history=True, description="Focus UI Canvas",
                 )
-                self._pick_cycle_index = (
-                    (cur_idx + 1) % len(hovered_all) if cur_idx >= 0 else 0
-                )
-            self._pick_cycle_last_canvas_pos = (cx, cy)
-            self._select_element(hovered_all[self._pick_cycle_index])
-
-        elif inp.lmb_clicked and not inp.space_down:
-            clicked_canvas_header = None
-            if hovered_canvas_id and not hovered_elem:
-                for cgo, cv in all_canvases:
-                    if cgo.id != hovered_canvas_id:
-                        continue
-                    pp = self._canvas_panel_positions.get(cgo.id, [0.0, 0.0])
-                    ox = area_min_x + pp[0] * self._zoom
-                    oy = area_min_y + pp[1] * self._zoom
-                    ct_y = round(oy + self._pan_y)
-                    in_header = inp.mouse_y < ct_y
-                    canvas_empty = not any(cv.iter_ui_elements())
-                    if in_header or canvas_empty:
-                        clicked_canvas_header = cgo
-                        self._dragging_canvas = True
-                        self._drag_canvas_id = cgo.id
-                        self._drag_canvas_start_mx = inp.mouse_x
-                        self._drag_canvas_start_my = inp.mouse_y
-                        self._drag_canvas_start_wx = pp[0]
-                        self._drag_canvas_start_wy = pp[1]
-                    break
-
-            if clicked_canvas_header is not None:
-                self._select_canvas(clicked_canvas_header)
-            elif not self._dragging_canvas:
-                from infernux.engine.interaction import EditorInteractionCore
-
-                core = EditorInteractionCore.instance()
-                if core is None:
-                    raise RuntimeError("UI Editor interaction requires Interaction Core")
-                with core.user_action("Select UI Editor Target"):
-                    if hovered_canvas_id:
-                        self._set_focused_canvas_id(
-                            hovered_canvas_id,
-                            record_history=True,
-                            description="Focus UI Canvas",
-                        )
-                    self._begin_element_interaction(
-                        inp, all_canvases, hovered_canvas_id, hovered_elem,
-                        foc_origin_x, foc_origin_y, area_min_x, area_min_y)
+            self._begin_element_interaction(inp, all_canvases, hovered_canvas_id, hovered_all)
 
     # ------------------------------------------------------------------
     # Snap helpers
@@ -1364,6 +1388,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
     def _release_element_manipulation_ownership(self, key: str) -> None:
         if self._active_element_edit_key == key:
             self._active_element_edit_key = ""
+            self._active_edit_targets = ()
         from infernux.engine.interaction import FocusService
 
         focus = FocusService.instance()
@@ -1379,7 +1404,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
                 )
                 setattr(target, field, decoded)
 
-    def _begin_element_manipulation(self, kind: str, elem) -> bool:
+    def _begin_element_manipulation(self, kind: str, elem, *, elements=None) -> bool:
         from infernux.engine.interaction import EditorInteractionCore
         commands_service = self._component_commands()
         core = EditorInteractionCore.instance()
@@ -1392,29 +1417,29 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             return False
 
         self._finish_element_manipulation(commit=True)
-        initial = self._element_manipulation_snapshot(kind, elem)
+        elements = (elem,) if elements is None else elements
+        initial = tuple(self._element_manipulation_snapshot(kind, target) for target in elements)
         object_id = int(getattr(getattr(elem, "game_object", None), "id", 0) or 0)
         key = f"ui_editor:{kind}:{object_id or id(elem)}"
-        description = self._element_manipulation_description(kind)
+        description = ("Move UI Elements" if len(elements) > 1 else self._element_manipulation_description(kind))
         before_context = core.capture_context()
 
         def on_commit(session):
-            current = self._element_manipulation_snapshot(kind, elem)
             if not commands_service.can_record():
                 return False
             changes = []
-            for property_key, old_value in session.initial_value.items():
-                if property_key not in current or old_value == current[property_key]:
-                    continue
-                target, field, decoded_old = self._element_manipulation_property(
-                    elem, property_key, old_value
-                )
-                _target, _field, decoded_new = self._element_manipulation_property(
-                    elem, property_key, current[property_key]
-                )
-                changes.append(
-                    (target, field, decoded_old, decoded_new, description)
-                )
+            current = (self._element_manipulation_snapshot(kind, target) for target in elements)
+            for element, initial_state, state in zip(elements, session.initial_value, current):
+                for property_key, old_value in initial_state.items():
+                    if property_key not in state or old_value == state[property_key]:
+                        continue
+                    target, field, decoded_old = self._element_manipulation_property(
+                        element, property_key, old_value
+                    )
+                    _target, _field, decoded_new = self._element_manipulation_property(
+                        element, property_key, state[property_key]
+                    )
+                    changes.append((target, field, decoded_old, decoded_new, description))
             # Input capture is transient gesture state. It must never be stored
             # in the command's replayable after-context.
             self._release_element_manipulation_ownership(key)
@@ -1428,9 +1453,8 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             return True
 
         def on_cancel(session):
-            self._restore_element_manipulation(
-                commands_service, elem, session.initial_value
-            )
+            for element, state in zip(elements, session.initial_value):
+                self._restore_element_manipulation(commands_service, element, state)
             self._release_element_manipulation_ownership(key)
 
         core.continuous_edits.begin(
@@ -1443,6 +1467,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             on_cancel=on_cancel,
         )
         self._active_element_edit_key = key
+        self._active_edit_targets = elements
         core.focus.set_capture_owner("ui_editor.manipulation")
         return True
 
@@ -1462,16 +1487,13 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
             return False
         with commands.suppress_replay():
             mutation()
-        elem = self._selected_element_comp
-        session = core.continuous_edits.get(key)
-        if elem is None or session is None:
+        if core.continuous_edits.get(key) is None:
             self._finish_element_manipulation(commit=False)
             return False
         return core.continuous_edits.update(
             key,
-            self._element_manipulation_snapshot(
-                str(key).split(":", 2)[1], elem
-            ),
+            tuple(self._element_manipulation_snapshot(key.split(":", 2)[1], element)
+                  for element in self._active_edit_targets),
         )
 
     def _finish_element_manipulation(self, *, commit: bool) -> bool:
@@ -1484,12 +1506,12 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
         if core is None:
             self._release_element_manipulation_ownership(key)
             return False
-        elem = self._selected_element_comp
         session = core.continuous_edits.get(key)
-        if commit and elem is not None and session is not None:
+        if commit and session is not None:
             kind = str(key).split(":", 2)[1]
             core.continuous_edits.update(
-                key, self._element_manipulation_snapshot(kind, elem)
+                key, tuple(self._element_manipulation_snapshot(kind, element)
+                           for element in self._active_edit_targets)
             )
         handled = (
             core.continuous_edits.commit(key)

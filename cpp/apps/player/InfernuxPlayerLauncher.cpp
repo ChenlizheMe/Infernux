@@ -3,25 +3,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-// shellapi.h depends on declarations supplied by windows.h.
-// clang-format off
 #include <windows.h>
-#include <shellapi.h>
-// clang-format on
 
 #include "PlayerHost.h"
+#include <iostream>
+#include <platform/filesystem/NativeFilePath.h>
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int)
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv == nullptr)
-        return 2;
-    std::vector<std::wstring> gameArguments;
-    for (int index = 1; index < argc; ++index)
-        gameArguments.emplace_back(argv[index]);
-    LocalFree(argv);
-
     std::vector<wchar_t> executableBuffer(32768, L'\0');
     const DWORD length =
         GetModuleFileNameW(nullptr, executableBuffer.data(), static_cast<DWORD>(executableBuffer.size()));
@@ -29,8 +18,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int)
         return 2;
     const auto layout =
         infernux::playerhost::ResolveLayout(std::filesystem::path(std::wstring(executableBuffer.data(), length)));
-    infernux::playerhost::PlayerHost host;
-    return host.Run(layout, gameArguments);
+    // Resolve the engine beside this game's data, independent of the working
+    // directory and PATH. The embedded interpreter lives until process exit.
+    const auto library = layout.runtimeRoot / L"InfernuxPlayer.dll";
+    const HMODULE player = LoadLibraryExW(infernux::NativeFilePath(library).c_str(), nullptr,
+                                          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using Entry = int(WINAPI *)(const wchar_t *);
+    const auto run = player ? reinterpret_cast<Entry>(GetProcAddress(player, "InfernuxPlayerMain")) : nullptr;
+    if (!run) {
+        const auto error = GetLastError();
+        const auto message =
+            L"Cannot start " + library.wstring() + L" (Windows error " + std::to_wstring(error) + L").";
+        if (GetEnvironmentVariableW(L"_INFERNUX_PLAYER_CONTROL_FILE", nullptr, 0))
+            std::wcerr << message << std::endl;
+        else
+            MessageBoxW(nullptr, message.c_str(), L"Infernux Player", MB_OK | MB_ICONERROR);
+        return 2;
+    }
+    return run(layout.hostExecutable.c_str());
 }
 
 #else

@@ -2,6 +2,7 @@
 #include "ComponentBindingRegistry.h"
 #include "JsonPyBridge.h"
 #include "MatrixPyBridge.h"
+#include "function/scene/ArticulationBody.h"
 #include "function/scene/BoxCollider.h"
 #include "function/scene/Camera.h"
 #include "function/scene/CapsuleCollider.h"
@@ -17,6 +18,7 @@
 #include "function/scene/RectTransformLayout.h"
 #include "function/scene/Rigidbody.h"
 #include "function/scene/Scene.h"
+#include "function/scene/SceneManager.h"
 #include "function/scene/SkinnedMeshRenderer.h"
 #include "function/scene/SphereCollider.h"
 #include "function/scene/TrailRenderer.h"
@@ -33,6 +35,7 @@ void BindUITransformDependencies(py::module_ &m)
     py::class_<UIHierarchyDependencies>(m, "_UIHierarchyDependencies")
         .def(py::init<GameObject *>(), py::arg("root"))
         .def("poll", &UIHierarchyDependencies::Poll)
+        .def("rect_input_revision", &UIHierarchyDependencies::RectInputRevision)
         .def_property_readonly("topology_revision", &UIHierarchyDependencies::GetTopologyRevision)
         .def_property_readonly("policy_changes", &UIHierarchyDependencies::GetPolicyChanges);
     py::class_<UITransformDependencies>(m, "_UITransformDependencies")
@@ -94,6 +97,13 @@ void BindObjectHandle(py::module_ &m)
 
 void BindComponent(py::module_ &m)
 {
+    m.def("_observe_presentation_asset",
+          [](const std::string &guid) { SceneManager::Instance().ObservePresentationAsset(guid); });
+    m.def(
+        "_notify_presentation_author_edit",
+        [](GameObject *owner) { SceneManager::Instance().NotifyAuthorPresentationChanged(owner); },
+        py::arg("owner") = nullptr);
+
     NativeClass<Component>(m, "Component")
         .def_property_readonly("type_name", &Component::GetTypeName)
         .def_property_readonly("component_id", &Component::GetComponentID)
@@ -110,6 +120,7 @@ void BindComponent(py::module_ &m)
         .def("_set_component_id", &Component::SetComponentID, py::arg("component_id"),
              "Internal transactional restore hook")
         .def_property("enabled", &Component::IsEnabled, &Component::SetEnabled)
+        .def_property_readonly("_preparation_ready", &Component::IsPreparationReady)
         .def_property("execution_order", &Component::GetExecutionOrder, &Component::SetExecutionOrder)
         .def_property_readonly(
             "game_object", [](Component *c) { return c->GetGameObject(); }, py::return_value_policy::reference,
@@ -128,6 +139,16 @@ void BindComponent(py::module_ &m)
                 ComponentFactory::ValidateDocument(component.GetTypeName(), document.value);
             },
             py::arg("document"), "Validate a complete candidate document without modifying the component")
+        .def(
+            "validate_property",
+            [](const Component &component, const std::string &serializedName, const PythonDocument &encodedValue) {
+                auto document = component.SerializeDocument();
+                document[serializedName] = encodedValue.value;
+                ComponentFactory::ValidateDocument(component.GetTypeName(), document);
+            },
+            py::arg("serialized_name"), py::arg("encoded_value"),
+            "Validate a single candidate property against the native component document in C++ without Python JSON "
+            "roundtrip")
         .def(
             "deserialize_document",
             [](Component &component, const PythonDocument &document) {
@@ -157,24 +178,24 @@ void BindTransform(py::module_ &m)
     BindRectLayout(m);
     NativeClass<Transform, Component>(m, "Transform")
         .def_property_readonly("_rect_layout", [](Transform *owner) { return RectTransformLayout(owner); })
-        .def_property_readonly("_has_rect_layout",
-                               [](Transform *owner) {
-                                   return TransformECSStore::Instance().GetRectLayout(owner->GetECSHandle()) != nullptr;
-                               })
+        .def_property_readonly(
+            "_has_rect_layout",
+            [](Transform *owner) { return owner->Store().GetRectLayout(owner->GetECSHandle()) != nullptr; })
         .def("_capture_rect_state",
              [](Transform *owner) -> std::optional<ui::RectTransformState> {
-                 const auto *state = TransformECSStore::Instance().GetRectLayout(owner->GetECSHandle());
+                 const auto *state = owner->Store().GetRectLayout(owner->GetECSHandle());
                  return state ? std::optional<ui::RectTransformState>(*state) : std::nullopt;
              })
         .def("_restore_rect_state",
              [](Transform *owner, const std::optional<ui::RectTransformState> &state) {
-                 auto &store = TransformECSStore::Instance();
-                 store.MarkRectLayoutInputChanged();
+                 auto &store = owner->Store();
+                 const auto handle = owner->GetECSHandle();
                  if (state) {
-                     store.EnableRectLayout(owner->GetECSHandle()) = *state;
+                     store.EnableRectLayout(handle) = *state;
+                     store.MarkRectLayoutInputChanged(handle);
                      RectTransformLayout::RefreshSubtree(owner, false);
                  } else {
-                     store.DisableRectLayout(owner->GetECSHandle());
+                     store.DisableRectLayout(handle);
                      for (size_t index = 0; index < owner->GetChildCount(); ++index)
                          RectTransformLayout::RefreshSubtree(owner->GetChild(index), false);
                  }
@@ -417,6 +438,9 @@ void RegisterSceneComponentCasters()
     registry.Register("MeshCollider", [](Component *c) -> py::object {
         return py::cast(dynamic_cast<MeshCollider *>(c), py::return_value_policy::reference);
     });
+    registry.Register("ArticulationBody", [](Component *c) -> py::object {
+        return py::cast(dynamic_cast<ArticulationBody *>(c), py::return_value_policy::reference);
+    });
     registry.Register("Rigidbody", [](Component *c) -> py::object {
         return py::cast(dynamic_cast<Rigidbody *>(c), py::return_value_policy::reference);
     });
@@ -434,7 +458,8 @@ void BindPyComponentProxy(py::module_ &m)
         .def("refresh_python_lifecycle_dispatch", &PyComponentProxy::RefreshPythonLifecycleDispatch,
              "Refresh cached non-frame lifecycle wrappers and physics callback gates")
         .def("_reset_lifecycle_for_play", &PyComponentProxy::ResetLifecycleForPlay,
-             "Internal Edit-to-Play lifecycle reset for a fresh Python mirror");
+             "Internal Edit-to-Play lifecycle reset for a fresh Python mirror")
+        .def("_initialize_recovered_script", &PyComponentProxy::InitializeRecoveredScript, py::arg("enabled"));
 }
 
 } // namespace infernux::scene_binding

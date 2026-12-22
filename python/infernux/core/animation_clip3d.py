@@ -292,7 +292,9 @@ class AnimationClip3D:
         # Project Panel virtual take: model.fbx::subanim:<id> (not a file on disk)
         if "::subanim:" in path:
             return cls.from_embedded_take_virtual_path(path)
-        if not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if not project_file_exists(path):
             return None
         try:
             from infernux.core.asset_document import read_asset_document

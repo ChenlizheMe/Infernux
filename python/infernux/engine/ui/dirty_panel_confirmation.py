@@ -236,7 +236,17 @@ class DirtyPanelConfirmationCoordinator:
             if not self.is_active:
                 return
             if self.waiting_for_save:
-                return
+                from .editor_modal import render_editor_progress_modal
+
+                document = self._close.active_document
+                rendered = render_editor_progress_modal(
+                    ctx, popup_id="Unsaved Changes###editor_dirty_panel_confirm",
+                    title=t("editor.unsaved.save"), semantic_id=f"{self.MODAL_ID}.saving",
+                    request_open=self._show_popup, progress=None,
+                    message=t("editor.status.saving_document").format(document=document.title),
+                )
+                self._show_popup = not rendered
+                return rendered
             if self._present_active_document():
                 self._defer_panel_popup_once = True
                 self._show_popup = False
@@ -323,7 +333,7 @@ class DirtyPanelConfirmationCoordinator:
         changed = self._present_active_document()
         self._defer_panel_popup_once = changed
         self._show_popup = (
-            self._close.state is CloseState.AWAITING_DECISION and not changed
+            self.waiting_for_save or (self._close.state is CloseState.AWAITING_DECISION and not changed)
         )
 
     @staticmethod

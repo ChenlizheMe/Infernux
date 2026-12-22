@@ -1,4 +1,5 @@
 """Filesystem publication at build/Player IO boundaries, never in the frame loop."""
+import json
 import os
 import shutil
 import sys
@@ -45,3 +46,35 @@ def replace_path(source: str | os.PathLike[str], destination: str | os.PathLike[
                     or attempt == 7):
                 raise
             time.sleep(0.002 * (2 ** attempt))
+
+
+def write_json_atomic(
+    destination: str,
+    payload: object,
+    *,
+    indent: int | None = 2,
+) -> None:
+    """Durably replace one JSON document without exposing partial bytes."""
+
+    destination = os.fspath(destination)
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    temporary = destination + f".{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with open(temporary, "x", encoding="utf-8", newline="\n") as stream:
+            json.dump(
+                payload,
+                stream,
+                ensure_ascii=False,
+                indent=indent,
+                sort_keys=True,
+                separators=None if indent is not None else (",", ":"),
+            )
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        replace_path(temporary, destination)
+    finally:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass

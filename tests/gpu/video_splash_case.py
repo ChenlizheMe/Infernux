@@ -20,10 +20,15 @@ class VideoSplashCase:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True,exist_ok=True)
         for name,size,color in [('First',(16,8),'red'),('Second',(8,16),'blue')]:
-            output = io.BytesIO()
-            Image.new('RGB',size,color).save(output,format='JPEG')
+            # Identical adjacent JPEGs share a single frame in the archive.
+            frames = []
+            for level in (255, 210):
+                output = io.BytesIO()
+                rgb = (level, 0, 0) if color == 'red' else (0, 0, level)
+                Image.new('RGB', size, rgb).save(output, format='JPEG')
+                frames.append(output.getvalue())
             BuildSplashMixin._write_infsplash(str(self.directory/(name+'.infsplash')),
-                                            [output.getvalue()]*2,1.,*size)
+                                            frames, 1., *size)
         self.player = module.SplashPlayer([dict(type='video',path=name+'.infsplash',layout='cover',
             duration=2.,fade_in=0.,fade_out=0.) for name in ('First','Second','First')],str(self.directory))
         self.clock, self.phase, self.frames = 10., 0, 0

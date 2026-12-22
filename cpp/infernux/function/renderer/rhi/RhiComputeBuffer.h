@@ -6,6 +6,8 @@
 #include "RhiSubmission.h"
 #include <core/math/Intervals.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -39,6 +41,15 @@ struct ComputeBufferRead
 
 INFERNUX_RENDER_CORE_API std::vector<std::vector<uint8_t>> ReadComputeBatch(ComputeHost &host,
                                                                             std::vector<ComputeBufferRead> reads);
+
+/// Completed checkpoint transfers with at most 8 MiB of staging in flight.
+/// Callers validate their state layout and establish a stable capture boundary.
+[[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<std::vector<uint8_t>>
+CaptureComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges);
+/// Restore the same logical buffer owners and wait for every upload to complete.
+/// Returns the last completed submission, or an empty ticket for no data.
+[[nodiscard]] INFERNUX_RENDER_CORE_API SubmissionTicket RestoreComputeRanges(
+    ComputeHost &host, const std::vector<ComputeBufferRead> &ranges, const std::vector<std::vector<uint8_t>> &bytes);
 
 /// One physical allocation and its accepted value facts. Prepared work retains
 /// this identity, independently of the logical buffer used to author the work.
@@ -125,10 +136,14 @@ class ComputeBufferState final
     }
 
   private:
+    friend class ComputeBuffer;
     friend class PreparedComputeBatch;
     ComputeBufferDesc m_desc;
     std::shared_ptr<ComputeBufferAllocation> m_allocation;
     bool m_frozen;
+    bool m_reuseOverwrites = false;
+    bool m_disjointRingReuse = false;
+    std::array<std::shared_ptr<ComputeBufferAllocation>, 10> m_overwriteSpares;
 };
 
 /// Engine-owned, device-local storage used by public compute buffers. Upload
@@ -166,9 +181,34 @@ class ComputeBuffer final : public std::enable_shared_from_this<ComputeBuffer>
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeBuffer> Freeze();
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeBuffer> FreezeScalars();
     INFERNUX_RENDER_CORE_API void PublishStorage();
+    /// Retain one prior generation for proven full overwrites after its last reader retires.
+    INFERNUX_RENDER_CORE_API void EnableOverwriteStorageReuse() noexcept;
+    /// Sub-allocated ring storage where caller-managed slice leases guarantee non-overlapping writes.
+    INFERNUX_RENDER_CORE_API void EnableDisjointRingStorageReuse() noexcept;
     [[nodiscard]] bool IsFrozen() const noexcept
     {
         return m_state->IsFrozen();
+    }
+    void AcquirePythonView() const noexcept
+    {
+        m_pythonViewRefs.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void ReleasePythonView() const noexcept
+    {
+        uint32_t current = m_pythonViewRefs.load(std::memory_order_relaxed);
+        while (current > 0u && !m_pythonViewRefs.compare_exchange_weak(current, current - 1u, std::memory_order_release,
+                                                                       std::memory_order_relaxed)) {
+        }
+    }
+    [[nodiscard]] uint32_t GetPythonViewCount() const noexcept
+    {
+        return m_pythonViewRefs.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool CanReuseExclusive(uint32_t maxPythonViews) const noexcept
+    {
+        const auto alloc = GetAllocation();
+        return !IsFrozen() && alloc && !alloc->IsReadProtected() && alloc.use_count() <= 2 &&
+               m_pythonViewRefs.load(std::memory_order_acquire) <= maxPythonViews;
     }
     INFERNUX_RENDER_CORE_API void AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const;
     INFERNUX_RENDER_CORE_API void SetData(uint64_t offset, const void *data, uint64_t byteSize);
@@ -190,6 +230,7 @@ class ComputeBuffer final : public std::enable_shared_from_this<ComputeBuffer>
 
     ComputeHost m_host;
     std::shared_ptr<ComputeBufferState> m_state;
+    mutable std::atomic<uint32_t> m_pythonViewRefs{0};
 };
 
 /// One prepared tail read. No submission occurs during construction. A batch
@@ -212,6 +253,7 @@ class ComputeReadback final
     INFERNUX_RENDER_CORE_API void Wait();
     /// Materialize once, then release the consumer's staging lease.
     INFERNUX_RENDER_CORE_API void ReadInto(void *destination, uint64_t byteSize);
+    INFERNUX_RENDER_CORE_API void ReadPrefixInto(void *destination, uint64_t byteSize);
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<uint8_t> GetData();
     [[nodiscard]] uint64_t GetByteSize() const noexcept
     {
@@ -253,15 +295,17 @@ class ComputeReadback final
     void Record(ComputeRecordingContext &context) const;
     [[nodiscard]] std::shared_ptr<BufferResource> AllocateStaging(bool managed);
     void Rebind(std::shared_ptr<ComputeBufferAllocation> allocation);
-    [[nodiscard]] std::shared_ptr<Storage> Attach(SubmissionTicket ticket) noexcept;
+    [[nodiscard]] std::shared_ptr<Storage> Attach(SubmissionTicket ticket,
+                                                  const std::shared_ptr<ComputeExecutionReceipt> &receipt) noexcept;
+    [[nodiscard]] bool ObserveCompletion(bool wait);
     std::shared_ptr<Storage> m_storage;
     std::shared_ptr<ComputeBufferState> m_source;
+    std::shared_ptr<ComputeExecutionReceipt> m_receipt;
     SubmissionTicket m_ticket;
     SubmissionTicket m_sourceWriteSubmission;
     BufferHandle m_sourceBuffer;
     uint64_t m_offset = 0;
     uint64_t m_byteSize = 0;
-    bool m_complete = false;
     bool m_cancelled = false;
 };
 

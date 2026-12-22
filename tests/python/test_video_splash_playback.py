@@ -12,7 +12,7 @@ from infernux.engine._build_splash import BuildSplashMixin
 def write_video(path, size=(16,8), color='red', count=3, fps=1.):
     output = io.BytesIO()
     Image.new('RGB',size,color).save(output,format='JPEG')
-    frames = [output.getvalue()] * count
+    frames = [output.getvalue() + bytes([i % 256]) for i in range(count)]
     BuildSplashMixin._write_infsplash(str(path),frames,fps,*size)
     return frames
 
@@ -81,6 +81,31 @@ def clock(monkeypatch):
     state = SimpleNamespace(value=10.)
     monkeypatch.setattr(module,'_time',SimpleNamespace(monotonic=lambda:state.value))
     return state
+
+
+def test_final_image_stays_opaque_while_player_waits(tmp_path, clock, monkeypatch):
+    player = module.SplashPlayer([
+        dict(type="image", path="Logo.png", layout="logo", duration=2.0, fade_in=0.1, fade_out=0.5)
+    ], str(tmp_path))
+    draw = DrawRecorder()
+    queue = ControlledQueue()
+
+    def load_image(_native):
+        player._tex_id = 17
+        player._img_w = player._img_h = 128
+
+    monkeypatch.setattr(player, "_load_item", load_image)
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    clock.value += 1.9
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    assert not player.allows_activation
+    assert draw.draws[-1][-1] == 1.0
+    clock.value += 8.0
+    player.update(draw, queue, 0, 0, 100, 100, game_ready=False)
+    assert player.allows_activation and not player.is_finished
+    assert draw.draws[-1][-1] == 1.0
+    player.release_held_image()
+    assert player.is_finished
 
 
 @pytest.mark.parametrize('immediate',[False,True])
@@ -161,6 +186,24 @@ def test_cleanup_retires_a_video_that_has_not_uploaded(tmp_path,clock):
     assert player._vfile is None
 
 
+def test_video_decodes_ahead_but_waits_for_presentation(tmp_path, clock):
+    frames = write_video(tmp_path/'Intro.infsplash', fps=24.)
+    player = module.SplashPlayer([item('Intro.infsplash')], str(tmp_path))
+    queue, draw = ControlledQueue(True), DrawRecorder()
+    try:
+        assert player.at_video_start
+        for offset, frame in [(0., 0), (.039, 0), (.042, 1), (.082, 1), (.084, 2)]:
+            clock.value = 10. + offset
+            player.update(draw, queue, 0, 0, 100, 100)
+            assert not player.at_video_start
+            assert queue.payloads[draw.draws[-1][0]] == frames[frame]
+            assert len(queue.scheduled) == min(3, frame + 2)
+            assert len(queue.ready) <= 2
+    finally:
+        player.cleanup(queue)
+    assert not queue.ready
+
+
 def test_long_video_keeps_texture_residency_bounded(tmp_path,clock):
     write_video(tmp_path/'Long.infsplash',count=100,fps=10.)
     player = module.SplashPlayer([item('Long.infsplash')],str(tmp_path))
@@ -174,3 +217,19 @@ def test_long_video_keeps_texture_residency_bounded(tmp_path,clock):
     finally:
         player.cleanup(queue)
     assert not queue.ready
+
+def test_held_cels_share_one_upload_without_shortening_playback(tmp_path, clock):
+    path = tmp_path / 'Hold.infsplash'
+    BuildSplashMixin._write_infsplash(str(path), [b'one'] * 3 + [b'two'], 1., 16, 8)
+    assert path.stat().st_size == 24 + 4 * 8 + 6
+    player = module.SplashPlayer([item(path.name)], str(tmp_path))
+    queue, draw = ControlledQueue(True), DrawRecorder()
+    try:
+        for tick in range(4):
+            clock.value = 10. + tick
+            player.update(draw, queue, 0, 0, 100, 100)
+            assert not player.is_finished
+            assert len(queue.scheduled) == (1 if tick < 3 else 2)
+        assert queue.scheduled[-1][1] == b'two'
+    finally:
+        player.cleanup(queue)

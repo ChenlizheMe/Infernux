@@ -9,19 +9,21 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Thread
 
 
 class BusyProgress:
     def __init__(self):
         from infernux.lib import get_editor_theme, native_dir
         from infernux.resources import engine_font_path
+        from infernux.engine.i18n import get_locale
 
         executable = Path(native_dir) / (
             "InfernuxEditorProgress.exe" if sys.platform == "win32"
             else "InfernuxEditorProgress"
         )
         self._process = subprocess.Popen(
-            [str(executable), engine_font_path, get_editor_theme()],
+            [str(executable), engine_font_path, get_editor_theme(), get_locale(), str(os.getpid())],
             stdin=subprocess.PIPE,
             text=True,
             encoding="utf-8",
@@ -38,6 +40,15 @@ class BusyProgress:
                 process.stdin.close()
         except OSError:
             pass
+        try:
+            process.wait(timeout=0.05)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+        # EOF dismisses the helper. Reap it away from the editor's frame loop.
+        Thread(target=process.wait, name="Editor progress cleanup", daemon=True).start()
 
     def update(self, progress: float, message: str) -> None:
         process = self._process
@@ -52,16 +63,4 @@ class BusyProgress:
             self._disable()
 
     def close(self) -> None:
-        process = self._process
-        if process is None:
-            return
-        self._process = None
-        try:
-            if process.stdin is not None:
-                process.stdin.close()
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                process.kill()
-            except OSError:
-                pass
+        self._disable()

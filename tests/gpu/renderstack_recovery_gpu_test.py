@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.core.asset_ref import RenderEffectRef
@@ -73,7 +74,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--proof',type=Path)
     args=parser.parse_args()
-    proof={'passed':False,'package':inx.__file__,'phases':[],'scope':'Independent installed GPU: exact missing_probe guard, failed effect pass/texture/buffer/bus rollback, last graph retention under duplicate stage, no per-frame retries, repaired topology with a deliberately different constant shader output. No Editor pixels.'}
+    proof={'passed':False,'package':inx.__file__,'phases':[],'scope':'Independent installed GPU: exact missing_probe guard, failed effect pass/texture/buffer/bus rollback, no graph submission under duplicate stage, no per-frame retries, and repaired topology with a different shader output.'}
     with tempfile.TemporaryDirectory(prefix='infernux-recovery-proof-') as folder:
         project=Path(folder)
         for name in ('Assets','Packages','ProjectSettings'):
@@ -85,8 +86,8 @@ def main():
             native.set_scene_view_visible(False);native.set_editor_fps_cap(240.);native.set_editor_idle_fps(0.)
             database=frontend.get_asset_database()
             for name,color in zip(('A','B'),COLORS):
-                path=project/'Assets'/('Recovery'+name+'.frag')
-                path.write_text('#version 450\nShaderInfo { Name "Recovery '+name+'" Hidden On Capabilities [Fullscreen] Inputs { Float2 inUV } Outputs { Float4 outColor } }\nvoid main() { outColor=vec4('+','.join(map(str,color))+',1); }\n',encoding='utf-8')
+                path=project/'Assets'/('Recovery'+name+'.frag.py')
+                path.write_text('import infernux.shader as shader\nclass Recovery(shader.fullscreen):\n    shader_id = "Recovery '+name+'"\n    hidden = True\n    def main(self, uv: shader.vec2) -> shader.vec4:\n        return shader.vec4('+','.join(map(str,color))+',1.0)\n', encoding='utf-8')
                 imported=AssetManager.import_asset(str(path),database=database)
                 assert imported,imported.error
             scene=SceneManager.instance().get_active_scene()
@@ -94,11 +95,37 @@ def main():
             scene.create_game_object('Recovery Camera').add_component(inx.Camera)
             pipeline=RecoveryPipeline();host.stack._pipeline=pipeline;frontend.set_render_pipeline(host);native.set_game_camera_enabled(True)
             effects={key:RenderEffect(RenderEffectAsset('audit.recovery.'+key)) for key in ('missing_probe','allocate_then_fail')}
-            phases=('baseline','missing_probe_guard','allocation_failure_rolled_back','duplicate_topology_retains_accepted_output','repaired_topology_changes_output','clean_restored')
-            phase=frames=changed=0;ticket=None;last_builds=None
+            phases=('baseline','missing_probe_guard','allocation_failure_rolled_back','duplicate_topology_stops_submission','repaired_topology_changes_output','clean_restored')
+            phase=frames=changed=0;ticket=None
+            rejected_ticks = 0
+            rejected_snapshot = None
+            game_frames = GameFrames(native)
+
             def after_draw():
-                nonlocal phase,frames,changed,ticket,complete,last_builds
+                nonlocal phase,frames,changed,ticket,complete,rejected_ticks,rejected_snapshot
                 try:
+                    if phase == 3:
+                        state = host.stack._graph_state
+                        if not state.build_failed:
+                            return
+                        assert state.description is None
+                        assert 'scene_probe' in state.pipeline_error and 'unique' in state.pipeline_error.lower()
+                        executions = native.renderer_frame_snapshot['game_render_graph_execution_count']
+                        if rejected_snapshot is None:
+                            rejected_snapshot = (executions, pipeline.builds)
+                        assert rejected_snapshot == (executions, pipeline.builds)
+                        rejected_ticks += 1
+                        if rejected_ticks == 8:
+                            proof['phases'].append({'phase': phases[phase], 'builds': pipeline.builds,
+                                                    'error': state.pipeline_error, 'executions': executions})
+                            print('PASS', phases[phase], flush=True)
+                            phase += 1
+                            pipeline.duplicate = False
+                            host.stack.invalidate_graph()
+                            changed = frames
+                        return
+                    if not game_frames.advance():
+                        return
                     frames+=1
                     if ticket is None and frames>=changed+12:
                         ticket=frontend.request_render_target_readback(True)
@@ -111,14 +138,11 @@ def main():
                         if phase==1:assert len(errors)==1 and 'route_probe/recovery-slot' in errors[0] and 'missing_probe' in errors[0],errors
                         if phase in (2,4):assert any('deliberate effect-stage failure' in e for e in errors),errors
                         if phase in (0,5):assert not errors,errors
-                        assert state.build_failed==(phase==3),(phases[phase],errors)
+                        assert not state.build_failed,(phases[phase],errors)
                         description=state.description
                         assert not any('OrphanPass' in p.name for p in description.passes)
                         assert not any('orphan_texture' in t.name for t in description.textures)
                         assert not any('orphan_buffer' in b.name for b in description.buffers)
-                        if phase==3:
-                            assert 'scene_probe' in str(errors) and 'unique' in str(errors).lower(),errors
-                            assert pipeline.builds==last_builds,'Rejected topology retried during steady frames'
                         proof['phases'].append({'phase':phases[phase],'rgb':pixels[32,48,:3].tolist(),'revision':description.source_revision,'errors':list(errors),'builds':pipeline.builds})
                         print('PASS',phases[phase],flush=True)
                         if phase==5:complete=True;native.exit();return
@@ -128,11 +152,9 @@ def main():
                             host.stack.effect_slots=[EffectSlot(stage_id='route_probe',slot_id='recovery-slot',effect=RenderEffectRef(effect=effects[key]))]
                         elif phase==3:
                             pipeline.duplicate=True;pipeline.version=1
-                        elif phase==4:pipeline.duplicate=False
                         elif phase==5:host.stack.effect_slots=[]
                         host.stack.invalidate_graph()
-                        changed=frames;ticket=None;last_builds=None
-                    if phase==3 and frames==changed+6:last_builds=pipeline.builds
+                        changed=frames;ticket=None
                     if frames>220:raise AssertionError('Recovery proof timed out')
                 except BaseException as error:
                     failures.append(error);native.exit()

@@ -89,12 +89,10 @@ def test_scale_preserves_mirroring_and_undo_redo(viewport, space, handle):
     assert tuple(owner.transform.local_scale) == pytest.approx(changed)
 
 
-@pytest.mark.parametrize("transition", ["hidden", "disable"])
+@pytest.mark.parametrize("transition", ["hidden", "hidden_tab_measurement", "disable", "visible_focus_loss"])
 def test_camera_capture_ends_when_scene_view_retires(viewport, transition):
     panel, core, _, _ = viewport
     context = SimpleNamespace(get_global_mouse_pos_x=lambda: 150.0, get_global_mouse_pos_y=lambda: 250.0)
-    panel._is_camera_dragging = True
-    panel._was_right_down = panel._was_middle_down = True
     panel._begin_camera_capture(context)
     assert InputManager.instance().is_editor_mouse_capture_active
     assert core.focus.snapshot.capture_owner_id == "scene_view.camera"
@@ -102,15 +100,21 @@ def test_camera_capture_ends_when_scene_view_retires(viewport, transition):
     if transition == "hidden":
         panel._on_not_visible(context)
         panel._on_not_visible(context)
+    elif transition == "hidden_tab_measurement":
+        panel._content_presented_this_frame = False
+        panel._content_visible_previous_frame = True
+        panel._on_visible_pre(context)
+        panel.on_render_content(context)
+        assert not panel._scene_viewport_presented
     elif transition == "visible_focus_loss":
+        panel._content_presented_this_frame = True
         panel._on_visible_pre(context)
     else:
         panel.on_disable()
     assert not panel._camera_capture_active
     assert not InputManager.instance().is_editor_mouse_capture_active
     assert not core.focus.snapshot.capture_owner_id
-    assert not panel._is_camera_dragging
-    assert not panel._was_right_down and not panel._was_middle_down
+    assert panel._camera_capture_restore_pos is None
 
 
 @pytest.mark.parametrize("owner_state", ["additive", "inactive"])
@@ -145,3 +149,40 @@ def test_particle_preview_resolves_selected_loaded_scene(viewport, owner_state):
         owner.active = False
         panel._tick_particle_preview(0.0)
         assert panel._particle_preview_component is None
+
+
+def test_scene_view_error_and_presentation_across_engine_wrappers():
+    from infernux.engine.engine import Engine
+
+    wrapper = object.__new__(Engine)
+    wrapper._engine = None
+    assert wrapper._get_scene_view_error() == ""
+    assert wrapper._editor_scene_presentation() == (0, 0, False, 0)
+
+    fake_native = SimpleNamespace(
+        has_renderer=True,
+        _get_scene_view_error=lambda: "Shader compilation failed",
+        _editor_scene_presentation=lambda: (42, 7, True, 7),
+    )
+    wrapper._engine = fake_native
+    assert wrapper._get_scene_view_error() == "Shader compilation failed"
+    assert wrapper._editor_scene_presentation() == (42, 7, True, 7)
+
+    panel_none = SceneViewPanel(engine=None)
+    assert panel_none._query_scene_view_error() == ""
+    assert panel_none._query_scene_presentation() == (0, 0, False, 0)
+
+    panel_wrapped = SceneViewPanel(engine=wrapper)
+    assert panel_wrapped._query_scene_view_error() == "Shader compilation failed"
+    assert panel_wrapped._query_scene_presentation() == (42, 7, True, 7)
+
+    unready_native = SimpleNamespace(
+        has_renderer=False,
+        _get_scene_view_error=lambda: (_ for _ in ()).throw(RuntimeError("no renderer")),
+        _editor_scene_presentation=lambda: (_ for _ in ()).throw(RuntimeError("no renderer")),
+    )
+    wrapper._engine = unready_native
+    assert wrapper._get_scene_view_error() == ""
+    assert wrapper._editor_scene_presentation() == (0, 0, False, 0)
+    assert panel_wrapped._query_scene_view_error() == ""
+    assert panel_wrapped._query_scene_presentation() == (0, 0, False, 0)

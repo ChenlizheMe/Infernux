@@ -13,6 +13,26 @@
 
 namespace infernux::vk
 {
+class VulkanQueueManager;
+
+[[nodiscard]] inline VkPipelineStageFlags ProducerWriteStages(rhi::QueueRole queue) noexcept
+{
+    switch (queue) {
+    case rhi::QueueRole::Compute:
+        return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    case rhi::QueueRole::Transfer:
+        return VK_PIPELINE_STAGE_TRANSFER_BIT;
+    default:
+        return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+}
+
+struct ResidentProducerTelemetry
+{
+    rhi::SubmissionSerial computeSerial = 0;
+    bool computeWaitPending = false;
+};
+
 /// Accepted producers consumed by one command batch. Serial numbers are
 /// ordered within a role only; aliases are merged after resolving the semaphore.
 struct SubmissionReads
@@ -50,16 +70,22 @@ struct SubmissionReads
 class SubmissionReadScope
 {
   public:
-    SubmissionReadScope(VkCommandBuffer commands, SubmissionReads &reads) noexcept;
+    SubmissionReadScope(VkCommandBuffer commands, SubmissionReads &reads, const VulkanQueueManager &queues,
+                        rhi::QueueRole consumer, ResidentProducerTelemetry &telemetry) noexcept;
     ~SubmissionReadScope();
     SubmissionReadScope(const SubmissionReadScope &) = delete;
     SubmissionReadScope &operator=(const SubmissionReadScope &) = delete;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static SubmissionReads *Current(VkCommandBuffer commands) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static SubmissionReads *Current() noexcept;
+    INFERNUX_VULKAN_BACKEND_API static void RequireVisibleWrites(VkCommandBuffer commands,
+                                                                 const SubmissionReads &writes);
 
   private:
     VkCommandBuffer m_commands;
     SubmissionReads &m_reads;
+    const VulkanQueueManager &m_queues;
+    rhi::QueueRole m_consumer;
+    ResidentProducerTelemetry &m_telemetry;
     const SubmissionReadScope *m_previous;
     static thread_local const SubmissionReadScope *s_current;
 };

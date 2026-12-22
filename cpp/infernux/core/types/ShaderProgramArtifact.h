@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,29 +15,35 @@
 namespace infernux
 {
 
+struct ShaderTargetCode;
+struct ShaderEntryPointCode;
+struct ShaderCompilation;
+enum class ShaderCodeTarget : uint8_t;
+
 struct ShaderStagePair
 {
-    std::string vertexShaderId;
-    std::string fragmentShaderId;
+    // GUIDs for imported assets, registered keys for symbolic built-ins.
+    std::string vertexKey;
+    std::string fragmentKey;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return !vertexShaderId.empty() && !fragmentShaderId.empty();
+        return !fragmentKey.empty();
     }
 
     [[nodiscard]] std::string ToString() const
     {
-        return vertexShaderId + "|" + fragmentShaderId;
+        return vertexKey + "|" + fragmentKey;
     }
 
     [[nodiscard]] bool UsesShader(std::string_view shaderId) const noexcept
     {
-        return vertexShaderId == shaderId || fragmentShaderId == shaderId;
+        return vertexKey == shaderId || fragmentKey == shaderId;
     }
 
     friend bool operator==(const ShaderStagePair &lhs, const ShaderStagePair &rhs) noexcept
     {
-        return lhs.vertexShaderId == rhs.vertexShaderId && lhs.fragmentShaderId == rhs.fragmentShaderId;
+        return lhs.vertexKey == rhs.vertexKey && lhs.fragmentKey == rhs.fragmentKey;
     }
 
     friend bool operator!=(const ShaderStagePair &lhs, const ShaderStagePair &rhs) noexcept
@@ -54,6 +61,8 @@ struct ShaderProgramKey
 {
     ShaderStagePair stages;
     uint64_t revision = 0;
+    // Authored discard is independent of the optional material alpha threshold.
+    bool authoredClip = false;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -64,7 +73,7 @@ struct ShaderProgramKey
 
     friend bool operator==(const ShaderProgramKey &lhs, const ShaderProgramKey &rhs) noexcept
     {
-        return lhs.stages == rhs.stages && lhs.revision == rhs.revision;
+        return lhs.stages == rhs.stages && lhs.revision == rhs.revision && lhs.authoredClip == rhs.authoredClip;
     }
 
     friend bool operator!=(const ShaderProgramKey &lhs, const ShaderProgramKey &rhs) noexcept
@@ -86,6 +95,9 @@ struct ShaderProgramVariantKey
     /// bounded descriptor ABI separate from one compiled with the bindless
     /// set layout and other enabled device contracts.
     uint64_t deviceContract = 0;
+    bool visibleInstances = false;
+    bool alphaClipEnabled = true;
+    bool rigidGeometry = false;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -96,7 +108,9 @@ struct ShaderProgramVariantKey
 
     friend bool operator==(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept
     {
-        return lhs.program == rhs.program && lhs.target == rhs.target && lhs.deviceContract == rhs.deviceContract;
+        return lhs.program == rhs.program && lhs.target == rhs.target && lhs.deviceContract == rhs.deviceContract &&
+               lhs.visibleInstances == rhs.visibleInstances && lhs.alphaClipEnabled == rhs.alphaClipEnabled &&
+               lhs.rigidGeometry == rhs.rigidGeometry;
     }
 
     friend bool operator!=(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept
@@ -155,35 +169,44 @@ struct ShaderProgramArtifact
     ShaderProgramKey key;
     ShaderProgramDomain domain = ShaderProgramDomain::Mesh;
     std::string shadingModel;
+    uint32_t deferredModel = 0;
+    bool receivesShadows = true;
+    /// Authored, statically evaluable secondary PBR entry; never inferred from parameter names.
+    bool hasRaySurface = false;
+    bool raySurfaceMayEmit = false;
     uint32_t materialBufferSize = 0;
     std::optional<uint32_t> alphaClipThresholdOffset;
     std::vector<ShaderProgramPropertyBinding> properties;
     uint64_t varyingInterfaceSignature = 0;
     uint64_t materialLayoutSignature = 0;
     uint64_t compatibilitySignature = 0;
-    // True when ParticleSprite shaders include the engine-owned set 2,
-    // binding 15 scene-depth contract.
+    // Scene-depth requirement of a linked particle material.
     bool usesParticleSceneDepthBinding = false;
     // True when surface variants consume the device-global sampled-texture
     // table. The per-domain descriptor set then carries uint texture indices
     // instead of one combined sampler descriptor per property.
     bool usesBindlessTextureABI = false;
+    struct PassCode
+    {
+        // The alias keeps both entry pointers alive when a pass is copied.
+        std::shared_ptr<const ShaderTargetCode> module;
+        const ShaderEntryPointCode *vertex = nullptr;
+        const ShaderEntryPointCode *fragment = nullptr;
+    };
     struct PassVariant
     {
         ShaderCompileTarget target = ShaderCompileTarget::Forward;
         uint64_t compatibilitySignature = 0;
-        std::vector<char> vertexSpirv;
-        std::vector<char> fragmentSpirv;
-
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return compatibilitySignature != 0 && !vertexSpirv.empty() && !fragmentSpirv.empty() &&
-                   vertexSpirv.size() % sizeof(uint32_t) == 0 && fragmentSpirv.size() % sizeof(uint32_t) == 0;
-        }
+        std::vector<PassCode> outputs;
     };
     std::vector<PassVariant> variants;
+    /// All target layouts/code of an authored module, retained once. Outputs
+    /// that provide native geometry compose its fragment entries directly.
+    std::shared_ptr<const ShaderCompilation> compilation;
 
     [[nodiscard]] INFERNUX_FOUNDATION_API const PassVariant *FindVariant(ShaderCompileTarget target) const noexcept;
+    [[nodiscard]] INFERNUX_FOUNDATION_API const PassCode *FindPassCode(ShaderCompileTarget pass,
+                                                                       ShaderCodeTarget target) const noexcept;
 
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsValid() const noexcept;
 };

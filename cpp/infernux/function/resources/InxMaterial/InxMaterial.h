@@ -1,12 +1,15 @@
 #pragma once
 
 #include "MaterialProperty.h"
+#include "MaterialRenderState.h"
 
 #include <array>
 #include <core/types/InxFwdType.h>
 #include <core/types/ShaderAssetReference.h>
+#include <core/types/ShaderProgramArtifact.h>
 #include <core/types/ShaderTypes.h>
 #include <cstdint>
+#include <functional>
 #include <glm/glm.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -18,26 +21,20 @@
 #include <utility>
 #include <variant>
 #include <vector>
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-#include <vk_mem_alloc.h>
-#include <vulkan/vulkan.h>
-#endif
 
 namespace infernux
 {
 
 // Forward declarations
 class MeshRenderer;
+class OwnedDiagnostic;
 class AssetDependencyGraph;
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-class ShaderProgram;
-struct MaterialUBOLayout;
-#endif
 struct ShaderProgramArtifact;
 namespace rhi
 {
 class RenderTexture;
 class ComputeBuffer;
+struct RenderTextureGeneration;
 } // namespace rhi
 
 /**
@@ -53,15 +50,10 @@ enum class ShaderStageType
 };
 
 /**
- * @brief Bitmask flags indicating which RenderState fields the material has
- *        explicitly authored (Inspector edit, Python setter, or a full
- *        SetRenderState() call).
+ * @brief Identify render-state fields explicitly set by the material.
  *
- * Shader annotations only provide *defaults*: when ApplyShaderRenderMeta()
- * is called, only fields whose corresponding override bit is NOT set will be
- * updated. Authored fields always win. Switching the material to a different
- * shader clears all bits so the new shader's annotation defaults become the
- * baseline, after which explicit material edits take over again.
+ * ApplyShaderRenderMeta() supplies defaults for fields without overrides.
+ * Switching shaders clears the overrides and applies the new defaults.
  */
 enum class RenderStateOverride : uint32_t
 {
@@ -86,164 +78,6 @@ inline constexpr uint32_t kAllRenderStateOverrides =
     static_cast<uint32_t>(RenderStateOverride::RenderQueue) | static_cast<uint32_t>(RenderStateOverride::SurfaceType) |
     static_cast<uint32_t>(RenderStateOverride::AlphaClip);
 
-// Material documents are shared by Vulkan, WebGPU, and future renderer
-// backends. Keep their persisted values independent from backend headers while
-// retaining the numeric schema already used by .mat files and Python.
-enum class MaterialCullMode : uint32_t
-{
-    None = 0,
-    Front = 1,
-    Back = 2,
-    FrontAndBack = 3,
-};
-
-enum class MaterialFrontFace : uint32_t
-{
-    CounterClockwise = 0,
-    Clockwise = 1,
-};
-
-enum class MaterialPolygonMode : uint32_t
-{
-    Fill = 0,
-    Line = 1,
-    Point = 2,
-};
-
-enum class MaterialPrimitiveTopology : uint32_t
-{
-    PointList = 0,
-    LineList = 1,
-    LineStrip = 2,
-    TriangleList = 3,
-    TriangleStrip = 4,
-};
-
-enum class MaterialCompareOp : uint32_t
-{
-    Never = 0,
-    Less = 1,
-    Equal = 2,
-    LessOrEqual = 3,
-    Greater = 4,
-    NotEqual = 5,
-    GreaterOrEqual = 6,
-    Always = 7,
-};
-
-enum class MaterialStencilOp : uint32_t
-{
-    Keep = 0,
-    Zero = 1,
-    Replace = 2,
-    IncrementAndClamp = 3,
-    DecrementAndClamp = 4,
-    Invert = 5,
-    IncrementAndWrap = 6,
-    DecrementAndWrap = 7,
-};
-
-struct MaterialStencilOpState
-{
-    MaterialStencilOp failOp = MaterialStencilOp::Keep;
-    MaterialStencilOp passOp = MaterialStencilOp::Keep;
-    MaterialStencilOp depthFailOp = MaterialStencilOp::Keep;
-    MaterialCompareOp compareOp = MaterialCompareOp::Never;
-    uint32_t compareMask = 0;
-    uint32_t writeMask = 0;
-    uint32_t reference = 0;
-
-    [[nodiscard]] bool operator==(const MaterialStencilOpState &other) const noexcept
-    {
-        return failOp == other.failOp && passOp == other.passOp && depthFailOp == other.depthFailOp &&
-               compareOp == other.compareOp && compareMask == other.compareMask && writeMask == other.writeMask &&
-               reference == other.reference;
-    }
-
-    [[nodiscard]] bool operator!=(const MaterialStencilOpState &other) const noexcept
-    {
-        return !(*this == other);
-    }
-};
-
-enum class MaterialBlendFactor : uint32_t
-{
-    Zero = 0,
-    One = 1,
-    SourceColor = 2,
-    OneMinusSourceColor = 3,
-    DestinationColor = 4,
-    OneMinusDestinationColor = 5,
-    SourceAlpha = 6,
-    OneMinusSourceAlpha = 7,
-    DestinationAlpha = 8,
-    OneMinusDestinationAlpha = 9,
-    ConstantColor = 10,
-    OneMinusConstantColor = 11,
-    ConstantAlpha = 12,
-    OneMinusConstantAlpha = 13,
-    SourceAlphaSaturate = 14,
-};
-
-enum class MaterialBlendOp : uint32_t
-{
-    Add = 0,
-    Subtract = 1,
-    ReverseSubtract = 2,
-    Minimum = 3,
-    Maximum = 4,
-};
-
-/**
- * @brief Render state configuration for materials
- *
- * This defines how the GPU should render geometry with this material.
- */
-struct RenderState
-{
-    // Rasterization
-    MaterialCullMode cullMode = MaterialCullMode::Back;
-    MaterialFrontFace frontFace = MaterialFrontFace::Clockwise;
-    MaterialPolygonMode polygonMode = MaterialPolygonMode::Fill;
-    float lineWidth = 1.0f;
-
-    // Depth bias (polygon offset) — pushes fragments in depth to avoid z-fighting
-    bool depthBiasEnable = false;
-    float depthBiasConstantFactor = 0.0f;
-    float depthBiasSlopeFactor = 0.0f;
-    float depthBiasClamp = 0.0f;
-
-    // Primitive topology (default: triangle list)
-    MaterialPrimitiveTopology topology = MaterialPrimitiveTopology::TriangleList;
-
-    // Depth/Stencil
-    bool depthTestEnable = true;
-    bool depthWriteEnable = true;
-    MaterialCompareOp depthCompareOp = MaterialCompareOp::Less;
-    bool stencilTestEnable = false;
-    MaterialStencilOpState stencilFront{}; // front-face stencil operations
-    MaterialStencilOpState stencilBack{};  // back-face stencil operations
-
-    // Blending
-    bool blendEnable = false;
-    MaterialBlendFactor srcColorBlendFactor = MaterialBlendFactor::SourceAlpha;
-    MaterialBlendFactor dstColorBlendFactor = MaterialBlendFactor::OneMinusSourceAlpha;
-    MaterialBlendOp colorBlendOp = MaterialBlendOp::Add;
-    MaterialBlendFactor srcAlphaBlendFactor = MaterialBlendFactor::Zero;
-    MaterialBlendFactor dstAlphaBlendFactor = MaterialBlendFactor::One;
-    MaterialBlendOp alphaBlendOp = MaterialBlendOp::Add;
-
-    // Alpha clip (runtime toggle — controls _AlphaClipThreshold material property)
-    bool alphaClipEnabled = false;
-    float alphaClipThreshold = 0.5f;
-
-    // Render queue (for sorting)
-    int32_t renderQueue = 2000; // 2000 = Opaque, 3000 = Transparent
-
-    bool operator==(const RenderState &other) const;
-    size_t Hash() const;
-};
-
 /**
  * @brief InxMaterial - Material definition for rendering
  *
@@ -256,14 +90,6 @@ struct RenderState
 class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 {
   public:
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    struct DetachedUBO
-    {
-        VmaAllocator allocator = VK_NULL_HANDLE;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-    };
-#endif
     InxMaterial() = default;
     InxMaterial(const std::string &name);
     InxMaterial(const std::string &name, const std::string &shaderName);
@@ -284,7 +110,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     void SetName(const std::string &name)
     {
         if (m_name != name)
-            ++m_version;
+            AdvanceAuthorVersion();
         m_name = name;
     }
 
@@ -316,6 +142,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     }
     void MarkAsDeleted()
     {
+        m_shaderProgramDiagnostic.reset();
         m_isDeleted = true;
     }
 
@@ -346,83 +173,47 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     /// shader's defaults. Declared before the inline shader setters so every
     /// supported compiler resolves the call consistently.
     void ResetRenderStateAuthorship();
+    void PrepareShaderDefaults();
 
     /// @brief Set both vertex and fragment shader to the same name (convenience).
-    void SetShader(const std::string &shaderName)
-    {
-        const ShaderAssetReference reference{"", shaderName, ""};
-        if (m_vertexShader == reference && m_fragmentShader == reference)
-            return;
-        const bool switched =
-            !ReferencesSameShader(m_vertexShader, reference) || !ReferencesSameShader(m_fragmentShader, reference);
-        m_vertexShader = reference;
-        m_fragmentShader = reference;
-        if (switched)
-            ResetRenderStateAuthorship();
-        m_pipelineDirty = true;
-        ++m_version;
-        NotifyRoutingChanged();
-        PublishDependencies();
-    }
+    void SetShader(const std::string &shaderName);
 
     /// @brief Set vertex shader name independently.
     void SetVertShader(const std::string &name)
     {
-        const ShaderAssetReference reference{"", name, ""};
-        if (m_vertexShader == reference)
-            return;
-        const bool switched = !ReferencesSameShader(m_vertexShader, reference);
-        m_vertexShader = reference;
-        if (switched)
-            ResetRenderStateAuthorship();
-        m_pipelineDirty = true;
-        ++m_version;
-        NotifyRoutingChanged();
-        PublishDependencies();
+        SetVertShaderReference({"", name, ""});
     }
 
     /// @brief Set fragment shader name independently.
-    void SetFragShader(const std::string &name)
-    {
-        const ShaderAssetReference reference{"", name, ""};
-        if (m_fragmentShader == reference)
-            return;
-        const bool switched = !ReferencesSameShader(m_fragmentShader, reference);
-        m_fragmentShader = reference;
-        if (switched)
-            ResetRenderStateAuthorship();
-        m_pipelineDirty = true;
-        ++m_version;
-        NotifyRoutingChanged();
-        PublishDependencies();
-    }
+    void SetFragShader(const std::string &name);
 
     void SetVertShaderReference(ShaderAssetReference reference)
     {
+        reference = ResolveShaderReference(std::move(reference), "vertex");
         if (m_vertexShader == reference)
             return;
-        const bool switched = !ReferencesSameShader(m_vertexShader, reference);
         m_vertexShader = std::move(reference);
+        InvalidateShaderSelection();
         TrackRuntimeShaderReferences();
-        if (switched)
-            ResetRenderStateAuthorship();
         m_pipelineDirty = true;
-        ++m_version;
+        AdvanceAuthorVersion();
         NotifyRoutingChanged();
         PublishDependencies();
     }
 
     void SetFragShaderReference(ShaderAssetReference reference)
     {
+        reference = ResolveShaderReference(std::move(reference), "fragment");
         if (m_fragmentShader == reference)
             return;
         const bool switched = !ReferencesSameShader(m_fragmentShader, reference);
         m_fragmentShader = std::move(reference);
+        InvalidateShaderSelection();
         TrackRuntimeShaderReferences();
         if (switched)
             ResetRenderStateAuthorship();
         m_pipelineDirty = true;
-        ++m_version;
+        AdvanceAuthorVersion();
         NotifyRoutingChanged();
         PublishDependencies();
     }
@@ -455,6 +246,13 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return m_fragmentShader;
     }
 
+    /// Asset-backed stages use GUIDs; symbolic built-ins use their registered key.
+    /// Display names and paths never participate in program cache identity.
+    [[nodiscard]] ShaderStagePair GetShaderStages() const
+    {
+        return {m_vertexShader.StableKey(), m_fragmentShader.StableKey()};
+    }
+
     // ========================================================================
     // Render State
     // ========================================================================
@@ -479,7 +277,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         m_renderState = state;
         m_renderStateOverrides |= kAllRenderStateOverrides;
         m_pipelineDirty = true;
-        ++m_version;
+        AdvanceAuthorVersion();
         NotifyRoutingChanged();
     }
 
@@ -493,7 +291,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
             return;
         m_renderState.renderQueue = queue;
         m_renderStateOverrides |= static_cast<uint32_t>(RenderStateOverride::RenderQueue);
-        ++m_version;
+        AdvanceAuthorVersion();
         NotifyRoutingChanged();
     }
 
@@ -504,7 +302,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     void SetPassTag(const std::string &tag)
     {
         if (m_passTag != tag) {
-            ++m_version;
+            AdvanceAuthorVersion();
             NotifyRoutingChanged();
         }
         m_passTag = tag;
@@ -512,12 +310,12 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
     /// @brief Apply shader render-state annotations to this material.
     /// Render-state defaults imported from ShaderInfo.
-    /// set default RenderState values only for fields NOT manually overridden.
+    /// Set defaults for render-state fields that have no explicit override.
     void ApplyShaderRenderMeta(const std::string &cullMode, const std::string &depthWrite, const std::string &depthTest,
                                const std::string &blend, int queue, const std::string &passTag = "",
                                const std::string &stencil = "", const std::string &alphaClip = "");
 
-    /// @brief Sync the internal _AlphaClipThreshold material property from the RenderState.
+    /// @brief Sync the internal _alpha_clip_threshold material property from the RenderState.
     /// Must be called after any change to alphaClipEnabled / alphaClipThreshold.
     void SyncAlphaClipProperty();
 
@@ -535,7 +333,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     void SetRenderStateOverrides(uint32_t overrides)
     {
         if (m_renderStateOverrides != overrides) {
-            ++m_version;
+            InvalidateShaderSelection();
+            AdvanceAuthorVersion();
             NotifyRoutingChanged();
         }
         m_renderStateOverrides = overrides;
@@ -570,8 +369,12 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     void SetVector3(const std::string &name, const glm::vec3 &value);
     void SetVector4(const std::string &name, const glm::vec4 &value);
     void SetColor(const std::string &name, const glm::vec4 &color);
+    void SetParameter(const std::string &name, MaterialPropertyValue value);
     void SetInt(const std::string &name, int value);
+    void SetBool(const std::string &name, bool value);
+    void SetUInt(const std::string &name, uint32_t value);
     void SetMatrix(const std::string &name, const glm::mat4 &matrix);
+    void SetMatrix(const std::string &name, const glm::mat3 &matrix);
     void SetFloatArray(const std::string &name, const std::vector<float> &values);
     void SetVector4Array(const std::string &name, const std::vector<glm::vec4> &values);
     void SetTextureGuid(const std::string &name, const std::string &textureGuid);
@@ -614,6 +417,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return "material-textures:" + std::to_string(m_runtimeId);
     }
     void PublishTextureAssets(std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures);
+    std::unordered_set<std::string>
+    ResolveRenderTextureAssets(const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load);
     void InvalidateTextureAssets(const std::string &guid, bool deleted);
 
     /// Validate a Texture/RenderTexture asset GUID or builtin white/black/normal token.
@@ -624,6 +429,20 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
     [[nodiscard]] bool HasProperty(const std::string &name) const;
     [[nodiscard]] const MaterialProperty *GetProperty(const std::string &name) const;
+    /// Typed public access resolves a field once. Rendering uses the prepared
+    /// property/layout indices rather than repeating name/type checks.
+    [[nodiscard]] const MaterialProperty &RequireProperty(const std::string &name, MaterialPropertyType type) const;
+    [[nodiscard]] float GetFloat(const std::string &name) const;
+    [[nodiscard]] int GetInt(const std::string &name) const;
+    [[nodiscard]] bool GetBool(const std::string &name) const;
+    [[nodiscard]] uint32_t GetUInt(const std::string &name) const;
+    [[nodiscard]] glm::vec2 GetVector2(const std::string &name) const;
+    [[nodiscard]] glm::vec3 GetVector3(const std::string &name) const;
+    [[nodiscard]] glm::vec4 GetVector4(const std::string &name) const;
+    [[nodiscard]] glm::vec4 GetColor(const std::string &name) const;
+    [[nodiscard]] glm::mat4 GetMatrix(const std::string &name) const;
+    [[nodiscard]] glm::mat3 GetMatrix3(const std::string &name) const;
+    [[nodiscard]] const std::string &GetTextureGuid(const std::string &name) const;
     [[nodiscard]] std::string_view GetTextureDefault(const std::string &name) const;
     [[nodiscard]] const std::unordered_map<std::string, MaterialProperty> &GetAllProperties() const
     {
@@ -661,7 +480,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     /// @brief Get unique shader ID for pipeline caching.
     [[nodiscard]] std::string GetShaderId() const
     {
-        return m_vertexShader.StableKey() + "|" + m_fragmentShader.StableKey();
+        return GetShaderStages().ToString();
     }
 
     /// @brief Get a unique key for this material (for pipeline/render-data caching)
@@ -674,87 +493,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return m_runtimeKey;
     }
 
-    // ========================================================================
-    // Multi-pass pipeline storage
-    //
-    // Each material can hold independent pipeline data per compile target
-    // (Forward, GBuffer, Shadow).  This replaces the old single-pipeline
-    // + bolt-on shadow pipeline design.
-    // ========================================================================
-
-    /// Per-pass shader publication and Vulkan pipeline state. This is kept
-    /// out of backend-neutral material documents, so WebGPU builds do not
-    /// inherit Vulkan shader/reflection types through InxMaterial.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    struct PassPipeline
-    {
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        std::shared_ptr<const ShaderProgram> shaderProgram;
-    };
-
-    /// Access per-pass pipeline data by compile target.
-    void SetPassPipeline(ShaderCompileTarget target, VkPipeline pipeline)
-    {
-        PassPipeline_(target).pipeline = pipeline;
-    }
-    [[nodiscard]] VkPipeline GetPassPipeline(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).pipeline;
-    }
-
-    void SetPassPipelineLayout(ShaderCompileTarget target, VkPipelineLayout layout)
-    {
-        PassPipeline_(target).layout = layout;
-    }
-    [[nodiscard]] VkPipelineLayout GetPassPipelineLayout(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).layout;
-    }
-
-    void SetPassDescriptorSet(ShaderCompileTarget target, VkDescriptorSet set)
-    {
-        PassPipeline_(target).descriptorSet = set;
-    }
-    [[nodiscard]] VkDescriptorSet GetPassDescriptorSet(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).descriptorSet;
-    }
-
-    void SetPassShaderProgram(ShaderCompileTarget target, std::shared_ptr<const ShaderProgram> program)
-    {
-        PassPipeline_(target).shaderProgram = std::move(program);
-    }
-    [[nodiscard]] const ShaderProgram *GetPassShaderProgram(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).shaderProgram.get();
-    }
-    [[nodiscard]] const std::shared_ptr<const ShaderProgram> &
-    GetPassShaderProgramPublication(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).shaderProgram;
-    }
-
-    /// Reset all pipeline data for a specific target.
-    void ClearPassPipeline(ShaderCompileTarget target)
-    {
-        PassPipeline_(target) = PassPipeline{};
-    }
-
-    /// Reset all pass pipelines.
-    void ClearAllPassPipelines()
-    {
-        for (int i = 0; i < static_cast<int>(ShaderCompileTarget::Count); ++i)
-            m_passPipelines[i] = PassPipeline{};
-    }
-
-    /// Check if a specific pass variant has a valid pipeline.
-    [[nodiscard]] bool HasPassPipeline(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).pipeline != VK_NULL_HANDLE;
-    }
-#endif
+    static void RegisterRuntimeMaterial(const std::shared_ptr<InxMaterial> &material);
+    [[nodiscard]] static std::shared_ptr<InxMaterial> FindRuntimeMaterial(const std::string &runtimeKey);
 
     // ========================================================================
     // Serialization
@@ -763,7 +503,24 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     [[nodiscard]] std::string Serialize() const;
     bool Deserialize(const std::string &jsonStr);
     [[nodiscard]] nlohmann::json SerializeDocument() const;
+    [[nodiscard]] nlohmann::json SerializeAuthoringDocument() const;
     bool DeserializeDocument(const nlohmann::json &document);
+
+    // ========================================================================
+    // Transient Preview Overlay Stack (isolates uncommitted drag/hover state)
+    // ========================================================================
+
+    void BeginPreviewOverlay();
+    void EndPreviewOverlay(bool commit = false);
+    void ClearPreviewOverlays(bool commit = false);
+    [[nodiscard]] bool HasPreviewOverlay() const noexcept
+    {
+        return !m_previewOverlays.empty();
+    }
+    [[nodiscard]] size_t GetPreviewOverlayDepth() const noexcept
+    {
+        return m_previewOverlays.size();
+    }
 
     /// @brief Create a default lit opaque material (engine built-in)
     static std::shared_ptr<InxMaterial> CreateDefaultLit();
@@ -816,9 +573,22 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
     /// @brief Create a deep copy of this material (Unity: Object.Instantiate).
     /// Copies all properties, shader names, and render state.
-    /// GPU-transient state (pipelines, UBO) is NOT copied — lazily recreated.
+    /// The renderer recreates the pipeline and uniform buffer as needed.
     /// The clone has no GUID and no file path (runtime-only instance).
     [[nodiscard]] std::shared_ptr<InxMaterial> Clone() const;
+    // Immutable authoring values, with renderer-owned mutable GPU caches.
+    // Cached by real material/resource publication changes, never by Host/F.
+    [[nodiscard]] std::shared_ptr<InxMaterial> CaptureRenderPublication() const;
+    [[nodiscard]] bool IsRenderPublication() const noexcept
+    {
+        return m_isRenderPublication;
+    }
+    [[nodiscard]] const std::shared_ptr<const ShaderProgramArtifact> &GetSelectedShaderArtifact() const noexcept
+    {
+        return m_selectedShaderArtifact;
+    }
+    [[nodiscard]] std::shared_ptr<const rhi::RenderTextureGeneration>
+    GetRenderTextureGeneration(const std::string &name) const;
     /// Renderer-owned copies keep inheriting asset publications for fields
     /// the instance has not authored locally.
     [[nodiscard]] std::shared_ptr<InxMaterial> CloneRendererInstance() const;
@@ -831,14 +601,26 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
   private:
     static uint64_t AllocateRuntimeId() noexcept;
+    static ShaderAssetReference ResolveShaderReference(ShaderAssetReference reference, const char *stage);
     void TrackRuntimeShaderReferences();
     void PublishDependencies();
-    bool ApplyDocument(const nlohmann::json &document);
+    void ApplyDocument(const nlohmann::json &document);
     void PublishDocument(InxMaterial &&staged, bool keepRuntimeBuffers = false);
     void RebaseRendererInstance(const InxMaterial &previous, const InxMaterial &next);
+    void AdvanceAuthorVersion();
+    void NotifyPresentationContentChanged();
     void SetPropertyValue(const std::string &name, MaterialPropertyType type, MaterialPropertyValue value);
 
     friend class MaterialLoader;
+    friend class ShaderLoader;
+    friend class Infernux;
+    void ReportShaderProgramError(const std::string &message);
+    void InvalidateShaderSelection() noexcept
+    {
+        m_selectedShaderArtifact.reset();
+        m_rejectedRenderPublication.reset();
+        m_shaderProgramDiagnostic.reset();
+    }
 
     std::string m_name;
     uint64_t m_runtimeId = AllocateRuntimeId();
@@ -877,37 +659,19 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     mutable std::vector<std::weak_ptr<InxMaterial>> m_rendererMaterialInstances;
     std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> m_renderTextures;
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> m_buffers;
+    bool m_isRenderPublication = false;
+    std::shared_ptr<const ShaderProgramArtifact> m_selectedShaderArtifact;
+    // Only a rejected domain selection retains a complete accepted draw publication.
+    std::shared_ptr<InxMaterial> m_rejectedRenderPublication;
+    // Source ownership only; copies/publications do not inherit diagnostics.
+    std::shared_ptr<OwnedDiagnostic> m_shaderProgramDiagnostic;
+    mutable std::weak_ptr<InxMaterial> m_cachedRenderPublication;
+    mutable uint64_t m_cachedRenderPublicationVersion = 0;
+    std::unordered_map<std::string, std::shared_ptr<const rhi::RenderTextureGeneration>> m_renderTextureGenerations;
     std::unordered_set<std::string> m_runtimeTextureOverrides;
     bool m_textureAssetsPending = true;
     uint64_t m_textureAssetRevision = 0;
     std::vector<std::string> m_shaderPropertyOrder;
-
-    // Vulkan-only multi-pass pipeline storage.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    // Indexed by ShaderCompileTarget: 0=Forward, 1=GBuffer, 2=Shadow
-    PassPipeline m_passPipelines[static_cast<int>(ShaderCompileTarget::Count)];
-
-    /// Internal accessor (mutable).
-    PassPipeline &PassPipeline_(ShaderCompileTarget target = ShaderCompileTarget::Forward)
-    {
-        return m_passPipelines[static_cast<int>(target)];
-    }
-    /// Internal accessor (const).
-    const PassPipeline &PassPipeline_(ShaderCompileTarget target = ShaderCompileTarget::Forward) const
-    {
-        return m_passPipelines[static_cast<int>(target)];
-    }
-#endif
-
-// Per-material Vulkan UBO. WebGPU and other backends own their material
-// buffers through their backend runtime rather than storing foreign handles in
-// the asset object.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    VkBuffer m_uboBuffer = VK_NULL_HANDLE;
-    VmaAllocator m_uboAllocator = VK_NULL_HANDLE;
-    VmaAllocation m_uboAllocation = VK_NULL_HANDLE;
-#endif
-    void *m_uboMappedData = nullptr;
 
     // Dirty flag for pipeline recreation
     bool m_pipelineDirty = true;
@@ -922,67 +686,30 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     // but do not turn an imported default into an authored material override.
     uint64_t m_derivedVersion = 0;
 
+    struct PreviewOverlayFrame
+    {
+        std::string name;
+        ShaderAssetReference vertexShader;
+        ShaderAssetReference fragmentShader;
+        std::string passTag;
+        RenderState renderState;
+        uint32_t renderStateOverrides = 0;
+        std::unordered_map<std::string, MaterialProperty> properties;
+        std::unordered_map<std::string, MaterialTextureSampler> textureSamplers;
+        std::vector<std::string> shaderPropertyOrder;
+        uint64_t version = 0;
+        uint64_t derivedVersion = 0;
+    };
+    std::vector<PreviewOverlayFrame> m_previewOverlays;
+
     // True when the backing .mat file has been deleted from disk.
     // All holders should release or ignore a deleted material.
     bool m_isDeleted = false;
 
+    friend class Infernux;
+    friend class InxVkCoreModular;
+
   public:
-    // ========================================================================
-    // Per-Material UBO (Unity-style)
-    // ========================================================================
-
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    void SetUBOBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation, void *mappedData)
-    {
-        m_uboAllocator = allocator;
-        m_uboBuffer = buffer;
-        m_uboAllocation = allocation;
-        m_uboMappedData = mappedData;
-    }
-
-    /// @brief Cleanup UBO resources (call before material destruction)
-    void CleanupUBO(VkDevice device)
-    {
-        if (m_uboBuffer != VK_NULL_HANDLE && m_uboAllocator != VK_NULL_HANDLE) {
-            m_uboMappedData = nullptr;
-            vmaDestroyBuffer(m_uboAllocator, m_uboBuffer, m_uboAllocation);
-            m_uboBuffer = VK_NULL_HANDLE;
-            m_uboAllocation = VK_NULL_HANDLE;
-        }
-    }
-
-    [[nodiscard]] DetachedUBO DetachUBO() noexcept
-    {
-        DetachedUBO resource{m_uboAllocator, m_uboBuffer, m_uboAllocation};
-        m_uboAllocator = VK_NULL_HANDLE;
-        m_uboBuffer = VK_NULL_HANDLE;
-        m_uboAllocation = VK_NULL_HANDLE;
-        m_uboMappedData = nullptr;
-        return resource;
-    }
-
-    [[nodiscard]] VkBuffer GetUBOBuffer() const
-    {
-        return m_uboBuffer;
-    }
-    [[nodiscard]] VmaAllocation GetUBOAllocation() const
-    {
-        return m_uboAllocation;
-    }
-#endif
-    [[nodiscard]] void *GetUBOMappedData() const
-    {
-        return m_uboMappedData;
-    }
-    [[nodiscard]] bool HasUBO() const
-    {
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-        return m_uboBuffer != VK_NULL_HANDLE;
-#else
-        return false;
-#endif
-    }
-
     // ========================================================================
     // Properties Dirty Flag (for UBO sync optimization)
     // ========================================================================

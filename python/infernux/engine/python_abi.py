@@ -36,7 +36,6 @@ def player_native_library_filenames(platform_name: str | None = None) -> frozens
             "InfernuxRendererRuntime.dll",
             "InfernuxShaderCompiler.dll",
             "InfernuxVulkanBackend.dll",
-            "assimp.dll",
             "Jolt.dll",
             "SDL3.dll",
         })
@@ -50,11 +49,27 @@ def player_native_library_filenames(platform_name: str | None = None) -> frozens
             "libInfernuxRendererRuntime.so",
             "libInfernuxShaderCompiler.so",
             "libInfernuxVulkanBackend.so",
-            "libassimp.so",
             "libJolt.so",
             "libSDL3.so",
         })
     raise RuntimeError(f"Desktop Player native libraries are unsupported on {target}")
+
+
+def is_editor_only_native_library(filename: str) -> bool:
+    """Return True when *filename* belongs exclusively to authoring model import."""
+
+    name = filename.casefold()
+    return (
+        name == "assimp.dll"
+        or (name.startswith("assimp-") and name.endswith(".dll"))
+        or name == "libassimp.so"
+        or name.startswith("libassimp.so.")
+        or (name.startswith("libassimp") and name.endswith(".dylib"))
+        or name == "infernuxmodelimport.dll"
+        or name == "libinfernuxmodelimport.so"
+        or name.startswith("libinfernuxmodelimport.so.")
+        or (name.startswith("libinfernuxmodelimport") and name.endswith(".dylib"))
+    )
 
 
 def current_interpreter_matches() -> bool:
@@ -105,6 +120,7 @@ __all__ = [
     "WINDOWS_LIBFFI_DLL_PATTERNS",
     "WINDOWS_PYTHON_DLL",
     "current_interpreter_matches",
+    "is_editor_only_native_library",
     "is_windows_libffi_dll",
     "player_native_library_filenames",
     "stdlib_extension_module_sources",

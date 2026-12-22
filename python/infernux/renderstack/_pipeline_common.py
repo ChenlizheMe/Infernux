@@ -7,17 +7,21 @@ standard pass assembly stay in one place.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from infernux.lib import EngineConfig
-    from infernux.rendergraph.graph import RenderGraph, RenderPassBuilder
+    from infernux.rendergraph.graph import BufferHandle, RenderGraph, RenderPassBuilder, TextureHandle
 
 
 COLOR_TEXTURE = "color"
 DEPTH_TEXTURE = "depth"
 SHADOW_MAP_TEXTURE = "shadow_map"
+# Lit view passes sample it through the per-view lighting bindings.
+SUN_SHADOW_MASK_TEXTURE = "sun_shadow_mask"
 LIGHT_LIST_BUFFER = "light_list"
+SURFACE_RECORDS_BUFFER = "surface_records"
 MOTION_TEXTURE = "motion"
 MOTION_MSAA_TEXTURE = "_motion_msaa"
 NORMAL_TEXTURE = "normal"
@@ -25,22 +29,21 @@ NORMAL_MSAA_TEXTURE = "_normal_msaa"
 BEFORE_POST_PROCESS_POINT = "before_post_process"
 AFTER_POST_PROCESS_POINT = "after_post_process"
 
-GBUFFER_ALBEDO_TEXTURE = "gbuffer_albedo"
-GBUFFER_NORMAL_TEXTURE = "gbuffer_normal"
-GBUFFER_MATERIAL_TEXTURE = "gbuffer_material"
-GBUFFER_EMISSION_TEXTURE = "gbuffer_emission"
-GBUFFER_OBJECT_TEXTURE = "gbuffer_object"
+_GBUFFER_ATTACHMENTS = (
+    ("base_color", "gbuffer_albedo", "albedo_tex"),
+    ("surface_frame", "gbuffer_normal", "normal_tex"),
+    ("emission", "gbuffer_emission", "emission_tex"),
+    ("surface", "gbuffer_surface", "surface_tex"),
+)
 
 POST_PROCESS_RESOURCES = {COLOR_TEXTURE, DEPTH_TEXTURE, MOTION_TEXTURE, NORMAL_TEXTURE}
-GBUFFER_RESOURCES = {
-    GBUFFER_ALBEDO_TEXTURE,
-    GBUFFER_NORMAL_TEXTURE,
-    GBUFFER_MATERIAL_TEXTURE,
-    GBUFFER_EMISSION_TEXTURE,
-    GBUFFER_OBJECT_TEXTURE,
-    DEPTH_TEXTURE,
-    MOTION_TEXTURE,
-}
+
+
+def bind_ray_world(render_pass, world):
+    for key in ("world_ray_geometry", "world_ray_meshes", "ray_lit_materials"):
+        render_pass.set_buffer(key, world[key])
+    for key in ("ray_color_pages", "ray_data_pages"):
+        render_pass.set_texture(key, world[key])
 
 FORWARD_CLEAR_COLOR = (0.1, 0.1, 0.1, 1.0)
 DEFERRED_GBUFFER_CLEAR_COLOR = (0.0, 0.0, 0.0, 0.0)
@@ -102,29 +105,66 @@ def create_main_scene_targets(
     )
 
 
-def create_deferred_gbuffer(graph: "RenderGraph") -> None:
-    from infernux.rendergraph.graph import Format
+def create_deferred_gbuffer(graph: RenderGraph) -> dict[str, TextureHandle | BufferHandle]:
+    from infernux.lib import _Infernux
 
-    graph.create_texture(GBUFFER_ALBEDO_TEXTURE, format=Format.RGBA16_SFLOAT)
-    graph.create_texture(GBUFFER_NORMAL_TEXTURE, format=Format.RGBA16_SFLOAT)
-    # The model-defined alpha channel is a signed float, like emission.a.
-    graph.create_texture(GBUFFER_MATERIAL_TEXTURE, format=Format.RGBA16_SFLOAT)
-    graph.create_texture(GBUFFER_EMISSION_TEXTURE, format=Format.RGBA16_SFLOAT)
-    graph.create_texture(GBUFFER_OBJECT_TEXTURE, format=Format.RGBA32_UINT)
+    attachments = {
+        semantic: graph.create_texture(name, format=format, samples=1)
+        for (semantic, name, _), format in zip(_GBUFFER_ATTACHMENTS, _Infernux._gbuffer_formats(), strict=True)
+    }
+    return {**attachments, SURFACE_RECORDS_BUFFER: graph._create_world_surface_records()}
+
+
+def write_deferred_gbuffer(render_pass: RenderPassBuilder, buffers: Mapping[str, TextureHandle | BufferHandle]) -> None:
+    for slot, (semantic, _, _) in enumerate(_GBUFFER_ATTACHMENTS):
+        render_pass.write_color(buffers[semantic], slot=slot)
+
+
+def bind_deferred_material(
+    render_pass: RenderPassBuilder, buffers: Mapping[str, TextureHandle | BufferHandle],
+) -> None:
+    render_pass.set_textures({port: buffers[semantic] for semantic, _, port in _GBUFFER_ATTACHMENTS})
+    render_pass.set_buffer(SURFACE_RECORDS_BUFFER, buffers[SURFACE_RECORDS_BUFFER])
+
+
+def bind_deferred_surface(
+    render_pass: RenderPassBuilder, buffers: Mapping[str, TextureHandle | BufferHandle],
+) -> None:
+    bind_deferred_material(render_pass, buffers)
+    render_pass.set_texture("depth_tex", buffers[DEPTH_TEXTURE])
+
+
+def deferred_surface_inputs(surface):
+    """Request each material input from the author's geometry stage before its consumer."""
+    return {key: surface.sample(key) for key in (
+        *(semantic for semantic, _, _ in _GBUFFER_ATTACHMENTS), DEPTH_TEXTURE, SURFACE_RECORDS_BUFFER,
+    )}
+
+
+def draw_deferred_geometry(render_pass, depth, queue_range, sort_mode, material_pass):
+    render_pass.write_depth(depth)
+    render_pass.set_clear(color=DEFERRED_GBUFFER_CLEAR_COLOR, depth=0.0)
+    render_pass.draw_renderers(
+        queue_range=queue_range,
+        sort_mode=sort_mode,
+        material_pass=material_pass,
+        material_filter="deferred_compatible",
+    )
 
 
 def draw_deferred_lighting(
-    render_pass: RenderPassBuilder, *, albedo, normal, material, emission, object_data, depth,
+    render_pass: RenderPassBuilder, buffers: Mapping[str, TextureHandle | BufferHandle],
+    *, visibility: TextureHandle | None = None, strength: float = 0.0, contrast: float = 1.0,
+    min_visibility: float = 0.4, contact_offset: float = 0.1,
 ) -> None:
-    render_pass.set_textures({
-        "_GAlbedo": albedo,
-        "_GNormal": normal,
-        "_GMaterial": material,
-        "_GEmission": emission,
-        "_GObject": object_data,
-        "_SceneDepth": depth,
-    })
-    render_pass.fullscreen_quad("Deferred Lighting")
+    bind_deferred_surface(render_pass, buffers)
+    render_pass.set_texture("ambient_visibility", visibility or buffers["base_color"])
+    if visibility is not None:
+        render_pass.set_param("ssao_strength", strength)
+        render_pass.set_param("ssao_contrast", contrast)
+        render_pass.set_param("ssao_min_visibility", min_visibility)
+        render_pass.set_param("ssao_contact_offset", contact_offset)
+    render_pass.fullscreen_quad("infernux/internal/deferred_lighting")
 
 
 def add_shadow_caster_pass(
@@ -150,12 +190,14 @@ def add_forward_opaque_pass(
     clear_color: tuple[float, float, float, float] = FORWARD_CLEAR_COLOR,
     queue_range: tuple[int, int] | None = None,
     material_pass: str = "forward",
+    reads: tuple = (),
 ) -> None:
     with graph.add_pass(name) as p:
+        for texture in reads:
+            p.read(texture)
         p.write_color(COLOR_TEXTURE)
         p.write_depth(DEPTH_TEXTURE)
         p.set_clear(color=clear_color, depth=0.0)
-        p.set_texture("shadowMap", SHADOW_MAP_TEXTURE)
         p.draw_renderers(
             queue_range=queue_range or opaque_queue_range(),
             sort_mode="front_to_back",
@@ -180,11 +222,15 @@ def add_transparent_pass(
     name: str = "TransparentPass",
     queue_range: tuple[int, int] | None = None,
     material_pass: str = "forward",
+    reads: tuple = (),
 ) -> None:
+    # Screen rays intersect opaque depth. Keep the corresponding opaque color.
+    graph._record_scene_radiance(graph.get_texture(COLOR_TEXTURE))
     with graph.add_pass(name) as p:
         p.read(DEPTH_TEXTURE)
+        for texture in reads:
+            p.read(texture)
         p.write_color(COLOR_TEXTURE)
-        p.set_texture("shadowMap", SHADOW_MAP_TEXTURE)
         p.draw_renderers(
             queue_range=queue_range or transparent_queue_range(),
             sort_mode="back_to_front",
@@ -201,16 +247,19 @@ def add_motion_vector_pass(
     clear: bool = False,
     sort_mode: str = "front_to_back",
     msaa_samples: int = 1,
+    initial_motion=None,
 ) -> object | None:
     """Rasterize motion only when this graph revision demands it."""
     from infernux.rendergraph.graph import Format
 
-    target = graph.create_texture(
+    multisampled = int(msaa_samples) > 1
+    seeded = initial_motion is not None and not multisampled
+    camera_seeded = not seeded and not multisampled
+    target = initial_motion if seeded else graph.create_texture(
         _result_texture_name(source, MOTION_TEXTURE),
         format=Format.RG16_SFLOAT,
         samples=1,
     )
-    multisampled = int(msaa_samples) > 1
     draw_target = target
     if multisampled:
         draw_target = graph.create_texture(
@@ -218,18 +267,29 @@ def add_motion_vector_pass(
             format=Format.RG16_SFLOAT,
             samples=int(msaa_samples),
         )
+    if camera_seeded:
+        with graph.add_pass(f"{source}/CameraMotion") as seed_pass:
+            seed_pass.set_texture("depth_tex", depth)
+            seed_pass.write_color(draw_target)
+            seed_pass.fullscreen_quad("infernux/internal/camera_motion")
     with graph.add_pass(f"{source}/Motion") as render_pass:
         render_pass.read(depth)
         render_pass.write_color(draw_target)
-        if multisampled:
-            render_pass.write_resolve(target)
-        if clear:
+        if clear and not seeded and not camera_seeded:
             render_pass.set_clear(color=(0.0, 0.0, 0.0, 0.0))
         render_pass.draw_renderers(
             queue_range=queue_range,
             sort_mode=sort_mode,
             material_pass="motion",
+            material_filter="deferred_unsupported" if seeded else ("dynamic_motion" if camera_seeded else "all"),
         )
+    if multisampled:
+        # Depth resolves to the closest covered sample. Motion must come from
+        # that same surface, even when only one sample in the pixel covers it.
+        with graph.add_pass(f"{source}/ResolveMotion") as render_pass:
+            render_pass.set_textures({"depth_tex": depth, "motion_tex": draw_target})
+            render_pass.write_color(target)
+            render_pass.fullscreen_quad("infernux/internal/resolve_motion_msaa")
     return target
 
 
@@ -316,17 +376,6 @@ def add_base_color_buffer_pass(
             material_pass="base_color",
         )
     return target
-
-
-def add_standard_post_process_section(graph: "RenderGraph", result=None) -> None:
-    """Append the canonical camera-UI, post-process, and screen-UI tail.
-
-    Screen UI is part of the standard camera output contract, not an optional
-    RenderStack feature.  Keeping this tail unconditional also guarantees that
-    a scene without RenderStack and an empty default RenderStack compile the
-    same visible pipeline.
-    """
-    graph.screen_ui_section(resources=result_resources(result))
 
 
 def ensure_standard_post_process_points(graph: "RenderGraph") -> None:

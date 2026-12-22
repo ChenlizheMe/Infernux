@@ -36,6 +36,17 @@ from typing import Any, Dict, Optional, Type, TYPE_CHECKING
 from .fields import FieldMetadata, FieldType
 from .component import InxComponent
 
+try:
+    from infernux.lib._Infernux import (
+        _fast_cpp_prop_get as _c_fast_cpp_prop_get,
+        _fast_cpp_prop_miss as _c_fast_cpp_prop_miss,
+        _fast_cpp_prop_set as _c_fast_cpp_prop_set,
+    )
+except (ImportError, AttributeError):
+    _c_fast_cpp_prop_get = None
+    _c_fast_cpp_prop_miss = None
+    _c_fast_cpp_prop_set = None
+
 if TYPE_CHECKING:
     from infernux.lib import Component as CppComponent, GameObject
 
@@ -99,7 +110,7 @@ class CppProperty:
         native_setter=None,
         hdr: bool = False,
         curve_non_negative: bool = False,
-        slider: bool = False,
+        slider: bool = True,
         related_components=None,
     ):
         self.cpp_attr = cpp_attr
@@ -109,6 +120,17 @@ class CppProperty:
         self.native_getter = native_getter
         self.native_setter = native_setter
         self.related_components = related_components
+        self._cached_cpp_type = None
+        self._cached_fget = None
+        self._cached_fset = None
+        self._cached_scene_cls = None
+        self._cached_scene_rev_fget = None
+        self._fast_direct_get = (
+            enum_type is None and get_converter is None and native_getter is None
+        )
+        self._fast_direct_set = (
+            not readonly and enum_type is None and set_converter is None and native_setter is None
+        )
         self.metadata = FieldMetadata(
             name="",  # filled by __set_name__ / __init_subclass__
             field_type=field_type,
@@ -172,7 +194,8 @@ class CppProperty:
             visible_when=visible_when, get_converter=get_converter, set_converter=set_converter,
             native_getter=native_getter, native_setter=native_setter,
             related_components=related_components,
-            slider=bool(attributes.get("slider", False)),
+            slider=bool(attributes.get("slider", True)),
+            hdr=bool(attributes.get("hdr", False)),
         )
         result.metadata.hidden = bool(attributes.get("hidden", False))
         result.metadata.former_names = tuple(attributes.get("former_names", ()))
@@ -213,7 +236,6 @@ class CppProperty:
         cpp = instance._require_cpp_component()
         if bool(self.schema.attributes.get("setter_owns_document_shape", False)):
             return ""
-        document = cpp.serialize_document()
         if self.metadata.field_type is FieldType.ENUM:
             encoded = int(value)
         elif self.metadata.field_type is FieldType.COMPONENT:
@@ -221,7 +243,13 @@ class CppProperty:
             encoded = 0 if native is None else int(native.component_id)
         else:
             encoded = VALUE_CODECS.encode(value)
-        document[self.schema.attributes["serialized_name"]] = encoded
+        serialized_name = self.schema.attributes["serialized_name"]
+        validate_prop = getattr(cpp, "validate_property", None)
+        if validate_prop is not None:
+            validate_prop(serialized_name, encoded)
+            return ""
+        document = cpp.serialize_document()
+        document[serialized_name] = encoded
         cpp.validate_document(document)
         return ""
 
@@ -233,47 +261,134 @@ class CppProperty:
     def __get__(self, instance: Optional[Any], owner: type) -> Any:
         if instance is None:
             return self
-        cpp = instance._require_cpp_component()
+        fget = self._cached_fget
+        if fget is not None and self._fast_direct_get:
+            if _c_fast_cpp_prop_get is not None:
+                res = _c_fast_cpp_prop_get(instance, self._cached_cpp_type, fget)
+                if res is not _c_fast_cpp_prop_miss:
+                    return res
+            else:
+                obj_dict = instance.__dict__
+                cpp = obj_dict.get("_cpp_component")
+                if (
+                    cpp is not None
+                    and type(cpp) is self._cached_cpp_type
+                    and not obj_dict.get("_is_destroyed")
+                    and "_native_cleanup_binding" not in obj_dict
+                ):
+                    scene = obj_dict.get("_native_scene")
+                    scene_fget = self._cached_scene_rev_fget
+                    if scene_fget is None:
+                        scene_fget = InxComponent._cached_scene_structure_fget
+                        if scene_fget is not None:
+                            self._cached_scene_rev_fget = scene_fget
+                            self._cached_scene_cls = InxComponent._cached_scene_cls
+                    if scene is not None and scene_fget is not None and type(scene) is self._cached_scene_cls:
+                        try:
+                            if scene_fget(scene) == obj_dict.get("_bound_structure_version"):
+                                return fget(cpp)
+                        except RuntimeError:
+                            pass
+            cpp = instance._require_cpp_component()
+            if type(cpp) is self._cached_cpp_type:
+                try:
+                    return fget(cpp)
+                except RuntimeError:
+                    instance._require_cpp_component()
+                    raise
+        else:
+            cpp = instance._require_cpp_component()
         try:
-            value = (
-                self.native_getter(cpp)
-                if self.native_getter is not None
-                else getattr(cpp, self.cpp_attr)
-            )
+            if self.native_getter is not None:
+                value = self.native_getter(cpp)
+            elif fget is not None and type(cpp) is self._cached_cpp_type:
+                value = fget(cpp)
+            else:
+                cpp_cls = type(cpp)
+                prop = getattr(cpp_cls, self.cpp_attr, None)
+                fget = getattr(prop, "fget", None)
+                if fget is not None:
+                    self._cached_cpp_type = cpp_cls
+                    self._cached_fget = fget
+                    self._cached_fset = getattr(prop, "fset", None)
+                    value = fget(cpp)
+                else:
+                    value = getattr(cpp, self.cpp_attr)
         except RuntimeError:
             # Business failures do not retire a component. Only the native
             # lifetime resolver may invalidate it, including retirement from
             # inside a custom accessor after the initial resolution above.
             instance._require_cpp_component()
             raise
-        enum_type = getattr(self.metadata, "enum_type", None)
-        if isinstance(enum_type, str):
-            try:
-                import infernux.lib as _lib
-                enum_type = getattr(_lib, enum_type, None)
-            except (ImportError, AttributeError):
-                enum_type = None
-        if enum_type is not None and value is not None:
-            try:
-                return enum_type(value)
-            except (ValueError, KeyError, TypeError):
-                return value
+        enum_type = self.metadata.enum_type
+        if enum_type is not None:
+            if isinstance(enum_type, str):
+                try:
+                    import infernux.lib as _lib
+                    enum_type = getattr(_lib, enum_type, None)
+                    if enum_type is not None:
+                        self.metadata.enum_type = enum_type
+                except (ImportError, AttributeError):
+                    enum_type = None
+            if enum_type is not None and value is not None:
+                try:
+                    return enum_type(value)
+                except (ValueError, KeyError, TypeError):
+                    return value
         if self.get_converter is not None:
-            return self.get_converter(value)
+            value = self.get_converter(value)
         return value
 
     def __set__(self, instance: Any, value: Any) -> None:
+        fset = self._cached_fset
+        if fset is not None and self._fast_direct_set:
+            if _c_fast_cpp_prop_set is not None:
+                if _c_fast_cpp_prop_set(instance, self._cached_cpp_type, fset, value):
+                    return
+            else:
+                obj_dict = instance.__dict__
+                cpp = obj_dict.get("_cpp_component")
+                if (
+                    cpp is not None
+                    and type(cpp) is self._cached_cpp_type
+                    and not obj_dict.get("_is_destroyed")
+                    and "_native_cleanup_binding" not in obj_dict
+                ):
+                    scene = obj_dict.get("_native_scene")
+                    scene_fget = self._cached_scene_rev_fget
+                    if scene_fget is None:
+                        scene_fget = InxComponent._cached_scene_structure_fget
+                        if scene_fget is not None:
+                            self._cached_scene_rev_fget = scene_fget
+                            self._cached_scene_cls = InxComponent._cached_scene_cls
+                    if scene is not None and scene_fget is not None and type(scene) is self._cached_scene_cls:
+                        try:
+                            if scene_fget(scene) == obj_dict.get("_bound_structure_version"):
+                                fset(cpp, value)
+                                return
+                        except RuntimeError:
+                            pass
+            cpp = instance._require_cpp_component()
+            if type(cpp) is self._cached_cpp_type:
+                try:
+                    fset(cpp, value)
+                    return
+                except RuntimeError:
+                    instance._require_cpp_component()
+                    raise
         if self.metadata.readonly:
             raise AttributeError(
                 f"Property '{self.metadata.name}' is read-only"
             )
-        enum_type = getattr(self.metadata, "enum_type", None)
+        enum_type = self.metadata.enum_type
         if enum_type is not None:
             # Resolve string enum_type to the actual pybind11 enum class
             if isinstance(enum_type, str):
                 try:
                     import infernux.lib as _lib
                     enum_type = getattr(_lib, enum_type, None)
+                    if enum_type is not None:
+                        self.metadata.enum_type = enum_type
                 except (ImportError, AttributeError):
                     enum_type = None
             # Convert int → C++ enum so pybind11 accepts the value
@@ -285,8 +400,19 @@ class CppProperty:
         try:
             if self.native_setter is not None:
                 self.native_setter(cpp, value)
+            elif fset is not None and type(cpp) is self._cached_cpp_type:
+                fset(cpp, value)
             else:
-                setattr(cpp, self.cpp_attr, value)
+                cpp_cls = type(cpp)
+                prop = getattr(cpp_cls, self.cpp_attr, None)
+                fset = getattr(prop, "fset", None)
+                if fset is not None:
+                    self._cached_cpp_type = cpp_cls
+                    self._cached_fget = getattr(prop, "fget", None)
+                    self._cached_fset = fset
+                    fset(cpp, value)
+                else:
+                    setattr(cpp, self.cpp_attr, value)
         except RuntimeError:
             instance._require_cpp_component()
             raise
@@ -298,28 +424,14 @@ class CppProperty:
 
 
 class BuiltinComponent(InxComponent):
-    """Base class for Python wrappers around C++ built-in components.
+    """Wrap a built-in C++ component for Python.
 
-    Subclasses MUST set ``_cpp_type_name`` to the C++ component's registered
-    type name (e.g. ``"Light"``, ``"MeshRenderer"``, ``"Camera"``).
+    Subclasses set ``_cpp_type_name`` to the registered native type name.
+    Component lookup returns the wrapper, and the Inspector uses its
+    ``CppProperty`` metadata. Serialization is handled by the native component.
 
-    The wrapper is fully compatible with the InxComponent type system:
-
-    * ``isinstance(wrapper, InxComponent)`` → ``True``
-    * ``get_component(Light)`` returns the wrapper
-    * Inspector reads CppProperty metadata for field display
-    * Serialisation delegates to the C++ component
-
-    Lifecycle note:
-        Because the underlying C++ component already participates in the
-        C++ update loop, BuiltinComponent does **not** create a
-        ``PyComponentProxy``.  Lifecycle methods (awake/start/update …)
-        are inherited from InxComponent and can be overridden, but they
-        are **not** called automatically by the C++ loop.  If you need
-        per-frame behaviour on a built-in component, attach a separate
-        InxComponent script instead — this mirrors Unity's pattern where
-        ``Light``/``Camera``/``MeshRenderer`` are ``Component`` (not
-        ``MonoBehaviour``).
+    The native component runs in the C++ update loop. Attach a separate
+    ``InxComponent`` to run Python lifecycle callbacks.
     """
 
     # ---- Must be overridden in concrete subclasses ----
@@ -497,12 +609,9 @@ class BuiltinComponent(InxComponent):
     def __getattr__(self, name: str):
         cpp = self._get_bound_native_component()
         if cpp is not None:
-            try:
-                return getattr(cpp, name)
-            except RuntimeError:
-                self._invalidate_native_binding()
-            except AttributeError:
-                pass
+            # Handle resolution owns lifetime. A live property's state error
+            # must propagate without retiring the component that reported it.
+            return getattr(cpp, name)
         raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
 
     @property

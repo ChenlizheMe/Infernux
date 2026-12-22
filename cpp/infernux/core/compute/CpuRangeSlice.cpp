@@ -88,6 +88,17 @@ void CpuRangeSlice::Submit()
                                       JobAffinity::WorkerOnly);
 }
 
+int32_t CpuRangeSlice::ExecuteInline()
+{
+    if (IsSubmitted() || m_cancelled)
+        throw std::logic_error("cannot execute a submitted or cancelled CPU slice inline");
+    auto &state = *m_state;
+    state.operationNanoseconds.clear();
+    state.operationNanoseconds.reserve(state.operations.size());
+    Execute(state);
+    return state.result.load(std::memory_order_acquire);
+}
+
 void CpuRangeSlice::Execute(State &state)
 {
     state.worker = std::this_thread::get_id();
@@ -247,10 +258,8 @@ CpuRangeExecution CpuRangeRecipe::Execute(const std::vector<CpuRangeSlot> &bindi
 {
     auto slice = Bind(bindings, ranges);
     auto &state = *slice->m_state;
-    state.operationNanoseconds.reserve(state.operations.size());
-    CpuRangeSlice::Execute(state);
-    return {state.result.load(std::memory_order_acquire), state.executionNanoseconds,
-            std::move(state.operationNanoseconds)};
+    const auto result = slice->ExecuteInline();
+    return {result, state.executionNanoseconds, std::move(state.operationNanoseconds)};
 }
 
 } // namespace infernux

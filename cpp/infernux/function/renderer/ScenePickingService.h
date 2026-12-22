@@ -2,29 +2,22 @@
 
 #include <cstdint>
 #include <function/renderer/ScenePickingTypes.h>
+#include <function/renderer/host/RendererBackendHost.h>
 #include <function/renderer/rhi/RhiHandles.h>
-#include <function/renderer/vk/RhiVulkanTypes.h>
 #include <glm/glm.hpp>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <vulkan/vulkan.h>
 
 namespace infernux
 {
 
-class InxVkCoreModular;
+class SceneRenderGraph;
 namespace particle
 {
 class ParticleGpuDrawRegistry;
 }
-
-namespace vk
-{
-class VkImageHandle;
-struct ViewGlobalsBinding;
-} // namespace vk
 
 /// On-demand object-ID rendering for the editor Scene View. No pass or
 /// readback work is recorded until a request exists.
@@ -37,12 +30,13 @@ class ScenePickingService
     ScenePickingService(const ScenePickingService &) = delete;
     ScenePickingService &operator=(const ScenePickingService &) = delete;
 
-    void Initialize(InxVkCoreModular *core);
+    void Initialize(rhi::RendererBackendHost *core);
     void SetParticleGpuDrawRegistry(particle::ParticleGpuDrawRegistry *registry) noexcept
     {
         m_particleDrawRegistry = registry;
     }
     void Destroy();
+    void CancelPending(const std::string &reason);
 
     [[nodiscard]] uint64_t Request(float x, float y, float viewportWidth, float viewportHeight);
     [[nodiscard]] ScenePickSnapshot Query(uint64_t requestId) const;
@@ -50,8 +44,8 @@ class ScenePickingService
 
     /// Record one picking render and one-pixel copy into the current graphics
     /// command buffer. Completion is published after the frame fence retires.
-    void Record(VkCommandBuffer commandBuffer, uint32_t targetWidth, uint32_t targetHeight,
-                rhi::BindGroupHandle perViewGroup, vk::ViewGlobalsBinding &viewGlobals, const glm::mat4 &viewMatrix);
+    void Record(rhi::CommandRecordingHandle command, uint32_t targetWidth, uint32_t targetHeight,
+                SceneRenderGraph &sceneGraph, const glm::mat4 &viewMatrix);
 
   private:
     struct TargetGeneration;
@@ -75,9 +69,7 @@ class ScenePickingService
     void DestroyTarget();
     void PublishFailure(uint64_t requestId, const std::string &error);
 
-    InxVkCoreModular *m_core = nullptr;
-    rhi::DynamicRenderingCommands m_dynamicRenderingCommands;
-    rhi::Synchronization2Commands m_synchronization2Commands;
+    rhi::RendererBackendHost *m_core = nullptr;
     particle::ParticleGpuDrawRegistry *m_particleDrawRegistry = nullptr;
     std::shared_ptr<SharedState> m_state = std::make_shared<SharedState>();
     RequestData m_pending;

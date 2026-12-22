@@ -274,6 +274,15 @@ def test_asset_list_codec_preserves_parent_element_contract():
         codec.decode(document, metadata, "Probe.clips")
 
 
+def test_ordinary_numeric_list_preserves_python_elements_through_document_codec():
+    codec = ValueCodecRegistry()
+    metadata = FieldMetadata(name="values", field_type=FieldType.LIST, default=[], element_type=FieldType.FLOAT)
+    values = [1, 0.1, "as", True, 10**400]
+    decoded = codec.decode(codec.encode(values, "Probe.values"), metadata, "Probe.values")
+    assert decoded == values
+    assert [type(value) for value in decoded] == [type(value) for value in values]
+
+
 @pytest.mark.parametrize("enum_name,member_name", [("CameraProjection", "Orthographic")])
 def test_native_enum_uses_the_shared_enum_document(enum_name, member_name):
     from infernux import lib

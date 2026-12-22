@@ -1,16 +1,20 @@
-"""Gradient transforms on the same WorkItems used by optimizer continuations."""
-from infernux._work import _Operation, _ValueLayout
-from contextlib import nullcontext
+"""Gradient clipping & utility transforms over static WorkItems and general eager Tensor domains."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
 from dataclasses import dataclass
 import math
-import weakref
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 
+from infernux._work import _Operation, _ValueLayout
+
 from . import _primitives as p
 from ._plan import _bind_cursor, _execute_work, _grad_facts, _grads_current
-from ._tensor import Tensor, Parameter, _empty, _check_options, _check_storage
+from ._tensor import Parameter, Tensor, _check_options, _check_storage, _empty
 
 _TILE = 256
 _FLOAT_MAX = float(np.finfo(np.float32).max)
@@ -24,7 +28,6 @@ class _ClipWork:
 
 
 def _clip_work(facts, max_norm, empty, bind):
-    """The numerical, service and capacity builders consume these same rows."""
     operations, norms = [], []
     active = [(parameter, gradient) for parameter, gradient in facts if gradient is not None]
     for _, gradient in active:
@@ -41,9 +44,9 @@ def _clip_work(facts, max_norm, empty, bind):
         norms.append(value)
     while len(norms) > 1:
         next_level = []
-        for index in range(0, len(norms)-1, 2):
+        for index in range(0, len(norms) - 1, 2):
             output = empty(())
-            arguments = norms[index], norms[index+1], output
+            arguments = norms[index], norms[index + 1], output
             operations.append(_Operation(bind(p.norm_merge, arguments, _MAXIMUM=_FLOAT_MAX), arguments))
             next_level.append(output)
         if len(norms) % 2:
@@ -51,7 +54,7 @@ def _clip_work(facts, max_norm, empty, bind):
         norms = next_level
     norm = norms[0] if norms else empty(())
     if not active:
-        operations.append(_Operation(bind(p.fill_values, (norm,), _SHIFT=0.), (norm,)))
+        operations.append(_Operation(bind(p.fill_values, (norm,), _SHIFT=0.0), (norm,)))
     gradients = []
     for parameter, gradient in active:
         output = empty(parameter.shape)
@@ -91,23 +94,24 @@ class _ClipPrograms:
         if signature in self._prepared_shapes:
             return
         temporary = []
+
         def empty(shape):
             value = _empty(shape, self.device)
             temporary.append(value)
             return value
+
         def bind(function, arguments, **facts):
             key = self._key(function, facts)
             if key not in self._programs:
-                self._programs[key] = p.prepare(function, arguments, own_deferred_samples=True,
-                                               source=self.source, **facts)
+                self._programs[key] = p.prepare(function, arguments, own_deferred_samples=True, source=self.source, **facts)
             elif self.device == "gpu":
                 p._prepare_gpu_family(self._programs[key], arguments, own_deferred_samples=True)
             return self._programs[key]
+
         try:
             facts = tuple((parameter, SimpleNamespace(_data=parameter._data)) for parameter in parameters)
-            _clip_work(facts, 1., empty, bind)
-            # A later run can have no gradients, even when parameters exist.
-            bind(p.fill_values, (empty(()),), _SHIFT=0.)
+            _clip_work(facts, 1.0, empty, bind)
+            bind(p.fill_values, (empty(()),), _SHIFT=0.0)
             if native_entries:
                 for declaration in self.programs:
                     for program in p.program_family(declaration):
@@ -122,24 +126,29 @@ class _ClipPrograms:
         if key in self._storage_sizes:
             return self._storage_sizes[key]
         total = 0
+
         def empty(shape):
             nonlocal total
             result = _ValueLayout(shape, self.device)
             total += result.nbytes
             return result
-        facts = tuple((SimpleNamespace(shape=shape), SimpleNamespace(_data=_ValueLayout(shape, self.device)))
-                      for shape in shapes)
-        work = _clip_work(facts, 1., empty, self.bind)
-        rows = max((domain[1] for operation in work.operations
-                    if (domain := p.inner_domain(operation.program, operation.params)) is not None
-                    and domain[0] > term_limit), default=0)
+
+        facts = tuple((SimpleNamespace(shape=shape), SimpleNamespace(_data=_ValueLayout(shape, self.device))) for shape in shapes)
+        work = _clip_work(facts, 1.0, empty, self.bind)
+        rows = max(
+            (
+                domain[1]
+                for operation in work.operations
+                if (domain := p.inner_domain(operation.program, operation.params)) is not None and domain[0] > term_limit
+            ),
+            default=0,
+        )
         size = total + 8 * rows + (8 if rows and self.device == "cpu" else 0)
         self._storage_sizes[key] = size
         return size
 
 
 def _clip_programs(root, device):
-    """One model-owned compiler catalogue for ordinary and managed clipping."""
     if root is None:
         return _ClipPrograms(device)
     programs = root._clip_programs.get(device)
@@ -148,31 +157,73 @@ def _clip_programs(root, device):
     return programs
 
 
-def clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None):
-    """Clip one float32 gradient domain by its global L2 norm, returning the old norm.
-
-    The result stays on the gradient device. Explicit item()/cpu() is a readback.
-    A compiled program currently uses this as an ordered side effect; it can
-    return its loss, but cannot return or branch on the norm proxy.
-    """
-    if norm_type != 2.0 or error_if_nonfinite is not False or foreach not in (None, False):
-        raise NotImplementedError("clip_grad_norm_ supports L2, error_if_nonfinite=False and foreach=None/False")
-    if (isinstance(max_norm, (bool, np.bool_)) or not isinstance(max_norm, (int, float, np.floating))
-            or not math.isfinite(max_norm) or not 0 <= max_norm <= _FLOAT_MAX):
-        raise ValueError("max_norm must be a finite nonnegative float32 scalar")
+def clip_grad_norm_(parameters, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach=None) -> Tensor:
+    """Clip gradient norm across single-model, multi-model, or standalone Tensor parameter domains."""
+    if isinstance(max_norm, (bool, np.bool_)) or not isinstance(max_norm, (int, float, np.floating)) or max_norm < 0:
+        raise ValueError("max_norm must be a nonnegative scalar")
     parameters = (parameters,) if isinstance(parameters, Tensor) else tuple(parameters)
     if any(not isinstance(parameter, Tensor) for parameter in parameters):
         raise TypeError("clip_grad_norm_ requires Tensors")
-    if len({id(parameter) for parameter in parameters}) != len(parameters):
-        raise ValueError("clip_grad_norm_ requires distinct Tensors")
     from .program import _capture_program
     if (capture := _capture_program.get()) is not None:
         return capture.clip_grad_norm(parameters, float(max_norm))
+
+    parameters = tuple({id(parameter): parameter for parameter in parameters}.values())
     owners = {parameter._owner for parameter in parameters if isinstance(parameter, Parameter) and parameter._owner is not None}
-    if len(owners) > 1:
-        raise ValueError("clip_grad_norm_ operates on one model parameter domain")
-    root = next(iter(owners), None)
-    with nullcontext() if root is None else root._lock:
+    use_general = (
+        norm_type != 2.0
+        or any(parameter._dtype_desc.name != "float32" for parameter in parameters)
+    )
+    if use_general:
+        unique_grads = [prm for prm in parameters if prm.grad is not None]
+        dev = parameters[0].device if parameters else "cpu"
+        if not unique_grads:
+            return Tensor(0.0, device=dev)
+        if any(prm.device == "gpu" for prm in unique_grads):
+            if any(prm.device != "gpu" for prm in unique_grads):
+                raise ValueError("clip_grad_norm_ requires all gradients on the same device")
+            from . import functional as F
+
+            terms = []
+            if math.isinf(norm_type):
+                for prm in unique_grads:
+                    gf = prm.grad.detach().to(dtype="float32")
+                    terms.append(F.amax(gf.abs()).reshape((1,)))
+                total_t = F.amax(F.cat(terms, dim=0))
+            else:
+                p_val = float(norm_type)
+                for prm in unique_grads:
+                    gf = prm.grad.detach().to(dtype="float32")
+                    terms.append((gf.abs() ** p_val).sum().reshape((1,)))
+                total_t = F.cat(terms, dim=0).sum() ** (1.0 / p_val)
+            total_norm = float(total_t.item())
+            if error_if_nonfinite and not math.isfinite(total_norm):
+                raise RuntimeError(f"The total norm of order {norm_type} for gradients from `parameters` is non-finite ({total_norm})")
+            clip_coef = float(max_norm) / (total_norm + 1e-6)
+            if clip_coef < 1.0:
+                for prm in unique_grads:
+                    gf = prm.grad.detach().to(dtype="float32") * clip_coef
+                    prm._grad = gf.to(dtype=prm.grad._dtype_desc) if prm.grad._dtype_desc.name != "float32" else gf
+            return Tensor(np.float32(total_norm), device="gpu")
+
+        cpu_grads = [(prm, prm.grad.detach().numpy().astype(np.float32)) for prm in unique_grads]
+        if math.isinf(norm_type):
+            total_norm = max(float(np.max(np.abs(g))) for _, g in cpu_grads)
+        else:
+            p_val = float(norm_type)
+            total_norm = float(sum(float(np.sum(np.abs(g) ** p_val)) for _, g in cpu_grads) ** (1.0 / p_val))
+        if error_if_nonfinite and not math.isfinite(total_norm):
+            raise RuntimeError(f"The total norm of order {norm_type} for gradients from `parameters` is non-finite ({total_norm})")
+        clip_coef = float(max_norm) / (total_norm + 1e-6)
+        if clip_coef < 1.0:
+            for prm, g_arr in cpu_grads:
+                prm._grad = Tensor(g_arr * clip_coef, dtype=prm.grad._dtype_desc, device=prm.device)
+        return Tensor(np.float32(total_norm), device=dev)
+
+    root = next(iter(owners)) if len(owners) == 1 else None
+    with ExitStack() as locks:
+        for owner in sorted(owners, key=id):
+            locks.enter_context(owner._lock)
         facts = _grad_facts(parameters)
         values = tuple(gradient._data for _, gradient in facts if gradient is not None)
         device = values[0].device if values else (parameters[0].device if parameters else "cpu")
@@ -183,17 +234,20 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=Fals
         programs.prepare(tuple(parameter for parameter, gradient in facts if gradient is not None))
         pending, gradients, result = [], [], None
         published = False
+
         def empty(shape):
             value = _empty(shape, device)
             pending.append(value)
             return value
+
         try:
             work = _clip_work(facts, max_norm, empty, programs.bind)
             gradients = [(parameter, Tensor._from_buffer(value, parameter.shape)) for parameter, value in work.gradients]
             result = Tensor._from_buffer(work.norm, ())
-            cursor = _bind_cursor(work.operations, private=pending,
-                                  retained=(work.norm, *(gradient._data for _, gradient in gradients)))
+            cursor = _bind_cursor(work.operations, private=pending, retained=(work.norm, *(gradient._data for _, gradient in gradients)))
             _execute_work(cursor, device, programs.programs)
+            if error_if_nonfinite and not math.isfinite(norm := result.item()):
+                raise RuntimeError(f"The total norm of order {norm_type} is non-finite ({norm})")
             if not _grads_current(facts):
                 raise RuntimeError("gradient bindings changed before clipping publication")
             for parameter, gradient in gradients:
@@ -204,3 +258,17 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=Fals
             p.retire(pending)
             if not published:
                 p.retire((*(gradient._data for _, gradient in gradients), None if result is None else result._data))
+
+
+def clip_grad_value_(parameters, clip_value: float) -> None:
+    """Clip gradient elements in-place to ``[-clip_value, +clip_value]``."""
+    from .functional import clamp
+
+    limit = float(clip_value)
+    if limit < 0:
+        raise ValueError("clip_value must be nonnegative")
+    params = (parameters,) if isinstance(parameters, Tensor) else tuple(parameters)
+    for prm in params:
+        if prm.grad is None:
+            continue
+        prm._grad = clamp(prm.grad.detach(), min=-limit, max=limit)

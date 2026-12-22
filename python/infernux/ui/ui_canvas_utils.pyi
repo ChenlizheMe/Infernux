@@ -43,6 +43,11 @@ def runtime_ui_scenes(scene_manager: Any) -> tuple[Any, ...]:
     ...
 
 
+def runtime_canvas_snapshot_token(*scenes: Any) -> tuple:
+    """Identify the ordered resident scenes and their current Canvas membership."""
+    ...
+
+
 def collect_sorted_runtime_canvases(*scenes: Any) -> List[UICanvas]:
     """Return sorted canvases from the supplied resident worlds."""
     ...

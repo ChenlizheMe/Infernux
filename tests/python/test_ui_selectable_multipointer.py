@@ -7,10 +7,15 @@ from infernux.ui import UIButton, UICanvas, PointerEventData, PointerType, UIPoi
 from infernux.ui.ui_event_system import UIEventProcessor
 from infernux.ui.ui_render_revision import get_runtime_ui_revision
 from infernux.ui.ui_selectable import SelectionState
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 
 @pytest.fixture
 def controls(scene):
+    yield from _controls(scene)
+
+
+def _controls(scene):
     runtime_event_queue.clear()
     root = scene.create_game_object("Two pointer canvas")
     canvas = root.add_py_component(UICanvas())
@@ -102,11 +107,15 @@ def test_repeated_same_pointer_events_are_idempotent(controls):
     assert button.current_selection_state == SelectionState.Normal
 
 
-def test_native_owner_destruction_clears_pointer_visual_state(scene, controls):
-    from infernux.lib import SceneManager
 
-    SceneManager.instance().play()
-    canvas, button, processor = controls
+@pytest.fixture
+def runtime_controls(simulation):
+    yield from _controls(simulation.scene)
+
+
+def test_native_owner_destruction_clears_pointer_visual_state(simulation, runtime_controls):
+    scene = simulation.scene
+    canvas, button, processor = runtime_controls
     frame(processor, canvas, [pointer(PointerType.Touch, 1, down=True), pointer(PointerType.Touch, 2, down=True)])
     scene.destroy_game_object(button.game_object)
     scene.process_pending_destroys()

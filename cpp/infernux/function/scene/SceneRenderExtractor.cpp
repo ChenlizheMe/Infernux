@@ -1,23 +1,104 @@
 #include "SceneRenderExtractor.h"
 #include "SceneManager.h"
 #include "SkinnedMeshRenderer.h"
+#include "physics/PhysicsWorld.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <core/threading/JobSystem.h>
+#include <core/types/ColorSpace.h>
 #include <cstring>
+#include <function/renderer/RenderInstanceHistory.h>
+#include <function/renderer/RenderSurfaceRecords.h>
+#include <function/renderer/SunSky.h>
+#include <function/renderer/rhi/RhiComputeBuffer.h>
+#include <function/renderer/rhi/RhiRenderTexture.h>
+#include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
+#include <function/scene/Light.h>
+#include <function/scene/LightingData.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <memory>
+#include <stdexcept>
 
 namespace infernux
 {
 
 namespace
 {
+SceneRenderExtractor::PrepareMaterial prepareMaterial;
+
+bool SameVertexBufferPublication(const rhi::ComputeBuffer *live, const rhi::ComputeBuffer *frozen)
+{
+    if (!live || !frozen)
+        return live == frozen;
+    const auto &a = live->GetDesc();
+    const auto &b = frozen->GetDesc();
+    return live->GetAllocation() == frozen->GetAllocation() && a.elementCount == b.elementCount &&
+           a.scalarType == b.scalarType && a.lanes == b.lanes;
+}
+
+bool SameRayTransforms(const DrawCallResult &previous, const DrawCallResult &current)
+{
+    return std::equal(previous.drawCalls.begin(), previous.drawCalls.end(), current.drawCalls.begin(),
+                      current.drawCalls.end(), [](const DrawCall &a, const DrawCall &b) {
+                          return a.surfaceId == b.surfaceId && a.worldMatrix == b.worldMatrix;
+                      });
+}
+
+std::shared_ptr<const RenderSurfaceRecords>
+CaptureSurfaceRecords(const DrawCallResult &geometry, const std::shared_ptr<const RenderSurfaceRecords> &previous)
+{
+    uint32_t lastSurface = 0;
+    for (const auto &draw : geometry.drawCalls)
+        lastSurface = std::max(lastSurface, draw.surfaceId);
+    std::vector<RenderSurfaceRecord> records(static_cast<size_t>(lastSurface) + 1);
+    for (const auto &draw : geometry.drawCalls) {
+        auto &record = records[draw.surfaceId];
+        const auto *material = draw.material.get();
+        const auto *program = material ? material->GetSelectedShaderArtifact().get() : nullptr;
+        const auto object = PackGPUObjectId(draw.objectId);
+        const auto mesh = PackGPUObjectId(draw.meshRuntimeVersion);
+        const auto content = PackGPUObjectId(material ? material->GetVersion() : 0);
+        const bool castsShadows = draw.castsShadows && (!program || program->FindVariant(ShaderCompileTarget::Shadow));
+        record.lighting = {draw.layerMask, program ? program->deferredModel : 0u,
+                           draw.receivesShadows && program && program->receivesShadows ? 1u : 0u,
+                           castsShadows ? 1u : 0u};
+        record.identity = {object.x, object.y, draw.identity.primitiveIndex, draw.materialSlot};
+        record.revisions = {mesh.x, mesh.y, content.x, content.y};
+    }
+    if (previous && previous->Matches(records))
+        return previous;
+    return std::make_shared<const RenderSurfaceRecords>(std::move(records));
+}
+
 struct InlineMeshSnapshot
 {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
 };
+
+struct CpuRenderPose
+{
+    glm::mat4 render;
+    glm::mat4 bounds;
+};
+
+std::optional<CpuRenderPose> ReadCpuRenderPose(MeshRenderer &renderer, Transform &transform, bool devicePose)
+{
+    if (devicePose && !renderer.RequiresCpuPoseForGeometry())
+        return std::nullopt;
+    const auto &world = transform.GetWorldMatrix();
+    return CpuRenderPose{renderer.ResolveRenderWorldMatrix(world), renderer.ResolveBoundsWorldMatrix(world)};
+}
+
+glm::mat4 ReadDevicePoseTopologySeed(MeshRenderer &renderer, Transform &transform)
+{
+    // The ray TLAS uses the authored placement for its initial partition.
+    // A GPU publication supplies the actual matrices and refits the bounds.
+    const TransformECSStore::PhysicsPoseReadScope authored(transform.Store());
+    return renderer.ResolveRenderWorldMatrix(transform.GetWorldMatrix());
+}
 
 std::shared_ptr<const InlineMeshSnapshot> CaptureInlineMesh(const MeshRenderer &renderer)
 {
@@ -36,7 +117,7 @@ void CaptureOrReferenceInlineMesh(const MeshRenderer &renderer, const std::vecto
         // copies when a scene contains thousands of ordinary Cube objects.
         vertices = &renderer.GetInlineVertices();
         indices = &renderer.GetInlineIndices();
-        owner.reset();
+        owner = renderer.GetSharedInlineMeshOwner();
         return;
     }
 
@@ -47,88 +128,91 @@ void CaptureOrReferenceInlineMesh(const MeshRenderer &renderer, const std::vecto
 }
 } // namespace
 
+void SceneRenderExtractor::CaptureDevicePoseInto(const MeshRenderer &renderer, RenderPoseBinding &out)
+{
+    const auto &poseBuf = renderer.GetPoseBuffer();
+    if (!poseBuf) {
+        if (out.value)
+            out.value.reset();
+        out.element = 0;
+        out.continuity = 0;
+        return;
+    }
+    const auto *source = poseBuf.get();
+    if (source != m_lastPoseSource) {
+        const auto [entry, inserted] = m_framePoseValues.try_emplace(source, PosePublication{poseBuf, {}});
+        if (inserted) {
+            entry->second.value = poseBuf->Acquire();
+            const auto previous = m_previousPoseValues.find(source);
+            if (previous == m_previousPoseValues.end() || previous->second.value != entry->second.value)
+                ++m_poseRevision;
+        }
+        m_lastPoseSource = source;
+        m_lastPoseValue = entry->second.value;
+    }
+    if (out.value.get() != m_lastPoseValue.get())
+        out.value = m_lastPoseValue;
+    out.element = renderer.m_poseElement;
+    out.continuity = renderer.m_poseContinuity;
+}
+
+RenderPoseBinding SceneRenderExtractor::CaptureDevicePose(const MeshRenderer &renderer)
+{
+    RenderPoseBinding out;
+    CaptureDevicePoseInto(renderer, out);
+    return out;
+}
+
 size_t SceneRenderExtractor::ExtractEditorFrame(RenderWorldSnapshot &world, bool useActiveCameraCulling)
 {
-#if defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    // Minimal platform players intentionally omit the editor-camera service.
-    // Keeping this symbol available lets the portable extractor compile while
-    // making accidental editor-view use fail closed.
     (void)useActiveCameraCulling;
+#if defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     world.Clear();
-    m_activeCamera = nullptr;
     m_sceneSources.clear();
+    m_activeCamera = nullptr;
     m_visibleCount = 0;
     return 0;
 #else
-    // Extraction is deliberately camera-neutral. Scene, Game, previews, and
-    // future stacked Game cameras all consume this same immutable world and
-    // derive their own visible lists in SceneRenderer.
-    (void)useActiveCameraCulling;
-#if INFERNUX_FRAME_PROFILE
-    using Clock = std::chrono::high_resolution_clock;
-    const auto prepareStart = Clock::now();
+    SceneManager &manager = SceneManager::Instance();
+    auto &authoring = manager.AuthoringWorld();
+    const WorldExecutionScope ownerScope(&authoring);
+    // Scene View reads the authoring World's registries and skeleton poses,
+    // independently of the runtime World that most recently executed.
+    manager.PublishSkeletonPoses();
+    return ExtractSourceFrame(world, manager.GetEditorCameraController().GetCamera(), authoring.id, 0, 0, true);
 #endif
-    SceneManager &sm = SceneManager::Instance();
-    sm.PublishSkeletonPoses();
-    m_activeCamera = sm.GetEditorCameraController().GetCamera();
+}
 
-    const uint64_t currentVersion = sm.GetMeshRendererVersion();
-    const uint64_t currentTransformRevision = sm.GetRenderTransformRevision();
-    const uint64_t currentContentRevision = sm.GetRenderContentRevision();
-    Scene *activeScene = sm.GetActiveScene();
-    const uint64_t currentWorldId = activeScene ? activeScene->GetWorldId() : 0;
-    RenderWorldFrame &frame = world.BeginFrame(currentWorldId, currentVersion);
-    CapturePrimaryView(frame, m_activeCamera);
-    const bool fastPath =
-        frame.MatchesSource(currentWorldId, currentVersion) && frame.m_proxies.size() == m_sceneSources.size();
-    if (fastPath) {
-        // Fast path: renderer set unchanged — fuse transform/bounds/draw-call patch.
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
-        if (!(m_allRenderersStatic && currentTransformRevision == frame.m_transformRevision &&
-              currentContentRevision == frame.m_contentRevision))
-            UpdateCachedRenderableTransforms(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.updateMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        m_profileSnapshot.prepareFastCalls += 1.0;
-#endif
-    } else {
-        // Slow path: full rebuild.
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
-        CollectRenderables(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.collectMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        m_profileSnapshot.prepareSlowCalls += 1.0;
-#endif
+void SceneRenderExtractor::SetMaterialPreparation(PrepareMaterial prepare)
+{
+    prepareMaterial = std::move(prepare);
+}
+
+void SceneRenderExtractor::PrepareSceneMaterials(const Scene &scene)
+{
+    if (!prepareMaterial)
+        return;
+    const WorldExecutionScope scope(scene.GetRuntimeWorld());
+    std::unordered_set<const InxMaterial *> prepared;
+    const auto prepareOnce = [&](const std::shared_ptr<InxMaterial> &material) {
+        if (material && prepared.insert(material.get()).second) {
+            prepareMaterial(material);
+        }
+    };
+    // A scene owns these bindings even when the object or camera is inactive.
+    // Use the renderer's slot resolution so implicit and embedded materials
+    // select exactly the same shader pair as the first draw.
+    for (auto *object : scene.GetAllObjects()) {
+        for (const auto &component : object->GetAllComponents()) {
+            auto *renderer = dynamic_cast<MeshRenderer *>(component.get());
+            if (!renderer)
+                continue;
+            const uint32_t count = std::max(1u, renderer->GetMaterialCount());
+            for (uint32_t slot = 0; slot < count; ++slot)
+                prepareOnce(renderer->GetEffectiveMaterial(slot));
+        }
     }
-
-    if (!fastPath) {
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
-        SortRenderables(frame);
-        RebuildDrawCalls(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.sortMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-#endif
-    }
-
-#if INFERNUX_FRAME_PROFILE
-    m_profileSnapshot.prepareMs += std::chrono::duration<double, std::milli>(Clock::now() - prepareStart).count();
-    m_profileSnapshot.prepareCalls += 1.0;
-    m_profileSnapshot.renderables += static_cast<double>(frame.m_proxies.size());
-    m_profileSnapshot.visible += static_cast<double>(m_visibleCount);
-#endif
-    frame.m_worldId = currentWorldId;
-    frame.m_structuralRevision = currentVersion;
-    frame.m_transformRevision = currentTransformRevision;
-    frame.m_contentRevision = currentContentRevision;
-    world.Publish();
-    return m_visibleCount;
-#endif
+    prepareOnce(scene.ResolveSkyboxMaterial());
 }
 
 size_t SceneRenderExtractor::ExtractCameraFrame(RenderWorldSnapshot &world, Camera *camera)
@@ -139,71 +223,403 @@ size_t SceneRenderExtractor::ExtractCameraFrame(RenderWorldSnapshot &world, Came
         m_visibleCount = 0;
         return 0;
     }
+    auto *object = camera->GetGameObject();
+    auto *scene = object ? object->GetScene() : nullptr;
+    auto *owner = scene ? scene->GetRuntimeWorld() : nullptr;
+    if (!owner)
+        throw std::logic_error("Scene camera preview requires its camera's scene World");
+    const WorldExecutionScope ownerScope(owner);
+    SceneManager &manager = SceneManager::Instance();
+    manager.PublishSkeletonPoses();
+    return ExtractSourceFrame(world, camera, owner->id, 0, 0, false);
+}
 
+size_t SceneRenderExtractor::ExtractRuntimeFrame(RenderWorldSnapshot &publication, RuntimeWorld &world,
+                                                 PausedAuthorProvenance pausedAuthor)
+{
+    WorldExecutionScope scope(&world);
+    SceneManager::Instance().BeginPresentationAssetObservation();
+    std::optional<PhysicsPresentationPoseReadScope> preparedReads;
+    if (pausedAuthor.revision)
+        preparedReads.emplace();
+    Scene *scene = world.scenes.active;
+    Camera *editorCamera = nullptr;
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    editorCamera = SceneManager::Instance().GetEditorCameraController().GetCamera();
+#endif
+    Camera *primary = scene ? scene->FindGameCamera(editorCamera) : nullptr;
+    // The caller has already completed skeleton/transform publication. Do not
+    // perform another simulation update or borrow a later Host's live state.
+    return ExtractSourceFrame(publication, primary, world.id,
+                              pausedAuthor.revision ? 0 : world.simulation.frameTime.frameCount,
+                              world.simulation.simulationEpoch, false, pausedAuthor);
+}
+
+size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication, Camera *primary, uint64_t worldId,
+                                                uint64_t completedWorldFrame, uint64_t simulationEpoch,
+                                                bool includeEditorView, PausedAuthorProvenance pausedAuthor)
+{
 #if INFERNUX_FRAME_PROFILE
     using Clock = std::chrono::high_resolution_clock;
     const auto prepareStart = Clock::now();
 #endif
-    m_activeCamera = camera;
-
-    SceneManager &sm = SceneManager::Instance();
-    sm.PublishSkeletonPoses();
-    const uint64_t currentVersion = sm.GetMeshRendererVersion();
-    const uint64_t currentTransformRevision = sm.GetRenderTransformRevision();
-    const uint64_t currentContentRevision = sm.GetRenderContentRevision();
-    Scene *activeScene = sm.GetActiveScene();
-    const uint64_t currentWorldId = activeScene ? activeScene->GetWorldId() : 0;
-    RenderWorldFrame &frame = world.BeginFrame(currentWorldId, currentVersion);
-    CapturePrimaryView(frame, m_activeCamera);
-    const bool fastPath =
-        frame.MatchesSource(currentWorldId, currentVersion) && frame.m_proxies.size() == m_sceneSources.size();
-    if (fastPath) {
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
-        if (!(m_allRenderersStatic && currentTransformRevision == frame.m_transformRevision &&
-              currentContentRevision == frame.m_contentRevision))
-            UpdateCachedRenderableTransforms(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.updateMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        m_profileSnapshot.prepareFastCalls += 1.0;
-#endif
+    m_activeCamera = primary;
+    SceneManager &manager = SceneManager::Instance();
+    // Procedural rebuilds and material defaults can change source revisions.
+    // Finish author preparation before selecting structural/content caches.
+    const auto assetGraph = AssetDependencyGraph::Current();
+    const uint64_t preStructure = manager.GetMeshRendererVersion();
+    const uint64_t preMeshMaterial = manager.GetRenderMeshMaterialRevision();
+    const uint64_t preRouting = InxMaterial::GetRoutingPublicationRevision();
+    const bool canReuseMaterialList = !m_hasPrivateInlineMeshes && m_sourceWorldId == worldId &&
+                                      m_cachedMaterialListStructure == preStructure &&
+                                      m_cachedMaterialListContent == preMeshMaterial &&
+                                      m_sourceRoutingRevision == preRouting && !m_sceneSources.empty();
+    if (canReuseMaterialList) {
+        for (const auto &material : m_cachedUniqueMaterials) {
+            material->BindDependencyGraph(assetGraph);
+            manager.ObservePresentationAsset(material->GetMaterialKey());
+            if (prepareMaterial)
+                prepareMaterial(material);
+        }
     } else {
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
+        m_cachedUniqueMaterials.clear();
+        std::unordered_set<const InxMaterial *> prepared;
+        bool foundDynamicGeometry = false;
+        bool foundPrivateInlineMeshes = false;
+        bool foundSkinnedRenderers = false;
+        bool foundDeviceVertexStreams = false;
+        for (auto *renderer : manager.GetActiveMeshRenderers()) {
+            if (!renderer || !renderer->IsEnabled())
+                continue;
+            auto *object = renderer->GetGameObject();
+            if (!object || !object->IsActiveInHierarchy())
+                continue;
+            // Shared primitives (Cube, Sphere, ...) reference immutable engine
+            // storage; every edit detaches them through a notified path. Only
+            // private inline streams and skins can change without a revision.
+            const bool privateInlineMesh = renderer->HasInlineMesh() && !renderer->HasSharedInlineMesh();
+            const bool isSkinned = dynamic_cast<SkinnedMeshRenderer *>(renderer) != nullptr;
+            if (privateInlineMesh || isSkinned)
+                foundDynamicGeometry = true;
+            foundPrivateInlineMeshes |= privateInlineMesh;
+            foundSkinnedRenderers |= isSkinned;
+            renderer->EnsureProceduralGeometryCurrent();
+            foundDeviceVertexStreams |= bool(renderer->GetVertexBuffer());
+            for (uint32_t slot = 0, count = std::max(1u, renderer->GetMaterialCount()); slot < count; ++slot) {
+                const auto material = renderer->GetEffectiveMaterial(slot);
+                if (!material || !prepared.insert(material.get()).second)
+                    continue;
+                m_cachedUniqueMaterials.push_back(material);
+                material->BindDependencyGraph(assetGraph);
+                manager.ObservePresentationAsset(material->GetMaterialKey());
+                if (prepareMaterial)
+                    prepareMaterial(material);
+            }
+        }
+        m_hasDynamicGeometryRenderers = foundDynamicGeometry;
+        m_hasPrivateInlineMeshes = foundPrivateInlineMeshes;
+        m_hasSkinnedRenderers = foundSkinnedRenderers;
+        m_hasDeviceVertexStreams = foundDeviceVertexStreams;
+        m_cachedMaterialListStructure = manager.GetMeshRendererVersion();
+        m_cachedMaterialListContent = manager.GetRenderMeshMaterialRevision();
+    }
+    const uint64_t sourceStructure = manager.GetMeshRendererVersion();
+    const uint64_t sourceRouting = InxMaterial::GetRoutingPublicationRevision();
+    if (m_sourceWorldId != worldId || m_sourceStructureRevision != sourceStructure ||
+        m_sourceRoutingRevision != sourceRouting) {
+        ++m_structurePublicationRevision;
+        m_sourceWorldId = worldId;
+        m_sourceStructureRevision = sourceStructure;
+        m_sourceRoutingRevision = sourceRouting;
+    }
+    const uint64_t currentVersion = m_structurePublicationRevision;
+    const uint64_t transformRevision = manager.GetRenderTransformRevision();
+    const uint64_t contentRevision = manager.GetRenderContentRevision();
+    const uint64_t meshMaterialSourceRevision = manager.GetRenderMeshMaterialRevision();
+    const auto previous = publication.Acquire();
+    RenderWorldFrame &frame = publication.BeginFrame(worldId, currentVersion);
+    auto borrowedGeometry = std::move(frame.m_unchangedGeometryOwner);
+    CaptureViews(frame, primary, includeEditorView);
+    const auto *activeScene = manager.GetActiveScene();
+    frame.m_activeSceneId = activeScene ? activeScene->GetWorldId() : 0;
+    frame.m_activeSceneRevision = activeScene ? activeScene->GetTemporalDiscontinuityRevision() : 0;
+    frame.m_completedWorldFrame = completedWorldFrame;
+    frame.m_pausedAuthor = pausedAuthor;
+    frame.m_simulationEpoch = simulationEpoch;
+    for (auto &view : frame.m_views) {
+        view.worldId = worldId;
+        view.completedWorldFrame = completedWorldFrame;
+        view.pausedAuthor = pausedAuthor;
+        view.simulationEpoch = simulationEpoch;
+    }
+    if (const auto *primaryView = primary ? frame.FindView(primary->GetComponentID()) : nullptr)
+        frame.m_primaryView = *primaryView;
+    m_framePoseValues.clear();
+    m_lastPoseSource = nullptr;
+    m_lastPoseValue.reset();
+
+    // Explicit pose buffers can publish without changing an object's Transform.
+    // Check each distinct source once before reusing a captured render frame.
+    const bool unchangedPoseInputs =
+        !m_hasDynamicGeometryRenderers &&
+        std::all_of(m_previousPoseValues.begin(), m_previousPoseValues.end(), [](const auto &entry) {
+            const auto source = entry.second.source.lock();
+            return source && source->Acquire() == entry.second.value;
+        });
+
+    // Sharing an immutable owner avoids rescanning recycled geometry frames.
+    bool previousTransformsMatch = previous && previous->TransformRevision() == transformRevision;
+    if (!previousTransformsMatch && previous && unchangedPoseInputs && !m_hasSkinnedRenderers &&
+        !m_hasPrivateInlineMeshes && m_nonPoseRenderableIndicesValid && !m_previousPoseValues.empty() &&
+        m_nonPoseRenderableIndices.size() * 8 <= m_sceneSources.size()) {
+        const auto &prevOwner = previous->m_unchangedGeometryOwner ? *previous->m_unchangedGeometryOwner : *previous;
+        const auto &prevProxies = prevOwner.Proxies();
+        if (prevProxies.size() == m_sceneSources.size()) {
+            previousTransformsMatch = true;
+            for (const size_t idx : m_nonPoseRenderableIndices) {
+                const SceneRenderSource &src = m_sceneSources[idx];
+                MeshRenderer *mr = src.meshRenderer;
+                Transform *tf = src.transform;
+                if (!mr || !tf || mr->GetPoseBuffer() || (mr->HasInlineMesh() && !mr->HasSharedInlineMesh()) ||
+                    mr->HasRawMeshBufferDirty()) {
+                    previousTransformsMatch = false;
+                    break;
+                }
+                const uint64_t cachedSerial = prevProxies[idx].cache.lastWorldMatrixSerial;
+                if (cachedSerial == 0 || tf->Store().GetWorldMatrixDirty(tf->GetECSHandle()) ||
+                    cachedSerial != tf->GetWorldMatrixSerial()) {
+                    previousTransformsMatch = false;
+                    break;
+                }
+            }
+        }
+    }
+    bool canSharePreviousGeometry =
+        previous && unchangedPoseInputs && previous->MatchesSource(worldId, currentVersion) &&
+        previous->SimulationEpoch() == simulationEpoch && previousTransformsMatch &&
+        previous->m_sourceContentRevision == contentRevision && contentRevision == m_sourceContentRevision &&
+        previous->m_sourceMeshMaterialRevision == meshMaterialSourceRevision &&
+        meshMaterialSourceRevision == m_sourceMeshMaterialRevision && m_parameterPublications.empty();
+    if (canSharePreviousGeometry && m_hasDeviceVertexStreams) {
+        canSharePreviousGeometry = std::all_of(m_sceneSources.begin(), m_sceneSources.end(), [](const auto &source) {
+            return SameVertexBufferPublication(source.meshRenderer->GetVertexBuffer().get(),
+                                               source.vertexPublication.get());
+        });
+    }
+    if (canSharePreviousGeometry) {
+        for (const auto &mat : m_cachedUniqueMaterials) {
+            auto prev = m_lastMaterialPublications.find(mat.get());
+            if (prev == m_lastMaterialPublications.end()) {
+                canSharePreviousGeometry = false;
+                break;
+            }
+            auto locked = prev->second.lock();
+            if (!locked || mat->CaptureRenderPublication() != locked) {
+                canSharePreviousGeometry = false;
+                break;
+            }
+        }
+    }
+
+    if (canSharePreviousGeometry) {
+        const auto rootOwner = previous->m_unchangedGeometryOwner ? previous->m_unchangedGeometryOwner : previous;
+        frame.m_unchangedGeometryOwner = rootOwner;
+        CaptureLighting(frame);
+        frame.m_worldId = worldId;
+        frame.m_structuralRevision = currentVersion;
+        frame.m_transformRevision = transformRevision;
+        frame.m_contentRevision = m_contentPublicationRevision;
+        frame.m_meshMaterialRevision = m_meshMaterialPublicationRevision;
+        frame.m_sourceContentRevision = contentRevision;
+        frame.m_sourceMeshMaterialRevision = meshMaterialSourceRevision;
+        frame.m_poseRevision = m_poseRevision;
+        frame.m_rayTransformRevision = rootOwner->RayTransformRevision();
+        m_visibleCount = rootOwner->Proxies().size();
+        publication.Publish();
+        return m_visibleCount;
+    }
+
+    if (borrowedGeometry) {
+        if (borrowedGeometry->MatchesSource(worldId, currentVersion)) {
+            const bool canReuseOwnedStorage =
+                !m_hasDynamicGeometryRenderers && !borrowedGeometry->HasForcedBufferUpdate() &&
+                frame.MatchesSource(worldId, currentVersion) &&
+                frame.m_proxies.size() == borrowedGeometry->Proxies().size() &&
+                frame.m_drawCalls.drawCalls.size() == borrowedGeometry->DrawCalls().drawCalls.size() &&
+                frame.m_ownedSourceContentRevision == borrowedGeometry->m_sourceContentRevision &&
+                frame.m_ownedSourceMeshMaterialRevision == borrowedGeometry->m_sourceMeshMaterialRevision &&
+                frame.m_ownedPoseBindingRevision == borrowedGeometry->PoseBindingRevision();
+            if (canReuseOwnedStorage) {
+                frame.m_surfaceRecords = borrowedGeometry->SurfaceRecords();
+                frame.m_meshBufferIdentity = borrowedGeometry->MeshBufferIdentity();
+                frame.m_hasForcedBufferUpdate = false;
+                frame.m_hasUniformDevicePose = borrowedGeometry->HasUniformDevicePose();
+                frame.m_devicePoseValues = borrowedGeometry->DevicePoseValues();
+                frame.m_transformRevision = frame.m_ownedTransformRevision;
+                frame.m_sourceContentRevision = frame.m_ownedSourceContentRevision;
+                frame.m_sourceMeshMaterialRevision = frame.m_ownedSourceMeshMaterialRevision;
+                frame.m_poseRevision = frame.m_ownedPoseRevision;
+                frame.m_poseBindingRevision = frame.m_ownedPoseBindingRevision;
+            } else {
+                frame.m_proxies = borrowedGeometry->Proxies();
+                frame.m_drawCalls = borrowedGeometry->DrawCalls();
+                frame.m_surfaceRecords = borrowedGeometry->SurfaceRecords();
+                frame.m_meshBufferIdentity = borrowedGeometry->MeshBufferIdentity();
+                frame.m_hasForcedBufferUpdate = borrowedGeometry->HasForcedBufferUpdate();
+                frame.m_hasUniformDevicePose = borrowedGeometry->HasUniformDevicePose();
+                frame.m_poseBindingRevision = borrowedGeometry->PoseBindingRevision();
+                frame.m_ownedPoseBindingRevision = borrowedGeometry->PoseBindingRevision();
+                frame.m_devicePoseValues = borrowedGeometry->DevicePoseValues();
+                frame.m_transformRevision = borrowedGeometry->TransformRevision();
+                frame.m_sourceContentRevision = borrowedGeometry->m_sourceContentRevision;
+                frame.m_sourceMeshMaterialRevision = borrowedGeometry->m_sourceMeshMaterialRevision;
+                frame.m_poseRevision = borrowedGeometry->PoseRevision();
+                frame.m_ownedTransformRevision = borrowedGeometry->TransformRevision();
+                frame.m_ownedSourceContentRevision = borrowedGeometry->m_sourceContentRevision;
+                frame.m_ownedSourceMeshMaterialRevision = borrowedGeometry->m_sourceMeshMaterialRevision;
+                frame.m_ownedPoseRevision = borrowedGeometry->PoseRevision();
+            }
+        } else {
+            frame.m_structuralRevision = 0;
+        }
+    }
+
+    const bool fastPath =
+        frame.MatchesSource(worldId, currentVersion) && frame.m_proxies.size() == m_sceneSources.size();
+    const bool unchangedContentAndTransforms =
+        fastPath && unchangedPoseInputs && frame.m_poseRevision == m_poseRevision &&
+        transformRevision == frame.m_transformRevision && contentRevision == frame.m_sourceContentRevision &&
+        meshMaterialSourceRevision == frame.m_sourceMeshMaterialRevision;
+    if (fastPath) {
+        if (!unchangedContentAndTransforms)
+            UpdateCachedRenderableTransforms(frame);
+        else
+            m_visibleCount = frame.m_proxies.size();
+    } else {
         CollectRenderables(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.collectMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        m_profileSnapshot.prepareSlowCalls += 1.0;
-#endif
-    }
-
-    if (!fastPath) {
-#if INFERNUX_FRAME_PROFILE
-        const auto t0 = Clock::now();
-#endif
         SortRenderables(frame);
-        RebuildDrawCalls(frame);
-#if INFERNUX_FRAME_PROFILE
-        m_profileSnapshot.sortMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-#endif
+        RebuildDrawCalls(frame, publication);
     }
-
+    bool skipMaterialRescan =
+        unchangedContentAndTransforms ||
+        (fastPath && !m_hasPrivateInlineMeshes && meshMaterialSourceRevision == m_sourceMeshMaterialRevision &&
+         meshMaterialSourceRevision == frame.m_sourceMeshMaterialRevision);
+    if (skipMaterialRescan) {
+        for (const auto &mat : m_cachedUniqueMaterials) {
+            auto prev = m_lastMaterialPublications.find(mat.get());
+            if (prev == m_lastMaterialPublications.end()) {
+                skipMaterialRescan = false;
+                break;
+            }
+            auto locked = prev->second.lock();
+            if (!locked || mat->CaptureRenderPublication() != locked) {
+                skipMaterialRescan = false;
+                break;
+            }
+        }
+        if (!m_parameterPublications.empty())
+            skipMaterialRescan = false;
+    }
+    // A GPU stream can publish new storage without changing transforms or component properties.
+    const bool meshPublicationsChanged =
+        (!skipMaterialRescan || m_hasDeviceVertexStreams) && CaptureMeshPublications(frame);
+    if (skipMaterialRescan) {
+        m_materialPublicationsChanged = false;
+        m_materialAssetPublicationsChanged = false;
+    } else {
+        CaptureMaterialPublications(frame);
+    }
+    CaptureLighting(frame);
+    // Fresh/recycled frame storage may need rebuilding with an unchanged
+    // source. Only source identity or actual publications advance its revision.
+    const bool sourceChanged = !previous || !previous->MatchesSource(worldId, currentVersion);
+    const bool meshMaterialChanged = sourceChanged || m_sourceMeshMaterialRevision != meshMaterialSourceRevision ||
+                                     m_materialAssetPublicationsChanged || meshPublicationsChanged;
+    if (meshMaterialChanged) {
+        ++m_meshMaterialPublicationRevision;
+        m_sourceMeshMaterialRevision = meshMaterialSourceRevision;
+    }
+    const bool contentChanged =
+        meshMaterialChanged || m_sourceContentRevision != contentRevision || m_materialPublicationsChanged;
+    if (contentChanged) {
+        ++m_contentPublicationRevision;
+        m_sourceContentRevision = contentRevision;
+    }
+    if (!m_surfaceRecords || m_surfaceStructureRevision != currentVersion || meshMaterialChanged) {
+        m_surfaceRecords = CaptureSurfaceRecords(frame.m_drawCalls, m_surfaceRecords);
+        m_surfaceStructureRevision = currentVersion;
+    }
+    if (!fastPath || meshMaterialChanged || frame.m_meshBufferIdentity == 0) {
+        uint64_t identity = 1469598103934665603ULL;
+        bool forcedUpdate = false;
+        auto mix = [&](uint64_t value) {
+            identity ^= value;
+            identity *= 1099511628211ULL;
+        };
+        for (const DrawCall &dc : frame.m_drawCalls.drawCalls) {
+            mix(dc.objectId);
+            mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dc.meshVertices)));
+            mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dc.meshIndices)));
+            mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dc.meshVertexBuffer.get())));
+            mix(std::hash<std::string>{}(dc.meshAssetGuid));
+            mix(dc.meshRuntimeVersion);
+            mix(dc.meshUsesDetachedStorage);
+            mix(static_cast<uint64_t>(dc.meshIndexFormat));
+            mix(static_cast<uint64_t>(dc.meshGeometryView));
+            forcedUpdate = forcedUpdate || dc.forceBufferUpdate;
+        }
+        frame.m_meshBufferIdentity = identity;
+        frame.m_hasForcedBufferUpdate = forcedUpdate;
+    }
+    if (!unchangedContentAndTransforms) {
+        frame.m_devicePoseValues.clear();
+        frame.m_devicePoseValues.reserve(m_framePoseValues.size());
+        for (const auto &[src, pub] : m_framePoseValues) {
+            (void)src;
+            if (pub.value)
+                frame.m_devicePoseValues.push_back(pub.value);
+        }
+        frame.m_hasUniformDevicePose = frame.m_devicePoseValues.size() == 1 && m_uniformPoseContinuity;
+        frame.m_poseBindingRevision = m_poseBindingRevision;
+        frame.m_ownedPoseBindingRevision = m_poseBindingRevision;
+    }
+    frame.m_surfaceRecords = m_surfaceRecords;
+    frame.m_worldId = worldId;
+    frame.m_structuralRevision = currentVersion;
+    frame.m_transformRevision = transformRevision;
+    frame.m_contentRevision = m_contentPublicationRevision;
+    frame.m_meshMaterialRevision = m_meshMaterialPublicationRevision;
+    frame.m_sourceContentRevision = contentRevision;
+    frame.m_sourceMeshMaterialRevision = meshMaterialSourceRevision;
+    frame.m_poseRevision = m_poseRevision;
+    frame.m_ownedTransformRevision = transformRevision;
+    frame.m_ownedSourceContentRevision = contentRevision;
+    frame.m_ownedSourceMeshMaterialRevision = meshMaterialSourceRevision;
+    frame.m_ownedPoseRevision = m_poseRevision;
+    // Dirty Transform notifications can include writes that cancel before
+    // extraction. Keep the ray publication for an identical captured pose.
+    frame.m_rayTransformRevision = transformRevision;
+    if (previous && previous->MatchesSource(worldId, currentVersion) &&
+        previous->SimulationEpoch() == simulationEpoch &&
+        previous->MeshMaterialRevision() == frame.m_meshMaterialRevision &&
+        previous->PoseRevision() == frame.m_poseRevision &&
+        (previous->TransformRevision() == transformRevision ||
+         SameRayTransforms(previous->DrawCalls(), frame.m_drawCalls)))
+        frame.m_rayTransformRevision = previous->RayTransformRevision();
+    if (!unchangedContentAndTransforms)
+        m_previousPoseValues.swap(m_framePoseValues);
 #if INFERNUX_FRAME_PROFILE
     m_profileSnapshot.prepareMs += std::chrono::duration<double, std::milli>(Clock::now() - prepareStart).count();
     m_profileSnapshot.prepareCalls += 1.0;
+    m_profileSnapshot.prepareFastCalls += fastPath ? 1.0 : 0.0;
+    m_profileSnapshot.prepareSlowCalls += fastPath ? 0.0 : 1.0;
     m_profileSnapshot.renderables += static_cast<double>(frame.m_proxies.size());
     m_profileSnapshot.visible += static_cast<double>(m_visibleCount);
 #endif
-    frame.m_worldId = currentWorldId;
-    frame.m_structuralRevision = currentVersion;
-    frame.m_transformRevision = currentTransformRevision;
-    frame.m_contentRevision = currentContentRevision;
-    world.Publish();
+    publication.Publish();
     return m_visibleCount;
 }
-
 void SceneRenderExtractor::SetAspectRatio(float aspect)
 {
     if (m_activeCamera) {
@@ -211,31 +627,349 @@ void SceneRenderExtractor::SetAspectRatio(float aspect)
     }
 }
 
-void SceneRenderExtractor::CapturePrimaryView(RenderWorldFrame &frame, Camera *camera)
+RenderViewData SceneRenderExtractor::CaptureCameraView(const Camera &camera)
 {
-    frame.m_primaryView = {};
-    if (!camera)
-        return;
-
-    auto &view = frame.m_primaryView;
-    view.view = camera->GetViewMatrix();
-    view.projection = camera->GetProjectionMatrix();
-    view.viewProjection = camera->GetViewProjectionMatrix();
-    view.cullingMask = camera->GetCullingMask();
-    view.cameraId = camera->GetComponentID();
+    RenderViewData view;
+    // An empty raster viewport has no render consumer and may have zero aspect.
+    // Reject it before asking the camera to construct a projection matrix.
+    if (camera.GetPixelWidth() == 0 || camera.GetPixelHeight() == 0)
+        return view;
+    view.view = camera.GetViewMatrix();
+    view.projection = camera.GetProjectionMatrix();
+    view.viewProjection = view.projection * view.view;
+    view.cullingMask = camera.GetCullingMask();
+    view.cameraId = camera.GetComponentID();
+    if (const auto *object = camera.GetGameObject()) {
+        view.cameraObjectId = object->GetID();
+        view.name = object->GetName();
+        if (const auto *scene = object->GetScene()) {
+            view.sceneWorldId = scene->GetWorldId();
+            view.sceneName = scene->GetName();
+        }
+    }
+    view.temporalHistoryRevision = camera.GetTemporalHistoryRevision();
+    view.nearClip = camera.GetNearClip();
+    view.farClip = camera.GetFarClip();
+    view.depth = camera.GetDepth();
+    view.rect = camera.GetRect();
+    view.outputWidth = camera.GetOutputWidth();
+    view.outputHeight = camera.GetOutputHeight();
+    view.pixelWidth = camera.GetPixelWidth();
+    view.pixelHeight = camera.GetPixelHeight();
+    view.clearFlags = camera.GetClearFlags();
+    view.backgroundColor = camera.GetBackgroundColor();
+    view.dithering = camera.GetDithering();
+    view.stopNaNs = camera.GetStopNaNs();
+    view.invertCulling = camera.GetInvertCulling();
+    view.renderToTexture = camera.GetRenderToTexture();
+    view.renderOnDemand = camera.GetRenderOnDemand();
+    view.wantsMemoryOutput = camera.WantsMemoryOutput();
+    view.memoryOutputSize = camera.GetMemoryOutputSize();
+    view.hasAuthoredTargetTexture = camera.HasTargetTexture();
+    view.outputTextureGuid = camera.GetTargetTextureGuid();
+    view.outputTexture = camera.GetOutputTexture();
+    view.outputGeneration = view.outputTexture ? view.outputTexture->Acquire() : nullptr;
     view.valid = true;
-    const auto cameraToWorld = camera->GetCameraToWorldMatrix();
+    const auto cameraToWorld = camera.GetCameraToWorldMatrix();
     view.position = glm::vec3(cameraToWorld[3]);
     view.forward = glm::normalize(glm::vec3(cameraToWorld[2]));
     view.up = glm::normalize(glm::vec3(cameraToWorld[1]));
+    return view;
 }
 
+void SceneRenderExtractor::CapturePrimaryView(RenderWorldFrame &frame, Camera *camera)
+{
+    frame.m_primaryView = camera ? CaptureCameraView(*camera) : RenderViewData{};
+}
+
+void SceneRenderExtractor::CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView)
+{
+    frame.m_views.clear();
+    frame.m_viewIndices.clear();
+    CapturePrimaryView(frame, primary);
+    Camera *editorCamera = nullptr;
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    editorCamera = SceneManager::Instance().GetEditorCameraController().GetCamera();
+#endif
+    Scene *scene = SceneManager::Instance().GetActiveScene();
+    const auto *gamePrimary = scene ? scene->FindGameCamera(editorCamera) : nullptr;
+    const auto append = [&](Camera &camera, bool editor) {
+        RenderViewData view = CaptureCameraView(camera);
+        if (!view.valid)
+            return;
+        view.editorView = editor;
+        view.isMainCamera = !editor && &camera == gamePrimary;
+        frame.m_viewIndices.emplace(view.cameraId, frame.m_views.size());
+        frame.m_views.push_back(std::move(view));
+    };
+    if (scene) {
+        // Includes all loaded/persistent Scene cameras, deterministically
+        // ordered by depth + component ID. Output cameras remain continuous.
+        for (Camera *camera : scene->GetActiveGameCameras(editorCamera))
+            append(*camera, false);
+    }
+    if (includeEditorView && editorCamera)
+        append(*editorCamera, true);
+    if (primary && !frame.FindView(primary->GetComponentID()))
+        append(*primary, primary == editorCamera);
+    if (const auto *captured = primary ? frame.FindView(primary->GetComponentID()) : nullptr)
+        frame.m_primaryView = *captured;
+}
+namespace
+{
+bool SameLightingEnvironment(const SceneEnvironmentSettings &previous, const SceneEnvironmentSettings &current)
+{
+    return previous.skyboxMaterialGuid == current.skyboxMaterialGuid && previous.skyTopColor == current.skyTopColor &&
+           previous.skyHorizonColor == current.skyHorizonColor && previous.skyGroundColor == current.skyGroundColor &&
+           previous.skyExposure == current.skyExposure && previous.skySeason == current.skySeason &&
+           previous.ambientSource == current.ambientSource && previous.ambientIntensity == current.ambientIntensity &&
+           previous.ambientColor == current.ambientColor && previous.ambientSkyColor == current.ambientSkyColor &&
+           previous.ambientEquatorColor == current.ambientEquatorColor &&
+           previous.ambientGroundColor == current.ambientGroundColor;
+}
+} // namespace
+
+void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
+{
+    RenderLightingSource next;
+    SceneManager &manager = SceneManager::Instance();
+    next.lights = CaptureRenderLights();
+    Scene *scene = manager.GetActiveScene();
+    const SceneEnvironmentSettings environment = scene ? scene->GetEnvironment() : SceneEnvironmentSettings{};
+    auto sourceSky =
+        scene ? scene->ResolveSkyboxMaterial() : AssetRegistry::Instance().GetBuiltinMaterial("SkyboxProcedural");
+    if (sourceSky) {
+        sourceSky->BindDependencyGraph(AssetDependencyGraph::Current());
+        manager.ObservePresentationAsset(sourceSky->GetMaterialKey());
+    }
+    if (sourceSky && prepareMaterial)
+        prepareMaterial(sourceSky);
+    auto capturedSky = sourceSky ? sourceSky->CaptureRenderPublication() : nullptr;
+    const auto baseSky = capturedSky;
+    if (m_lighting && m_baseSkybox == baseSky && SameLightingEnvironment(m_lightingEnvironment, environment) &&
+        m_lighting->lights == next.lights) {
+        const auto &panorama = m_lighting->environmentPanorama;
+        if (!panorama || AssetRegistry::Instance().GetAssetContentGeneration(panorama->image.textureGuid) ==
+                             panorama->image.contentGeneration) {
+            // Reusing the lighting still subscribes this publication to its texture.
+            if (panorama)
+                manager.ObservePresentationAsset(panorama->image.textureGuid);
+            frame.m_lighting = m_lighting;
+            return;
+        }
+    }
+    if (environment.skyboxMaterialGuid.empty() && sourceSky) {
+        const auto previous = m_lighting ? m_lighting->skyboxMaterial : nullptr;
+        const auto matchesColor = [&](const char *name, const glm::vec3 &color) {
+            const auto *property = previous ? previous->GetProperty(name) : nullptr;
+            return property && std::holds_alternative<glm::vec4>(property->value) &&
+                   std::get<glm::vec4>(property->value) == glm::vec4(color, 1.0f);
+        };
+        const auto *exposure = previous ? previous->GetProperty("exposure") : nullptr;
+        const auto *season = previous ? previous->GetProperty("season") : nullptr;
+        const bool unchanged = m_baseSkybox == capturedSky && matchesColor("sky_top_color", environment.skyTopColor) &&
+                               matchesColor("sky_horizon_color", environment.skyHorizonColor) &&
+                               matchesColor("ground_color", environment.skyGroundColor) && exposure &&
+                               std::holds_alternative<float>(exposure->value) &&
+                               std::get<float>(exposure->value) == environment.skyExposure && season &&
+                               std::holds_alternative<int>(season->value) &&
+                               std::get<int>(season->value) == environment.skySeason;
+        if (unchanged) {
+            capturedSky = previous;
+        } else {
+            // A private authoring copy prepares this environment override;
+            // published render values are then sealed through the same cache.
+            auto authoredSky = sourceSky->Clone();
+            authoredSky->SetColor("sky_top_color", glm::vec4(environment.skyTopColor, 1.0f));
+            authoredSky->SetColor("sky_horizon_color", glm::vec4(environment.skyHorizonColor, 1.0f));
+            authoredSky->SetColor("ground_color", glm::vec4(environment.skyGroundColor, 1.0f));
+            authoredSky->SetFloat("exposure", environment.skyExposure);
+            authoredSky->SetInt("season", environment.skySeason);
+            capturedSky = authoredSky->CaptureRenderPublication();
+        }
+    }
+    next.skyboxMaterial = capturedSky;
+
+    // Sky light: the Sun's hour and the sky material's season (a Tiny Glade glade or its own colors).
+    // Skies without these properties get the spring/summer glade over the default ground.
+    const auto property = [&](const char *name) { return capturedSky ? capturedSky->GetProperty(name) : nullptr; };
+    const auto skyColor = [&](const char *name, const glm::vec3 &fallback) {
+        const auto *value = property(name);
+        return inx::color::SrgbToLinear(value && std::holds_alternative<glm::vec4>(value->value)
+                                            ? glm::vec3(std::get<glm::vec4>(value->value))
+                                            : fallback);
+    };
+    const SceneEnvironmentSettings defaults;
+    const auto *season = property("season");
+    const auto *exposure = property("exposure");
+    const bool hasSun = !next.lights.empty() && next.lights.front().sun;
+    next.sky = EvaluateSkyLight(
+        season && std::holds_alternative<int>(season->value)
+            ? static_cast<SkySeason>(std::clamp(std::get<int>(season->value), 0, SkySeasonCount - 1))
+            : SkySeason::Flowery,
+        hasSun ? next.lights.front().timeOfDay : 12.0f, skyColor("sky_horizon_color", defaults.skyHorizonColor),
+        skyColor("sky_top_color", defaults.skyTopColor), skyColor("ground_color", defaults.skyGroundColor));
+    const float skyExposure =
+        exposure && std::holds_alternative<float>(exposure->value) ? std::get<float>(exposure->value) : 1.0f;
+    const float dayBrightness = SunSkyLuminance(glm::vec3(next.sky.tint));
+
+    SceneLightCollector ambient;
+    ambient.Clear();
+    using AmbientSource = SceneEnvironmentSettings::AmbientSource;
+    const auto ambientSource = static_cast<AmbientSource>(environment.ambientSource);
+    const bool panoramicSky = capturedSky && capturedSky->GetFragShaderName() == "infernux/skybox/panoramic";
+    if (ambientSource == AmbientSource::Color) {
+        ambient.SetAmbientColor(environment.ambientColor, environment.ambientIntensity);
+    } else if (ambientSource == AmbientSource::Gradient) {
+        ambient.SetAmbientGradient(environment.ambientSkyColor, environment.ambientEquatorColor,
+                                   environment.ambientGroundColor, environment.ambientIntensity);
+    } else if (panoramicSky) {
+        const auto &guid = capturedSky->GetTextureGuid("albedo_map");
+        if (!guid.empty()) {
+            manager.ObservePresentationAsset(guid);
+            const auto tint = inx::color::SrgbToLinear(glm::vec3(capturedSky->GetColor("tint")));
+            const float scale = skyExposure * std::max(0.0f, environment.ambientIntensity);
+            const float turns = capturedSky->GetFloat("rotation") / 360.0f;
+            next.environmentPanorama =
+                RenderEnvironmentPanorama{{guid, AssetRegistry::Instance().GetAssetContentGeneration(guid)},
+                                          glm::vec4(tint * scale, turns - std::floor(turns))};
+        }
+        ambient.SetAmbientGradient(glm::vec3(0.5f), glm::vec3(0.4f), glm::vec3(0.25f),
+                                   environment.ambientIntensity * skyExposure);
+    }
+    const auto &values = ambient.GetLightingUBO();
+    next.ambientSky = values.ambientSkyColor;
+    next.ambientEquator = values.ambientEquatorColor;
+    next.ambientGround = values.ambientGroundColor;
+    const auto apply = [](glm::vec4 &color, const glm::vec4 &key) {
+        color = glm::vec4(ApplySunSky(glm::vec3(color), key), color.w);
+    };
+    if (ambientSource == AmbientSource::Skybox && panoramicSky) {
+        apply(next.ambientSky, next.sky.tint);
+        apply(next.ambientEquator, next.sky.tint);
+        apply(next.ambientGround, next.sky.tint);
+    } else if (ambientSource == AmbientSource::Skybox) {
+        // The sky dome's own light, without its night dimming.
+        const float scale = skyExposure * std::max(0.0f, environment.ambientIntensity);
+        next.ambientSky = glm::vec4(glm::vec3(next.sky.zenith) * scale, 1.0f);
+        next.ambientEquator = glm::vec4(glm::vec3(next.sky.horizon) * scale, 1.0f);
+        next.ambientGround = glm::vec4(glm::vec3(next.sky.ground) * scale, 1.0f);
+    } else if (ambientSource == AmbientSource::Gradient && hasSun) {
+        // Authored gradients follow the Sun's day as the sky does; the ground keeps its color.
+        apply(next.ambientSky, next.sky.zenithTint);
+        apply(next.ambientEquator, next.sky.tint);
+        next.ambientGround = glm::vec4(glm::vec3(next.ambientGround) * dayBrightness, next.ambientGround.w);
+    }
+    if (!m_lighting || !next.SameValues(*m_lighting)) {
+        next.sampling = m_lighting && next.lights == m_lighting->lights ? m_lighting->sampling
+                                                                        : BuildLightSamplingDistribution(next.lights);
+        next.generation = ++m_lightingGeneration;
+        next.UpdateDiffuseHistory(m_lighting.get());
+        m_lighting = std::make_shared<const RenderLightingSource>(std::move(next));
+    }
+    m_lightingEnvironment = environment;
+    m_baseSkybox = baseSky;
+    frame.m_lighting = m_lighting;
+}
+bool SceneRenderExtractor::CaptureMeshPublications(RenderWorldFrame &frame)
+{
+    bool changed = false;
+    for (size_t index = 0; index < frame.m_proxies.size(); ++index) {
+        auto &source = m_sceneSources[index];
+        const auto &live = source.meshRenderer->GetVertexBuffer();
+        auto &value = source.vertexPublication;
+        if (!SameVertexBufferPublication(live.get(), value.get())) {
+            value = live ? live->Freeze() : nullptr;
+            changed = true;
+        }
+        const auto &range = frame.m_proxies[index].cache;
+        const auto end = range.drawCallStart + range.drawCallCount;
+        for (size_t draw = range.drawCallStart; draw < end; ++draw)
+            frame.m_drawCalls.drawCalls[draw].meshVertexBuffer = value;
+    }
+    return changed;
+}
+
+void SceneRenderExtractor::CaptureMaterialPublications(RenderWorldFrame &frame)
+{
+    std::unordered_map<const InxMaterial *, std::weak_ptr<InxMaterial>> materials;
+    std::unordered_map<const RendererParameterBlock *, ParameterPublication> parameters;
+    m_materialPublicationsChanged = false;
+    m_materialAssetPublicationsChanged = false;
+    const auto captureMaterial = [&](const std::shared_ptr<InxMaterial> &source) {
+        if (!source)
+            return std::shared_ptr<InxMaterial>{};
+        const auto sameFrame = materials.find(source.get());
+        if (sameFrame != materials.end())
+            return sameFrame->second.lock();
+        auto value = source->CaptureRenderPublication();
+        const auto previous = m_lastMaterialPublications.find(source.get());
+        if (previous == m_lastMaterialPublications.end() || previous->second.lock() != value) {
+            m_materialPublicationsChanged = true;
+            m_materialAssetPublicationsChanged = true;
+        }
+        materials[source.get()] = value;
+        return value;
+    };
+    const auto captureParameters = [&](const std::shared_ptr<const RendererParameterBlock> &source) {
+        if (!source || source->buffers.empty())
+            return source;
+        if (const auto sameFrame = parameters.find(source.get()); sameFrame != parameters.end())
+            return sameFrame->second.frozen;
+        const auto previous = m_parameterPublications.find(source.get());
+        auto frozen = previous == m_parameterPublications.end() ? nullptr : previous->second.frozen;
+        bool unchanged = frozen && previous->second.source.lock() == source;
+        for (const auto &[name, buffer] : source->buffers) {
+            if (!unchanged)
+                break;
+            const auto found = frozen->buffers.find(name);
+            unchanged = found != frozen->buffers.end() && bool(found->second) == bool(buffer) &&
+                        (!buffer || found->second->GetAllocation() == buffer->GetAllocation());
+        }
+        if (!unchanged) {
+            auto next = std::make_shared<RendererParameterBlock>(*source);
+            for (auto &[name, buffer] : next->buffers)
+                if (buffer && !buffer->GetAllocation()->IsGraphWritable())
+                    buffer = buffer->Freeze();
+            frozen = std::move(next);
+            m_materialPublicationsChanged = true;
+        }
+        parameters.emplace(source.get(), ParameterPublication{source, frozen});
+        return frozen;
+    };
+    for (size_t index = 0; index < frame.m_proxies.size(); ++index) {
+        auto &proxy = frame.m_proxies[index];
+        MeshRenderer *renderer = m_sceneSources[index].meshRenderer;
+        proxy.structural.renderMaterial = captureMaterial(renderer->GetEffectiveMaterial());
+        proxy.structural.renderQueue =
+            proxy.structural.renderMaterial ? proxy.structural.renderMaterial->GetRenderQueue() : 2000;
+        proxy.structural.materialSortKey = reinterpret_cast<uintptr_t>(proxy.structural.renderMaterial.get());
+        const size_t end =
+            std::min(proxy.cache.drawCallStart + proxy.cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
+        for (size_t drawIndex = proxy.cache.drawCallStart; drawIndex < end; ++drawIndex) {
+            auto &draw = frame.m_drawCalls.drawCalls[drawIndex];
+            draw.material = captureMaterial(renderer->GetEffectiveMaterial(draw.materialSlot));
+            draw.parameterBlock = captureParameters(renderer->GetParameterBlock(draw.materialSlot));
+        }
+    }
+    m_lastMaterialPublications.swap(materials);
+    m_parameterPublications.swap(parameters);
+}
 void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
 {
+    std::unordered_map<RenderDrawIdentity, std::shared_ptr<rhi::ComputeBuffer>, RenderDrawIdentityHash> vertexValues;
+    for (auto &source : m_sceneSources)
+        if (source.vertexPublication)
+            vertexValues.emplace(source.identity, std::move(source.vertexPublication));
     frame.m_proxies.clear();
     frame.m_drawCalls = {};
     m_sceneSources.clear();
     m_allRenderersStatic = true;
+    m_uniformPoseContinuity = true;
+    ++m_poseBindingRevision;
+    m_observedMeshBufferDirtyRevision = MeshRenderer::GetGlobalMeshBufferDirtyRevision();
+    bool sawDevicePose = false;
+    uint64_t expectedPoseContinuity = 0;
 
     Scene *activeScene = SceneManager::Instance().GetActiveScene();
     if (!activeScene)
@@ -248,6 +982,24 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
     frame.m_proxies.reserve(meshRenderers.size());
     m_sceneSources.reserve(meshRenderers.size());
 
+    if (activeScene->GetPhysicsBackend() == PhysicsBackend::GPU && SceneManager::Instance().IsPlaying()) {
+        // Before the first device-pose publication these renderers still need
+        // CPU matrices. Read their accepted World poses together; individual
+        // Transform getters would otherwise submit one GPU readback per body.
+        std::vector<Transform *> cpuPoseTransforms;
+        cpuPoseTransforms.reserve(meshRenderers.size());
+        for (MeshRenderer *renderer : meshRenderers) {
+            if (!renderer || !renderer->IsEnabled())
+                continue;
+            auto *object = renderer->GetGameObject();
+            if (!object || !object->IsActiveInHierarchy())
+                continue;
+            if (!renderer->GetDevicePose().HasValue() || renderer->RequiresCpuPoseForGeometry())
+                cpuPoseTransforms.push_back(object->GetTransform());
+        }
+        PhysicsWorld::Instance().PrepareCpuPoseReads(cpuPoseTransforms, true);
+    }
+
     for (MeshRenderer *renderer : meshRenderers) {
         if (!renderer || !renderer->IsEnabled())
             continue;
@@ -256,12 +1008,14 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
         if (!obj || !obj->IsActiveInHierarchy())
             continue;
 
-        if (!obj->IsStatic() || dynamic_cast<SkinnedMeshRenderer *>(renderer) != nullptr)
+        if (!obj->IsStatic() || renderer->GetPoseBuffer() || dynamic_cast<SkinnedMeshRenderer *>(renderer) != nullptr)
             m_allRenderersStatic = false;
 
         uint32_t objectLayerBit = 1u << static_cast<uint32_t>(obj->GetLayer());
 
-        renderer->RefreshProceduralGeometry(obj->GetTransform()->GetWorldMatrix());
+        RenderProxy renderable;
+        renderable.frame.devicePose = CaptureDevicePose(*renderer);
+        const auto cpuPose = ReadCpuRenderPose(*renderer, *obj->GetTransform(), renderable.frame.devicePose.HasValue());
 
         // Check if renderer has inline mesh, asset mesh, or mesh reference
         if (!renderer->HasMeshAsset() && !renderer->HasInlineMesh() && !renderer->GetMesh().IsValid())
@@ -269,23 +1023,47 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
 
         if (auto *skin = dynamic_cast<SkinnedMeshRenderer *>(renderer); skin && !skin->HasRuntimeSkinnedMesh())
             continue;
-        RenderProxy renderable;
         renderable.structural.objectId = obj->GetID();
         renderable.structural.layerMask = objectLayerBit;
-        renderable.structural.isStatic = obj->IsStatic() && dynamic_cast<SkinnedMeshRenderer *>(renderer) == nullptr;
+        renderable.structural.isStatic =
+            obj->IsStatic() && !renderer->GetPoseBuffer() && dynamic_cast<SkinnedMeshRenderer *>(renderer) == nullptr;
         renderable.structural.identity = RenderProxyHandle::FromScene(obj->GetHandle(), renderer->GetHandle());
-        const glm::mat4 objectWorldMatrix = obj->GetTransform()->GetWorldMatrix();
-        renderable.frame.worldMatrix = renderer->ResolveRenderWorldMatrix(objectWorldMatrix);
-        renderable.frame.boundsWorldMatrix = renderer->ResolveBoundsWorldMatrix(objectWorldMatrix);
+        if (cpuPose) {
+            renderable.frame.worldMatrix = cpuPose->render;
+            renderable.frame.boundsWorldMatrix = cpuPose->bounds;
+        } else {
+            renderable.frame.worldMatrix = ReadDevicePoseTopologySeed(*renderer, *obj->GetTransform());
+        }
         renderable.structural.renderMaterial = renderer->GetEffectiveMaterial();
         renderable.structural.renderQueue =
             renderable.structural.renderMaterial ? renderable.structural.renderMaterial->GetRenderQueue() : 2000;
         renderable.structural.materialSortKey = reinterpret_cast<uintptr_t>(renderable.structural.renderMaterial.get());
 
         SceneRenderSource source;
+        source.identity = renderable.structural.identity.MakeDrawIdentity();
+        if (const auto previous = vertexValues.find(source.identity); previous != vertexValues.end())
+            source.vertexPublication = std::move(previous->second);
         source.meshRenderer = renderer;
         source.transform = obj->GetTransform();
         source.skinnedRenderer = dynamic_cast<SkinnedMeshRenderer *>(renderer);
+        source.cachedPlainMeshRenderer = (typeid(*renderer) == typeid(MeshRenderer));
+        source.cachedParameterRevision = renderer->m_parameterRevision;
+        source.cachedPoseSource = renderer->GetPoseBuffer().get();
+        source.cachedPoseElement = renderer->m_poseElement;
+        source.cachedPoseContinuity = renderer->m_poseContinuity;
+        renderable.cache.lastWorldMatrixSerial =
+            (source.transform && !source.transform->Store().GetWorldMatrixDirty(source.transform->GetECSHandle()))
+                ? source.transform->GetWorldMatrixSerial()
+                : 0u;
+        source.cachedIsStatic = renderable.structural.isStatic;
+        if (source.cachedPoseSource) {
+            if (!sawDevicePose) {
+                sawDevicePose = true;
+                expectedPoseContinuity = source.cachedPoseContinuity;
+            } else if (source.cachedPoseContinuity != expectedPoseContinuity) {
+                m_uniformPoseContinuity = false;
+            }
+        }
         if (renderer->HasInlineMesh()) {
             CaptureOrReferenceInlineMesh(*renderer, source.inlineVertices, source.inlineIndices,
                                          source.inlineMeshOwner);
@@ -293,9 +1071,11 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
         }
 
         // Get world-space bounding box for frustum culling — reuse the world matrix
-        glm::vec3 boundsMin, boundsMax;
-        renderer->ComputeWorldBounds(renderable.frame.boundsWorldMatrix, boundsMin, boundsMax);
-        renderable.frame.worldBounds = AABB(boundsMin, boundsMax);
+        if (cpuPose) {
+            glm::vec3 boundsMin, boundsMax;
+            renderer->ComputeWorldBounds(cpuPose->bounds, boundsMin, boundsMax);
+            renderable.frame.worldBounds = AABB(boundsMin, boundsMax);
+        }
         // RenderWorld is shared by every camera. Visibility is intentionally
         // not stored here; each camera derives and caches its own renderer list.
         renderable.frame.visible = true;
@@ -314,6 +1094,273 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
     // Optimization: skip bounds recomputation and heavy draw-call patching
     // for objects whose world transform has not changed since last frame.
     m_visibleCount = 0;
+    m_allRenderersStatic = true;
+    const bool contentUnchanged = !m_hasPrivateInlineMeshes &&
+                                  SceneManager::Instance().GetRenderContentRevision() == frame.m_sourceContentRevision;
+    const bool meshMaterialUnchanged =
+        !m_hasPrivateInlineMeshes &&
+        SceneManager::Instance().GetRenderMeshMaterialRevision() == frame.m_sourceMeshMaterialRevision;
+    const bool transformUnchanged = SceneManager::Instance().GetRenderTransformRevision() == frame.m_transformRevision;
+    const uint64_t currentMeshDirtyRevision = MeshRenderer::GetGlobalMeshBufferDirtyRevision();
+
+    // Reuse draw records when only the GPU RenderPoseBuffer has changed:
+    // resolve live RenderPoseValue handles once from m_previousPoseValues without touching
+    // scattered MeshRenderer* or Transform* heap objects.
+    bool sparseNonPoseTransformsReady = transformUnchanged;
+    if (!sparseNonPoseTransformsReady && contentUnchanged && meshMaterialUnchanged && !m_hasSkinnedRenderers &&
+        m_nonPoseRenderableIndicesValid && m_nonPoseRenderableIndices.size() * 8 <= frame.m_proxies.size()) {
+        sparseNonPoseTransformsReady = true;
+        for (const size_t idx : m_nonPoseRenderableIndices) {
+            SceneRenderSource &src = m_sceneSources[idx];
+            MeshRenderer *mr = src.meshRenderer;
+            Transform *tf = src.transform;
+            if (!mr || !tf || mr->GetPoseBuffer() || (mr->HasInlineMesh() && !mr->HasSharedInlineMesh()) ||
+                mr->HasRawMeshBufferDirty()) {
+                sparseNonPoseTransformsReady = false;
+                break;
+            }
+            auto &renderable = frame.m_proxies[idx];
+            auto &frameData = renderable.frame;
+            auto &cache = renderable.cache;
+            if (frameData.devicePose.HasValue()) {
+                sparseNonPoseTransformsReady = false;
+                break;
+            }
+            renderable.structural.isStatic = mr->GetGameObject()->IsStatic();
+            if (cache.lastWorldMatrixSerial != 0 && !tf->Store().GetWorldMatrixDirty(tf->GetECSHandle()) &&
+                cache.lastWorldMatrixSerial == tf->GetWorldMatrixSerial()) {
+                continue;
+            }
+            const auto cpuPose = ReadCpuRenderPose(*mr, *tf, false);
+            cache.lastWorldMatrixSerial =
+                !tf->Store().GetWorldMatrixDirty(tf->GetECSHandle()) ? tf->GetWorldMatrixSerial() : 0u;
+            const glm::mat4 worldMat = cpuPose ? cpuPose->render : glm::mat4(1);
+            const glm::mat4 boundsMat = cpuPose ? cpuPose->bounds : glm::mat4(1);
+            const bool renderChanged = std::memcmp(&worldMat, &frameData.worldMatrix, sizeof(glm::mat4)) != 0;
+            const bool boundsChanged = std::memcmp(&boundsMat, &frameData.boundsWorldMatrix, sizeof(glm::mat4)) != 0;
+            if (!renderChanged && !boundsChanged)
+                continue;
+            if (boundsChanged) {
+                const bool translationOnly =
+                    std::memcmp(&boundsMat[0], &frameData.boundsWorldMatrix[0], sizeof(glm::vec4) * 3) == 0;
+                const glm::vec3 delta = glm::vec3(boundsMat[3] - frameData.boundsWorldMatrix[3]);
+                frameData.boundsWorldMatrix = boundsMat;
+                if (translationOnly) {
+                    frameData.worldBounds.min += delta;
+                    frameData.worldBounds.max += delta;
+                } else {
+                    glm::vec3 bmin, bmax;
+                    mr->ComputeWorldBounds(boundsMat, bmin, bmax);
+                    frameData.worldBounds = AABB(bmin, bmax);
+                }
+            }
+            if (renderChanged)
+                frameData.worldMatrix = worldMat;
+            frameData.visible = true;
+            if (cache.drawCallCount > 0) {
+                const size_t drawCallEnd =
+                    std::min(cache.drawCallStart + cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
+                const glm::mat4 drawWorldMat = mr->ResolveSubmeshWorldMatrix(worldMat);
+                for (size_t dcIdx = cache.drawCallStart; dcIdx < drawCallEnd; ++dcIdx) {
+                    DrawCall &dc = frame.m_drawCalls.drawCalls[dcIdx];
+                    dc.isStatic = renderable.structural.isStatic;
+                    dc.worldMatrix = drawWorldMat;
+                    dc.worldBounds = frameData.worldBounds;
+                    dc.frustumVisible = true;
+                    dc.forceBufferUpdate = false;
+                }
+            }
+        }
+    }
+    const bool canUseCachedPoseBindings = contentUnchanged && sparseNonPoseTransformsReady && !m_hasSkinnedRenderers &&
+                                          currentMeshDirtyRevision == m_observedMeshBufferDirtyRevision &&
+                                          !m_previousPoseValues.empty() &&
+                                          std::all_of(m_previousPoseValues.begin(), m_previousPoseValues.end(),
+                                                      [](const auto &entry) { return !entry.second.source.expired(); });
+    if (canUseCachedPoseBindings) {
+        for (const auto &[poseSrc, prevPub] : m_previousPoseValues) {
+            auto locked = prevPub.source.lock();
+            auto val = locked->Acquire();
+            if (val != prevPub.value)
+                ++m_poseRevision;
+            m_framePoseValues.emplace(poseSrc, PosePublication{prevPub.source, std::move(val)});
+        }
+        const RenderPoseBuffer *singleSrc = m_framePoseValues.size() == 1 ? m_framePoseValues.begin()->first : nullptr;
+        const auto singleVal = singleSrc ? m_framePoseValues.begin()->second.value : nullptr;
+        if (singleSrc && m_uniformPoseContinuity && m_nonPoseRenderableIndicesValid &&
+            m_nonPoseRenderableIndices.size() < frame.m_proxies.size() &&
+            frame.m_ownedPoseBindingRevision == m_poseBindingRevision) {
+            for (auto &proxy : frame.m_proxies) {
+                if (proxy.frame.devicePose.value && proxy.frame.devicePose.value.get() != singleVal.get())
+                    proxy.frame.devicePose.value = singleVal;
+            }
+            for (DrawCall &dc : frame.m_drawCalls.drawCalls) {
+                if (dc.devicePose.value && dc.devicePose.value.get() != singleVal.get())
+                    dc.devicePose.value = singleVal;
+            }
+            m_allRenderersStatic = false;
+            m_visibleCount = frame.m_proxies.size();
+            return;
+        }
+        for (size_t renderableIndex = 0; renderableIndex < frame.m_proxies.size(); ++renderableIndex) {
+            auto &renderable = frame.m_proxies[renderableIndex];
+            auto &frameData = renderable.frame;
+            const auto &cache = renderable.cache;
+            const SceneRenderSource &source = m_sceneSources[renderableIndex];
+            if (source.cachedPoseSource) {
+                const auto &poseVal = (source.cachedPoseSource == singleSrc)
+                                          ? singleVal
+                                          : m_framePoseValues.at(source.cachedPoseSource).value;
+                if (frameData.devicePose.value.get() != poseVal.get())
+                    frameData.devicePose.value = poseVal;
+                frameData.devicePose.element = source.cachedPoseElement;
+                frameData.devicePose.continuity = source.cachedPoseContinuity;
+                renderable.structural.isStatic = false;
+                m_allRenderersStatic = false;
+                frameData.visible = true;
+                const size_t drawCallEnd =
+                    std::min(cache.drawCallStart + cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
+                for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex) {
+                    DrawCall &dc = frame.m_drawCalls.drawCalls[drawCallIndex];
+                    if (dc.devicePose.value.get() != poseVal.get())
+                        dc.devicePose.value = poseVal;
+                    dc.devicePose.element = source.cachedPoseElement;
+                    dc.devicePose.continuity = source.cachedPoseContinuity;
+                    dc.isStatic = false;
+                    dc.forceBufferUpdate = false;
+                }
+            } else {
+                m_allRenderersStatic &= renderable.structural.isStatic;
+                frameData.visible = true;
+            }
+            ++m_visibleCount;
+        }
+        return;
+    }
+
+    Scene *activeScene = SceneManager::Instance().GetActiveScene();
+    const bool cpuPhysicsWorld = activeScene && activeScene->GetRuntimeWorld() &&
+                                 activeScene->GetRuntimeWorld()->GetPhysicsBackend() == PhysicsBackend::CPU;
+
+    if (cpuPhysicsWorld && contentUnchanged && !m_hasSkinnedRenderers &&
+        currentMeshDirtyRevision == m_observedMeshBufferDirtyRevision && m_previousPoseValues.empty() &&
+        frame.m_proxies.size() >= 1024 && JobSystem::IsAvailable() && !JobSystem::Get().IsInline()) {
+        if (auto *rw = activeScene->GetRuntimeWorld(); rw && rw->stores.transforms)
+            rw->stores.transforms->SyncSceneWorldMatrices(activeScene);
+        std::atomic<bool> sawUnexpectedPose{false};
+        std::atomic<bool> allStatic{true};
+        std::atomic<size_t> visibleTotal{0};
+        const uint32_t totalCount = static_cast<uint32_t>(frame.m_proxies.size());
+        JobSystem::Get().ParallelForChunks(
+            totalCount, 512u,
+            [&](uint32_t begin, uint32_t end) {
+                size_t localVisible = 0;
+                bool localAllStatic = true;
+                for (uint32_t idx = begin; idx < end; ++idx) {
+                    SceneRenderSource &source = m_sceneSources[idx];
+                    MeshRenderer *mr = source.meshRenderer;
+                    Transform *transform = source.transform;
+                    if (!mr || !transform)
+                        continue;
+                    if (mr->GetPoseBuffer()) {
+                        sawUnexpectedPose.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    auto &renderable = frame.m_proxies[idx];
+                    auto &frameData = renderable.frame;
+                    auto &cache = renderable.cache;
+                    const bool poseAuthorityChanged = frameData.devicePose.HasValue();
+                    if (poseAuthorityChanged)
+                        frameData.devicePose = {};
+                    if (source.cachedPoseSource != nullptr || source.cachedPoseElement != 0 ||
+                        source.cachedPoseContinuity != 0) {
+                        source.cachedPoseSource = nullptr;
+                        source.cachedPoseElement = 0;
+                        source.cachedPoseContinuity = 0;
+                    }
+                    renderable.structural.isStatic = mr->GetGameObject()->IsStatic();
+                    localAllStatic &= renderable.structural.isStatic;
+                    if (!poseAuthorityChanged && ((transformUnchanged && renderable.structural.isStatic) ||
+                                                  (!mr->HasInlineMesh() && cache.lastWorldMatrixSerial != 0 &&
+                                                   !transform->Store().GetWorldMatrixDirty(transform->GetECSHandle()) &&
+                                                   cache.lastWorldMatrixSerial == transform->GetWorldMatrixSerial()))) {
+                        frameData.visible = true;
+                        ++localVisible;
+                        continue;
+                    }
+                    const glm::mat4 &rawWorld = transform->GetWorldMatrix();
+                    const glm::mat4 worldMatrix = mr->ResolveRenderWorldMatrix(rawWorld);
+                    const glm::mat4 boundsWorldMatrix = mr->ResolveBoundsWorldMatrix(rawWorld);
+                    cache.lastWorldMatrixSerial = transform->GetWorldMatrixSerial();
+                    const bool renderTransformChanged =
+                        poseAuthorityChanged ||
+                        std::memcmp(&worldMatrix, &frameData.worldMatrix, sizeof(glm::mat4)) != 0;
+                    const bool boundsTransformChanged =
+                        poseAuthorityChanged ||
+                        std::memcmp(&boundsWorldMatrix, &frameData.boundsWorldMatrix, sizeof(glm::mat4)) != 0;
+                    if (boundsTransformChanged) {
+                        const bool translationOnly =
+                            !poseAuthorityChanged && std::memcmp(&boundsWorldMatrix[0], &frameData.boundsWorldMatrix[0],
+                                                                 sizeof(glm::vec4) * 3) == 0;
+                        const glm::vec3 translationDelta =
+                            glm::vec3(boundsWorldMatrix[3] - frameData.boundsWorldMatrix[3]);
+                        frameData.boundsWorldMatrix = boundsWorldMatrix;
+                        if (translationOnly) {
+                            frameData.worldBounds.min += translationDelta;
+                            frameData.worldBounds.max += translationDelta;
+                        } else {
+                            glm::vec3 bmin, bmax;
+                            mr->ComputeWorldBounds(boundsWorldMatrix, bmin, bmax);
+                            frameData.worldBounds = AABB(bmin, bmax);
+                        }
+                    }
+                    if (renderTransformChanged)
+                        frameData.worldMatrix = worldMatrix;
+                    frameData.visible = true;
+                    if (cache.drawCallCount > 0 &&
+                        (renderTransformChanged || boundsTransformChanged || poseAuthorityChanged)) {
+                        const size_t drawCallEnd =
+                            std::min(cache.drawCallStart + cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
+                        const glm::mat4 drawWorldMatrix = mr->ResolveSubmeshWorldMatrix(worldMatrix);
+                        for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex) {
+                            DrawCall &dc = frame.m_drawCalls.drawCalls[drawCallIndex];
+                            if (poseAuthorityChanged)
+                                dc.devicePose = {};
+                            dc.isStatic = renderable.structural.isStatic;
+                            dc.worldMatrix = drawWorldMatrix;
+                            dc.worldBounds = frameData.worldBounds;
+                            dc.frustumVisible = true;
+                            dc.forceBufferUpdate = false;
+                        }
+                    }
+                    ++localVisible;
+                }
+                visibleTotal.fetch_add(localVisible, std::memory_order_relaxed);
+                if (!localAllStatic)
+                    allStatic.store(false, std::memory_order_relaxed);
+            },
+            JobDomain::Render, JobPriority::High);
+
+        if (!sawUnexpectedPose.load(std::memory_order_relaxed)) {
+            m_visibleCount = visibleTotal.load(std::memory_order_relaxed);
+            m_allRenderersStatic = allStatic.load(std::memory_order_relaxed);
+            m_uniformPoseContinuity = true;
+            if (!m_nonPoseRenderableIndicesValid) {
+                m_nonPoseRenderableIndices.resize(frame.m_proxies.size());
+                for (size_t idx = 0; idx < frame.m_proxies.size(); ++idx)
+                    m_nonPoseRenderableIndices[idx] = idx;
+                m_nonPoseRenderableIndicesValid = true;
+            }
+            m_observedMeshBufferDirtyRevision = currentMeshDirtyRevision;
+            return;
+        }
+        m_visibleCount = 0;
+        m_allRenderersStatic = true;
+    }
+    bool anyPoseBindingChanged = false;
+    bool sawDevicePose = false;
+    uint64_t expectedPoseContinuity = 0;
+    m_uniformPoseContinuity = true;
 
     for (size_t renderableIndex = 0; renderableIndex < frame.m_proxies.size(); ++renderableIndex) {
         auto &renderable = frame.m_proxies[renderableIndex];
@@ -327,18 +1374,86 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
         if (!transform)
             continue;
 
-        mr->RefreshProceduralGeometry(transform->GetWorldMatrix());
+        const bool hadDevicePose = frameData.devicePose.HasValue();
+        CaptureDevicePoseInto(*mr, frameData.devicePose);
+        const auto *livePoseSource = mr->GetPoseBuffer().get();
+        if (source.cachedPoseSource != livePoseSource || source.cachedPoseElement != frameData.devicePose.element ||
+            source.cachedPoseContinuity != frameData.devicePose.continuity) {
+            source.cachedPoseSource = livePoseSource;
+            source.cachedPoseElement = frameData.devicePose.element;
+            source.cachedPoseContinuity = frameData.devicePose.continuity;
+            anyPoseBindingChanged = true;
+        }
+        if (livePoseSource) {
+            if (!sawDevicePose) {
+                sawDevicePose = true;
+                expectedPoseContinuity = source.cachedPoseContinuity;
+            } else if (source.cachedPoseContinuity != expectedPoseContinuity) {
+                m_uniformPoseContinuity = false;
+            }
+        }
+        const bool poseAuthorityChanged = hadDevicePose != frameData.devicePose.HasValue();
+        const bool rendererContentUnchanged =
+            contentUnchanged || (meshMaterialUnchanged && source.cachedPlainMeshRenderer && !mr->HasInlineMesh() &&
+                                 source.cachedParameterRevision == mr->m_parameterRevision);
 
-        const glm::mat4 objectWorldMatrix = transform->GetWorldMatrix();
-        const glm::mat4 worldMatrix = mr->ResolveRenderWorldMatrix(objectWorldMatrix);
-        const glm::mat4 boundsWorldMatrix = mr->ResolveBoundsWorldMatrix(objectWorldMatrix);
+        // Reuse the draw records when only the GPU rigid-body pose handle changes.
+        if (rendererContentUnchanged && !poseAuthorityChanged && frameData.devicePose.HasValue() &&
+            !source.skinnedRenderer && (!mr->HasRawMeshBufferDirty() || !mr->ConsumeMeshBufferDirty())) {
+            renderable.structural.isStatic = false;
+            m_allRenderersStatic = false;
+            frameData.visible = true;
+            const size_t drawCallEnd =
+                std::min(cache.drawCallStart + cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
+            for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex) {
+                DrawCall &dc = frame.m_drawCalls.drawCalls[drawCallIndex];
+                if (dc.devicePose.value.get() != frameData.devicePose.value.get())
+                    dc.devicePose.value = frameData.devicePose.value;
+                dc.devicePose.element = frameData.devicePose.element;
+                dc.devicePose.continuity = frameData.devicePose.continuity;
+                dc.isStatic = false;
+                dc.forceBufferUpdate = false;
+            }
+            ++m_visibleCount;
+            continue;
+        }
+
+        if (rendererContentUnchanged && transformUnchanged && !poseAuthorityChanged &&
+            !frameData.devicePose.HasValue() && renderable.structural.isStatic && !source.skinnedRenderer &&
+            !mr->HasRawMeshBufferDirty()) {
+            frameData.visible = true;
+            ++m_visibleCount;
+            continue;
+        }
+
+        if (cpuPhysicsWorld && rendererContentUnchanged && !poseAuthorityChanged && !frameData.devicePose.HasValue() &&
+            !source.skinnedRenderer && !mr->HasRawMeshBufferDirty() && !mr->HasInlineMesh() &&
+            cache.lastWorldMatrixSerial != 0 && !transform->Store().GetWorldMatrixDirty(transform->GetECSHandle()) &&
+            cache.lastWorldMatrixSerial == transform->GetWorldMatrixSerial()) {
+            m_allRenderersStatic &= renderable.structural.isStatic;
+            frameData.visible = true;
+            ++m_visibleCount;
+            continue;
+        }
+
+        renderable.structural.isStatic =
+            mr->GetGameObject()->IsStatic() && !source.skinnedRenderer && !frameData.devicePose.HasValue();
+        m_allRenderersStatic &= renderable.structural.isStatic;
+
+        const auto cpuPose = ReadCpuRenderPose(*mr, *transform, frameData.devicePose.HasValue());
+        cache.lastWorldMatrixSerial =
+            !transform->Store().GetWorldMatrixDirty(transform->GetECSHandle()) ? transform->GetWorldMatrixSerial() : 0u;
+        const glm::mat4 worldMatrix = cpuPose ? cpuPose->render : frameData.worldMatrix;
+        const glm::mat4 boundsWorldMatrix = cpuPose ? cpuPose->bounds : glm::mat4(1);
 
         // World-space resident vertices deliberately render with an identity
         // matrix, while their conservative bounds still follow the object's
         // Transform anchor. Track those two matrices independently so the
         // fast path cannot freeze culling, picking, or editor handles.
-        const bool renderTransformChanged = std::memcmp(&worldMatrix, &frameData.worldMatrix, sizeof(glm::mat4)) != 0;
+        const bool renderTransformChanged =
+            poseAuthorityChanged || std::memcmp(&worldMatrix, &frameData.worldMatrix, sizeof(glm::mat4)) != 0;
         const bool boundsTransformChanged =
+            poseAuthorityChanged ||
             std::memcmp(&boundsWorldMatrix, &frameData.boundsWorldMatrix, sizeof(glm::mat4)) != 0;
         const bool dynamicSkinBounds = source.skinnedRenderer && source.skinnedRenderer->HasRuntimeSkinnedMesh();
         const bool bufferDirty = mr->ConsumeMeshBufferDirty();
@@ -346,14 +1461,12 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
             std::min(cache.drawCallStart + cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
         bool inlinePublicationChanged = false;
         if (mr->HasInlineMesh()) {
-            const auto &resident = mr->GetVertexBuffer();
             const uint64_t version = mr->GetInlineMeshVersion();
             inlinePublicationChanged = source.inlineMeshVersion != version;
             for (size_t drawCallIndex = cache.drawCallStart;
                  !inlinePublicationChanged && drawCallIndex < cachedDrawCallEnd; ++drawCallIndex) {
                 const DrawCall &draw = frame.m_drawCalls.drawCalls[drawCallIndex];
-                inlinePublicationChanged =
-                    draw.meshRuntimeVersion != version || draw.meshVertexBuffer.get() != resident.get();
+                inlinePublicationChanged = draw.meshRuntimeVersion != version;
             }
         }
         const bool geometryPublicationChanged = bufferDirty || inlinePublicationChanged;
@@ -366,9 +1479,14 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
         // remains unchanged (LineRenderer world-space trails are the common
         // case). Their cached bounds must follow the content publication or
         // per-camera frustum culling will keep testing the previous shape.
-        if (boundsTransformChanged || geometryPublicationChanged || dynamicSkinBounds) {
+        if (!cpuPose) {
+            // Device model and bounds drive visibility. The CPU matrix seeds
+            // the ray TLAS partition without forcing a physics pose readback.
+            frameData.boundsWorldMatrix = boundsWorldMatrix;
+            frameData.worldBounds = {};
+        } else if (boundsTransformChanged || geometryPublicationChanged || dynamicSkinBounds) {
             const bool translationOnly =
-                boundsTransformChanged && !geometryPublicationChanged &&
+                boundsTransformChanged && !poseAuthorityChanged && !geometryPublicationChanged &&
                 std::memcmp(&boundsWorldMatrix[0], &frameData.boundsWorldMatrix[0], sizeof(glm::vec4) * 3) == 0;
             const glm::vec3 translationDelta = glm::vec3(boundsWorldMatrix[3] - frameData.boundsWorldMatrix[3]);
             frameData.boundsWorldMatrix = boundsWorldMatrix;
@@ -388,6 +1506,12 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
         frameData.visible = true;
 
         if (cache.drawCallCount > 0) {
+            if (rendererContentUnchanged && !poseAuthorityChanged && !renderTransformChanged &&
+                !boundsTransformChanged && !geometryPublicationChanged && !dynamicSkinBounds &&
+                !source.skinnedRenderer) {
+                ++m_visibleCount;
+                continue;
+            }
             const size_t drawCallEnd = cachedDrawCallEnd;
             auto *skinned = source.skinnedRenderer;
             const auto pose =
@@ -402,10 +1526,21 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
 
             for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex) {
                 DrawCall &dc = frame.m_drawCalls.drawCalls[drawCallIndex];
-                dc.material = mr->GetEffectiveMaterial(dc.materialSlot);
-                dc.parameterBlock = mr->GetParameterBlock(dc.materialSlot);
-                dc.castsShadows = mr->CastsShadows();
-                dc.receivesShadows = mr->ReceivesShadows();
+                dc.devicePose = frameData.devicePose;
+                dc.isStatic = renderable.structural.isStatic;
+                dc.isLineGeometry = mr->IsLineGeometry();
+                if (!meshMaterialUnchanged) {
+                    auto effectiveMat = mr->GetEffectiveMaterial(dc.materialSlot);
+                    if (dc.material.get() != effectiveMat.get())
+                        dc.material = std::move(effectiveMat);
+                    dc.castsShadows = mr->CastsShadows();
+                    dc.receivesShadows = mr->ReceivesShadows();
+                }
+                if (!rendererContentUnchanged) {
+                    auto paramBlock = mr->GetParameterBlock(dc.materialSlot);
+                    if (dc.parameterBlock.get() != paramBlock.get())
+                        dc.parameterBlock = std::move(paramBlock);
+                }
                 // A rebuilt procedural mesh frequently reuses the freed heap
                 // block of its previous build, so EnsureObjectBuffers' pointer
                 // + size fast path cannot detect the content change on its
@@ -428,6 +1563,7 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
                     dc.vertexStart = 0;
                 }
             }
+            source.cachedParameterRevision = mr->m_parameterRevision;
 
             if (renderTransformChanged || boundsTransformChanged || geometryPublicationChanged || dynamicSkinBounds) {
                 // Full patch: transform/bounds changed or dynamic mesh data
@@ -456,6 +1592,19 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
             ++m_visibleCount;
         }
     }
+
+    if (anyPoseBindingChanged)
+        ++m_poseBindingRevision;
+    if (anyPoseBindingChanged || !m_nonPoseRenderableIndicesValid) {
+        m_nonPoseRenderableIndices.clear();
+        for (size_t idx = 0; idx < m_sceneSources.size(); ++idx) {
+            const auto &src = m_sceneSources[idx];
+            if (!src.cachedPoseSource || (src.meshRenderer && src.meshRenderer->RequiresCpuPoseForGeometry()))
+                m_nonPoseRenderableIndices.push_back(idx);
+        }
+        m_nonPoseRenderableIndicesValid = true;
+    }
+    m_observedMeshBufferDirtyRevision = currentMeshDirtyRevision;
 }
 
 void SceneRenderExtractor::SortRenderables(RenderWorldFrame &frame)
@@ -485,6 +1634,14 @@ void SceneRenderExtractor::SortRenderables(RenderWorldFrame &frame)
     }
     frame.m_proxies = std::move(sortedProxies);
     m_sceneSources = std::move(sortedSources);
+    m_nonPoseRenderableIndices.clear();
+    for (size_t idx = 0; idx < m_sceneSources.size(); ++idx) {
+        const auto &src = m_sceneSources[idx];
+        if (!src.cachedPoseSource || (src.meshRenderer && src.meshRenderer->RequiresCpuPoseForGeometry()))
+            m_nonPoseRenderableIndices.push_back(idx);
+    }
+    m_nonPoseRenderableIndicesValid = true;
+    m_observedMeshBufferDirtyRevision = MeshRenderer::GetGlobalMeshBufferDirtyRevision();
 }
 
 // ============================================================================
@@ -567,6 +1724,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.receivesShadows = renderer->ReceivesShadows();
             dc.isStatic = structural.isStatic;
             dc.worldBounds = frame.worldBounds;
+            dc.devicePose = frame.devicePose;
             dc.meshVertices = &objVertices;
             dc.meshIndices = &objIndices;
             dc.meshIndexFormat = drawIndexFormat;
@@ -593,6 +1751,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.receivesShadows = renderer->ReceivesShadows();
             dc.isStatic = structural.isStatic;
             dc.worldBounds = frame.worldBounds;
+            dc.devicePose = frame.devicePose;
             dc.meshVertices = &objVertices;
             dc.meshIndices = &objIndices;
             dc.meshIndexFormat = drawIndexFormat;
@@ -639,6 +1798,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
                 dc.receivesShadows = renderer->ReceivesShadows();
                 dc.isStatic = structural.isStatic;
                 dc.worldBounds = frame.worldBounds;
+                dc.devicePose = frame.devicePose;
                 dc.meshVertices = &objVertices;
                 dc.meshIndices = &objIndices;
                 dc.meshIndexFormat = drawIndexFormat;
@@ -676,7 +1836,9 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
         dc.castsShadows = renderer->CastsShadows();
         dc.receivesShadows = renderer->ReceivesShadows();
         dc.isStatic = structural.isStatic;
+        dc.isLineGeometry = renderer->IsLineGeometry();
         dc.worldBounds = frame.worldBounds;
+        dc.devicePose = frame.devicePose;
         dc.meshVertices = &objVertices;
         dc.meshIndices = &objIndices;
         dc.meshDataOwner = source.inlineMeshOwner;
@@ -690,7 +1852,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
     }
 }
 
-void SceneRenderExtractor::RebuildDrawCalls(RenderWorldFrame &frame)
+void SceneRenderExtractor::RebuildDrawCalls(RenderWorldFrame &frame, RenderWorldSnapshot &publication)
 {
     DrawCallResult result;
     result.drawCalls.reserve(frame.m_drawCalls.drawCalls.empty() ? frame.m_proxies.size()
@@ -706,6 +1868,11 @@ void SceneRenderExtractor::RebuildDrawCalls(RenderWorldFrame &frame)
         bool bufferDirty = renderer->ConsumeMeshBufferDirty();
         renderable.cache.drawCallStart = result.drawCalls.size();
         EmitDrawCallsForRenderable(result, renderable, source, renderable.frame.visible, bufferDirty);
+        const uint64_t lifetime = renderable.structural.identity.source.generation;
+        for (size_t drawIndex = renderable.cache.drawCallStart; drawIndex < result.drawCalls.size(); ++drawIndex) {
+            auto &draw = result.drawCalls[drawIndex];
+            draw.surfaceId = publication.SurfaceId(lifetime, draw.identity.primitiveIndex);
+        }
         renderable.cache.drawCallCount = result.drawCalls.size() - renderable.cache.drawCallStart;
     }
 

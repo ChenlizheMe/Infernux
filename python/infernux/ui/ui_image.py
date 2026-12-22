@@ -94,8 +94,33 @@ class UIImage(InxUIScreenComponent):
     )
 
     def _image_texture_source(self):
-        """Keep static image draws on the GPU asset cache, not CPU pixel loads."""
+        """Keep static image draws on the GPU asset cache, or return live TensorImageSource."""
+        tensor_src = self.__dict__.get("_tensor_source")
+        if tensor_src is not None:
+            return tensor_src
         return ui_sampled_texture_source(self, type(self).texture)
+
+    def set_tensor(self, tensor, *, normalize: bool = False, flip_y: bool = False):
+        """Bind a live ``nn.Tensor`` directly to this ``UIImage`` with zero disk round-trip."""
+        from .neural_ui import TensorImageSource
+        from .ui_render_revision import mark_runtime_ui_dirty
+
+        if tensor is None:
+            self.__dict__.pop("_tensor_source", None)
+            mark_runtime_ui_dirty(self, binding=True)
+            return None
+        existing = self.__dict__.get("_tensor_source")
+        if existing is not None and existing.normalize == bool(normalize) and existing.flip_y == bool(flip_y):
+            existing.update(tensor)
+            src = existing
+        else:
+            src = TensorImageSource(tensor, normalize=normalize, flip_y=flip_y)
+            object.__setattr__(self, "_tensor_source", src)
+        mark_runtime_ui_dirty(self, binding=True)
+        return src
+
+    def get_tensor_source(self):
+        return self.__dict__.get("_tensor_source")
 
     def on_validate(self):
         super().on_validate()

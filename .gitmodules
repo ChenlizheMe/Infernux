@@ -1,9 +1,6 @@
 [submodule "external/assimp"]
 	path = external/assimp
 	url = https://github.com/assimp/assimp.git
-[submodule "external/glslang"]
-	path = external/glslang
-	url = https://github.com/KhronosGroup/glslang.git
 [submodule "external/glm"]
 	path = external/glm
 	url = https://github.com/g-truc/glm.git
@@ -21,7 +18,7 @@
 [submodule "external/joltphysics_for_infernux"]
 	path = external/joltphysics_for_infernux
 	url = https://github.com/InfernuxEngine/joltphysics_for_infernux.git
-	branch = infernux-support
+	branch = slang/gpu_physics_bootstrap
 [submodule "external/VulkanMemoryAllocator"]
 	path = external/VulkanMemoryAllocator
 	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
@@ -40,10 +37,6 @@
 [submodule "external/plugins/infernux_web"]
 	path = external/plugins/infernux_web
 	url = https://github.com/InfernuxEngine/infernux_web.git
-[submodule "external/taichi_for_infernux"]
-	path = external/taichi_for_infernux
-	url = https://github.com/InfernuxEngine/taichi_for_infernux.git
-	branch = infernux-support
 [submodule "external/llvmlite_for_infernux"]
 	path = external/llvmlite_for_infernux
 	url = https://github.com/InfernuxEngine/llvmlite_for_infernux.git
@@ -59,10 +52,6 @@
 	path = external/lunasvg_for_infernux
 	url = https://github.com/InfernuxEngine/lunasvg_for_infernux.git
 	branch = infernux-support
-[submodule "external/spirv_cross_for_infernux"]
-	path = external/spirv_cross_for_infernux
-	url = https://github.com/InfernuxEngine/spirv_cross_for_infernux.git
-	branch = infernux-support
 [submodule "external/volk_for_infernux"]
 	path = external/volk_for_infernux
 	url = https://github.com/InfernuxEngine/volk_for_infernux.git
@@ -71,3 +60,13 @@
 	path = external/utf8proc_for_infernux
 	url = https://github.com/InfernuxEngine/utf8proc_for_infernux.git
 	branch = infernux-support
+[submodule "external/slang_for_infernux"]
+	path = external/slang_for_infernux
+	url = https://github.com/InfernuxEngine/slang_for_infernux.git
+	branch = infernux-support
+[submodule "external/pybind11"]
+	path = external/pybind11
+	url = https://github.com/pybind/pybind11.git
+[submodule "external/zlib"]
+	path = external/zlib
+	url = https://github.com/madler/zlib.git

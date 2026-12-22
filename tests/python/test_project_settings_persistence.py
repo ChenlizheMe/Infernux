@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from infernux.core.document_store import DocumentStore
-from infernux.engine.build_settings import BUILD_SETTINGS_DEFAULTS
+from infernux.engine.build_settings import BUILD_SETTINGS_DEFAULTS, normalize_build_settings
 from infernux.engine.interaction import (
     DocumentCapability,
     DocumentKind,
@@ -26,6 +26,12 @@ def _tags():
     for index, name in ((0, "Default"), (1, "TransparentFX"), (2, "IgnoreRaycast"), (4, "Water"), (5, "UI")):
         layers[index] = name
     return {"custom_tags": [], "layers": layers, "layer_collision_masks": [0xFFFFFFFF] * 32}
+
+
+def test_player_frame_pacing_defaults_to_vsync_and_preserves_explicit_settings():
+    assert normalize_build_settings({})["frame_pacing"] == {"vsync": True, "max_fps": 0}
+    pacing = {"vsync": False, "max_fps": 144}
+    assert normalize_build_settings({"frame_pacing": pacing})["frame_pacing"] == pacing
 
 
 @pytest.fixture
@@ -134,6 +140,46 @@ def test_rapid_edits_undo_redo_use_one_owned_write_chain(settings_editor):
     _settle(controller)
     assert json.loads((root / "BuildSettings.json").read_text()) == controller.section("build")
     assert not document.is_dirty
+
+
+def test_editor_vsync_applies_live_and_is_saved_separately_from_player(settings_editor, engine, monkeypatch):
+    from types import SimpleNamespace
+
+    from infernux.application import Application
+    from infernux.engine.engine import Engine
+    from infernux.engine.play_mode import PlayModeState
+
+    controller, document, root, manager = settings_editor
+    host = Engine.__new__(Engine)
+    host._engine = engine
+    host._requested_present_mode = None
+    host._editor_present_mode_before_play = None
+    monkeypatch.setattr(Application, "is_editor", lambda: True)
+    monkeypatch.setattr(Application, "_current_engine", lambda: host)
+    previous_mode, previous_count = engine.get_present_mode(), engine.get_v_sync_count()
+    player_pacing = controller.section("build")["frame_pacing"]
+    try:
+        host._set_editor_vsync(False)
+        host._preserve_editor_present_mode(SimpleNamespace(new_state=PlayModeState.ENTERING))
+        _edit(controller, "build", "editor_vsync", True)
+        assert engine.get_v_sync_count() == 1
+        _settle(controller)
+        assert json.loads((root / "BuildSettings.json").read_text())["editor_vsync"] is True
+        assert not document.is_dirty
+
+        engine.set_v_sync_count(0)
+        host._preserve_editor_present_mode(SimpleNamespace(new_state=PlayModeState.EDIT))
+        assert engine.get_v_sync_count() == 1
+
+        manager.undo()
+        _settle(controller)
+        assert engine.get_v_sync_count() == 0
+        persisted = json.loads((root / "BuildSettings.json").read_text())
+        assert persisted["editor_vsync"] is False
+        assert persisted["frame_pacing"] == player_pacing
+    finally:
+        engine.set_present_mode(previous_mode)
+        engine.set_v_sync_count(previous_count)
 
 
 def test_partial_submission_tracks_the_successful_section(settings_editor):

@@ -1,6 +1,8 @@
 #include "BindingRegistration.h"
 #include "PythonCallback.h"
 #include <core/threading/FrameWorkOwner.h>
+#include <platform/filesystem/DocumentStore.h>
+#include <platform/filesystem/InxPath.h>
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
@@ -135,6 +137,12 @@ void infernux::RegisterFrameWorkBindings(py::module_ &module)
         .def("begin_opportunity", &FrameWorkOwner::BeginOpportunity)
         .def("advance_early", &FrameWorkOwner::AdvanceEarly)
         .def(
+            "advance_required",
+            [](FrameWorkOwner &owner, FrameWorkOwner::SourceId source, FrameGpuAvailability availability) {
+                return owner.AdvanceRequired(source, [availability] { return availability; });
+            },
+            py::arg("source"), py::arg("gpu_availability") = FrameGpuAvailability::Ready)
+        .def(
             "advance_late",
             [](FrameWorkOwner &owner, FrameGpuAvailability availability) {
                 return owner.AdvanceLate([availability] { return availability; });
@@ -145,6 +153,7 @@ void infernux::RegisterFrameWorkBindings(py::module_ &module)
         .def("begin_scope", &FrameWorkOwner::BeginScope)
         .def("end_scope", &FrameWorkOwner::EndScope)
         .def("remaining", &FrameWorkOwner::Remaining, py::arg("background") = false)
+        .def("service_remaining", &FrameWorkOwner::ServiceRemaining)
         .def_property_readonly("opportunity", &FrameWorkOwner::Opportunity)
         .def_property_readonly("owner_ns", &FrameWorkOwner::OwnerNanoseconds)
         .def_property_readonly("foreground_reserve_ns", &FrameWorkOwner::ForegroundReserveNanoseconds)
@@ -157,4 +166,35 @@ void infernux::RegisterFrameWorkBindings(py::module_ &module)
         .def_property_readonly("early_advanced", &FrameWorkOwner::IsEarlyAdvanced)
         .def_property_readonly("gpu_foreground_blocked", &FrameWorkOwner::IsGpuForegroundBlocked)
         .def_property_readonly("gpu_unavailable_reason", &FrameWorkOwner::GpuUnavailableReason);
+
+    module.def("_fold_case_ordinal_upper", &FoldCaseOrdinalUpper, py::arg("text"),
+               "Fold UTF-8 path text using Win32 invariant/ordinal uppercase rules.");
+    module.def("_filesystem_path_key", &FilesystemPathKey, py::arg("path"),
+               "Return the canonical Unicode-invariant filesystem identity key.");
+    module.def("_lexical_filesystem_path_key", &LexicalFilesystemPathKey, py::arg("path"),
+               "Return the disk-independent Unicode-invariant filesystem key.");
+    module.def("_asset_path_key", &AssetPathKey, py::arg("path"),
+               "Return the canonical asset/subresource path identity key.");
+    module.def(
+        "_document_store_matches_self_write",
+        [](const std::string &path, const DocumentFileState &state) {
+            return DocumentStore::Instance().MatchesRecentSelfWrite(path, state);
+        },
+        py::arg("path"), py::arg("state"));
+    module.def(
+        "_document_store_is_disk_self_write",
+        [](const std::string &path) { return DocumentStore::Instance().IsCurrentDiskSelfWrite(path); },
+        py::arg("path"));
+    module.def(
+        "_document_store_has_in_flight_write",
+        [](const std::string &path) { return DocumentStore::Instance().HasInFlightWrite(path); }, py::arg("path"));
+    module.def(
+        "_document_store_record_self_write",
+        [](const std::string &path, const DocumentFileState &state) {
+            DocumentStore::Instance().RecordSelfWriteState(path, state);
+        },
+        py::arg("path"), py::arg("state"));
+    module.def(
+        "_document_store_clear_self_writes",
+        [](const std::string &path) { DocumentStore::Instance().ClearSelfWriteHistory(path); }, py::arg("path"));
 }

@@ -300,3 +300,61 @@ def test_external_import_validation_uses_the_same_project_boundary(
         (str(external),),
         str(tmp_path.parent),
     )
+
+
+@pytest.mark.parametrize("suffix", [".frag.py", ".vert.py", ".compute.py", ".shaderlib.py", ".shadingmodel.py", ".particle.py"])
+def test_project_paste_preserves_static_program_kind(tmp_path, suffix):
+    from infernux._source_kinds import is_host_python_source, is_static_program_source
+    from infernux.engine.ui.project_file_ops import plan_asset_paste
+
+    source = tmp_path / ("Program" + suffix)
+    source.write_text("pass\n", encoding="utf-8")
+    (tmp_path / ("Program1" + suffix)).write_text("occupied", encoding="utf-8")
+    planned = plan_asset_paste((str(source),), str(tmp_path), cut=False)
+    assert planned == [(str(source.resolve()), str((tmp_path / ("Program2" + suffix)).resolve()))]
+    assert is_static_program_source(planned[0][1])
+    assert not is_host_python_source(planned[0][1])
+
+
+def test_project_particle_script_rename_preserves_its_program_suffix(tmp_path):
+    from infernux.engine.ui.project_file_ops import rename_destination
+
+    source = tmp_path / "Particles.particle.py"
+    source.write_text("pass\n", encoding="utf-8")
+    assert rename_destination(str(source), "Renamed") == str(tmp_path / "Renamed.particle.py")
+
+
+@pytest.mark.parametrize("reserved", ["source", "destination"])
+def test_project_copy_respects_native_path_ownership(tmp_path, reserved):
+    from infernux.engine.ui.project_file_ops import asset_mutation_scope, copy_path_as_new_asset
+    from infernux.lib import PathWriteBusy
+
+    source = tmp_path / "Source.txt"
+    destination = tmp_path / "Copied.txt"
+    source.write_text("source", encoding="utf-8")
+    target = source if reserved == "source" else destination
+    with asset_mutation_scope((str(target),)):
+        with pytest.raises(PathWriteBusy):
+            copy_path_as_new_asset(str(source), str(destination))
+    assert not destination.exists()
+    assert source.read_text(encoding="utf-8") == "source"
+
+
+def test_rejected_default_copy_does_not_claim_an_external_destination(tmp_path, monkeypatch):
+    from infernux.engine.ui import project_file_ops
+    from infernux.engine.undo import ProjectAssetCopyCommand
+
+    source = tmp_path / "Source.txt"
+    destination = tmp_path / "Copied.txt"
+    source.write_text("source", encoding="utf-8")
+
+    def concurrent_destination(_source, _destination, _database):
+        destination.write_text("collaborator", encoding="utf-8")
+        return None  # Copy rejected the now-occupied path without creating it.
+
+    monkeypatch.setattr(project_file_ops, "copy_path_as_new_asset", concurrent_destination)
+    command = ProjectAssetCopyCommand(str(source), str(destination), project_root=str(tmp_path))
+    with pytest.raises(RuntimeError, match="asset copy failed"):
+        command.execute()
+    assert destination.read_text(encoding="utf-8") == "collaborator"
+    command.dispose()

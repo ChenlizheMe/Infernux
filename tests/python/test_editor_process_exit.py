@@ -89,6 +89,7 @@ def test_native_loop_always_exits_and_restores_gc(monkeypatch, error, gc_enabled
 
     def run():
         assert gc.isenabled() is gc_enabled
+        assert gc.get_freeze_count() == previous_frozen_count
         if gc_enabled:
             assert gc.get_threshold() == (50_000, 20, 20)
         (gc.disable if gc_enabled else gc.enable)()
@@ -132,7 +133,8 @@ def test_sigint_finishes_current_frame_before_cleanup():
 
 
 @pytest.mark.parametrize("phase", ["startup", "normal"])
-def test_editor_entry_point_cleans_up_before_releasing_project_lock(monkeypatch, phase, tmp_path):
+@pytest.mark.parametrize("from_hub", [False, True])
+def test_editor_entry_point_cleans_up_before_releasing_project_lock(monkeypatch, phase, from_hub, tmp_path):
     import infernux.engine as entry
     from infernux.engine import bootstrap as bootstrap_module
     from infernux.engine import library_sync
@@ -157,13 +159,27 @@ def test_editor_entry_point_cleans_up_before_releasing_project_lock(monkeypatch,
         run=run,
         exit=lambda: calls.append("cleanup"),
     )
+    from infernux.engine.ui import busy_progress
+
+    ready_file = tmp_path / "editor-ready.flag"
+    if from_hub:
+        monkeypatch.setenv("_INFERNUX_READY_FILE", str(ready_file))
+    else:
+        monkeypatch.delenv("_INFERNUX_READY_FILE", raising=False)
+
+    def sync_resources(_):
+        if from_hub:
+            message = ready_file.read_text(encoding="utf-8")
+            assert message.startswith(f"LOADING:0/{bootstrap_module._TOTAL_STEPS}:")
+        else:
+            assert not ready_file.exists()
+
+    monkeypatch.setattr(busy_progress, "BusyProgress", lambda **_: pytest.fail("spawned an editor startup window"))
     monkeypatch.setattr(bootstrap_module, "EditorBootstrap", lambda *_: SimpleNamespace(engine=engine, run=start))
-    monkeypatch.setattr(bootstrap_module, "_signal_progress", lambda *_: None)
-    monkeypatch.setattr(library_sync, "sync_resources", lambda *_: None)
+    monkeypatch.setattr(library_sync, "sync_resources", sync_resources)
     monkeypatch.setattr(entry._resources, "activate_library", lambda *_: None)
     monkeypatch.setattr(entry, "_acquire_project_lock", lambda *_: ("lock", "token"))
     monkeypatch.setattr(entry, "_remove_project_lock", lambda *_: calls.append("unlock"))
-    monkeypatch.setattr(entry, "_signal_engine_loaded", lambda: None)
     # A successful standalone launch must return after real cleanup, not
     # bypass interpreter teardown (and pending output) with os._exit.
     monkeypatch.setattr(entry.os, "_exit", lambda *_: pytest.fail("forced process exit"))
@@ -173,3 +189,5 @@ def test_editor_entry_point_cleans_up_before_releasing_project_lock(monkeypatch,
         with pytest.raises(KeyboardInterrupt):
             entry.release_engine(str(tmp_path))
     assert calls == ["cleanup", "unlock"]
+    if from_hub and phase == "normal":
+        assert ready_file.read_text(encoding="utf-8") == "ENGINE_LOADED\n"

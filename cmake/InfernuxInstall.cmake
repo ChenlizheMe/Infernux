@@ -2,9 +2,16 @@
 # Post-Build Steps
 # ------------------------------------------------------------------------------
 
+if(MSVC)
+    # Both bindings need the redistributable, including Editor-only builds.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    include("${CMAKE_CURRENT_LIST_DIR}/InfernuxWindowsRuntime.cmake")
+endif()
+
 set(_infernux_third_party_runtime_targets assimp SDL3-shared Jolt)
 set(_infernux_runtime_dependency_targets
-    ${INFERNUX_RUNTIME_DLL_TARGETS} ${_infernux_third_party_runtime_targets})
+    ${INFERNUX_RUNTIME_DLL_TARGETS} ${_infernux_third_party_runtime_targets} ${INFERNUX_SLANG_TARGET})
 if(TARGET InfernuxVulkanLoader)
     list(APPEND _infernux_runtime_dependency_targets InfernuxVulkanLoader)
 endif()
@@ -12,7 +19,8 @@ set(_infernux_player_native_contract "${CMAKE_CURRENT_BINARY_DIR}/PlayerNativeCo
 file(CONFIGURE OUTPUT "${_infernux_player_native_contract}"
     CONTENT "{\"contract\":\"infernux.player-native\",\"runtime_linkage\":\"static\"}\n"
     NEWLINE_STYLE UNIX)
-set(_infernux_runtime_files "${_infernux_player_native_contract}" ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+set(_infernux_runtime_files "${_infernux_player_native_contract}" "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}"
+    ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
 foreach(_dependency IN LISTS _infernux_runtime_dependency_targets)
     get_target_property(_dependency_type ${_dependency} TYPE)
     if(NOT _dependency_type STREQUAL "SHARED_LIBRARY")
@@ -35,6 +43,8 @@ add_custom_command(TARGET _Infernux POST_BUILD
         -P "${CMAKE_SOURCE_DIR}/cmake/stage_native_module.cmake"
     COMMAND ${CMAKE_COMMAND}
         "-DDEPENDENCY_FILES=${_infernux_runtime_files}"
+        "-DWINDOWS_DLL_RESOLVER=${_infernux_dll_resolver}"
+        "-DWINDOWS_DLL_ROOTS=$<TARGET_FILE:_Infernux>;$<TARGET_FILE:InfernuxModelImport>"
         "-DTARGET_DIR=$<TARGET_FILE_DIR:_Infernux>"
         -P "${CMAKE_SOURCE_DIR}/cmake/copy_dependencies.cmake"
     COMMENT "Stage the native binding and its build target dependencies"
@@ -57,12 +67,17 @@ add_custom_target(stage_python_sdk ALL
         -P "${CMAKE_SOURCE_DIR}/cmake/stage_native_module.cmake"
     COMMAND ${CMAKE_COMMAND}
         "-DDEPENDENCY_FILES=${_infernux_runtime_files}"
+        "-DWINDOWS_DLL_RESOLVER=${_infernux_dll_resolver}"
+        "-DWINDOWS_DLL_ROOTS=${_infernux_wheel_pe_roots}"
         "-DTARGET_DIR=${PYTHON_TARGET_DIR}"
         -P "${CMAKE_SOURCE_DIR}/cmake/copy_dependencies.cmake"
-    DEPENDS _Infernux _InfernuxBootstrap
+    DEPENDS _Infernux _InfernuxBootstrap InfernuxModelImport
     COMMENT "Publishing the complete Python native SDK"
     VERBATIM
 )
+if(TARGET infernux_slang_metadata)
+    add_dependencies(stage_python_sdk infernux_slang_metadata)
+endif()
 if(APPLE)
     # Set RPATH so the module finds dylibs next to itself
     set_target_properties(_Infernux PROPERTIES
@@ -109,9 +124,7 @@ endif()
 set(INFERNUX_PREBUILT_RUNTIME_DIR "${CMAKE_BINARY_DIR}/platform-player/runtime-packs")
 set(INFERNUX_PREBUILT_RUNTIME_MODULE_DIR "${CMAKE_BINARY_DIR}/platform-player/_runtime_modules")
 string(TOLOWER "${CMAKE_SYSTEM_NAME}" _infernux_player_platform)
-infernux_dependency_path(
-    _infernux_player_plugin
-    "infernux_${_infernux_player_platform}")
+set(_infernux_player_plugin "${INFERNUX_PLUGIN_ROOT}/infernux_${_infernux_player_platform}")
 set(INFERNUX_PLATFORM_PLAYER_OUTPUT_DIR
     "${_infernux_player_plugin}/package/editor/infernux_${_infernux_player_platform}/player"
     CACHE PATH "Compatible desktop Player payload destination")
@@ -194,6 +207,14 @@ install(
 )
 
 install(
+    DIRECTORY "${CMAKE_SOURCE_DIR}/python/infernux_automation/"
+    DESTINATION "python/infernux_automation"
+    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
+    FILES_MATCHING PATTERN "*.py"
+    PATTERN "__pycache__" EXCLUDE
+)
+
+install(
     FILES
         "${CMAKE_SOURCE_DIR}/python/infernux_project_lock.py"
         "${CMAKE_SOURCE_DIR}/python/infernux_editor.py"
@@ -213,50 +234,51 @@ install(
     COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
 )
 
+set(_infernux_wheel_targets _Infernux _InfernuxBootstrap)
+if(MSVC)
+    install(CODE "
+        set(TARGET_DIR \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/python/infernux/lib\")
+        set(DEPENDENCY_FILES [==[${_infernux_runtime_files}]==])
+        set(WINDOWS_DLL_RESOLVER [==[${_infernux_dll_resolver}]==])
+        set(WINDOWS_DLL_ROOTS [==[${_infernux_wheel_pe_roots}]==])
+        include([==[${CMAKE_CURRENT_LIST_DIR}/copy_dependencies.cmake]==])"
+        COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+else()
+    list(APPEND _infernux_wheel_targets ${INFERNUX_RUNTIME_DLL_TARGETS} ${_infernux_third_party_runtime_targets})
+    install(FILES "${_infernux_player_native_contract}" "${INFERNUX_PHYSICS_PROGRAM_ARCHIVE}"
+        "$<TARGET_FILE:${INFERNUX_SLANG_TARGET}>"
+        ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+        DESTINATION "python/infernux/lib" COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+endif()
 install(
-    TARGETS _Infernux _InfernuxBootstrap ${INFERNUX_RUNTIME_DLL_TARGETS}
-    RUNTIME DESTINATION "python/infernux/lib"
-        COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
-    LIBRARY DESTINATION "python/infernux/lib"
-        COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
-)
-install(
-    FILES "${_infernux_player_native_contract}"
-    DESTINATION "python/infernux/lib"
-    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
-)
-install(CODE [[
-    file(REMOVE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/python/infernux/lib/libInfernuxRuntime.so")
-]] COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
-
-install(
-    TARGETS ${_infernux_third_party_runtime_targets}
+    TARGETS ${_infernux_wheel_targets}
     RUNTIME DESTINATION "python/infernux/lib"
         COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
     LIBRARY DESTINATION "python/infernux/lib"
         COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
         NAMELINK_COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
 )
-install(
-    FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
-    DESTINATION "python/infernux/lib"
-    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
-)
-
-if(TARGET infernux_gpu_jit_compiler)
-    install(
-        DIRECTORY "${INFERNUX_GPU_JIT_INSTALL_ROOT}/infernux/_compiler/"
-        DESTINATION "python/infernux/_compiler"
-        COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT}
-        # The compiler stage may be imported by build-time contract tests,
-        # which can create Python bytecode beside the source modules.  Those
-        # caches are never part of the engine ABI and must not leak into the
-        # wheel or Player payload.
-        PATTERN "__pycache__" EXCLUDE
-        PATTERN "*.pyc" EXCLUDE
-        PATTERN "*.pyo" EXCLUDE
-    )
+if(UNIX)
+    install(FILES "$<TARGET_SONAME_FILE:${INFERNUX_SLANG_TARGET}>"
+                  "$<TARGET_LINKER_FILE:${INFERNUX_SLANG_TARGET}>"
+        DESTINATION "python/infernux/lib" COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
 endif()
+install(FILES "${CMAKE_SOURCE_DIR}/external/slang_for_infernux/LICENSE"
+    DESTINATION "python/infernux/resources/licenses/slang"
+    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+foreach(_dependency IN ITEMS pybind11 zlib)
+    install(FILES "${INFERNUX_EXTERNAL_ROOT}/${_dependency}/LICENSE"
+        DESTINATION "external/${_dependency}" COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+endforeach()
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/slang_for_infernux/LICENSES/"
+    DESTINATION "python/infernux/resources/licenses/slang/LICENSES"
+    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+install(DIRECTORY "${INFERNUX_SLANG_NOTICES_DIR}/"
+    DESTINATION "python/infernux/resources/licenses/slang/third-party-notices"
+    COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
+install(CODE [[
+    file(REMOVE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/python/infernux/lib/libInfernuxRuntime.so")
+]] COMPONENT ${INFERNUX_PYTHON_INSTALL_COMPONENT})
 
 install(
     FILES

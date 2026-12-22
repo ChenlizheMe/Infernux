@@ -35,9 +35,13 @@ RemapSceneAuthoringIdentity(const SceneAuthoringIdentity &identities,
 /// The returned tables preserve both present and missing reference identities.
 [[nodiscard]] nlohmann::json DecodeSceneAuthoringDocument(const nlohmann::json &assetDocument,
                                                           SceneAuthoringIdentity &identities);
+[[nodiscard]] nlohmann::json DecodeSceneAuthoringDocumentForRuntime(nlohmann::json &&assetDocument,
+                                                                    SceneAuthoringIdentity &identities);
 
 /// Cooked Player scenes have an explicit runtime-v1 discriminator and compact
 /// local IDs. Missing references remain reserved when published additively.
 [[nodiscard]] nlohmann::json DecodeSceneRuntimeArtifact(const nlohmann::json &artifactDocument);
+[[nodiscard]] nlohmann::json DecodeSceneRuntimeArtifactForRuntime(nlohmann::json &&artifactDocument,
+                                                                  SceneAuthoringIdentity &identities);
 
 } // namespace infernux

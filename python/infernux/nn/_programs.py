@@ -5,7 +5,7 @@ import numbers
 from infernux import compute
 from infernux._compiler.kernel_contract import ARRAY_KINDS
 from infernux.cpu_programs import (NativeCpuLibrary, NativeCpuProgram, library_directory,
-    _library_path, _require_cpu_target)
+    _library_path, native_cpu_target)
 
 
 def recipe(function, params, facts):
@@ -15,9 +15,13 @@ def recipe(function, params, facts):
     constants = {name: int(value) if isinstance(value, numbers.Integral) else float(value)
                  for name, value in constants.items()}
     buffers = [value for value in params if isinstance(value, compute.Buffer)]
-    return dict(operation=function.__name__, constants=constants, device=buffers[0].device,
-                kinds=[ARRAY_KINDS[value.dtype] if isinstance(value, compute.Buffer) else
-                       "int32" if isinstance(value, numbers.Integral) else "float32" for value in params])
+    record = dict(operation=function.__name__, constants=constants, device=buffers[0].device,
+                  kinds=[ARRAY_KINDS[value.dtype] if isinstance(value, compute.Buffer) else
+                         "int32" if isinstance(value, numbers.Integral) else "float32" for value in params])
+    if (definition := facts.get("_SCALAR_SLANG")) is not None:
+        operation = "slang_unary_jvp" if facts.get("_SCALAR_SLANG_JVP", False) else "slang_unary"
+        record.update(operation=operation, implementation=definition)
+    return record
 
 
 def _key(value):
@@ -61,16 +65,17 @@ def _bind_family(program, variants):
 
 
 def _catalogue(record):
-    """Validate the serialized catalogue before any code or numerical IO."""
+    """Validate the serialized catalogue independently of the selected target."""
     device = record["device"]
     identities = [row["identity"] for row in record["entries"]]
     if len(set(identities)) != len(identities):
         raise ValueError("model program entries must have unique identities")
     if device == "cpu":
-        _require_cpu_target(record["library"]["target"])
         path = "programs/" + _library_path(".", record["library"]).name
         files = {path: record["library"]["bytes"]}
     elif device == "gpu":
+        if record.get("target") not in (None, "spirv", "wgsl"):
+            raise ValueError("GPU model catalogue has an invalid shader target")
         files = {}
         for row in record["entries"]:
             if row["path"] != "programs/" + row["identity"] + ".inxgpu":
@@ -123,11 +128,11 @@ class ProgramSource:
 
     def prepare(self, function, params, **facts):
         self.require_device(next(value.device for value in params if isinstance(value, compute.Buffer)))
-        key = _key(recipe(function, params, facts))
+        requested = recipe(function, params, facts)
         try:
-            return self.programs[key]
+            return self.programs[_key(requested)]
         except KeyError:
-            raise ValueError(f"model was not built with the required {function.__name__} recipe") from None
+            raise ValueError(f"model was not built with the required {requested['operation']} recipe") from None
 
 
 class CpuProgramSource(ProgramSource):
@@ -207,8 +212,17 @@ def load_programs(directory, source, reader):
         raise
 
 
-def create_source(record):
-    if record["device"] == "gpu":
-        from ._gpu_programs import GpuProgramSource
-        return GpuProgramSource(record)
-    return CpuProgramSource(record)
+def select_source(record, device):
+    """Select optional code for the requested device and retain its file directory."""
+    program_device = record["device"]
+    if program_device == device == "gpu":
+        target = record.get("target")
+        if target is None or target == compute._native_compute_host().shader_target:
+            from ._gpu_programs import GpuProgramSource
+            source = GpuProgramSource(record)
+            return source, source.file_sizes
+    elif program_device == device == "cpu" and record["library"]["target"] == native_cpu_target():
+        source = CpuProgramSource(record)
+        return source, source.file_sizes
+    files, _ = _catalogue(record)
+    return None, files

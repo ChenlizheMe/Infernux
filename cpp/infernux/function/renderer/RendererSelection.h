@@ -2,6 +2,7 @@
 
 #include "RenderIdentity.h"
 #include "RendererParameterBlock.h"
+#include "rhi/RhiComputeBuffer.h"
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <limits>
 #include <stdexcept>
@@ -57,6 +58,29 @@ class RendererSelection
         return found == m_entries.end() ? nullptr : &found->second;
     }
 
+    [[nodiscard]] std::shared_ptr<RendererSelection> CaptureRenderPublication() const
+    {
+        auto material = m_material->CaptureRenderPublication();
+        if (auto previous = m_publication.lock(); previous && previous->m_revision == m_revision &&
+                                                  previous->Material() == material && BufferAllocationsMatch(*previous))
+            return previous;
+
+        auto result = std::make_shared<RendererSelection>(std::move(material));
+        result->m_revision = m_revision;
+        result->m_entries = m_entries;
+        for (auto &[identity, block] : result->m_entries) {
+            if (!block || block->buffers.empty())
+                continue;
+            auto captured = std::make_shared<RendererParameterBlock>(*block);
+            for (auto &[name, buffer] : captured->buffers)
+                if (buffer && !buffer->GetAllocation()->IsGraphWritable())
+                    buffer = buffer->Freeze();
+            block = std::move(captured);
+        }
+        m_publication = result;
+        return result;
+    }
+
     [[nodiscard]] const std::shared_ptr<InxMaterial> &Material() const noexcept
     {
         return m_material;
@@ -71,6 +95,19 @@ class RendererSelection
     }
 
   private:
+    bool BufferAllocationsMatch(const RendererSelection &publication) const
+    {
+        for (const auto &[identity, block] : m_entries) {
+            if (!block || block->buffers.empty())
+                continue;
+            const auto &published = publication.m_entries.at(identity);
+            for (const auto &[name, buffer] : block->buffers)
+                if (buffer && published->buffers.at(name)->GetAllocation() != buffer->GetAllocation())
+                    return false;
+        }
+        return true;
+    }
+
     static RenderDrawIdentity Key(const RenderProxyHandle &renderer, int submesh)
     {
         if (!renderer.IsValid() || !renderer.IsSceneBacked())
@@ -84,6 +121,7 @@ class RendererSelection
     std::unordered_map<RenderDrawIdentity, std::shared_ptr<const RendererParameterBlock>, RenderDrawIdentityHash>
         m_entries;
     uint64_t m_revision = 0;
+    mutable std::weak_ptr<RendererSelection> m_publication;
 };
 
 } // namespace infernux

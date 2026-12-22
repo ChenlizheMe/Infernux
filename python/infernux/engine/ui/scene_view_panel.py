@@ -10,7 +10,7 @@ from .editor_panel import EditorPanel
 from .closable_panel import ClosablePanel
 from .panel_registry import editor_panel
 from .theme import Theme
-from .viewport_utils import capture_viewport_info
+from .viewport_utils import capture_viewport_info, draw_view_load_progress, play_view_load_stage
 from . import imgui_keys as _keys
 
 # Gizmo handle IDs — must match C++ EditorTools constants
@@ -79,9 +79,11 @@ from ._scene_view_camera import SceneViewCameraMixin
 from ._scene_view_overlays import SceneViewOverlaysMixin
 from ._scene_view_picking import SceneViewPickingMixin
 from ._scene_view_math import SceneViewMathMixin
+from ._scene_view_worlds import SceneViewWorldsMixin, WorldViewState
 
 @editor_panel("Scene", type_id="scene_view", title_key="panel.scene")
 class SceneViewPanel(
+    SceneViewWorldsMixin,
     SceneViewGizmoMixin,
     SceneViewCameraMixin,
     SceneViewOverlaysMixin,
@@ -116,10 +118,13 @@ class SceneViewPanel(
     KEY_LEFT_SHIFT = _keys.KEY_LEFT_SHIFT
     KEY_RIGHT_SHIFT = _keys.KEY_RIGHT_SHIFT
     
-    def __init__(self, title: str = "Scene", engine=None):
+    def __init__(self, title: str = "Scene", engine=None, *, world_view=None):
         super().__init__(title, window_id="scene_view")
         self._engine = engine
         self._play_mode_manager = None
+        self._world_view = WorldViewState() if world_view is None else world_view
+        self._world_count_draft = 1
+        self._world_count_editing = False
         self._last_frame_time = 0.0
         self._on_object_picked = None
         
@@ -129,16 +134,11 @@ class SceneViewPanel(
         
         # Mouse button state tracking for detecting press/release
         self._was_left_down = False
-        self._was_right_down = False
-        self._was_middle_down = False
-        
-        # Mouse position tracking for non-captured viewport interactions.
-        self._last_mouse_x = 0.0
-        self._last_mouse_y = 0.0
+        self._scene_viewport_presented = False
+        self._waiting_for_play_presentation = False
 
         # Unity-style camera capture: lock the cursor during scene-camera drag
         # and restore it to the press position on release.
-        self._is_camera_dragging = False
         self._camera_capture_active = False
         self._camera_capture_restore_pos: tuple[float, float] | None = None
 
@@ -229,8 +229,7 @@ class SceneViewPanel(
     def set_engine(self, engine):
         """Set the engine reference for camera control."""
         if engine is None:
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+            self._end_camera_capture()
         self._engine = engine
 
     def set_play_mode_manager(self, manager):
@@ -299,6 +298,7 @@ class SceneViewPanel(
 
     def on_disable(self):
         """Panel closed — shrink render target to save GPU memory."""
+        self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
         selection = getattr(self, "_particle_preview_selection_service", None)
@@ -310,8 +310,7 @@ class SceneViewPanel(
                 self._on_particle_preview_play_mode_changed
             )
         self._release_particle_preview_selection()
-        self._end_camera_capture(restore_cursor=False)
-        self._force_camera_input_release()
+        self._end_camera_capture()
         if self._engine:
             self._engine.set_scene_view_visible(False)
             if self._last_scene_width != 1 or self._last_scene_height != 1:
@@ -321,13 +320,12 @@ class SceneViewPanel(
 
     def _on_not_visible(self, ctx):
         """Window collapsed/tabbed out — mark invisible for C++ side."""
+        self._scene_viewport_presented = False
+        self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
         self._particle_preview_resize_drag = False
-        if (self._camera_capture_active or self._is_camera_dragging
-                or self._was_right_down or self._was_middle_down):
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+        self._end_camera_capture()
         if self._engine:
             self._engine.set_scene_view_visible(False)
 
@@ -352,6 +350,10 @@ class SceneViewPanel(
             self._play_border_clr = Theme.BORDER_PAUSE if pm.state == PlayModeState.PAUSED else Theme.BORDER_PLAY
 
     def _on_visible_pre(self, ctx):
+        if not self._content_presented_this_frame:
+            if self._content_visible_previous_frame:
+                self._on_not_visible(ctx)
+            return
         self._update_visible_frame_state()
         # Activate C++ scene rendering and request full-speed frames only
         # when the Scene View panel is actually visible.  Previously these
@@ -360,8 +362,8 @@ class SceneViewPanel(
         # plus prevented idle-throttle even when only Game View was active.
         if self._engine:
             self._engine.set_scene_view_visible(True)
-            native = self._engine.get_native_engine()
-            if native:
+            native = self._native_scene_engine()
+            if native and hasattr(native, "request_full_speed_frame"):
                 native.request_full_speed_frame()
 
         # Track focus for view-owned interactions
@@ -369,10 +371,7 @@ class SceneViewPanel(
         if not focused:
             self._interrupt_gizmo_drag(commit=True)
             self._cancel_custom_handle_capture()
-        if not focused and self._camera_capture_active:
-            self._is_camera_dragging = False
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+            self._end_camera_capture()
         if focused and not self._was_focused:
             if self._on_focus_gained:
                 self._on_focus_gained()
@@ -386,6 +385,8 @@ class SceneViewPanel(
         return bool(registry is not None and registry.cancel_capture())
 
     def on_render_content(self, ctx: InxGUIContext):
+        if not self._content_presented_this_frame:
+            return
         delta_time = getattr(self, '_delta_time', 0.016)
         _play_border_clr = getattr(self, '_play_border_clr', None)
 
@@ -396,6 +397,8 @@ class SceneViewPanel(
         # Get content region for scene viewport
         avail_width = ctx.get_content_region_avail_width()
         avail_height = ctx.get_content_region_avail_height()
+        self._scene_viewport_presented = bool(
+            self._content_presented_this_frame and avail_width > 0 and avail_height > 0)
         
         scene_width = max(int(avail_width), 64)
         scene_height = max(int(avail_height), 64)
@@ -410,12 +413,46 @@ class SceneViewPanel(
             self._last_scene_height = scene_height
         
         # Get and display scene texture
-        scene_texture_id = 0
-        if self._engine:
-            scene_texture_id = self._engine.get_scene_texture_id()
+        scene_texture_id, _pixel_world, scene_interactive, _ready_world = self._query_scene_presentation()
+        from infernux.engine.scene_manager import SceneFileManager
+        scene_files = SceneFileManager.instance()
+        from infernux.engine.play_mode import PlayModeState
+        mode = self._world_view.mode
+        play_stage = play_view_load_stage(
+            mode,
+            waiting_for_first_frame=(self._waiting_for_play_presentation and not scene_interactive
+                                     and not self._query_scene_view_error()),
+        )
+        load_stage = play_stage
+        if load_stage is None and scene_files and mode is PlayModeState.EDIT:
+            load_stage = scene_files.editor_load_stage
+        if not load_stage and self._should_show_scene_render_progress(scene_interactive):
+            load_stage = (t('scene_view.preparing_render'), None)
+        load_key = (self._world_view.world_id, self._world_view.mode,
+                    scene_files.last_scene_load.get('path', '') if scene_files and scene_files.is_loading else '')
+        show_scene_activity = self._world_view.load_activity.visible(
+            (load_key,) if load_stage and not play_stage else (), time.perf_counter()
+        )
+        if not play_stage and not show_scene_activity:
+            load_stage = None
         
         if scene_texture_id != 0:
             ctx.image(scene_texture_id, float(scene_width), float(scene_height), 0.0, 0.0, 1.0, 1.0)
+            if not scene_interactive:
+                # This image still belongs to the author World. The requested
+                # runtime World must not receive picks or gizmo gestures from it.
+                # The editor camera itself can still move.
+                ctx.set_cursor_pos_x(cursor_start_x)
+                ctx.set_cursor_pos_y(cursor_start_y)
+                ctx.set_next_item_allow_overlap()
+                ctx.invisible_button("##ScenePreparation", float(scene_width), float(scene_height))
+                vp = capture_viewport_info(ctx)
+                overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+                self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
+                ctx.dummy(0.0, 0.0)  # Finish layout after the overlay restores the cursor.
+                if load_stage:
+                    draw_view_load_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height, load_stage)
+                return
 
             # Give the rendered image a real interaction item. This keeps
             # human clicks and MCP synthetic SDL input on the same surface.
@@ -446,17 +483,31 @@ class SceneViewPanel(
             )
 
             gizmo_consumed = self._process_gizmo_and_camera(
-                ctx, vp, delta_time, is_scene_hovered, overlay_hovered)
+                ctx, vp, is_scene_hovered, overlay_hovered)
 
             self._handle_picking_and_selection(
                 ctx, vp, gizmo_consumed, overlay_hovered, is_scene_hovered, _play_border_clr)
 
         else:
             # Placeholder when texture not ready
+            ctx.set_next_item_allow_overlap()
             ctx.invisible_button("scene_placeholder", float(scene_width), float(scene_height))
+            vp = capture_viewport_info(ctx)
             ctx.set_cursor_pos_x(cursor_start_x + 8)
             ctx.set_cursor_pos_y(cursor_start_y + 8)
-            ctx.label(t("scene_view.loading"))
+            from infernux.engine.scene_manager import SceneFileManager
+
+            scene_files = SceneFileManager.instance()
+            load = scene_files.last_scene_load if scene_files is not None else {}
+            error = load.get("error") if load.get("status") == "failed" else None
+            error = error or self._query_scene_view_error()
+            ctx.label(error or t("scene_view.loading" if self.viewed_world_id else "game_view.no_worlds"))
+            overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+            self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
+            ctx.dummy(0.0, 0.0)
+
+        if load_stage:
+            draw_view_load_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height, load_stage)
 
     # ------------------------------------------------------------------
     # Orientation Gizmo  (Unity-style axis widget)
@@ -563,123 +614,4 @@ class SceneViewPanel(
         # Transform-only objects still have a concrete point to frame.
         pos = game_object.transform.position
         return (pos.x, pos.y, pos.z), 1.0
-
-    @staticmethod
-    def _vector3_to_tuple(vec) -> tuple[float, float, float]:
-        return (float(vec.x), float(vec.y), float(vec.z))
-
-    @staticmethod
-    def _normalize3(vec):
-        x, y, z = vec
-        length = math.sqrt(x * x + y * y + z * z)
-        if length < 1e-6:
-            return None
-        return (x / length, y / length, z / length)
-
-    @classmethod
-    def _planar_visible_side(cls, obj, mr):
-        """Return a preferred world-space viewing side for flat one-sided meshes."""
-        positions = mr.get_positions()
-        indices = mr.get_indices()
-
-        if not positions or len(indices) < 3:
-            return None
-
-        sum_x = 0.0
-        sum_y = 0.0
-        sum_z = 0.0
-        total_area2 = 0.0
-        tri_count = len(indices) // 3
-        for tri in range(tri_count):
-            i0 = indices[tri * 3]
-            i1 = indices[tri * 3 + 1]
-            i2 = indices[tri * 3 + 2]
-            if i0 >= len(positions) or i1 >= len(positions) or i2 >= len(positions):
-                continue
-            p0 = positions[i0]
-            p1 = positions[i1]
-            p2 = positions[i2]
-            ax = p1[0] - p0[0]
-            ay = p1[1] - p0[1]
-            az = p1[2] - p0[2]
-            bx = p2[0] - p0[0]
-            by = p2[1] - p0[1]
-            bz = p2[2] - p0[2]
-            nx = ay * bz - az * by
-            ny = az * bx - ax * bz
-            nz = ax * by - ay * bx
-            area2 = math.sqrt(nx * nx + ny * ny + nz * nz)
-            if area2 < 1e-8:
-                continue
-            sum_x += nx
-            sum_y += ny
-            sum_z += nz
-            total_area2 += area2
-
-        if total_area2 < 1e-6:
-            return None
-
-        normal = cls._normalize3((sum_x, sum_y, sum_z))
-        if normal is None:
-            return None
-
-        coherence = math.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z) / total_area2
-        if coherence < 0.98:
-            return None
-
-        material = mr.get_effective_material(0)
-        render_state = material.get_render_state() if material is not None else None
-
-        if render_state is None:
-            return None
-
-        cull_mode = int(getattr(render_state, 'cull_mode', 0))
-        if cull_mode == 0:
-            return None
-
-        front_face = int(render_state.front_face)
-        front_sign = -1.0 if front_face == 1 else 1.0
-        visible_sign = front_sign if cull_mode == 2 else -front_sign
-        local_side = (
-            normal[0] * visible_sign,
-            normal[1] * visible_sign,
-            normal[2] * visible_sign,
-        )
-
-        from infernux.math import Vector3
-        world_side_vec = obj.transform.transform_direction(Vector3(*local_side))
-        world_side = cls._vector3_to_tuple(world_side_vec)
-
-        return cls._normalize3(world_side)
-
-    @classmethod
-    def _preferred_focus_angles(cls, game_object):
-        """Return yaw/pitch override for flat one-sided meshes when possible."""
-        world_sides = []
-
-        def _collect(obj):
-            mr = obj.get_cpp_component("MeshRenderer")
-            if mr is not None:
-                side = cls._planar_visible_side(obj, mr)
-                if side is not None:
-                    world_sides.append(side)
-            for child in obj.get_children():
-                _collect(child)
-
-        _collect(game_object)
-        if not world_sides:
-            return None
-
-        sx = sum(side[0] for side in world_sides)
-        sy = sum(side[1] for side in world_sides)
-        sz = sum(side[2] for side in world_sides)
-        visible_side = cls._normalize3((sx, sy, sz))
-        if visible_side is None:
-            return None
-
-        forward = (-visible_side[0], -visible_side[1], -visible_side[2])
-        yaw = math.degrees(math.atan2(forward[0], forward[2]))
-        # C++ convention: forward.y = -sin(pitch), so pitch = asin(-forward.y)
-        pitch = math.degrees(math.asin(max(-1.0, min(1.0, -forward[1]))))
-        return yaw, pitch
 

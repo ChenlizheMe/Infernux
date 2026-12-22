@@ -23,6 +23,7 @@ def _camera():
     ], dtype=np.float32)
     return SimpleNamespace(
         culling_mask=0xffffffff,
+        _raster_viewport_rect=lambda w, h: (0, 0, w, h),
         view_matrix=np.eye(4, dtype=np.float32),
         projection_matrix=projection,
         screen_point_to_ray=lambda *_: (Vector3(.1, 0, 0), Vector3(0, 0, -1)),

@@ -128,12 +128,23 @@ def get_hub_data_dir() -> str:
 
 
 def get_hub_shared_data_dir(app_dir: str | None = None) -> str:
-    """Mutable, reusable content beside the Hub, not in its application payload."""
+    """Mutable, reusable content beside or associated with the Hub installation."""
     if app_dir is None:
         configured = os.environ.get("INFERNUX_SHARED_DATA_ROOT", "").strip()
         if configured:
             return os.path.abspath(os.path.expandvars(os.path.expanduser(configured)))
         app_dir = get_app_dir()
+    marker_path = os.path.join(app_dir, ".infernux-hub-install.json")
+    if os.path.isfile(marker_path):
+        try:
+            with open(marker_path, "r", encoding="utf-8") as stream:
+                marker = json.load(stream)
+            if isinstance(marker, dict):
+                data_root = str(marker.get("data_root", "") or "").strip()
+                if data_root:
+                    return os.path.abspath(os.path.join(os.path.expandvars(os.path.expanduser(data_root)), "Shared"))
+        except (OSError, json.JSONDecodeError):
+            pass
     return os.path.abspath(os.path.join(app_dir, "InfernuxHubData", "Shared"))
 
 

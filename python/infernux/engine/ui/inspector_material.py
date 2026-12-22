@@ -23,7 +23,7 @@ from . import inspector_support as _inspector_support
 from .asset_execution_layer import AssetAccessMode, get_asset_execution_layer
 from .inspector_utils import (
     max_label_w,
-    field_label,
+    field_label, pretty_field_name,
     render_compact_section_header,
     _render_color_bar,
 )
@@ -71,7 +71,7 @@ def _render_virtualized_material_block(ctx, state, block_key, renderer, empty_re
 
 
 def _draw_centered_texture(ctx: InxGUIContext, tex_id: int, width: float, height: float,
-                           src_w: int = 256, src_h: int = 256) -> bool:
+                           src_w: int = 200, src_h: int = 200) -> bool:
     """Draw a cached preview texture without touching the preview query path."""
     if tex_id == 0 or width <= 0.0 or height <= 0.0 or src_w <= 0 or src_h <= 0:
         return False
@@ -98,11 +98,9 @@ def _draw_centered_texture(ctx: InxGUIContext, tex_id: int, width: float, height
 
 
 def _query_material_preview_tex(panel, native_mat, mat_data, state, cache_tag, preview_path) -> tuple[int, str]:
-    """Resolve a material preview texture for asset and inline (prefab/scene) editors.
+    """Resolve the material preview texture and its native cache key.
 
-    Returns (texture_id, native_cache_key). The key is what the C++ preview
-    task system indexes this preview under; callers use it to cheaply
-    re-resolve the currently-published descriptor on later frames.
+    The Inspector uses the key to retrieve the current descriptor on later frames.
     """
     from .asset_resource_preview import (
         _resolve_native_engine,
@@ -128,8 +126,16 @@ def _query_material_preview_tex(panel, native_mat, mat_data, state, cache_tag, p
     if native is None:
         return 0, ""
 
-    # The Inspector document is authoritative while it is open. This path also
-    # covers brand-new resources before their first asynchronous disk save.
+    # Read preview values directly from the native material.
+    if native_mat is not None and not embedded and hasattr(native, "query_or_schedule_live_material_preview"):
+        guid = (getattr(native_mat, "guid", "") or "").strip()
+        path_hint = preview_path or f"inline:{guid or id(native_mat)}"
+        key = f"mat|{resolved_path(preview_path)}" if preview_path else f"mat|{path_hint}"
+        tex = int(native.query_or_schedule_live_material_preview(
+            key, path_hint, native_mat, True) or 0)
+        return tex, key
+
+    # Fallback when live native_mat is unavailable:
     if json_blob:
         guid = (getattr(native_mat, "guid", "") or "").strip()
         path_hint = preview_path or f"inline:{guid or id(native_mat)}"
@@ -156,26 +162,53 @@ def _is_material_preview_ready(panel, native_key) -> bool:
     return bool(native.is_material_preview_ready(native_key))
 
 
-def _get_cached_material_preview_tex(panel, native_mat, mat_data, state, preview_path) -> int:
-    """Avoid repeating filesystem and native preview lookups for a stable material.
+_MATERIAL_LIVE_PREVIEW_INTERVAL_S = 0.066
 
-    Only the *readiness* decision is cached. The descriptor handle itself is
-    re-resolved by native cache key on every frame: the C++ side replaces the
-    underlying ImGui texture (new VkDescriptorSet) whenever the preview
-    re-renders, and may evict textures under memory pressure. Reusing a raw
-    handle across frames binds a freed descriptor — Vulkan validation errors,
-    previews rendering as the font atlas, and intermittent crashes.
+
+def _get_cached_material_preview_tex(panel, native_mat, mat_data, state, preview_path) -> int:
+    """Cache preview lookups for a stable material.
+
+    While dragging, submit at most once every 66 ms. Submit immediately
+    when the drag ends.
     """
-    # cached_json is the pre-gesture Undo baseline until the edit commits.
-    # The working document and its native version already follow each input
-    # frame, so preview them without waiting for Undo or durable autosave.
+    now = _time.monotonic()
     preview_key = (preview_path or "", id(native_mat), native_mat.get_version())
     cached_key = state.extra.get("_material_preview_query_key")
-    if cached_key != preview_key:
-        state.extra["_material_cache_tag"] = json.dumps(mat_data, sort_keys=True, ensure_ascii=False)
+    gesture_active = bool(state.extra.get("_material_gesture_active", False))
+    last_submit_at = float(state.extra.get("_material_preview_last_submit_at", 0.0) or 0.0)
+    native_key = state.extra.get("_material_preview_native_key") or ""
+
+    if (
+        cached_key is not None
+        and cached_key != preview_key
+        and gesture_active
+        and native_key
+        and (now - last_submit_at) < _MATERIAL_LIVE_PREVIEW_INTERVAL_S
+    ):
+        state.extra["_material_preview_deferred"] = True
+        try:
+            from .asset_resource_preview import _resolve_native_engine
+
+            native = _resolve_native_engine(panel)
+            if native is not None:
+                native.request_full_speed_frame()
+                live_tex = int(native.get_material_preview_texture_id(native_key) or 0)
+                if live_tex:
+                    return live_tex
+        except Exception as exc:
+            Debug.log(f"[Suppressed] {type(exc).__name__}: {exc}")
+
+    if cached_key != preview_key or state.extra.pop("_material_preview_deferred", False):
+        # Avoid per-frame JSON serialization when C++ zero-JSON live preview is supported
+        from .asset_resource_preview import _resolve_native_engine
+        _nat = _resolve_native_engine(panel)
+        if native_mat is not None and _nat is not None and hasattr(_nat, "query_or_schedule_live_material_preview"):
+            state.extra["_material_cache_tag"] = f"live:{id(native_mat)}:{native_mat.get_version()}"
+        else:
+            state.extra["_material_cache_tag"] = json.dumps(mat_data, sort_keys=True, ensure_ascii=False)
+        state.extra["_material_preview_last_submit_at"] = now
     cache_tag = state.extra["_material_cache_tag"]
     cached_ready = bool(state.extra.get("_material_preview_tex_ready", False))
-    native_key = state.extra.get("_material_preview_native_key") or ""
     if cached_key == preview_key and cached_ready and native_key:
         try:
             from .asset_resource_preview import _resolve_native_engine
@@ -208,7 +241,7 @@ def _get_cached_material_preview_tex(panel, native_mat, mat_data, state, preview
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  Material property renderer (JSON type system: ptype 0-7)
+#  Material property renderer (native material type system)
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _get_asset_database():
@@ -267,7 +300,7 @@ def _render_texture2d_property(ctx, prop, prop_name, wid_prefix, plw,
     else:
         display = _resolve_texture_display(prop)
         texture_path = ""
-    field_label(ctx, prop_name, plw)
+    field_label(ctx, prop.get("label", prop_name), plw)
 
     from .igui import IGUI
 
@@ -289,6 +322,8 @@ def _render_texture2d_property(ctx, prop, prop_name, wid_prefix, plw,
     def _texture_path():
         if texture_path:
             return texture_path
+        if not tex_guid or tex_guid in {"white", "black", "normal"}:
+            return ""
         adb = _get_asset_database()
         return adb.get_path_from_guid(tex_guid) if tex_guid else ""
 
@@ -311,122 +346,336 @@ def _render_texture2d_property(ctx, prop, prop_name, wid_prefix, plw,
     return changed
 
 
-def render_material_property(
-    ctx: InxGUIContext,
-    prop_name: str,
-    prop: dict,
-    ptype: int,
-    value,
-    plw: float,
-    wid_prefix: str = "mp",
-    reference_cache=None,
-) -> bool:
-    """Render one material property row.  Returns ``True`` if changed."""
-    changed = False
-    wid = f"##{wid_prefix}_{prop_name}"
-
-    if ptype == 0:  # Float
-        field_label(ctx, prop_name, plw)
-        authored_range = prop.get("range")
-        if isinstance(authored_range, list) and len(authored_range) == 2:
-            nv = float(ctx.float_slider(
-                wid, float(value), float(authored_range[0]), float(authored_range[1])))
-        else:
-            nv = float(ctx.drag_float(wid, float(value), 0.1, 0.0, 100.0))
-        if nv != float(value):
-            prop["value"] = nv
-            changed = True
-
-    elif ptype == 1:  # Float2
-        x, y = value[0], value[1]
-        nx, ny = ctx.vector2(prop_name, float(x), float(y), 0.1, plw)
-        if [nx, ny] != [x, y]:
-            prop["value"] = [nx, ny]
-            changed = True
-
-    elif ptype == 2:  # Float3
-        x, y, z = value[0], value[1], value[2]
-        nx, ny, nz = ctx.vector3(
-            prop_name, float(x), float(y), float(z), 0.1, plw,
-        )
-        if [nx, ny, nz] != [x, y, z]:
-            prop["value"] = [nx, ny, nz]
-            changed = True
-
-    elif ptype == 3:  # Float4
-        x, y, z, w = value[0], value[1], value[2], value[3]
-        nx, ny, nz, nw = ctx.vector4(
-            prop_name, float(x), float(y), float(z), float(w), 0.1, plw,
-        )
-        if [nx, ny, nz, nw] != [x, y, z, w]:
-            prop["value"] = [nx, ny, nz, nw]
-            changed = True
-
-    elif ptype == 4:  # Int
-        field_label(ctx, prop_name, plw)
-        authored_range = prop.get("range")
-        if isinstance(authored_range, list) and len(authored_range) == 2:
-            nv = int(ctx.int_slider(
-                wid, int(value), int(authored_range[0]), int(authored_range[1])))
-        else:
-            nv = int(ctx.drag_int(wid, int(value), 1.0, 0, 0))
-        if nv != int(value):
-            prop["value"] = nv
-            changed = True
-
-    elif ptype == 5:  # Mat4
-        arr = list(value)
-        mat_changed = False
-        for row in range(4):
-            base = row * 4
-            nx, ny, nz, nw = ctx.vector4(
-                f"{prop_name}[{row}]",
-                float(arr[base]), float(arr[base + 1]),
-                float(arr[base + 2]), float(arr[base + 3]),
+def _resolve_texture_slot_state(prop, prop_name, reference_cache=None):
+    """Resolve display string and asset path for a Texture2D property."""
+    tex_guid = str(prop.get("guid", "") or "")
+    if isinstance(reference_cache, dict):
+        if "database" not in reference_cache:
+            reference_cache["database"] = _get_asset_database()
+        adb = reference_cache["database"]
+        slot_cache = reference_cache.setdefault("_slots", {}).setdefault(prop_name, {})
+        database_generation = getattr(adb, "query_generation", -1)
+        cache_key = (id(adb), int(database_generation or 0), tex_guid)
+        if slot_cache.get("key") != cache_key:
+            builtin = tex_guid in {"white", "black", "normal"}
+            tex_path = "" if builtin else (adb.get_path_from_guid(tex_guid) if tex_guid else "")
+            slot_cache["key"] = cache_key
+            slot_cache["path"] = tex_path or ""
+            slot_cache["display"] = (
+                t("igui.none") if builtin else _texture_display_name(adb, tex_path) if tex_path else (
+                    f"{t('material.missing_texture')} ({tex_guid[:8]}...)"
+                    if tex_guid else t("igui.none")
+                )
             )
-            nr = [nx, ny, nz, nw]
-            if nr != arr[base:base + 4]:
-                arr[base:base + 4] = nr
-                mat_changed = True
-        if mat_changed:
-            prop["value"] = arr
-            changed = True
+        return tex_guid, slot_cache["display"], slot_cache["path"]
+    return tex_guid, _resolve_texture_display(prop), ""
 
-    elif ptype == 6:  # Texture2D
-        changed = _render_texture2d_property(
-            ctx, prop, prop_name, wid_prefix, plw,
-            reference_cache=reference_cache,
+
+def _resolve_texture_thumbnail_id(tex_guid: str) -> int:
+    """Return a live ImGui thumbnail texture ID for an assigned Texture2D GUID."""
+    if not tex_guid or tex_guid in {"white", "black", "normal"}:
+        return 0
+    try:
+        from .editor_services import EditorServices
+
+        native = EditorServices.instance().native_engine
+        getter = getattr(native, "_get_imported_texture_ui_texture_id", None) if native is not None else None
+        if not callable(getter):
+            return 0
+        tex_id, _ = getter(f"matprop_thumb|{tex_guid}", tex_guid)
+        return int(tex_id or 0)
+    except Exception:
+        return 0
+
+
+def _render_texture2d_property(ctx, prop, prop_name, wid_prefix, plw,
+                               reference_cache=None, compact=False):
+    """Render a canonical GUID-backed Texture2D property. Returns True if changed."""
+    changed = False
+    tex_guid, display, texture_path = _resolve_texture_slot_state(prop, prop_name, reference_cache)
+    if not compact:
+        field_label(ctx, prop.get("label", prop_name), plw)
+
+    from .igui import IGUI
+
+    def _assign_texture(payload):
+        nonlocal changed
+        guid, _ = _project_texture_guid_and_path(payload, allow_render_texture=True)
+        if not guid:
+            logging.getLogger(__name__).warning(
+                "Texture must belong to the current project's Assets folder: %s", payload)
+            return
+        prop["guid"] = guid
+        changed = True
+
+    def _on_tex_clear():
+        nonlocal changed
+        prop["guid"] = ""
+        changed = True
+
+    def _texture_path():
+        if texture_path:
+            return texture_path
+        if not tex_guid or tex_guid in {"white", "black", "normal"}:
+            return ""
+        adb = _get_asset_database()
+        return adb.get_path_from_guid(tex_guid) if tex_guid else ""
+
+    kwargs = {
+        "on_assign": _assign_texture,
+        "on_clear": _on_tex_clear,
+        "ping_path": _texture_path() or None,
+        "has_value": bool(tex_guid) and tex_guid not in {"white", "black", "normal"},
+        "reference_value": {
+            "asset_type": "Texture",
+            "guid": tex_guid,
+            "path_hint": texture_path or _texture_path(),
+        },
+    }
+    if compact:
+        IGUI.compact_texture_slot(
+            ctx,
+            f"{wid_prefix}_{prop_name}_tex",
+            display,
+            texture_id=_resolve_texture_thumbnail_id(tex_guid),
+            clickable=True,
+            **kwargs,
         )
-
-    elif ptype == 7:  # Color
-        if value is not None and len(value) >= 4:
-            x, y, z, w = value[0], value[1], value[2], value[3]
-        else:
-            x, y, z, w = 1.0, 1.0, 1.0, 1.0
-        field_label(ctx, prop_name, plw)
-        allow_hdr = bool(prop.get("hdr", False))
-        nr, ng, nb, na = _render_color_bar(
-            ctx, wid, float(x), float(y), float(z), float(w),
-            allow_hdr=allow_hdr, default_hdr_enabled=allow_hdr)
-        if (nr, ng, nb, na) != (x, y, z, w):
-            prop["value"] = [nr, ng, nb, na]
-            changed = True
-
     else:
-        ctx.label(f"{prop_name}: (type {ptype})")
-
+        IGUI.asset_reference_field(
+            ctx,
+            f"{wid_prefix}_{prop_name}_tex",
+            display, "Texture",
+            asset_type="Texture.Sampled",
+            clickable=True,
+            **kwargs,
+        )
     return changed
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Module-level shortcuts (set per render call from unified state)
-# ═══════════════════════════════════════════════════════════════════════════
+def _is_material_prop_truthy(prop: dict | None) -> bool:
+    if not isinstance(prop, dict):
+        return False
+    ptype = int(prop.get("type", 0))
+    if ptype == 6:
+        guid = str(prop.get("guid", "") or "")
+        return bool(guid) and guid not in {"white", "black", "normal"}
+    return bool(prop.get("value", False))
 
-_native_mat = None
-_cached_data: Optional[dict] = None
-_shader_cache: dict = {".vert": None, ".frag": None}
+
+def _matches_condition_value(actual, expected) -> bool:
+    if isinstance(expected, (tuple, list)):
+        return any(_matches_condition_value(actual, item) for item in expected)
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return isinstance(actual, bool) == isinstance(expected, bool) and actual == expected
+    return actual == expected
+
+
+def _eval_ui_condition(condition, props: dict) -> bool:
+    if condition is None:
+        return True
+    if isinstance(condition, str):
+        negated = condition.startswith("!")
+        key = condition[1:] if negated else condition
+        truthy = _is_material_prop_truthy(props.get(key))
+        return (not truthy) if negated else truthy
+    if isinstance(condition, (tuple, list)) and len(condition) == 2:
+        key, expected = condition[0], condition[1]
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            return False
+        actual = str(prop.get("guid", "") or "") if int(prop.get("type", 0)) == 6 else prop.get("value")
+        return _matches_condition_value(actual, expected)
+    return True
+
+
+def render_material_property(
+    ctx, prop_name, prop, ptype, value, plw, wid_prefix="mp", reference_cache=None,
+    *, ui=None, render_label=True,
+) -> bool:
+    """Adapt shader metadata to the same fields used by components and resources."""
+    from infernux.components.fields import FieldMetadata, FieldType
+    from .field_draw import draw_field_value
+
+    ui = ui if isinstance(ui, dict) else {}
+    label = prop.get("label", pretty_field_name(prop_name)) if render_label else ""
+    wid = f"##{wid_prefix}_{prop_name}"
+    changed = False
+    if ptype == 6:
+        changed = _render_texture2d_property(ctx, prop, prop_name, wid_prefix, plw,
+                                             reference_cache=reference_cache)
+    elif ptype in (5, 12):
+        size = 3 if ptype == 12 else 4
+        values = list(value)
+        for row in range(size):
+            indices = [column * size + row for column in range(size)]
+            before = [values[index] for index in indices]
+            metadata = FieldMetadata(prop_name, FieldType.VEC3 if size == 3 else FieldType.VEC4, None)
+            row_label = f"{label} [{row + 1}]" if render_label else ""
+            after = draw_field_value(ctx, f"{wid}_{row}", row_label, metadata, before, plw)
+            after = [getattr(after, axis) for axis in ("x", "y", "z", "w")[:size]] if after is not before else before
+            if after != before:
+                for index, channel in zip(indices, after):
+                    values[index] = channel
+                changed = True
+        if changed:
+            prop["value"] = values
+    elif ptype == 3 and bool(ui.get("st", False)):
+        vec = [float(c) for c in (value if isinstance(value, (list, tuple)) and len(value) == 4 else (1.0, 1.0, 0.0, 0.0))]
+        step = ui.get("step", prop.get("drag_speed"))
+        tiling_meta = FieldMetadata(prop_name + "_tiling", FieldType.VEC2, None, drag_speed=step)
+        offset_meta = FieldMetadata(prop_name + "_offset", FieldType.VEC2, None, drag_speed=step)
+        new_tiling = draw_field_value(ctx, f"{wid}_tiling", "Tiling" if render_label else "", tiling_meta, vec[:2], plw)
+        if new_tiling is not vec[:2]:
+            nx = float(getattr(new_tiling, "x", new_tiling[0]))
+            ny = float(getattr(new_tiling, "y", new_tiling[1]))
+            if [nx, ny] != vec[:2]:
+                vec[0], vec[1] = nx, ny
+                changed = True
+        new_offset = draw_field_value(ctx, f"{wid}_offset", "Offset" if render_label else "", offset_meta, vec[2:], plw)
+        if new_offset is not vec[2:]:
+            ox = float(getattr(new_offset, "x", new_offset[0]))
+            oy = float(getattr(new_offset, "y", new_offset[1]))
+            if [ox, oy] != vec[2:]:
+                vec[2], vec[3] = ox, oy
+                changed = True
+        if changed:
+            prop["value"] = vec
+    elif ptype in (4, 11) and isinstance(ui.get("choices"), (list, tuple)) and ui["choices"]:
+        choices = [str(item) for item in ui["choices"]]
+        current_idx = max(0, min(len(choices) - 1, int(value)))
+        if render_label:
+            field_label(ctx, label, plw)
+        else:
+            ctx.set_next_item_width(-1)
+        new_idx = int(ctx.combo(wid, current_idx, choices, -1))
+        if new_idx != current_idx and 0 <= new_idx < len(choices):
+            prop["value"] = new_idx
+            changed = True
+    elif ptype == 11:
+        if render_label:
+            field_label(ctx, label, plw)
+        else:
+            ctx.set_next_item_width(-1)
+        updated = int(ctx.input_uint(wid, int(value)))
+        if prop.get("range"):
+            lo, hi = prop["range"]
+            updated = max(int(lo), min(int(hi), updated))
+        if updated != value:
+            prop["value"] = updated
+            changed = True
+    else:
+        field_types = {0: FieldType.FLOAT, 1: FieldType.VEC2, 2: FieldType.VEC3,
+                       3: FieldType.VEC4, 4: FieldType.INT, 7: FieldType.COLOR, 10: FieldType.BOOL}
+        field_type = field_types[ptype]
+        metadata = FieldMetadata(
+            prop_name, field_type, None,
+            range=tuple(prop["range"]) if prop.get("range") else None,
+            slider=bool(ui.get("slider", prop.get("slider", True))),
+            hdr=bool(prop.get("hdr", False)),
+            drag_speed=ui.get("step", prop.get("drag_speed")),
+        )
+        updated = draw_field_value(ctx, wid, label, metadata, value, plw)
+        if field_type in (FieldType.VEC2, FieldType.VEC3, FieldType.VEC4):
+            count = {FieldType.VEC2: 2, FieldType.VEC3: 3, FieldType.VEC4: 4}[field_type]
+            updated = [getattr(updated, name) for name in ("x", "y", "z", "w")[:count]] if updated is not value else value
+        if updated != value:
+            prop["value"] = updated
+            changed = True
+
+    tooltip = ui.get("tooltip")
+    if tooltip and ctx.is_item_hovered():
+        ctx.set_tooltip(str(tooltip))
+    return changed
+
+
+def _render_inline_material_row(
+    ctx, props, host_name, inline_name, ui_map, plw, wid_prefix="mp", reference_cache=None,
+) -> tuple[bool, bool, str]:
+    """Render a paired ``host + inline`` shader property row.
+
+    Returns ``(changed, requires_deserialize, change_key)``.
+    """
+    from .dpi import editor_dpi_scale
+
+    host_prop = props[host_name]
+    target_prop = props[inline_name]
+    host_ptype = int(host_prop.get("type", 0))
+    target_ptype = int(target_prop.get("type", 0))
+    host_ui = ui_map.get(host_name, {})
+    target_ui = ui_map.get(inline_name, {})
+
+    if not _eval_ui_condition(host_ui.get("visible_if"), props):
+        return False, False, ""
+
+    dpi = editor_dpi_scale(ctx)
+    row_start_x = float(ctx.get_cursor_pos_x())
+    indent_px = int(host_ui.get("indent", 0) or 0) * 14.0 * dpi
+    val_x = row_start_x + plw
+
+    host_enabled = _eval_ui_condition(host_ui.get("enabled_if"), props)
+    host_label = host_prop.get("label", pretty_field_name(host_name))
+    host_changed = False
+    target_changed = False
+    if not host_enabled:
+        ctx.begin_disabled(True)
+    try:
+        if indent_px > 0.0:
+            ctx.set_cursor_pos_x(row_start_x + indent_px)
+        if host_ptype == 6:
+            host_changed = _render_texture2d_property(
+                ctx, host_prop, host_name, wid_prefix, 0.0,
+                reference_cache=reference_cache, compact=True,
+            )
+            ctx.same_line(0.0, 4.0 * dpi)
+            field_label(ctx, host_label, val_x)
+            tooltip = host_ui.get("tooltip")
+            if tooltip and ctx.is_item_hovered():
+                ctx.set_tooltip(str(tooltip))
+        else:
+            host_changed = render_material_property(
+                ctx, host_name, host_prop, host_ptype, host_prop.get("value"),
+                val_x, wid_prefix=wid_prefix, reference_cache=reference_cache, ui=host_ui,
+            )
+
+        target_visible = _eval_ui_condition(target_ui.get("visible_if"), props)
+        if target_visible:
+            if host_ptype != 6:
+                ctx.same_line(0.0, 4.0 * dpi)
+            target_enabled = _eval_ui_condition(target_ui.get("enabled_if"), props)
+            if not target_enabled:
+                ctx.begin_disabled(True)
+            try:
+                target_changed = render_material_property(
+                    ctx, inline_name, target_prop, target_ptype, target_prop.get("value"),
+                    0.0, wid_prefix=wid_prefix, reference_cache=reference_cache,
+                    ui=target_ui, render_label=False,
+                )
+            finally:
+                if not target_enabled:
+                    ctx.end_disabled()
+        elif host_ptype == 6:
+            # Close the trailing SameLine() opened by field_label when no inline widget follows.
+            ctx.dummy(0.0, 0.0)
+    finally:
+        if not host_enabled:
+            ctx.end_disabled()
+
+    if host_changed:
+        if host_ptype == 6:
+            _apply_native_prop(host_name, host_prop.get("guid", ""), host_ptype)
+        else:
+            _apply_native_prop(host_name, host_prop["value"], host_ptype)
+    if target_changed:
+        _apply_native_prop(inline_name, target_prop["value"], target_ptype)
+
+    changed = host_changed or target_changed
+    requires_deserialize = (host_changed and host_ptype == 6) or (target_changed and target_ptype == 6)
+    change_key = f"property.{host_name}" if host_changed else (f"property.{inline_name}" if target_changed else "")
+    return changed, requires_deserialize, change_key
+
+
 _SURFACE_BATCH_SCHEMA = 2
-
 
 def _shader_value_token(value):
     """Return the durable identity key for a serialized shader reference."""
@@ -441,7 +690,9 @@ def _shader_value_token(value):
 
 def _shader_annotation_key(vertex, fragment):
     return (_shader_value_token(vertex), _shader_value_token(fragment),
-            shader_utils.get_shader_property_generation())
+            shader_utils.get_shader_property_generation(),
+            shader_utils.get_shader_property_revision(vertex, ".vert"),
+            shader_utils.get_shader_property_revision(fragment, ".frag"))
 
 
 def _bump_material_schema_revision(state) -> int:
@@ -477,27 +728,70 @@ def _get_material_shader_ui_cache(state, vert_ref, frag_ref):
         "vertex_path": _shader_reference_path(vert_ref, ".vert"),
         "fragment_path": _shader_reference_path(frag_ref, ".frag"),
     }
+    from infernux.core.assets import AssetManager
+
+    metadata = (AssetManager.require_asset_database().get_meta_by_path(cache["fragment_path"])
+                if cache["fragment_path"] else None)
+    cache["fragment_domain"] = metadata.get_string("shader_domain") if metadata is not None else "mesh"
     state.extra["_material_shader_ui_cache"] = cache
     return cache
 
 
+def _build_material_property_groups(prop_names, props, ui_map):
+    """Arrange shader properties into ordered sections and inline pairs."""
+    visible_set = {
+        name for name in prop_names
+        if name in props and not bool(ui_map.get(name, {}).get("hidden", False))
+    }
+    inlined_targets: set[str] = set()
+    inline_pairs: dict[str, str] = {}
+    for name in prop_names:
+        if name not in visible_set:
+            continue
+        target = ui_map.get(name, {}).get("inline")
+        if target and target in visible_set and target != name and target not in inlined_targets:
+            inline_pairs[name] = target
+            inlined_targets.add(target)
+
+    groups: list[tuple[str | None, list[tuple[str, str | None]]]] = []
+    current_section = None
+    for name in prop_names:
+        if name not in visible_set or name in inlined_targets:
+            continue
+        section = ui_map.get(name, {}).get("section")
+        if section is not None:
+            section = str(section).strip() or None
+        if section is not None:
+            current_section = section
+        row = (name, inline_pairs.get(name))
+        if groups and groups[-1][0] == current_section:
+            groups[-1][1].append(row)
+        else:
+            groups.append((current_section, [row]))
+    return groups
+
+
 def _get_material_property_layout_cache(ctx, state, mat_data):
-    """Cache property order and label width; values never invalidate this cache."""
+    """Cache property order and UI groups; geometry follows the current panel width."""
     locale = get_locale()
+    prop_names = tuple(shader_utils.get_material_property_display_order(mat_data))
+    ui_map = shader_utils.get_material_property_ui_map(mat_data)
     key = (
         id(ctx),
         locale,
         int(state.extra.get("_material_schema_revision", 0)),
+        prop_names,
     )
     cache = state.extra.get("_material_property_layout_cache")
     if isinstance(cache, dict) and cache.get("key") == key:
         return cache
 
-    prop_names = tuple(shader_utils.get_material_property_display_order(mat_data))
+    groups = _build_material_property_groups(prop_names, mat_data.get("properties", {}), ui_map)
     cache = {
         "key": key,
         "property_names": prop_names,
-        "label_width": max_label_w(ctx, prop_names),
+        "ui_map": ui_map,
+        "groups": groups,
     }
     state.extra["_material_property_layout_cache"] = cache
     return cache
@@ -597,21 +891,24 @@ def _render_shader_section(ctx, mat_data, state, is_builtin, default_open,
 
         # Vertex shader
         shader_ui = _get_material_shader_ui_cache(state, vert_ref, frag_ref)
+        domain = shader_ui["fragment_domain"]
+        producer_geometry = domain in {"particle", "screen_ui", "world_ui"}
         shader_labels = (
             layout_cache["shader_labels"]
             if isinstance(layout_cache, dict)
             else (t("material.vertex"), t("material.fragment"))
         )
-        field_label(ctx, shader_labels[0], s_lw)
-        vert_display = shader_ui["vertex_display"]
+        if not producer_geometry:
+            field_label(ctx, shader_labels[0], s_lw)
+            vert_display = shader_ui["vertex_display"]
 
-        _render_obj_field(
-            ctx, "mat_vert", vert_display, "Vert", "SHADER_FILE",
-            lambda p: _apply_shader("vertex", p, "fragment"),
-            ping_path=shader_ui["vertex_path"] or None,
-            has_value=bool(shader_ui["vertex_id"]),
-            semantic_id="asset.material.shader.vertex",
-        )
+            _render_obj_field(
+                ctx, "mat_vert", vert_display, "Vert", "SHADER_FILE",
+                lambda p: _apply_shader("vertex", p, "fragment"),
+                ping_path=shader_ui["vertex_path"] or None,
+                has_value=bool(shader_ui["vertex_id"]),
+                semantic_id="asset.material.shader.vertex",
+            )
 
         # Fragment shader
         field_label(ctx, shader_labels[1], s_lw)
@@ -623,6 +920,7 @@ def _render_shader_section(ctx, mat_data, state, is_builtin, default_open,
             ping_path=shader_ui["fragment_path"] or None,
             has_value=bool(shader_ui["fragment_id"]),
             semantic_id="asset.material.shader.fragment",
+            asset_type="Shader.Particle" if domain == "particle" else "Shader.UI" if producer_geometry else "Shader.Fragment",
         )
     _record_profile_timing("materialShader", section_t0)
     if is_builtin:
@@ -630,7 +928,7 @@ def _render_shader_section(ctx, mat_data, state, is_builtin, default_open,
     return changed, requires_deserialize, requires_pipeline_refresh, change_key
 
 
-def _prepare_surface_options_batch(ctx, rs, so_lw, cache=None):
+def _prepare_surface_options_batch(ctx, rs, so_lw, cache=None, *, domain="mesh"):
     """Prepare the reusable native surface plan and its current values.
 
     The native batch still receives fresh values every frame so controls remain
@@ -657,7 +955,7 @@ def _prepare_surface_options_batch(ctx, rs, so_lw, cache=None):
     locale = get_locale()
     shape_key = (
         _SURFACE_BATCH_SCHEMA, id(ctx), locale, float(so_lw),
-        blend_enabled, alpha_clip, depth_enabled,
+        blend_enabled, alpha_clip, depth_enabled, domain,
     )
     cached_entries = cache.get("entries") if isinstance(cache, dict) else None
     cached_schema_valid = _surface_batch_cache_is_current(cached_entries)
@@ -716,6 +1014,9 @@ def _prepare_surface_options_batch(ctx, rs, so_lw, cache=None):
                              "sp": 1.0, "mn": rq_min, "mx": rq_max,
                              "sid": "asset.material.surface.render_queue"})
 
+        if domain in {"screen_ui", "world_ui"}:
+            entries = [(key, desc) for key, desc in entries if key in {"alpha_clip", "alpha_threshold"}]
+
         # The per-document cache owns the native plan.  Keeping a module-level
         # map keyed by ``id(ctx)`` lets a recycled Python object identity reuse
         # a plan compiled from a different descriptor schema.
@@ -743,17 +1044,7 @@ def _prepare_surface_options_batch(ctx, rs, so_lw, cache=None):
         "alpha_threshold": float(rs.get("alphaClipThreshold", 0.5)),
         "render_queue": rq,
     }
-    values = []
-    for key, desc in entries:
-        value = value_by_key[key]
-        if desc["t"] == 0:
-            values.append(value)
-        elif desc["t"] == 1:
-            values.append(value)
-        elif desc["t"] == 2:
-            values.append(value)
-        else:
-            values.append(value)
+    values = [value_by_key[key] for key, _ in entries]
     return entries, plan, values, depth_enabled, depth_op
 
 
@@ -811,17 +1102,17 @@ def _apply_surface_option_changes(changes, entries, rs, mat_data, overrides,
     return overrides, change_key
 
 
-def _render_surface_options_batch(ctx, rs, mat_data, overrides, so_lw, cache=None):
+def _render_surface_options_batch(ctx, rs, mat_data, overrides, so_lw, cache=None, *, domain="mesh"):
     """Render all steady-state surface controls through one native bridge call."""
     entries, plan, values, depth_enabled, depth_op = _prepare_surface_options_batch(
-        ctx, rs, so_lw, cache=cache)
+        ctx, rs, so_lw, cache=cache, domain=domain)
     changes = ctx.render_property_batch_plan_values(plan, values, so_lw)
     return _apply_surface_option_changes(
         changes, entries, rs, mat_data, overrides, depth_enabled, depth_op)
 
 
 def _render_surface_options_section(ctx, mat_data, is_builtin, default_open,
-                                    cache=None, layout_cache=None):
+                                    cache=None, layout_cache=None, *, domain="mesh"):
     """Render surface options (cull, depth, blend, alpha clip, render queue).
 
     Returns ``(changed, requires_deserialize, requires_pipeline_refresh, change_key)``.
@@ -856,7 +1147,7 @@ def _render_surface_options_section(ctx, mat_data, is_builtin, default_open,
         )
 
         overrides, change_key = _render_surface_options_batch(
-            ctx, rs, mat_data, overrides, so_lw, cache=cache)
+            ctx, rs, mat_data, overrides, so_lw, cache=cache, domain=domain)
         if change_key:
             changed = True
             requires_deserialize = True
@@ -866,6 +1157,62 @@ def _render_surface_options_section(ctx, mat_data, is_builtin, default_open,
     if is_builtin:
         ctx.end_disabled()
     return changed, requires_deserialize, requires_pipeline_refresh, change_key
+
+
+def _render_property_rows(ctx, props, rows, ui_map, plw, reference_cache):
+    """Render standalone and inline shader property rows; returns (changed, change_key, requires_deserialize)."""
+    from .dpi import editor_dpi_scale
+
+    changed = False
+    change_key = ""
+    requires_deserialize = False
+    dpi = editor_dpi_scale(ctx)
+
+    for prop_name, inline_name in rows:
+        if inline_name and inline_name in props:
+            row_changed, row_deser, row_key = _render_inline_material_row(
+                ctx, props, prop_name, inline_name, ui_map, plw, reference_cache=reference_cache,
+            )
+            if row_changed:
+                changed = True
+                change_key = row_key
+                requires_deserialize |= row_deser
+            continue
+
+        ui = ui_map.get(prop_name, {})
+        if not _eval_ui_condition(ui.get("visible_if"), props):
+            continue
+        enabled = _eval_ui_condition(ui.get("enabled_if"), props)
+        prop = props[prop_name]
+        ptype = int(prop.get("type", 0))
+        value = prop.get("value")
+        indent_px = int(ui.get("indent", 0) or 0) * 14.0 * dpi
+        if not enabled:
+            ctx.begin_disabled(True)
+        try:
+            row_plw = plw
+            if indent_px > 0.0:
+                start_x = float(ctx.get_cursor_pos_x())
+                ctx.set_cursor_pos_x(start_x + indent_px)
+                row_plw = start_x + plw
+            prop_changed = render_material_property(
+                ctx, prop_name, prop, ptype, value, row_plw,
+                reference_cache=reference_cache, ui=ui,
+            )
+        finally:
+            if not enabled:
+                ctx.end_disabled()
+
+        if prop_changed:
+            if ptype == 6:
+                _apply_native_prop(prop_name, prop.get("guid", ""), ptype)
+            else:
+                _apply_native_prop(prop_name, prop["value"], ptype)
+            changed = True
+            change_key = f"property.{prop_name}"
+            if ptype == 6:
+                requires_deserialize = True
+    return changed, change_key, requires_deserialize
 
 
 def _render_properties_section(ctx, mat_data, state, is_builtin, default_open):
@@ -888,28 +1235,29 @@ def _render_properties_section(ctx, mat_data, state, is_builtin, default_open):
         if not props:
             ctx.label(layout_cache["no_properties_label"])
         else:
-            layout_cache = _get_material_property_layout_cache(ctx, state, mat_data)
-            prop_names = layout_cache["property_names"]
-            plw = layout_cache["label_width"]
-            for prop_name in prop_names:
-                prop = props[prop_name]
-                ptype = int(prop.get("type", 0))
-                value = prop.get("value")
-                prop_changed = render_material_property(
-                    ctx, prop_name, prop, ptype, value, plw,
-                    reference_cache=state.extra.setdefault(
-                        "_material_texture_reference_cache", {}
-                    ),
+            prop_layout = _get_material_property_layout_cache(ctx, state, mat_data)
+            ui_map = prop_layout["ui_map"]
+            groups = prop_layout["groups"]
+            plw = ctx.inspector_label_width()
+            reference_cache = state.extra.setdefault(
+                "_material_texture_reference_cache", {},
+            )
+            for idx, (sec_name, rows) in enumerate(groups):
+                if sec_name:
+                    sec_open = sec_name.strip().lower() != "advanced"
+                    if not render_compact_section_header(
+                        ctx, sec_name, level="tertiary",
+                        header_id=f"mat_prop_sec_{idx}_{sec_name}",
+                        default_open=sec_open,
+                    ):
+                        continue
+                g_changed, g_key, g_deser = _render_property_rows(
+                    ctx, props, rows, ui_map, plw, reference_cache,
                 )
-                if prop_changed:
-                    if ptype == 6:
-                        _apply_native_prop(prop_name, prop.get("guid", ""), ptype)
-                    else:
-                        _apply_native_prop(prop_name, prop["value"], ptype)
+                if g_changed:
                     changed = True
-                    change_key = f"property.{prop_name}"
-                    if ptype == 6:
-                        requires_deserialize = True
+                    change_key = g_key
+                    requires_deserialize |= g_deser
     _record_profile_timing("materialProperties", section_t0)
     if is_builtin:
         ctx.end_disabled()
@@ -1042,6 +1390,8 @@ def _material_edit_session_key(state, native_mat) -> str:
 
 
 def _commit_material_edit_session(panel, state, native_mat, session) -> None:
+    if callable(getattr(native_mat, "has_preview_overlay", None)) and native_mat.has_preview_overlay():
+        native_mat.end_preview_overlay(True)
     old_document = copy.deepcopy(session.initial_value)
     new_document = copy.deepcopy(session.current_value)
     if new_document != old_document:
@@ -1069,7 +1419,9 @@ def _commit_material_edit_session(panel, state, native_mat, session) -> None:
 
 def _cancel_material_edit_session(panel, state, native_mat, session) -> None:
     old_document = copy.deepcopy(session.initial_value)
-    if not native_mat.deserialize_document(old_document):
+    if callable(getattr(native_mat, "has_preview_overlay", None)) and native_mat.has_preview_overlay():
+        native_mat.end_preview_overlay(False)
+    elif not native_mat.deserialize_document(old_document):
         raise RuntimeError("material rollback document was rejected")
     cached_data = state.extra.get("cached_data")
     if isinstance(cached_data, dict):
@@ -1098,6 +1450,13 @@ def _update_material_edit_session(
         edits.commit(session_key)
         session = None
     if session is None:
+        if callable(getattr(native_mat, "begin_preview_overlay", None)) and not native_mat.has_preview_overlay():
+            # Push the pre-gesture baseline before recording overlay edits:
+            # restore old_document onto the overlay base if native_mat was already mutated this frame.
+            current_live = copy.deepcopy(mat_data)
+            if native_mat.deserialize_document(copy.deepcopy(old_document)):
+                native_mat.begin_preview_overlay()
+                native_mat.deserialize_document(current_live)
         session = edits.begin(
             session_key,
             owner_id="inspector",
@@ -1199,23 +1558,22 @@ def _sync_shader_annotations(mat_data, state):
 def _prepare_shader_annotations(mat_data, state, *, read_only: bool):
     """Synchronize shader metadata without inventing a user edit.
 
-    Built-in materials are shared, immutable renderer resources.  Their
-    Inspector copy may still need newly imported shader annotations, but that
-    cache refresh must never enter the document/undo path.
+    Defaults and annotations are a view of the current shader. Refreshing that
+    view must not create an edit, autosave, GPU rebuild or undo entry, including
+    while history is restoring an editable material.
     """
-    changed, requires_deserialize = _sync_shader_annotations(mat_data, state)
-    if not read_only or not changed:
-        return changed, requires_deserialize
-
-    state.extra["cached_data"] = mat_data
-    state.extra["cached_json"] = json.dumps(mat_data)
+    del read_only
+    changed, _ = _sync_shader_annotations(mat_data, state)
+    if changed:
+        state.extra["cached_data"] = mat_data
+        state.extra["cached_json"] = json.dumps(mat_data)
     return False, False
 
 
 def _get_material_layout_cache(ctx, state):
     """Cache translated labels/widths while keeping locale changes observable."""
     cache = state.extra.setdefault("_material_layout_cache", {})
-    key = (id(ctx), get_locale())
+    key = (id(ctx), get_locale(), round(ctx.inspector_label_width(), 1))
     if cache.get("key") != key:
         shader_labels = (t("material.vertex"), t("material.fragment"))
         surface_labels = (
@@ -1241,6 +1599,29 @@ def _get_material_layout_cache(ctx, state):
 
 
 
+def _render_material_preview(ctx, panel, state, mat_data):
+    from .dpi import editor_dpi_scale
+    from .asset_resource_preview import render_preview_placeholder
+
+    native_mat = state.extra.get("native_mat")
+    avail_w = max(1.0, ctx.get_content_region_avail_width())
+    preview_size = min(avail_w, 200.0 * editor_dpi_scale(ctx))
+    preview_path = getattr(state, "file_path", "")
+    if not preview_path and native_mat is not None:
+        preview_path = _ensure_material_file_path(panel, native_mat)
+    previous_preview_path = state.extra.get("_material_preview_path", "")
+    if preview_path != previous_preview_path:
+        if previous_preview_path:
+            from .asset_resource_preview import invalidate_live_material_preview
+            invalidate_live_material_preview(previous_preview_path)
+        state.extra["_material_preview_path"] = preview_path
+    preview_tex_id = 0
+    if preview_path or native_mat is not None:
+        preview_tex_id = _get_cached_material_preview_tex(panel, native_mat, mat_data, state, preview_path)
+    if not _draw_centered_texture(ctx, preview_tex_id, avail_w, preview_size, 200, 200):
+        render_preview_placeholder(ctx, preview_path, "material", preview_size)
+
+
 def _render_material_top(ctx, panel, state, mat_data, section_readonly,
                          default_open_sections, is_embedded_slot):
     """Render the material shader, surface, and preview controls."""
@@ -1249,9 +1630,16 @@ def _render_material_top(ctx, panel, state, mat_data, section_readonly,
     requires_pipeline_refresh = False
     change_key = ""
 
-    did_split = ctx.begin_table("##material_top_split", 2, 0, 0.0)
+    from .dpi import editor_dpi_scale
+    wide = ctx.get_content_region_avail_width() >= 640.0 * editor_dpi_scale(ctx)
+    did_split = wide and ctx.begin_table("##material_top_split", 2, 0, 0.0)
     if did_split:
+        ctx.table_setup_column("##properties", 1 << 3, 0.64, 0)
+        ctx.table_setup_column("##preview", 1 << 3, 0.36, 1)
         ctx.table_next_column()
+    else:
+        _render_material_preview(ctx, panel, state, mat_data)
+        ctx.dummy(0, 8 * editor_dpi_scale(ctx))
 
     layout_cache = _get_material_layout_cache(ctx, state)
     s_ch, s_ds, s_pr, s_ck = _render_shader_section(
@@ -1265,9 +1653,11 @@ def _render_material_top(ctx, panel, state, mat_data, section_readonly,
 
     ctx.separator()
     surface_cache = state.extra.setdefault("_material_surface_batch_cache", {})
+    shaders = mat_data.get("shaders", {})
+    domain = _get_material_shader_ui_cache(state, shaders.get("vertex", ""), shaders.get("fragment", ""))["fragment_domain"]
     so_ch, so_ds, so_pr, so_ck = _render_surface_options_section(
         ctx, mat_data, section_readonly, default_open_sections,
-        cache=surface_cache, layout_cache=layout_cache)
+        cache=surface_cache, layout_cache=layout_cache, domain=domain)
     changed |= so_ch
     requires_deserialize |= so_ds
     requires_pipeline_refresh |= so_pr
@@ -1276,25 +1666,7 @@ def _render_material_top(ctx, panel, state, mat_data, section_readonly,
 
     if did_split:
         ctx.table_next_column()
-        avail_w = max(140.0, ctx.get_content_region_avail_width())
-        preview_size = min(max(avail_w * 0.90, 140.0), 240.0)
-        preview_path = getattr(state, "file_path", "")
-        if not preview_path and _native_mat is not None:
-            preview_path = _ensure_material_file_path(panel, _native_mat)
-        previous_preview_path = state.extra.get("_material_preview_path", "")
-        if preview_path != previous_preview_path:
-            if previous_preview_path:
-                from .asset_resource_preview import invalidate_live_material_preview
-                invalidate_live_material_preview(previous_preview_path)
-            state.extra["_material_preview_path"] = preview_path
-        preview_tex_id = 0
-        if preview_path or _native_mat is not None:
-            preview_tex_id = _get_cached_material_preview_tex(
-                panel, _native_mat, mat_data, state, preview_path)
-        if not _draw_centered_texture(ctx, preview_tex_id, avail_w, preview_size, 256, 256):
-            ctx.push_style_color(ImGuiCol.Text, *Theme.META_TEXT)
-            ctx.label("Material preview unavailable.")
-            ctx.pop_style_color(1)
+        _render_material_preview(ctx, panel, state, mat_data)
         ctx.end_table()
     ctx.separator()
     return (
@@ -1311,7 +1683,7 @@ def render_material_body(ctx: InxGUIContext, panel, state):
     """Render a material while guaranteeing balanced ImGui state on errors."""
     native_mat = state.extra["native_mat"]
     is_embedded_slot = "::submat:" in (
-        (getattr(native_mat, "file_path", "") or getattr(state, "file_path", "") or "")
+        getattr(native_mat, "file_path", "") or getattr(state, "file_path", "") or ""
     )
     pushed_style_vars = 0
     disabled = False
@@ -1352,7 +1724,7 @@ def _render_material_body_impl(ctx: InxGUIContext, panel, state):
         mat_data["builtin"] = True
 
     is_embedded_slot = "::submat:" in (
-        (getattr(_native_mat, "file_path", "") or getattr(state, "file_path", "") or "")
+        getattr(_native_mat, "file_path", "") or getattr(state, "file_path", "") or ""
     )
     # Generated and imported materials can be inspected without acquiring an
     # editable asset document. Embedded slots also have an outer disabled scope.
@@ -1361,7 +1733,11 @@ def _render_material_body_impl(ctx: InxGUIContext, panel, state):
         or getattr(_native_mat, "file_path", "")
         or getattr(state, "file_path", "")
     )
-    section_readonly = is_builtin or is_embedded_slot or is_runtime_material
+    from infernux.engine.interaction import AuthoringMutationService
+    section_readonly = (
+        is_builtin or is_embedded_slot or is_runtime_material
+        or not AuthoringMutationService.require().can_record()
+    )
 
     default_open_sections = bool(state.extra.get("default_open_sections", True))
 
@@ -1421,6 +1797,17 @@ def _render_material_body_impl(ctx: InxGUIContext, panel, state):
 
     ctx.separator()
 
+    input_active_now = bool(
+        top_edit_active or ctx.is_any_item_active() or ctx.want_text_input()
+    )
+    was_active = bool(state.extra.get("_material_gesture_active", False))
+    state.extra["_material_gesture_active"] = input_active_now
+    gesture_deactivated = bool(
+        top_edit_finished
+        or ctx.is_item_deactivated_after_edit()
+        or (was_active and not input_active_now)
+    )
+
     # ── Auto-save on change ─────────────────────────────────────────────
     if changed:
         state.extra["_inline_autosave_pending"] = True
@@ -1428,7 +1815,7 @@ def _render_material_body_impl(ctx: InxGUIContext, panel, state):
         _apply_material_changes(panel, state, mat_data, _native_mat,
                                 requires_deserialize, requires_pipeline_refresh,
                                 old_document, change_key, exec_layer)
-        if top_edit_finished:
+        if gesture_deactivated:
             _flush_deferred_undo(
                 panel, state, mat_data, _native_mat, force=True
             )
@@ -1440,16 +1827,14 @@ def _render_material_body_impl(ctx: InxGUIContext, panel, state):
         except (AttributeError, RuntimeError):
             pass
     else:
-        # Drag ended (or no edit this frame) — commit deferred undo snapshot.
+        # Drag ended (or no edit this frame) — commit deferred undo snapshot immediately on release.
         _flush_deferred_undo(
             panel,
             state,
             mat_data,
             _native_mat,
-            input_active=bool(
-                top_edit_active or ctx.is_any_item_active() or ctx.want_text_input()
-            ),
-            force=top_edit_finished,
+            input_active=input_active_now,
+            force=gesture_deactivated,
         )
 
 def render_inline_material_body(ctx: InxGUIContext, panel, native_mat, cache_key: str | None = None) -> None:
@@ -1511,22 +1896,13 @@ def _apply_native_prop(prop_name: str, value, ptype: int):
     """Forward a property change to the C++ material."""
     if not _native_mat:
         return
-    if ptype == 0:
-        _native_mat.set_float(prop_name, float(value))
-    elif ptype == 1:
-        _native_mat.set_vector2(prop_name, (float(value[0]), float(value[1])))
-    elif ptype == 2:
-        _native_mat.set_vector3(prop_name, (float(value[0]), float(value[1]), float(value[2])))
-    elif ptype == 3:
-        _native_mat.set_vector4(prop_name, (float(value[0]), float(value[1]), float(value[2]), float(value[3])))
-    elif ptype == 4:
-        _native_mat.set_int(prop_name, int(value))
-    elif ptype == 5:
-        _native_mat.set_matrix(prop_name, [float(v) for v in value])
-    elif ptype == 6:
+    if ptype == 6:
         _native_mat.set_texture_guid(prop_name, str(value))
-    elif ptype == 7:
-        _native_mat.set_color(prop_name, (float(value[0]), float(value[1]), float(value[2]), float(value[3])))
+        return
+    if ptype in (5, 12):
+        size = 3 if ptype == 12 else 4
+        value = [[value[column * size + row] for column in range(size)] for row in range(size)]
+    _native_mat.set_param(prop_name, value)
 
 
 class _InlineMaterialExecLayer:

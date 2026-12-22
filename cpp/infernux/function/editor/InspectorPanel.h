@@ -1,3 +1,4 @@
+#include <function/editor/EditorThemeRegistry.h>
 #pragma once
 
 #include <function/editor/EditorPanel.h>
@@ -36,6 +37,7 @@ enum class InspectorMode
     Object,  // GameObject selected from Hierarchy
     Asset,   // Asset file selected from Project panel
     Preview, // Non-editable file preview
+    Diagnostic,
 };
 
 /// C++ native Inspector panel — Unity-style property/component editor.
@@ -61,6 +63,7 @@ class InspectorPanel : public EditorPanel
 
     void SetSelectedFile(const std::string &filePath, const std::string &category);
     void ClearSelectedFile();
+    void ShowDiagnostic();
     [[nodiscard]] const std::string &GetSelectedFile() const
     {
         return m_selectedFile;
@@ -115,6 +118,9 @@ class InspectorPanel : public EditorPanel
         float sx = 1, sy = 1, sz = 1; // local scale
     };
     std::function<TransformData(uint64_t)> getTransformData;
+    /// Direct typed fast-path for pointer transform drags (avoids per-tick JSON dump/parse).
+    std::function<bool(const std::vector<uint64_t> &, const std::vector<std::array<float, 9>> &, const std::string &)>
+        setTransformsDirect;
 
     // ── Component enumeration callbacks ──────────────────────────────
 
@@ -161,6 +167,7 @@ class InspectorPanel : public EditorPanel
 
     /// Render the asset inspector for the given file/category.
     std::function<void(InxGUIContext *, const std::string &, const std::string &)> renderAssetInspector;
+    std::function<void(InxGUIContext *)> renderDiagnosticInspector;
     /// Render generic file preview.
     std::function<void(InxGUIContext *, const std::string &)> renderFilePreview;
 
@@ -216,7 +223,7 @@ class InspectorPanel : public EditorPanel
     std::unordered_set<uint64_t> m_selectedComponentIds;
 
     // ── Splitter state ───────────────────────────────────────────────
-    float m_propertiesRatio = EditorTheme::INSPECTOR_DEFAULT_RATIO;
+    float m_propertiesRatio = EditorThemeRegistry::Float("INSPECTOR_DEFAULT_RATIO");
 
     // ── Tag/Layer cache ──────────────────────────────────────────────
     float m_tagLayerCacheTime = 0.0f;
@@ -250,6 +257,7 @@ class InspectorPanel : public EditorPanel
     std::unordered_map<uint64_t, float> m_cachedComponentBodyHeights;
     RevisionSnapshot m_frameRevisions;
     bool m_revisionSnapshotErrorReported = false;
+    bool m_propertiesDrawErrorReported = false;
     uint64_t m_cachedObjectTargetRevision = 0;
     uint64_t m_cachedObjectValueRevision = 0;
     uint64_t m_cachedComponentTargetRevision = 0;
@@ -325,7 +333,8 @@ class InspectorPanel : public EditorPanel
                           bool showEnabled, bool isEnabled, const std::string &suffix = "", bool defaultOpen = true,
                           const std::string &semanticId = "", const std::string &contextPopupId = "",
                           bool selected = false, const std::vector<uint64_t> &dragObjectIds = {},
-                          const std::vector<uint64_t> &dragComponentIds = {}, bool allowComponentReorder = true);
+                          const std::vector<uint64_t> &dragComponentIds = {}, bool allowComponentReorder = true,
+                          const std::string &typeIdentity = "");
 
     bool RenderInspectorCheckbox(InxGUIContext *ctx, const char *label, bool value);
 

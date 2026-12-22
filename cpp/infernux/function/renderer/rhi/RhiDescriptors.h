@@ -10,32 +10,17 @@
 namespace infernux::rhi
 {
 
+/// Portable descriptor address for the RHI's emulated per-execution values.
+/// Native Vulkan pipelines keep using push constants at this same API boundary.
+inline constexpr uint32_t RootConstantGroup = 0;
+inline constexpr uint32_t RootConstantBinding = 999;
+
 enum class ComputeScalarType : uint8_t
 {
     Float32,
     Int32,
     UInt32,
     Int64,
-};
-
-struct ComputeBufferDesc
-{
-    uint64_t elementCount = 0;
-    ComputeScalarType scalarType = ComputeScalarType::Float32;
-    uint8_t lanes = 1;
-
-    [[nodiscard]] uint32_t GetScalarBytes() const noexcept
-    {
-        return scalarType == ComputeScalarType::Int64 ? 8 : 4;
-    }
-    [[nodiscard]] uint32_t GetElementStride() const noexcept
-    {
-        return GetScalarBytes() * lanes;
-    }
-    [[nodiscard]] uint64_t GetByteSize() const noexcept
-    {
-        return elementCount * GetElementStride();
-    }
 };
 
 enum class ShaderStage : uint8_t
@@ -61,6 +46,8 @@ enum class PrimitiveTopology : uint8_t
     TriangleList,
     TriangleStrip,
     LineList,
+    PointList,
+    LineStrip,
 };
 
 enum class CullMode : uint8_t
@@ -68,6 +55,7 @@ enum class CullMode : uint8_t
     None,
     Front,
     Back,
+    FrontAndBack,
 };
 
 enum class FrontFace : uint8_t
@@ -197,6 +185,27 @@ enum class TextureUsageFlags : uint16_t
     return (static_cast<uint16_t>(available) & static_cast<uint16_t>(required)) == static_cast<uint16_t>(required);
 }
 
+struct ComputeBufferDesc
+{
+    uint64_t elementCount = 0;
+    ComputeScalarType scalarType = ComputeScalarType::Float32;
+    uint8_t lanes = 1;
+    BufferUsageFlags usage = BufferUsageFlags::None;
+
+    [[nodiscard]] uint32_t GetScalarBytes() const noexcept
+    {
+        return scalarType == ComputeScalarType::Int64 ? 8 : 4;
+    }
+    [[nodiscard]] uint32_t GetElementStride() const noexcept
+    {
+        return GetScalarBytes() * lanes;
+    }
+    [[nodiscard]] uint64_t GetByteSize() const noexcept
+    {
+        return elementCount * GetElementStride();
+    }
+};
+
 enum class BufferMemory : uint8_t
 {
     DeviceLocal,
@@ -267,6 +276,14 @@ struct TextureViewDesc
     uint32_t mipCount = 1;
     uint32_t baseLayer = 0;
     uint32_t layerCount = 1;
+    /// None inherits the allocation's usage; otherwise a subset for this view.
+    TextureUsageFlags usage = TextureUsageFlags::None;
+};
+
+struct TextureAllocation
+{
+    TextureHandle texture;
+    TextureViewHandle view;
 };
 
 enum class ShaderSourceLanguage : uint8_t
@@ -280,19 +297,15 @@ struct ShaderModuleDesc
     ShaderSourceLanguage language = ShaderSourceLanguage::SpirV;
     const void *code = nullptr;
     size_t byteSize = 0;
-    // Explicitly opt in only for compute kernels whose existing layout grants
-    // write access to every storage buffer. Graphics inputs retain WGSL access.
-    bool widenReadOnlyStorage = false;
 
     [[nodiscard]] static constexpr ShaderModuleDesc FromSpirV(const uint32_t *words, size_t wordCount) noexcept
     {
         return {ShaderSourceLanguage::SpirV, words, wordCount * sizeof(uint32_t)};
     }
 
-    [[nodiscard]] static constexpr ShaderModuleDesc FromWgsl(const char *text, size_t byteSize,
-                                                             bool widenReadOnlyStorage = false) noexcept
+    [[nodiscard]] static constexpr ShaderModuleDesc FromWgsl(const char *text, size_t byteSize) noexcept
     {
-        return {ShaderSourceLanguage::Wgsl, text, byteSize, widenReadOnlyStorage};
+        return {ShaderSourceLanguage::Wgsl, text, byteSize};
     }
 };
 
@@ -307,6 +320,30 @@ struct SamplerDesc
     float minLod = 0.0f;
     float maxLod = 0.0f;
     float maxAnisotropy = 1.0f;
+    bool compareEnabled = false;
+    CompareFunction compare = CompareFunction::LessEqual;
+};
+
+enum class TextureSampleType : uint8_t
+{
+    Float,
+    UnfilterableFloat,
+    Sint,
+    Uint,
+};
+
+enum class StorageTextureAccess : uint8_t
+{
+    WriteOnly,
+    ReadOnly,
+    ReadWrite,
+};
+
+enum class SamplerBindingType : uint8_t
+{
+    Filtering,
+    NonFiltering,
+    Comparison,
 };
 
 struct BindingLayoutEntry
@@ -322,6 +359,13 @@ struct BindingLayoutEntry
     // Storage-buffer access is part of the immutable WebGPU binding layout.
     // Vulkan uses the same descriptor type for both access modes.
     bool readOnlyStorage = false;
+    TextureViewDimension viewDimension = TextureViewDimension::Texture2D;
+    TextureSampleType sampleType = TextureSampleType::Float;
+    bool multisampled = false;
+    PixelFormat storageFormat = PixelFormat::Undefined;
+    StorageTextureAccess storageAccess = StorageTextureAccess::WriteOnly;
+    SamplerBindingType samplerType = SamplerBindingType::Filtering;
+    uint64_t minBufferBindingSize = 0;
 };
 
 struct TextureBinding
@@ -359,8 +403,9 @@ enum class BindGroupLifetime : uint8_t
 
 struct BindGroupDesc
 {
-    static constexpr size_t MaxBufferBindings = 32;
-    static constexpr size_t MaxTextureBindings = 16;
+    // A binding layout can use every entry for the same resource kind.
+    static constexpr size_t MaxBufferBindings = BindingLayoutDesc::MaxEntries;
+    static constexpr size_t MaxTextureBindings = BindingLayoutDesc::MaxEntries;
 
     BindingLayoutHandle layout;
     BindGroupLifetime lifetime = BindGroupLifetime::Persistent;
@@ -370,11 +415,83 @@ struct BindGroupDesc
     uint32_t textureCount = 0;
 };
 
+enum class PolygonMode : uint8_t
+{
+    Fill,
+    Line,
+    Point
+};
+enum class BlendFactor : uint8_t
+{
+    Zero,
+    One,
+    SourceColor,
+    OneMinusSourceColor,
+    DestinationColor,
+    OneMinusDestinationColor,
+    SourceAlpha,
+    OneMinusSourceAlpha,
+    DestinationAlpha,
+    OneMinusDestinationAlpha,
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
+    SourceAlphaSaturate,
+};
+enum class BlendOperation : uint8_t
+{
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Minimum,
+    Maximum
+};
+enum class StencilOperation : uint8_t
+{
+    Keep,
+    Zero,
+    Replace,
+    IncrementAndClamp,
+    DecrementAndClamp,
+    Invert,
+    IncrementAndWrap,
+    DecrementAndWrap,
+};
+
+struct BlendComponent
+{
+    BlendFactor source = BlendFactor::One;
+    BlendFactor destination = BlendFactor::OneMinusSourceAlpha;
+    BlendOperation operation = BlendOperation::Add;
+};
+
+struct StencilFaceState
+{
+    StencilOperation fail = StencilOperation::Keep;
+    StencilOperation pass = StencilOperation::Keep;
+    StencilOperation depthFail = StencilOperation::Keep;
+    CompareFunction compare = CompareFunction::Always;
+    uint32_t readMask = 0xff;
+    uint32_t writeMask = 0xff;
+    uint32_t reference = 0;
+};
+
+struct StencilState
+{
+    bool enabled = false;
+    StencilFaceState front, back;
+};
+
 struct RasterState
 {
     CullMode cullMode = CullMode::Back;
     FrontFace frontFace = FrontFace::CounterClockwise;
-    bool wireframe = false;
+    PolygonMode polygonMode = PolygonMode::Fill;
+    float lineWidth = 1.0f;
+    float depthBias = 0.0f;
+    float depthBiasSlope = 0.0f;
+    float depthBiasClamp = 0.0f;
 };
 
 struct DepthState
@@ -388,7 +505,8 @@ struct ColorTargetState
 {
     PixelFormat format = PixelFormat::Undefined;
     bool blendEnabled = false;
-    bool premultipliedAlpha = false;
+    BlendComponent colorBlend{BlendFactor::SourceAlpha, BlendFactor::OneMinusSourceAlpha, BlendOperation::Add};
+    BlendComponent alphaBlend{};
     uint8_t writeMask = 0x0f;
 };
 
@@ -457,6 +575,85 @@ struct GraphicsRenderingSignature
     }
 };
 
+enum class VertexFormat : uint8_t
+{
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Sint32,
+    Sint32x2,
+    Sint32x3,
+    Sint32x4,
+    Uint32,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+    Float16x2,
+    Float16x4,
+    Unorm8x4,
+    Snorm8x4,
+    Uint16x4,
+    Unorm16x4,
+};
+
+enum class VertexStepMode : uint8_t
+{
+    Vertex,
+    Instance,
+};
+
+enum class IndexFormat : uint8_t
+{
+    Uint16,
+    Uint32,
+};
+
+struct VertexBufferLayout
+{
+    uint32_t stride = 0;
+    VertexStepMode stepMode = VertexStepMode::Vertex;
+};
+
+struct VertexAttribute
+{
+    uint32_t location = 0;
+    uint32_t bufferSlot = 0;
+    VertexFormat format = VertexFormat::Float32x3;
+    uint32_t offset = 0;
+};
+
+struct VertexInputLayout
+{
+    // The common WebGPU/Vulkan baseline; attributes reference dense buffer slots.
+    static constexpr size_t MaxBuffers = 8;
+    static constexpr size_t MaxAttributes = 16;
+    std::array<VertexBufferLayout, MaxBuffers> buffers{};
+    std::array<VertexAttribute, MaxAttributes> attributes{};
+    uint32_t bufferCount = 0;
+    uint32_t attributeCount = 0;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept
+    {
+        if (bufferCount > buffers.size() || attributeCount > attributes.size())
+            return false;
+        for (uint32_t slot = 0; slot < bufferCount; ++slot) {
+            if (buffers[slot].stride == 0 || buffers[slot].stride % 4 != 0)
+                return false;
+        }
+        constexpr std::array<uint32_t, 18> widths{4, 8, 12, 16, 4, 8, 12, 16, 4, 8, 12, 16, 4, 8, 4, 4, 8, 8};
+        for (uint32_t index = 0; index < attributeCount; ++index) {
+            const auto &attribute = attributes[index];
+            const auto format = static_cast<size_t>(attribute.format);
+            if (attribute.bufferSlot >= bufferCount || format >= widths.size() || attribute.offset % 4 != 0 ||
+                attribute.offset > buffers[attribute.bufferSlot].stride ||
+                widths[format] > buffers[attribute.bufferSlot].stride - attribute.offset)
+                return false;
+        }
+        return true;
+    }
+};
+
 struct GraphicsPipelineDesc
 {
     static constexpr size_t MaxColorTargets = 8;
@@ -468,8 +665,10 @@ struct GraphicsPipelineDesc
     GraphicsRenderingSignature renderingSignature;
     RenderTargetLayoutHandle renderTargetLayout;
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;
+    VertexInputLayout vertexInput;
     RasterState raster;
     DepthState depth;
+    StencilState stencil;
     SampleCount samples = SampleCount::One;
     std::array<ColorTargetState, MaxColorTargets> colorTargets{};
     uint32_t colorTargetCount = 0;
@@ -477,6 +676,9 @@ struct GraphicsPipelineDesc
     uint32_t bindingLayoutCount = 0;
     ShaderStage pushConstantStages = ShaderStage::None;
     uint32_t pushConstantBytes = 0;
+    // Names are borrowed for the duration of CreateGraphicsPipeline().
+    const char *vertexEntryPoint = "main";
+    const char *fragmentEntryPoint = "main";
 
     [[nodiscard]] constexpr bool HasValidRenderingContract() const noexcept
     {
@@ -503,6 +705,8 @@ struct ComputePipelineDesc
     std::array<BindingLayoutHandle, MaxBindingLayouts> bindingLayouts{};
     uint32_t bindingLayoutCount = 0;
     uint32_t pushConstantBytes = 0;
+    // Borrowed for the duration of CreateComputePipeline().
+    const char *entryPoint = "main";
 };
 
 } // namespace infernux::rhi

@@ -133,6 +133,12 @@ class ProjectSettingsDocumentController:
                 raise ValueError("tag/layer settings were rejected by the runtime")
         if previous is None or previous["physics"] != document["physics"]:
             self._physics().apply(document["physics"])
+        editor_vsync = document["build"]["editor_vsync"]
+        if previous is not None and previous["build"]["editor_vsync"] != editor_vsync:
+            from infernux.application import Application
+
+            if Application.is_editor():
+                Application._current_engine()._set_editor_vsync(editor_vsync)
 
     def add_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
         if callback not in self._listeners:

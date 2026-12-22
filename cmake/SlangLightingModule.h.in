@@ -1,0 +1,15 @@
+#pragma once
+
+#include <function/resources/ShaderAsset/SlangCompiler.h>
+
+namespace infernux
+{
+inline const ShaderSourceModule &GetSlangLightingModule()
+{
+    static const ShaderSourceModule module{"inx_lighting", "<infernux/shader/lighting>", [] {
+        std::string source;
+@_lighting_module_source@        return source;
+    }()};
+    return module;
+}
+} // namespace infernux

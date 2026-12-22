@@ -1,23 +1,9 @@
 /**
  * @file ScenePicker.cpp
- * @brief Infernux — Raycast helpers and scene object picking
+ * @brief Picking for the Scene view.
  *
- * Split from Infernux.cpp for maintainability.
- *
- * Picking philosophy:
- *   - Scene View editor selection should work on visible scene objects, not
- *     only physics colliders. We therefore combine collider hits with a
- *     lightweight MeshRenderer bounds test.
- *   - Component icon billboards (lights, cameras, particles, etc.) are
- *     picked against their projected Scene-view
- * quads.
- *   - Gizmo handles (translate/rotate/scale) are picked via a dedicated lightweight `PickGizmoAxis()` that
- * tests both axes and plane squares.
- *
- * Contains: CollectIconHits,
- *           Infernux::PickSceneObjectId, Infernux::PickSceneObjectIds,
- *           Infernux::PickGizmoAxis,
- *           Infernux::SetEditorToolHighlight, Infernux::ScreenToWorldRay.
+ * Object picking combines collider hits with render bounds. Component icons
+ * use their projected quads, and transform gizmos use axes and plane handles.
  */
 
 #include "Infernux.h"
@@ -395,6 +381,10 @@ static uint64_t TestGizmoAxes(const glm::vec3 &rayOrigin, const glm::vec3 &rayDi
 
 uint64_t Infernux::PickGizmoAxis(float screenX, float screenY, float viewportWidth, float viewportHeight)
 {
+    auto *world = SceneRenderBridge::Instance().GetEditorViewedWorld();
+    if (!world)
+        return 0;
+    const WorldExecutionScope editorView(world);
     if (!m_renderer || viewportWidth <= 0.0f || viewportHeight <= 0.0f)
         return 0;
 
@@ -418,6 +408,10 @@ uint64_t Infernux::PickGizmoAxis(float screenX, float screenY, float viewportWid
 
 uint64_t Infernux::PickSceneObjectId(float screenX, float screenY, float viewportWidth, float viewportHeight)
 {
+    auto *world = SceneRenderBridge::Instance().GetEditorViewedWorld();
+    if (!world)
+        return 0;
+    const WorldExecutionScope editorView(world);
     if (!CheckEngineValid("pick scene object")) {
         return 0;
     }
@@ -510,6 +504,10 @@ std::vector<uint64_t> Infernux::PickSceneObjectIds(float screenX, float screenY,
                                                    float viewportHeight)
 {
     std::vector<uint64_t> orderedIds;
+    auto *world = SceneRenderBridge::Instance().GetEditorViewedWorld();
+    if (!world)
+        return orderedIds;
+    const WorldExecutionScope editorView(world);
 
     if (!CheckEngineValid("pick scene objects")) {
         return orderedIds;

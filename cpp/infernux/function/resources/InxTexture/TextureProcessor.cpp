@@ -211,6 +211,37 @@ void GenerateMipChain(TextureCpuData &texture)
 void ComputeValueRange(TextureCpuData &texture)
 {
     const TextureMipLevel &base = texture.mipLevels.front();
+    if (IsRgba8(texture.format)) {
+        std::array<uint8_t, 4> minimum{255, 255, 255, 255};
+        std::array<uint8_t, 4> maximum{};
+        for (uint32_t z = 0; z < base.depth; ++z) {
+            for (uint32_t y = 0; y < base.height; ++y) {
+                const uint8_t *row = texture.bytes.data() + base.byteOffset +
+                                     static_cast<uint64_t>(z) * base.slicePitch +
+                                     static_cast<uint64_t>(y) * base.rowPitch;
+                for (uint32_t x = 0; x < base.width; ++x) {
+                    for (size_t channel = 0; channel < minimum.size(); ++channel) {
+                        const uint8_t value = row[x * 4U + channel];
+                        minimum[channel] = (std::min)(minimum[channel], value);
+                        maximum[channel] = (std::max)(maximum[channel], value);
+                    }
+                }
+            }
+        }
+        // The byte-to-linear transfer is monotone. Reducing before conversion
+        // retains the exact previous float extrema, including its sRGB roundtrip.
+        const bool srgb = UsesSrgbTransfer(texture);
+        for (size_t channel = 0; channel < minimum.size(); ++channel) {
+            if (srgb && channel < 3) {
+                texture.valueMin[channel] = LinearToSrgb(Srgb8ToLinear()[minimum[channel]]);
+                texture.valueMax[channel] = LinearToSrgb(Srgb8ToLinear()[maximum[channel]]);
+            } else {
+                texture.valueMin[channel] = static_cast<float>(minimum[channel]) / 255.0f;
+                texture.valueMax[channel] = static_cast<float>(maximum[channel]) / 255.0f;
+            }
+        }
+        return;
+    }
     texture.valueMin.fill(std::numeric_limits<float>::infinity());
     texture.valueMax.fill(-std::numeric_limits<float>::infinity());
     for (uint32_t z = 0; z < base.depth; ++z) {

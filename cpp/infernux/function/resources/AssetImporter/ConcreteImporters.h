@@ -5,6 +5,8 @@
 #include <function/resources/AssetFormatRegistry.h>
 #include <function/resources/InxMesh/MeshImportSettings.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
+#include <function/resources/PhysicMaterial/PhysicMaterial.h>
+#include <platform/filesystem/AssetDocument.h>
 
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -17,6 +19,20 @@ namespace infernux
 // ==========================================================================
 // PrefabImporter
 // ==========================================================================
+
+class SceneImporter final : public AssetImporter
+{
+  public:
+    [[nodiscard]] ResourceType GetResourceType() const override
+    {
+        return ResourceType::DefaultText;
+    }
+    [[nodiscard]] std::vector<std::string> GetSupportedExtensions() const override
+    {
+        return {".scene"};
+    }
+    [[nodiscard]] ImportArtifact Import(const ImportRequest &request) const override;
+};
 
 class PrefabImporter final : public AssetImporter
 {
@@ -103,7 +119,10 @@ class ShaderImporter final : public AssetImporter
 
     [[nodiscard]] std::vector<std::string> GetSupportedExtensions() const override
     {
-        return {".vert", ".frag"};
+        std::vector<std::string> extensions;
+        for (const auto &kind : asset_formats::kShaderSourceKinds)
+            extensions.emplace_back(kind.suffix);
+        return extensions;
     }
 
     [[nodiscard]] ImportArtifact Import(const ImportRequest &request) const override
@@ -157,6 +176,11 @@ class PhysicMaterialImporter final : public AssetImporter
 
     [[nodiscard]] ImportArtifact Import(const ImportRequest &request) const override
     {
+        // Metadata acceptance must not claim a decodable document: parse the
+        // source now so an invalid current file fails the import instead of
+        // publishing a payload that only fails on first load.
+        PhysicMaterial material;
+        material.DeserializeDocument(ReadAssetDocument(request.sourcePath));
         return ImportArtifact(request.metadata);
     }
 };

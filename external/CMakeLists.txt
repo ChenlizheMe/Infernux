@@ -2,11 +2,22 @@ cmake_minimum_required(VERSION 3.25)
 
 include("${CMAKE_SOURCE_DIR}/cmake/InfernuxDependencyLayout.cmake")
 
-# Stop at the dependency boundary with an actionable error instead of letting
-# a nested third-party project report a misleading missing-file failure.
-foreach(_infernux_dependency IN LISTS INFERNUX_THIRD_PARTY_SUBMODULES)
-    infernux_require_dependency("${_infernux_dependency}" "external dependency")
-endforeach()
+infernux_require_sources("${INFERNUX_EXTERNAL_ROOT}"
+    assimp/CMakeLists.txt
+    dr_libs/dr_wav.h
+    glm/glm/glm.hpp
+    imgui_for_infernux/imgui.cpp
+    joltphysics_for_infernux/Build/CMakeLists.txt
+    lunasvg_for_infernux/plutovg/CMakeLists.txt
+    MikkTSpace/mikktspace.c
+    nlohmann/json.hpp
+    sdl_for_infernux/CMakeLists.txt
+    stb/stb_image.h
+    stb/stb_vorbis.c
+    utf8proc_for_infernux/utf8proc.c
+    volk_for_infernux/volk.c
+    VulkanMemoryAllocator/include/vk_mem_alloc.h
+    zstd_for_infernux/build/cmake/CMakeLists.txt)
 
 # ------------------------------------------------------------------------------
 # Build Configuration
@@ -37,20 +48,14 @@ set(ASSIMP_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 # (C2065 "_Ty1" in <map> from IFCUtil.h) — disable it; IFC (building
 # CAD) is not needed for game asset pipelines.
 set(ASSIMP_BUILD_IFC_IMPORTER OFF CACHE BOOL "" FORCE)
-if(APPLE OR UNIX)
-    # Use system zlib on macOS/Linux — assimp's bundled old zlib has
-    # compilation issues with modern Apple Clang system headers.
-    set(ASSIMP_BUILD_ZLIB OFF CACHE BOOL "" FORCE)
-else()
-    set(ASSIMP_BUILD_ZLIB ON CACHE BOOL "" FORCE)
-endif()
+include("${INFERNUX_SOURCE_ROOT}/cmake/InfernuxZlib.cmake")
+# Assimp consumes the supplied target when ZLIB_FOUND is set. Suppress both its
+# system lookup and its older private copy; minizip sources ship with Assimp.
+set(ASSIMP_BUILD_ZLIB ON CACHE BOOL "" FORCE)
+set(ZLIB_FOUND TRUE)
+set(ZLIB_LIBRARIES ZLIB::ZLIBSTATIC)
+set(ASSIMP_BUILD_MINIZIP ON)
 set(ASSIMP_INSTALL OFF CACHE BOOL "" FORCE)
-
-# glslang configuration
-set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
-set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
-set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
 
 # GLM configuration
 set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -116,16 +121,11 @@ set(ENABLE_OBJECT_STREAM ON CACHE BOOL "" FORCE)
 set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)                    # We don't need install targets
 set(CPP_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
 set(CPP_RTTI_ENABLED OFF CACHE BOOL "" FORCE)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE) # Avoid _mm_shuffle_ps (Vec3::sFixW) overhead in Release
 set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)  # Not needed for physics-only usage
 set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)        # Not needed
-set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)                     # We don't use Jolt's GPU compute
-set(JPH_USE_VK OFF CACHE BOOL "" FORCE)                       # We have our own Vulkan renderer  
-if(APPLE)
-    set(JPH_USE_MTL ON CACHE BOOL "" FORCE)                     # macOS Metal backend for Jolt
-else()
-    set(JPH_USE_MTL OFF CACHE BOOL "" FORCE)
-endif()
-set(JPH_USE_CPU_COMPUTE ON CACHE BOOL "" FORCE)               # CPU physics only
+# CPU PhysicsSystem and Slang GPU physics coexist in the same product.
+# Slang kernels use the engine's shared device and compute queue on every OS.
 
 # ------------------------------------------------------------------------------
 # External Libraries
@@ -157,40 +157,9 @@ else()
     )
 endif()
 
-# SPIRV-Cross is linked into target runtimes for shader reflection. A desktop
-# Vulkan SDK only contains host libraries, so cross builds must compile the
-# pinned source for the target ABI instead of accidentally linking host code.
-set(_infernux_spirv_cross_default OFF)
+set(_infernux_cross_runtime_default OFF)
 if(CMAKE_CROSSCOMPILING)
-    set(_infernux_spirv_cross_default ON)
-endif()
-option(INFERNUX_BUILD_TARGET_SPIRV_CROSS
-    "Build pinned SPIRV-Cross sources for the current target"
-    ${_infernux_spirv_cross_default}
-)
-if(INFERNUX_BUILD_TARGET_SPIRV_CROSS)
-    set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_MSL OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
-    set(SPIRV_CROSS_FORCE_PIC ON CACHE BOOL "" FORCE)
-    add_subdirectory(spirv_cross_for_infernux EXCLUDE_FROM_ALL)
-    if(NOT TARGET spirv-cross-core OR NOT TARGET spirv-cross-glsl)
-        message(FATAL_ERROR "Pinned SPIRV-Cross did not provide core and GLSL targets")
-    endif()
-    set(INFERNUX_SPIRV_CROSS_TARGETS
-        spirv-cross-core
-        spirv-cross-glsl
-        PARENT_SCOPE
-    )
+    set(_infernux_cross_runtime_default ON)
 endif()
 
 # Cross-platform Vulkan entry points cannot be assumed to exist as direct
@@ -198,7 +167,7 @@ endif()
 # meta-loader so core and extension commands share one dispatch path.
 option(INFERNUX_BUILD_TARGET_VOLK
     "Build the pinned Volk Vulkan meta-loader for the current target"
-    ${_infernux_spirv_cross_default}
+    ${_infernux_cross_runtime_default}
 )
 if(INFERNUX_BUILD_TARGET_VOLK)
     set(VOLK_INSTALL OFF CACHE BOOL "" FORCE)
@@ -248,15 +217,6 @@ if(WIN32)
     set_target_properties(assimp PROPERTIES OUTPUT_NAME assimp DEBUG_POSTFIX "")
 endif()
 
-# glslang
-# Keep glslang static even though most runtime dependencies are shared.
-# Its C++ API exposes some inline/non-exported helpers that are fragile when
-# consumed through a Windows DLL import library with MSVC.
-set(_saved_shared_for_glslang "${BUILD_SHARED_LIBS}")
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory(glslang)
-set(BUILD_SHARED_LIBS "${_saved_shared_for_glslang}" CACHE BOOL "" FORCE)
-
 # glm (header-only library)
 add_subdirectory(glm)
 # GLM already provides glm::glm target, no need for alias
@@ -264,6 +224,12 @@ add_subdirectory(glm)
 # stb (header-only)
 add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/stb)
+
+add_library(stb_vorbis STATIC stb/stb_vorbis.c)
+
+add_library(mikktspace STATIC MikkTSpace/mikktspace.c)
+target_include_directories(mikktspace PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/MikkTSpace")
+set_target_properties(stb_vorbis mikktspace PROPERTIES C_VISIBILITY_PRESET hidden)
 
 # dr_libs (header-only declarations; implementations live in AudioDecoders.cpp)
 add_library(dr_libs INTERFACE)
@@ -307,26 +273,9 @@ set(IMGUI_CORE_SRCS
     ${IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp
 )
 
-set(INFERNUX_IMGUI_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated/imgui")
-# The Vulkan backend is maintained in the Infernux ImGui fork.  Keep the
-# generated directory only for the project-owned fragment shader header; the
-# backend itself must not be rewritten by a configure-time string patch.
+# The engine supplies Slang-compiled UI modules to the maintained Vulkan
+# backend at initialization; no host shader executable or generated header.
 set(INFERNUX_IMGUI_VULKAN_BACKEND "${IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
-set(INFERNUX_IMGUI_FRAGMENT_SOURCE
-    "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/backend/infernux_imgui_frag.frag")
-set(INFERNUX_IMGUI_FRAGMENT_HEADER
-    "${INFERNUX_IMGUI_GENERATED_DIR}/infernux_imgui_frag.u32")
-add_custom_command(
-    OUTPUT "${INFERNUX_IMGUI_FRAGMENT_HEADER}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${INFERNUX_IMGUI_GENERATED_DIR}"
-    COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}"
-        -V -x
-        -o "${INFERNUX_IMGUI_FRAGMENT_HEADER}"
-        "${INFERNUX_IMGUI_FRAGMENT_SOURCE}"
-    DEPENDS "${INFERNUX_IMGUI_FRAGMENT_SOURCE}" "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}"
-    COMMENT "Compile the Infernux ImGui fragment shader"
-    VERBATIM
-)
 
 set(IMGUI_BACKEND_SRCS
     ${INFERNUX_IMGUI_VULKAN_BACKEND}
@@ -336,17 +285,17 @@ set(IMGUI_BACKEND_SRCS
 set(IMGUI_ALL_SRCS
     ${IMGUI_CORE_SRCS}
     ${IMGUI_BACKEND_SRCS}
-    ${INFERNUX_IMGUI_FRAGMENT_HEADER}
 )
 
 add_library(imgui STATIC ${IMGUI_ALL_SRCS})
+target_compile_definitions(imgui PRIVATE IMGUI_DISABLE_DEFAULT_FONT=1)
 target_include_directories(imgui PUBLIC
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
 )
 target_include_directories(imgui PRIVATE
-    ${INFERNUX_IMGUI_GENERATED_DIR}
-    ${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/backend
+    ${CMAKE_SOURCE_DIR}/cpp/infernux
+    ${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/vk/runtime/gui/backend
 )
 
 set(_infernux_external_vulkan_loader Vulkan::Vulkan)
@@ -378,7 +327,6 @@ set(BUILD_SHARED_LIBS "${_saved_shared}" CACHE BOOL "" FORCE)
 # ------------------------------------------------------------------------------
 set(EXTERNAL_LIBS
     assimp::assimp
-    glslang::glslang
     SDL3::SDL3
     glm::glm
     imgui

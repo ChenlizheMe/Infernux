@@ -381,6 +381,67 @@ void TestGroupAwareNestedWaitReleasesPermit()
     infernux::JobSystem::Shutdown();
 }
 
+void TestWorkerOnlyDependenciesReleaseAssetPermits()
+{
+    // Shader preparation runs a worker-only Asset ticket that waits for
+    // worker-only fragment groups. Exercise the real queued path, including
+    // nested dependencies and a pool whose Asset slots are all occupied.
+    for (const uint32_t workers : {1u, 2u, 4u}) {
+        infernux::JobSystem::Initialize(workers);
+        auto &jobs = infernux::JobSystem::Get();
+        for (const uint32_t limit : {1u, workers}) {
+            jobs.SetDomainConcurrency(infernux::JobDomain::Asset, limit);
+            for (uint32_t repetition = 0; repetition < 32; ++repetition) {
+                std::atomic<uint32_t> completed{0};
+                std::mutex startMutex;
+                std::condition_variable startCondition;
+                uint32_t started = 0;
+                std::vector<infernux::JobHandle> parents;
+                for (uint32_t parent = 0; parent < workers; ++parent) {
+                    parents.push_back(jobs.Schedule(
+                        [&] {
+                            if (limit == workers) {
+                                std::unique_lock lock(startMutex);
+                                ++started;
+                                startCondition.notify_all();
+                                Require(startCondition.wait_for(lock, std::chrono::seconds(2),
+                                                                [&] { return started == workers; }),
+                                        "Asset parent jobs did not occupy all permitted worker slots");
+                            }
+                            std::vector<infernux::JobHandle> groups;
+                            for (uint32_t group = 0; group < 4; ++group) {
+                                groups.push_back(jobs.Schedule(
+                                    [&] {
+                                        auto leaf = jobs.Schedule(
+                                            [&] { completed.fetch_add(1, std::memory_order_relaxed); },
+                                            infernux::JobDomain::Asset, infernux::JobPriority::Normal,
+                                            infernux::JobAffinity::WorkerOnly);
+                                        jobs.WaitDependency(leaf);
+                                    },
+                                    infernux::JobDomain::Asset, infernux::JobPriority::Normal,
+                                    infernux::JobAffinity::WorkerOnly));
+                            }
+                            for (const auto &group : groups)
+                                jobs.WaitDependency(group);
+                        },
+                        infernux::JobDomain::Asset, infernux::JobPriority::High,
+                        infernux::JobAffinity::WorkerOnly));
+                }
+                for (const auto &parent : parents) {
+                    Require(parent.WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(2)),
+                            "worker-only Asset dependency deadlocked under a legal domain limit");
+                    jobs.WaitPassive(parent);
+                }
+                Require(completed.load(std::memory_order_relaxed) == workers * 4,
+                        "worker-only Asset dependency lost a fragment task");
+            }
+            Require(jobs.GetDomainActiveCount(infernux::JobDomain::Asset) == 0,
+                    "worker-only Asset dependency leaked a domain permit");
+        }
+        infernux::JobSystem::Shutdown();
+    }
+}
+
 void TestPriorityAgingPreventsStarvation()
 {
     infernux::JobSystem::Initialize(1);
@@ -575,6 +636,80 @@ void TestParallelForChunksCoversEachIndexOnce()
     infernux::JobSystem::Shutdown();
 }
 
+void TestParallelForBoundsTaskFanOutAndPropagatesFailure()
+{
+    infernux::JobSystem::Initialize(2);
+    auto &jobs = infernux::JobSystem::Get();
+    jobs.ResetProfilerCounters();
+
+    constexpr uint32_t count = 4096;
+    std::vector<std::atomic<uint8_t>> visits(count);
+    for (auto &visit : visits) {
+        visit.store(0, std::memory_order_relaxed);
+    }
+    jobs.ParallelFor(count, [&visits](uint32_t index) { visits[index].fetch_add(1, std::memory_order_relaxed); });
+    for (const auto &visit : visits) {
+        Require(visit.load(std::memory_order_relaxed) == 1, "ParallelFor coverage was not exactly once");
+    }
+    Require(jobs.GetProfilerCounters().submitted <= jobs.GetWorkerCount() + 1,
+            "ParallelFor queued per-element tasks instead of bounding fan-out to worker concurrency");
+
+    auto group = jobs.CreateTaskGroup(infernux::JobDomain::Runtime);
+    std::atomic<uint32_t> groupSum{0};
+    jobs.ParallelFor(group, 1024, [&groupSum](uint32_t index) { groupSum.fetch_add(index, std::memory_order_relaxed); });
+    group.Close();
+    jobs.Wait(group.Fence());
+    Require(groupSum.load(std::memory_order_relaxed) == (1023u * 1024u) / 2u, "TaskGroup ParallelFor sum mismatch");
+
+    bool propagated = false;
+    try {
+        jobs.ParallelFor(512, [](uint32_t index) {
+            if (index == 19) {
+                throw std::runtime_error("parallel body failure");
+            }
+        });
+    } catch (const std::runtime_error &error) {
+        propagated = std::string(error.what()) == "parallel body failure";
+    }
+    Require(propagated, "ParallelFor exception was not propagated");
+
+    infernux::JobSystem::Shutdown();
+}
+
+void TestWorkStealingAcrossWorkerShards()
+{
+    infernux::JobSystem::Initialize(4);
+    auto &jobs = infernux::JobSystem::Get();
+    jobs.ResetProfilerCounters();
+
+    // One worker recursively spawns 512 child tasks into its own local shard;
+    // idle sibling workers must steal across shards and complete them rapidly.
+    std::atomic<uint32_t> executed{0};
+    auto group = jobs.CreateTaskGroup(infernux::JobDomain::Runtime, infernux::JobPriority::High);
+    auto parent = jobs.Schedule(group, [&jobs, &group, &executed] {
+        for (uint32_t i = 0; i < 512; ++i) {
+            jobs.Schedule(group, [&executed] { executed.fetch_add(1, std::memory_order_relaxed); });
+        }
+    });
+    jobs.Wait(parent);
+    group.Close();
+    jobs.Wait(group.Fence());
+    Require(executed.load(std::memory_order_relaxed) == 512, "work-stealing dropped worker-spawned tasks");
+
+    infernux::JobSystem::Shutdown();
+}
+
+void TestJobHandleCanOutliveItsWorkerPool()
+{
+    infernux::JobSystem::Initialize(2);
+    auto &jobs = infernux::JobSystem::Get();
+    auto handle = jobs.Schedule([] {});
+    infernux::JobSystem::Shutdown();
+    Require(handle.IsComplete(), "shutdown did not complete the retained job");
+    std::thread release([handle = std::move(handle)]() mutable { handle = {}; });
+    release.join();
+}
+
 } // namespace
 
 int main()
@@ -591,12 +726,16 @@ int main()
         TestDomainConcurrencyPermitAndProfilerCounters();
         TestTaskGroupCancellationAndException();
         TestGroupAwareNestedWaitReleasesPermit();
+        TestWorkerOnlyDependenciesReleaseAssetPermits();
         TestPriorityAgingPreventsStarvation();
         TestWaitHelpIsProfiled();
         TestInlineExecutionMode();
         TestProfilerResetPreservesInlineWork();
         TestProfilerResetWhileWorkerIsRunning();
         TestParallelForChunksCoversEachIndexOnce();
+        TestParallelForBoundsTaskFanOutAndPropagatesFailure();
+        TestWorkStealingAcrossWorkerShards();
+        TestJobHandleCanOutliveItsWorkerPool();
     } catch (const std::exception &error) {
         std::cerr << "JobSystem test failed: " << error.what() << '\n';
         infernux::JobSystem::Shutdown();

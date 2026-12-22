@@ -533,7 +533,8 @@ def _prepare_prefab_instance_restore(documents, asset_database=None):
                 if bound is None or bound.stable_id != locator.stable_id:
                     if files is None:
                         raise RuntimeError("Prefab instance editor document owner is unavailable")
-                    scene = files.restore_loaded_scene_locator(locator)
+                    owner = DocumentRegistry.instance().resolve_locator(locator)
+                    scene = files.scene_for_document(owner.document_id) if owner is not None else None
             if scene is None:
                 raise RuntimeError(f"Prefab instance world {world_id} is unavailable")
             obj = scene.find_by_id(int(object_id))
@@ -1175,12 +1176,24 @@ def resolve_scene_prefab_documents(document: dict, load_source, *, reserve_ids=N
     """
     from infernux.engine.prefab_manager import _localize_prefab_snapshot, _make_prefab_baseline
 
+    def _subtree_has_prefab_root(nodes) -> bool:
+        stack = list(nodes)
+        while stack:
+            node = stack.pop()
+            if node.get("prefab_guid") and node.get("prefab_root"):
+                return True
+            children = node.get("children")
+            if children:
+                stack.extend(children)
+        return False
+
+    if not _subtree_has_prefab_root(document.get("objects", ())):
+        return copy.deepcopy(document)
+
     result = copy.deepcopy(document)
     nodes = list(result.get("objects", ()))
     for node in nodes:
         nodes.extend(node.get("children", ()))
-    if not any(node.get("prefab_guid") and node.get("prefab_root") for node in nodes):
-        return result
     next_object = max(max((node["id"] for node in nodes), default=0) + 1, result.get("nextObjectId", 1))
     next_component = max(max((component["component_id"] for node in nodes
                           for component in [node["transform"], *node["components"]]), default=0) + 1,

@@ -211,7 +211,7 @@ def test_render_effect_aot_artifact_distinguishes_dynamic_and_structural_edits(
     assert RenderEffectArtifactRegistry.topology_generation() == first_generation + 1
 
 
-def test_render_effect_failed_compile_preserves_last_known_good_artifact(
+def test_render_effect_failed_compile_retires_runtime_artifact_until_repair(
     tmp_path,
     monkeypatch,
 ):
@@ -229,8 +229,13 @@ def test_render_effect_failed_compile_preserves_last_known_good_artifact(
     with pytest.raises(RenderEffectCompileError, match="unknown parameters"):
         RenderEffectArtifactRegistry.compile_and_publish(str(path), guid="bloom-guid")
 
-    assert RenderEffectArtifactRegistry.get(str(path), "bloom-guid") == published
+    assert RenderEffectArtifactRegistry.get(str(path), "bloom-guid") is None
+    assert "unknown parameters" in RenderEffectArtifactRegistry.error(str(path), "bloom-guid")
     assert Path(published.artifact_path).read_text(encoding="utf-8") == artifact_text
+    _write_effect(path)
+    repaired, _ = RenderEffectArtifactRegistry.compile_and_publish(str(path), guid="bloom-guid")
+    assert RenderEffectArtifactRegistry.get(str(path), "bloom-guid") is repaired
+    assert not RenderEffectArtifactRegistry.error(str(path), "bloom-guid")
 
 
 def test_asset_publish_updates_loaded_render_effect_in_place(tmp_path, monkeypatch):
@@ -309,6 +314,85 @@ def test_effect_group_expands_in_order_with_non_destructive_overrides(tmp_path, 
     assert effects[0].get_float("intensity") == pytest.approx(0.9)
 
 
+def test_editor_effect_source_adds_script_defaults_on_import_and_reload(tmp_path, monkeypatch, effect_catalog):
+    from infernux.application import Application
+    from infernux.components.fields import Color, serialized_field
+    from infernux.engine import project_context
+    from infernux.math import Vector3
+    from infernux.renderstack.fullscreen_effect import FullScreenEffect
+    from infernux.renderstack.render_effect_asset import read_render_effect_document
+    from infernux.renderstack.render_effect_compiler import register_render_effect_feature
+
+    def feature(version):
+        class Weather(FullScreenEffect):
+            name = "Weather"
+            injection_point = "final"
+            amount: float = serialized_field(default=0.5)
+            tint: Color = serialized_field(default=Color(0.8, 0.9, 1.0, 1.0))
+            if version == 2:
+                wind: Vector3 = serialized_field(default=Vector3(1, 0, 2))
+
+        return Weather
+
+    RenderEffectArtifactRegistry.clear()
+    monkeypatch.setattr(project_context, "get_project_root", lambda: str(tmp_path))
+    monkeypatch.setattr(project_context, "get_assets_root", lambda: str(tmp_path))
+    monkeypatch.setattr(Application, "is_editor", lambda: True)
+    feature_type = "tests.effect.weather_sync"
+    register_render_effect_feature(feature_type, feature(1))
+    path = tmp_path / "Weather.effect"
+    guid = effect_catalog.register(path)
+    path.write_text(dump_render_effect_document(RenderEffectAsset(feature_type, {"amount": 0.8})), encoding="utf-8")
+    RenderEffectArtifactRegistry.compile_and_publish(str(path), guid=guid)
+    assert read_render_effect_document(str(path)).parameters == {"amount": 0.8, "tint": [0.8, 0.9, 1, 1]}
+
+    group_path = tmp_path / "Weather.effectgroup"
+    group_ref = effect_catalog.ref(group_path)
+    group = RenderEffectGroupAsset(entries=(
+        RenderEffectGroupEntry("weather", effect_catalog.asset(path), overrides={"wind": [2, 0, 3]}),
+    ))
+    group_path.write_text(dump_render_effect_document(group), encoding="utf-8")
+    with pytest.raises(RenderEffectCompileError, match="overrides unknown parameter 'wind'"):
+        RenderEffectArtifactRegistry.compile_and_publish(str(group_path), guid=group_ref.guid)
+
+    register_render_effect_feature(feature_type, feature(2))
+    original = path.read_bytes()
+    with monkeypatch.context() as dirty:
+        dirty.setattr(AssetManager, "has_pending_local_revision", lambda _path: True)
+        AssetManager.poll_pending_asset_writes()
+        assert path.read_bytes() == original
+    AssetManager.poll_pending_asset_writes()
+    assert read_render_effect_document(str(path)).parameters == {
+        "amount": 0.8, "tint": [0.8, 0.9, 1, 1], "wind": [1, 0, 2],
+    }
+    assert not RenderEffectArtifactRegistry.error(str(group_path), group_ref.guid)
+    assert expand_render_effect_reference(group_ref)[0].get_vector3("wind") == (2, 0, 3)
+
+
+def test_sparse_effect_accepts_a_declared_override_and_shows_unknown_override_inline(tmp_path, effect_catalog):
+    from types import SimpleNamespace
+    from infernux.engine.ui.inspector_renderstack_view import _effect_cards
+
+    RenderEffectArtifactRegistry.clear()
+    bloom_path = tmp_path / "Bloom.effect"
+    _write_effect(bloom_path)
+    group_path = tmp_path / "Post.effectgroup"
+    reference = effect_catalog.ref(group_path)
+
+    def write_group(parameter):
+        entry = RenderEffectGroupEntry("bloom", effect_catalog.asset(bloom_path), overrides={parameter: 1.5})
+        group_path.write_text(dump_render_effect_document(RenderEffectGroupAsset(entries=(entry,))), encoding="utf-8")
+
+    write_group("threshold")
+    assert expand_render_effect_reference(reference)[0].get_float("threshold") == 1.5
+
+    RenderEffectArtifactRegistry.clear()
+    write_group("typo")
+    messages = []
+    _effect_cards(SimpleNamespace(text_wrapped=messages.append), SimpleNamespace(effect_ref=reference), "test")
+    assert messages == ["effect group entry 'bloom' overrides unknown parameter 'typo'"]
+
+
 def test_effect_group_parameter_publication_reaches_compiled_render_stack(tmp_path, effect_catalog):
     RenderEffectArtifactRegistry.clear()
     bloom_path = tmp_path / "Bloom.effect"
@@ -372,6 +456,78 @@ def test_effect_group_parameter_publication_reaches_compiled_render_stack(tmp_pa
     assert any(dict(update.values).get("intensity") == pytest.approx(1.5) for update in updates)
 
 
+def test_effect_replay_uses_published_lighting_and_rebuilds_for_a_new_input():
+    from infernux.components.fields import serialized_field
+    from infernux.rendergraph.graph import RenderGraph
+    from infernux.renderstack.fullscreen_effect import FullScreenEffect
+    from infernux.renderstack.ray_tracer import RayTracingSignal
+    from infernux.renderstack.render_effect_compiler import _compile_effect, register_render_effect_feature
+    from infernux.renderstack.resource_bus import ResourceBus
+
+    graph = RenderGraph("Project lighting")
+    target = graph.create_texture("color", camera_target=True)
+    bus = ResourceBus({"color": target}, graph=graph)
+    calls = []
+
+    def light(name):
+        calls.append(name)
+        image = graph.create_texture(name)
+        with graph.add_pass(name) as p:
+            p.write_color(image)
+            p.set_param("gain", 1.0)
+            p.fullscreen_quad("test/light")
+        return image
+
+    signal = RayTracingSignal(lambda: light("diffuse"))
+    graph.publish_pass_result("lighting", {}, providers={
+        "diffuse": lambda: signal.radiance, "mirror": lambda: light("mirror"),
+    })
+
+    recorded_gains = []
+
+    class Tint(FullScreenEffect):
+        name = "Tint"
+        injection_point = "before_post_process"
+        default_order = 1
+        gain: float = serialized_field(default=1.0)
+
+        def setup_passes(self, graph, bus):
+            recorded_gains.append(self.gain)
+            graph.injection_point("tint_input")
+            graph.effect_stage("tint_output")
+            with graph.add_pass("Tint") as p:
+                layer = "mirror" if self.gain > 2.0 else "diffuse"
+                p.set_texture("light", graph.get_pass_result("lighting").sample(layer))
+                p.set_param("gain", self.gain)
+                p.write_color(bus.require_texture("color"))
+                p.fullscreen_quad("test/tint")
+            if self.gain < 0.0:
+                raise ValueError("negative gain")
+
+    feature = "tests.post.lazy_input"
+    register_render_effect_feature(feature, Tint)
+    source = RenderEffect(RenderEffectAsset(feature, parameters={"gain": -1.0}))
+    with pytest.raises(ValueError, match="negative gain"):
+        _compile_effect(source, graph, bus, binding_id="post/tint")
+    assert not graph.has_injection_point("tint_input")
+    assert not graph.has_effect_stage("tint_output")
+    source.set_float("gain", 1.0)
+    binding = _compile_effect(source, graph, bus, binding_id="post/tint")
+    assert [p.name for p in graph.build().passes] == ["diffuse", "effects/post/tint/Tint"]
+    assert len(binding.blocks) == 1
+    _, previous = binding.collect_updates()
+    source.set_float("gain", 2.0)
+    rebuild, updates = binding.collect_updates()
+    assert not rebuild and dict(updates[0].values) == {"gain": 2.0}
+    # Two captured views need complete values. Only the edit runs setup again.
+    assert binding.collect_updates() == (False, updates)
+    assert recorded_gains.count(2.0) == 1
+    assert dict(previous[0].values) == {"gain": 1.0}
+    source.set_float("gain", 3.0)
+    assert binding.collect_updates() == (True, [])
+    assert calls == ["diffuse"]
+
+
 def test_failed_effect_compile_rolls_back_partial_graph_mutation():
     from infernux.renderstack.fullscreen_effect import FullScreenEffect
     from infernux.renderstack.render_effect_compiler import register_render_effect_feature
@@ -385,7 +541,7 @@ def test_failed_effect_compile_rolls_back_partial_graph_mutation():
             graph.create_texture("partial")
             with graph.add_pass("Partial") as render_pass:
                 render_pass.write_color("partial")
-                render_pass.fullscreen_quad("fullscreen_blit")
+                render_pass.fullscreen_quad("infernux/internal/fullscreen_blit")
             raise ValueError("intentional compile failure")
 
     register_render_effect_feature("tests.post.broken", BrokenEffect)

@@ -2,21 +2,7 @@
 
 /**
  * @file SceneSystem.h
- * @brief Unified include for the Scene System.
- *
- * Include this file to get access to all scene-related classes:
- * - Component (base class for all components)
- * - Transform (position, rotation, scale)
- * - GameObject (entity container)
- * - Scene (scene container)
- * - SceneManager (scene management singleton)
- * - Camera (camera component)
- * - Light (lighting component - directional, point, spot)
- * - LightingData (GPU lighting structures and light collector)
- * - EditorCameraController (Unity-style camera controls)
- * - MeshRenderer (mesh rendering component)
- * - SceneRenderer (bridges scene to Vulkan rendering)
- * - PrimitiveMeshes (built-in mesh data)
+ * @brief Shared include for scene types, built-in components, and rendering.
  */
 
 #include "Camera.h"

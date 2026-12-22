@@ -59,7 +59,8 @@ def exercise_contact_dispatch(project, kind, phase, action):
     from infernux.components import InxComponent
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, Physics, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, Physics, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     if sys.platform == "win32":
         import ctypes
@@ -117,6 +118,7 @@ def exercise_contact_dispatch(project, kind, phase, action):
                 elif action in ("disable_sibling", "disable_peer"):
                     target_side = peer if action == "disable_peer" else side
                     probes[target_side, "victim"].enabled = False
+                    assert not probes[target_side, "victim"].enabled
                 elif action == "deactivate_owner":
                     objects[side].active = False
                 elif action in ("remove_self", "remove_self_throw"):
@@ -163,9 +165,7 @@ def exercise_contact_dispatch(project, kind, phase, action):
 
         setattr(ContactProbe, "_call_on_" + kind + "_" + phase, throwing_entry)
 
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    with engine_world(engine, project, contacts=True) as manager:
         scene = manager.get_active_scene()
         objects["a"] = scene.create_game_object("ContactStatic")
         objects["b"] = scene.create_game_object("ContactMover")
@@ -183,18 +183,16 @@ def exercise_contact_dispatch(project, kind, phase, action):
                 probe = game_object.add_component(ContactProbe)
                 probe.side, probe.role = side, role
                 probes[side, role] = probe
-        manager.play()
-        manager.pause()
-        manager.step()
+        fixed_step(engine, manager)
         mover.transform.position = Vector3(0, 2.25, 0)
         Physics.sync_transforms()
-        manager.step()
+        fixed_step(engine, manager)
         if phase != "enter":
-            manager.step()
+            fixed_step(engine, manager)
         if phase == "exit":
             mover.transform.position = Vector3(8, 0, 0)
             Physics.sync_transforms()
-            manager.step()
+            fixed_step(engine, manager)
         assert not errors, errors
         assert len(mutated) == 1, trace
         side = mutated[0]
@@ -208,21 +206,21 @@ def exercise_contact_dispatch(project, kind, phase, action):
         else:
             expected = [[which, role] for which in (side, peer)
                         for role in ("mutator", "victim", "survivor")]
-            if action in ("remove_sibling", "replace_sibling", "disable_sibling"):
+            # Unlike removal, disabling a script keeps its physics callbacks live.
+            if action in ("remove_sibling", "replace_sibling"):
                 expected.remove([side, "victim"])
-            elif action in ("remove_peer", "disable_peer"):
+            elif action == "remove_peer":
                 expected.remove([peer, "victim"])
             assert trace == expected, (trace, expected)
         save("passed")
-    finally:
-        engine.exit()
 
 
 def exercise_compound_batch(project, phase, action, kind):
     from infernux.components import InxComponent
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, Physics, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, Physics, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     (project / "Assets").mkdir(parents=True)
     (project / "ProjectSettings").mkdir()
@@ -272,9 +270,7 @@ def exercise_compound_batch(project, phase, action, kind):
         def on_collision_exit(self, collision):
             self.receive("exit", collision.collider)
 
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    with engine_world(engine, project, contacts=True) as manager:
         scene = manager.get_active_scene()
         compound = scene.create_game_object("Compound")
         box = compound.add_component("BoxCollider")
@@ -298,18 +294,16 @@ def exercise_compound_batch(project, phase, action, kind):
         body.is_kinematic = kind == "trigger"
         body.use_gravity = False
         mover.add_component(CompoundProbe)
-        manager.play()
-        manager.pause()
-        manager.step()
+        fixed_step(engine, manager)
         mover.transform.position = Vector3(0, 0.75 if kind == "collision" else 0, 0)
         Physics.sync_transforms()
-        manager.step()
+        fixed_step(engine, manager)
         if phase != "enter":
-            manager.step()
+            fixed_step(engine, manager)
         if phase == "exit":
             mover.transform.position = Vector3(20, 0, 0)
             Physics.sync_transforms()
-            manager.step()
+            fixed_step(engine, manager)
         assert not errors, errors
         if action == "keep" or action.startswith("ignore_"):
             expected = set(members) - ignored
@@ -320,8 +314,6 @@ def exercise_compound_batch(project, phase, action, kind):
             status="passed", kind=kind, phase=phase, action=action, seen=seen,
             removed=[item.id for item in removed], errors=errors,
         ), indent=2), encoding="utf-8")
-    finally:
-        engine.exit()
 
 
 if __name__ == "__main__":

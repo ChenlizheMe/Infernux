@@ -44,7 +44,7 @@ TextureArtifactInputs ResolveArtifactInputs(const std::string &filePath, const s
     if (!metadata->HasKey("content_hash"))
         throw std::invalid_argument("TextureLoader metadata has no source content hash");
     const std::string artifactPath = adb->GetRuntimeArtifactPath(guid, ResourceType::Texture);
-    if (artifactPath.empty() || !std::filesystem::is_regular_file(ToFsPath(artifactPath)))
+    if (artifactPath.empty() || !InputFileExists(ToFsPath(artifactPath)))
         throw std::runtime_error("TextureLoader requires a current imported .inxtex artifact; reimport '" + filePath +
                                  "'");
     return {metadata->GetDataAs<std::string>("content_hash"), artifactPath};

@@ -150,7 +150,7 @@ void TextGeometry::SetLayout(TextLayoutParams params)
 
 void TextGeometry::EnsureLayout()
 {
-    if (m_fontGeneration != FontCacheGeneration())
+    if (m_fontGeneration != FontCacheGeneration() || !m_layout->GlyphsReady())
         SetLayout(m_params);
 }
 
@@ -254,16 +254,31 @@ void TextGeometry::Prepare(float scale)
     if (!std::isfinite(scale) || scale <= 0.0f)
         throw std::invalid_argument("Text render scale must be finite and positive");
     EnsureLayout();
+    if (!m_layout->GlyphsReady()) {
+        m_preparedScale = 0.0f;
+        return;
+    }
     if (m_preparedScale == scale)
         return;
+    bool ready = true;
     for (const auto &glyph : m_layout->glyphs) {
         if (!glyph.visible)
             continue;
         const auto codepoint = static_cast<ImWchar>(
             glyph.codepoint <= IM_UNICODE_CODEPOINT_MAX ? glyph.codepoint : IM_UNICODE_CODEPOINT_INVALID);
-        glyph.font->GetFontBaked(glyph.fontSize * scale)->FindGlyph(codepoint);
+        const float rasterSize = glyph.fontSize * scale;
+        auto *baked = glyph.font->GetFontBaked(rasterSize);
+        if (baked == nullptr || !IsExactFontBake(*glyph.font, *baked, rasterSize) ||
+            FindLayoutGlyph(glyph, *baked, codepoint) == nullptr) {
+            ready = false;
+        }
     }
-    m_preparedScale = scale;
+    m_preparedScale = ready ? scale : 0.0f;
+}
+
+bool TextGeometry::IsReadyForScale(float scale) const noexcept
+{
+    return m_layout != nullptr && m_layout->GlyphsReady() && m_preparedScale == scale;
 }
 
 float TextGeometry::Render(ImDrawList &draw, float minX, float minY, float maxX, float maxY, ImVec4 color, float alignX,
@@ -273,6 +288,8 @@ float TextGeometry::Render(ImDrawList &draw, float minX, float minY, float maxX,
     EnsureLayout();
     CompileCharacters();
     const auto &layout = *m_layout;
+    if (!layout.GlyphsReady())
+        return 1.0f;
     const float hdrScale =
         allowHDR ? std::max({1.0f, std::max({color.x, color.y, color.z}) * m_colorScale, m_overrideColorScale}) : 1.0f;
     color.x /= hdrScale;
@@ -291,13 +308,12 @@ float TextGeometry::Render(ImDrawList &draw, float minX, float minY, float maxX,
                             baseY + (bounds[1] + bounds[3]) * 0.5f * scale);
         const auto &state = m_compiled[glyph.character];
         const int firstVertex = draw.VtxBuffer.Size;
-        const auto codepoint = static_cast<ImWchar>(
-            glyph.codepoint <= IM_UNICODE_CODEPOINT_MAX ? glyph.codepoint : IM_UNICODE_CODEPOINT_INVALID);
-        glyph.font->RenderChar(&draw, glyph.fontSize * scale,
-                               {lineX + glyph.originX * scale, baseY + glyph.originY * scale}, IM_COL32_WHITE,
-                               codepoint);
-        if (draw.VtxBuffer.Size == firstVertex)
+        const GlyphDrawScope raster(draw, glyph, glyph.fontSize * scale);
+        raster.Render({lineX + glyph.originX * scale, baseY + glyph.originY * scale}, IM_COL32_WHITE);
+        if (draw.VtxBuffer.Size == firstVertex) {
+            m_preparedScale = 0.0f;
             continue;
+        }
         assert(draw.VtxBuffer.Size == firstVertex + 4);
         if (vertexDepths)
             vertexDepths->resize(draw.VtxBuffer.Size - depthOffset, 0.0f);

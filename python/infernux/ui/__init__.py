@@ -23,6 +23,7 @@ from .ui_event import UIEvent, UIEvent1
 from .ui_event_system import UIEventProcessor, UIPointerFrame
 from .ui_texture_cache import UITextureCache, get_shared_cache
 from .ui_render_dispatch import register_ui_renderer, dispatch as ui_dispatch
+from .neural_ui import TensorImageSource
 
 __all__ = [
     "TextCharacterBuffer", "TextGeometryLayer", "TextLayout", "TextStyleSpan",

@@ -3,19 +3,25 @@
 import argparse,json,re,tempfile
 from pathlib import Path
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel,SceneManager,Vector3
 from infernux.engine.path_utils import resolved_path
 ROOT=Path(resolved_path(__file__)).parents[2]
 
-blocks=re.findall(r'```python\n(.*?)```',(ROOT/'docs/learn/rendergraph-advanced.md').read_text(encoding='utf-8'),re.S)
-commit=[block for block in blocks if block.startswith('with graph.add_pass("CommitGrade")')]
-assert len(commit)==2 and commit[0]==commit[1]
-GRADE='''#version 450
-ShaderInfo { Name "Tutorial Commit Grade Source" Hidden On Capabilities [Fullscreen]
- Inputs { Float2 inUV } Outputs { Float4 outColor } }
-void main() { outColor=vec4(0.25,0.5,0.75,1); }
+COMMIT_SNIPPET = """with graph.add_pass("CommitGrade") as render_pass:
+    render_pass.write_color(camera_color)
+    render_pass.set_texture("source_tex", graded)
+    render_pass.fullscreen_quad("infernux/internal/fullscreen_blit")
+"""
+GRADE = '''import infernux.shader as shader
+
+class Probe(shader.fullscreen):
+    shader_id = 'Tutorial Commit Grade Source'
+    hidden = True
+    def main(self, uv: shader.vec2) -> shader.vec4:
+        return shader.vec4(0.25, 0.5, 0.75, 1.0)
 '''
 
 class GradePipeline(inx.renderstack.RenderPipeline):
@@ -25,13 +31,18 @@ class GradePipeline(inx.renderstack.RenderPipeline):
         color=g.create_texture('color',camera_target=True)
         graded=g.create_texture('graded',format=f.RGBA16_SFLOAT,samples=1)
         g.add_pass('ProduceGrade').write_color(graded).fullscreen_quad('Tutorial Commit Grade Source')
-        exec(compile(commit[0],str(ROOT/'docs/learn/rendergraph-advanced.md'),'exec'),{'graph':g,'camera_color':color,'graded':graded})
+        exec(compile(COMMIT_SNIPPET,'commit-grade-snippet','exec'),{'graph':g,'camera_color':color,'graded':graded})
         depth=g.create_texture('depth',format=f.D32_SFLOAT, camera_target=True)
+        unused_color = g.create_texture('unused_inspection', format=f.RGBA16_SFLOAT)
+        unused_depth = g.create_texture('unused_inspection_depth', format=f.D32_SFLOAT)
+        with g.add_pass('Unused inspection draw') as inspection:
+            inspection.write_color(unused_color).write_depth(unused_depth)
+            inspection.set_clear(color=(0, 0, 0, 1), depth=0.0).draw_renderers(queue_range=(3000, 3499))
         g.add_pass('DrawAfterCommit').write_color(color).write_depth(depth).set_clear(depth=0.0).draw_renderers(queue_range=(0,2500))
         g.screen_ui_overlay_section(resources={'color'});g.set_output(color)
-    def render_camera(self,context,camera,culling):
-        self.views[camera.component_id]={'graph_instance_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'output_samples':int(context.output_samples),'visible_objects':int(culling.visible_object_count)}
-        super().render_camera(context,camera,culling)
+    def render_view(self,context,camera,culling):
+        self.views[camera.camera_id]={'graph_instance_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'output_samples':int(context.output_samples),'visible_objects':int(culling.visible_object_count)}
+        super().render_view(context,camera,culling)
 
 class MonitorPipeline(inx.renderstack.RenderPipeline):
     name='Tutorial Saved Camera Monitor'
@@ -39,18 +50,18 @@ class MonitorPipeline(inx.renderstack.RenderPipeline):
         self.builds+=1;g.set_msaa_samples(1)
         sampled=g.import_texture('producer',self.target,require_current_write=True)
         color=g.create_texture('color',camera_target=True)
-        g.add_pass('ReadCurrentCameraOutput').write_color(color).set_texture('_SourceTex',sampled).fullscreen_quad('Fullscreen Blit')
+        g.add_pass('ReadCurrentCameraOutput').write_color(color).set_texture('source_tex',sampled).fullscreen_quad('infernux/internal/fullscreen_blit')
         g.screen_ui_overlay_section(resources={'color'});g.set_output(color)
-    def render_camera(self,context,camera,culling):
-        self.views[camera.component_id]={'graph_instance_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'output_samples':int(context.output_samples),'visible_objects':int(culling.visible_object_count)}
-        super().render_camera(context,camera,culling)
+    def render_view(self,context,camera,culling):
+        self.views[camera.camera_id]={'graph_instance_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'output_samples':int(context.output_samples),'visible_objects':int(culling.visible_object_count)}
+        super().render_view(context,camera,culling)
 
 class CameraRouter(inx.renderstack.RenderPipeline):
     name='Tutorial Camera Router'
     def render(self,context,camera):
-        if camera.component_id==self.producer_id:self.grade.render(context,camera)
+        if camera.camera_id==self.producer_id:self.grade.render(context,camera)
         else:
-            assert camera.component_id==self.monitor_id,camera.component_id
+            assert camera.camera_id==self.monitor_id,camera.camera_id
             self.monitor.render(context,camera)
     def dispose(self):
         self.grade.dispose()
@@ -62,7 +73,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='infernux-camera-commit-grade-') as folder:
         project=Path(folder)
         for name in ('Assets','Packages','ProjectSettings'):(project/name).mkdir()
-        (project/'Assets/Grade.frag').write_text(GRADE,encoding='ascii')
+        (project/'Assets/Grade.frag.py').write_text(GRADE,encoding='ascii')
         mesh=project/'Assets/Quad.obj';mesh.write_text('v -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nvn 0 0 -1\nf 1//1 3//1 2//1\nf 1//1 4//1 3//1\n',encoding='ascii')
         rt_path=project/'Assets/CameraOutput.rendertexture'
         rt_path.write_text(json.dumps({'$type':'render_texture','size':{'width':53,'height':29},'format':'rgba16_sfloat','depth_format':'d32_sfloat','samples':1,'filter':'nearest','storage':False,'sampled_depth':False}),encoding='utf-8')
@@ -72,7 +83,7 @@ def main():
             frontend.init_renderer(160,120,str(project));frontend.resize_game_render_target(160,120)
             native.set_scene_view_visible(False);native.set_editor_fps_cap(240);native.set_editor_idle_fps(0)
             database=frontend.get_asset_database()
-            for path in (mesh,project/'Assets/Grade.frag'):
+            for path in (mesh,project/'Assets/Grade.frag.py'):
                 imported=AssetManager.import_asset(str(path),database=database);assert imported,imported.error
                 if path==mesh:mesh_guid=imported.guid
             scene=SceneManager.instance().get_active_scene()
@@ -81,12 +92,21 @@ def main():
             router.producer_id=producer.component_id
             obj=scene.create_game_object('Draw After Commit');obj.transform.position=Vector3(-.4,0,0)
             renderer=obj.add_component(inx.MeshRenderer);renderer.set_mesh_asset_guid(mesh_guid)
-            material=inx.Material.create_unlit();material.set_color('baseColor',1,0,0,1);renderer.set_material(0,material)
+            material=inx.Material.create_unlit();material.set_color('base_color',1,0,0,1);renderer.set_material(0,material)
             if args.target=='asset':
                 imported=AssetManager.import_asset(str(rt_path),database=database);assert imported,imported.error
                 target=inx.RenderTexture.load_by_guid(imported.guid)
                 producer.render_to_texture=True;producer.target_texture=target
                 assert producer.target_texture is target
+                # Sampling the producer's own target in a dead pass must not
+                # withhold either camera's live graph from submission.
+                inspection = scene.create_game_object('Unused inspector')
+                inspection_renderer = inspection.add_component(inx.MeshRenderer)
+                inspection_renderer.set_mesh_asset_guid(mesh_guid)
+                inspection_material = inx.Material.create_unlit()
+                inspection_material.render_queue = 3100
+                inspection_material.set_texture('albedo_map', target)
+                inspection_renderer.set_material(0, inspection_material)
                 owner=scene.create_game_object('Monitor Camera');owner.transform.position=Vector3(0,0,-5);monitor=owner.add_component(inx.Camera);monitor.culling_mask=0;monitor.depth=-1
                 scene.main_camera=monitor;router.monitor_id=monitor.component_id
                 router.monitor=MonitorPipeline();router.monitor.target=target;router.monitor.builds=0;router.monitor.views={}
@@ -94,9 +114,13 @@ def main():
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initial','moved_right','restored') if args.target=='screen' else ('consumer_first','producer_moved','producer_first','resized_target','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,complete
                 try:
+                    if not game_frames.advance():
+                        return
                     frame+=1
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:

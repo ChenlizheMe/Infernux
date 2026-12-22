@@ -44,6 +44,7 @@ class GpuParticleEmitterController:
         self._simulation_time_ticks = 0
         self._next_particle_id = 0
         self._spawn_generation = 0
+        self._has_output = False
         self.reset(playing=playing)
 
     @property
@@ -72,6 +73,7 @@ class GpuParticleEmitterController:
         self._simulation_time_ticks = 0
         self._next_particle_id = 0
         self._spawn_generation = 0
+        self._has_output = False
 
     def _checkpoint(self) -> tuple:
         return (
@@ -81,6 +83,7 @@ class GpuParticleEmitterController:
             self._simulation_time_ticks,
             self._next_particle_id,
             self._spawn_generation,
+            self._has_output,
         )
 
     def _restore(self, checkpoint: tuple) -> None:
@@ -91,6 +94,7 @@ class GpuParticleEmitterController:
             self._simulation_time_ticks,
             self._next_particle_id,
             self._spawn_generation,
+            self._has_output,
         ) = checkpoint
         self._spawn_schedule._restore(schedule)
 
@@ -116,6 +120,7 @@ class GpuParticleEmitterController:
         migrated._simulation_time_ticks = self._simulation_time_ticks
         migrated._next_particle_id = self._next_particle_id
         migrated._spawn_generation = self._spawn_generation
+        migrated._has_output = self._has_output
         return migrated
 
     def tick(
@@ -142,6 +147,7 @@ class GpuParticleEmitterController:
         step = self._simulation_step if simulation_step is None else int(simulation_step)
         executing = enabled and (self._playing or runtime_managed_playing)
         if executing:
+            self._has_output = True
             spawn_count = min(
                 self._spawn_schedule.advance(delta_time, emitter_position),
                 self.settings.capacity,
@@ -182,7 +188,7 @@ class GpuParticleEmitterController:
             self._simulation_time_ticks,
             delta_time,
             executing,
-            executing,
+            enabled and self._has_output,
         )
 
     def _advance_particle_ids(self, count: int) -> tuple[int, int]:

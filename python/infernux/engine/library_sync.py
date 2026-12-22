@@ -13,7 +13,7 @@ _log = logging.getLogger("infernux.library_sync")
 _SKIP = {"__pycache__"}
 _SYNC_MANIFEST = ".InfernuxResources.json"
 # Distribution metadata and build inputs never enter the asset catalog.
-_ASSET_DIRECTORIES = frozenset({"fonts", "icons", "materials", "shaders"})
+_ASSET_DIRECTORIES = frozenset({"fonts", "icons", "materials", "shaders", "textures"})
 
 
 def _resource_snapshot(root: str) -> dict[str, dict[str, int]]:
@@ -129,6 +129,13 @@ def sync_resources(project_path: str) -> str:
                 pass
 
     _write_sync_manifest(manifest_path, source_entries)
+
+    # A startup snapshot cannot publish identities from the previous resource
+    # tree while its replacement is being imported in the background.
+    if changed or removed:
+        from pathlib import Path
+
+        (Path(project_path) / "Library" / "AssetIndex.startup-cache.json").unlink(missing_ok=True)
 
     _log.info("Synced engine resources -> %s (%d changed, %d removed)", dst, changed, removed)
     return dst

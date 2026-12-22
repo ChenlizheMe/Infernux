@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <function/renderer/Frustum.h>
 #include <function/renderer/InxRenderStruct.h>
@@ -106,6 +107,9 @@ class SceneRenderer
     [[nodiscard]] INFERNUX_RENDERER_RUNTIME_API CameraDrawCallResult
     BuildDrawCallsForCamera(const RenderViewData &camera, bool includeShadowDrawCalls);
 
+    [[nodiscard]] INFERNUX_RENDERER_RUNTIME_API CameraDrawCallResult CullAndBuildForView(
+        const RenderViewData &view, std::shared_ptr<const RenderWorldFrame> world, bool includeShadowDrawCalls);
+
     // ========================================================================
     // Settings
     // ========================================================================
@@ -149,6 +153,7 @@ class SceneRenderer
         uint64_t structuralRevision = 0;
         uint64_t transformRevision = 0;
         uint64_t contentRevision = 0;
+        uint64_t poseRevision = 0;
         glm::mat4 viewProjection{1.0f};
         uint32_t cullingMask = 0xFFFFFFFFu;
         bool frustumCulling = true;
@@ -165,15 +170,29 @@ class SceneRenderer
         size_t proxyCount = 0;
         AABB worldBounds;
         uint32_t layerMask = 0;
+        bool devicePoses = false;
+    };
+
+    struct CameraCullCacheRing
+    {
+        std::shared_ptr<CameraCullCache> latest;
+        std::array<std::shared_ptr<CameraCullCache>, 4> pool{};
     };
 
     void RebuildCoarseCullGroups(const RenderWorldFrame &world);
 
-    std::unordered_map<uint64_t, std::shared_ptr<CameraCullCache>> m_cameraCullCaches;
+    std::unordered_map<uint64_t, CameraCullCacheRing> m_cameraCullCaches;
     std::vector<CoarseCullGroup> m_coarseCullGroups;
     uint64_t m_coarseCullWorldId = 0;
     uint64_t m_coarseCullStructuralRevision = 0;
     uint64_t m_coarseCullTransformRevision = 0;
+    uint64_t m_coarseCullContentRevision = 0;
+    uint64_t m_shadowWorldId = 0;
+    uint64_t m_shadowStructuralRevision = 0;
+    uint64_t m_shadowTransformRevision = 0;
+    uint64_t m_shadowContentRevision = 0;
+    uint64_t m_shadowPoseRevision = 0;
+    uint64_t m_shadowListRevision = 0;
     uint64_t m_nextCameraCullRevision = 1;
 #if INFERNUX_FRAME_PROFILE
     ProfileSnapshot m_profileSnapshot;

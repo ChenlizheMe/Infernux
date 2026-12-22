@@ -8,11 +8,8 @@ on:
       - "cmake/**"
       - "requirements.txt"
       - "cpp/**"
-      - "external/sdl_for_infernux"
-      - "external/plugins/infernux_android"
-      - "external/plugins/infernux_linux"
-      - "external/plugins/infernux_web"
-      - "external/plugins/infernux_windows"
+      - ".gitmodules"
+      - "external/**"
       - "python/**"
       - "resources/**"
       - "tests/acceptance/**"
@@ -26,11 +23,8 @@ on:
       - "cmake/**"
       - "requirements.txt"
       - "cpp/**"
-      - "external/sdl_for_infernux"
-      - "external/plugins/infernux_android"
-      - "external/plugins/infernux_linux"
-      - "external/plugins/infernux_web"
-      - "external/plugins/infernux_windows"
+      - ".gitmodules"
+      - "external/**"
       - "python/**"
       - "resources/**"
       - "tests/acceptance/**"
@@ -53,7 +47,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      VULKAN_SDK_VERSION: "1.3.296.0"
+      VULKAN_SDK_VERSION: "1.4.328.1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,25 +71,22 @@ jobs:
         shell: pwsh
         run: |
           conda activate infernux
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile vulkan_sdk.exe
-          Start-Process -Wait -FilePath .\vulkan_sdk.exe -ArgumentList `
-            "--accept-licenses","--default-answer","--confirm-command","install"
+          ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
       - name: Cache Windows native build
         uses: actions/cache@v4
         with:
           path: out\build\windows-msvc-release
-          key: windows-player-native-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
+          key: windows-player-native-${{ env.VULKAN_SDK_VERSION }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
-            windows-player-native-
+            windows-player-native-${{ env.VULKAN_SDK_VERSION }}-
 
       - name: Cache pinned Windows software Vulkan driver
         id: cache-windows-swiftshader
         uses: actions/cache/restore@v4
         with:
           path: out\toolchains\windows-swiftshader
-          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v2
+          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v4
 
       - name: Build pinned Windows software Vulkan driver
         if: steps.cache-windows-swiftshader.outputs.cache-hit != 'true'
@@ -200,6 +191,19 @@ jobs:
           python tests\acceptance\release_player_smoke.py (Join-Path $longRoot 'InfernuxPlatformFixture.exe') `
             --artifacts out\test-results\windows-release-artifacts
 
+      - name: Collect Windows Player crash location
+        if: failure()
+        shell: pwsh
+        run: |
+          $filter = @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 }
+          $faults = Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -eq 'InfernuxPlatformFixture.exe' } |
+            Select-Object TimeCreated, Message
+          if ($faults) {
+            New-Item -ItemType Directory -Path out/test-results -Force | Out-Null
+            $faults | Format-List | Out-String -Width 4096 | Tee-Object out/test-results/windows-player-faults.log
+          }
+
       - name: Upload Windows Player evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -232,9 +236,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out/build/linux-clang-release
-          key: linux-player-${{ runner.os }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
+          key: linux-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
-            linux-player-${{ runner.os }}-
+            linux-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-
 
       - name: Install Linux build and software Vulkan dependencies
         run: |
@@ -312,7 +316,6 @@ jobs:
       INFERNUX_SOURCE_ROOT: ${{ github.workspace }}
       INFERNUX_WEB_TOOLCHAIN_ROOT: ${{ github.workspace }}/out/toolchains/web
       INFERNUX_WEB_NUMPY_RUNTIME_ROOT: ${{ github.workspace }}/out/toolchains/web-numpy-static
-      INFERNUX_DAWN_OFFICIAL_SNAPSHOT_DIR: ${{ github.workspace }}/out/toolchains/web-official-snapshots
       INFERNUX_WEB_BUILD_CACHE: ${{ github.workspace }}/out/cache/web
       INFERNUX_WEB_WORK_PLUGIN_ROOT: ${{ github.workspace }}/out/work/web-plugin
     steps:
@@ -331,13 +334,12 @@ jobs:
         with:
           path: |
             out/toolchains/web
-            out/toolchains/web-official-snapshots
             out/toolchains/web-numpy-static
             out/cache/web
             out/build/linux-clang-headless
-          key: web-player-${{ runner.os }}-${{ hashFiles('scripts/setup/build_web_toolchain.sh', 'scripts/setup/prepare_dawn_official_snapshots.py', 'scripts/setup/dawn_dependencies.lock.json', 'external/plugins/infernux_web/native/**', 'external/plugins/infernux_web/package/editor/infernux_web/**', 'cmake/**', 'CMakeLists.txt') }}
+          key: web-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-${{ hashFiles('scripts/setup/build_web_toolchain.sh', 'external/plugins/infernux_web/native/**', 'external/plugins/infernux_web/external/**', 'external/plugins/infernux_web/package/editor/infernux_web/**', 'cmake/**', 'CMakeLists.txt') }}
           restore-keys: |
-            web-player-${{ runner.os }}-
+            web-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-
 
       - name: Install host dependencies
         run: scripts/setup/install_linux_dependencies.sh
@@ -351,18 +353,14 @@ jobs:
         run: |
           conda activate infernux
           cmake --preset linux-clang-headless -DINFERNUX_BUILD_TESTS=OFF
-          cmake --build --preset linux-clang-headless --target stage_python_sdk infernux_gpu_jit_compiler
+          cmake --build --preset linux-clang-headless --target stage_python_sdk
 
       - name: Prepare pinned Web toolchain
         run: |
           conda activate infernux
-          python scripts/setup/prepare_dawn_official_snapshots.py \
-            --lock scripts/setup/dawn_dependencies.lock.json \
-            --output "$INFERNUX_DAWN_OFFICIAL_SNAPSHOT_DIR"
           scripts/setup/build_web_toolchain.sh "$INFERNUX_WEB_TOOLCHAIN_ROOT"
           echo "INFERNUX_EMSDK_ROOT=$INFERNUX_WEB_TOOLCHAIN_ROOT/emsdk" >> "$GITHUB_ENV"
           echo "INFERNUX_WEB_CPYTHON_ROOT=$INFERNUX_WEB_TOOLCHAIN_ROOT/src/Python-3.13.15" >> "$GITHUB_ENV"
-          echo "INFERNUX_WEB_TINT=$INFERNUX_WEB_TOOLCHAIN_ROOT/build/dawn-tint-31e25af254ab572c77054edec4946d2244e184dd/tint" >> "$GITHUB_ENV"
 
       - name: Prepare pinned Web NumPy runtime
         run: |
@@ -406,11 +404,6 @@ jobs:
             "$INFERNUX_WEB_WORK_PLUGIN_ROOT/package/editor/infernux_web/tools"
           cp -a "$INFERNUX_WEB_BUILD_CACHE/player/publish/player" \
             "$INFERNUX_WEB_WORK_PLUGIN_ROOT/package/editor/infernux_web/player"
-          cmake -S external/plugins/infernux_web/native/tools \
-            -B "$INFERNUX_WEB_BUILD_CACHE/shader-tools" -G Ninja \
-            "-DINFERNUX_DAWN_SOURCE=$INFERNUX_WEB_TOOLCHAIN_ROOT/src/dawn-31e25af254ab572c77054edec4946d2244e184dd" \
-            "-DINFERNUX_WEB_TOOLS_OUTPUT_DIR=$INFERNUX_WEB_WORK_PLUGIN_ROOT/package/editor/infernux_web/tools"
-          cmake --build "$INFERNUX_WEB_BUILD_CACHE/shader-tools" --target prebuild_web_tools --parallel 2
 
       - name: Build Web Player fixture
         run: |
@@ -508,6 +501,7 @@ jobs:
         run: |
           npm ci --prefix tests/acceptance
           & .\tests\acceptance\node_modules\.bin\playwright.cmd install chromium
+          node --test tests/acceptance/web_canvas_capture_contract.test.cjs
 
       - name: Validate Web Player pixels and input in Chromium
         shell: pwsh
@@ -549,6 +543,7 @@ jobs:
               --require-diagnostic "INFERNUX_PLATFORM_FIXTURE_PRELOAD_RESOURCE_READY value=Package resource reached UIText on every Player target." `
               --require-diagnostic "INFERNUX_PLATFORM_FIXTURE_MANAGED_GUID_READ_READY guid=8b7148eba8303c90b0589315c16f7cba" `
               --require-diagnostic "INFERNUX_PLATFORM_FIXTURE_CPU_COOK_READY value=84" `
+              --ready-diagnostic "INFERNUX_PLATFORM_FIXTURE_SLANG_READY target=wgsl value=-12,-3,0,6,15" `
               --require-diagnostic "INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY" `
               --report out/test-results/web-browser-player-smoke.json
           } finally {
@@ -681,9 +676,9 @@ jobs:
             out/build/linux-clang-headless
             out/cache/gradle/caches
             out/cache/gradle/wrapper
-          key: android-player-${{ runner.os }}-${{ hashFiles('tests/acceptance/android_emulator_ci.sh', 'scripts/setup/build_android_python_runtime.sh', 'scripts/setup/android_python_runtime.py', 'scripts/setup/android_numpy_cross.ini', 'external/plugins/infernux_android/**', 'cmake/**', 'CMakeLists.txt', 'cpp/**') }}
+          key: android-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-${{ hashFiles('tests/acceptance/android_emulator_ci.sh', 'scripts/setup/build_android_python_runtime.sh', 'scripts/setup/android_python_runtime.py', 'scripts/setup/android_numpy_cross.ini', 'external/plugins/infernux_android/**', 'cmake/**', 'CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
-            android-player-${{ runner.os }}-
+            android-player-${{ runner.os }}-${{ hashFiles('scripts/setup/install_linux_dependencies.sh') }}-
 
       - name: Install Linux host dependencies
         run: scripts/setup/install_linux_dependencies.sh
@@ -697,7 +692,7 @@ jobs:
         run: |
           conda activate infernux
           cmake --preset linux-clang-headless -DINFERNUX_BUILD_TESTS=OFF
-          cmake --build --preset linux-clang-headless --target stage_python_sdk infernux_gpu_jit_compiler
+          cmake --build --preset linux-clang-headless --target stage_python_sdk
 
       - name: Prepare pinned Android Python runtime
         run: |
@@ -731,7 +726,14 @@ jobs:
             --abi x86_64 \
             --build-root "$INFERNUX_ANDROID_BUILD_CACHE/AndroidEngine/x86_64/Release"
 
+      - name: Provision Android Gradle dependencies before offline export
+        run: python external/plugins/infernux_android/external/gradle/prepare.py --fetch --cache out/cache/gradle
+
       - name: Build Android Player and input instrumentation
+        # setup-gradle exports a runner home. Offline exports must read the
+        # same cache populated by prepare.py in the preceding step.
+        env:
+          GRADLE_USER_HOME: ${{ github.workspace }}/out/cache/gradle
         run: |
           conda activate infernux
           bash tests/acceptance/android_emulator_ci.sh \
@@ -772,6 +774,7 @@ jobs:
           fi
 
       - name: Validate Android Player on API 36
+        id: emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -792,3 +795,15 @@ jobs:
           name: android-player-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/test-results/android-*
           if-no-files-found: warn
+
+      - name: Keep the tested APKs after an emulator failure
+        if: failure() && steps.emulator.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-packages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/acceptance/android/*.apk
+            out/acceptance/android-release/*.apk
+            tests/android/input_instrumentation/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
+          if-no-files-found: ignore

@@ -197,11 +197,27 @@ class MeshRenderer : public Component
     void MarkMeshBufferDirty()
     {
         m_meshBufferDirty = true;
+        s_globalMeshBufferDirtyRevision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] static uint64_t GetGlobalMeshBufferDirtyRevision() noexcept
+    {
+        return s_globalMeshBufferDirtyRevision.load(std::memory_order_relaxed);
     }
 
     /// @brief Check and consume the dirty flag
     [[nodiscard]] bool ConsumeMeshBufferDirty();
 
+    /// @brief Inline check for pending non-procedural mesh buffer dirty flag
+    [[nodiscard]] bool HasRawMeshBufferDirty() const noexcept
+    {
+        return m_meshBufferDirty;
+    }
+
+  private:
+    inline static std::atomic<uint64_t> s_globalMeshBufferDirtyRevision{1};
+
+  public:
     /// @brief Check if this renderer uses inline mesh data
     [[nodiscard]] bool HasInlineMesh() const
     {
@@ -222,7 +238,14 @@ class MeshRenderer : public Component
     /// Stable cache identity for an engine-owned inline primitive.
     [[nodiscard]] std::string GetSharedInlineMeshGuid() const
     {
+        if (HasSharedInlineMesh() && m_cachedInlineMesh)
+            return CachedMeshGuidPrefix + m_inlineArtifactKey;
         return HasSharedInlineMesh() && !m_inlineMeshName.empty() ? BuiltinMeshGuidPrefix + m_inlineMeshName : "";
+    }
+
+    [[nodiscard]] std::shared_ptr<const void> GetSharedInlineMeshOwner() const
+    {
+        return m_cachedInlineMesh;
     }
 
     /// @brief Get inline vertex data
@@ -252,6 +275,17 @@ class MeshRenderer : public Component
     void SetVertexBuffer(std::shared_ptr<rhi::ComputeBuffer> buffer, const glm::vec3 &boundsMin,
                          const glm::vec3 &boundsMax, bool worldSpace = false);
     void ClearVertexBuffer();
+    /// Bind a resident model/bounds publication without updating CPU Transform.
+    void SetPoseBuffer(std::shared_ptr<RenderPoseBuffer> source, uint32_t element, uint64_t continuity = 0);
+    void ClearPoseBuffer();
+    [[nodiscard]] const std::shared_ptr<RenderPoseBuffer> &GetPoseBuffer() const noexcept
+    {
+        return m_poseBuffer;
+    }
+    [[nodiscard]] RenderPoseBinding GetDevicePose() const noexcept
+    {
+        return {m_poseBuffer ? m_poseBuffer->Acquire() : nullptr, m_poseElement, m_poseContinuity};
+    }
     [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &GetVertexBuffer() const noexcept
     {
         return m_vertexBuffer;
@@ -379,23 +413,23 @@ class MeshRenderer : public Component
 
     /// Imported hierarchy instances consume node-local geometry; ordinary mesh
     /// assignments retain the merged model-space view. Persisted with the binding.
-    void SetModelNodePath(std::vector<std::string> path);
+    void SetModelMeshAsset(const std::string &guid, std::shared_ptr<InxMesh> mesh, std::vector<std::string> path);
     [[nodiscard]] const std::vector<std::string> &GetModelNodePath() const noexcept
     {
         return m_modelNodePath;
     }
     /// Stable imported subresource identity used to reconcile DCC renames.
-    void SetModelSubresourceId(std::string id)
-    {
-        m_modelSubresourceId = std::move(id);
-    }
     [[nodiscard]] const std::string &GetModelSubresourceId() const noexcept
     {
         return m_modelSubresourceId;
     }
     [[nodiscard]] bool IsModelNodeLocal() const noexcept
     {
-        return !m_modelNodePath.empty();
+        return !m_modelNodePath.empty() || !m_modelSubresourceId.empty();
+    }
+    [[nodiscard]] bool IsModelNodeMissing() const noexcept
+    {
+        return IsModelNodeLocal() && m_nodeGroup < 0;
     }
     [[nodiscard]] std::shared_ptr<const MeshGeometry> GetAssetGeometry() const;
 
@@ -471,6 +505,18 @@ class MeshRenderer : public Component
         (void)objectWorldMatrix;
     }
 
+    /// CPU-authored geometry or bounds may still consume a transform when a
+    /// device pose drives rasterization. Ordinary object-space meshes do not.
+    [[nodiscard]] virtual bool RequiresCpuPoseForGeometry() const noexcept
+    {
+        return IsVertexBufferWorldSpace();
+    }
+
+    [[nodiscard]] virtual bool IsLineGeometry() const noexcept
+    {
+        return false;
+    }
+
     /// @brief Recompute local bounds from inline vertex positions.
     void ComputeLocalBoundsFromInlineVertices();
 
@@ -487,6 +533,7 @@ class MeshRenderer : public Component
     [[nodiscard]] std::unique_ptr<Component> Clone() const override;
 
   protected:
+    friend class SceneRenderExtractor;
     virtual void OnMeshSourceChanged()
     {
     }
@@ -518,6 +565,7 @@ class MeshRenderer : public Component
     /// assignments and authored material edits survive model reimport.
     void ApplyEmbeddedMaterialsFromMesh(const std::shared_ptr<InxMesh> &mesh);
     void ResolveModelNodeBinding();
+    void ApplyMeshAsset(AssetRef<InxMesh> asset, std::vector<std::string> path, std::string identity, int32_t group);
     [[nodiscard]] bool IsUnmodifiedEmbeddedMaterial(size_t slot) const;
 
     void MarkMeshSourceDirty()
@@ -550,7 +598,7 @@ class MeshRenderer : public Component
     uint64_t m_parameterRevision = 0;
 
     void EnsureParameterSlot(uint32_t slot);
-    void PublishParameterSlot(uint32_t slot);
+    void PublishParameterSlot(uint32_t slot, bool refreshTextures = true);
     void RefreshParameterTextureDependencies();
 
     // Mesh asset reference (for model-file meshes managed by AssetRegistry)
@@ -564,11 +612,16 @@ class MeshRenderer : public Component
     // Shared primitive mesh data (zero-copy pointer to static data)
     const std::vector<Vertex> *m_sharedVertices = nullptr;
     const std::vector<uint32_t> *m_sharedIndices = nullptr;
+    std::shared_ptr<InxMesh> m_cachedInlineMesh;
+    std::string m_inlineArtifactKey;
     bool m_useInlineMesh = false;
     std::string m_inlineMeshName; // display name for inline (primitive) meshes
     // Runtime-only GPU vertex storage is deliberately absent from scene
     // serialization and cloning. Scripts recreate it for each Play lifetime.
     std::shared_ptr<rhi::ComputeBuffer> m_vertexBuffer;
+    std::shared_ptr<RenderPoseBuffer> m_poseBuffer;
+    uint32_t m_poseElement = 0;
+    uint64_t m_poseContinuity = 0;
     bool m_vertexBufferWorldSpace = false;
     glm::mat4 m_vertexBufferWorldBoundsAnchorInverse{1.0f};
 

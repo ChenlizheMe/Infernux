@@ -43,6 +43,7 @@ def main():
         try:
             frontend.init_renderer(64, 64, str(project))
             engine.resize_scene_render_target(64, 64)
+            engine.set_scene_view_visible(True)
             pipeline = DefaultForwardPipeline()
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)
@@ -142,6 +143,8 @@ def main():
             def after_draw():
                 nonlocal frames
                 try:
+                    if not engine.renderer_frame_snapshot["scene_render_graph_execution_count"]:
+                        return
                     frames += 1
                     if frames == 32:
                         frame = engine.renderer_frame_snapshot

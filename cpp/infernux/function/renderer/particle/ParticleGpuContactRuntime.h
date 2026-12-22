@@ -11,6 +11,8 @@
 namespace infernux::particle
 {
 
+class ParticleComputeProgramCache;
+
 enum class GpuParticleContactLifecycle : uint32_t
 {
     Enter = 0,
@@ -29,6 +31,7 @@ struct alignas(16) GpuParticleContactRecord
     std::array<float, 4> relativeVelocity{};
     std::array<float, 4> material{};
     std::array<uint32_t, 4> metadata{};
+    std::array<uint32_t, 4> lifetime{};
 };
 
 struct alignas(16) GpuParticleContactHashSlot
@@ -52,6 +55,7 @@ struct alignas(16) GpuParticleContactJoinState
     std::array<uint32_t, 4> identity{};
     std::array<uint32_t, 4> context{};
     std::array<uint32_t, 4> state{};
+    std::array<uint32_t, 4> lifetime{};
 };
 
 struct alignas(16) GpuParticleContactCounters
@@ -121,10 +125,12 @@ class ParticleGpuContactRuntime
     ParticleGpuContactRuntime(const ParticleGpuContactRuntime &) = delete;
     ParticleGpuContactRuntime &operator=(const ParticleGpuContactRuntime &) = delete;
 
-    [[nodiscard]] bool Create(rhi::Device &device, uint32_t particleCapacity, uint32_t continuationSnapshotCapacity);
+    [[nodiscard]] bool Create(rhi::Device &device, uint32_t particleCapacity, uint32_t continuationSnapshotCapacity,
+                              const std::shared_ptr<ParticleComputeProgramCache> &programCache = {});
     [[nodiscard]] bool CreateCompatible(rhi::Device &device, uint32_t particleCapacity,
                                         uint32_t continuationSnapshotCapacity,
-                                        const ParticleGpuContactRuntime &previous);
+                                        const ParticleGpuContactRuntime &previous,
+                                        const std::shared_ptr<ParticleComputeProgramCache> &programCache);
     void Destroy() noexcept;
 
     [[nodiscard]] bool IsValid() const noexcept;
@@ -137,29 +143,33 @@ class ParticleGpuContactRuntime
   private:
     struct ResidentStorage;
     [[nodiscard]] bool CreateInternal(rhi::Device &device, uint32_t particleCapacity,
-                                      uint32_t continuationSnapshotCapacity, std::shared_ptr<ResidentStorage> storage);
+                                      uint32_t continuationSnapshotCapacity, std::shared_ptr<ResidentStorage> storage,
+                                      const std::shared_ptr<ParticleComputeProgramCache> &programCache);
 
     rhi::Device *m_device = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> m_programCache;
     std::shared_ptr<ResidentStorage> m_storage;
     rhi::BindingLayoutHandle m_layout;
     rhi::BindGroupHandle m_group;
     uint32_t m_resetSerial = 0;
 };
 
-static_assert(sizeof(GpuParticleContactRecord) == 96);
+static_assert(sizeof(GpuParticleContactRecord) == 112);
 static_assert(offsetof(GpuParticleContactRecord, identity) == 0);
 static_assert(offsetof(GpuParticleContactRecord, pointPenetration) == 16);
 static_assert(offsetof(GpuParticleContactRecord, normalSpeed) == 32);
 static_assert(offsetof(GpuParticleContactRecord, relativeVelocity) == 48);
 static_assert(offsetof(GpuParticleContactRecord, material) == 64);
 static_assert(offsetof(GpuParticleContactRecord, metadata) == 80);
+static_assert(offsetof(GpuParticleContactRecord, lifetime) == 96);
 static_assert(sizeof(GpuParticleContactHashSlot) == 32);
 static_assert(offsetof(GpuParticleContactHashSlot, value) == 16);
 static_assert(sizeof(GpuParticleContactWorkItem) == 32);
 static_assert(offsetof(GpuParticleContactWorkItem, dispatch) == 16);
-static_assert(sizeof(GpuParticleContactJoinState) == 48);
+static_assert(sizeof(GpuParticleContactJoinState) == 64);
 static_assert(offsetof(GpuParticleContactJoinState, context) == 16);
 static_assert(offsetof(GpuParticleContactJoinState, state) == 32);
+static_assert(offsetof(GpuParticleContactJoinState, lifetime) == 48);
 static_assert(sizeof(GpuParticleContactCounters) == 48);
 
 } // namespace infernux::particle

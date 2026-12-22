@@ -11,6 +11,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cache
 import threading
 from types import MappingProxyType
 from typing import Hashable, Iterable, Iterator, Mapping
@@ -62,6 +63,7 @@ class RuntimeFrameBarrier(str, Enum):
     RETIREMENT = "retirement"
 
     @classmethod
+    @cache
     def from_native(cls, barrier):
         return cls[barrier.name]
 
@@ -158,6 +160,7 @@ class RuntimeChangeJournal:
             raise ValueError("runtime change history_limit must be at least 2")
         self._lock = threading.RLock()
         self._pending: dict[RuntimeChangeDomain, _MutableDomainChanges] = {}
+        self._pending_listener = None
         self._history: deque[_CommittedBatch] = deque(maxlen=int(history_limit))
         self._revision = 0
         self._domain_revisions = {domain: 0 for domain in RuntimeChangeDomain}
@@ -204,6 +207,10 @@ class RuntimeChangeJournal:
         for domain, delta in source.items():
             target.setdefault(domain, _MutableDomainChanges()).merge(delta)
 
+    def _set_pending_listener(self, listener) -> None:
+        with self._lock:
+            self._pending_listener = listener
+
     @contextmanager
     def transaction(self) -> Iterator["RuntimeChangeJournal"]:
         """Merge all changes in the block, or publish none if it raises."""
@@ -219,9 +226,12 @@ class RuntimeChangeJournal:
             stack.pop()
             if stack:
                 self._merge_changes(stack[-1], local)
-            else:
+            elif local:
                 with self._lock:
+                    listener = self._pending_listener if not self._pending else None
                     self._merge_changes(self._pending, local)
+                    if listener is not None:
+                        listener()
 
     def publish(
         self,
@@ -255,6 +265,7 @@ class RuntimeChangeJournal:
                 self._coalesced_count += 1
                 return
             with self._lock:
+                listener = self._pending_listener if not self._pending else None
                 changes = self._pending.get(typed_domain)
                 if changes is None:
                     changes = _MutableDomainChanges()
@@ -262,6 +273,8 @@ class RuntimeChangeJournal:
                 changes.stable_ids.add(stable_id)
                 self._publish_count += 1
                 self._coalesced_count += 1
+                if listener is not None:
+                    listener()
             return
         typed_domain = RuntimeChangeDomain(domain)
         ids = set(stable_ids)
@@ -294,6 +307,7 @@ class RuntimeChangeJournal:
             return
 
         with self._lock:
+            listener = self._pending_listener if not self._pending else None
             existing = self._pending.get(typed_domain)
             if existing is not None:
                 self._coalesced_count += 1
@@ -301,6 +315,8 @@ class RuntimeChangeJournal:
             else:
                 self._pending[typed_domain] = delta
             self._publish_count += 1
+            if listener is not None:
+                listener()
 
     def publish_component_field(
         self,
@@ -447,6 +463,15 @@ class RuntimeChangeJournal:
             empty_change_set,
         )
 
+    def _unchanged_at_barrier(self, cursor: RuntimeChangeCursor):
+        """Return the cursor's last empty result when there is nothing to flush."""
+        with self._lock:
+            cached = cursor._empty_change_set
+            if (cached is not None and cached.revision == self._revision == cursor.revision
+                    and not self._pending and not getattr(self._local, "transactions", None)):
+                return cached
+        return None
+
     def consume(
         self,
         cursor: RuntimeChangeCursor,
@@ -459,7 +484,7 @@ class RuntimeChangeJournal:
             raise RuntimeError("cannot flush a runtime change transaction before it exits")
 
         with self._lock:
-            if flush:
+            if flush and self._pending:
                 self._flush_locked()
             start_revision = int(cursor.revision)
             current_revision = self._revision
@@ -544,7 +569,9 @@ _DEFAULT_RUNTIME_CHANGE_JOURNAL = RuntimeChangeJournal()
 
 
 def runtime_change_journal() -> RuntimeChangeJournal:
-    return _DEFAULT_RUNTIME_CHANGE_JOURNAL
+    from .runtime_worlds import current_world_runtime
+    domain = current_world_runtime()
+    return domain.journal if domain is not None else _DEFAULT_RUNTIME_CHANGE_JOURNAL
 
 
 __all__ = [

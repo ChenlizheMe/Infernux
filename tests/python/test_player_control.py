@@ -8,7 +8,7 @@ import pytest
 from infernux.engine import player_control
 from infernux.engine import player_gui as player_gui_module
 from infernux.engine.player_control import PlayerControlChannel
-from infernux.engine.player_gui import PlayerGUI
+from infernux.engine.player_gui import PlayerGUI, _PlayerPointerState
 from infernux.input import Input, TouchPhase
 from infernux.lib import InputManager
 
@@ -100,6 +100,7 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
     class _PlayerEngine:
         game_presentation_ready = False
         readiness_queries = 0
+        texture = 0
 
         def get_native_engine(self):
             self.readiness_queries += 1
@@ -109,8 +110,8 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
             assert (width, height) == ((480, 270) if fixed else (1280, 720))
             assert point_filter is fixed
 
-        def get_game_texture_id(self):
-            return 17
+        def get_game_live_texture_id(self):
+            return self.texture
 
     class _Context:
         def label(self, value):
@@ -133,6 +134,9 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
         def set_cursor_pos_y(self, value):
             assert value == (90.0 if fixed else 0.0)
 
+        def get_item_visible_rect(self):
+            return (0.0, 0.0, 1280.0, 720.0)
+
     monkeypatch.setattr(
         player_gui_module,
         "capture_viewport_info",
@@ -154,6 +158,10 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
 
     player = PlayerGUI.__new__(PlayerGUI)
     player._engine = _PlayerEngine()
+    player._pointer_state = _PlayerPointerState()
+    player._world_pointer_states = {}
+    player._active_pointer_world = None
+    player._presented_pointer_view = None
     player._last_w = 0
     player._last_h = 0
     player._render_scale = 1.0
@@ -166,6 +174,8 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
     monkeypatch.setattr(Input, "get_game_mouse_frame_state", lambda button: samples.append(button) or mouse_frame)
 
     def ui_events(width, height, *, mouse_frame):
+        assert player._active_pointer_world == input_sample._read_world_id
+        assert Input.frame_index == input_sample.frame_index
         dispatched.append((width, height))
         routed.append(mouse_frame)
         return hit
@@ -182,25 +192,55 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
     # no desktop hover API because native touchscreen input does not define it.
     try:
         player._render_game(_Context(), 1280.0, 720.0)
+        player._engine.texture = 17
+        player._render_game(_Context(), 1280.0, 720.0)
         assert not images and not dispatched and not samples
         player._engine.game_presentation_ready = True
         player._render_game(_Context(), 1280.0, 720.0)
         player._render_game(_Context(), 1280.0, 720.0)
         player._engine.game_presentation_ready = False
         player._render_game(_Context(), 1280.0, 720.0)
+        assert not dispatched and not samples and not routed
+
+        # Native World.Input supplies the admitted owner/sample. Presentation
+        # above only publishes the viewport, including its fixed-output mapping.
+        import infernux.input as input_module
+        import infernux.lib as native_module
+        from infernux.engine import runtime_input_state
+
+        input_sample = SimpleNamespace(
+            _read_world_id=7,
+            _read_owner=SimpleNamespace(retired=False),
+            _sampled_pointer_active=True,
+            frame_index=101,
+            _sampled_game_render_size=native_input._sampled_game_render_size,
+            _sampled_game_viewport_size=native_input._sampled_game_viewport_size,
+            _sampled_touch_viewport=native_input._sampled_touch_viewport,
+        )
+        provider = SimpleNamespace(instance=lambda: input_sample)
+        monkeypatch.setattr(native_module, "InputManager", provider)
+        monkeypatch.setattr(player_gui_module, "InputManager", provider)
+        monkeypatch.setattr(runtime_input_state, "InputManager", provider)
+        monkeypatch.setattr(input_module, "_NativeInputManager", provider)
+        for expected_count, identity in enumerate((101, 102), start=1):
+            input_sample.frame_index = identity
+            player.process_runtime_input()
+            player.process_runtime_input()
+            assert len(samples) == len(dispatched) == expected_count
         assert native_input.is_cursor_locked
     finally:
         native_input.set_cursor_locked(False)
 
     assert len(images) == 2
     assert player._engine.readiness_queries == 4
-    assert labels == ["Preparing game view..."] * 2
+    assert not labels
     assert viewport_origins == [(8.0, 12.0)] * 2
     assert dispatched == [((480, 270) if fixed else (1280, 720))] * 2
     assert samples == [0, 0]
     expected = (16.0, 24.0, *mouse_frame[2:]) if fixed else mouse_frame
     assert routed == [expected] * 4
-    assert player._touch_pixels((0.5, 0.5), player._last_w, player._last_h, player._touch_viewport) == (
+    assert routed[0] is routed[1] and routed[2] is routed[3]
+    assert player._touch_pixels((0.5, 0.5), player._last_w, player._last_h, native_input._sampled_touch_viewport) == (
         player._last_w / 2, player._last_h / 2,
     )
 
@@ -243,10 +283,13 @@ def test_player_same_frame_tap_publishes_one_complete_gameplay_click():
 def test_scene_publication_discards_retired_player_input_state_once():
     discarded = []
     player = PlayerGUI.__new__(PlayerGUI)
-    player._ui_event_processor = type("_UIProcessor", (), {"discard": lambda self: discarded.append("ui")})()
-    player._mouse_event_dispatcher = type("_MouseProcessor", (), {"discard": lambda self: discarded.append("mouse")})()
-    player._input_scene_token = (7, 2)
-    player._has_shared_scene_query = True
+    pointer = _PlayerPointerState(
+        ui=SimpleNamespace(discard=lambda: discarded.append("ui")),
+        mouse=SimpleNamespace(discard=lambda: discarded.append("mouse")),
+        scene_token=(7, 2),
+        mouse_query_shared=True,
+    )
+    player._pointer_state = pointer
     scene = type(
         "_Scene",
         (),
@@ -260,8 +303,8 @@ def test_scene_publication_discards_retired_player_input_state_once():
     player._synchronize_input_scene(scene)
 
     assert discarded == ["ui", "mouse"]
-    assert player._input_scene_token == (7, 3)
-    assert player._has_shared_scene_query is False
+    assert pointer.scene_token == (7, 3)
+    assert pointer.mouse_query_shared is False
 
 
 def _player_gui_for_play_gate(session):
@@ -278,6 +321,63 @@ def _player_gui_for_play_gate(session):
     player._play_started = False
     player._play_start_failed = False
     return player
+
+
+@pytest.mark.parametrize("reason", ("control", "window"))
+def test_player_close_stops_before_gui_or_scene_work(monkeypatch, reason):
+    closed = []
+    monkeypatch.setattr(Input, "set_game_focused", lambda _focused: None)
+    native = SimpleNamespace(
+        is_close_requested=lambda: reason == "window",
+        confirm_close=lambda: closed.append("window"),
+    )
+    player = PlayerGUI.__new__(PlayerGUI)
+    player._engine = SimpleNamespace(
+        get_native_engine=lambda: native,
+        request_exit=lambda: closed.append("control"),
+    )
+    player._control = SimpleNamespace(poll=lambda _engine: "shutdown" if reason == "control" else None)
+    player._profile_frames = False
+    # A closing frame must not ask for a viewport, push an ImGui window, or
+    # perform game input raycasts after request_exit suspends the driver.
+    player.on_render(object())
+    assert closed == [reason]
+
+
+@pytest.mark.parametrize("startup_complete", (False, True))
+def test_player_profile_wait_keeps_rendering(monkeypatch, startup_complete):
+    calls = []
+    monkeypatch.setattr(Input, "set_game_focused", lambda _focused: None)
+    player = PlayerGUI.__new__(PlayerGUI)
+    player._engine = SimpleNamespace(
+        get_native_engine=lambda: SimpleNamespace(is_close_requested=lambda: False),
+        get_runtime_execution_scheduler=lambda: object(),
+    )
+    player._control = None
+    player._profile_frames = True
+    player._profile_window = SimpleNamespace(sample=lambda *_args: calls.append("profile"))
+    player._next_profile_time = float("inf")
+    player._splash = None
+    player._prepare_game_target = lambda *_args: None
+    player.begin_play_when_ready = lambda: startup_complete
+    player._render_game = lambda *_args: calls.append("game")
+    context = SimpleNamespace(
+        get_main_viewport_bounds=lambda: (0, 0, 1280, 720),
+        set_next_window_pos=lambda *_args: None,
+        set_next_window_size=lambda *_args: None,
+        push_style_var_vec2=lambda *_args: None,
+        push_style_var_float=lambda *_args: None,
+        push_style_color=lambda *color: calls.append(color),
+        pop_style_color=lambda count: calls.append(("color", count)),
+        begin_window=lambda *_args: calls.append("begin") or True,
+        end_window=lambda: calls.append("end"),
+        pop_style_var=lambda count: calls.append(("pop", count)),
+    )
+    player.on_render(context)
+    assert calls == [
+        "profile", (2, 0.0, 0.0, 0.0, 1.0), "begin", "game",
+        "end", ("color", 1), ("pop", 3),
+    ]
 
 
 def test_player_control_observation_is_token_authenticated(tmp_path, monkeypatch):

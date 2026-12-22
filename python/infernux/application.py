@@ -17,6 +17,33 @@ _engine_ref: weakref.ReferenceType | None = None
 _runtime_kind = "uninitialized"
 _exit_code = 0
 _player_install_root = ""
+_target_frame_rate = -1
+
+
+class _ApplicationMeta(type):
+    @property
+    def target_frame_rate(cls) -> int:
+        """Target frame rate when VSync is disabled (-1 or <= 0 means uncapped)."""
+        with _lock:
+            engine = _engine_ref() if _engine_ref is not None else None
+            native = engine.get_native_engine() if engine is not None else None
+            if native is not None and getattr(native, "has_renderer", False):
+                cap = float(native.get_play_fps_cap())
+                return -1 if cap <= 0.0 else int(round(cap))
+            return _target_frame_rate
+
+    @target_frame_rate.setter
+    def target_frame_rate(cls, value: int) -> None:
+        global _target_frame_rate
+        fps = int(value)
+        normalized = -1 if fps <= 0 else fps
+        with _lock:
+            _target_frame_rate = normalized
+            engine = _engine_ref() if _engine_ref is not None else None
+        if engine is not None:
+            native = engine.get_native_engine()
+            if native is not None and getattr(native, "has_renderer", False):
+                native.set_play_fps_cap(0.0 if normalized <= 0 else float(normalized))
 
 
 def _renderer_state_from_native(native) -> dict[str, Any]:
@@ -56,7 +83,7 @@ class ContentPublication:
         return self.status != "preparing"
 
 
-class Application:
+class Application(metaclass=_ApplicationMeta):
     """Public process-level state shared by Editor and standalone players."""
 
     @staticmethod
@@ -112,12 +139,18 @@ class Application:
 
     @staticmethod
     def asset_path(path: str) -> str:
-        """Resolve one ``Assets/...`` file through its managed GUID identity."""
+        """Return a readable filesystem path for one managed ``Assets/...`` file."""
         from infernux.engine.project_context import resolve_asset_path
 
         resolved = resolve_asset_path(path)
         if not resolved:
             raise FileNotFoundError(f"Project asset is not available at runtime: {path}")
+        # Callers of this public API pass the result to OS file readers. Keep
+        # internal GUID queries and VFS-aware readers free of disk extraction.
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, mounted_project_vfs
+
+        if mounted_project_vfs(resolved) is not None:
+            _materialize_project_files((resolved,))
         return resolved
 
     @staticmethod
@@ -238,12 +271,17 @@ class Application:
             _engine_ref = weakref.ref(engine)
             _runtime_kind = kind
             _exit_code = 0
+            target_fps = _target_frame_rate
             _player_install_root = (
                 resolved_path(os.environ.get("_INFERNUX_PLAYER_INSTALL_ROOT", ""))
                 if kind == "player"
                 and os.environ.get("_INFERNUX_PLAYER_INSTALL_ROOT", "").strip()
                 else ""
             )
+        if target_fps > 0:
+            native = engine.get_native_engine()
+            if native is not None and getattr(native, "has_renderer", False):
+                native.set_play_fps_cap(float(target_fps))
 
     @staticmethod
     def _unbind_engine(engine) -> None:

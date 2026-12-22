@@ -88,3 +88,23 @@ def test_warmup_visits_every_file_type_after_initial_discovery(script, entry, pr
     assert invalidate_source(str(script), project_path=root) == 3
     assert run() == 3
     assert module.events == list(names) * 2
+
+
+def test_published_warmup_index_needs_no_project_source_scan(script, monkeypatch):
+    from pathlib import Path
+    from infernux.engine.startup_warmup import run_project_script_warmups
+
+    write_components(script, ("IndexedWarmup",))
+    load_all_components_from_file(str(script), source_only=True)
+
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError("Play rescanned project warmup declarations")
+
+    monkeypatch.setattr(Path, "rglob", unexpected_scan)
+    assert run_project_script_warmups(
+        project_path=str(script.parent.parent), scope="indexed",
+        script_paths=(str(script),),
+    ) == 1
+    assert run_project_script_warmups(
+        project_path=str(script.parent.parent), scope="indexed", script_paths=(),
+    ) == 0

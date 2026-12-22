@@ -12,11 +12,12 @@ import time as _time
 from infernux.components.component import InxComponent
 from infernux.debug import Debug
 from infernux.lib import InxGUIContext
-from infernux.engine.i18n import t
+from infernux.engine.i18n import t, get_locale
 from . import inspector_support as _inspector_support
+from .field_draw import draw_field
 from .inspector_utils import (
     max_label_w, field_label, render_serialized_field, has_field_changed,
-    render_compact_section_header, render_info_text, pretty_field_name,
+    render_compact_section_header, render_info_text, pretty_field_name, render_section_kicker,
     float_close as _float_close,
     get_enum_members as _get_enum_members,
     find_enum_index as _find_enum_index,
@@ -27,7 +28,7 @@ from .inspector_utils import (
 
 # ── Sub-module imports (re-exported for backward compatibility) ──
 from ._inspector_undo import (  # noqa: F401
-    _is_python_component_entry,
+    _is_light_cone_rejection, _is_python_component_entry,
     _record_property, _record_material_slot, _record_generic_component,
     _record_builtin_property, _record_track_volume,
 )
@@ -79,6 +80,7 @@ _COMPONENT_RENDERERS: dict = {}   # type_name -> render_fn(ctx, comp)
 _PY_COMPONENT_RENDERERS: dict = {}  # type_name -> render_fn(ctx, py_comp)
 _PY_COMPONENT_EXTRA_RENDERERS: dict = {}  # appended after generic serialized fields
 _COMPONENT_EXTRA_RENDERERS: dict = {}  # type_name -> render_fn(ctx, comp) appended after generic
+_INSPECTOR_RENDERER_OWNERS: dict[tuple[str, str], str] = {}
 _COMPONENT_VALUE_CACHE: dict = {}
 _RUNTIME_VISIBLE_VALUE_POLL_S = 1.0 / 60.0
 _COMPONENT_VALUE_CACHE_MAX = 1024
@@ -138,6 +140,8 @@ def _begin_component_value_cache(kind: str, comp):
     native_generation = int(getattr(comp, "_native_generation", 0) or 0)
     entry = _COMPONENT_VALUE_CACHE.get(key)
     missing = entry is None
+    locale = get_locale()
+    locale_changed = not missing and entry.get("locale") != locale
     schema_changed = (
         not missing
         and entry.get("schema_revision", -1) != snapshot.schema_revision
@@ -194,9 +198,10 @@ def _begin_component_value_cache(kind: str, comp):
         _record_profile_count(f"{kind}Cache_hit_count")
 
     rebuild_plan = (
-        missing or schema_changed or wrapper_changed or value_changed or runtime_poll
+        missing or schema_changed or wrapper_changed or value_changed or runtime_poll or locale_changed
     )
     refresh_all_values = missing or schema_changed or wrapper_changed or runtime_poll
+    entry["locale"] = locale
     entry["schema_revision"] = snapshot.schema_revision
     entry["value_revision"] = snapshot.value_revision
     entry["wrapper_token"] = wrapper_token
@@ -312,6 +317,7 @@ def _build_builtin_cached_plan(
     batch_descs = []
     batch_info = []
     capture_semantics = semantic_capture_enabled(ctx)
+    current_header = ""
 
     def _flush_batch():
         nonlocal batch_descs, batch_info
@@ -352,12 +358,11 @@ def _build_builtin_cached_plan(
             lambda _attr=cpp_attr: getattr(comp, _attr),
         )
 
-        if meta.readonly:
+        if meta.readonly and meta.field_type in (FieldType.ASSET, FieldType.COMPONENT, FieldType.LIST):
             _flush_batch()
             ops.append({
-                "kind": "readonly",
-                "py_name": py_name,
-                "current": current,
+                "kind": "readonly", "py_name": py_name, "cpp_attr": cpp_attr,
+                "meta": meta, "current": current,
             })
             continue
 
@@ -409,7 +414,9 @@ def _build_builtin_cached_plan(
             })
             continue
 
-        hdr = meta.header or ""
+        hdr = t(meta.header) if meta.header and meta.header != current_header else ""
+        if meta.header:
+            current_header = meta.header
         spc = meta.space if meta.space and meta.space > 0 else 0.0
         desc = build_scalar_desc(
             f"##{py_name}", _serialized_field_label(py_name, meta), meta, current,
@@ -453,7 +460,7 @@ def _build_builtin_cached_plan(
 
 def _replay_builtin_cached_plan(ctx: InxGUIContext, comp, plan: dict, cache_entry) -> bool:
     """Replay a cached BuiltinComponent render plan. Returns True if edited."""
-    lw = plan["lw"]
+    lw = ctx.inspector_label_width()
     edited = False
 
     for op in plan["ops"]:
@@ -492,7 +499,7 @@ def _replay_builtin_cached_plan(ctx: InxGUIContext, comp, plan: dict, cache_entr
                 op.get("cpp_attr", op["py_name"]),
                 lambda _attr=op.get("cpp_attr", op["py_name"]): getattr(comp, _attr, op["current"]),
             )
-            ctx.label(f"{op['py_name']}: {current}")
+            draw_field(ctx, op["meta"], current, label_width=lw, component=comp, on_change=lambda value: None)
             continue
 
         if kind == "asset_clip":
@@ -573,8 +580,7 @@ def _replay_builtin_cached_plan(ctx: InxGUIContext, comp, plan: dict, cache_entr
 
         if kind == "fallback_scalar":
             if op["header"]:
-                ctx.separator()
-                ctx.label(op["header"])
+                render_section_kicker(ctx, t(op["header"]))
             if op["space"] > 0:
                 ctx.dummy(0, op["space"])
             current = _get_cached_component_value(
@@ -655,47 +661,77 @@ def _render_builtin_component_reference(
     _tooltip_and_info(ctx, metadata)
 
 
-def register_component_renderer(type_name: str, render_fn):
-    """Register a custom Inspector renderer for a C++ component type.
+def _track_renderer_owner(table_key: str, type_name: str, owner: str = "") -> None:
+    owner_id = str(owner or "").strip()
+    if not owner_id:
+        try:
+            from infernux.engine.reload.contributions import current_owner
 
-    Args:
-        type_name: The value returned by ``comp.type_name`` (e.g. "Camera").
-        render_fn: ``fn(ctx: InxGUIContext, comp) -> None``
-    """
+            owner_id = str(current_owner.get() or "").strip()
+        except ImportError:
+            owner_id = ""
+    if owner_id:
+        _INSPECTOR_RENDERER_OWNERS[(table_key, type_name)] = owner_id
+    else:
+        _INSPECTOR_RENDERER_OWNERS.pop((table_key, type_name), None)
+
+
+def register_component_renderer(type_name: str, render_fn, *, owner: str = ""):
+    """Register a custom Inspector renderer for a C++ component type."""
     _COMPONENT_RENDERERS[type_name] = render_fn
+    _track_renderer_owner("native", type_name, owner)
 
 
-def register_component_extra_renderer(type_name: str, render_fn):
-    """Register extra Inspector UI appended after generic CppProperty rendering.
-
-    Unlike ``register_component_renderer`` (which *replaces* the entire renderer),
-    this appends additional UI *after* the generic CppProperty fields.  Use this
-    when a component's standard properties can be handled generically but it needs
-    extra custom sections (e.g. AudioSource per-track UI).
-
-    Args:
-        type_name: The value returned by ``comp.type_name``.
-        render_fn: ``fn(ctx: InxGUIContext, comp) -> None``
-    """
+def register_component_extra_renderer(type_name: str, render_fn, *, owner: str = ""):
+    """Register extra Inspector UI appended after generic CppProperty rendering."""
     _COMPONENT_EXTRA_RENDERERS[type_name] = render_fn
+    _track_renderer_owner("native_extra", type_name, owner)
 
 
-def register_py_component_renderer(type_name: str, render_fn):
-    """Register a custom Inspector renderer for a Python component type.
-
-    When registered, ``render_py_component()`` will use the custom renderer
-    instead of the generic serialize-based renderer.
-
-    Args:
-        type_name: The ``type_name`` of the InxComponent (e.g. "RenderStack").
-        render_fn: ``fn(ctx: InxGUIContext, py_comp) -> None``
-    """
+def register_py_component_renderer(type_name: str, render_fn, *, owner: str = ""):
+    """Register a custom Inspector renderer for a Python component type."""
     _PY_COMPONENT_RENDERERS[type_name] = render_fn
+    _track_renderer_owner("py", type_name, owner)
 
 
-def register_py_component_extra_renderer(type_name: str, render_fn):
+def register_py_component_extra_renderer(type_name: str, render_fn, *, owner: str = ""):
     """Append dynamic Inspector UI after a Python component's serialized fields."""
     _PY_COMPONENT_EXTRA_RENDERERS[type_name] = render_fn
+    _track_renderer_owner("py_extra", type_name, owner)
+
+
+def unregister_inspector_owner(owner_id: str) -> int:
+    """Remove all custom/extra Inspector renderers contributed by *owner_id*."""
+    target = str(owner_id or "").strip()
+    if not target:
+        return 0
+    tables = {
+        "native": _COMPONENT_RENDERERS,
+        "native_extra": _COMPONENT_EXTRA_RENDERERS,
+        "py": _PY_COMPONENT_RENDERERS,
+        "py_extra": _PY_COMPONENT_EXTRA_RENDERERS,
+    }
+    removed = 0
+    for (table_key, type_name), registered_owner in list(_INSPECTOR_RENDERER_OWNERS.items()):
+        if registered_owner != target:
+            continue
+        _INSPECTOR_RENDERER_OWNERS.pop((table_key, type_name), None)
+        table = tables.get(table_key)
+        if table is not None and type_name in table:
+            table.pop(type_name, None)
+            removed += 1
+    if removed:
+        clear_component_value_cache()
+    return removed
+
+
+def report_component_inspector_error(ctx: InxGUIContext, type_name: str, error: Exception) -> None:
+    import traceback
+
+    Debug.log_error(
+        f"[Inspector] render_inspector failed for {type_name}: {error}\n{traceback.format_exc()}"
+    )
+    ctx.label(f"Inspector error: {type(error).__name__}: {error}")
 
 
 def render_component(ctx: InxGUIContext, comp):
@@ -745,13 +781,7 @@ def render_component(ctx: InxGUIContext, comp):
             # A broken custom inspector is a bug in that inspector: surface it
             # in place instead of silently re-rendering a generic table on top
             # of unknown component state.
-            import traceback
-            from infernux.debug import Debug
-            Debug.log_error(
-                f"[Inspector] render_inspector failed for "
-                f"{getattr(raw_cpp, 'type_name', '?')}: {exc}\n{traceback.format_exc()}"
-            )
-            ctx.label(f"Inspector error: {type(exc).__name__}: {exc}")
+            report_component_inspector_error(ctx, getattr(raw_cpp, "type_name", "?"), exc)
         return
 
     # 3. Fallback — generic property table
@@ -823,7 +853,7 @@ def _render_multi_rows(ctx: InxGUIContext, rows):
     lw = max_label_w(ctx, [label for label, _value in rows])
     for label, value in rows:
         field_label(ctx, label, lw)
-        ctx.label(value)
+        ctx.readonly_field(f"##multi_readonly_{label}", "—" if value == "--" else value)
 
 
 def _multi_enum_members(metadata):
@@ -851,6 +881,60 @@ def _render_multi_batch(ctx: InxGUIContext, descriptors, label_width, apply_chan
         apply_change(apply_token, metadata, new_value)
 
 
+def _draw_culling_mask(ctx, mask: int, label_width: float, *, widget_id: str, mixed: bool = False) -> int | None:
+    from infernux.lib import TagLayerManager
+
+    names = list(TagLayerManager.instance().get_all_layers())
+    labels = [
+        (str(names[index]).strip() if index < len(names) else "")
+        or t("inspector.layer_number").format(index=index)
+        for index in range(32)
+    ]
+    no_layers, all_layers = t("inspector.no_layers"), t("inspector.all_layers")
+    if mixed:
+        preview = "—"
+    elif mask == 0:
+        preview = no_layers
+    elif mask == 0xFFFFFFFF:
+        preview = all_layers
+    elif mask.bit_count() == 1:
+        preview = labels[mask.bit_length() - 1]
+    else:
+        preview = t("inspector.layer_count").format(count=mask.bit_count())
+    field_label(ctx, t("inspector.culling_mask"), label_width)
+    ctx.set_next_item_width(-1)
+    # FlagsCombo accepts 64-bit masks. Keep a bit outside the layer mask so
+    # choosing Nothing still commits when mixed selections share no layers.
+    current = mask | (1 << 32) if mixed else mask
+    selected = int(ctx.flags_combo(
+        widget_id, current, [no_layers, all_layers, *labels],
+        [0, 0xFFFFFFFF, *(1 << index for index in range(32))], preview,
+    ))
+    return (selected & 0xFFFFFFFF) if selected != current else None
+
+
+def render_builtin_culling_mask(ctx, comp, label_width) -> None:
+    component_type = comp._cpp_type_name
+    old_value = comp.culling_mask
+    new_value = _draw_culling_mask(ctx, old_value, label_width, widget_id=f"##{component_type.lower()}_culling_mask")
+    if new_value is not None:
+        _record_builtin_property(comp, "culling_mask", old_value, new_value, f"Set {component_type} Culling Mask")
+
+
+def _draw_light_intensity(ctx, value: float, label_width: float, *, mixed: bool = False) -> float:
+    label = t("light.intensity")
+    field_label(ctx, f"{label} (—)" if mixed else label, label_width)
+    ctx.set_next_item_width(-1)
+    return max(0.0, ctx.drag_float("##light_intensity", value, DRAG_SPEED_DEFAULT, 0.0, 0.0))
+
+
+def render_builtin_light_intensity(ctx, comp, label_width) -> None:
+    old_value = comp.intensity
+    new_value = _draw_light_intensity(ctx, old_value, label_width)
+    if new_value != old_value:
+        _record_builtin_property(comp, "intensity", old_value, new_value, "Set Light Intensity")
+
+
 def _apply_multi_builtin_change(wrapped, token, metadata, new_value):
     py_name, cpp_attr = token
     from infernux.engine.interaction import make_attribute_property_transaction
@@ -872,7 +956,11 @@ def _apply_multi_builtin_change(wrapped, token, metadata, new_value):
         ),
         **declared,
     )
-    transaction.commit_or_raise(new_value)
+    try:
+        transaction.commit_or_raise(new_value)
+    except RuntimeError as exc:
+        if not _is_light_cone_rejection(exc):
+            raise
 
 
 def _commit_python_component_field(comps, field_name, metadata, new_value):
@@ -1002,6 +1090,10 @@ def render_multi_component(ctx: InxGUIContext, comps, *, is_native: bool):
         lw = max_label_w(ctx, labels) if labels else 0.0
         descriptors = []
         rows = []
+
+        def apply_change(token, meta, value):
+            _apply_multi_builtin_change(wrapped, token, meta, value)
+
         for py_name, cpp_prop in props:
             meta = cpp_prop.metadata
             if getattr(meta, 'hidden', False):
@@ -1026,6 +1118,23 @@ def render_multi_component(ctx: InxGUIContext, comps, *, is_native: bool):
                 display = _format_multi_value(values[0]) if not mixed else "--"
                 rows.append((_serialized_field_label(py_name, meta), display))
                 continue
+            is_mask = cpp_prop.cpp_attr == "culling_mask"
+            is_light_intensity = wrapper_cls._cpp_type_name == "Light" and cpp_prop.cpp_attr == "intensity"
+            if is_mask or is_light_intensity:
+                _render_multi_batch(ctx, descriptors, lw, apply_change)
+                descriptors.clear()
+                if is_mask:
+                    common_mask = 0xFFFFFFFF
+                    for mask in values:
+                        common_mask &= mask
+                    new_value = _draw_culling_mask(ctx, common_mask, lw, widget_id="##multi_culling_mask", mixed=mixed)
+                    changed = new_value is not None
+                else:
+                    new_value = _draw_light_intensity(ctx, values[0], lw, mixed=mixed)
+                    changed = new_value != values[0] or (mixed and ctx.is_item_edited())
+                if changed:
+                    apply_change((py_name, cpp_prop.cpp_attr), meta, new_value)
+                continue
             desc = build_scalar_desc(
                 f"##multi_{py_name}", _serialized_field_label(py_name, meta), meta, values[0], mixed=mixed,
             )
@@ -1034,10 +1143,7 @@ def render_multi_component(ctx: InxGUIContext, comps, *, is_native: bool):
                 rows.append((_serialized_field_label(py_name, meta), display))
                 continue
             descriptors.append((desc, meta, _multi_enum_members(meta), (py_name, cpp_prop.cpp_attr)))
-        _render_multi_batch(
-            ctx, descriptors, lw,
-            lambda token, meta, value: _apply_multi_builtin_change(wrapped, token, meta, value),
-        )
+        _render_multi_batch(ctx, descriptors, lw, apply_change)
         _render_multi_rows(ctx, rows)
         return
 
@@ -1138,38 +1244,6 @@ def render_multi_component(ctx: InxGUIContext, comps, *, is_native: bool):
 # ============================================================================
 
 
-def render_transform_component(ctx: InxGUIContext, trans):
-    """Render Transform component fields (Position, Rotation, Scale).
-    
-    Displays LOCAL values in the inspector (matching Unity convention where
-    the Inspector shows localPosition / localEulerAngles / localScale).
-    Uses a dedicated C++ function to render all 3 vector3 controls in one
-    bridge call — no tuple/descriptor overhead.
-    """
-    from infernux.lib import Vector3
-    lw = max_label_w(ctx, ["Position", "Rotation", "Scale"])
-
-    pos = trans.local_position
-    px, py, pz = pos[0], pos[1], pos[2]
-    rot = trans.local_euler_angles
-    rx, ry, rz = rot[0], rot[1], rot[2]
-    scl = trans.local_scale
-    sx, sy, sz = scl[0], scl[1], scl[2]
-
-    r = ctx.render_transform_fields(
-        px, py, pz, rx, ry, rz, sx, sy, sz,
-        DRAG_SPEED_DEFAULT, DRAG_SPEED_DEFAULT, DRAG_SPEED_FINE, lw,
-    )
-    npx, npy, npz = r[0], r[1], r[2]
-    nrx, nry, nrz = r[3], r[4], r[5]
-    nsx, nsy, nsz = r[6], r[7], r[8]
-
-    if any(not _float_close(a, b) for a, b in [(npx, px), (npy, py), (npz, pz)]):
-        _record_property(trans, "local_position", pos, Vector3(npx, npy, npz), "Set Position")
-    if any(not _float_close(a, b) for a, b in [(nrx, rx), (nry, ry), (nrz, rz)]):
-        _record_property(trans, "local_euler_angles", rot, Vector3(nrx, nry, nrz), "Set Rotation")
-    if any(not _float_close(a, b) for a, b in [(nsx, sx), (nsy, sy), (nsz, sz)]):
-        _record_property(trans, "local_scale", scl, Vector3(nsx, nsy, nsz), "Set Scale")
 
 
 # ============================================================================
@@ -1307,18 +1381,6 @@ def _apply_batch_changes_builtin(comp, changes: dict, batch_info: list):
         _record_builtin_property(comp, cpp_attr, old_value, new_value, f"Set {py_name}")
 
 
-def _apply_batch_changes_py(py_comp, changes: dict, batch_info: list):
-    """Apply changes from C++ batch renderer to a Python InxComponent."""
-    for idx_key, raw_value in changes.items():
-        idx = int(idx_key)
-        field_name, meta, old_value, enum_members = batch_info[idx]
-        new_value = _convert_batch_value(meta.field_type, raw_value, enum_members)
-        if has_field_changed(meta.field_type, old_value, new_value) and not meta.readonly:
-            _commit_python_component_field(
-                (py_comp,), field_name, meta, new_value
-            )
-
-
 def render_cpp_component_generic(ctx: InxGUIContext, comp):
     """Render only fields declared by the native semantic catalog."""
     declared = _declared_native_fields(comp)
@@ -1328,10 +1390,7 @@ def render_cpp_component_generic(ctx: InxGUIContext, comp):
     data = dict(original_document)
     changed = False
     lw = max_label_w(ctx, [pretty_field_name(name) for name, *_rest in declared])
-    for key, schema, metadata, value in declared:
-        if schema.read_only:
-            ctx.label(f"{pretty_field_name(key)}: {_format_multi_value(value)}")
-            continue
+    for key, _schema, metadata, value in declared:
         new_value = render_serialized_field(
             ctx, f"##{key}", pretty_field_name(key), metadata, value, lw
         )
@@ -1384,44 +1443,24 @@ def _get_py_field_value(py_comp, field_name, metadata, cache_entry, refresh_valu
         return metadata.default
 
 
-def _render_py_nonscalar_field(ctx, py_comp, field_name, metadata, current_value, lw, flush_fn):
-    """Render a non-scalar field (list, serializable object, component ref, etc.). Returns True if handled."""
+def _render_py_nonscalar_field(ctx, py_comp, field_name, metadata, current_value, lw):
+    """Render a LIST or SERIALIZABLE_OBJECT field. Returns True if handled."""
     from infernux.components.fields import FieldType
     ft = metadata.field_type
-    if ft not in (
-        FieldType.LIST, FieldType.SERIALIZABLE_OBJECT, FieldType.COMPONENT,
-        FieldType.GAME_OBJECT, FieldType.ASSET,
-    ) and ft not in _get_asset_ref_config():
+    if ft not in (FieldType.LIST, FieldType.SERIALIZABLE_OBJECT):
         return False
-    flush_fn()
     if metadata.header:
-        ctx.separator()
-        ctx.label(metadata.header)
+        render_section_kicker(ctx, t(metadata.header))
     if metadata.space and metadata.space > 0:
         ctx.dummy(0, metadata.space)
     if ft == FieldType.LIST:
         from infernux.components.fields import get_raw_field_value
         _raw_list = get_raw_field_value(py_comp, field_name)
         _render_list_field(ctx, py_comp, field_name, metadata, _raw_list, lw)
-        _tooltip_and_info(ctx, metadata)
-        return True
-    if ft == FieldType.SERIALIZABLE_OBJECT:
+    else:
         _render_serializable_object_field(ctx, py_comp, field_name, metadata, current_value, lw)
-        _tooltip_and_info(ctx, metadata)
-        return True
-    if ft == FieldType.COMPONENT:
-        _render_component_ref_inline(ctx, py_comp, field_name, metadata, lw)
-        _tooltip_and_info(ctx, metadata)
-        return True
-    if ft == FieldType.GAME_OBJECT:
-        _render_gameobject_ref_inline(ctx, py_comp, field_name, metadata, current_value, lw)
-        _tooltip_and_info(ctx, metadata)
-        return True
-    if ft == FieldType.ASSET or ft in _get_asset_ref_config():
-        _render_asset_reference_field(ctx, py_comp, field_name, metadata, current_value, metadata.field_type, lw)
-        _tooltip_and_info(ctx, metadata)
-        return True
-    return False
+    _tooltip_and_info(ctx, metadata)
+    return True
 
 
 def render_py_component(ctx: InxGUIContext, py_comp):
@@ -1457,37 +1496,9 @@ def render_py_component_fields(ctx: InxGUIContext, py_comp, field_names=None, *,
         _PY_FIELDS_CACHE[fields_key] = fields
     if field_names is not None:
         fields = {name: fields[name] for name in field_names}
-    layout = cache_entry.get("py_layout")
-    layout_key = tuple(fields)
-    if rebuild_plan or layout is None or cache_entry.get("py_layout_fields") != layout_key:
-        layout = {
-            "label_width": max_label_w(
-                ctx,
-                [_serialized_field_label(name, metadata) for name, metadata in fields.items()],
-            ) if fields else 0.0,
-        }
-        cache_entry["py_layout"] = layout
-        cache_entry["py_layout_fields"] = layout_key
-    lw = layout["label_width"]
-    capture_semantics = semantic_capture_enabled(ctx)
+    lw = ctx.inspector_label_width()
     _record_profile_count("bodyPyGenericTotal_count")
     _py_generic_t0 = _profile_start()
-
-    batch_descs = []
-    batch_info = []
-
-    def _flush():
-        nonlocal batch_descs, batch_info, refresh_values
-        if not batch_descs:
-            return
-        _record_profile_count("bodyPyGenericBatch_count")
-        _batch_t0 = _profile_start()
-        changes = ctx.render_property_batch(batch_descs, lw)
-        _record_profile_timing("bodyPyGenericBatch", _batch_t0)
-        if changes:
-            _apply_batch_changes_py(py_comp, changes, batch_info)
-        batch_descs = []
-        batch_info = []
 
     _current_group: str = ""
     _group_visible: bool = True
@@ -1499,7 +1510,6 @@ def render_py_component_fields(ctx: InxGUIContext, py_comp, field_names=None, *,
     for field_name, metadata in fields.items():
         field_group = metadata.group or ""
         if field_group != _current_group:
-            _flush()
             _current_group = field_group
             if field_group:
                 _group_visible = render_compact_section_header(
@@ -1518,60 +1528,16 @@ def render_py_component_fields(ctx: InxGUIContext, py_comp, field_names=None, *,
 
         current_value = _get_py_field_value(py_comp, field_name, metadata, cache_entry, refresh_values, _REF_TYPES)
 
-        if metadata.readonly and metadata.field_type in (FieldType.INT, FieldType.FLOAT, FieldType.STRING, FieldType.BOOL):
-            _flush()
-            field_label(ctx, _serialized_field_label(field_name, metadata), lw)
-            ctx.label(f"{current_value}")
-            _tooltip_and_info(ctx, metadata)
+        if _render_py_nonscalar_field(ctx, py_comp, field_name, metadata, current_value, lw):
             continue
 
-        if _render_py_nonscalar_field(ctx, py_comp, field_name, metadata, current_value, lw, _flush):
-            continue
-
-        # ── Scalar field → try batch ──
-        hdr = metadata.header or ""
-        spc = metadata.space if metadata.space and metadata.space > 0 else 0.0
-
-        desc = build_scalar_desc(
-            f"##{field_name}", _serialized_field_label(field_name, metadata), metadata, current_value,
-            header_text=hdr, space_before=spc,
-            semantic_id=(inspector_component_semantic_id(py_comp, field_name)
-                         if capture_semantics else ""),
+        draw_field(
+            ctx, metadata, current_value, label_width=lw, component=py_comp,
+            on_change=lambda new_value, _name=field_name, _meta=metadata: _commit_python_component_field(
+                (py_comp,), _name, _meta, new_value,
+            ),
         )
-        if desc is not None:
-            enum_members = None
-            if metadata.field_type == FieldType.ENUM:
-                enum_cls = metadata.enum_type
-                if isinstance(enum_cls, str):
-                    import infernux.lib as _lib
-                    enum_cls = getattr(_lib, enum_cls, None)
-                if enum_cls is not None:
-                    enum_members = _get_enum_members(enum_cls)
-            batch_descs.append(desc)
-            batch_info.append((field_name, metadata, current_value, enum_members))
-        else:
-            _flush()
-            if hdr:
-                ctx.separator()
-                ctx.label(hdr)
-            if spc > 0:
-                ctx.dummy(0, spc)
-            new_value = render_serialized_field(
-                ctx, f"##{field_name}", _serialized_field_label(field_name, metadata), metadata, current_value, lw,
-            )
-            record_inspector_component_item(
-                ctx, py_comp, field_name, "inspector_field", _serialized_field_label(field_name, metadata),
-            )
-            if has_field_changed(metadata.field_type, current_value, new_value) and not metadata.readonly:
-                _commit_python_component_field(
-                    (py_comp,), field_name, metadata, new_value
-                )
-            _tooltip_and_info(ctx, metadata)
 
-        if desc is not None and metadata.info_text:
-            _render_info_text(ctx, metadata.info_text)
-
-    _flush()
     extra_renderer = _PY_COMPONENT_EXTRA_RENDERERS.get(py_comp.type_name)
     if render_extra and extra_renderer is not None:
         extra_renderer(ctx, py_comp)
@@ -1581,7 +1547,23 @@ def render_py_component_fields(ctx: InxGUIContext, py_comp, field_names=None, *,
 # ============================================================================
 # Auto-register built-in component renderers
 # ============================================================================
-register_component_renderer("Transform", render_transform_component)
+def _render_animator_runtime(ctx, component):
+    if not _is_in_play_mode():
+        return
+    from .inspector_utils import render_section_kicker
+    render_section_kicker(ctx, t("animfsm_editor.live_state"))
+    for key, value in (("animfsm_editor.live_state", component.current_state),
+                       ("animfsm_editor.live_time", f"{component.normalized_time:.3f}")):
+        field_label(ctx, t(key))
+        ctx.readonly_field(f"##runtime_{key}", value)
+    if component._fsm is not None:
+        for parameter in component._fsm.parameters:
+            field_label(ctx, parameter.name)
+            ctx.readonly_field(f"##runtime_param_{parameter.stable_id}", str(component.get_parameter(parameter.name)))
+
+
+register_py_component_extra_renderer("SpriteAnimator", _render_animator_runtime)
+register_py_component_extra_renderer("SkeletalAnimator", _render_animator_runtime)
 register_component_extra_renderer("AudioSource", _render_audio_source_extra)
 register_component_extra_renderer("MeshRenderer", _render_mesh_renderer_materials)
 register_component_extra_renderer("SkinnedMeshRenderer", _render_mesh_renderer_materials)

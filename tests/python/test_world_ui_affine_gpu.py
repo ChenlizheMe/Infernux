@@ -15,7 +15,8 @@ def test_affine_world_ui_visible_pixels_receive_clicks(engine, scene, tmp_path):
     pipeline = RuntimeScreenUIRenderPipeline(submission, case.pipeline)
     engine.set_render_pipeline(pipeline)
     engine.set_game_camera_enabled(True)
-    phase, changed, ticket = 0, 0, None
+    world = scene._runtime_world_id
+    phase, changed, ticket = 0, engine._game_screen_status(world)['accepted_sequence'], None
     failures, observations = [], []
     deadline = time.monotonic() + 30
     try:
@@ -24,8 +25,8 @@ def test_affine_world_ui_visible_pixels_receive_clicks(engine, scene, tmp_path):
             try:
                 engine.request_full_speed_frame()
                 assert time.monotonic() < deadline
-                execution = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
-                if ticket is None and engine.game_presentation_ready and execution >= changed + 3:
+                screen = engine._game_screen_status(world)
+                if ticket is None and engine.game_presentation_ready and screen['completed_sequence'] >= changed + 3:
                     ticket = engine.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
                     assert not ticket.error, ticket.error
@@ -35,7 +36,7 @@ def test_affine_world_ui_visible_pixels_receive_clicks(engine, scene, tmp_path):
                         engine.exit()
                     else:
                         case.change(phase)
-                        ticket, changed = None, execution
+                        ticket, changed = None, screen['accepted_sequence']
             except BaseException as error:
                 failures.append(error)
                 engine.exit()

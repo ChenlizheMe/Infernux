@@ -4,6 +4,7 @@ from __future__ import annotations
 
 
 from dataclasses import dataclass
+import weakref
 
 from infernux.engine.ui import (
     SceneViewPanel,
@@ -128,6 +129,12 @@ def enforce_native_builtin_window_policy(type_id: str, instance: object) -> None
 class BootstrapPanelsMixin:
     """BootstrapPanelsMixin method group for EditorBootstrap."""
 
+    def _create_scene_view(self, engine):
+        engine.set_scene_view_visible(False)
+        self.scene_view = SceneViewPanel(engine=engine, world_view=self._world_view)
+        self.scene_view.set_play_mode_manager(engine.get_play_mode_manager())
+        return self.scene_view
+
     def _register_window_types(self):
         """Register all @editor_panel-decorated panels with WindowManager.
 
@@ -140,7 +147,6 @@ class BootstrapPanelsMixin:
         _load_builtin_panels()
         wm = self.window_manager
         engine = self.engine
-        project_path = self.project_path
 
         from infernux.engine.ui.core_panel_interactions import (
             console_panel_interaction,
@@ -217,9 +223,11 @@ class BootstrapPanelsMixin:
 
         # Panels with runtime dependencies provide factories in one explicit
         # application step; the static registry remains immutable.
+        from infernux.engine.ui._scene_view_worlds import WorldViewState
+        self._world_view = WorldViewState()
         _factories = {
-            "scene_view":         lambda: SceneViewPanel(engine=engine),
-            "game_view":          lambda: GameViewPanel(engine=engine),
+            "scene_view":         lambda: self._create_scene_view(engine),
+            "game_view":          lambda: GameViewPanel(engine=engine, world_view=self._world_view),
             "console":            lambda: self._create_native_console(),
             "tag_layer_settings": lambda: self._create_tag_layer_panel(),
             "physics_settings":   lambda: self._create_physics_settings_panel(),
@@ -228,6 +236,12 @@ class BootstrapPanelsMixin:
             wm,
             factory_overrides=_factories,
         )
+        for entry, page in (
+            ("build_settings", "build"),
+            ("physics_settings", "physics"),
+            ("tag_layer_settings", "tags_layers"),
+        ):
+            wm.register_window_alias(entry, "project_settings", page)
         panel_interactions.require_types(
             BUILTIN_EDITOR_WINDOW_TYPE_IDS | PERMANENT_EDITOR_SURFACE_TYPE_IDS
         )
@@ -301,6 +315,8 @@ class BootstrapPanelsMixin:
         """Create a fresh C++ ConsolePanel for WindowManager re-open."""
         from infernux.lib import ConsolePanel as NativeConsolePanel
         panel = NativeConsolePanel(self.project_path)
+        from infernux.engine.i18n import t
+        panel.translate = t
         self._wire_console_command_callbacks(panel)
         panel.on_request_focus = lambda: self.window_manager.open_window("console")
         panel.on_selection_changed = lambda uid, history: self._on_console_selection_changed(panel, uid, history)
@@ -344,11 +360,6 @@ class BootstrapPanelsMixin:
                 if not separator:
                     return {}
                 return {"old_value": old_value, "new_value": new_value}
-            if command_id == "console.set_detail_height":
-                old_value, separator, new_value = value.partition("\t")
-                if not separator:
-                    return {}
-                return {"old_value": old_value, "new_value": new_value}
             return {}
 
         panel.execute_command = lambda command_id, source, argument: (
@@ -378,10 +389,6 @@ class BootstrapPanelsMixin:
         selection = SelectionService.instance()
         entry_uid = int(uid or 0)
         if entry_uid > 0:
-            object_id = panel.get_entry_context_object_id(entry_uid)
-            if object_id and self._navigate_console_entry_to_object(object_id, record_history=bool(record_history)):
-                panel.set_selection_snapshot(entry_uid)
-                return
             selection.select(
                 SelectionTarget.diagnostic_entry(
                     "console",
@@ -443,7 +450,7 @@ class BootstrapPanelsMixin:
             self.menu_bar,
         )
         engine.register_gui("editor_shortcut_input", self.shortcut_input, priority=-100)
-        engine.register_gui("menu_bar", self.menu_bar)
+        engine.register_gui("menu_bar", self.menu_bar, priority=-90)
 
         # Toolbar (native C++ panel)
         from infernux.lib import ToolbarPanel as NativeToolbarPanel
@@ -487,6 +494,8 @@ class BootstrapPanelsMixin:
         from infernux.lib import ConsolePanel as NativeConsolePanel
         from infernux.debug import DebugConsole
         self.console = NativeConsolePanel(self.project_path)
+        from infernux.engine.i18n import t
+        self.console.translate = t
         self._wire_console_command_callbacks(self.console)
         # Bridge Python Debug.log() → C++ ConsolePanel
         DebugConsole.instance().set_native_console(self.console)
@@ -519,7 +528,7 @@ class BootstrapPanelsMixin:
             def _on_play_clear(event):
                 from infernux.engine.play_mode import PlayModeState
                 if event.new_state == PlayModeState.ENTERING and _native_console.clear_on_play:
-                    _native_console.clear()
+                    DebugConsole.instance().clear()
             engine._play_mode_manager.add_state_change_listener(_on_play_clear)
 
             def _on_console_error_pause():
@@ -533,6 +542,9 @@ class BootstrapPanelsMixin:
         from infernux.lib import StatusBarPanel as NativeStatusBarPanel
         self.status_bar = NativeStatusBarPanel()
         self.status_bar.set_console_panel(self.console)
+        from pathlib import Path
+        from infernux import __version__
+        self.status_bar.set_session_label(f"{Path(self.project_path).name} · {__version__}")
         from infernux.engine.interaction import CommandSource
 
         self.status_bar.execute_command = lambda command_id, source, argument: (
@@ -551,17 +563,119 @@ class BootstrapPanelsMixin:
         engine.register_gui("status_bar", self.status_bar)
 
         # Scene view
-        self.scene_view = SceneViewPanel(engine=engine)
+        self.scene_view = self._create_scene_view(engine)
         self.scene_view.set_window_manager(wm)
-        if engine._play_mode_manager is not None:
-            self.scene_view.set_play_mode_manager(engine._play_mode_manager)
         wm.register_existing_window("scene_view", self.scene_view, "scene_view")
 
         # Game view
-        self.game_view = GameViewPanel(engine=engine)
+        self.game_view = GameViewPanel(engine=engine, world_view=self._world_view)
         self.game_view.set_window_manager(wm)
         wm.register_existing_window("game_view", self.game_view, "game_view")
         self.game_view.prepare_render_target()
+
+        bootstrap_ref = weakref.ref(self)
+        scene_handoff = False
+        game_handoff = False
+
+        def play_presentation(event):
+            from infernux.engine.play_mode import PlayModeState
+
+            nonlocal scene_handoff, game_handoff
+            bootstrap = bootstrap_ref()
+            if bootstrap is None:
+                return
+            native = bootstrap.engine.get_native_engine()
+            if event.new_state in (PlayModeState.ENTERING, PlayModeState.RESTORING):
+                scene_handoff = game_handoff = True
+                scene = bootstrap.scene_view
+                scene._waiting_for_play_presentation = event.new_state is PlayModeState.ENTERING
+                scene._interrupt_gizmo_drag(commit=True)
+                scene._cancel_custom_handle_capture()
+                scene._end_camera_capture()
+                scene._was_left_down = False
+                scene._particle_preview_resize_drag = False
+                native._begin_editor_play_presentation()
+                bootstrap.game_view._begin_play_presentation()
+            elif event.new_state is PlayModeState.PLAYING and event.old_state is PlayModeState.ENTERING:
+                bootstrap.game_view._end_play_preparation()
+            elif event.new_state is PlayModeState.EDIT:
+                bootstrap.scene_view._waiting_for_play_presentation = False
+                bootstrap.game_view._end_play_preparation()
+
+        self.engine.get_play_mode_manager().add_state_change_listener(play_presentation)
+
+        def play_selection_handoff(event):
+            from infernux.engine.interaction import SelectionDomain, SelectionService
+            from infernux.engine.play_mode import PlayModeState
+
+            bootstrap = bootstrap_ref()
+            if bootstrap is None:
+                return
+            if event.new_state is not PlayModeState.PLAYING or event.old_state is not PlayModeState.ENTERING:
+                return
+            selection = SelectionService.instance()
+            if selection.snapshot.domain not in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT):
+                return
+            # The runtime clone now owns every object id; translate the authored
+            # selection onto it so the same object stays selected in Play.
+            bootstrap._present_play_mode_selection(selection.snapshot)
+
+        self.engine.get_play_mode_manager().add_state_change_listener(play_selection_handoff)
+        viewed_world = [None]
+
+        def editor_view_world(prepare):
+            nonlocal scene_handoff, game_handoff
+            bootstrap = bootstrap_ref()
+            if bootstrap is None:
+                return 0
+            manager = bootstrap.engine.get_play_mode_manager()
+            view = bootstrap._world_view
+            if prepare or view.mode is not manager.state:
+                view.prepare(manager)
+            world_id = int(view.world_id)
+            if viewed_world[0] != world_id:
+                # This callback runs in the previous view's native scope, so
+                # its gesture is retired before a different World owns input.
+                bootstrap.scene_view._interrupt_gizmo_drag(commit=True)
+                bootstrap.scene_view._cancel_custom_handle_capture()
+                bootstrap.scene_view._pending_scene_pick = None
+                from infernux.engine.interaction import SelectionDomain, SelectionService
+
+                selection = SelectionService.instance()
+                if selection.snapshot.domain in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT):
+                    # A Play transition swaps the authored Scene for its runtime
+                    # clone (and back). The selection is carried across by the
+                    # Play identity translation, not dropped with the World.
+                    if not (scene_handoff or game_handoff):
+                        selection.clear(reason="editor_view_world_changed", record_history=False)
+                viewed_world[0] = world_id
+            if not prepare and (scene_handoff or game_handoff):
+                from infernux.engine.play_mode import PlayModeState
+
+                if manager.state in (PlayModeState.PLAYING, PlayModeState.PAUSED, PlayModeState.EDIT):
+                    native = bootstrap.engine.get_native_engine()
+                    scene = bootstrap.scene_view
+                    game = bootstrap.game_view
+                    scene_ready = (not scene.is_content_visible() or not scene._scene_viewport_presented or not world_id
+                                   or native._editor_scene_presentation()[3] == world_id)
+                    expected = tuple(world for world, state, _error, display in view.rows
+                                     if display and state in ('ready', 'preparing')
+                                     and (view.layout != 0 or world == world_id))
+                    game_ready = (not game.is_content_visible() or not game._game_viewport_presented
+                                  or game._play_ready_worlds == expected)
+                    # Each viewport publishes its own completed image. A hidden
+                    # or slow Game output cannot keep Scene showing a retired World.
+                    if scene_handoff and scene_ready:
+                        native._end_editor_play_presentation()
+                        scene._waiting_for_play_presentation = False
+                        scene_handoff = False
+                    if game_handoff and game_ready:
+                        game._finish_play_presentation()
+                        game_handoff = False
+                        native.request_full_speed_frame()
+            return world_id
+
+        engine.get_native_engine()._set_editor_view_world_provider(editor_view_world)
 
         # UI Editor
         self.ui_editor = UIEditorPanel()

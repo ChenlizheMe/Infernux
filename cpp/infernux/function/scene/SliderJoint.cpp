@@ -4,6 +4,7 @@
 #include "ComponentFactory.h"
 #include "GameObject.h"
 #include "Transform.h"
+#include "TransformECSStore.h"
 #include "physics/PhysicsWorld.h"
 #include <core/log/InxLog.h>
 
@@ -53,6 +54,7 @@ SemanticTypeDescriptor DescribeSliderJoint()
     add("minimum_distance", "FLOAT", -1.0);
     add("maximum_distance", "FLOAT", 1.0);
     add("enable_collision", "BOOL", false);
+    Joint::DescribeReactionFields(type);
     return type;
 }
 
@@ -63,10 +65,10 @@ const bool registeredSliderJoint = ComponentFactory::Register(
 
 uint64_t SliderJoint::CreateConstraint(PhysicsWorld &world, uint32_t bodyId, uint32_t connectedBodyId)
 {
+    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
     const auto *transform = GetTransform();
-    const auto worldAnchor = transform->TransformPoint(m_anchor);
-    const auto worldAxis = transform->TransformDirection(m_axis);
-    return world.CreateSliderConstraint(*this, bodyId, connectedBodyId, worldAnchor, worldAxis, m_anchor, m_useLimits,
+    const auto localBakedAnchor = glm::conjugate(transform->GetWorldRotation()) * transform->TransformVector(m_anchor);
+    return world.CreateSliderConstraint(*this, bodyId, connectedBodyId, localBakedAnchor, m_axis, m_anchor, m_useLimits,
                                         m_minimumDistance, m_maximumDistance, m_enableCollision);
 }
 

@@ -7,6 +7,7 @@
 #include "VerifiedFile.h"
 
 #define ZSTD_STATIC_LINKING_ONLY
+#include "InxPackBlocks.h"
 #include <zstd.h>
 
 #include <algorithm>
@@ -129,6 +130,15 @@ std::string LowerExtension(const std::filesystem::path &path)
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return extension;
+}
+
+bool RequiresRangeAddressableStorage(const std::string &extension)
+{
+    // These runtime readers seek or consume independent bounded ranges. A
+    // single Zstd frame would replay its prefix on every FileInput::ReadAt.
+    // Decide from the logical entry name, including memory/WriteTask inputs.
+    return extension == ".wav" || extension == ".mp3" || extension == ".ogg" || extension == ".flac" ||
+           extension == ".inm" || extension == ".inxtex" || extension == ".inxmesh" || extension == ".inxskin";
 }
 
 bool IsTransientReplaceError(const std::error_code &error) noexcept
@@ -797,6 +807,8 @@ class EntryDecoder
         const auto limit = std::min(maximum, blockBytes_);
         if (entry_.codec == Codec::Store)
             return IoByteWork("read.store", remaining_, limit);
+        if (blocks::Indexed(entry_.codec))
+            return {decoded_.empty() ? "read.zstd_read_decode" : "read.zstd_decode", limit, {}, 0};
         if (!workspaceBytes_)
             return {"read.zstd_header",
                     static_cast<size_t>(
@@ -823,6 +835,25 @@ class EntryDecoder
             return {offset, destination, count};
         }
         const auto limit = std::min(maximum, blockBytes_);
+        if (blocks::Indexed(entry_.codec)) {
+            const auto tableBytes = blocks::IndexSize(entry_.rawBytes);
+            if (consumed_ < tableBytes) {
+                offsets_.resize(tableBytes / sizeof(uint64_t));
+                return {offset + entry_.storedBytes - tableBytes + consumed_,
+                        reinterpret_cast<uint8_t *>(offsets_.data()) + consumed_,
+                        std::min(limit, tableBytes - static_cast<size_t>(consumed_))};
+            }
+            if (!decoded_.empty())
+                return {};
+            const auto block = static_cast<size_t>(written_ / blocks::Bytes);
+            // Keep growth within the reservation even if the first frames
+            // compress well and a later frame is stored raw.
+            if (stored_.capacity() == 0)
+                stored_.reserve(blocks::RawSize(entry_, 0));
+            stored_.resize(static_cast<size_t>(offsets_[block + 1] - offsets_[block]));
+            return {offset + offsets_[block] + inputPosition_, stored_.data() + inputPosition_,
+                    std::min(limit, stored_.size() - inputPosition_)};
+        }
         if (stored_.capacity() == 0)
             stored_.reserve(InputCapacity());
         if (!workspaceBytes_) {
@@ -844,6 +875,34 @@ class EntryDecoder
     void FinishRead(size_t maximum, uint8_t *destination, size_t bytes, size_t readBytes)
     {
         outputBytes_ = 0;
+        if (blocks::Indexed(entry_.codec)) {
+            const auto tableBytes = blocks::IndexSize(entry_.rawBytes);
+            if (consumed_ < tableBytes) {
+                consumed_ += readBytes;
+                if (consumed_ == tableBytes)
+                    blocks::ValidateIndex(entry_, offsets_);
+                return;
+            }
+            if (decoded_.empty()) {
+                inputPosition_ += readBytes;
+                consumed_ += readBytes;
+                if (inputPosition_ < stored_.size())
+                    return;
+                const auto block = static_cast<size_t>(written_ / blocks::Bytes);
+                blocks::Decode(entry_, stored_.data(), stored_.size(), blocks::RawSize(entry_, block), decoded_,
+                               scratch_);
+                inputPosition_ = 0;
+            }
+            const auto within = static_cast<size_t>(written_ % blocks::Bytes);
+            outputBytes_ = std::min({maximum, blockBytes_, bytes, decoded_.size() - within});
+            if (!outputBytes_)
+                throw std::runtime_error("InxPack missing block destination: " + entry_.path);
+            std::memcpy(destination, decoded_.data() + within, outputBytes_);
+            written_ += outputBytes_;
+            if (within + outputBytes_ == decoded_.size())
+                decoded_.clear();
+            return;
+        }
         offset_ += readBytes;
         remaining_ -= readBytes;
         if (entry_.codec == Codec::Store) {
@@ -885,6 +944,8 @@ class EntryDecoder
 
     bool Done() const
     {
+        if (blocks::Indexed(entry_.codec))
+            return written_ == entry_.rawBytes;
         return remaining_ == 0 && (entry_.codec == Codec::Store || inputPosition_ == stored_.size()) && pending_ == 0 &&
                written_ == entry_.rawBytes;
     }
@@ -906,10 +967,13 @@ class EntryDecoder
     }
     size_t RetainedBytes() const
     {
-        return sizeof(*this) + stored_.capacity() + workspace_.capacity() * sizeof(uint64_t);
+        return sizeof(*this) + stored_.capacity() + decoded_.capacity() + scratch_.capacity() +
+               (workspace_.capacity() + offsets_.capacity()) * sizeof(uint64_t);
     }
     size_t ReservationBytes() const
     {
+        if (blocks::Indexed(entry_.codec))
+            return sizeof(*this) + 3 * blocks::Bytes + blocks::IndexSize(entry_.rawBytes);
         return sizeof(*this) + std::max(stored_.capacity(), InputCapacity()) +
                std::max(workspace_.capacity() * sizeof(uint64_t),
                         workspaceBytes_ ? workspaceBytes_ + sizeof(uint64_t) - 1 : size_t{0});
@@ -937,7 +1001,8 @@ class EntryDecoder
     const Entry &entry_;
     uint64_t offset_, remaining_, written_ = 0, consumed_ = 0;
     size_t blockBytes_, pending_, inputPosition_ = 0, outputBytes_ = 0, workspaceBytes_ = 0;
-    std::vector<uint8_t> stored_;
+    std::vector<uint8_t> stored_, decoded_, scratch_;
+    std::vector<uint64_t> offsets_;
     std::vector<uint64_t> workspace_;
     ZSTD_DStream *decoder_ = nullptr;
 };
@@ -1274,9 +1339,20 @@ DirectoryLayout InspectDirectory(const HeaderDisk &header, const std::vector<uin
             disk.storedBytes > header.payloadBytes - disk.payloadOffset ||
             disk.storedBytes > std::numeric_limits<size_t>::max() || disk.rawBytes > std::numeric_limits<size_t>::max())
             throw std::runtime_error("InxPack entry is out of range: " + FromFsPath(path));
-        if (disk.codec != static_cast<uint8_t>(Codec::Store) && disk.codec != static_cast<uint8_t>(Codec::Zstandard))
+        const auto codec = static_cast<Codec>(disk.codec);
+        if (blocks::Indexed(codec)) {
+            if (!disk.rawBytes || disk.rawBytes > blocks::MaxEntry ||
+                disk.storedBytes <= blocks::IndexSize(disk.rawBytes) ||
+                disk.storedBytes > disk.rawBytes + blocks::IndexSize(disk.rawBytes))
+                throw std::runtime_error("InxPack invalid indexed size: " + FromFsPath(path));
+        } else if (codec != Codec::Store && codec != Codec::Zstandard)
             throw std::runtime_error("InxPack entry uses an unsupported codec: " + FromFsPath(path));
-        if (disk.alignment != kAlignment)
+        // Store readers and mapped slices use rawBytes as their accessible
+        // extent. It must agree with the payload range validated above.
+        if (disk.codec == static_cast<uint8_t>(Codec::Store) && disk.rawBytes != disk.storedBytes)
+            throw std::runtime_error("InxPack stored entry byte counts disagree: " + FromFsPath(path));
+        if ((disk.alignment != kAlignment && disk.alignment != kPageAlignment) ||
+            disk.payloadOffset % disk.alignment != 0)
             throw std::runtime_error("InxPack entry alignment is invalid: " + FromFsPath(path));
         layout.pathBytes = CheckedAdd(layout.pathBytes, disk.pathBytes, "parsed path bytes");
         layout.largestPath = std::max<uint64_t>(layout.largestPath, disk.pathBytes);
@@ -1307,6 +1383,7 @@ Manifest ParseDirectory(const HeaderDisk &header, const std::vector<uint8_t> &to
         entry.storedBytes = disk.storedBytes;
         entry.rawBytes = disk.rawBytes;
         entry.codec = static_cast<Codec>(disk.codec);
+        entry.alignment = disk.alignment;
         manifest.storedBytes = CheckedAdd(manifest.storedBytes, entry.storedBytes, "stored byte count");
         manifest.entries.push_back(std::move(entry));
     }
@@ -1564,6 +1641,10 @@ std::string HashToHex(const std::array<uint8_t, 32> &hash)
 
 const char *CodecName(Codec codec) noexcept
 {
+    if (codec == Codec::ZstdDelta4)
+        return "zstd-delta4";
+    if (codec == Codec::ZstdStereo16)
+        return "zstd-stereo16";
     return codec == Codec::Zstandard ? "zstd" : "store";
 }
 
@@ -1634,7 +1715,8 @@ struct Writer::Impl
     Impl(const std::filesystem::path &target, std::vector<WriteEntry> entries, const WriteOptions &options,
          size_t block)
         : destination(ToFsPath(NormalizeFilesystemPathLexically(FromFsPath(target)))), file(destination),
-          digest(static_cast<bool>(options.textHeader)), level(ResolveCompressionLevel(options)), blockBytes(block)
+          digest(static_cast<bool>(options.textHeader)), level(ResolveCompressionLevel(options)),
+          entryAlignment(options.pageAlign ? kPageAlignment : kAlignment), blockBytes(block)
     {
         if (!blockBytes)
             throw std::invalid_argument("InxPack writer requires a nonempty IO block");
@@ -1642,6 +1724,17 @@ struct Writer::Impl
         if (manifest.textHeader) {
             if (manifest.textHeader->empty())
                 throw std::invalid_argument("INM text header must not be empty");
+            if (options.pageAlign) {
+                std::string padded = *manifest.textHeader;
+                for (int iter = 0; iter < 4; ++iter) {
+                    const std::string p = std::string(kInmMagic) + std::to_string(padded.size()) + "\n";
+                    const size_t rem = (p.size() + padded.size() + 1u) % kAlignment;
+                    if (rem == 0)
+                        break;
+                    padded.append(kAlignment - rem, ' ');
+                }
+                manifest.textHeader = std::make_shared<const std::string>(std::move(padded));
+            }
             prelude = std::string(kInmMagic) + std::to_string(manifest.textHeader->size()) + "\n";
             binaryOffset = prelude.size() + manifest.textHeader->size() + 1;
         }
@@ -1663,8 +1756,22 @@ struct Writer::Impl
             if (source.residentData && source.bytes > (std::numeric_limits<size_t>::max)())
                 throw std::length_error("InxPack resident input exceeds the address space");
             entry.rawBytes = source.bytes;
-            const bool tensor = model && LowerExtension(ToFsPath(entry.path)) == ".f32";
-            entry.codec = source.store || !source.bytes || tensor ? Codec::Store : Codec::Zstandard;
+            const auto ext = LowerExtension(ToFsPath(entry.path));
+            const bool tensor =
+                model && (ext == ".f32" || ext == ".f16" || ext == ".bf16" || ext == ".e4m3" || ext == ".e5m2" ||
+                          ext == ".fp8" || ext == ".i8" || ext == ".u8" || ext == ".i4" || ext == ".u4" ||
+                          ext == ".nf4" || ext == ".i16" || ext == ".u16" || ext == ".i32" || ext == ".u32" ||
+                          ext == ".i64" || ext == ".u64" || ext == ".f64" || ext == ".c64" || ext == ".bin");
+            entry.codec =
+                options.forceStore || source.store || !source.bytes || tensor || RequiresRangeAddressableStorage(ext)
+                    ? Codec::Store
+                    : Codec::Zstandard;
+            if (options.profile == CompressionProfile::Release && !options.forceStore && !source.store && !model &&
+                source.bytes >= 16384 && source.bytes <= blocks::MaxEntry && (ext == ".wav" || ext == ".inxtex")) {
+                entry.codec = ext == ".wav" ? Codec::ZstdStereo16 : Codec::ZstdDelta4;
+                indexedReservation = std::max(indexedReservation, blocks::Encoder::Reservation(source.bytes));
+            }
+            entry.alignment = entryAlignment;
             manifest.entries.push_back(std::move(entry));
             if (resident)
                 residentInputs.push_back(source.residentData);
@@ -1676,14 +1783,20 @@ struct Writer::Impl
                 throw std::invalid_argument("duplicate InxPack entry path: " + entry.path);
             previous = entry.path;
             stringBytes = CheckedAdd(stringBytes, entry.path.size(), "path table");
-            compressed = compressed || entry.codec == Codec::Zstandard;
+            compressed = compressed || entry.codec != Codec::Store;
         }
         tocBytes = AlignUp(
             CheckedAdd(CheckedAdd(sizeof(TocPrefixDisk),
                                   CheckedMul(manifest.entries.size(), sizeof(EntryDisk), "entry table"), "entry table"),
                        stringBytes, "path table"),
             kAlignment);
-        payloadOffset = AlignUp(CheckedAdd(sizeof(HeaderDisk), tocBytes, "payload offset"), kAlignment);
+        const uint64_t minPayload = AlignUp(CheckedAdd(sizeof(HeaderDisk), tocBytes, "payload offset"), kAlignment);
+        if (options.pageAlign) {
+            const uint64_t rem = (binaryOffset + minPayload) % entryAlignment;
+            payloadOffset = rem == 0 ? minPayload : CheckedAdd(minPayload, entryAlignment - rem, "page payload offset");
+        } else {
+            payloadOffset = minPayload;
+        }
         if (compressed) {
             contextReservation = ZSTD_estimateCStreamSize(level);
             if (ZSTD_isError(contextReservation))
@@ -1728,7 +1841,8 @@ struct Writer::Impl
             return WriteState::Cancelled;
         if (phase == Phase::Ready)
             return WriteState::ReadyToPublish;
-        if (phase == Phase::Data && inputPosition == inputSize && entryQueued < manifest.entries[index].rawBytes)
+        if (phase == Phase::Data && inputPosition == inputSize && encoder.encoded.empty() &&
+            entryQueued < manifest.entries[index].rawBytes)
             return WriteState::NeedsInput;
         return WriteState::Working;
     }
@@ -1808,7 +1922,7 @@ struct Writer::Impl
         case Phase::Entry:
             if (index == manifest.entries.size())
                 return {"write.entries_end", 0, {}, 0};
-            if (manifest.entries[index].codec == Codec::Zstandard)
+            if (manifest.entries[index].codec != Codec::Store)
                 return {context ? "write.zstd_reset" : "write.zstd_create", 0, {}, static_cast<uint64_t>(level)};
             return {"write.entry", 0, {}, 0};
         case Phase::Data: {
@@ -1822,8 +1936,8 @@ struct Writer::Impl
         }
         case Phase::Padding: {
             const auto &entry = manifest.entries[index];
-            return IoByteWork("write.padding", AlignUp(entry.storedBytes, kAlignment) - entry.storedBytes - position,
-                              maximum);
+            return IoByteWork("write.padding",
+                              AlignUp(entry.storedBytes, entryAlignment) - entry.storedBytes - position, maximum);
         }
         case Phase::TocPrefix:
             return IoByteWork("write.toc_prefix", sizeof(prefix) - position, maximum);
@@ -1878,9 +1992,9 @@ struct Writer::Impl
             const auto &entry = manifest.entries[i];
             const bool complete = phase >= Phase::Entry && (i < index || (phase == Phase::Padding && i == index));
             auto stored = complete ? std::optional<uint64_t>{entry.storedBytes} : StoredBound(entry);
-            if (!stored || *stored > std::numeric_limits<uint64_t>::max() - (kAlignment - 1))
+            if (!stored || *stored > std::numeric_limits<uint64_t>::max() - (entryAlignment - 1))
                 return {};
-            const auto aligned = AlignUp(*stored, kAlignment);
+            const auto aligned = AlignUp(*stored, entryAlignment);
             if (bytes > std::numeric_limits<uint64_t>::max() - aligned)
                 return {};
             bytes += aligned;
@@ -1932,7 +2046,7 @@ struct Writer::Impl
                 const auto &entry = manifest.entries[i];
                 const bool current = phase >= Phase::Entry && i == index;
                 const bool data = current && phase == Phase::Data;
-                const bool compressed = entry.codec == Codec::Zstandard;
+                const bool compressed = entry.codec != Codec::Store;
                 if (!current || phase == Phase::Entry) {
                     atom(compressed ? hasContext ? "write.zstd_reset" : "write.zstd_create" : "write.entry",
                          compressed ? static_cast<uint64_t>(level) : 0, i);
@@ -1992,12 +2106,12 @@ struct Writer::Impl
                     }
                 }
                 if (current && phase == Phase::Padding)
-                    bytes("write.padding", AlignUp(entry.storedBytes, kAlignment) - entry.storedBytes - position, {},
-                          false, i);
+                    bytes("write.padding", AlignUp(entry.storedBytes, entryAlignment) - entry.storedBytes - position,
+                          {}, false, i);
                 else if (compressed)
-                    bytes("write.padding", kAlignment - 1, {}, true, i);
+                    bytes("write.padding", entryAlignment - 1, {}, true, i);
                 else
-                    bytes("write.padding", AlignUp(entry.rawBytes, kAlignment) - entry.rawBytes, {}, false, i);
+                    bytes("write.padding", AlignUp(entry.rawBytes, entryAlignment) - entry.rawBytes, {}, false, i);
             }
             atom("write.entries_end");
         }
@@ -2089,7 +2203,7 @@ struct Writer::Impl
             inputData = nullptr;
             inputPosition = inputSize = 0;
             entryQueued = 0;
-            if (manifest.entries[index].codec == Codec::Zstandard) {
+            if (manifest.entries[index].codec != Codec::Store) {
                 if (!context)
                     context.reset(ZSTD_createCCtx());
                 if (!context || ZSTD_isError(ZSTD_CCtx_reset(context.get(), ZSTD_reset_session_and_parameters)) ||
@@ -2097,6 +2211,8 @@ struct Writer::Impl
                     ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(context.get(), manifest.entries[index].rawBytes)))
                     throw std::runtime_error("InxPack cannot initialize compression");
             }
+            if (blocks::Indexed(manifest.entries[index].codec))
+                encoder.Begin(manifest.entries[index].rawBytes);
             Next(manifest.entries[index].rawBytes ? Phase::Data : Phase::Padding);
             if (const auto *resident = ResidentInput(index); resident && phase == Phase::Data)
                 QueueInput(resident, static_cast<size_t>(manifest.entries[index].rawBytes));
@@ -2106,7 +2222,28 @@ struct Writer::Impl
                 break;
             auto &entry = manifest.entries[index];
             const auto count = std::min(maximum, inputSize - inputPosition);
-            if (entry.codec == Codec::Store) {
+            if (blocks::Indexed(entry.codec)) {
+                if (!encoder.encoded.empty()) {
+                    const size_t size = std::min(maximum, encoder.encoded.size() - encoder.flushed);
+                    Write(encoder.encoded.data() + encoder.flushed, size);
+                    encoder.flushed += size;
+                    entry.storedBytes += size;
+                    if (encoder.flushed == encoder.encoded.size())
+                        encoder.encoded.clear();
+                } else if (count) {
+                    const size_t size = std::min(count, blocks::Bytes - encoder.raw.size());
+                    const auto *begin = inputData + inputPosition;
+                    encoder.raw.insert(encoder.raw.end(), begin, begin + size);
+                    inputPosition += size;
+                    progress.consumedBytes += size;
+                    if (encoder.raw.size() == blocks::Bytes ||
+                        (entryQueued == entry.rawBytes && inputPosition == inputSize))
+                        encoder.Encode(entry.codec, context.get(), level);
+                } else if (WritePart(encoder.offsets.data(), blocks::IndexSize(entry.rawBytes), maximum)) {
+                    entry.storedBytes += blocks::IndexSize(entry.rawBytes);
+                    Next(Phase::Padding);
+                }
+            } else if (entry.codec == Codec::Store) {
                 Write(inputData + inputPosition, count);
                 inputPosition += count;
                 progress.consumedBytes += count;
@@ -2136,7 +2273,7 @@ struct Writer::Impl
         }
         case Phase::Padding: {
             const auto &entry = manifest.entries[index];
-            const auto padding = AlignUp(entry.storedBytes, kAlignment) - entry.storedBytes;
+            const auto padding = AlignUp(entry.storedBytes, entryAlignment) - entry.storedBytes;
             const auto count = static_cast<size_t>(std::min<uint64_t>(maximum, padding - position));
             WriteZeros(count);
             position += count;
@@ -2170,7 +2307,7 @@ struct Writer::Impl
                 disk.storedBytes = entry.storedBytes;
                 disk.rawBytes = entry.rawBytes;
                 disk.codec = static_cast<uint8_t>(entry.codec);
-                disk.alignment = kAlignment;
+                disk.alignment = entryAlignment;
             }
             if (WritePart(&disk, sizeof(disk), maximum)) {
                 pathCursor += manifest.entries[index].path.size();
@@ -2247,6 +2384,9 @@ struct Writer::Impl
     std::atomic<Publication> publication{Publication::Open};
     Phase phase = Phase::Open;
     int level;
+    uint32_t entryAlignment = kAlignment;
+    blocks::Encoder encoder;
+    size_t indexedReservation = 0;
     size_t blockBytes, contextReservation = 0, index = 0, inputPosition = 0, inputSize = 0;
     uint64_t binaryOffset = 0, stringBytes = 0, tocBytes = 0, payloadOffset = 0, payloadCursor = 0;
     uint64_t position = 0, pathCursor = 0, entryQueued = 0;
@@ -2351,7 +2491,7 @@ Manifest Writer::GetManifest() const
 }
 size_t Writer::GetRetainedBytes() const
 {
-    return m_impl->MetadataBytes() + m_impl->input.capacity() + m_impl->output.capacity() +
+    return m_impl->MetadataBytes() + m_impl->input.capacity() + m_impl->output.capacity() + m_impl->encoder.Retained() +
            (m_impl->context ? ZSTD_sizeof_CCtx(m_impl->context.get()) : 0);
 }
 size_t Writer::GetReservationBytes() const
@@ -2359,7 +2499,7 @@ size_t Writer::GetReservationBytes() const
     if (GetState() == WriteState::Published || GetState() == WriteState::Cancelled ||
         GetState() == WriteState::ReadyToPublish)
         return GetRetainedBytes();
-    return m_impl->MetadataBytes() + m_impl->blockBytes +
+    return m_impl->MetadataBytes() + m_impl->blockBytes + m_impl->indexedReservation +
            (m_impl->contextReservation ? m_impl->blockBytes + m_impl->contextReservation : 0);
 }
 
@@ -2373,13 +2513,10 @@ Manifest Write(const std::filesystem::path &destination, std::vector<Source> sou
     for (auto &source : sources) {
         source.path = NormalizePath(source.path);
         const auto *path = std::get_if<std::filesystem::path>(&source.data);
-        const auto extension = LowerExtension(path ? *path : ToFsPath(source.path));
         const auto size =
             path ? std::filesystem::file_size(NativeFilePath(*path)) : std::get<MemorySource>(source.data).bytes;
         blockBytes = std::max(blockBytes, static_cast<size_t>(std::min<uint64_t>(size, kSynchronousWriteBlockBytes)));
-        entries.push_back({source.path, size,
-                           extension == ".mp3" || extension == ".ogg" || extension == ".flac" || extension == ".inm",
-                           path ? nullptr : std::get<MemorySource>(source.data).data});
+        entries.push_back({source.path, size, false, path ? nullptr : std::get<MemorySource>(source.data).data});
     }
     std::sort(sources.begin(), sources.end(), [](const Source &a, const Source &b) { return a.path < b.path; });
     Writer writer(destination, std::move(entries), options, blockBytes);
@@ -2412,6 +2549,23 @@ Manifest ReadManifest(const std::filesystem::path &path)
     FileInput file(path);
     InputCursor input(file);
     return ParseManifest(input, path);
+}
+
+ArchiveLayout InspectArchiveLayout(const std::filesystem::path &path)
+{
+    FileInput file(path);
+    return InspectArchiveLayout(file, path);
+}
+
+ArchiveLayout InspectArchiveLayout(FileInput &file, const std::filesystem::path &path)
+{
+    InputCursor input(file);
+    Manifest manifest = ParseManifest(input, path);
+    HeaderDisk header{};
+    input.Seek(0);
+    input.Read(&header, sizeof(header));
+    return ArchiveLayout{std::move(manifest),
+                         CheckedAdd(input.Origin(), header.payloadOffset, "absolute payload offset")};
 }
 
 struct ReadCursor::Impl

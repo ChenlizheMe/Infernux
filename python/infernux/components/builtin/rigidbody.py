@@ -24,10 +24,12 @@ from __future__ import annotations
 
 from enum import IntEnum, IntFlag
 
-from infernux.components.builtin_component import BuiltinComponent, CppProperty
+from infernux.components.builtin_component import CppProperty
 from infernux.components.fields import FieldType
 from infernux.math.coerce import coerce_quat, coerce_vec3
 from infernux.lib import ForceMode as _ForceMode
+
+from .physics_body import PhysicsBody
 
 
 class RigidbodyConstraints(IntFlag):
@@ -68,10 +70,11 @@ class RigidbodyInterpolation(IntEnum):
     Interpolate = 1
 
 
-class Rigidbody(BuiltinComponent):
+class Rigidbody(PhysicsBody):
     """Python wrapper for the C++ Rigidbody component."""
 
     _cpp_type_name = "Rigidbody"
+    _component_user_addable_ = True
 
     _component_category_ = "Physics"
 
@@ -133,10 +136,11 @@ class Rigidbody(BuiltinComponent):
                                    skip_fields=self._FREEZE_FIELDS)
 
         # Freeze Transform section
-        ctx.separator()
-        ctx.label("Freeze Transform")
-        self._render_freeze_row(ctx, "Position", "freeze_position")
-        self._render_freeze_row(ctx, "Rotation", "freeze_rotation")
+        from infernux.engine.i18n import t
+        from infernux.engine.ui.inspector_utils import render_section_kicker
+        render_section_kicker(ctx, t("inspector.freeze_transform"))
+        self._render_freeze_row(ctx, t("inspector.transform.position"), "freeze_position")
+        self._render_freeze_row(ctx, t("inspector.transform.rotation"), "freeze_rotation")
 
     def _render_freeze_row(self, ctx, label: str, prefix: str) -> None:
         from infernux.engine.ui.inspector_components import (
@@ -204,6 +208,16 @@ class Rigidbody(BuiltinComponent):
         return self._require_cpp_component().mass_properties
 
     @property
+    def inertia_tensor(self):
+        """Accepted principal moments in kg m², including the authored scale."""
+        return self._require_cpp_component().inertia_tensor
+
+    @property
+    def inertia_tensor_rotation(self):
+        """Accepted principal axes expressed in the body's local frame."""
+        return self._require_cpp_component().inertia_tensor_rotation
+
+    @property
     def constraints_flags(self) -> RigidbodyConstraints:
         """Typed view of the constraint bitmask."""
         return RigidbodyConstraints(int(self.constraints))
@@ -235,6 +249,33 @@ class Rigidbody(BuiltinComponent):
     @velocity.setter
     def velocity(self, value):
         self._require_cpp_component().velocity = coerce_vec3(value)
+
+    @property
+    def linear_velocity(self):
+        """Linear velocity in world space (Unity 6.7 alias for ``velocity``)."""
+        return self.velocity
+
+    @linear_velocity.setter
+    def linear_velocity(self, value):
+        self.velocity = value
+
+    @property
+    def linear_damping(self) -> float:
+        """Linear damping (Unity 6.7 alias for ``drag``)."""
+        return self.drag
+
+    @linear_damping.setter
+    def linear_damping(self, value: float):
+        self.drag = float(value)
+
+    @property
+    def angular_damping(self) -> float:
+        """Angular damping (Unity 6.7 alias for ``angular_drag``)."""
+        return self.angular_drag
+
+    @angular_damping.setter
+    def angular_damping(self, value: float):
+        self.angular_drag = float(value)
 
     @property
     def angular_velocity(self):

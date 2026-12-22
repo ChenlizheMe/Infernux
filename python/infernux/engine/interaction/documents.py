@@ -219,6 +219,7 @@ class DocumentActionResult:
     status: DocumentActionStatus
     message: str = ""
     durable_file_state: Any = field(default=None, repr=False, compare=False)
+    content_reconciled: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -727,6 +728,7 @@ class DocumentRegistry:
         stable_id: str = "",
         key: Optional[DocumentKey] = None,
         resource_path: str = "",
+        durable_file_state=None,
         revision: int = 0,
         saved_revision: Optional[int] = None,
         external_revision: int = 0,
@@ -809,7 +811,8 @@ class DocumentRegistry:
             edit_revision=current_revision,
             persisted_revision=clean_revision,
             imported_disk_revision=current_external_revision,
-            durable_file_state=_capture_durable_file_state(resource_path),
+            durable_file_state=(durable_file_state if durable_file_state is not None
+                                else _capture_durable_file_state(resource_path)),
             state=initial_state,
             capabilities=DocumentCapability(capabilities),
             dirty_view_ids=initial_dirty_views,
@@ -1016,6 +1019,7 @@ class DocumentRegistry:
         *,
         stable_id: str = "",
         resource_path: str = "",
+        durable_file_state=None,
         revision: int = 0,
         saved_revision: Optional[int] = None,
         capabilities: DocumentCapability = DocumentCapability.NONE,
@@ -1140,6 +1144,7 @@ class DocumentRegistry:
                 key=key,
                 stable_id=requested_stable_id,
                 resource_path=resource_path,
+                durable_file_state=durable_file_state,
                 revision=revision,
                 saved_revision=saved_revision,
                 capabilities=capabilities,
@@ -1632,7 +1637,9 @@ class DocumentRegistry:
         self._touch()
         return target
 
-    def establish_loaded_baseline(self, document_id: str, *, durable_file_state=None) -> int:
+    def establish_loaded_baseline(
+        self, document_id: str, *, durable_file_state=None, content_reconciled: bool = False,
+    ) -> int:
         """Publish content loaded from an authoritative persisted source.
 
         Loading/reloading is not a save operation.  It replaces the in-memory
@@ -1668,8 +1675,15 @@ class DocumentRegistry:
                 document.external_file_state = observed
                 document.external_revision += 1
                 document.state = DocumentState.CONFLICT
-                self._defer_clean_scene_reload(document)
-        self._touch()
+                if not content_reconciled:
+                    self._defer_clean_scene_reload(document)
+        # Loading may repair authored content after reading the disk version.
+        # Those repairs belong after its saved baseline, including when a
+        # newer external write has already put that baseline in conflict.
+        if content_reconciled:
+            self.mark_changed(document.document_id)
+        else:
+            self._touch()
         return revision
 
     def restore_saved_revision(self, document_id: str) -> int:
@@ -1944,10 +1958,10 @@ class DocumentRegistry:
     ) -> Optional[bool]:
         """Reserve one real content change before AssetManager mutates resources.
 
-        Scene documents preserve conflict arbitration because a scene owns a
-        graph of live references. Other asset documents follow the durable
-        file automatically: local drafts/pending saves are cancelled before
-        reimport and the current disk content becomes the new clean baseline.
+        Clean scene documents reload in place. Dirty scenes, pending scene
+        saves, and scene deletions retain the live graph until resolution.
+        Other asset documents follow the durable file automatically: local
+        drafts and pending saves are cancelled before reimport.
         A watcher event whose durable identity still matches every live
         baseline is a no-op. Return None while a durable identity is unavailable.
         """
@@ -1968,11 +1982,26 @@ class DocumentRegistry:
         if identity in self._external_change_preflights:
             return True
 
+        target_check_path = resource_path + ".meta" if metadata_only else resource_path
         observed_file_state = metadata_file_state if metadata_only else None
         if observed_file_state is None:
-            observed_file_state = _capture_durable_file_state(
-                resource_path + ".meta" if metadata_only else resource_path
-            )
+            observed_file_state = _capture_durable_file_state(target_check_path)
+        if not deleted:
+            try:
+                from infernux.core.document_store import DocumentStore
+
+                if DocumentStore.has_in_flight_write(target_check_path):
+                    return None
+                if (
+                    observed_file_state is not None
+                    and DocumentStore.matches_recent_self_write(target_check_path, observed_file_state)
+                ):
+                    self._clear_restored_scene_conflicts(affected)
+                    return False
+            except Exception as exc:
+                from infernux.debug import Debug
+
+                Debug.log_suppressed("DocumentRegistry.self_write_check", exc)
         content_changed = True if metadata_only else self._resource_content_changed(affected, observed_file_state)
         if content_changed is None:
             return None
@@ -2162,6 +2191,7 @@ class DocumentRegistry:
                 current.document_id,
                 durable_file_state=(file_state if file_state is not None else
                                     _capture_durable_file_state(resource_path)),
+                content_reconciled=isinstance(result, DocumentActionResult) and result.content_reconciled,
             )
         if affected:
             self._touch()
@@ -2214,6 +2244,7 @@ class DocumentRegistry:
             current.document_id,
             durable_file_state=(file_state if file_state is not None else
                                 _capture_durable_file_state(current.resource_path)),
+            content_reconciled=isinstance(result, DocumentActionResult) and result.content_reconciled,
         )
         if current.state is DocumentState.CONFLICT:
             return DocumentActionResult(
@@ -2229,6 +2260,7 @@ class DocumentRegistry:
         success: bool,
         message: str = "",
         durable_file_state=None,
+        content_reconciled: bool = False,
     ) -> DocumentActionResult:
         """Complete a controller-owned asynchronous durable reload."""
         identifier = str(document_id or "")
@@ -2245,6 +2277,7 @@ class DocumentRegistry:
                 identifier,
                 durable_file_state=(durable_file_state if durable_file_state is not None else
                                     _capture_durable_file_state(document.resource_path)),
+                content_reconciled=content_reconciled,
             )
             document = self.require(identifier)
             result = (
@@ -2345,6 +2378,7 @@ class DocumentRegistry:
         document_id: str,
         *,
         save_as: bool = False,
+        force: bool = False,
     ) -> DocumentActionResult:
         document = self.require(document_id)
         capability = DocumentCapability.SAVE_AS if save_as else DocumentCapability.SAVE
@@ -2360,7 +2394,7 @@ class DocumentRegistry:
                 DocumentActionStatus.REJECTED,
                 "the document changed outside the Editor; reload it, keep the local draft, or save a copy",
             )
-        if not save_as and not document.is_dirty:
+        if not save_as and not force and not document.is_dirty:
             from .previews import close_editor_previews
 
             close_editor_previews()
@@ -2495,12 +2529,17 @@ class DocumentRegistry:
         return DocumentActionResult(DocumentActionStatus.PENDING)
 
     def process_deferred_saves(self) -> tuple[DocumentActionResult, ...]:
-        """Run queued UI saves after the frame that requested them."""
+        """Run queued UI saves after the frame that requested them, when ready."""
         requests = tuple(self._deferred_save_requests.items())
         self._deferred_save_requests.clear()
         results = []
         for document_id, save_as in requests:
-            if self.get(document_id) is None:
+            document = self.get(document_id)
+            if document is None:
+                continue
+            ready = getattr(document.controller, "can_start_deferred_save", None)
+            if ready is not None and not ready():
+                self.defer_save(document_id, save_as=save_as)
                 continue
             results.append(self.request_save(document_id, save_as=save_as))
         return tuple(results)
@@ -2552,6 +2591,11 @@ class DocumentRegistry:
         ticket_id = self._active_save_by_document.get(str(document_id or ""))
         ticket = self._save_tickets.get(ticket_id or "")
         return ticket if ticket is not None and ticket.is_pending else None
+
+    def pending_save_titles(self) -> tuple[str, ...]:
+        """Return the documents with a queued or in-flight save."""
+        pending = self._active_save_by_document.keys() | self._deferred_save_requests.keys()
+        return tuple(self._documents[document_id].title for document_id in sorted(pending))
 
     def get_save_ticket(self, ticket_id: str) -> Optional[SaveTicket]:
         return self._save_tickets.get(str(ticket_id or ""))

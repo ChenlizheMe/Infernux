@@ -1,11 +1,12 @@
 #include <function/renderer/rhi/RhiComputeKernel.h>
+#include <function/scene/physics/inxphygpu/InxPhyGpuKernelCache.h>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include <cassert>
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 using namespace infernux::rhi;
 
@@ -21,7 +23,14 @@ namespace
 class TestDevice final : public Device
 {
   public:
-    DeviceId GetDeviceId() const noexcept override { return 1; }
+    ShaderSourceLanguage GetShaderSourceLanguage() const noexcept override
+    {
+        return ShaderSourceLanguage::SpirV;
+    }
+    DeviceId GetDeviceId() const noexcept override
+    {
+        return 1;
+    }
     DeviceCaps caps;
     std::shared_ptr<DeviceLifetime> lifetime = std::make_shared<DeviceLifetime>();
     std::set<uint32_t> live;
@@ -67,8 +76,10 @@ class TestDevice final : public Device
     }
     BufferHandle CreateBuffer(const BufferDesc &) override
     {
+        ++bufferCreations;
         return Allocate<BufferHandle>();
     }
+    uint32_t bufferCreations = 0;
     ShaderModuleHandle CreateShaderModule(const ShaderModuleDesc &) override
     {
         return Allocate<ShaderModuleHandle>();
@@ -89,6 +100,16 @@ class TestDevice final : public Device
     ComputePipelineHandle CreateComputePipeline(const ComputePipelineDesc &) override
     {
         return Allocate<ComputePipelineHandle>();
+    }
+    bool pipelinesReady = true;
+    uint32_t scheduledPipelines = 0;
+    ComputePipelinePreparation PrepareComputePipeline(const ComputePipelineDesc &) override
+    {
+        ++scheduledPipelines;
+        ComputePipelinePreparation preparation;
+        preparation.ready = [this] { return pipelinesReady; };
+        preparation.publish = [this] { return Allocate<ComputePipelineHandle>(); };
+        return preparation;
     }
     bool WriteBuffer(BufferHandle, uint64_t, const void *, uint64_t) override
     {
@@ -142,6 +163,8 @@ class TestDevice final : public Device
 class TestRecordingContext final : public ComputeRecordingContext
 {
   public:
+    std::vector<std::pair<BufferHandle, uint64_t>> indirect;
+    bool indirectDependency = false;
     ComputeCommandEncoder Compute() override
     {
         static const ComputeCommandEncoder::DispatchTable table{
@@ -149,20 +172,28 @@ class TestRecordingContext final : public ComputeRecordingContext
             [](void *, ComputePipelineHandle, uint32_t, BindGroupHandle) {},
             [](void *, ComputePipelineHandle, uint32_t, const void *) {},
             [](void *, uint32_t, uint32_t, uint32_t) {},
-            [](void *, BufferHandle, uint64_t) {},
+            [](void *context, BufferHandle buffer, uint64_t offset) {
+                static_cast<TestRecordingContext *>(context)->indirect.emplace_back(buffer, offset);
+            },
             [](void *, ComputePipelineHandle, BindGroupHandle) { return true; }};
         return {this, &table};
     }
     TransferCommandEncoder Transfer() override
     {
         static const TransferCommandEncoder::DispatchTable table{
-            [](void *, BufferHandle, BufferHandle, const BufferCopyRegion &) {},
-            nullptr, nullptr, nullptr,
+            [](void *, BufferHandle, BufferHandle, const BufferCopyRegion &) {},         nullptr, nullptr, nullptr,
             [](void *, BufferHandle, uint64_t, const void *, uint64_t) { return true; }, nullptr};
         return {this, &table};
     }
-    void PipelineBarrier(PipelineStage, Access, PipelineStage, Access) override {}
-    void Require(SubmissionTicket) override {}
+    void PipelineBarrier(PipelineStage, Access, PipelineStage destination, Access access) override
+    {
+        indirectDependency |=
+            (static_cast<uint64_t>(destination) & static_cast<uint64_t>(PipelineStage::DrawIndirect)) &&
+            (static_cast<uint64_t>(access) & static_cast<uint64_t>(Access::IndirectRead));
+    }
+    void Require(SubmissionTicket) override
+    {
+    }
 };
 
 class TestQueue final : public ComputeQueue
@@ -172,6 +203,8 @@ class TestQueue final : public ComputeQueue
     uint64_t waits = 0;
     uint64_t completed = 0;
     bool complete = true;
+    std::vector<std::pair<BufferHandle, uint64_t>> indirect;
+    bool indirectDependency = false;
     std::map<uint64_t, ComputeSubmissionResources> retained;
     ~TestQueue() override
     {
@@ -182,6 +215,8 @@ class TestQueue final : public ComputeQueue
     {
         TestRecordingContext context;
         assert(record(context));
+        indirect.insert(indirect.end(), context.indirect.begin(), context.indirect.end());
+        indirectDependency |= context.indirectDependency;
         retained.emplace(submissions + 1, std::move(resources));
         return {1, QueueRole::Compute, ++submissions};
     }
@@ -199,6 +234,10 @@ class TestQueue final : public ComputeQueue
             return;
         ++waits;
         CompleteThrough(ticket.serial);
+    }
+    bool WaitFor(SubmissionTicket ticket, uint64_t) override
+    {
+        return IsComplete(ticket);
     }
     bool IsComplete(SubmissionTicket ticket) override
     {
@@ -225,28 +264,85 @@ class TestQueue final : public ComputeQueue
     {
         return retained.size();
     }
-    uint64_t GetRetainedUploadBytes() const noexcept override { return 0; }
+    uint64_t GetRetainedUploadBytes() const noexcept override
+    {
+        return 0;
+    }
+    SubmissionTicket GetCapacityPredecessor() const noexcept override
+    {
+        return {}; // This test queue has no bounded submission pool.
+    }
+    void FailPending()
+    {
+        CompleteThrough(submissions, false);
+    }
 
   private:
-    void CompleteThrough(uint64_t serial)
+    void CompleteThrough(uint64_t serial, bool success = true)
     {
         completed = (std::max)(completed, serial);
         while (!retained.empty() && retained.begin()->first <= completed) {
             auto owner = std::move(retained.begin()->second);
             retained.erase(retained.begin());
             if (owner.receipt)
-                owner.receipt->complete = true;
+                owner.receipt->Resolve(success);
         }
     }
 };
 
 std::shared_ptr<ComputeReadback> SubmitReadback(const std::shared_ptr<ComputeBuffer> &source, uint64_t offset,
-                                               uint64_t byteSize)
+                                                uint64_t byteSize)
 {
     auto batch = PrepareComputeBatch(source->GetHost(), {}, {}, {{source, offset, byteSize}});
     auto result = batch->Readback(0);
     (void)batch->Submit();
     return result;
+}
+
+void VerifyCompletionFailure()
+{
+    TestDevice device;
+    TestQueue queue;
+    auto services = std::make_shared<ComputeHostServices>();
+    services->alive = true;
+    ComputeHost host(device, queue, services);
+    auto buffer = std::make_shared<ComputeBuffer>(host, ComputeBufferDesc{4});
+    const auto submit = [&] {
+        auto batch = PrepareComputeBatch(host, {{buffer, 0, {0, 0, 0, 0}}}, {}, {{buffer, 0, 4}});
+        assert(!batch->Readback(0)->IsComplete());
+        (void)batch->Submit();
+        return std::pair(batch->GetCompletion(), batch->Readback(0));
+    };
+
+    auto [succeeded, successfulReadback] = submit();
+    succeeded.Wait();
+    queue.complete = false;
+    auto [failed, failedReadback] = submit();
+    assert(!failed.IsComplete() && !failed.HasRetired());
+    assert(!failedReadback->IsComplete());
+    queue.FailPending();
+
+    const auto verifyFailure = [](auto &&observe) {
+        try {
+            observe();
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            assert(std::string_view(error.what()) == "Compute submission failed");
+        }
+    };
+    assert(failed.HasRetired() && !failed.GetDeviceElapsedNanoseconds());
+    verifyFailure([&] { (void)failed.IsComplete(); });
+    verifyFailure([&] { (void)failedReadback->IsComplete(); });
+    std::array<uint8_t, 4> destination{1, 2, 3, 4};
+    const auto unmodified = destination;
+    verifyFailure([&] { failedReadback->ReadInto(destination.data(), destination.size()); });
+    assert(queue.GetStatistics().hostMapCount == 0 && destination == unmodified);
+    services->alive = false;
+    verifyFailure([&] { failed.Wait(); });
+    verifyFailure([&] { failedReadback->Wait(); });
+    assert(succeeded.HasRetired() && succeeded.IsComplete());
+    assert(successfulReadback->IsComplete());
+    succeeded.Wait();
 }
 
 bool VerifyDispatchLimits()
@@ -257,10 +353,17 @@ bool VerifyDispatchLimits()
         bool valid;
     };
     const std::array<Scenario, 11> scenarios{{
-        {{1, 1, 1}, true}, {{4, 3, 2}, true},
-        {{0, 1, 1}, false}, {{1, 0, 1}, false}, {{1, 1, 0}, false},
-        {{5, 1, 1}, false}, {{1, 4, 1}, false}, {{1, 1, 3}, false},
-        {{UINT32_MAX, 1, 1}, false}, {{1, UINT32_MAX, 1}, false}, {{1, 1, UINT32_MAX}, false},
+        {{1, 1, 1}, true},
+        {{4, 3, 2}, true},
+        {{0, 1, 1}, false},
+        {{1, 0, 1}, false},
+        {{1, 1, 0}, false},
+        {{5, 1, 1}, false},
+        {{1, 4, 1}, false},
+        {{1, 1, 3}, false},
+        {{UINT32_MAX, 1, 1}, false},
+        {{1, UINT32_MAX, 1}, false},
+        {{1, 1, UINT32_MAX}, false},
     }};
     unsigned passed = 0, failed = 0;
     for (int path = 0; path < 3; ++path) {
@@ -275,7 +378,8 @@ bool VerifyDispatchLimits()
                 auto kernel = std::make_shared<ComputeKernel>(host, spirv, 5, 1, 0);
                 try {
                     if (path == 0) {
-                        kernel->Dispatch({buffer}, nullptr, 0, scenario.groups[0], scenario.groups[1], scenario.groups[2]);
+                        kernel->Dispatch({buffer}, nullptr, 0, scenario.groups[0], scenario.groups[1],
+                                         scenario.groups[2]);
                     } else {
                         ComputeDispatchDesc invalid;
                         invalid.kernel = kernel;
@@ -297,8 +401,8 @@ bool VerifyDispatchLimits()
                 }
             }
             queue.Collect();
-            const bool correct = rejected == !scenario.valid && queue.submissions == (scenario.valid ? 1u : 0u) &&
-                                 device.live.empty();
+            const bool correct =
+                rejected == !scenario.valid && queue.submissions == (scenario.valid ? 1u : 0u) && device.live.empty();
             if (correct)
                 ++passed;
             else {
@@ -312,12 +416,149 @@ bool VerifyDispatchLimits()
     std::cout << "Compute dispatch limits: passed=" << passed << " failed=" << failed << '\n';
     return failed == 0;
 }
+
+void VerifyIndirectLifetime()
+{
+    TestDevice device;
+    TestQueue queue;
+    queue.complete = false;
+    ComputeHost host(device, queue);
+    {
+        const uint32_t spirv[] = {0x07230203u, 0, 0, 0, 0};
+        auto kernel = std::make_shared<ComputeKernel>(host, spirv, 5, 1, 0);
+        auto output = std::make_shared<ComputeBuffer>(host, ComputeBufferDesc{4, ComputeScalarType::UInt32});
+        auto arguments = std::make_shared<ComputeBuffer>(
+            host, ComputeBufferDesc{4, ComputeScalarType::UInt32, 1, BufferUsageFlags::Indirect});
+        ComputeDispatchDesc consumer;
+        consumer.kernel = kernel;
+        consumer.buffers = {output};
+        consumer.bufferAccesses = {ComputeBufferAccess::Write};
+        consumer.proof = ComputeDispatchProof{{}, {{0, 0, 16}}};
+        consumer.indirectArguments = ComputeIndirectArguments{arguments, 4};
+        const auto rejects = [](auto &&operation) {
+            bool rejected = false;
+            try {
+                operation();
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            } catch (const std::out_of_range &) {
+                rejected = true;
+            }
+            assert(rejected);
+        };
+        for (const uint64_t offset : {uint64_t{2}, uint64_t{8}}) {
+            auto invalid = consumer;
+            invalid.indirectArguments->offset = offset;
+            rejects([&] { (void)PrepareComputeBatch(host, {}, {invalid}); });
+        }
+        auto invalid = consumer;
+        invalid.indirectArguments->buffer = output; // No Indirect allocation usage.
+        rejects([&] { (void)PrepareComputeBatch(host, {}, {invalid}); });
+        invalid = consumer;
+        invalid.buffers = {arguments}; // One WebGPU usage scope cannot write its command buffer.
+        rejects([&] { (void)PrepareComputeBatch(host, {}, {invalid}); });
+        rejects([&] { (void)PrepareComputeBatch(host, {}, {consumer})->Submit(); });
+        assert(queue.submissions == 0);
+
+        ComputeDispatchDesc producer;
+        producer.kernel = kernel;
+        producer.buffers = {arguments};
+        producer.bufferAccesses = {ComputeBufferAccess::Write};
+        producer.proof = ComputeDispatchProof{{}, {{0, 4, 12}}};
+        // A potentially empty consumer cannot initialize a fresh fixed output.
+        rejects([&] { (void)PrepareComputeBatch(host, {}, {producer, consumer})->Submit(); });
+        assert(queue.submissions == 0 && !output->HasInitializedRange(0, 16));
+
+        (void)SubmitComputeBatch(host, {{output, 0, std::vector<uint8_t>(16)}}, {});
+        const auto oldOutput = output->Freeze();
+        auto work = PrepareComputeBatch(host, {}, {producer, consumer});
+        auto preservation = work->PreparePreservation(64, false);
+        // Even a declared full write needs preservation: its device count may be zero.
+        assert(preservation.ready && preservation.copy);
+        auto whole = preservation.copy;
+        preservation = work->PreparePreservation(7, false);
+        assert(preservation.copy != whole && preservation.copy->GetTransferBytes() == 4);
+        assert(whole->GetTransferBytes() == 0);
+        assert(work->PreparePreservation(64, false).copy == preservation.copy);
+        (void)preservation.copy->Submit();
+        preservation = work->PreparePreservation(64, false);
+        assert(preservation.copy && preservation.copy->GetTransferBytes() == 12);
+        (void)preservation.copy->Submit();
+        preservation = work->PreparePreservation(64, false);
+        assert(preservation.ready && !preservation.copy);
+        assert(work->TrySubmit());
+        assert(output->GetBuffer() != oldOutput->GetBuffer());
+        assert(queue.indirect.size() == 1 && queue.indirect.back().first == arguments->GetBuffer());
+        assert(queue.indirect.back().second == 4 && queue.indirectDependency);
+
+        const auto oldArguments = arguments->Freeze();
+        work = PrepareComputeBatch(host, {}, {producer, consumer});
+        (void)work->Submit();
+        assert(arguments->GetBuffer() != oldArguments->GetBuffer());
+        assert(queue.indirect.size() == 2 && queue.indirect.back().first == arguments->GetBuffer());
+        assert(HasBufferUsage(arguments->GetAllocation()->GetStorageDesc().usage, BufferUsageFlags::Indirect));
+        assert(queue.waits == 0);
+    }
+    // Accepted command reads retain their allocations after all wrappers vanish.
+    assert(!device.live.empty() && queue.waits == 0);
+    queue.complete = true;
+    queue.Collect();
+    assert(device.live.empty() && queue.waits == 0);
+}
 } // namespace
 
 int main()
 {
+    VerifyCompletionFailure();
     if (!VerifyDispatchLimits())
         return 1;
+    VerifyIndirectLifetime();
+    {
+        using infernux::physics::inxphygpu::InxPhyGpuKernelCache;
+        TestDevice device;
+        TestQueue firstQueue, secondQueue;
+        ComputeHost first(device, firstQueue), second(device, secondQueue), alias(device, firstQueue);
+        infernux::ShaderEntryPointCode entry;
+        entry.name = "main";
+        entry.code.resize(20);
+        auto a = InxPhyGpuKernelCache::Acquire(first, infernux::ShaderCodeTarget::SpirV, entry, {});
+        auto b = InxPhyGpuKernelCache::Acquire(second, infernux::ShaderCodeTarget::SpirV, entry, {});
+        assert(a == InxPhyGpuKernelCache::Acquire(alias, infernux::ShaderCodeTarget::SpirV, entry, {}));
+        std::weak_ptr<ComputeKernel> firstLifetime = a, secondLifetime = b;
+        a.reset();
+        b.reset();
+        InxPhyGpuKernelCache::Clear(alias);
+        assert(firstLifetime.expired() && !secondLifetime.expired());
+        InxPhyGpuKernelCache::Clear(second);
+        assert(secondLifetime.expired() && device.live.empty());
+    }
+    {
+        TestDevice device;
+        TestQueue queue;
+        ComputeHost host(device, queue);
+        const uint32_t spirv[] = {0x07230203u, 0, 0, 0, 0};
+        const ShaderModuleDesc code{ShaderSourceLanguage::SpirV, spirv, sizeof(spirv)};
+        auto kernel = std::make_shared<ComputeKernel>(host, code, "main",
+            std::vector<ComputeBufferBinding>{{2}, {7}}, 0, ComputeKernel::PipelineCreation::FirstDispatch);
+        auto reversed = std::make_shared<ComputeKernel>(kernel, std::vector<ComputeBufferBinding>{{7}, {2}});
+        assert((reversed->GetBufferBindings() == std::vector<uint32_t>{7, 2}));
+        auto batch = PreparedComputeBatch::CreatePipelinePreparation(host, {kernel, reversed});
+        assert(!batch->IsPipelinePreparationBlocked()); // Scheduling is still useful owner work.
+        device.pipelinesReady = false;
+        assert(!batch->PreparePipelines());
+        assert(device.scheduledPipelines == 1 && queue.submissions == 0);
+        for (int poll = 0; poll < 100; ++poll)
+            assert(batch->IsPipelinePreparationBlocked());
+        assert(device.scheduledPipelines == 1); // Observing readiness never submits or republishes work.
+        device.pipelinesReady = true;
+        assert(!batch->IsPipelinePreparationBlocked()); // Completion wakes an owner publication visit.
+        assert(batch->PreparePipelines());
+        assert(!batch->RequiresPreparation() && !batch->IsPipelinePreparationBlocked());
+        assert(queue.submissions == 0);
+        assert(!batch->HasWork() && batch->GetRetainedPayloadBytes() == 0);
+        assert(device.bufferCreations == 0);
+        assert(batch->Cancel());
+    }
     TestDevice device;
     TestQueue originalQueue, replacementQueue;
     std::optional<ComputeHost> wrapper;

@@ -67,6 +67,14 @@ uint64_t ReadUint64(std::string_view bytes, size_t &cursor)
     return value;
 }
 
+int64_t ReadInt64(std::string_view bytes, size_t &cursor)
+{
+    const auto bits = ReadUint64(bytes, cursor);
+    int64_t value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 void AppendField(std::string &out, std::string_view value)
 {
     AppendUint64(out, value.size());
@@ -185,11 +193,21 @@ std::string SerializeJournal(const Journal &journal)
         AppendUint64(payload, entry.prepared.state.size);
         AppendUint64(payload, entry.prepared.state.contentHash);
         const auto &state = entry.expected;
-        AppendUint64(payload, !state ? 0 : (state->exists ? 2 : 1));
+        AppendUint64(payload, !state ? 0 : (state->exists ? (state->revision ? 3 : 2) : 1));
         if (state && state->exists) {
             AppendUint64(payload, state->size);
             AppendUint64(payload, static_cast<uint64_t>(state->modifiedNs));
             AppendUint64(payload, state->contentHash);
+            if (state->revision) {
+                const auto &revision = *state->revision;
+                AppendUint64(payload, revision.data.size);
+                AppendUint64(payload, static_cast<uint64_t>(revision.data.modified.first));
+                AppendUint64(payload, static_cast<uint64_t>(revision.data.modified.second));
+                AppendUint64(payload, revision.identity.first);
+                AppendUint64(payload, revision.identity.second);
+                AppendUint64(payload, static_cast<uint64_t>(revision.changed.first));
+                AppendUint64(payload, static_cast<uint64_t>(revision.changed.second));
+            }
         }
     }
     for (const auto &path : journal.invalidated)
@@ -230,13 +248,21 @@ Journal DeserializeJournal(std::string_view bytes)
         const uint64_t guard = ReadUint64(payload, cursor);
         if (guard == 1) {
             entry.expected = AtomicFileState{};
-        } else if (guard == 2) {
+        } else if (guard == 2 || guard == 3) {
             AtomicFileState state;
             state.exists = true;
             state.size = ReadUint64(payload, cursor);
             const uint64_t modifiedBits = ReadUint64(payload, cursor);
             std::memcpy(&state.modifiedNs, &modifiedBits, sizeof(modifiedBits));
             state.contentHash = ReadUint64(payload, cursor);
+            if (guard == 3) {
+                FileRevision revision;
+                revision.data.size = ReadUint64(payload, cursor);
+                revision.data.modified = {ReadInt64(payload, cursor), ReadInt64(payload, cursor)};
+                revision.identity = {ReadUint64(payload, cursor), ReadUint64(payload, cursor)};
+                revision.changed = {ReadInt64(payload, cursor), ReadInt64(payload, cursor)};
+                state.revision = revision;
+            }
             entry.expected = state;
         } else if (guard != 0) {
             throw std::invalid_argument("document transaction journal has an invalid baseline kind");
@@ -400,6 +426,15 @@ bool HasOutput(const AtomicFileState &actual, const AtomicFileState &expected)
     return actual.exists && actual.size == expected.size && actual.contentHash == expected.contentHash;
 }
 
+bool MatchesBaseline(AtomicFileState actual, const AtomicFileState &expected)
+{
+    // Journals written before file revisions were retained still use their
+    // original size/mtime/hash guard. New baselines keep the exact revision.
+    if (!expected.revision)
+        actual.revision.reset();
+    return actual == expected;
+}
+
 bool IsPreparedFile(const std::filesystem::path &path)
 {
     const auto type = std::filesystem::symlink_status(path).type();
@@ -426,7 +461,17 @@ void PreparePublicationSources(Journal &journal, bool recovery)
         const auto link = NativeFilePath(ToFsPath(entry.derivedPublishPath));
         if (recovery && IsPreparedFile(link))
             std::filesystem::remove(link);
-        std::filesystem::create_hard_link(stage, link);
+        std::error_code linkError;
+        std::filesystem::create_hard_link(stage, link, linkError);
+        if (linkError) {
+            // Restricted volumes can permit ordinary files but deny hard links.
+            // Retain the journal's original stage and publish an exclusive copy.
+            if (linkError != std::errc::permission_denied && linkError != std::errc::operation_not_permitted &&
+                linkError != std::errc::operation_not_supported && linkError != std::errc::function_not_supported &&
+                linkError != std::errc::cross_device_link)
+                throw std::filesystem::filesystem_error("prepare transaction publication", stage, link, linkError);
+            std::filesystem::copy_file(stage, link, std::filesystem::copy_options::none);
+        }
         entry.ownsDerivedPublishPath = true;
     }
 }
@@ -434,7 +479,7 @@ void PreparePublicationSources(Journal &journal, bool recovery)
 void CheckAuthoredBaselines(const Journal &journal)
 {
     for (const auto &entry : journal.entries) {
-        if (entry.expected && !(CaptureAtomicFileState(entry.target.absolute) == *entry.expected))
+        if (entry.expected && !MatchesBaseline(CaptureAtomicFileState(entry.target.absolute), *entry.expected))
             throw std::runtime_error("document transaction target changed since input capture: " +
                                      entry.target.absolute);
     }
@@ -462,7 +507,7 @@ void CheckRecoveryInputs(Journal &journal)
         } else if (!entry.prepared.state.exists) {
             throw std::runtime_error("transaction prepared file missing or published content changed: " +
                                      entry.target.absolute);
-        } else if (!(current == *entry.expected)) {
+        } else if (!MatchesBaseline(current, *entry.expected)) {
             throw std::runtime_error("document transaction target changed since input capture: " +
                                      entry.target.absolute);
         }

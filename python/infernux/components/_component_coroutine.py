@@ -57,17 +57,19 @@ class ComponentCoroutineMixin:
         from infernux.coroutine import CoroutineScheduler
         from infernux.engine.runtime_dispatch import current_runtime_epoch
 
-        creation_epoch = current_runtime_epoch()
-        if self._coroutine_scheduler is None:
-            self._coroutine_scheduler = CoroutineScheduler(
-                on_active_changed=self._sync_coroutine_scheduler_state,
-                creation_epoch=creation_epoch,
+        from infernux.execution import component_execution
+        with component_execution(self):
+            creation_epoch = current_runtime_epoch()
+            if self._coroutine_scheduler is None:
+                self._coroutine_scheduler = CoroutineScheduler(
+                    on_active_changed=self._sync_coroutine_scheduler_state,
+                    creation_epoch=creation_epoch,
+                )
+            coroutine = self._coroutine_scheduler.start(
+                generator,
+                owner=self,
+                epoch=creation_epoch,
             )
-        coroutine = self._coroutine_scheduler.start(
-            generator,
-            owner=self,
-            epoch=creation_epoch,
-        )
         return coroutine
 
     def stop_coroutine(self, coroutine) -> None:
@@ -86,24 +88,6 @@ class ComponentCoroutineMixin:
             self._coroutine_scheduler.stop_all()
             self._sync_coroutine_scheduler_state()
 
-    def _tick_coroutines_update(self, delta_time: float):
-        """Advance coroutine work scheduled for the Update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_update(delta_time)
-
-    def _tick_coroutines_fixed_update(self, fixed_delta_time: float):
-        """Advance coroutine work scheduled for the fixed-update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_fixed_update(fixed_delta_time)
-
-    def _tick_coroutines_late_update(self, delta_time: float):
-        """Advance coroutine work scheduled for the late-update phase."""
-        scheduler = self.__dict__.get("_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_late_update(delta_time)
-
     def _stop_coroutines_for_game_object_deactivate(self):
         """Unity stops all coroutines when the owning GameObject is deactivated."""
         if self._coroutine_scheduler is not None:
@@ -115,6 +99,10 @@ class ComponentCoroutineMixin:
     def _clear_all_instances(cls) -> None:
         """Detach registry ownership; resident objects retain their field storage."""
         instances = tuple(instance for group in cls._active_instances.values() for instance in group)
+        from infernux.engine.runtime_worlds import component_world_id
+        from infernux.lib import SceneManager
+        identity = int(SceneManager.instance()._current_runtime_world_id)
         for instance in instances:
-            instance._remove_from_active_registry()
+            if component_world_id(instance) == identity:
+                instance._remove_from_active_registry()
 

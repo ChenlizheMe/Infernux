@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 import infernux as inx
+from renderer_fixture import GameFrames
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, InxMaterial, LightShadows, RenderPipelineCallback, SceneManager, Vector3
 
@@ -71,10 +72,13 @@ def main():
             native.set_game_camera_enabled(True)
             frames = 0
             phase = 0
+            game_frames = GameFrames(native)
 
             def after_draw():
                 nonlocal frames, phase
                 try:
+                    if not game_frames.advance():
+                        return
                     frames += 1
                     errors = [e for e in console._get_visible_log_snapshot(2000)
                               if e['level'] in ('ERROR', 'FATAL')]

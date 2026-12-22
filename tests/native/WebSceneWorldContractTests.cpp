@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,47 @@ void RequireIds(const std::vector<uint64_t> &actual, std::initializer_list<uint6
     std::sort(sorted.begin(), sorted.end());
     assert(actual == sorted);
 }
+
+void CheckRecycledGeometryRevisions(RuntimeWorld &runtimeWorld, GameObject &object)
+{
+    SceneRenderExtractor extractor;
+    RenderWorldSnapshot world;
+    const auto capture = [&] {
+        (void)extractor.ExtractRuntimeFrame(world, runtimeWorld);
+        return world.Acquire();
+    };
+    const auto modelX = [&](const RenderWorldFrame &frame) {
+        const auto &draws = frame.DrawCalls().drawCalls;
+        const auto draw = std::find_if(draws.begin(), draws.end(),
+                                       [&](const auto &item) { return item.objectId == object.GetID(); });
+        assert(draw != draws.end());
+        return draw->worldMatrix[3].x;
+    };
+
+    auto *transform = object.GetTransform();
+    transform->SetPosition({-1.0f, 0.0f, 0.0f});
+    auto original = capture();
+    assert(modelX(*original) == -1.0f);
+    const auto *recycledSlot = original.get();
+
+    transform->SetPosition({1.0f, 0.0f, 0.0f});
+    const auto moved = capture();
+    assert(modelX(*moved) == 1.0f && modelX(*original) == -1.0f);
+    original.reset();
+    {
+        // This slot still holds its old draw calls behind the borrowed view.
+        const auto borrowed = capture();
+        assert(borrowed.get() == recycledSlot && &borrowed->DrawCalls() == &moved->DrawCalls());
+    }
+    const auto beforeReset = capture();
+    ++runtimeWorld.simulation.simulationEpoch;
+    const auto afterReset = capture();
+    assert(afterReset.get() == recycledSlot);
+    assert(afterReset->TransformRevision() == beforeReset->TransformRevision());
+    assert(modelX(*afterReset) == 1.0f && modelX(*beforeReset) == 1.0f);
+
+    transform->SetPosition({0.0f, 0.0f, 0.0f});
+}
 } // namespace
 
 int main()
@@ -73,12 +115,19 @@ int main()
     manager.Stop();
     manager.UnloadAllScenes();
 
+    // The camera, additive geometry and persistent objects share the actual
+    // runtime owner from construction through the post-Stop extraction checks.
+    auto &runtimeWorld = manager.BeginRuntimeWorld();
+    std::optional<WorldExecutionScope> runtimeScope(std::in_place, &runtimeWorld);
     Scene *sceneA = manager.CreateScene("WebWorldA");
     const AuthoredSceneObjects objectsA = PopulateScene(sceneA, "A", 1.25f);
     Scene *sceneB = manager.CreateScene("WebWorldB");
     const AuthoredSceneObjects objectsB = PopulateScene(sceneB, "B", 2.5f);
     objectsB.camera->SetDepth(-100.0f);
     manager.SetActiveScene(sceneA);
+    const bool published = manager.PublishRuntimeWorld(runtimeWorld.id);
+    assert(published);
+    CheckRecycledGeometryRevisions(runtimeWorld, *objectsA.rendered);
 
     SceneRenderExtractor extractor;
     RenderWorldSnapshot world;
@@ -96,6 +145,19 @@ int main()
                {objectsA.rendered->GetID(), objectsB.rendered->GetID()});
     assert(manager.GetActiveMeshRenderers().size() == 2);
     assert(manager.GetActiveLights().size() == 2);
+
+    const auto accepted = world.Acquire();
+    auto *transform = objectsA.rendered->GetTransform();
+    transform->SetPosition(glm::vec3(3.0f, 0.0f, 0.0f));
+    transform->SetPosition(glm::vec3(0.0f));
+    (void)extractor.ExtractCameraFrame(world, resolveWebCamera());
+    const auto unchanged = world.Acquire();
+    assert(unchanged->TransformRevision() != accepted->TransformRevision());
+    assert(unchanged->RayTransformRevision() == accepted->RayTransformRevision());
+    transform->SetPosition(glm::vec3(3.0f, 0.0f, 0.0f));
+    (void)extractor.ExtractCameraFrame(world, resolveWebCamera());
+    assert(world.Acquire()->RayTransformRevision() != unchanged->RayTransformRevision());
+    transform->SetPosition(glm::vec3(0.0f));
 
     manager.SetActiveScene(sceneB);
     assert(resolveWebCamera() == objectsB.camera);
@@ -172,5 +234,8 @@ int main()
     assert(emptyFrame && emptyFrame->DrawCalls().drawCalls.empty());
 
     manager.UnloadAllScenes();
+    runtimeScope.reset();
+    const bool retired = manager.CollectRetiredRuntimeWorlds();
+    assert(retired);
     return 0;
 }

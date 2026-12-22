@@ -3,6 +3,7 @@
 from infernux.batch import ComponentFieldBatch
 from infernux.components.fields import SerializedFieldDescriptor
 from infernux.lib import Vector2
+from .enums import UILayoutSizing
 
 
 class RectField(SerializedFieldDescriptor):
@@ -92,7 +93,7 @@ class RectFieldBatch(ComponentFieldBatch):
     def write(self, data):
         from infernux.batch import _get_np
         from infernux.components._component_lifecycle import notify_runtime_component_values
-        from .inx_ui_screen_component import _invalidate_rect_cache
+        from .inx_ui_screen_component import _invalidate_rect_cache, _layout_canvas
         from .ui_render_revision import mark_runtime_ui_dirty
         np = _get_np()
         values = np.asarray(data)
@@ -102,7 +103,8 @@ class RectFieldBatch(ComponentFieldBatch):
             raise ValueError(f'batch data cannot be safely converted from {values.dtype} to {self.dtype}')
         self._native.write(np.ascontiguousarray(values[:len(self.targets)], dtype=self.dtype))
         notify_runtime_component_values(self.targets, self.prop_name)
-        _invalidate_rect_cache()
+        for canvas in {_layout_canvas(target) for target in self.targets}:
+            _invalidate_rect_cache(canvas=canvas)
         for target in self.targets:
             mark_runtime_ui_dirty(target, subtree=True)
 
@@ -115,7 +117,7 @@ def bind_rect(component):
     owner = component._try_get_game_object()
     if owner is None:
         raise RuntimeError('Rectangle layout requires an attached GameObject')
-    from .inx_ui_screen_component import InxUIScreenComponent, _invalidate_rect_cache
+    from .inx_ui_screen_component import InxUIScreenComponent, _invalidate_rect_cache, _layout_canvas
     from .ui_canvas import UICanvas
     transform = owner.transform
     canvas = component.get_canvas()
@@ -156,7 +158,7 @@ def bind_rect(component):
             for name in ('width', 'height', 'pivot'):
                 values.pop(name, None)
     component.__dict__['_native_rect_layout'] = layout
-    _invalidate_rect_cache()
+    _invalidate_rect_cache(canvas=_layout_canvas(component))
     return layout
 
 
@@ -199,9 +201,7 @@ def _bind_bridge(owner, canvas):
 def screen_rect(component, width, height, reference_rect=None, size=None):
     """Evaluate a viewport without changing the authored native scene pose."""
     layout = bind_rect(component)
-    canvas = component.get_canvas()
-    boundary = canvas.game_object if canvas is not None else None
-    frame, parent_pivot = _screen_parent(component.game_object.get_parent(), boundary, width, height)
+    frame, parent_pivot = _screen_parent(component, width, height)
     if reference_rect is not None:
         frame = reference_rect
     px, py, pw, ph = frame
@@ -209,7 +209,6 @@ def screen_rect(component, width, height, reference_rect=None, size=None):
     rw, rh = size if size is not None else (
         component._clamp_layout_extent(rect.z, component.min_width, component.max_width),
         component._clamp_layout_extent(rect.w, component.min_height, component.max_height))
-    from .enums import UILayoutSizing
     if size is None and (component.width_sizing == UILayoutSizing.Hug or component.height_sizing == UILayoutSizing.Hug):
         desired = component._layout_desired_size()
         rw = desired[0] if component.width_sizing == UILayoutSizing.Hug else rw
@@ -220,16 +219,17 @@ def screen_rect(component, width, height, reference_rect=None, size=None):
             py + ph * (1 - parent_pivot.y) - position.y - rh * (1 - pivot.y), rw, rh)
 
 
-def _screen_parent(owner, boundary, width, height):
-    if owner is None or (boundary is not None and owner.id == boundary.id):
-        return (0., 0., float(width), float(height)), Vector2(.5, .5)
-    from .inx_ui_screen_component import InxUIScreenComponent
-    parent_ui = next((c for c in owner.get_py_components() if isinstance(c, InxUIScreenComponent)), None)
-    if parent_ui is not None:
-        return parent_ui.get_rect(width, height), parent_ui.pivot
-    frame, pivot = _screen_parent(owner.get_parent(), boundary, width, height)
-    px, py, pw, ph = frame
-    layout = owner.transform._rect_layout
-    rect, position = layout._resolve_parent(Vector2(pw, ph), pivot)
-    return (px + pw * pivot.x + position.x + rect.x,
-            py + ph * (1 - pivot.y) - position.y - rect.y - rect.w, rect.z, rect.w), layout.pivot
+def _screen_parent(component, width, height):
+    parent, bridges = component._screen_parent_path()
+    if parent is None:
+        frame, pivot = (0., 0., float(width), float(height)), Vector2(.5, .5)
+    else:
+        frame, pivot = parent.get_rect(width, height), parent.pivot
+    for bridge in bridges:
+        px, py, pw, ph = frame
+        layout = bridge.transform._rect_layout
+        rect, position = layout._resolve_parent(Vector2(pw, ph), pivot)
+        frame = (px + pw * pivot.x + position.x + rect.x,
+                 py + ph * (1 - pivot.y) - position.y - rect.y - rect.w, rect.z, rect.w)
+        pivot = layout.pivot
+    return frame, pivot

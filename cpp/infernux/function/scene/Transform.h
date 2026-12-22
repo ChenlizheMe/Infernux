@@ -16,6 +16,8 @@
 namespace infernux
 {
 
+class PhysicsWorld;
+
 /**
  * @brief Transform component for position, rotation, and scale.
  *
@@ -58,16 +60,10 @@ class Transform : public Component
     /// @brief Get position in local (parent) space
     [[nodiscard]] glm::vec3 GetLocalPosition() const
     {
-        auto &store = TransformECSStore::Instance();
+        EnsureCpuPhysicsPose();
+        auto &store = *m_store;
         if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldPositionOverride(m_ecsHandle)) {
-            const glm::vec3 world = store.GetCachedWorldPosition(m_ecsHandle.index);
-            const Transform *parent = GetParentTransformSafe();
-            const auto local = parent ? parent->InverseTransformPoint(world) : world;
-            if (store.GetRectLayout(m_ecsHandle)) {
-                store.ResolveRectLocalPosition(m_ecsHandle, local);
-                return store.GetLocalPosition(m_ecsHandle);
-            }
-            return local;
+            return store.GetFrameDerivedLocalPosition(m_ecsHandle.index);
         }
         return store.GetLocalPosition(m_ecsHandle);
     }
@@ -77,7 +73,7 @@ class Transform : public Component
     {
         if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
             return;
-        auto &store = TransformECSStore::Instance();
+        auto &store = *m_store;
         store.SetLocalPosition(m_ecsHandle, position);
         store.RecordLocalPoseWrite(m_ecsHandle, true, false);
         store.SetDirty(m_ecsHandle, true);
@@ -123,7 +119,8 @@ class Transform : public Component
     /// @brief Get rotation as Euler angles (degrees) in local space
     [[nodiscard]] glm::vec3 GetLocalEulerAngles() const
     {
-        auto &store = TransformECSStore::Instance();
+        EnsureCpuPhysicsPose();
+        auto &store = *m_store;
         if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldRotationOverride(m_ecsHandle)) {
             if (!GetParentTransformSafe() && store.GetWorldEulerExact(m_ecsHandle))
                 return ToPublicEulerAngles(store.GetCachedWorldEulerAngles(m_ecsHandle));
@@ -190,12 +187,15 @@ class Transform : public Component
 
     [[nodiscard]] glm::vec3 GetLocalScale() const
     {
-        return TransformECSStore::Instance().GetLocalScale(m_ecsHandle);
+        return m_store->GetLocalScale(m_ecsHandle);
     }
     void SetLocalScale(const glm::vec3 &scale)
     {
-        auto &store = TransformECSStore::Instance();
-        store.SetLocalScale(m_ecsHandle, scale);
+        auto &store = *m_store;
+        if (store.IsFrameCacheActiveFor(m_ecsHandle))
+            store.SetCachedLocalScale(m_ecsHandle.index, scale);
+        else
+            store.SetLocalScale(m_ecsHandle, scale);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(false);
     }
@@ -217,7 +217,7 @@ class Transform : public Component
     /// of the skeletal animator's single `submit_animation_pose` call.
     void SetLocalTRS(const glm::vec3 &position, const glm::vec3 &euler, const glm::vec3 &scale)
     {
-        auto &store = TransformECSStore::Instance();
+        auto &store = *m_store;
         store.SetLocalPosition(m_ecsHandle, position);
         store.SetLocalEulerAngles(m_ecsHandle, euler);
         store.SetLocalRotation(m_ecsHandle, EulerYXZToQuat(euler));
@@ -231,7 +231,7 @@ class Transform : public Component
     /// @brief Aliases — GetScale/SetScale map to local scale (Unity convention)
     [[nodiscard]] glm::vec3 GetScale() const
     {
-        return TransformECSStore::Instance().GetLocalScale(m_ecsHandle);
+        return m_store->GetLocalScale(m_ecsHandle);
     }
     void SetScale(const glm::vec3 &s)
     {
@@ -366,12 +366,12 @@ class Transform : public Component
     /// @brief Rotate by Euler angles (degrees) in local space. Unity: transform.Rotate(euler)
     void Rotate(const glm::vec3 &euler)
     {
-        auto &store = TransformECSStore::Instance();
+        auto &store = *m_store;
         glm::quat deltaRotation = EulerYXZToQuat(euler);
         glm::quat newRot = GetLocalRotation() * deltaRotation;
+        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetLocalRotation(m_ecsHandle, newRot);
         store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
@@ -380,12 +380,12 @@ class Transform : public Component
     /// @brief Rotate around a local axis by angle (degrees). Unity: transform.Rotate(axis, angle)
     void Rotate(const glm::vec3 &axis, float angle)
     {
-        auto &store = TransformECSStore::Instance();
+        auto &store = *m_store;
         glm::quat deltaRotation = glm::angleAxis(glm::radians(angle), glm::normalize(axis));
         glm::quat newRot = GetLocalRotation() * deltaRotation;
+        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetLocalRotation(m_ecsHandle, newRot);
         store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
@@ -429,11 +429,12 @@ class Transform : public Component
     /// @brief Get local transformation matrix (from local position/rotation/scale)
     [[nodiscard]] glm::mat4 GetLocalMatrix() const
     {
-        const auto &store = TransformECSStore::Instance();
-        glm::mat4 translation = glm::translate(glm::mat4(1.0f), GetLocalPosition());
-        glm::mat4 rotation = glm::mat4_cast(GetLocalRotation());
-        glm::mat4 scale = glm::scale(glm::mat4(1.0f), store.GetLocalScale(m_ecsHandle));
-        return translation * rotation * scale;
+        const auto &store = *m_store;
+        const glm::mat3 r = glm::mat3_cast(GetLocalRotation());
+        const glm::vec3 &s = store.GetLocalScale(m_ecsHandle);
+        const glm::vec3 p = GetLocalPosition();
+        return glm::mat4(glm::vec4(r[0] * s.x, 0.0f), glm::vec4(r[1] * s.y, 0.0f), glm::vec4(r[2] * s.z, 0.0f),
+                         glm::vec4(p, 1.0f));
     }
 
     /// @brief Get world transformation matrix (considering parent hierarchy). Unity: transform.localToWorldMatrix
@@ -451,19 +452,30 @@ class Transform : public Component
     /// @brief Check if transform has been modified. Unity: transform.hasChanged
     [[nodiscard]] bool HasChanged() const
     {
-        return TransformECSStore::Instance().GetDirty(m_ecsHandle);
+        return m_store->GetDirty(m_ecsHandle);
     }
 
     /// @brief Clear changed flag. Unity: transform.hasChanged = false
     void SetHasChanged(bool value)
     {
-        TransformECSStore::Instance().SetDirty(m_ecsHandle, value);
+        m_store->SetDirty(m_ecsHandle, value);
     }
 
     [[nodiscard]] TransformECSStore::Handle GetECSHandle() const
     {
         return m_ecsHandle;
     }
+
+    [[nodiscard]] uint32_t GetWorldMatrixSerial() const noexcept
+    {
+        return m_store->GetWorldMatrixSerial(m_ecsHandle);
+    }
+
+    [[nodiscard]] TransformECSStore &Store() const noexcept
+    {
+        return *m_store;
+    }
+    void MigrateToStore(TransformECSStore &targetStore);
 
     /// @brief Recursively invalidate cached world matrix for this transform and all children.
     void InvalidateWorldMatrix(bool clearWorldEulerExact = false) const;
@@ -487,6 +499,11 @@ class Transform : public Component
     friend class Rigidbody;
     friend class SkeletonInstance;
     friend class TransformECSStore;
+    friend class PhysicsWorld;
+
+    void EnsureCpuPhysicsPose() const;
+    void ResolveCpuPhysicsPose(PhysicsWorld &world, bool release);
+    [[nodiscard]] bool HasSimulatedLocalPose() const;
 
     [[nodiscard]] glm::quat LocalRotationToWorld(const glm::quat &local) const;
     [[nodiscard]] glm::quat WorldRotationToLocal(const glm::quat &world) const;
@@ -590,7 +607,11 @@ class Transform : public Component
         return QuatToEulerYXZ(q);
     }
 
+    TransformECSStore *m_store = nullptr;
     TransformECSStore::Handle m_ecsHandle;
+    uint64_t m_cpuPhysicsPoseGeneration = 0;
+    uint64_t m_cpuPhysicsPoseEpoch = UINT64_MAX;
+    uint32_t m_cpuPhysicsPoseBodyId = UINT32_MAX;
 };
 
 } // namespace infernux

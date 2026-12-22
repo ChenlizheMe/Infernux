@@ -28,6 +28,8 @@ struct SubmissionWorkItem
     std::vector<uint32_t> dependencies;
     bool forceBatchBoundary = false;
     std::string diagnosticName;
+    // Optional stage masks in dependency order. Empty uses waitStages for every edge.
+    std::vector<PipelineStage> dependencyWaitStages;
 };
 
 struct SubmissionBatchDependency
@@ -36,7 +38,7 @@ struct SubmissionBatchDependency
     PipelineStage waitStages = PipelineStage::AllCommands;
 };
 
-/// A maximal consecutive run of work targeting one device/queue/domain/view.
+/// A consecutive run targeting one device/queue/domain/view and wait scope.
 /// queuePredecessor expresses serial ordering on the same native queue;
 /// waitsFor contains only dependencies that require cross-queue synchronization.
 struct SubmissionBatch

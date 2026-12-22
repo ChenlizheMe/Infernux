@@ -770,8 +770,8 @@ def _build_installer(
         _font_data_option(packaging_dir),
         f"--include-data-file={payload_archive}=payload/{HUB_PAYLOAD_ARCHIVE}",
     ]
-    if os.name == "nt":
-        command.append("--windows-uac-admin")
+    # Modern Per-User installer defaults to asInvoker (Medium IL, zero UAC prompt).
+    # Machine-wide (--all-users) dynamically requests UAC elevation via ShellExecuteW("runas").
     command.append(str(packaging_dir / "installer_gui.py"))
     process_env = _nuitka_build_environment(build_env, build_dir)
     process_env = dict(os.environ if process_env is None else process_env)

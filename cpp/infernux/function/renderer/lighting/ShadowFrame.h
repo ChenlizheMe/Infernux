@@ -18,7 +18,19 @@ namespace infernux::lighting
 {
 
 constexpr uint32_t MaxShadowViews = 64;
+constexpr uint32_t MaxShadowCullingPlanes = 12;
 constexpr uint32_t DirectionalCascadeCount = 4;
+// Must cover the transition sampled by directional_view_moments.
+constexpr float DirectionalCascadeBlendFraction = 0.1f;
+
+/// Per-pass shader data shared by all raster backends. Keep this declaration
+/// in sync with InxShadowParameters in the compiler's geometry module.
+struct alignas(16) ShadowPassParameters
+{
+    glm::vec4 lightVector{};
+    glm::vec4 atlasViewport{};
+};
+static_assert(sizeof(ShadowPassParameters) == 32);
 
 struct ShadowDepthRange
 {
@@ -185,7 +197,21 @@ struct ShadowView
     // (particle billboards) reuse it to face the light in the caster pass.
     glm::vec3 viewRight{1.0f, 0.0f, 0.0f};
     glm::vec3 viewUp{0.0f, 1.0f, 0.0f};
+    // Optional tight world-space bounding sphere (xyz = center, w = radius^2; w <= 0 disables).
+    glm::vec4 cullingSphere{0.0f};
+    // Optional inward half-space planes (xyz = unit inward normal, w = offset: dot(n, p) + w >= 0)
+    // enclosing the camera frustum slice extruded upstream toward -rayDirection.
+    std::array<glm::vec4, MaxShadowCullingPlanes> cullingPlanes{};
+    uint32_t cullingPlaneCount = 0;
     uint32_t cullingMask = 0xffffffffu;
+
+    [[nodiscard]] ShadowPassParameters PassParameters() const noexcept
+    {
+        const float halfExtent = 0.5f * static_cast<float>(atlas.InnerSize());
+        return {glm::vec4(lightVector, lightVectorIsPosition ? 1.0f : 0.0f),
+                {halfExtent, halfExtent, static_cast<float>(atlas.x + atlas.guard) + halfExtent,
+                 static_cast<float>(atlas.y + atlas.guard) + halfExtent}};
+    }
 };
 
 struct ShadowLightAssignment
@@ -246,6 +272,10 @@ struct ShadowCamera
 /// meter-sized texels. Scenes viewed from afar scale the cap with the
 /// nearest visible receiver so distant-only content keeps its shadows.
 constexpr float MaxStableShadowDistance = 200.0f;
+/// The first split never starts closer than this. Below about a metre the
+/// camera sees a few receivers at most; a logarithmic split that started at
+/// the near clip would spend most of cascade 0 on centimetres of empty space.
+constexpr float MinShadowCascadeNear = 1.0f;
 
 [[nodiscard]] inline std::array<float, 5> AdaptiveCascadeSplits(float nearClip, const ShadowDepthRange &visibleRange,
                                                                 float cameraFarClip)
@@ -262,30 +292,28 @@ constexpr float MaxStableShadowDistance = 200.0f;
     const float distanceCap = std::max(MaxStableShadowDistance, visibleNear * 4.0f);
     const float shadowFar = glm::clamp(visibleFar * 1.1f, nearClip + 0.01f, std::min(distanceCap, cameraFarClip));
     // Anchor the first cascade near the closest visible receiver instead of
-    // the camera near plane. When the camera looks at a distant band of
-    // content (empty foreground), starting at the near plane would spend the
-    // dense cascades on empty meters. The 0.5 factor keeps margin for content
-    // that moves toward the camera between two frames.
+    // the camera near plane, so an empty foreground does not consume cascade
+    // resolution. The 0.5 factor keeps margin for content moving closer.
     const float shadowNear = glm::clamp(std::max(nearClip, visibleNear * 0.5f), nearClip, shadowFar * 0.5f);
-    const float distributionNear = glm::clamp(visibleNear, shadowNear, shadowFar * 0.8f);
 
-    // Practical split scheme: a logarithmic distribution concentrates
-    // resolution near the camera, the uniform term bounds how much of the
-    // range the far cascades have to swallow. The blend adapts to the range
-    // ratio: a shallow scene (e.g. 15 m of visible depth) distributes almost
-    // uniformly, because a log split would spend the two half-atlas cascades
-    // on millimeter texels in the first few meters while the far cascades —
-    // where most receivers actually sit — blur out. Deep ranges keep the
-    // log-heavy blend so close-up shadows stay dense.
-    const float rangeRatio = shadowFar / std::max(distributionNear, 0.001f);
-    const float lambda = glm::clamp(0.35f + 0.13f * (std::log2(rangeRatio) - 3.0f), 0.35f, 0.75f);
+    // Aliasing is the ratio between a shadow texel and the screen pixel it
+    // lands on. A pixel grows linearly with view depth, and a cascade's texel
+    // grows with its far depth, so a split with a constant far/near ratio per
+    // cascade (logarithmic) gives every cascade the same worst-case ratio at
+    // its near edge. Any uniform blend makes the last cascade far longer than
+    // the others: at 200 m it covered 67-200 m and its near receivers saw
+    // texels 35-50x a pixel, the distant staircase edges. The pure log split
+    // keeps the worst case near 5x across the whole range. Its origin is
+    // clamped to MinShadowCascadeNear so the first cascade is not wasted on
+    // the few centimetres in front of the lens.
+    const float distributionNear =
+        glm::clamp(std::max(visibleNear, MinShadowCascadeNear), shadowNear, shadowFar * 0.25f);
     std::array<float, 5> splits{};
     splits[0] = shadowNear;
     for (uint32_t index = 1; index < DirectionalCascadeCount; ++index) {
         const float ratio = static_cast<float>(index) / static_cast<float>(DirectionalCascadeCount);
         const float logarithmic = distributionNear * std::pow(shadowFar / distributionNear, ratio);
-        const float uniform = distributionNear + (shadowFar - distributionNear) * ratio;
-        splits[index] = std::max(glm::mix(uniform, logarithmic, lambda), splits[index - 1] + 0.001f);
+        splits[index] = std::max(logarithmic, splits[index - 1] + 0.001f);
     }
     splits.back() = std::max(shadowFar, splits[DirectionalCascadeCount - 1] + 0.001f);
     return splits;
@@ -311,45 +339,74 @@ constexpr float MaxStableShadowDistance = 200.0f;
             farCenter - camera.right * farHalfWidth + camera.up * farHalfHeight};
 }
 
+[[nodiscard]] inline float DirectionalCascadeCoverageNear(const std::array<float, 5> &splits, uint32_t cascade,
+                                                          float projectionNear) noexcept
+{
+    if (cascade == 0)
+        return projectionNear;
+    const float previousSpan = splits[cascade] - splits[cascade - 1];
+    return std::max(projectionNear,
+                    splits[cascade] - std::max(0.0001f, previousSpan * DirectionalCascadeBlendFraction));
+}
+
 [[nodiscard]] inline ShadowView BuildStableDirectionalCascade(uint64_t lightId, uint32_t cascade,
                                                               const std::array<glm::vec3, 8> &corners,
                                                               glm::vec3 rayDirection, float splitNear, float splitFar,
                                                               const ShadowAtlasRect &atlas)
 {
-    glm::vec3 center(0.0f);
-    for (const glm::vec3 &corner : corners)
-        center += corner;
-    center /= static_cast<float>(corners.size());
-
-    float radius = 0.0f;
-    for (const glm::vec3 &corner : corners)
-        radius = std::max(radius, glm::length(corner - center));
-    radius = std::ceil(std::max(radius, 0.5f) * 16.0f) / 16.0f;
-
     rayDirection =
         glm::dot(rayDirection, rayDirection) > 0.0f ? glm::normalize(rayDirection) : glm::vec3(0.0f, -1.0f, 0.0f);
     glm::vec3 up(0.0f, 1.0f, 0.0f);
     if (std::abs(glm::dot(rayDirection, up)) > 0.99f)
         up = {0.0f, 0.0f, 1.0f};
+    // Fit both light-space axes independently. Stretching the smaller
+    // extent to a square wastes texels on that axis. Quantize each extent
+    // so small split changes keep the corresponding texel grid stable.
+    const glm::mat4 lightRotation = glm::lookAtRH(glm::vec3(0.0f), rayDirection, up);
+    glm::vec2 lightMin(std::numeric_limits<float>::max());
+    glm::vec2 lightMax(std::numeric_limits<float>::lowest());
+    glm::vec3 center(0.0f);
+    for (const glm::vec3 &corner : corners) {
+        const glm::vec2 light = glm::vec2(lightRotation * glm::vec4(corner, 1.0f));
+        lightMin = glm::min(lightMin, light);
+        lightMax = glm::max(lightMax, light);
+        center += corner;
+    }
+    center /= static_cast<float>(corners.size());
+    float depthRadius = 0.0f;
+    float maxAlongRay = 0.0f;
+    for (const glm::vec3 &corner : corners) {
+        const glm::vec3 offset = corner - center;
+        depthRadius = std::max(depthRadius, glm::length(offset));
+        maxAlongRay = std::max(maxAlongRay, glm::dot(offset, rayDirection));
+    }
+    const glm::vec2 halfExtent = 0.5f * (lightMax - lightMin);
+    // The texel-snapped center moves by up to half a texel; one texel of margin keeps the
+    // slice inside the tile after snapping.
+    const float innerTexels = static_cast<float>(std::max(atlas.InnerSize(), 1u));
+    const glm::vec2 fitted = glm::max(halfExtent * (1.0f + 2.0f / innerTexels), glm::vec2(0.5f));
+    const glm::vec2 radius = glm::exp2(glm::ceil(glm::log2(fitted) * 8.0f) / 8.0f);
 
-    const float casterMargin = std::max(radius, 20.0f);
-    const float eyeDistance = radius + casterMargin;
-    const uint32_t innerSize = std::max(atlas.InnerSize(), 1u);
-    const float worldUnitsPerTexel = (radius * 2.0f) / static_cast<float>(innerSize);
+    const float casterMargin = std::max(depthRadius, 20.0f);
+    const float eyeDistance = depthRadius + casterMargin;
+    const glm::vec2 texelWorldSize = radius * (2.0f / innerTexels);
+    const float receiverBiasMargin = std::max(1.0f, 16.0f * std::max(texelWorldSize.x, texelWorldSize.y));
+    const float downstreamExtent =
+        glm::exp2(glm::ceil(glm::log2(std::max(maxAlongRay + receiverBiasMargin, 0.5f)) * 8.0f) / 8.0f);
 
     // Quantize in an origin-anchored light coordinate system. A look-at view
     // centered on the cascade always transforms its own center to (0, 0), so
     // snapping that value is a no-op and leaves the cascade shimmering.
-    const glm::mat4 lightRotation = glm::lookAtRH(glm::vec3(0.0f), rayDirection, up);
     glm::vec3 centerInLight = glm::vec3(lightRotation * glm::vec4(center, 1.0f));
-    centerInLight.x = std::round(centerInLight.x / worldUnitsPerTexel) * worldUnitsPerTexel;
-    centerInLight.y = std::round(centerInLight.y / worldUnitsPerTexel) * worldUnitsPerTexel;
+    const glm::vec2 snappedCenter = glm::round(0.5f * (lightMin + lightMax) / texelWorldSize) * texelWorldSize;
+    centerInLight.x = snappedCenter.x;
+    centerInLight.y = snappedCenter.y;
     const glm::vec3 snappedWorldCenter = glm::vec3(glm::inverse(lightRotation) * glm::vec4(centerInLight, 1.0f));
     const glm::mat4 view = glm::lookAtRH(snappedWorldCenter - rayDirection * eyeDistance, snappedWorldCenter, up);
 
     const float nearPlane = 0.1f;
-    const float farPlane = eyeDistance + radius + casterMargin;
-    const glm::mat4 projection = glm::orthoRH_ZO(-radius, radius, -radius, radius, farPlane, nearPlane);
+    const float farPlane = eyeDistance + downstreamExtent;
+    const glm::mat4 projection = glm::orthoRH_ZO(-radius.x, radius.x, -radius.y, radius.y, farPlane, nearPlane);
     ShadowView result{};
     result.lightId = lightId;
     result.type = ShadowViewType::DirectionalCascade;
@@ -358,12 +415,91 @@ constexpr float MaxStableShadowDistance = 200.0f;
     result.atlas = atlas;
     result.nearPlane = nearPlane;
     result.farPlane = farPlane;
-    result.worldUnitsPerTexel = worldUnitsPerTexel;
+    result.worldUnitsPerTexel = std::max(texelWorldSize.x, texelWorldSize.y);
     result.splitNear = splitNear;
     result.splitFar = splitFar;
     result.lightVector = -rayDirection;
     result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
     result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+
+    // Build exact convex hull planes of the camera frustum slice extruded upstream along
+    // -rayDirection, inflated by maximum PCSS search footprint + procedural vertex sway margin.
+    constexpr std::array<std::array<uint8_t, 4>, 6> kFaces = {{
+        {0, 1, 2, 3}, // near
+        {4, 7, 6, 5}, // far
+        {0, 4, 5, 1}, // bottom
+        {2, 6, 7, 3}, // top
+        {0, 3, 7, 4}, // left
+        {1, 5, 6, 2}, // right
+    }};
+    struct EdgeAdjacency
+    {
+        uint8_t v0, v1, faceA, faceB;
+    };
+    constexpr std::array<EdgeAdjacency, 12> kEdges = {{
+        {0, 1, 0, 2},
+        {1, 2, 0, 5},
+        {2, 3, 0, 3},
+        {3, 0, 0, 4},
+        {4, 5, 1, 2},
+        {5, 6, 1, 5},
+        {6, 7, 1, 3},
+        {7, 4, 1, 4},
+        {0, 4, 2, 4},
+        {1, 5, 2, 5},
+        {2, 6, 3, 5},
+        {3, 7, 3, 4},
+    }};
+
+    const float guardWorld = 26.0f * result.worldUnitsPerTexel + 0.5f;
+    std::array<glm::vec3, 6> faceNormals{};
+    std::array<float, 6> faceOffsets{};
+    std::array<bool, 6> faceOpenedUpstream{};
+    bool validSlicePolyhedron = true;
+    for (size_t f = 0; f < kFaces.size(); ++f) {
+        const glm::vec3 &p0 = corners[kFaces[f][0]];
+        const glm::vec3 &p1 = corners[kFaces[f][1]];
+        const glm::vec3 &p2 = corners[kFaces[f][2]];
+        glm::vec3 n = glm::cross(p1 - p0, p2 - p0);
+        const float lenSq = glm::dot(n, n);
+        if (!(lenSq > 1.0e-12f)) {
+            validSlicePolyhedron = false;
+            break;
+        }
+        n *= 1.0f / std::sqrt(lenSq);
+        if (glm::dot(n, center - p0) < 0.0f)
+            n = -n;
+        if (glm::dot(n, center - p0) <= 1.0e-4f) {
+            validSlicePolyhedron = false;
+            break;
+        }
+        faceNormals[f] = n;
+        faceOffsets[f] = -glm::dot(n, p0) + guardWorld;
+        faceOpenedUpstream[f] = glm::dot(n, rayDirection) > 1.0e-6f;
+    }
+    if (validSlicePolyhedron) {
+        for (size_t f = 0; f < kFaces.size(); ++f) {
+            if (!faceOpenedUpstream[f] && result.cullingPlaneCount < MaxShadowCullingPlanes) {
+                result.cullingPlanes[result.cullingPlaneCount++] = glm::vec4(faceNormals[f], faceOffsets[f]);
+            }
+        }
+        for (const auto &edge : kEdges) {
+            if (faceOpenedUpstream[edge.faceA] == faceOpenedUpstream[edge.faceB])
+                continue;
+            const glm::vec3 &v0 = corners[edge.v0];
+            const glm::vec3 e = corners[edge.v1] - v0;
+            glm::vec3 n = glm::cross(e, rayDirection);
+            const float lenSq = glm::dot(n, n);
+            if (!(lenSq > 1.0e-12f))
+                continue;
+            n *= 1.0f / std::sqrt(lenSq);
+            if (glm::dot(n, center - v0) < 0.0f)
+                n = -n;
+            if (result.cullingPlaneCount < MaxShadowCullingPlanes) {
+                result.cullingPlanes[result.cullingPlaneCount++] = glm::vec4(n, -glm::dot(n, v0) + guardWorld);
+            }
+        }
+    }
     return result;
 }
 
@@ -403,6 +539,21 @@ constexpr float MaxStableShadowDistance = 200.0f;
     result.lightVectorIsPosition = true;
     result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
     result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+    const float tanHalfFov = std::tan(fov * 0.5f);
+    const float cosAlpha = 1.0f / std::sqrt(1.0f + 2.0f * tanHalfFov * tanHalfFov);
+    constexpr float kInvSqrt2 = 0.7071067811865475f;
+    glm::vec3 sphereCenter = position;
+    float sphereRadius = farPlane;
+    if (cosAlpha >= kInvSqrt2) {
+        const float offset = farPlane / (2.0f * cosAlpha);
+        sphereCenter = position + rayDirection * offset;
+        sphereRadius = offset;
+    } else if (cosAlpha > 0.0f) {
+        const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
+        sphereCenter = position + rayDirection * (farPlane * cosAlpha);
+        sphereRadius = farPlane * sinAlpha;
+    }
+    result.cullingSphere = glm::vec4(sphereCenter, sphereRadius * sphereRadius * 1.0001f);
     return result;
 }
 
@@ -434,6 +585,7 @@ constexpr float MaxStableShadowDistance = 200.0f;
         result.lightVectorIsPosition = true;
         result.viewRight = glm::vec3(view[0][0], view[1][0], view[2][0]);
         result.viewUp = glm::vec3(view[0][1], view[1][1], view[2][1]);
+        result.cullingSphere = glm::vec4(position, farPlane * farPlane * 1.0001f);
     }
     return views;
 }

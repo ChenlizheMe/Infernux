@@ -9,6 +9,7 @@ from infernux.engine.interaction.previews import PreviewService
 from infernux.lib import SceneManager, Vector3
 from infernux.ui import UIText
 from test_plugin_preload_failures import package_project
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 
 @pytest.fixture
@@ -35,9 +36,9 @@ def previews(engine, monkeypatch):
 
 
 def test_preview_restores_transform_ui_and_existing_character_state(scene, previews, engine):
-    from infernux.resources import engine_font_path
+    from infernux.resources import engine_font_cjk_path, engine_font_path, engine_mono_font_path
 
-    engine.set_gui_font(engine_font_path, 18)
+    engine.set_gui_fonts(engine_font_path, engine_font_cjk_path, engine_mono_font_path, 18)
     owner = scene.create_game_object("Preview target")
     text = owner.add_component(UIText)
     text.text = "A中"
@@ -68,20 +69,21 @@ def test_preview_restores_transform_ui_and_existing_character_state(scene, previ
 
 def test_preview_material_keeps_other_material_autosaves_working(tmp_path, previews):
     first, second = Material.create_unlit("Preview"), Material.create_unlit("Authoring")
+    first.set_color("base_color", 1, 1, 1, 1)
     first_path, second_path = tmp_path / "first.mat", tmp_path / "second.mat"
     assert first.save(str(first_path)) and second.save(str(second_path))
     before = first_path.read_bytes()
     scope = previews.begin("material-panel")
     scope.capture_material(first)
     scope.set(first, "alpha_clip_threshold", 0.6)
-    first.set_color("baseColor", 1, 0, 0, 1)
-    second.set_color("baseColor", 0, 1, 0, 1)
+    first.set_color("base_color", 1, 0, 0, 1)
+    second.set_color("base_color", 0, 1, 0, 1)
     second.flush()
     Material.flush_all_pending()
     assert first_path.read_bytes() == before
-    assert second.get_color("baseColor") == (0, 1, 0, 1)
+    assert second.get_color("base_color") == (0, 1, 0, 1)
     scope.close()
-    assert first.get_color("baseColor") == (1, 1, 1, 1)
+    assert first.get_color("base_color") == (1, 1, 1, 1)
     assert first_path.read_bytes() == before and not first._preview_active
 
 
@@ -128,14 +130,9 @@ def test_deleted_target_retires_preview_update(scene, previews, engine):
     assert not previews._claims
 
 
-def test_runtime_cannot_open_an_editor_preview(scene, previews):
-    manager = SceneManager.instance()
-    manager.play()
-    try:
-        with pytest.raises(RuntimeError, match="Edit mode"):
-            previews.begin("game")
-    finally:
-        manager.stop()
+def test_runtime_cannot_open_an_editor_preview(previews, simulation):
+    with pytest.raises(RuntimeError, match="Edit mode"):
+        previews.begin("game")
 
 
 def test_plugin_reload_and_disable_restore_owned_preview(scene, previews, package_project):

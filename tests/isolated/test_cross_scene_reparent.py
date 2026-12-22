@@ -56,7 +56,8 @@ def exercise(project, scenario, layout, *options):
     from infernux.components import InxComponent
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     (project / "Assets").mkdir(parents=True)
     (project / "ProjectSettings").mkdir()
@@ -88,14 +89,10 @@ def exercise(project, scenario, layout, *options):
         def on_destroy(self):
             events.append(["destroy", self.game_object.name])
 
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    with engine_world(engine, project) as manager:
         source = manager.create_scene("Source")
         destination = manager.create_scene("Destination")
         manager.set_active_scene(source)
-        manager.play()
-        manager.pause()
         source_parent = source.create_game_object("OldParent")
         source_parent.transform.local_position = Vector3(3, 0, 0)
         new_parent = destination.create_game_object("NewParent")
@@ -193,11 +190,11 @@ def exercise(project, scenario, layout, *options):
             manager.set_active_scene(destination)
             manager.unload_scene(source)
             if scenario == "live_inactive":
-                manager.step()
+                fixed_step(engine, manager)
                 require(not any(event[0] == "start" for event in events), "inactive subtree started")
                 new_parent.active = True
-            manager.step()
-            manager.step()
+            fixed_step(engine, manager)
+            fixed_step(engine, manager)
             for obj in moving:
                 require(events.count(["awake", obj.name]) == 1, f"Awake replayed for {obj.name}")
                 require(events.count(["start", obj.name]) == 1, f"Start lost/replayed for {obj.name}")
@@ -211,8 +208,6 @@ def exercise(project, scenario, layout, *options):
             options=options, events=events, failures=failures,
         ), indent=2), encoding="utf-8")
         assert not failures, failures
-    finally:
-        engine.exit()
 
 
 if __name__ == "__main__":

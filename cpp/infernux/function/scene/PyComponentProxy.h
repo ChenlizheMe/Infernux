@@ -73,6 +73,8 @@ class PyComponentProxy : public Component
     // Lifecycle (forwarded to Python)
     // ========================================================================
 
+    /// Cold attachment hook; only enqueues existing Host preparation.
+    [[nodiscard]] bool RequestPhysicsActivation();
     void Awake() override;
     void OnEnable() override;
     void Start() override;
@@ -89,6 +91,7 @@ class PyComponentProxy : public Component
     void OnTriggerEnter(Collider *other) override;
     void OnTriggerStay(Collider *other) override;
     void OnTriggerExit(Collider *other) override;
+    void OnJointBreak(Joint &joint) override;
 
     // ========================================================================
     // Accessors
@@ -151,6 +154,10 @@ class PyComponentProxy : public Component
     {
         return m_overridesTriggerExit;
     }
+    [[nodiscard]] bool WantsJointBreakCallbacks() const override
+    {
+        return m_overridesJointBreak;
+    }
 
     /// Bridge Python @require_component decorator to C++ RequireComponent system.
     [[nodiscard]] std::vector<std::string> GetRequiredComponentTypes() const override;
@@ -196,10 +203,10 @@ class PyComponentProxy : public Component
     void RebindPythonMirror();
     /// Refresh already-created builtin wrappers after native ownership moves.
     static void RebindBuiltinComponentMirrors(const std::vector<Component *> &components);
-    /// Prepare a fresh scripting-domain instance for the next Play lifecycle.
-    /// Runtime hot reload must not call this because it intentionally keeps
-    /// Awake/Start state alive while only replacing executable method bodies.
+    /// Prepare a fresh scripting-domain instance for the next activation.
     void ResetLifecycleForPlay();
+    /// Initialize a replacement for an unavailable script after publication.
+    void InitializeRecoveredScript(bool enabled);
     /// Refresh cached Python lifecycle wrappers and native phase gates after
     /// an in-place class-body reload. This never invokes user lifecycle code.
     void RefreshPythonLifecycleDispatch();
@@ -261,6 +268,7 @@ class PyComponentProxy : public Component
     bool m_overridesTriggerEnter = true;
     bool m_overridesTriggerStay = true;
     bool m_overridesTriggerExit = true;
+    bool m_overridesJointBreak = false;
 };
 
 } // namespace infernux

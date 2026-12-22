@@ -37,11 +37,26 @@ Usage::
     scene_graph.apply_python_graph(graph.build())
 """
 
+from typing import TYPE_CHECKING
+
 from .graph import BufferHandle, BufferInput, RenderGraph, RenderPassBuilder, TextureHandle, WorkBinding, Format, DepthCompare
 from .renderer_selection import RendererSelection, DrawParameterBlock
 from .buffer_source import BufferSource, capture_buffer
 from .events import RenderEvent, events
 from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+
+if TYPE_CHECKING:
+    from .differentiable import DifferentiablePass, differentiable_pass
+
+
+def __getattr__(name: str):
+    # Ordinary render passes and Web startup do not need the compute/autograd stack.
+    if name in {"DifferentiablePass", "differentiable_pass"}:
+        from .differentiable import DifferentiablePass, differentiable_pass
+
+        globals().update(DifferentiablePass=DifferentiablePass, differentiable_pass=differentiable_pass)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def apply_result(request, targets, apply, *, required=False):
@@ -61,6 +76,8 @@ def apply_result(request, targets, apply, *, required=False):
 
 __all__ = [
     "apply_result",
+    "DifferentiablePass",
+    "differentiable_pass",
     "BufferSource",
     "capture_buffer",
     "RenderEvent",

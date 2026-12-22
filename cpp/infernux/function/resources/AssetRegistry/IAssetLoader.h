@@ -23,6 +23,8 @@ enum class AssetReloadMode
 {
     InPlace,
     Invalidate,
+    // The owning system publishes a set of dependent runtime assets together.
+    Grouped,
 };
 
 class RuntimeAssetPayload final
@@ -131,6 +133,13 @@ class IAssetLoader
         return false;
     }
 
+    /// CPU preparation may overlap independent requests in the shared worker
+    /// pool. File streaming keeps the registry's serialized IO admission.
+    [[nodiscard]] virtual bool IsWorkerCpuPreparation() const noexcept
+    {
+        return false;
+    }
+
     /// Optional worker-side size discovery before a managed payload allocation.
     /// An accepted plan keeps its claim until its last step retires.
     virtual WorkerAssetLoadPlan PlanWorkerLoad(const std::string &, const std::string &, AssetDatabase *)
@@ -149,6 +158,13 @@ class IAssetLoader
     virtual bool Reload(const RuntimeAssetPayload &, const std::string &, const std::string &, AssetDatabase *)
     {
         throw std::logic_error("Asset loader requires registry-managed publication");
+    }
+
+    /// Finish owner-dependent preparation on the private candidate. Dependencies
+    /// may be loaded here; failure does not publish this candidate. This runs
+    /// before residency accounting and publication, never on a worker.
+    virtual void PreparePublication(const RuntimeAssetPayload &, const std::string &, AssetDatabase *)
+    {
     }
 
     /// Apply loader-owned global state after the owner accepts the live payload.

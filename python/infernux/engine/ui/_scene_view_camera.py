@@ -13,22 +13,24 @@ class SceneViewCameraMixin:
     """SceneViewCameraMixin method group for SceneViewPanel."""
 
     def _begin_camera_capture(self, ctx: InxGUIContext):
-        if self._camera_capture_active:
-            return
-        self._camera_capture_restore_pos = (
+        restore_pos = (
             ctx.get_global_mouse_pos_x(),
             ctx.get_global_mouse_pos_y(),
         )
-        InputManager.instance().set_editor_mouse_capture(True)
+        mgr = InputManager.instance()
+        mgr.set_editor_mouse_capture(True)
+        if not mgr.is_editor_mouse_capture_active:
+            return
         from infernux.engine.interaction import FocusService
 
         FocusService.instance().set_capture_owner("scene_view.camera")
         self._camera_capture_active = True
+        self._camera_capture_restore_pos = restore_pos
 
-    def _end_camera_capture(self, ctx: InxGUIContext | None = None, *, restore_cursor: bool = True):
-        mgr = InputManager.instance()
-        if self._camera_capture_active or mgr.is_editor_mouse_capture_active:
-            mgr.set_editor_mouse_capture(False)
+    def _end_camera_capture(self, ctx: InxGUIContext | None = None):
+        if not self._camera_capture_active:
+            return
+        InputManager.instance().set_editor_mouse_capture(False)
         from infernux.engine.interaction import FocusService
 
         focus = FocusService.instance()
@@ -37,96 +39,38 @@ class SceneViewCameraMixin:
 
         restore_pos = self._camera_capture_restore_pos
         self._camera_capture_active = False
-        self._is_camera_dragging = False
         self._camera_capture_restore_pos = None
+        self._send_camera_scroll(0.0)
 
-        if restore_cursor and ctx is not None and restore_pos is not None:
-            ctx.warp_mouse_global(restore_pos[0], restore_pos[1])
+        if ctx is not None:
+            ctx.warp_mouse_global(*restore_pos)
 
-    def _force_camera_input_release(self):
+    def _send_camera_scroll(self, scroll: float):
         if self._engine:
             self._engine.process_scene_view_input(
-                0.0,
-                False,
-                False,
-                0.0,
-                0.0,
-                0.0,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
-                False,
+                0.0, False, False, 0.0, 0.0, scroll,
+                False, False, False, False, False, False, False,
             )
-        self._was_right_down = False
-        self._was_middle_down = False
 
-    def _process_camera_input(self, ctx: InxGUIContext, delta_time: float):
-        """Process Unity-style scene camera input.
-
-        Right/middle drag uses SDL relative mouse mode so the cursor stays
-        locked during navigation and returns to its press position on release.
-        """
-        if not self._engine:
-            return
+    def _process_camera_gesture(self, ctx: InxGUIContext, viewport_hovered: bool):
+        """Own the Scene drag gesture. Native input consumes relative motion."""
         mgr = InputManager.instance()
-        
-        # Mouse button states
-        right_down = mgr.get_mouse_button(1)
-        middle_down = mgr.get_mouse_button(2)
-        
-        # Detect button just pressed
-        right_just_pressed = right_down and not self._was_right_down
-        middle_just_pressed = middle_down and not self._was_middle_down
-        
-        mouse_delta_x = 0.0
-        mouse_delta_y = 0.0
-        
-        # SceneManager consumes captured motion once per engine frame.
-        if (
-            not self._camera_capture_active
-            and (right_down or middle_down)
-            and not right_just_pressed
-            and not middle_just_pressed
-        ):
-            raw_dx = ctx.get_mouse_pos_x() - self._last_mouse_x
-            raw_dy = ctx.get_mouse_pos_y() - self._last_mouse_y
-            if abs(raw_dx) > 0.1:
-                mouse_delta_x = raw_dx
-            if abs(raw_dy) > 0.1:
-                mouse_delta_y = raw_dy
+        if self._camera_capture_active and not mgr.is_editor_mouse_capture_active:
+            # A focus change cancels navigation without a cursor warp.
+            released = mgr.get_mouse_button_up(1) or mgr.get_mouse_button_up(2)
+            still_held = mgr.get_mouse_button(1) or mgr.get_mouse_button(2)
+            self._end_camera_capture(ctx if released and not still_held else None)
 
-        # Keep local tracking in sync for picking and non-captured deltas.
-        self._last_mouse_x = ctx.get_mouse_pos_x()
-        self._last_mouse_y = ctx.get_mouse_pos_y()
-        self._was_right_down = right_down
-        self._was_middle_down = middle_down
-        
-        # Scroll wheel: zoom
-        scroll_delta = ctx.get_mouse_wheel_delta()
-        
-        # Keyboard for fly mode (only when right mouse held)
-        key_w = right_down and ctx.is_key_down(self.KEY_W)
-        key_s = right_down and ctx.is_key_down(self.KEY_S)
-        key_a = right_down and ctx.is_key_down(self.KEY_A)
-        key_d = right_down and ctx.is_key_down(self.KEY_D)
-        key_q = right_down and ctx.is_key_down(self.KEY_Q)
-        key_e = right_down and ctx.is_key_down(self.KEY_E)
-        key_shift = ctx.is_key_down(self.KEY_LEFT_SHIFT) or ctx.is_key_down(self.KEY_RIGHT_SHIFT)
-        
-        # Send to engine
-        self._engine.process_scene_view_input(
-            delta_time,
-            right_down,
-            middle_down,
-            mouse_delta_x,
-            mouse_delta_y,
-            scroll_delta,
-            key_w, key_a, key_s, key_d,
-            key_q, key_e, key_shift
-        )
+        if mgr.is_cursor_locked:
+            return
+        if viewport_hovered and not self._camera_capture_active:
+            for button in (1, 2):
+                if mgr.get_mouse_button_down(button) and mgr.get_editor_mouse_button(button):
+                    self._begin_camera_capture(ctx)
+                    self._fly_to_active = False
+                    break
+        if (viewport_hovered or self._camera_capture_active) and (scroll := ctx.get_mouse_wheel_delta()):
+            self._send_camera_scroll(scroll)
 
     def _start_fly_to_orientation(self, target_yaw: float, target_pitch: float):
         """Start a smooth camera animation to a specific orientation."""

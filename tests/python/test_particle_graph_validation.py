@@ -118,7 +118,7 @@ class TrailGraph(ParticleScript):
 
         def rendering(self, ctx, particles):
             particles.ribbon(
-                shader="Particle Unlit",
+                shader="infernux/particle/unlit",
                 uv_mode="repeat",
                 uv_scale=2.5,
             )
@@ -171,10 +171,10 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
     assert graph_artifact.kernel_ir["$schema"] == "infernux.particle_kernel_ir"
     assert graph_artifact.kernel_ir["source_behavior_hash"] == graph_artifact.behavior_hash
     assert graph_artifact.kernel_ir["kernel_hash"] == script_artifact.kernel_ir["kernel_hash"]
-    assert graph_artifact.gpu_glsl["$schema"] == "infernux.particle_gpu_glsl"
-    assert graph_artifact.gpu_glsl["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
-    assert [value["stable_id"] for value in graph_artifact.gpu_glsl["emitters"][0]["data_interfaces"]] == ["wind-field"]
-    assert set(graph_artifact.gpu_glsl["emitters"][0]["stages"]) == {
+    assert graph_artifact.gpu_source["$schema"] == "infernux.particle_gpu_slang"
+    assert graph_artifact.gpu_source["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
+    assert [value["stable_id"] for value in graph_artifact.gpu_source["emitters"][0]["data_interfaces"]] == ["wind-field"]
+    assert set(graph_artifact.gpu_source["emitters"][0]["stages"]) == {
         "bootstrap",
         "init",
         "update",
@@ -184,45 +184,17 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
         "render_reset",
         "rendering",
     }
-    assert graph_artifact.gpu_spirv["target"] == "vulkan1.2-spirv1.5"
-    assert graph_artifact.gpu_spirv["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
-    assert set(graph_artifact.gpu_spirv["emitters"][0]["stages"]) == set(
-        graph_artifact.gpu_glsl["emitters"][0]["stages"]
+    assert graph_artifact.gpu_target["target"] == "vulkan1.2-spirv1.5"
+    assert graph_artifact.gpu_target["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
+    assert set(graph_artifact.gpu_target["emitters"][0]["stages"]) == set(
+        graph_artifact.gpu_source["emitters"][0]["stages"]
     )
-    assert set(graph_artifact.gpu_spirv["billboard"]) == {
-        "vertex",
-        "picking_fragment",
-        "motion_vertex",
-        "motion_fragment",
-    }
-    assert set(graph_artifact.gpu_spirv["mesh"]) == {
-        "vertex",
-        "shadow_fragment",
-        "picking_fragment",
-        "motion_vertex",
-        "motion_fragment",
-    }
-    from infernux.particle import decode_gpu_particle_spirv
+    from infernux.particle import decode_gpu_particle_target
 
-    decoded = decode_gpu_particle_spirv(graph_artifact.gpu_spirv, 0)
+    decoded = decode_gpu_particle_target(graph_artifact.gpu_target, 0)
     assert decoded["stable_id"] == "smoke"
-    assert set(decoded["stages"]) == set(graph_artifact.gpu_glsl["emitters"][0]["stages"])
-    assert set(decoded["billboard"]) == {
-        "vertex",
-        "picking_fragment",
-        "motion_vertex",
-        "motion_fragment",
-    }
-    assert set(decoded["mesh"]) == {
-        "vertex",
-        "shadow_fragment",
-        "picking_fragment",
-        "motion_vertex",
-        "motion_fragment",
-    }
-    assert all(binary[:4] == b"\x03\x02#\x07" for binary in decoded["stages"].values())
-    assert all(binary[:4] == b"\x03\x02#\x07" for binary in decoded["billboard"].values())
-    assert all(binary[:4] == b"\x03\x02#\x07" for binary in decoded["mesh"].values())
+    assert set(decoded["stages"]) == set(graph_artifact.gpu_source["emitters"][0]["stages"])
+    assert all(archive.startswith(b"INXSTGT1") for archive in decoded["stages"].values())
     assert script_artifact.hir["emitters"][0]["render_plan"][0]["receive_scene_lighting"] is True
     assert script_artifact.hir["emitters"][0]["render_plan"][0]["cast_shadows"] is False
     runtime_metadata = decode_particle_runtime_metadata(script_artifact.hir)
@@ -234,8 +206,10 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
     assert graph_artifact.artifact_path.endswith("smoke-graph.inxparticle")
 
 
-def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("web", (False, True), ids=("spirv", "wgsl"))
+def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch, web):
     from infernux.engine import project_context
+    from infernux.lib import _Infernux as native
 
     ParticleArtifactRegistry.clear()
     monkeypatch.setattr(project_context, "get_project_root", lambda: str(tmp_path))
@@ -244,6 +218,8 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     source_path.write_text(PARTICLE_SCRIPT_SOURCE, encoding="utf-8")
     compiled = ParticleArtifactRegistry.compile_path(str(source_path), guid="smoke-guid")
     assert Path(compiled.artifact_path).is_file()
+    if web:
+        ParticleArtifactRegistry.stage_web_artifact(compiled.artifact_path, compiled.artifact_path)
 
     runtime_index = Path(compiled.artifact_path).parent / "RuntimeIndex.json"
     runtime_index.write_text(
@@ -264,12 +240,23 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     source_path.unlink()
     ParticleArtifactRegistry.clear()
 
+    from infernux.particle.gpu_backend import GpuParticleLowerer
+
+    def unexpected_lowering(*args):
+        pytest.fail("Player must load the cooked GPU program without lowering it")
+
+    monkeypatch.setattr(GpuParticleLowerer, "lower", unexpected_lowering)
+    monkeypatch.setattr(native, "_compile_shader_program", unexpected_lowering)
     restored = ParticleArtifactRegistry.load_runtime_reference(guid="smoke-guid")
 
     assert restored is not None
     assert restored.source_kind == "script"
     assert restored.behavior_hash == compiled.behavior_hash
     assert restored.artifact_path == compiled.artifact_path
+    assert ParticleArtifactRegistry.get(guid="smoke-guid") is restored
+    assert restored.gpu_target["target"] == ("wgsl" if web else "vulkan1.2-spirv1.5")
+    assert ("stages" in restored.gpu_source["emitters"][0]) is not web
+    assert ParticleArtifactRegistry.decode_runtime_artifact(restored)[2][0]["stages"]["update"]
 
 
 def test_particle_graph_rebuilds_deterministically_after_library_cleanup(tmp_path, monkeypatch):
@@ -298,8 +285,8 @@ def test_particle_graph_rebuilds_deterministically_after_library_cleanup(tmp_pat
     assert rebuilt.behavior_hash == first.behavior_hash
     assert rebuilt.hir == first.hir
     assert rebuilt.kernel_ir == first.kernel_ir
-    assert rebuilt.gpu_glsl == first.gpu_glsl
-    assert rebuilt.gpu_spirv == first.gpu_spirv
+    assert rebuilt.gpu_source == first.gpu_source
+    assert rebuilt.gpu_target == first.gpu_target
 
 
 def test_particle_graph_latest_request_wins_out_of_order_compilation(tmp_path, monkeypatch):
@@ -397,7 +384,7 @@ def test_failed_newer_particle_compile_invalidates_older_in_flight_result(tmp_pa
     assert json.loads(Path(published.artifact_path).read_text(encoding="utf-8"))["hir"]["name"] == "Baseline"
 
 
-def test_particle_aot_failure_preserves_last_known_good_and_cache_hit(tmp_path, monkeypatch):
+def test_particle_aot_failure_retires_current_product_and_repaired_source_reuses_cache(tmp_path, monkeypatch):
     from infernux.engine import project_context
     from infernux.particle import artifact as artifact_module
 
@@ -413,7 +400,8 @@ def test_particle_aot_failure_preserves_last_known_good_and_cache_hit(tmp_path, 
     path.write_text('{"broken": true}', encoding="utf-8")
     with pytest.raises(ParticleArtifactError, match="AOT compile failed"):
         ParticleArtifactRegistry.compile_path(str(path))
-    assert ParticleArtifactRegistry.get(str(path)) == published
+    assert ParticleArtifactRegistry.get(str(path)) is None
+    assert ParticleArtifactRegistry.error(str(path))
 
     asset.save(str(path))
     current = ParticleArtifactRegistry.get(str(path))

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/math/RectLayoutTypes.h"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -15,10 +17,12 @@ namespace infernux
 class Scene;
 class Transform;
 class GameObject;
-namespace ui
+class RectTransformLayout;
+
+struct RectTransformOwner
 {
-struct RectTransformState;
-}
+    Transform *transform;
+};
 
 /// Transient value bundle — used for bulk copy (CloneDataTo) and
 /// backwards-compatible read helpers, but **not** stored in the pool.
@@ -37,19 +41,14 @@ struct TransformECSData
     Transform *owner = nullptr;
 };
 
-/// Structure-of-Arrays transform storage.
+/// Transform components stored in parallel arrays.
 ///
-/// All transform data is stored in parallel arrays indexed by a generational
-/// handle.  The layout is **SoA** (Structure-of-Arrays) rather than AoS so
-/// that batch operations (future numpy batch API, SIMD sweeps) can iterate
-/// a single field array with optimal cache locality.
-///
-/// The public ``Get()`` / ``Set()`` helpers use the slot index directly after
-/// a generation check, so random-access cost is identical to the old pool.
+/// Batch reads can scan a single field array. Get() and Set() check the
+/// handle generation before indexing the slot.
 class TransformECSStore
 {
   public:
-    using InvalidationObserver = std::function<void(Transform *, const Transform *)>;
+    using InvalidationObserver = std::function<void(Transform *, const Transform *, const Transform *, bool)>;
     // Keep the same Handle type for binary compatibility.
     struct Handle
     {
@@ -73,6 +72,31 @@ class TransformECSStore
     };
 
     static TransformECSStore &Instance();
+
+    /// Internal author/cache maintenance must not turn a matrix rebuild into
+    /// a demand readback of every GPU-owned body. Public reads run outside it.
+    class PhysicsPoseReadScope
+    {
+      public:
+        explicit PhysicsPoseReadScope(TransformECSStore &store) : m_store(store)
+        {
+            ++m_store.m_physicsPoseReadDepth;
+        }
+        ~PhysicsPoseReadScope()
+        {
+            --m_store.m_physicsPoseReadDepth;
+        }
+        PhysicsPoseReadScope(const PhysicsPoseReadScope &) = delete;
+        PhysicsPoseReadScope &operator=(const PhysicsPoseReadScope &) = delete;
+
+      private:
+        TransformECSStore &m_store;
+    };
+
+    [[nodiscard]] bool IsPhysicsPoseReadSuppressed() const noexcept
+    {
+        return m_physicsPoseReadDepth != 0;
+    }
 
     Handle Allocate(Transform *owner);
     void Release(Handle handle);
@@ -117,7 +141,6 @@ class TransformECSStore
     }
     ui::RectTransformState &EnableRectLayout(Handle h);
     void DisableRectLayout(Handle h);
-    uint64_t GetRectLayoutVersion(Handle h) const;
     void ApplyRectLayout(Handle h, bool authored = true);
     void ResolveRectLocalPosition(Handle h, const glm::vec3 &position);
     uint64_t NextRectLayoutRevision() noexcept
@@ -128,23 +151,19 @@ class TransformECSStore
     {
         return m_rectLayoutInputRevision;
     }
-    void MarkRectLayoutInputChanged() noexcept
-    {
-        ++m_rectLayoutInputRevision;
-    }
+    uint64_t RectLayoutInputRevision(Handle handle) const noexcept;
+    void MarkRectLayoutInputChanged(Handle handle) noexcept;
     void SetRectLayoutZ(Handle h, float value)
     {
         m_localPositions[h.index].z = value;
     }
 
     // — local euler angles —
-    [[nodiscard]] const glm::vec3 &GetLocalEulerAngles(Handle h) const
-    {
-        return m_localEulerAngles[h.index];
-    }
+    [[nodiscard]] glm::vec3 GetLocalEulerAngles(Handle h) const;
     void SetLocalEulerAngles(Handle h, const glm::vec3 &v)
     {
         m_localEulerAngles[h.index] = v;
+        m_localEulerFromRotation[h.index] = 0;
     }
 
     // — local rotation (quaternion) —
@@ -155,6 +174,12 @@ class TransformECSStore
     void SetLocalRotation(Handle h, const glm::quat &q)
     {
         m_localRotations[h.index] = q;
+    }
+    void SetLocalRotationFromPhysics(Handle h, const glm::quat &q)
+    {
+        m_localRotations[h.index] = q;
+        m_localEulerFromRotation[h.index] = 1;
+        m_hasCachedWorldEulerAngles[h.index] = 0;
     }
 
     // — cached world euler angles —
@@ -215,6 +240,12 @@ class TransformECSStore
     void SetCachedWorldMatrix(Handle h, const glm::mat4 &m)
     {
         m_cachedWorldMatrices[h.index] = m;
+        if (++m_worldMatrixSerials[h.index] == 0)
+            m_worldMatrixSerials[h.index] = 1;
+    }
+    [[nodiscard]] uint32_t GetWorldMatrixSerial(Handle h) const noexcept
+    {
+        return m_worldMatrixSerials[h.index];
     }
 
     // — world matrix dirty —
@@ -319,6 +350,8 @@ class TransformECSStore
     /// @param count       Number of transforms.
     void GatherLocalPositions(Transform *const *transforms, float *out, size_t count) const;
     void ScatterLocalPositions(Transform *const *transforms, const float *in, size_t count);
+    void ApplySkeletonLocalPoses(Transform *const *bones, const glm::vec3 *positions, const glm::quat *rotations,
+                                 const glm::vec3 *scales, size_t count);
 
     void GatherLocalScales(Transform *const *transforms, float *out, size_t count) const;
     void ScatterLocalScales(Transform *const *transforms, const float *in, size_t count);
@@ -383,7 +416,7 @@ class TransformECSStore
         return m_fcWorldRotations[slotIndex];
     }
 
-    /// Physics or scripts wrote world position/rotation this frame. Children
+    /// Physics published world position/rotation this frame. Children
     /// must keep using parent*local so T/R/S stay a single hierarchy.
     [[nodiscard]] bool HasFrameCacheWorldPoseOverride(Handle h) const
     {
@@ -400,12 +433,21 @@ class TransformECSStore
         return IsValid(h) && h.index < m_fcDirty.size() && (m_fcDirty[h.index] & 0x02) != 0;
     }
 
+    [[nodiscard]] bool HasFrameCachePoseWrite(Handle h) const
+    {
+        return IsValid(h) && h.index < m_fcDirty.size() && (m_fcDirty[h.index] & 0x3F) != 0;
+    }
+
     /// A later local write supersedes only the corresponding cached world channel.
     void RecordLocalPoseWrite(Handle h, bool position, bool rotation);
 
     // Publish sparse authored edits at the fixed-step boundary while cached
     // world poses remain authoritative. Physics readback is not an edit.
-    void VisitAuthoredPoseWrites(void (*visitor)(Transform *)) const;
+    void VisitAuthoredPoseWrites(void (*visitor)(Transform *, bool)) const;
+    [[nodiscard]] bool HasUncommittedPoseWrites() const noexcept
+    {
+        return m_frameCacheActive && !m_fcDirtyIndices.empty();
+    }
 
     // An explicit pose assignment is observable by physics even when its
     // numeric value is unchanged. Solver/presentation writes do not advance it.
@@ -414,16 +456,17 @@ class TransformECSStore
         return m_authoredPoseRevisions[h.index];
     }
 
-    const glm::mat4 &ComposeFrameCacheWorldMatrix(Handle h, const Transform *owner);
-
-    // Cached world-space write — marks slot dirty, defers flush to EndFrameCache.
-    void SetCachedWorldPosition(uint32_t slotIndex, const glm::vec3 &v);
+    // Authored world position resolves to local immediately; publication is deferred.
+    void SetCachedAuthoredWorldPosition(uint32_t slotIndex, const glm::vec3 &v);
+    // Physics world channels resolve against the final parent at EndFrameCache.
     void SetCachedWorldPoseFromPhysics(uint32_t slotIndex, const glm::vec3 &position, const glm::quat &rotation,
                                        bool applyRotation);
 
-    // Cached local-space read (alias of live SoA, already O(1), but
-    // included for API symmetry).  Local getters don't need a separate
-    // cache array since SoA local data is already O(1).
+    // Memoize only the local channels derived from staged world overrides.
+    // Live local SoA remains authored/committed data until EndFrameCache.
+    // Caller must have checked the active frame and corresponding world bit.
+    [[nodiscard]] glm::vec3 GetFrameDerivedLocalPosition(uint32_t slotIndex);
+    [[nodiscard]] glm::quat GetFrameDerivedLocalRotation(uint32_t slotIndex);
 
     // Cached local-space write — marks slot dirty.
     void SetCachedLocalPosition(uint32_t slotIndex, const glm::vec3 &v);
@@ -431,24 +474,51 @@ class TransformECSStore
     void SetCachedLocalRotation(uint32_t slotIndex, const glm::quat &q);
     void SetCachedLocalEulerAngles(uint32_t slotIndex, const glm::vec3 &v);
 
-  private:
+    // Flat SoA parent-child hierarchy index maintenance (O(1) link/unlink, cache-local subtree walk).
+    void SetParentLink(Handle child, Handle newParent);
+    [[nodiscard]] uint16_t GetHierarchyDepth(Handle h) const noexcept
+    {
+        return IsValid(h) ? m_hierarchyDepth[h.index] : uint16_t{0};
+    }
+
     TransformECSStore();
     ~TransformECSStore();
+    TransformECSStore(const TransformECSStore &) = delete;
+    TransformECSStore &operator=(const TransformECSStore &) = delete;
+
+  private:
+    friend class Transform;
+    friend class RectTransformLayout;
+
+    struct RectLayoutEntry : ui::RectTransformState
+    {
+        std::shared_ptr<const RectTransformOwner> owner;
+        uint64_t inputRevision = 0;
+    };
+
+    std::weak_ptr<const RectTransformOwner> BindRectLayoutOwner(Handle h);
+    void MoveRectLayoutTo(Handle h, TransformECSStore &target, Handle targetHandle);
     void UpdateRectLocalPosition(Handle h, ui::RectTransformState &layout, glm::vec2 position);
+    void UnlinkFromParentSlot(uint32_t childSlot) noexcept;
+    void RefreshSubtreeDepths(uint32_t rootSlot) noexcept;
 
     void SyncAllWorldMatrices();
-    void EnsureFrameCacheSlot(uint32_t slotIndex);
+    void EnsureFrameCacheSlot(uint32_t slotIndex, bool replacingWorldPose = false);
     void MarkFrameCacheDirty(uint32_t slotIndex, uint8_t bits);
     void InvalidateWorldMatrixCache(uint32_t slotIndex);
     void MarkWorldMatrixDirty(uint32_t slotIndex);
     void InvalidateFrameCacheDescendants(Transform *root, bool rotation);
+    void InvalidateFrameCacheDescendantsBySlot(uint32_t rootSlot, bool rotation);
+    void InvalidateSubtreeFrom(Transform *root, bool clearWorldEulerExact, const Transform *physicsSource,
+                               const Transform *authoredSource, bool rotationAuthored) const;
 
     // ── SoA arrays (all the same length == Capacity()) ───────────────
     std::vector<glm::vec3> m_localPositions;
-    std::vector<std::unique_ptr<ui::RectTransformState>> m_rectLayouts;
+    std::vector<std::unique_ptr<RectLayoutEntry>> m_rectLayouts;
     uint64_t m_rectLayoutRevision = 0;
     uint64_t m_rectLayoutInputRevision = 0;
     std::vector<glm::vec3> m_localEulerAngles;
+    std::vector<uint8_t> m_localEulerFromRotation;
     std::vector<glm::quat> m_localRotations;
     std::vector<glm::vec3> m_cachedWorldEulerAngles;
     std::vector<uint8_t> m_hasCachedWorldEulerAngles; // avoid std::vector<bool>
@@ -456,6 +526,7 @@ class TransformECSStore
     std::vector<glm::vec3> m_localScales;
     std::vector<uint8_t> m_dirty;
     std::vector<glm::mat4> m_cachedWorldMatrices;
+    std::vector<uint32_t> m_worldMatrixSerials;
     // Dirty derived matrices may reflect staged world overrides that have not
     // published any committed Transform change. Keep that state distinct so a
     // later real write still advances the committed serial, even without a read.
@@ -466,11 +537,17 @@ class TransformECSStore
     std::vector<uint32_t> m_worldMatrixDirtyIndices;
     std::vector<Transform *> m_owners;
     std::vector<std::array<uint64_t, 2>> m_authoredPoseRevisions;
+    std::vector<uint32_t> m_parentIndex;
+    std::vector<uint32_t> m_firstChildIndex;
+    std::vector<uint32_t> m_nextSiblingIndex;
+    std::vector<uint32_t> m_prevSiblingIndex;
+    std::vector<uint16_t> m_hierarchyDepth;
 
     // ── Global dirty flag for fast SyncSceneWorldMatrices skip ───────
     bool m_anyWorldMatrixDirty = false;
     // ── Global transform change serial (for physics dirty skip) ──────
     uint64_t m_globalTransformSerial = 0;
+    uint32_t m_physicsPoseReadDepth = 0;
 
     // ── slot metadata (free-list + generation) ───────────────────────
     std::vector<uint32_t> m_generations;
@@ -483,6 +560,10 @@ class TransformECSStore
     // ── Frame Cache arrays (same length as Capacity()) ───────────────
     std::vector<glm::vec3> m_fcWorldPositions;
     std::vector<glm::quat> m_fcWorldRotations;
+    std::vector<glm::vec3> m_fcDerivedLocalPositions;
+    std::vector<glm::quat> m_fcDerivedLocalRotations;
+    // bit 0 = derived local position valid; bit 1 = derived local rotation valid.
+    std::vector<uint8_t> m_fcDerivedLocalValid;
     std::vector<uint8_t> m_fcRotationValid;
     // Dirty flags: bit 0 = world position dirty, bit 1 = world rotation dirty,
     // bit 2 = local position dirty, bit 3 = local scale dirty,

@@ -1,13 +1,10 @@
 # Code signing policy
 
-**Current status:** SignPath approval is pending. Infernux 0.4.1 is being
-published without Windows code signing. The policy below describes the signing
-process once the service is approved; it is not a claim that this release is signed.
+SignPath Foundation has issued the production certificate for Infernux. Official Windows releases can use it to sign Infernux Hub.exe, the Hub installer and InfernuxPlayer.dll in the official Windows platform plugin. Check the release notes for each build and verify the digital signature in Windows file properties. Previous downloads retain their original signatures or unsigned status.
 
 This policy applies to official Infernux release artifacts published from the
 [`ChenlizheMe/Infernux`](https://github.com/ChenlizheMe/Infernux) repository.
-It does not cover community plugins, third-party packages, downstream builds,
-or games exported by engine users.
+The editor embeds the game icon into an unsigned project EXE. The separate InfernuxPlayer.dll retains its original signature. That signature covers only the Player runtime DLL. It does not certify the game publisher, scripts, assets, mods, dependencies, community plugins or downstream builds.
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
 
@@ -22,11 +19,10 @@ for each release request in SignPath.
 
 ## What may be signed
 
-Only official Infernux executables and installers built from this repository by
+Only official Infernux Hub executables, installers and Player runtime DLLs built from this repository by
 the linked, origin-verifiable GitHub Actions build may receive the release
 signature. Build definitions are versioned alongside the source. Release
-artifacts must identify the product as Infernux and use one consistent product
-version throughout the build.
+artifacts must identify the product as Infernux. The Hub and its installer use the Hub product version. The Player DLL uses the engine product version.
 
 Dependencies from upstream open-source projects may be distributed with an
 Infernux package, but they are not re-signed as if they were produced by the
@@ -75,4 +71,4 @@ reports may use the repository's
 Reports concerning a SignPath Foundation certificate may also be sent to
 [`support@signpath.io`](mailto:support@signpath.io).
 
-Last updated: 2026-09-30.
+Last updated: 2026-12-19.

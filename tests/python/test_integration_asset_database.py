@@ -115,8 +115,53 @@ def test_new_invalid_assets_remain_visible_as_failed_catalog_entries(engine, tmp
         assets.rmdir()
 
 
+@pytest.mark.parametrize("suffix,valid,partial", [
+    (".obj", b"o Tri\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", b"o Tri\nv 0 0 0\n"),
+    (".ppm", b"P3\n1 1\n255\n255 0 0\n", b"P3\n1 1\n255\n"),
+])
+def test_watcher_keeps_published_geometry_and_textures_during_incomplete_write(engine, tmp_path, suffix, valid, partial):
+    database = engine.get_asset_database()
+    registry = AssetRegistry.instance()
+    path = tmp_path / ("Watch" + suffix)
+    path.write_bytes(valid)
+    original = database.import_asset(str(path))
+    assert original, original.error
+    guid = original.guid
+    load = registry.load_mesh_by_guid if suffix == ".obj" else registry.load_texture_by_guid
+
+    def watch(*, retry):
+        outcomes = []
+        assert database._begin_watcher_import(
+            str(path), lambda *_: True, lambda status, result, *_: outcomes.append((status, result)),
+            retry_source_failure=retry,
+        )
+        database._complete_pending_watcher_import()
+        [(status, result)] = outcomes
+        return status, result
+
+    try:
+        keep_alive = load(guid)
+        assert keep_alive is not None
+        version = registry.get_asset_version(guid)
+        path.write_bytes(partial)
+        status, _ = watch(retry=True)
+        assert status == "retry_source"
+        assert database.get_import_error(guid) == ""
+        assert registry.is_loaded(guid) and registry.get_asset_version(guid) == version
+
+        path.write_bytes(valid)
+        status, repaired = watch(retry=False)
+        assert status == "published" and repaired.guid == guid
+        assert load(guid) is not None and registry.get_asset_version(guid) > version
+
+        path.write_bytes(partial)
+        status, failed = watch(retry=False)
+        assert status == "failed" and failed.error
+    finally:
+        database.delete_asset(str(path))
+
+
 def test_mesh_position_publication_preserves_identity_and_source(engine, tmp_path: Path):
-    from infernux.lib import AssetLoadSuperseded
 
     database = engine.get_asset_database()
     registry = AssetRegistry.instance()
@@ -147,8 +192,11 @@ def test_mesh_position_publication_preserves_identity_and_source(engine, tmp_pat
             engine.tick(.016)
             time.sleep(0.001)
         assert pending.complete
-        with pytest.raises(AssetLoadSuperseded):
-            registry.try_commit_asset_load(pending)
+        # The synchronous load joined the pending worker publication. Reusing
+        # its receipt must not publish the old vertices over the runtime edit.
+        assert pending.committed
+        assert registry.try_commit_asset_load(pending)
+        np.testing.assert_array_equal(mesh._particle_sampling_data()["positions"], expected)
         registry.update_mesh_positions(guid, mesh.vertex_count, np.empty((0, 3), np.float32))
         for first, values, message in (
             (mesh.vertex_count, np.zeros((1, 3), np.float32), "exceeds"),
@@ -452,7 +500,7 @@ def test_particle_graph_import_compiles_and_publishes_aot(engine, tmp_path: Path
     document = ParticleGraphAsset(stable_id="integration-smoke").to_dict()
     document["emitters"][0]["stages"]["rendering"]["nodes"][1]["properties"][
         "shader"
-    ] = "Particle Unlit"
+    ] = "infernux/particle/unlit"
     document["emitters"][0]["data_interfaces"] = [
         VectorField(
             stable_id="wind-field",
@@ -574,7 +622,7 @@ class SparksGraph(ParticleScript):
             pass
 
         def rendering(self, ctx, particles):
-            particles.sprite(shader="Particle Unlit")
+            particles.sprite(shader="infernux/particle/unlit")
 """,
         encoding="utf-8",
     )
@@ -595,7 +643,7 @@ class SparksGraph(ParticleScript):
         ParticleArtifactRegistry.clear()
 
 
-def test_particle_graph_reimport_keeps_last_known_good_on_semantic_failure(engine, tmp_path: Path):
+def test_particle_graph_reimport_retires_invalid_generation_and_recovers(engine, tmp_path: Path):
     asset_db = engine.get_asset_database()
     source = tmp_path / "StableSmoke.particlegraph"
     valid = ParticleGraphAsset(stable_id="stable-smoke")
@@ -617,8 +665,16 @@ def test_particle_graph_reimport_keeps_last_known_good_on_semantic_failure(engin
         assert not result
         assert result.database_committed is True
         assert result.error_code == AssetMutationErrorCode.RUNTIME_APPLY_FAILED
-        assert "keeping last-known-good" in result.error
-        assert ParticleArtifactRegistry.get(str(source), guid=imported.guid) == published
+        assert "mandatory root" in result.error
+        assert ParticleArtifactRegistry.get(str(source), guid=imported.guid) is None
+        assert asset_db.get_import_error(imported.guid) == result.error
+
+        source.write_text(json.dumps(valid.to_dict()), encoding="utf-8")
+        repaired = AssetManager.reimport_asset(str(source), database=asset_db)
+        assert repaired, repaired.error
+        assert repaired.guid == imported.guid
+        assert ParticleArtifactRegistry.get(str(source), guid=imported.guid) is not None
+        assert not asset_db.get_import_error(imported.guid)
     finally:
         if asset_db.contains_path(str(source)):
             asset_db.delete_asset(str(source))
@@ -1165,7 +1221,9 @@ def test_material_import_artifact_commits_metadata_and_dependencies_atomically(
 
         write_material([(vertex, vertex_guid)])
         assert asset_db.reimport_asset(str(material))
-        assert set(graph.get_dependencies(material_guid)) == {vertex_guid}
+        default_fragment = json.loads(InxMaterial.create_default_lit().serialize())["shaders"]["fragment"]["guid"]
+        assert default_fragment and default_fragment != fragment_guid
+        assert set(graph.get_dependencies(material_guid)) == {vertex_guid, default_fragment}
     finally:
         if asset_db.contains_path(str(material)):
             asset_db.delete_asset(str(material))
@@ -1415,7 +1473,7 @@ def test_asset_index_reuses_unchanged_assets_and_recovers_from_corruption(engine
 
         index_path = Path(asset_db.asset_index_path)
         index_document = json.loads(index_path.read_text(encoding="utf-8"))
-        assert set(index_document) == {"project_root", "import_revision", "entries"}
+        assert set(index_document) == {"project_root", "import_revision", "scan_roots", "entries"}
 
         query_generation = asset_db.query_generation
         catalog_generation = asset_db.catalog_generation
@@ -1454,7 +1512,7 @@ def test_asset_index_reuses_unchanged_assets_and_recovers_from_corruption(engine
         assert asset_db.last_refresh_imported_count >= len(paths)
         assert {path: asset_db.get_guid_from_path(str(path)) for path in paths} == original_guids
         rebuilt = json.loads(index_path.read_text(encoding="utf-8"))
-        assert set(rebuilt) == {"project_root", "import_revision", "entries"}
+        assert set(rebuilt) == {"project_root", "import_revision", "scan_roots", "entries"}
     finally:
         for path in paths:
             path.unlink(missing_ok=True)
@@ -1612,5 +1670,5 @@ def test_builtin_read_only_resources_do_not_create_metadata(engine):
     from infernux.resources import resources_path
 
     resource_root = Path(resources_path)
-    assert engine.get_asset_database().contains_path(str(resource_root / "shaders" / "standard.vert"))
+    assert engine.get_asset_database().contains_path(str(resource_root / "shaders" / "standard.vert.py"))
     assert list(resource_root.rglob("*.meta")) == []

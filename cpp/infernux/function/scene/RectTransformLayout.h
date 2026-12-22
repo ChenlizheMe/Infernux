@@ -1,13 +1,17 @@
 #pragma once
 
-#include "TransformECSStore.h"
 #include "core/math/RectLayout.h"
 #include <array>
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+#include <memory>
 #include <utility>
 
 namespace infernux
 {
 class Transform;
+struct RectTransformOwner;
 
 // A checked handle to the optional layout owned by the native Transform store.
 // Retaining this value never keeps a destroyed scene object alive.
@@ -55,10 +59,11 @@ class RectTransformLayout
 
   private:
     Transform *Owner() const;
+    static ui::RectTransformState &State(Transform &owner);
     ui::RectTransformState &State() const;
     ui::RectLayoutGeometry Geometry() const;
     void SetDimension(ui::RectPoint ui::RectLayoutSpec::*field, glm::vec2 value);
     bool ApplyDrive(Transform *driver, glm::vec2 size, const glm::vec2 *position, uint8_t sizeMask = 3);
-    TransformECSStore::Handle m_owner;
+    std::weak_ptr<const RectTransformOwner> m_owner;
 };
 } // namespace infernux

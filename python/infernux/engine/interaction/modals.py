@@ -16,6 +16,8 @@ class ModalRegistration:
     render: Callable[[Any], object]
     cancel: Callable[[], bool | None]
     allowed_parent_ids: frozenset[str]
+    progress: Callable[[], tuple[str, float | None] | None] | None = None
+    post_present: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +95,8 @@ class ModalService:
         render: Callable[[Any], object],
         cancel: Callable[[], bool | None],
         allowed_parent_ids: Iterable[str] = (),
+        progress: Callable[[], tuple[str, float | None] | None] | None = None,
+        post_present: Callable[[], None] | None = None,
     ) -> None:
         identifier = self._require_id(modal_id)
         if not all(callable(value) for value in (is_active, render, cancel)):
@@ -106,6 +110,8 @@ class ModalService:
             render,
             cancel,
             parents,
+            progress,
+            post_present,
         )
         previous = self._registrations.get(identifier)
         if previous is not None and previous != registration:
@@ -163,7 +169,45 @@ class ModalService:
         )
         if index < 0:
             return False
-        del self._stack[index:]
+        removed = self._stack.pop(index)
+        remapped_parents: dict[str, str] = {identifier: removed.parent_id}
+        surviving: list[ActiveModal] = self._stack[:index]
+        for entry in self._stack[index:]:
+            registration = self._registrations.get(entry.modal_id)
+            parent_target = remapped_parents.get(entry.parent_id, entry.parent_id)
+            if registration is None or not bool(registration.is_active()):
+                remapped_parents[entry.modal_id] = parent_target
+                continue
+            if parent_target != entry.parent_id:
+                entry = replace(entry, parent_id=parent_target)
+            surviving.append(entry)
+        self._stack = surviving
+        return True
+
+    def deactivate_subtree(self, modal_id: str, *, cancel: bool = True) -> bool:
+        """Cancel and remove *modal_id* together with any nested child modals."""
+        identifier = self._require_id(modal_id)
+        index = next(
+            (i for i, entry in enumerate(self._stack) if entry.modal_id == identifier),
+            -1,
+        )
+        if index < 0:
+            return False
+        subtree_ids: set[str] = {identifier}
+        ordered: list[ActiveModal] = [self._stack[index]]
+        for entry in self._stack[index + 1 :]:
+            if entry.parent_id in subtree_ids:
+                subtree_ids.add(entry.modal_id)
+                ordered.append(entry)
+        for entry in reversed(ordered):
+            if not any(item.modal_id == entry.modal_id for item in self._stack):
+                continue
+            registration = self._registrations.get(entry.modal_id)
+            if registration is not None:
+                result = registration.cancel()
+                if cancel and result is False:
+                    return False
+            self._stack = [item for item in self._stack if item.modal_id != entry.modal_id]
         return True
 
     def cancel(self, modal_id: str) -> bool:
@@ -230,12 +274,35 @@ class ModalService:
                 self.deactivate(entry.modal_id)
             return
 
+    def active_progress(self) -> tuple[str, float | None] | None:
+        """Read the closest active progress operation, including a modal's parent."""
+        for entry in reversed(self._stack):
+            registration = self._registrations[entry.modal_id]
+            if registration.progress is not None and registration.is_active():
+                stage = registration.progress()
+                if stage is not None:
+                    return stage
+        return None
+
+    def advance_presented_work(self) -> None:
+        """Advance displayed modal work at the editor owner safe point."""
+        for entry in tuple(self._stack):
+            if entry.presented is not True or entry not in self._stack:
+                continue
+            registration = self._registrations[entry.modal_id]
+            if registration.post_present is not None and registration.is_active():
+                registration.post_present()
+
     def clear(self, *, cancel: bool = True) -> None:
         if cancel:
             while self._stack:
                 if not self.cancel_active():
                     raise RuntimeError("Modal work must finish before its owner is cleared")
         else:
+            for entry in reversed(tuple(self._stack)):
+                registration = self._registrations.get(entry.modal_id)
+                if registration is not None:
+                    registration.cancel()
             self._stack.clear()
         self._registrations.clear()
 

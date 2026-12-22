@@ -122,6 +122,18 @@ _ENGINE_OUTPUTS: dict[str, tuple[dict[str, object], tuple[str, ...]]] = {
         {"asset": _OBJECT, "already_exists": _BOOLEAN},
         ("asset", "already_exists"),
     ),
+    "infernux.shader.list": (
+        {"assets": _ARRAY, "total": _INTEGER, "offset": _INTEGER},
+        ("assets", "total", "offset"),
+    ),
+    "infernux.shader.library.search": (
+        {"functions": _ARRAY, "total": _INTEGER, "offset": _INTEGER},
+        ("functions", "total", "offset"),
+    ),
+    "infernux.shader.create": (
+        {"asset": _OBJECT, "already_exists": _BOOLEAN},
+        ("asset", "already_exists"),
+    ),
     "infernux.asset.mesh.save-copy": (
         {"asset": _OBJECT, "source_guid": _STRING},
         ("asset", "source_guid"),
@@ -215,9 +227,9 @@ def operation(
     return Operation(schema=schema, handler=handler, owner=str(owner))
 
 
-def on_editor(operation_id: str, callback: Callable[[], Any]) -> Any:
+def on_editor(operation_id: str, callback: Callable[[], Any], *, await_completion: bool = False) -> Any:
     try:
-        return MainThreadCommandQueue.instance().run_sync(operation_id, callback)
+        return MainThreadCommandQueue.instance().run_sync(operation_id, callback, await_completion=await_completion)
     except CommandTimeoutError as exc:
         raise OperationError(
             "host.timeout_running" if exc.may_have_applied else "host.timeout_pending",

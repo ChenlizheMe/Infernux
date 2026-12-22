@@ -42,6 +42,10 @@ def _manager(database: _Database, handler: _Handler) -> ResourcesManager:
     manager._event_handler = handler
     manager._frontend_worker_running = False
     manager._startup_prepared = False
+    manager._catalog_refresh_result = None
+    manager._project_asset_creations = []
+    manager._player_catalog = None
+    manager._engine_source_scopes = None
     manager._script_catalog_publications = {}
     return manager
 

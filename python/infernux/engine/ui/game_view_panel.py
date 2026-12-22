@@ -9,6 +9,7 @@ import configparser
 from time import perf_counter as _pc
 from typing import Optional
 from infernux.lib import InxGUIContext, InputManager as _NativeInputManager, SceneManager as _SM
+from infernux.lib import _get_native_game_camera
 from infernux.engine.i18n import t
 from infernux.engine.interaction import (
     ContinuousEditService,
@@ -16,7 +17,7 @@ from infernux.engine.interaction import (
     ViewCommandService,
 )
 from infernux.input import Input
-from infernux.engine.play_mode import PlayModeManager
+from infernux.engine.play_mode import PlayModeManager, PlayModeState
 from infernux.engine.project_context import get_project_root
 from infernux.engine.build_settings import BUILD_SETTINGS_DEFAULTS
 from infernux.engine.project_view_settings import (
@@ -24,32 +25,26 @@ from infernux.engine.project_view_settings import (
     project_view_settings_path,
     write_project_view_settings_section,
 )
-from infernux.ui.ui_texture_cache import get_shared_cache as _get_tex_cache
-from infernux.ui.ui_render_dispatch import dispatch as _ui_dispatch
-from infernux.ui.ui_event_system import UIEventProcessor, _mouse_pointer_frames
+from infernux.ui.ui_event_system import _mouse_pointer_frames
 from infernux.ui.ui_button import UIButton
-from infernux.ui.ui_canvas_utils import runtime_ui_scenes
-from infernux.engine.runtime_mouse_events import MouseEventDispatcher
-from infernux.ui.inx_ui_screen_component import clear_rect_cache
-from .game_input_policy import should_process_game_ui_events, should_route_game_input
-from .runtime_canvas_snapshot import (
-    collect_sorted_runtime_canvas_snapshot,
-    runtime_canvas_snapshot_token,
-)
+from infernux.ui.ui_canvas_utils import collect_sorted_runtime_canvases, runtime_ui_scenes
+from infernux.engine.runtime_input_state import RuntimePointerState, has_view_pointer, world_pointer_state
+from .game_input_policy import should_route_game_input
+from ._game_view_statistics import GameViewStatistics
 from .editor_panel import EditorPanel
 from .closable_panel import ClosablePanel
+from .igui import IGUI
 from .panel_registry import editor_panel
-from .theme import Theme, ImGuiStyleVar
-from .viewport_utils import capture_viewport_info
+from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .viewport_utils import ViewActivityDelay, play_view_load_stage
 from infernux.debug import Debug
 
-_GAME_VIEWPORT_SEMANTIC_ID = "game_view.viewport"
-_GAME_VIEW_FPS_SEMANTIC_ID = "game_view.fps"
-_GAME_UI_BUTTON_SEMANTIC_PREFIX = "game_view.ui_button."
+class _GameViewPointerState(RuntimePointerState):
+    __slots__ = ("time",)
 
-
-def _canvas_sort_order(canvas):
-    return getattr(canvas, "sort_order", 0)
+    def __init__(self):
+        super().__init__()
+        self.time: float | None = None
 
 
 @editor_panel(
@@ -88,10 +83,16 @@ class GameViewPanel(EditorPanel):
     _AUTO_RESOLUTION_INDEX = 6
     _PRESET_NAMES = [p[0] for p in _RESOLUTION_PRESETS]
     
-    def __init__(self, title: str = "Game", engine=None, play_mode_manager: Optional[PlayModeManager] = None):
+    def __init__(self, title: str = "Game", engine=None, play_mode_manager: Optional[PlayModeManager] = None, *, world_view=None):
         super().__init__(title, window_id="game_view")
         self._engine = engine
+        self._pointer_state = _GameViewPointerState()
+        self._world_pointer_states = {}
+        self._active_pointer_world = None
+        if engine is not None:
+            engine._track_runtime_input_view(self)
         self._play_mode_manager = play_mode_manager
+
         if self._engine and self._play_mode_manager is None:
             self._play_mode_manager = self._engine.get_play_mode_manager()
         self.__is_playing = False
@@ -101,30 +102,10 @@ class GameViewPanel(EditorPanel):
         # Game render target size tracking
         self._last_game_width = 0
         self._last_game_height = 0
-        self._game_camera_was_enabled = False
-
-        # Retain the active scene's screen-space canvases across GUI builds.
-        # The shared collector already caches its DFS, but asking it on every
-        # Game View tick still crosses the Python/native scene boundary and
-        # repeats version checks.  The cache is invalidated by scene identity
-        # or structure_version; visual field changes are handled by the UI
-        # render revision and do not require rediscovering canvases.
-        self._cached_ui_scene = None
-        self._cached_ui_snapshot_token = None
-        self._cached_ui_canvases = ()
-        self._cached_ui_sort_signature = ()
 
         # Focus tracking for view-owned interactions
         self._was_focused: bool = False
         self._on_focus_gained = None   # callback() when panel gains focus
-
-        # UI event processor — dispatches pointer events to UI elements
-        self._ui_event_processor = UIEventProcessor()
-        self._mouse_event_dispatcher = MouseEventDispatcher()
-        self._input_scene_token = None
-        self._ui_input_frame = -1
-        self._ui_pointer_position = None
-        self._ui_input_time = None
 
         # Game resolution selection (Unity-like)
         self._selected_resolution_idx = 0
@@ -134,18 +115,23 @@ class GameViewPanel(EditorPanel):
         self._display_scale = 0.5
         self._fit_mode = True            # When True, scale auto-adjusts to fill area
         self._settings_loaded = False
+        self._world_view = world_view
+        self._captured_world_id = 0
+        self._screen_consumers = {}
+        self._hidden_authoring_world = 0
+        # Native GUI recording selects and pins the completed pixels for each draw.
+        self._screen_extents: dict[int, tuple[int, int]] = {}
+        self._hidden_screen_sample = None
+        self._single_screen_world = 0
+        self._play_presentation_samples = None
+        self._play_preparing = False
+        self._play_ready_worlds = None
+        self._game_viewport_presented = False
+        self._last_screen_routes = {}
+        self._published_game_routing = None
+        self._load_activity_delay = ViewActivityDelay()
 
-        # Sample the renderer's real frame serial once per second. UI rendering
-        # has its own 60 Hz cadence and must not be counted as engine frames.
-        self._fps_sample_time = None
-        self._fps_sample_frame = None
-        self._fps_next_sample_time = None
-        self._display_fps = 0.0
-        self._display_frame_ms = 0.0
-        # Game-only FPS (excludes editor panel overhead)
-        self._display_game_fps = 0.0
-        self._display_game_frame_ms = 0.0
-        self._fps_toolbar_hidden = False
+        self._statistics = GameViewStatistics()
         self._bind_output_settings()
 
     def _bind_output_settings(self):
@@ -155,32 +141,52 @@ class GameViewPanel(EditorPanel):
         self._output_settings.add_listener(self._apply_project_output)
         self._apply_project_output(self._output_settings.capture_document())
 
-    def _set_game_render_active(self, active: bool) -> None:
-        """Keep C++ game rendering in lockstep with actual panel visibility.
+    def _release_game_screens(self, *, keep_last_image=False) -> None:
+        """Release this panel's presentation subscriptions and input routes."""
+        world = self._world_view.world_id
+        keep_authoring_output = (
+            keep_last_image and self._engine and self._world_view.mode is PlayModeState.EDIT
+            and world in self._screen_consumers
+        )
+        if not keep_last_image:
+            self._hidden_screen_sample = None
+            self._single_screen_world = 0
+        elif not keep_authoring_output and self._engine and world in self._screen_consumers:
+            sample = self._engine._acquire_game_screen(world)
+            if sample is None:
+                sample = self._engine._game_screen_status(world).get('retained_presentation')
+            if sample is not None:
+                self._hidden_screen_sample = sample
+        if self._engine:
+            self._statistics.release(self._engine)
+            for owner, (consumer, config) in tuple(self._screen_consumers.items()):
+                if keep_authoring_output and owner == world:
+                    if self._hidden_authoring_world != world:
+                        self._engine._request_game_screen(consumer, world, *config[:2],
+                                                          nearest=config[2], hidden=True)
+                    continue
+                self._engine._release_game_screen(consumer)
+                del self._screen_consumers[owner]
+        self._hidden_authoring_world = world if keep_authoring_output else 0
+        self._screen_extents.clear()
+        if self._play_presentation_samples is not None:
+            self._play_presentation_samples = ()  # Release images while retaining the preparation phase.
+        self._play_ready_worlds = None
+        self._game_viewport_presented = False
+        self._last_screen_routes.clear()
+        self._published_game_routing = None
+        self._captured_world_id = 0
+        self._load_activity_delay.visible((), _pc())
+        Input.set_game_focused(False)
+        Input.set_game_viewport_size(0.0, 0.0)
+        native = _NativeInputManager.instance()
+        native._set_world_game_view(0, True, [], [])
+        native.set_editor_game_viewport((0, 0, 0, 0), (0, 0, 0, 0))
+        native.set_editor_cursor_capture_allowed(False)
 
-        Hidden dock tabs do not execute the panel body, so all per-frame Game
-        view maintenance stops. If C++ keeps rendering the Game graph anyway,
-        it can submit work against stale Game-view state and trigger
-        VK_ERROR_DEVICE_LOST when the tab is switched away or closed.
-        """
-        active = bool(active)
-        if not active:
-            Input.set_game_focused(False)
-            _NativeInputManager.instance().set_editor_cursor_capture_allowed(False)
-
-        if not self._engine:
-            if not active:
-                self._game_camera_was_enabled = False
-            return
-
-        if active and not self._game_camera_was_enabled:
-            self._engine.set_game_camera_enabled(True)
-            self._game_camera_was_enabled = True
-        elif not active and self._game_camera_was_enabled:
-            self._engine.set_game_camera_enabled(False)
-            self._game_camera_was_enabled = False
-    
     def set_engine(self, engine):
+        if self._engine is not None and self._engine is not engine:
+            self._release_game_screens()
         self._engine = engine
         if self._engine:
             self._play_mode_manager = self._engine.get_play_mode_manager()
@@ -392,7 +398,7 @@ class GameViewPanel(EditorPanel):
                     mouse[0]["game"][axis] * pixel_scale[axis] for axis in range(2)
                 ] if pixel_scale is not None else None,
             },
-            "last_ui_transition": self._ui_event_processor.debug_state(),
+            "last_ui_transition": self._pointer_state.ui.debug_state(),
         }
 
     def prepare_render_target(self):
@@ -452,57 +458,41 @@ class GameViewPanel(EditorPanel):
         self._last_game_width = 0
         self._last_game_height = 0
         self._auto_resolution = (0, 0)
-        self._game_camera_was_enabled = False
-        self._invalidate_ui_scene_cache()
 
     def on_disable(self):
         self._output_settings.remove_listener(self._apply_project_output)
         self._commit_pending_view_edits()
-        self._set_game_render_active(False)
+        self._release_game_screens()
         self._reset_pointer_input()
 
     def _reset_pointer_input(self):
+        pointer = self._pointer_state
+        if _NativeInputManager.instance()._read_world_id == 0:
+            pointer.discard()
+            if self._engine is not None:
+                self._engine._defer_runtime_input_cancel(self)
+            return
         # Stop/reload can retire the captured graph before this panel's next
         # render. Discard that graph before cancellation calls authored hooks.
         self._synchronize_input_scene(_SM.instance().get_active_scene())
         # Both consumers must release capture, even if an author's UI exit
         # callback raises. Preserve the error; never replay the interaction.
         try:
-            self._ui_event_processor.reset()
+            pointer.ui.reset()
         finally:
-            self._mouse_event_dispatcher.reset()
+            pointer.mouse.reset()
 
     def _synchronize_input_scene(self, scene) -> None:
-        scene_token = (
-            int(scene.world_id),
-            int(scene.temporal_discontinuity_revision),
-        ) if scene is not None else None
-        if scene_token == getattr(self, "_input_scene_token", None):
-            return
-        self._ui_event_processor.discard()
-        self._mouse_event_dispatcher.discard()
-        self._input_scene_token = scene_token
-        self._ui_pointer_position = None
-        self._ui_input_time = None
+        pointer = self._pointer_state
+        if pointer.synchronize_scene(scene):
+            pointer.time = None
 
     def _on_not_visible(self, ctx):
         self._commit_pending_view_edits()
         self._was_focused = False
         Input.set_game_focused(False)
         self._reset_pointer_input()
-        from infernux.acceptance import RuntimeAcceptance
-
-        if RuntimeAcceptance.is_active():
-            # RuntimeAcceptance owns the Game render path even while automated
-            # scene loads transiently hide or move focus away from this dock.
-            self._set_game_render_active(True)
-            return
-        # Disable game rendering when the panel is invisible (e.g. another
-        # tab like UI Editor covers this dock).  Without this, C++ keeps
-        # submitting draw commands against a stale game render target, which
-        # can trigger VK_ERROR_DEVICE_LOST.  Rendering is re-enabled in
-        # on_render_content() once the panel becomes visible again.
-        self._set_game_render_active(False)
+        self._release_game_screens(keep_last_image=True)
 
     def _on_visible_pre(self, ctx):
         self._load_resolution_settings()
@@ -512,92 +502,36 @@ class GameViewPanel(EditorPanel):
                 self._on_focus_gained()
         self._was_focused = focused
 
-    def _invalidate_ui_scene_cache(self) -> None:
-        """Drop retained scene/UI discovery state after a panel reset."""
-        self._cached_ui_scene = None
-        self._cached_ui_snapshot_token = None
-        self._cached_ui_canvases = ()
-        self._cached_ui_sort_signature = ()
-
-    def _get_scene_and_canvases(self):
-        """Return the camera scene and all resident screen-space canvases.
-
-        Game View is rebuilt at the editor UI cadence, while canvas discovery
-        only changes with resident scene epochs or Canvas membership revision.
-        Keeping this snapshot at the panel boundary avoids repeated scene and
-        canvas queries without hiding any UI updates: property changes are
-        still observed by the runtime UI revision and input uses the current
-        cached canvas objects.
-        """
-        scene_manager = _SM.instance()
-        scene = scene_manager.get_active_scene()
-        scenes = runtime_ui_scenes(scene_manager)
-        if scene is None:
-            if self._cached_ui_scene is not None:
-                self._invalidate_ui_scene_cache()
-            return None, ()
-
-        scene_identity = scenes
-        snapshot_token = runtime_canvas_snapshot_token(*scenes)
-        if (
-            scene_identity != self._cached_ui_scene
-            or snapshot_token != self._cached_ui_snapshot_token
-        ):
-            canvases = collect_sorted_runtime_canvas_snapshot(*scenes)
-            # Rectangles are retained by the UI components themselves.  Only
-            # clear them when the scene snapshot changes; doing this every GUI
-            # build defeats the cache and needlessly invalidates layout work.
-            clear_rect_cache(snapshot_token)
-            self._cached_ui_scene = scene_identity
-            self._cached_ui_snapshot_token = snapshot_token
-            # The shared collector owns initial ordering and already promises
-            # a sorted result. Retain it directly instead of sorting twice.
-            self._cached_ui_canvases = tuple(canvases)
-            self._cached_ui_sort_signature = tuple(
-                _canvas_sort_order(canvas)
-                for canvas in self._cached_ui_canvases
-            )
-
-        elif self._cached_ui_canvases:
-            # Canvas.sort_order is a visual ordering property, not a scene
-            # structure mutation.  Re-read only the existing bounded list and
-            # re-sort locally when it changes; no hierarchy traversal is
-            # needed, and the retained tuple never remains in stale order.
-            sort_signature = tuple(
-                _canvas_sort_order(canvas)
-                for canvas in self._cached_ui_canvases
-            )
-            if sort_signature != self._cached_ui_sort_signature:
-                self._cached_ui_canvases = tuple(
-                    sorted(self._cached_ui_canvases, key=_canvas_sort_order)
-                )
-                self._cached_ui_sort_signature = tuple(
-                    _canvas_sort_order(canvas)
-                    for canvas in self._cached_ui_canvases
-                )
-        return scene, self._cached_ui_canvases
-
     def on_render_content(self, ctx: InxGUIContext):
         if not self._engine:
             ctx.label(t("game_view.engine_not_init"))
             return
 
-        # Ensure native Game rendering is enabled once the panel has rendered.
-        # Do not disable it on transient dock/tab invisibility because scene
-        # switches can temporarily interrupt panel visibility for a frame.
-        self._set_game_render_active(True)
+        # ImGui can measure a hidden tab without presenting its viewport.
+        if not self._content_presented_this_frame:
+            self._release_game_screens(keep_last_image=True)
+            return
 
         from .dpi import editor_dpi_scale
 
         dpi = editor_dpi_scale(ctx)
+        world_rows = self._world_view.rows
+        stats_label = t("game_view.stats")
+        stats_width = max(54.0 * dpi, ctx.calc_text_width(stats_label) + 18.0 * dpi)
         self._render_resolution_toolbar(ctx, dpi)
-        target_w, target_h, fit_scale = self._render_scale_toolbar(ctx, dpi)
-        self._render_fps_counter(ctx)
+        if self._world_view.layout == 0:
+            target_w, target_h, fit_scale = self._render_scale_toolbar(ctx, dpi, stats_width)
+        else:
+            target_w, target_h = self._current_target_resolution()
+            fit_scale = 1.0
+        self._render_statistics_button(ctx, dpi, stats_label, stats_width)
+        stats_right = ctx.get_item_rect_max_x()
         # Keep the viewport close to the controls. ``NewLine`` after a row
         # that already used SameLine reserves another full row in ImGui.
         ctx.spacing()
 
-        self._render_game_viewport(ctx, target_w, target_h, fit_scale)
+        self._render_game_viewport(ctx, target_w, target_h, fit_scale, world_rows=world_rows,
+                                   dpi=dpi, stats_right=stats_right)
 
     def _render_resolution_toolbar(self, ctx, dpi: float):
         """Resolution preset combo and optional custom width/height inputs."""
@@ -622,7 +556,7 @@ class GameViewPanel(EditorPanel):
                 description="Change Game View Width",
             )
             ctx.same_line(0, 2.0 * dpi)
-            ctx.label(Theme.ICON_REMOVE)
+            ctx.label("\u00d7")  # dimension separator (not the remove glyph)
             ctx.same_line(0, 2.0 * dpi)
             height_before = self._capture_view_state()
             ctx.set_next_item_width(56.0 * dpi)
@@ -637,7 +571,7 @@ class GameViewPanel(EditorPanel):
                 description="Change Game View Height",
             )
 
-    def _render_scale_toolbar(self, ctx, dpi: float):
+    def _render_scale_toolbar(self, ctx, dpi: float, stats_width=0.0):
         """Scale slider, percentage label, and Fit button.
 
         Returns ``(target_w, target_h, fit_scale)``.
@@ -646,7 +580,6 @@ class GameViewPanel(EditorPanel):
         if self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX:
             ctx.same_line(0, 12.0 * dpi)
             ctx.label(f"{target_w}\u00d7{target_h}" if target_w > 0 and target_h > 0 else "\u2014")
-            self._fps_toolbar_hidden = False
             return target_w, target_h, 1.0
 
         avail_width = ctx.get_content_region_avail_width()
@@ -660,35 +593,22 @@ class GameViewPanel(EditorPanel):
         if self._fit_mode:
             self._display_scale = fit_scale
 
-        ctx.same_line(0, 12.0 * dpi)
-        pct = int(round(self._display_scale * 100))
-        scale_label_x = ctx.get_cursor_pos_x()
         scale_label_w, _ = ctx.calc_text_size("200%")
-        ctx.label(f"{pct}%")
-        ctx.same_line(scale_label_x + scale_label_w + 4.0 * dpi)
-        # Reserve the performance readout while there is room. The slider is
-        # the first control to yield width; FPS is hidden only after the
-        # slider reaches its compact minimum.
         fit_label = t("game_view.fit")
         fit_w = max(44.0 * dpi, ctx.calc_text_width(fit_label) + 12.0 * dpi)
-        get_cursor_pos_x = getattr(ctx, "get_cursor_pos_x", None)
-        cursor_x = float(get_cursor_pos_x()) if callable(get_cursor_pos_x) else 0.0
-        window_width = ctx.get_window_width()
-        fps_text = getattr(self, "_cached_fps_text", "FPS: --")
-        fps_w = float(getattr(self, "_cached_fps_text_w", 0.0))
-        fps_reserve = fps_w + 18.0 * dpi
-        compact_slider = max(72.0 * dpi, min(230.0 * dpi,
-            window_width - cursor_x - fit_w - 18.0 * dpi - fps_reserve))
-        self._fps_toolbar_hidden = (
-            window_width - cursor_x - fit_w - 18.0 * dpi - compact_slider < fps_reserve
-        )
-        if self._fps_toolbar_hidden:
-            compact_slider = max(72.0 * dpi, min(230.0 * dpi,
-                window_width - cursor_x - fit_w - 18.0 * dpi))
+        previous_right = ctx.get_item_rect_max_x() - ctx.get_window_pos_x()
+        compact_slider = min(230.0 * dpi, ctx.get_window_width() - previous_right
+                             - scale_label_w - fit_w - stats_width - 40.0 * dpi)
+        if compact_slider < 56.0 * dpi:
+            return target_w, target_h, fit_scale
+        ctx.same_line(0, 12.0 * dpi)
+        scale_label_x = ctx.get_cursor_pos_x()
+        ctx.label(f"{round(self._display_scale * 100)}%")
+        ctx.same_line(scale_label_x + scale_label_w + 4.0 * dpi)
         ctx.set_next_item_width(compact_slider)
         scale_before = self._capture_view_state()
         old_scale = self._display_scale
-        new_scale = round(ctx.float_slider("##Scale", old_scale, 0.10, 2.0), 3)
+        new_scale = round(IGUI.slider_float(ctx, "##Scale", old_scale, 0.10, 2.0, format="%.2f"), 3)
         scale_changed = abs(old_scale - new_scale) > 0.001
         self._display_scale = new_scale
         if scale_changed:
@@ -702,85 +622,38 @@ class GameViewPanel(EditorPanel):
         )
         ctx.same_line(0, 6.0 * dpi)
         ctx.align_text_to_frame_padding()
-        color_count = Theme.push_inline_button_style(ctx, active=self._fit_mode)
+        fit_bg = Theme.BTN_SUBTLE_HOVER if self._fit_mode else Theme.BTN_NORMAL
+        ctx.push_style_color(ImGuiCol.Button, *fit_bg)
+        ctx.push_style_color(ImGuiCol.ButtonHovered, *Theme.BTN_SUBTLE_HOVER)
+        ctx.push_style_color(ImGuiCol.ButtonActive, *Theme.BTN_SUBTLE_HOVER)
+        ctx.push_style_color(ImGuiCol.Text, *(Theme.TEXT if self._fit_mode else Theme.TEXT_DIM))
         ctx.push_style_var_float(ImGuiStyleVar.FrameBorderSize, 0.0)
         ctx.button(f"{fit_label}##game_view_fit", self._fit_scale, width=fit_w, height=0)
         ctx.pop_style_var(1)
-        ctx.pop_style_color(color_count)
+        ctx.pop_style_color(4)
 
         return target_w, target_h, fit_scale
 
-    def _render_fps_counter(self, ctx):
-        """FPS counter (right-aligned, Unity-style)."""
-        is_playing = self._is_playing()
-        now = _pc()
-        snapshot = None
-        # The native snapshot is only needed when the displayed one-second
-        # sample can change. Avoid a pybind property read on every GUI tick.
-        if is_playing and (
-            self._fps_next_sample_time is None
-            or now >= self._fps_next_sample_time
-        ):
-            native_engine = getattr(self._engine, '_engine', None)
-            snapshot = getattr(native_engine, 'renderer_frame_snapshot', None)
-            if snapshot is not None:
-                frame = int(snapshot.get('frame', 0))
-                if (
-                    self._fps_sample_time is None
-                    or self._fps_sample_frame is None
-                    or frame < self._fps_sample_frame
-                ):
-                    self._fps_sample_time = now
-                    self._fps_sample_frame = frame
-                else:
-                    elapsed = now - self._fps_sample_time
-                    if elapsed >= 1.0:
-                        completed_frames = frame - self._fps_sample_frame
-                        self._display_fps = completed_frames / elapsed
-                        self._display_frame_ms = (
-                            elapsed * 1000.0 / completed_frames
-                            if completed_frames > 0 else 0.0
-                        )
-                        game_frame_ms = float(snapshot.get('game_only_frame_ms', 0.0))
-                        self._display_game_frame_ms = max(game_frame_ms, 0.0)
-                        self._display_game_fps = (
-                            1000.0 / game_frame_ms if game_frame_ms > 0.0 else 0.0
-                        )
-                        self._fps_sample_time = now
-                        self._fps_sample_frame = frame
-                self._fps_next_sample_time = now + 1.0
-        elif not is_playing:
-            self._fps_sample_time = None
-            self._fps_sample_frame = None
-            self._fps_next_sample_time = None
-            self._display_fps = 0.0
-            self._display_frame_ms = 0.0
-
-        fps_text = (
-            f"FPS: {self._display_fps:.0f} ({self._display_frame_ms:.1f} ms)"
-            if is_playing and self._fps_sample_time is not None
-            else "FPS: --"
-        )
-        if fps_text != getattr(self, '_cached_fps_text', None):
-            self._cached_fps_text = fps_text
-            self._cached_fps_text_w, _ = ctx.calc_text_size(fps_text)
-        text_w = self._cached_fps_text_w
-        window_width = ctx.get_window_width()
-        if self._fps_toolbar_hidden:
-            return
-        get_cursor_pos_x = getattr(ctx, "get_cursor_pos_x", None)
-        cursor_x = float(get_cursor_pos_x()) if callable(get_cursor_pos_x) else 0.0
-        fps_x = window_width - text_w - 12.0
-        if fps_x >= cursor_x + 8.0 and fps_x + text_w <= window_width - 8.0:
-            ctx.same_line(fps_x)
-            ctx.label(fps_text)
-            if bool(getattr(ctx, "semantic_capture_enabled", False)):
-                ctx.record_semantic_item(
-                    "performance",
-                    fps_text,
-                    False,
-                    _GAME_VIEW_FPS_SEMANTIC_ID,
-                )
+    def _render_statistics_button(self, ctx, dpi, label, width):
+        x = max(0.0, ctx.get_window_width() - width - 10.0 * dpi)
+        if ctx.get_item_rect_max_x() + 6.0 * dpi <= ctx.get_window_pos_x() + x:
+            ctx.same_line(x)
+        else:
+            ctx.set_cursor_pos_x(x)
+        selected = self._statistics.visible
+        ctx.push_style_color(ImGuiCol.Button, *(Theme.BTN_SELECTED if selected else Theme.BTN_NORMAL))
+        ctx.push_style_color(ImGuiCol.ButtonHovered, *Theme.BTN_SUBTLE_HOVER)
+        ctx.push_style_color(ImGuiCol.ButtonActive, *Theme.BTN_ACTIVE)
+        ctx.push_style_var_float(ImGuiStyleVar.FrameBorderSize, 0.0)
+        pressed = ctx.button(f"{label}##game_view_statistics", width=width, height=0)
+        ctx.pop_style_var(1)
+        ctx.pop_style_color(3)
+        if pressed:
+            self._statistics.visible = not selected
+            if selected:
+                self._statistics.release(self._engine)
+        if ctx.semantic_capture_enabled:
+            ctx.record_semantic_item("checkbox", label, True, "game_view.stats", self._statistics.visible)
 
     def _route_game_input(self, ctx, target_w, target_h, viewport_clicked):
         """Handle focus, cursor lock, and UI event routing after viewport render."""
@@ -809,266 +682,471 @@ class GameViewPanel(EditorPanel):
         if not is_playing:
             Input.set_cursor_locked(False)
 
-        if should_process_game_ui_events(
-            is_playing=can_capture,
-            panel_focused=panel_focused,
-            cursor_locked=cursor_locked,
-        ):
-            self._process_ui_events(target_w, target_h)
+        # Host only publishes routing; the logical Input phase owns
+        # Canvas/OnMouse dispatch and capture cancellation for each World.
+        native_input._set_game_view_output(float(target_w), float(target_h), (0.0, 0.0, 1.0, 1.0))
+
+
+
+
+    @property
+    def viewed_world_id(self):
+        """Scene-owned viewing identity, independent of the primary World."""
+        return self._world_view.world_id
+
+    def _begin_play_presentation(self):
+        ordinals = self._world_view.ordinals
+        hidden_sample = self._hidden_screen_sample
+        if self._world_view.layout == 0:
+            worlds = (self._world_view.world_id,)
         else:
-            self._reset_pointer_input()
+            worlds = dict.fromkeys((*self._screen_extents, *self._screen_consumers))
+            if hidden_sample is not None:
+                worlds.setdefault(hidden_sample.world_id)
+        samples = []
+        worlds_without_cameras = set()
+        for world in worlds:
+            if world not in ordinals:
+                continue
+            sample = self._engine._acquire_game_screen(world)
+            status = self._engine._game_screen_status(world)
+            if status['no_camera']:
+                worlds_without_cameras.add(world)
+                continue
+            sample = sample or status.get('retained_presentation')
+            if sample is None and hidden_sample is not None and hidden_sample.world_id == world:
+                sample = hidden_sample
+            if sample is not None:
+                samples.append((world, ordinals[world], sample))
+        if samples or self._play_presentation_samples is None:
+            self._play_presentation_samples = tuple(samples)
+        elif worlds_without_cameras:
+            self._play_presentation_samples = tuple(
+                item for item in self._play_presentation_samples if item[0] not in worlds_without_cameras)
+        self._hidden_screen_sample = None
+        self._play_preparing = True
 
-    def _render_game_viewport(self, ctx, target_w, target_h, fit_scale):
-        """Render the game texture, screen UI, and route input events."""
-        auto_resolution = self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX
-        # Recompute fit after the toolbar row has consumed layout height.
-        viewport_avail_width = ctx.get_content_region_avail_width()
-        viewport_avail_height = ctx.get_content_region_avail_height()
-        if not auto_resolution and self._fit_mode and target_w > 0 and target_h > 0 and viewport_avail_width > 0 and viewport_avail_height > 0:
-            fit_scale = min(viewport_avail_width / float(target_w), viewport_avail_height / float(target_h))
-            self._display_scale = max(0.01, fit_scale)
+    def _end_play_preparation(self):
+        self._play_preparing = False
 
-        draw_w = float(target_w) * self._display_scale
-        draw_h = float(target_h) * self._display_scale
+    def _finish_play_presentation(self):
+        self._play_presentation_samples = None
+        self._play_ready_worlds = None
 
-        viewport_clicked = False
+    def _viewport_cells(self, ctx, count, width, height):
+        from math import ceil, sqrt
 
-        if ctx.begin_child("##GameViewportRegion", 0, 0, False):
-            avail_width = ctx.get_content_region_avail_width()
-            avail_height = ctx.get_content_region_avail_height()
+        gap = 8.0 * ctx.get_dpi_scale()
+        label = 22.0 * ctx.get_dpi_scale() if self._world_view.layout != 0 and count > 1 else 0.0
+        columns = max(1, min(count, ceil(sqrt(count * width / height))))
+        rows = ceil(count / columns)
+        return ((width - gap * (columns - 1)) / columns,
+                (height - gap * (rows - 1)) / rows - label, gap, label, columns)
 
-            if auto_resolution:
-                screen = _NativeInputManager.instance().screen_state
-                if avail_width <= 0 or avail_height <= 0:
-                    ctx.end_child()
-                    return
-                target_w = max(1, round(avail_width * screen.framebuffer_width / screen.logical_width))
-                target_h = max(1, round(avail_height * screen.framebuffer_height / screen.logical_height))
-                self._auto_resolution = (target_w, target_h)
-                draw_w, draw_h = avail_width, avail_height
-                self._display_scale = min(draw_w / target_w, draw_h / target_h)
-            elif self._fit_mode and target_w > 0 and target_h > 0 and avail_width > 0 and avail_height > 0:
-                # Leave a tiny epsilon so float rounding does not create a child scrollbar.
-                fit_region_w = max(0.0, avail_width - 1.0)
-                fit_region_h = max(0.0, avail_height - 1.0)
-                draw_w, draw_h = self._fit_into_region(
-                    target_w, target_h, fit_region_w, fit_region_h,
-                    point_filter=self._render_output["filter"] == "nearest",
-                )
-                self._display_scale = max(0.01, min(draw_w / float(target_w), draw_h / float(target_h)))
+    def _screen_extent(self, cell_w, cell_h, target_w, target_h):
+        if self._selected_resolution_idx != self._AUTO_RESOLUTION_INDEX:
+            return target_w, target_h
+        screen = _NativeInputManager.instance().screen_state
+        return (round(cell_w * screen.framebuffer_width / screen.logical_width),
+                round(cell_h * screen.framebuffer_height / screen.logical_height))
 
-            if target_w != self._last_game_width or target_h != self._last_game_height:
-                self._resize_game_target(target_w, target_h)
-                self._last_game_width, self._last_game_height = target_w, target_h
-            game_texture_id = self._engine.get_game_texture_id()
+    def _request_screen(self, world, width, height, requested):
+        config = (int(width), int(height), self._render_output['filter'] == 'nearest')
+        current = self._screen_consumers.get(world)
+        if current is None or current[1] != config or self._hidden_authoring_world == world:
+            consumer = f'{self.window_id}/world/{world}'
+            self._engine._request_game_screen(consumer, world, config[0], config[1], nearest=config[2])
+            self._screen_consumers[world] = (consumer, config)
+            self._hidden_authoring_world = 0
+        requested.add(world)
 
-            cursor_start_x = ctx.get_cursor_pos_x()
-            cursor_start_y = ctx.get_cursor_pos_y()
+    def _release_screen(self, world):
+        consumer, _config = self._screen_consumers.pop(world)
+        self._engine._release_game_screen(consumer)
+        self._screen_extents.pop(world, None)
 
-            if game_texture_id != 0:
-                pad_x = max(0.0, (avail_width - draw_w) * 0.5)
-                pad_y = max(0.0, (avail_height - draw_h) * 0.5)
-                ctx.set_cursor_pos_x(cursor_start_x + pad_x)
-                ctx.set_cursor_pos_y(cursor_start_y + pad_y)
-                ctx.image(game_texture_id, float(draw_w), float(draw_h), 0.0, 0.0, 1.0, 1.0)
+    def _begin_single_world_handoff(self, world):
+        previous = self._single_screen_world
+        self._single_screen_world = world
+        if not world:
+            self._hidden_screen_sample = None
+        if previous == world or previous not in self._screen_consumers:
+            return
+        if world:
+            status = self._engine._game_screen_status(previous)
+            if not status['no_camera']:
+                sample = self._engine._acquire_game_screen(previous) or status.get('retained_presentation')
+                if sample is not None:
+                    self._hidden_screen_sample = sample
+        # Release before registering the frozen image so retiring the output
+        # cannot unregister the descriptor used by this GUI frame.
+        self._release_screen(previous)
 
-                # Images are visual-only ImGui items. Overlay an invisible
-                # button on the same rectangle so real clicks, including MCP
-                # synthetic input, activate the Game View's interaction item.
-                ctx.set_cursor_pos_x(cursor_start_x + pad_x)
-                ctx.set_cursor_pos_y(cursor_start_y + pad_y)
-                ctx.invisible_button(
-                    "##GameViewportInput", float(draw_w), float(draw_h)
-                )
-                vp = capture_viewport_info(ctx)
-                # Expose the interactive overlay, so MCP focuses the same
-                # surface a player clicks before sending game input.
-                ctx.record_semantic_item(
-                    "viewport", "Game Viewport", True, _GAME_VIEWPORT_SEMANTIC_ID
-                )
-                viewport_clicked = any(ctx.is_item_clicked(button) for button in range(5))
-                Input.set_game_viewport_origin(vp.image_min_x, vp.image_min_y)
-                Input.set_game_viewport_size(float(draw_w), float(draw_h))
-                _NativeInputManager.instance().set_editor_game_viewport(
-                    (vp.image_min_x, vp.image_min_y, float(draw_w), float(draw_h)),
-                    ctx.get_item_visible_rect(),
-                )
+    def _publish_game_routing(self, native, outputs, routes):
+        routing = (
+            self._world_view.world_id,
+            self._world_view.input_mode == 0,
+            tuple(outputs),
+            tuple((world, value[0], value[3]) for world, value in routes.items()),
+        )
+        if routing != self._published_game_routing:
+            native._set_world_game_view(*routing)
+            self._published_game_routing = routing
 
-                self._render_screen_ui(ctx, vp.image_min_x, vp.image_min_y,
-                                       float(draw_w), float(draw_h))
+    def _draw_retained_presentation(self, ctx, samples, width, height, start_x, start_y):
+        if width <= 0 or height <= 0:
+            return
+        cell_w, cell_h, gap, label, columns = self._viewport_cells(ctx, len(samples), width, height)
+        for index, (_world, ordinal, sample) in enumerate(samples):
+            x = start_x + index % columns * (cell_w + gap)
+            y = start_y + index // columns * (cell_h + label + gap)
+            ctx.set_cursor_pos_x(x)
+            ctx.set_cursor_pos_y(y)
+            if label:
+                ctx.label(f'World {ordinal}')
+            draw_w, draw_h = self._fit_into_region(sample.width, sample.height, cell_w, cell_h,
+                                                 point_filter=self._render_output['filter'] == 'nearest')
+            ctx.set_cursor_pos_x(x + (cell_w - draw_w) * .5)
+            ctx.set_cursor_pos_y(y + label + (cell_h - draw_h) * .5)
+            # Freeze the acquired sample, not a live descriptor retargeted to a new World.
+            ctx.image(self._engine._game_screen_image(sample), float(draw_w), float(draw_h), 0., 0., 1., 1.)
 
-            else:
-                Input.set_game_viewport_origin(0.0, 0.0)
-                Input.set_game_viewport_size(0.0, 0.0)
-                _NativeInputManager.instance().set_editor_game_viewport((0, 0, 0, 0), (0, 0, 0, 0))
-                ctx.label("")
-                ctx.label("  " + t("game_view.no_camera"))
-                ctx.label("  " + t("game_view.no_camera_detail"))
-                ctx.label("")
-                ctx.label("  " + t("game_view.create_camera_hint_1"))
-                ctx.label("  " + t("game_view.create_camera_hint_2"))
-        ctx.end_child()
+    @staticmethod
+    def _is_current_game_screen(world, sample, status):
+        if sample is None or sample.generation != status['generation']:
+            return False
+        from infernux.lib import _Infernux
 
-        if target_w > 0 and target_h > 0:
-            self._route_game_input(ctx, target_w, target_h, viewport_clicked)
+        # A single runtime World can replace its Scene without changing the
+        # raster generation. Its retained front image is not the new Scene.
+        with _Infernux._RuntimeWorldScope(world):
+            manager = _SM.instance()
+            scene = manager.get_active_scene()
+            return (scene is not None and sample.world_id == world
+                    and sample.simulation_epoch == manager.simulation_epoch
+                    and sample.active_scene_id == scene.world_id
+                    and sample.active_scene_revision == scene.temporal_discontinuity_revision)
+
+    def _render_game_viewport(self, ctx, target_w, target_h, fit_scale, *, world_rows, dpi=1.0, stats_right=0.0):
+        all_rows = world_rows
+        ordinals = self._world_view.ordinals
+        rows = tuple(row for row in all_rows if row[3] and row[1] in ('ready','preparing'))
+        mode = self._world_view.mode
+        editing = mode is PlayModeState.EDIT
+        recovery_required = mode is PlayModeState.RECOVERY_REQUIRED
+        if recovery_required:
+            # A failed restore retains its snapshot and pixels for explicit
+            # recovery. It cannot finish the first-image preparation handoff.
+            self._play_preparing = False
+            self._play_ready_worlds = None
+            rows = ()
+        single_world = self._world_view.layout == 0
+        if single_world:
+            rows = tuple(row for row in rows if row[0] == self._world_view.world_id)
+        requested = set()
+        routes = {}
+        hovered = 0
+        clicked = False
+        native = _NativeInputManager.instance()
+        held = any(native.get_mouse_button(button) for button in range(3))
+        self._game_viewport_presented = False
+        visible = ctx.begin_child('##GameViewportRegion', 0, 0, False)
+        try:
+            if not visible:
+                self._release_game_screens(keep_last_image=True)
+                return
+            avail_w = float(ctx.get_content_region_avail_width())
+            avail_h = float(ctx.get_content_region_avail_height())
+            cells = self._viewport_cells(ctx, len(rows), avail_w, avail_h) if rows and avail_w > 0 and avail_h > 0 else None
+            extent = self._screen_extent(cells[0], cells[1], target_w, target_h) if cells is not None else None
+            self._game_viewport_presented = bool(cells is not None and cells[0] > 0 and cells[1] > 0
+                                                 and extent[0] > 0 and extent[1] > 0)
+            start_x,start_y = ctx.get_cursor_pos_x(),ctx.get_cursor_pos_y()
+            pending_images = []
+            retained = self._play_presentation_samples
+            if retained is None:
+                if single_world:
+                    self._begin_single_world_handoff(rows[0][0] if rows else 0)
+                else:
+                    self._single_screen_world = 0
+            if retained is not None:
+                # Request the new outputs even while old pixels are displayed. The
+                # first runtime image must not depend on dismissing this preview.
+                pending = self._play_preparing
+                ready_worlds = tuple(row[0] for row in rows)
+                worlds_without_cameras = set()
+                errors = []
+                self._play_ready_worlds = None
+                if rows and (avail_w <= 0 or avail_h <= 0):
+                    pending = True
+                if rows and avail_w > 0 and avail_h > 0:
+                    cell_w, image_h, _gap, _label_h, _columns = cells
+                    for world, state, _error, _display in rows:
+                        if state != 'ready':
+                            pending = True
+                            continue
+                        width, height = extent
+                        if width <= 0 or height <= 0:
+                            pending = True
+                            continue
+                        self._request_screen(world, width, height, requested)
+                        sample = self._engine._acquire_game_screen(world)
+                        status = self._engine._game_screen_status(world)
+                        if status['no_camera']:
+                            worlds_without_cameras.add(world)
+                            continue
+                        if not self._is_current_game_screen(world, sample, status):
+                            pending = True
+                            if status['error']:
+                                errors.append(status['error'])
+                if not pending and not recovery_required:
+                    self._play_ready_worlds = ready_worlds
+                retained = tuple(item for item in retained if item[0] not in worlds_without_cameras)
+                if ready_worlds and len(worlds_without_cameras) == len(ready_worlds):
+                    ctx.label(t('game_view.no_camera'))
+                elif retained:
+                    self._draw_retained_presentation(ctx, retained, avail_w, avail_h, start_x, start_y)
+                elif editing and not errors:
+                    ctx.label(t('game_view.waiting_image'))
+                for error in dict.fromkeys(errors):
+                    ctx.label(error)
+                rows = ()
+            if not rows and retained is None:
+                ctx.label(t('game_view.no_worlds'))
+            elif rows and avail_w > 0 and avail_h > 0:
+                cell_w, image_h, gap, label_h, columns = cells
+                show_tile_labels = label_h > 0
+                for index,(world,state,error,_display) in enumerate(rows):
+                    x = start_x+(index%columns)*(cell_w+gap)
+                    y = start_y+(index//columns)*(image_h+label_h+gap)
+                    if show_tile_labels:
+                        ctx.set_cursor_pos_x(x)
+                        ctx.set_cursor_pos_y(y)
+                        ctx.label(f'World {ordinals[world]}  '+(state if state != 'ready' else ''))
+                    elif editing and state != 'ready' and not (single_world and self._hidden_screen_sample is not None):
+                        ctx.set_cursor_pos_x(x)
+                        ctx.set_cursor_pos_y(y)
+                        ctx.label(state)
+                    if error:
+                        ctx.label(error)
+                    if state == 'preparing' and single_world and self._hidden_screen_sample is not None:
+                        previous = self._hidden_screen_sample
+                        self._draw_retained_presentation(
+                            ctx, ((previous.world_id, ordinals[world], previous),), avail_w, avail_h, start_x, start_y)
+                    if state != 'ready' or cell_w <= 0 or image_h <= 0:
+                        if editing and state == 'preparing' and not error:
+                            pending_images.append((world, 'preparing'))
+                        continue
+                    width, height = extent
+                    if width <= 0 or height <= 0:
+                        continue
+                    if world not in requested:
+                        self._request_screen(world, width, height, requested)
+                    sample = self._engine._acquire_game_screen(world)
+                    status = self._engine._game_screen_status(world)
+                    hidden_sample = self._hidden_screen_sample
+                    can_use_hidden = hidden_sample is not None and (single_world or hidden_sample.world_id == world)
+                    if status['no_camera']:
+                        if can_use_hidden:
+                            self._hidden_screen_sample = None
+                        ctx.label(t('game_view.no_camera'))
+                        continue
+                    native_previous = status.get('retained_presentation')
+                    if sample is not None and not self._is_current_game_screen(world, sample, status):
+                        native_previous, sample = sample, None
+                    previous = native_previous or (hidden_sample if can_use_hidden else None)
+                    showing_previous = previous is not None and sample is None
+                    if editing and sample is None and not status['error']:
+                        pending_images.append((world, status['generation']))
+                    if showing_previous:
+                        sample = previous
+                    elif can_use_hidden:
+                        self._hidden_screen_sample = None
+                    if sample is None:
+                        if status['error']:
+                            ctx.label(status['error'])
+                        elif editing:
+                            ctx.label(status['wait_reason'] or t('game_view.waiting_image'))
+                        continue
+                    sample_width, sample_height = sample.width, sample.height
+                    if showing_previous and native_previous is None:
+                        texture = self._engine._game_screen_image(sample)
+                    else:
+                        # The native binding swaps completed pixels even while this layout is cached.
+                        texture = self._engine._game_screen_live_image(world)
+                        if not showing_previous:
+                            self._screen_extents[world] = (sample_width, sample_height)
+                    draw_w,draw_h = self._fit_into_region(sample_width,sample_height,cell_w,image_h,
+                        point_filter=self._render_output['filter'] == 'nearest')
+                    image_x,image_y = x+(cell_w-draw_w)*.5,y+label_h+(image_h-draw_h)*.5
+                    ctx.set_cursor_pos_x(image_x); ctx.set_cursor_pos_y(image_y)
+                    ctx.image(texture,float(draw_w),float(draw_h),0.,0.,1.,1.)
+                    if status['error']:
+                        ctx.label(status['error'])
+                    if showing_previous:
+                        continue
+                    ctx.set_cursor_pos_x(image_x); ctx.set_cursor_pos_y(image_y)
+                    ctx.invisible_button(f'##GameWorldInput{world}',float(draw_w),float(draw_h))
+                    rect = (ctx.get_item_rect_min_x(), ctx.get_item_rect_min_y(), float(draw_w), float(draw_h))
+                    routes[world] = (rect, sample_width, sample_height, tuple(ctx.get_item_visible_rect()))
+                    if ctx.is_item_hovered():
+                        hovered = world
+                    ctx.record_semantic_item('viewport',f'World {ordinals[world]}',True,
+                                             f'{self.window_id}.world.{world}.viewport')
+                    if ctx.semantic_capture_enabled:
+                        self._record_game_ui_buttons(ctx, world, sample, rect, single_world)
+                    if any(ctx.is_item_clicked(button) for button in range(3)):
+                        self._world_view.select(world)
+                        self._captured_world_id = world
+                        clicked = True
+            if recovery_required:
+                ctx.label(t('editor.status.restore_failed'))
+            play_stage = play_view_load_stage(mode)
+            stage = play_stage
+            if stage is None and editing:
+                from infernux.engine.scene_manager import SceneFileManager
+                files = SceneFileManager.instance()
+                stage = files.editor_load_stage if files else None
+                if stage:
+                    pending_images.append(('scene', files.last_scene_load.get('path', '')))
+            if not stage and pending_images:
+                stage = (t('game_view.waiting_image'), None)
+            show_scene_activity = self._load_activity_delay.visible(
+                () if play_stage else pending_images, _pc()
+            )
+            if play_stage or (stage and show_scene_activity):
+                from .viewport_utils import draw_view_load_progress
+                draw_view_load_progress(ctx, start_x, start_y, avail_w, avail_h, stage)
+            if self._statistics.visible:
+                world = self._world_view.world_id
+                right = min(stats_right, ctx.get_window_pos_x() + start_x + avail_w)
+                self._statistics.draw(ctx, self._engine.get_native_engine(), world, ordinals.get(world), dpi,
+                                      right, ctx.get_window_pos_y() + start_y,
+                                      avail_w, avail_h)
+        finally:
+            ctx.end_child()
+        for world in tuple(self._screen_consumers):
+            if world not in requested:
+                self._release_screen(world)
+        self._last_screen_routes = routes
+        if self._captured_world_id not in routes:
+            self._captured_world_id = 0
+        source_world = self._captured_world_id or hovered or self._world_view.world_id
+        if not routes:
+            Input.set_game_focused(False)
+            self._publish_game_routing(native, (), routes)
+            Input.set_game_viewport_size(0.,0.)
+            native.set_editor_game_viewport((0,0,0,0),(0,0,0,0))
+            return
+        rect, width, height, _clip = routes[source_world] if source_world in routes else next(iter(routes.values()))
+        self._last_game_width, self._last_game_height = width, height
+        if self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX:
+            self._auto_resolution = (width, height)
+            self._display_scale = min(rect[2] / width, rect[3] / height)
+        self._route_game_input(ctx,width,height,clicked)
+        Input.set_game_viewport_origin(rect[0],rect[1])
+        Input.set_game_viewport_size(rect[2],rect[3])
+        # Cursor confinement retains an enclosing rectangle. Physical hit
+        # routing below uses the actual union, excluding gaps/labels/letterbox.
+        left = min(value[3][0] for value in routes.values())
+        top = min(value[3][1] for value in routes.values())
+        right = max(value[3][0]+value[3][2] for value in routes.values())
+        bottom = max(value[3][1]+value[3][3] for value in routes.values())
+        native.set_editor_game_viewport(rect,(left,top,right-left,bottom-top))
+        outputs = []
+        for world,state,_error,_display in all_rows:
+            if state != 'ready':
+                continue
+            extent = self._screen_extents.get(world)
+            if extent is None:
+                status = self._engine._game_screen_status(world)
+                extent = (status['width'], status['height'])
+            outputs.append((world, *extent))
+        self._publish_game_routing(native, outputs, routes)
+        if not held:
+            self._captured_world_id = 0  # Release sample still uses its original capture tile.
 
     # ------------------------------------------------------------------
     # Screen-space UI overlay
     # ------------------------------------------------------------------
 
-    def _render_screen_ui(self, ctx: InxGUIContext, vp_x: float, vp_y: float,
-                          vp_w: float, vp_h: float):
-        """Present UI semantics and the disabled-renderer fallback.
-
-        GPU ScreenUI command submission is owned by
-        :class:`RuntimeScreenUISubmission` at camera render submission.
-        This panel only maps the resulting game image to editor interaction.
-        """
-        if not self._engine:
-            return
-
-        renderer = self._engine.get_screen_ui_renderer()
-        use_overlay = renderer is not None and not renderer.is_enabled()
-        if not use_overlay and not ctx.semantic_capture_enabled:
-            return
-
-        scene, canvases = self._get_scene_and_canvases()
-        if scene is None:
-            return
-
-        game_w = self._last_game_width
-        game_h = self._last_game_height
-        if game_w < 1 or game_h < 1:
-            return
-
-        if not canvases:
-            return
-
-        get_texture_id = None
-        if use_overlay:
-            get_texture_id = _get_tex_cache().get_bound(self._engine)
-
-        for canvas in canvases:
-            self._render_canvas_screen_ui(
-                ctx, canvas, use_overlay, get_texture_id,
-                game_w, game_h, vp_x, vp_y, vp_w, vp_h,
-            )
-
-    def _render_canvas_screen_ui(self, ctx, canvas, use_overlay,
-                                 get_texture_id, game_w, game_h,
-                                 vp_x, vp_y, vp_w, vp_h):
-        """Present one canvas without mutating native ScreenUI commands."""
+    def _record_game_ui_buttons(self, ctx, world, sample, rect, single_world):
+        """Map screen-space buttons to the currently displayed, interactive World tile."""
+        from infernux.lib import _Infernux
         from infernux.ui.enums import RenderMode
+        from infernux.ui.ui_canvas import _canvas_metrics
 
-        canvas_go = canvas.game_object
-        if canvas_go is not None and not canvas_go.active_in_hierarchy:
-            return
-        if not getattr(canvas, 'enabled', True):
-            return
-        if canvas.render_mode not in (RenderMode.CameraOverlay, RenderMode.ScreenOverlay):
-            return
-
-        ref_w = float(canvas.reference_width)
-        ref_h = float(canvas.reference_height)
-        if ref_w < 1 or ref_h < 1:
-            return
-
-        scale_x, scale_y, _ = canvas.compute_scale(float(game_w), float(game_h))
-        logical_w, logical_h = canvas.compute_logical_size(
-            float(game_w), float(game_h)
-        )
-        semantic_capture_enabled = bool(getattr(ctx, "semantic_capture_enabled", False))
-
-        for elem in canvas._get_elements():
-            if not use_overlay and not isinstance(elem, UIButton):
-                continue
-            elem_go = elem.game_object
-            if elem_go is not None and not elem_go.active_in_hierarchy:
-                continue
-            if not getattr(elem, 'enabled', True):
-                continue
-
-            if semantic_capture_enabled or use_overlay:
-                ex, ey, ew, eh = canvas.pixel_adjust_rect(
-                    elem.get_rect(logical_w, logical_h), scale_x, scale_y,
-                )
-            if semantic_capture_enabled:
-                vx, vy, vw, vh = elem._rect_geometry_for_size(ew, eh).visual_rect
-                self._record_game_ui_button_semantic(
-                    ctx,
-                    elem,
-                    vp_x + (ex + vx) * vp_w / game_w,
-                    vp_y + (ey + vy) * vp_h / game_h,
-                    vw * vp_w / game_w,
-                    vh * vp_h / game_h,
-                )
-
-            if use_overlay:
-                ovl_scale_x = scale_x * vp_w / float(game_w)
-                ovl_scale_y = scale_y * vp_h / float(game_h)
-                _ui_dispatch(
-                    elem, "editor",
-                    ctx=ctx,
-                    base_sx=vp_x + ex * vp_w / game_w,
-                    base_sy=vp_y + ey * vp_h / game_h,
-                    base_sw=ew * vp_w / game_w,
-                    base_sh=eh * vp_h / game_h,
-                    zoom=min(ovl_scale_x, ovl_scale_y),
-                    get_tex_id=get_texture_id,
-                )
-
-    def _record_game_ui_button_semantic(self, ctx, elem, x, y, width, height):
-        if not isinstance(elem, UIButton):
-            return
-        recorder = getattr(ctx, "record_semantic_rect", None)
-        if not callable(recorder):
-            return
-        go = getattr(elem, "game_object", None)
-        object_id = int(getattr(go, "id", 0) or 0)
-        if object_id <= 0:
-            return
-        label = str(getattr(elem, "label", "") or getattr(go, "name", "Button")).strip() or "Button"
-        enabled = self._is_playing() and bool(getattr(elem, "interactable", True))
-        enabled = enabled and bool(getattr(elem, "raycast_target", True))
-        recorder(
-            "game_ui_button",
-            label,
-            float(x),
-            float(y),
-            max(float(width), 0.0),
-            max(float(height), 0.0),
-            enabled,
-            f"{_GAME_UI_BUTTON_SEMANTIC_PREFIX}{object_id}",
-        )
+        screen_x, screen_y, screen_w, screen_h = rect
+        game_w, game_h = sample.width, sample.height
+        sx, sy = screen_w / game_w, screen_h / game_h
+        prefix = "game_view.ui_button" if single_world else f"{self.window_id}.world.{world}.ui_button"
+        playing = self._is_playing()
+        with _Infernux._RuntimeWorldScope(world):
+            scenes = runtime_ui_scenes(_SM.instance())
+            for canvas in collect_sorted_runtime_canvases(*scenes):
+                if (not canvas.enabled or not canvas.game_object.active_in_hierarchy
+                        or canvas.render_mode not in (RenderMode.CameraOverlay, RenderMode.ScreenOverlay)
+                        or canvas.reference_width < 1 or canvas.reference_height < 1):
+                    continue
+                scale_x, scale_y, _, logical_w, logical_h = _canvas_metrics(canvas, game_w, game_h)
+                for button in canvas._get_elements():
+                    if not isinstance(button, UIButton) or not button.enabled:
+                        continue
+                    owner = button.game_object
+                    if owner is None or not owner.active_in_hierarchy:
+                        continue
+                    x, y, w, h = canvas.pixel_adjust_rect(button.get_rect(logical_w, logical_h), scale_x, scale_y)
+                    vx, vy, vw, vh = button._rect_geometry_for_size(w, h).visual_rect
+                    left, top = max(0., x + vx), max(0., y + vy)
+                    right, bottom = min(game_w, x + vx + vw), min(game_h, y + vy + vh)
+                    clip = button.get_effective_clip_rect(logical_w, logical_h)
+                    if clip is not None:
+                        cx, cy, cw, ch = canvas.pixel_adjust_rect(
+                            (clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]), scale_x, scale_y)
+                        left, top = max(left, cx), max(top, cy)
+                        right, bottom = min(right, cx + cw), min(bottom, cy + ch)
+                    if right <= left or bottom <= top:
+                        continue
+                    ctx.record_semantic_rect(
+                        "game_ui_button", (button.label or owner.name or "Button").strip() or "Button",
+                        screen_x + left * sx, screen_y + top * sy, (right - left) * sx, (bottom - top) * sy,
+                        playing and button.is_effectively_interactable() and button.effectively_blocks_raycast(),
+                        f"{prefix}.{owner.id}",
+                    )
 
     # ------------------------------------------------------------------
     # UI event processing
     # ------------------------------------------------------------------
 
+    def cancel_runtime_input(self):
+        """Settle a Host view close/focus loss at this World's input boundary."""
+        with world_pointer_state(self):
+            self._reset_pointer_input()
+
     def process_runtime_input(self):
-        """Dispatch game pointer transitions without rebuilding editor panels."""
-        if not self._game_camera_was_enabled or not should_process_game_ui_events(
-            is_playing=self._is_playing() and not self._is_paused(),
-            panel_focused=ClosablePanel.get_active_view_id() == self.window_id,
-            cursor_locked=Input.is_cursor_locked(),
-        ):
+        """Consume one World's admitted external input sample once."""
+        native = _NativeInputManager.instance()
+        if not has_view_pointer(self, native):
             return
-        frames = tuple(Input.get_game_mouse_frame_state(button) for button in range(3))
-        primary = frames[0]
-        changed = any(frame[5] or frame[6] for frame in frames) or any(primary[2:4])
-        dragging = any(frame[4] for frame in frames) and primary[:2] != self._ui_pointer_position
-        if changed or dragging:
-            self._process_ui_events(*self.render_target_size, mouse_frames=frames)
+        with world_pointer_state(self) as pointer:
+            pointer.receiving_pointer = True
+            if not Input.is_game_focused():
+                self._reset_pointer_input()
+                return
+            target_w, target_h = native._sampled_game_render_size
+            if target_w > 0 and target_h > 0:
+                self._process_ui_events(int(target_w), int(target_h))
 
     def _process_ui_events(self, game_w: int, game_h: int, *, mouse_frames=None):
         """Convert Input mouse state to per-canvas pointer events."""
+        pointer = self._pointer_state
         frame = Input.frame_index
-        if frame == self._ui_input_frame:
+        if frame == pointer.frame:
             return
         viewport_w, viewport_h = Input.game_viewport_size
         if game_w <= 0 or game_h <= 0 or viewport_w <= 0 or viewport_h <= 0:
             return
-        self._ui_input_frame = frame
+        pointer.frame = frame
         from infernux.lib import SceneManager
         scene_manager = SceneManager.instance()
         scene = scene_manager.get_active_scene()
@@ -1081,65 +1159,63 @@ class GameViewPanel(EditorPanel):
         )
         surfaces = collect_runtime_ui_input_surfaces(*runtime_ui_scenes(scene_manager))
         if not surfaces:
-            # 3D mouse callbacks must still run in scenes without any UI
-            # surface. Reset only the UI path and continue to the shared
-            # collider raycast below.
-            self._ui_event_processor.reset()
+            pointer.ui.reset()
+            pointer.time = None
+
+        dispatcher = pointer.mouse
+        route_scene_input = Input.is_game_focused()
+        dispatch_scene = route_scene_input and dispatcher.needs_scene_hit()
+        if not surfaces and not dispatch_scene:
+            dispatcher.discard()
+            return
 
         # Mouse position in viewport pixels (relative to game image top-left)
-        if mouse_frames is None:
-            mouse_frames = tuple(Input.get_game_mouse_frame_state(button) for button in range(3))
-        vp_x, vp_y, scroll_x, scroll_y, mouse_held, mouse_down, mouse_up = mouse_frames[0]
-        self._ui_pointer_position = (vp_x, vp_y)
+        primary = Input.get_game_mouse_frame_state(0) if mouse_frames is None else mouse_frames[0]
+        vp_x, vp_y, scroll_x, scroll_y, mouse_held, mouse_down, mouse_up = primary
+        button_state = (mouse_held, mouse_down, mouse_up)
+        pick_scene = dispatch_scene and dispatcher.needs_scene_hit_for(button_state)
+        if not surfaces and not (pick_scene or mouse_held or mouse_up):
+            return
         # Convert viewport pixels → game-resolution pixels
         game_px = vp_x * game_w / viewport_w
         game_py = vp_y * game_h / viewport_h
 
-        camera = scene.effective_game_camera if scene is not None else None
+        camera = _get_native_game_camera(scene)
         from infernux.engine.runtime_screen_ui import map_runtime_ui_pointer
-        route_scene_input = should_route_game_input(
-            is_playing=self._is_playing(),
-            panel_focused=ClosablePanel.get_active_view_id() == self.window_id,
-            cursor_locked=Input.is_cursor_locked(),
-        )
-        dispatcher = self._mouse_event_dispatcher
-        pick_scene = route_scene_input and dispatcher.needs_scene_hit()
-        mapped_positions = map_runtime_ui_pointer(
-            surfaces, camera, game_px, game_py, game_w, game_h,
-            include_scene_hit=pick_scene,
-        )
-        if pick_scene:
-            canvas_positions, scene_hit = mapped_positions
-        else:
-            canvas_positions, scene_hit = mapped_positions, None
-
-        scroll = (scroll_x, scroll_y)
-
-        from infernux.timing import Time
-        now = Time.unscaled_time
-        dt = Time.unscaled_delta_time if self._ui_input_time is None else now - self._ui_input_time
-        self._ui_input_time = now
-
-        self._ui_event_processor.process_pointers(
-            surfaces,
-            _mouse_pointer_frames(
-                canvas_positions,
-                tuple(state[4:] for state in mouse_frames),
-                scroll,
-            ),
-            dt,
-        )
+        scene_hit = None
+        if surfaces or pick_scene:
+            mapped_positions = map_runtime_ui_pointer(
+                surfaces, camera, game_px, game_py, game_w, game_h,
+                include_scene_hit=pick_scene,
+                hover_picker=dispatcher.hover_picker_for(button_state) if pick_scene else None,
+            )
+            if pick_scene:
+                canvas_positions, scene_hit = mapped_positions
+            else:
+                canvas_positions = mapped_positions
+        if surfaces:
+            if mouse_frames is None:
+                mouse_frames = (primary, Input.get_game_mouse_frame_state(1), Input.get_game_mouse_frame_state(2))
+            from infernux.timing import Time
+            now = Time.unscaled_time
+            dt = Time.unscaled_delta_time if pointer.time is None else now - pointer.time
+            pointer.time = now
+            pointer.ui.process_pointers(
+                surfaces,
+                _mouse_pointer_frames(canvas_positions, tuple(state[4:] for state in mouse_frames), (scroll_x, scroll_y)),
+                dt,
+            )
         # UI dispatch remains authoritative: blocking screen UI suppresses a
         # hidden 3D query, while Canvas-free world UI and ordinary mouse
         # callbacks consume the one shared physical hit snapshot above.
         if not route_scene_input:
             dispatcher.reset()
             return
-        if not pick_scene:
+        if not dispatch_scene:
             dispatcher.discard()
             return
         dispatcher.process(
             camera, (game_px, game_py), (float(game_w), float(game_h)),
             hit=scene_hit,
-            button_state=(mouse_held, mouse_down, mouse_up),
+            button_state=button_state,
         )

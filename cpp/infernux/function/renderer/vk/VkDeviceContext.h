@@ -89,7 +89,7 @@ class VkDeviceContext
      * @param config Device configuration options
      * @return true if instance creation succeeded
      */
-    bool InitializeInstance(const DeviceConfig &config = DeviceConfig{});
+    INFERNUX_VULKAN_BACKEND_API bool InitializeInstance(const DeviceConfig &config = DeviceConfig{});
 
     /**
      * @brief Complete initialization with an external surface (split initialization - step 2)
@@ -136,6 +136,11 @@ class VkDeviceContext
     INFERNUX_VULKAN_BACKEND_API void Destroy() noexcept;
     /// Release the adopted surface after swapchain retirement, before SDL closes.
     void DestroySurface() noexcept;
+
+    /// Create and adopt the window surface for an already-created instance.
+    [[nodiscard]] bool CreateWindowSurface(SDL_Window *window);
+    /// Destroy the adopted surface, then create and adopt a replacement.
+    [[nodiscard]] bool RecreateWindowSurface(SDL_Window *window);
 
     // ========================================================================
     // Accessors
@@ -210,9 +215,7 @@ class VkDeviceContext
         return m_transferQueue;
     }
 
-    /// @brief True iff the transfer queue is on a different family than
-    /// graphics — i.e. submissions to it run truly in parallel with the
-    /// main 3D queue and do NOT contend for graphics throughput.
+    /// @brief Whether the transfer queue belongs to a different queue family.
     [[nodiscard]] bool HasDedicatedTransferQueue() const
     {
         return m_hasDedicatedTransferQueue;
@@ -248,6 +251,7 @@ class VkDeviceContext
     };
 
     [[nodiscard]] QueueTimestampSupport QueryTimestampSupport(uint32_t queueFamily) const;
+    [[nodiscard]] bool SupportsQueueStages(uint32_t queueFamily, rhi::PipelineStage stages) const noexcept;
 
     [[nodiscard]] VkQueue GetComputeQueue() const
     {
@@ -379,7 +383,8 @@ class VkDeviceContext
     void BuildCapabilities();
 
     /// @brief Find queue families for a physical device
-    QueueFamilyIndices FindQueueFamilies(VkPhysicalDevice device) const;
+    QueueFamilyIndices FindQueueFamilies(VkPhysicalDevice device,
+                                         const std::vector<VkQueueFamilyProperties> &families) const;
 
     /// @brief Check if a physical device meets requirements
     bool IsDeviceSuitable(VkPhysicalDevice device, const DeviceConfig &config) const;
@@ -423,6 +428,7 @@ class VkDeviceContext
     // ========================================================================
 
     QueueFamilyIndices m_queueIndices{};
+    std::vector<VkQueueFamilyProperties> m_queueFamilies;
     VkPhysicalDeviceProperties m_deviceProperties{};
     VkPhysicalDeviceFeatures m_deviceFeatures{};
     uint32_t m_instanceApiVersion = VK_API_VERSION_1_2;

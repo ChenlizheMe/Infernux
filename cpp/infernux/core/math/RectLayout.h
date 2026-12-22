@@ -9,8 +9,7 @@ namespace infernux::ui
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline RectLayoutGeometry
-CompileRectLayout(const RectLayoutSpec &spec)
+inline RectLayoutGeometry CompileRectLayout(const RectLayoutSpec &spec)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)

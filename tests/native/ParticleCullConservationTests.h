@@ -84,7 +84,8 @@ bool VerifyParticleCullConservation(TestResources &resources,
         desc.mode = ribbon ? particle::GpuParticleCullMode::RibbonSegments : particle::GpuParticleCullMode::Instances;
         desc.program = program;
         if (!Require(culler.Create(device, desc), "Cull conservation culler creation failed")) return false;
-        RenderGraph graph;
+        infernux::RhiRenderGraph graphExecution;
+        infernux::test::PreparedVulkanGraph graph{graphExecution};
         graph.Initialize(&resources.context);
         ResourceHandle graphSource, graphBounds, graphControl, graphVisibility, graphIndices, graphMetadata;
         ResourceHandle graphVisible, graphDraw, graphDispatch;
@@ -155,7 +156,7 @@ bool VerifyParticleCullConservation(TestResources &resources,
                 if (!Require(vkResetCommandBuffer(command, 0) == VK_SUCCESS, "Cull command reset failed")) return false;
                 VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 if (!Require(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS, "Cull command begin failed")) return false;
-                graph.Execute(command);
+                infernux::test::RecordPreparedGraph(graphExecution, graph, command);
                 std::array<VkBufferMemoryBarrier, 2> barriers{};
                 const std::array<rhi::BufferHandle, 2> outputs{culler.DrawIndirectBuffer(), culler.SortDispatchBuffer()};
                 for (size_t index = 0; index < barriers.size(); ++index) {

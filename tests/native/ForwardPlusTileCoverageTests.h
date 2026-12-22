@@ -1,13 +1,11 @@
-// Exercise the actual grid owner, push constants, per-frame bindings and GPU
+// Exercise the actual grid owner, reflected uniforms, per-frame bindings and GPU
 // dispatch. The broader projection/ray oracle lives in the Python GPU suite.
-bool VerifyForwardPlusTileCoverage(TestResources &resources, infernux::InxShaderLoader &compiler)
+bool VerifyForwardPlusTileCoverage(TestResources &resources)
 {
     using namespace infernux;
     using namespace infernux::lighting;
-    const auto code = SpirvWords(compiler.CompileComputeGlsl(std::string(ForwardPlusLightGrid::ShaderSource()),
-                                                             "Tests/ForwardPlusCoverage.comp"));
-    if (!Require(!code.empty(), "Forward+ coverage shader compilation failed"))
-        return false;
+    const auto code = SlangCompiler::Get().Compile(test::ReadSceneShaderFixture("forward_plus_grid.slang"), {},
+                                                   {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl});
     auto &device = resources.context.GetRhiDevice();
     const auto native = resources.context.GetDevice();
     struct Owner
@@ -52,7 +50,14 @@ bool VerifyForwardPlusTileCoverage(TestResources &resources, infernux::InxShader
     lights.values[1].metadata = {1, ~0u, 0, CanonicalLightAffectsParticles};
     owner.canonical = device.CreateBuffer(
         {sizeof(lights), rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination});
-    if (!Require(owner.canonical.IsValid() && owner.grid.Initialize(device, 2, {code.data(), code.size()}),
+    const auto gridProgram = ForwardPlusLightGrid::CreateProgram(device, code.targets[0]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ForwardPlusLightGrid::TryPublishProgram(*gridProgram)) {
+        if (!Require(std::chrono::steady_clock::now() < deadline, "Forward+ grid pipeline publication timed out"))
+            return false;
+        std::this_thread::yield();
+    }
+    if (!Require(owner.canonical.IsValid() && owner.grid.Initialize(gridProgram, 2),
                  "Forward+ grid initialization failed"))
         return false;
     for (uint32_t frame = 0; frame < 2; ++frame) {
@@ -63,18 +68,19 @@ bool VerifyForwardPlusTileCoverage(TestResources &resources, infernux::InxShader
     const auto maskBytes = owner.grid.Frame(0).config.maskBytes;
     // Production masks are Storage-only. Consume them through a shader as
     // the renderer does, without adding test-only transfer usage to the grid.
-    const auto copyCode = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=64) in;
-layout(std430, set=0, binding=0) readonly buffer Masks { uint masks[]; };
-layout(std430, set=0, binding=1) writeonly buffer Output { uint outputWords[]; };
-layout(push_constant) uniform Copy { uint offset; } pc;
-void main() {
-    uint i = gl_GlobalInvocationID.x;
+    const auto copyCode = CompileTestCompute(R"slang(
+
+[[vk::binding(0, 0)]] StructuredBuffer<uint> masks;
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> outputWords;
+struct Copy {  uint offset;  };
+INX_ROOT_CONSTANTS ConstantBuffer<Copy> pc;
+[shader("compute")] [numthreads(64, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+    uint i = dispatch_id.x;
     if (i < 128u * 128u) outputWords[pc.offset + i] = masks[i];
 }
-)glsl",
-                                                                 "Tests/ForwardPlusCoverageReadback.comp"));
+)slang",
+                                             "Tests/ForwardPlusCoverageReadback.comp.slang");
     if (!Require(!copyCode.empty(), "Forward+ mask consumer compilation failed"))
         return false;
     owner.output =

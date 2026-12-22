@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-from weakref import ref
-
 from infernux.physics import Physics
 from infernux.input import Input
+from infernux.lib import Physics as _NativePhysics
 from infernux.engine.runtime_dispatch import current_runtime_epoch
 
 
 _UNSET_HIT = object()
-_MOUSE_CALLBACKS = (
-    "on_mouse_enter", "on_mouse_over", "on_mouse_exit", "on_mouse_down",
-    "on_mouse_drag", "on_mouse_up", "on_mouse_up_as_button",
-)
+_HOVER_PENDING = object()
 
 
 class MouseEventDispatcher:
@@ -23,21 +19,35 @@ class MouseEventDispatcher:
         self._hover_object = None
         self._pressed_object = None
         self._reset_revision = 0
-        self._receiver_epoch = None
-        self._has_receivers = False
+        self._hover_query_open = False
+        self._hover_sampled = False
 
     def needs_scene_hit(self) -> bool:
         """Skip the physics pick when the published scripts have no mouse hooks."""
+        return current_runtime_epoch().has_mouse_receivers
+
+    def needs_scene_hit_for(self, button_state, *, canceled: bool = False) -> bool:
+        """Pick for hover, press, or release that must confirm the pressed target."""
         epoch = current_runtime_epoch()
-        if self._receiver_epoch is None or self._receiver_epoch() is not epoch:
-            self._receiver_epoch = ref(epoch)
-            self._has_receivers = any(
-                (method := descriptor.methods.get(name)) is not None
-                and not getattr(method.raw, "__infernux_default_lifecycle__", False)
-                for descriptor in epoch.descriptors.values()
-                for name in _MOUSE_CALLBACKS
-            )
-        return self._has_receivers
+        _, down, up = button_state
+        return epoch.has_mouse_hover_receivers or (epoch.has_mouse_receivers and down) or (
+            up and not canceled and self._pressed_object is not None and epoch.has_mouse_click_receivers
+        )
+
+    def hover_picker_for(self, button_state):
+        """Choose the published query only when no button edge needs confirmation."""
+        _, down, up = button_state
+        return self._sample_hover if not (down or up) else None
+
+    def _sample_hover(self, origin, direction, layer_mask):
+        self._hover_query_open = self._hover_sampled = True
+        ready, hit = _NativePhysics._sample_pointer_hover(origin, direction, layer_mask)
+        return hit if ready else _HOVER_PENDING
+
+    def _cancel_hover_query(self):
+        if self._hover_query_open:
+            _NativePhysics._cancel_pointer_hover()
+            self._hover_query_open = self._hover_sampled = False
 
     @staticmethod
     def _same_object(a, b) -> bool:
@@ -66,7 +76,7 @@ class MouseEventDispatcher:
 
     def process(self, camera, screen_position, viewport_size, *, button: int = 0,
                 enabled: bool = True, hit=_UNSET_HIT, button_state=None,
-                canceled: bool = False) -> None:
+                canceled: bool = False, defer_hover: bool = False) -> None:
         """Dispatch a top-left viewport sample through one published epoch.
 
         Callers sharing UI input can pass its hit and button snapshot. Object
@@ -76,16 +86,26 @@ class MouseEventDispatcher:
         if not enabled or camera is None or viewport_size[0] <= 0 or viewport_size[1] <= 0:
             self.reset()
             return
-        if not (0 <= screen_position[0] < viewport_size[0] and 0 <= screen_position[1] < viewport_size[1]):
+        held, down, up = Input.get_game_mouse_frame_state(button)[4:] if button_state is None else button_state
+        inside = 0 <= screen_position[0] < viewport_size[0] and 0 <= screen_position[1] < viewport_size[1]
+        if not inside:
+            self._hover_sampled = False
             hit = None
         elif hit is _UNSET_HIT:
-            hit = Physics.raycast_screen(camera, screen_position, viewport_size,
-                                         layer_mask=int(camera.culling_mask) & ~(1 << 2),
-                                         query_triggers=True)
-        target = getattr(hit, "game_object", None) if hit is not None else None
+            layers = int(camera.culling_mask) & ~(1 << 2)
+            picker = self.hover_picker_for((held, down, up)) if defer_hover else None
+            if picker is None:
+                hit = Physics.raycast_screen(camera, screen_position, viewport_size,
+                                             layer_mask=layers, query_triggers=True)
+            else:
+                origin, direction = camera.screen_point_to_ray(*screen_position, *viewport_size)
+                hit = picker(origin, direction, layers)
+        if not self._hover_sampled:
+            self._cancel_hover_query()
+        self._hover_sampled = False
+        target = self._hover_object if hit is _HOVER_PENDING else getattr(hit, "game_object", None)
         epoch = current_runtime_epoch()
         revision = self._reset_revision
-        held, down, up = Input.get_game_mouse_frame_state(button)[4:] if button_state is None else button_state
         previous_hover = self._hover_object
         changed = not self._same_object(target, previous_hover)
         # Settle capture before author callbacks. A failed release or exit
@@ -123,16 +143,21 @@ class MouseEventDispatcher:
                     call(pressed, "on_mouse_up_as_button")
 
     def reset(self) -> None:
+        self._pressed_object = None
+        self.leave()
+
+    def leave(self) -> None:
+        """End hover once while retaining the owner of an outstanding press."""
+        self._cancel_hover_query()
         previous = self._hover_object
         self._hover_object = None
-        self._pressed_object = None
         self._reset_revision += 1
         if previous is not None:
             self._call(self._components(previous), "on_mouse_exit", current_runtime_epoch(), self._reset_revision)
 
     def discard(self) -> None:
         """Forget captures after their scene graph has been retired."""
-
+        self._cancel_hover_query()
         self._hover_object = None
         self._pressed_object = None
         self._reset_revision += 1

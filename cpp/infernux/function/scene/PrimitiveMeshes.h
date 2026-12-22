@@ -608,4 +608,33 @@ class PrimitiveMeshes
     }
 };
 
+inline bool GetBuiltinPrimitiveMeshData(const std::string &name, const std::vector<Vertex> *&vertices,
+                                        const std::vector<uint32_t> *&indices)
+{
+    vertices = nullptr;
+    indices = nullptr;
+
+    if (name == "Cube") {
+        vertices = &PrimitiveMeshes::GetCubeVertices();
+        indices = &PrimitiveMeshes::GetCubeIndices();
+    } else if (name == "Sphere") {
+        vertices = &PrimitiveMeshes::GetSphereVertices();
+        indices = &PrimitiveMeshes::GetSphereIndices();
+    } else if (name == "Capsule") {
+        vertices = &PrimitiveMeshes::GetCapsuleVertices();
+        indices = &PrimitiveMeshes::GetCapsuleIndices();
+    } else if (name == "Cylinder") {
+        vertices = &PrimitiveMeshes::GetCylinderVertices();
+        indices = &PrimitiveMeshes::GetCylinderIndices();
+    } else if (name == "Plane") {
+        vertices = &PrimitiveMeshes::GetPlaneVertices();
+        indices = &PrimitiveMeshes::GetPlaneIndices();
+    } else if (name == "Quad") {
+        vertices = &PrimitiveMeshes::GetQuadVertices();
+        indices = &PrimitiveMeshes::GetQuadIndices();
+    }
+
+    return vertices != nullptr && indices != nullptr;
+}
+
 } // namespace infernux

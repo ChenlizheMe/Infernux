@@ -44,7 +44,6 @@ def finish(service, transaction):
     transaction.presented_phase = "running"
     service.post_present_tick()
     transaction.presented_phase = "complete"
-    transaction.completed_at -= 1
     service.post_present_tick()
 
 
@@ -126,7 +125,6 @@ def test_escape_keeps_install_and_exit_barrier_until_owner_completion(owners, ph
             finish(service, transaction)
         else:
             transaction.presented_phase = "complete"
-            transaction.completed_at -= 1
             service.post_present_tick()
         assert completed == [(True, True, "")]
         assert not core.modals.active_modal_id
@@ -210,3 +208,30 @@ def test_failure_in_previous_completion_cannot_cancel_its_successor(owners):
     assert EditorInteractionCore.instance().modals.active_modal_id == service.MODAL_ID
     finish(service, start(service))
     assert callbacks == [(True, "next", "")]
+
+
+@pytest.mark.parametrize("state_name", ["PLAYING", "PAUSED", "ENTERING"])
+def test_play_blocks_plugin_mutations_with_visible_feedback(owners, state_name):
+    from infernux.engine.play_mode import PlayModeState
+    from infernux.plugins import PluginManager
+
+    engine, _ = owners("play-block")
+    play = engine._play_mode_manager
+    play._state = PlayModeState[state_name]
+    service = PluginInstallProgressService.instance()
+    calls = []
+    try:
+        assert service.begin(label="example/plugin", work=lambda report: calls.append("work"),
+                             complete=lambda *args: calls.append("complete"))
+        assert service.is_active
+        assert service._blocked_message
+        assert service._transaction is None
+        assert EditorInteractionCore.instance().modals.active_modal_id == service.MODAL_ID
+        service.post_present_tick()
+        assert calls == []
+        with pytest.raises(RuntimeError, match="Stop Play"):
+            PluginManager.require_edit_mode()
+        assert service.cancel()
+        assert not service.is_active
+    finally:
+        play._state = PlayModeState.EDIT

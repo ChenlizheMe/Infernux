@@ -1,65 +1,37 @@
 // Jolt types hidden behind opaque headers — no Jolt include needed
 #include "SceneManager.h"
 #include "Collider.h"
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-#include "EditorCameraController.h"
-#endif
 #include "GameObject.h"
 #include "Light.h"
 #include "MeshCollider.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "SceneManagerInternal.h"
+#include "SceneRenderBridge.h"
 #include "SkeletonInstance.h"
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
 #include "TransformECSStore.h"
+#include "physics/PhysicsDomain.h"
 #include "physics/PhysicsECSStore.h"
 #include "physics/PhysicsWorld.h"
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-#include <SDL3/SDL.h>
-#endif
 #include <algorithm>
 #include <core/log/InxLog.h>
+#include <core/threading/FrameWorkOwner.h>
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
 #include <function/audio/AudioEngine.h>
 #endif
+#include <function/resources/AssetDependencyGraph.h>
+#include <limits>
+#include <optional>
 #include <platform/input/InputManager.h>
-
-namespace
-{
-using ProfileClock = std::chrono::high_resolution_clock;
-
-double ProfileMsSince(ProfileClock::time_point start)
-{
-    return std::chrono::duration<double, std::milli>(ProfileClock::now() - start).count();
-}
-} // namespace
 
 namespace infernux
 {
-
-namespace
+bool SceneManager::IsPhysicsAuthoringWorld(const RuntimeWorld &world) const noexcept
 {
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-void UpdateCapturedEditorCamera(EditorCameraController &controller, float deltaTime)
-{
-    InputManager &input = InputManager::Instance();
-    const bool captured = input.IsEditorMouseCaptureActive();
-    const bool rightDown = captured && input.GetMouseButton(1);
-    const bool middleDown = captured && input.GetMouseButton(2);
-
-    if (!captured)
-        return;
-    const auto [deltaX, deltaY] = input.ConsumeEditorMouseDelta();
-    const auto key = [&input, rightDown](SDL_Scancode scancode) {
-        return rightDown && input.GetKey(static_cast<int>(scancode));
-    };
-    controller.ProcessInput(deltaTime, rightDown, middleDown, deltaX, deltaY, key(SDL_SCANCODE_W), key(SDL_SCANCODE_A),
-                            key(SDL_SCANCODE_S), key(SDL_SCANCODE_D), key(SDL_SCANCODE_Q), key(SDL_SCANCODE_E),
-                            key(SDL_SCANCODE_LSHIFT) || key(SDL_SCANCODE_RSHIFT));
+    return &world == m_authoringWorld.get() && !world.simulation.isPlaying;
 }
-#endif
-} // namespace
 
 SceneManager &SceneManager::Instance()
 {
@@ -71,29 +43,44 @@ SceneManager &SceneManager::Instance()
     return *instance;
 }
 
-SceneManager::SceneManager()
+RuntimeWorld &SceneManager::CurrentWorld() noexcept
 {
-    TransformECSStore::Instance().SetInvalidationObserver([this](Transform *transform, const Transform *physicsSource) {
-        auto *gameObject = transform ? transform->GetGameObject() : nullptr;
-        if (!gameObject)
-            return;
-        PhysicsECSStore::Instance().MarkGameObjectDirty(gameObject, physicsSource);
-        if (const auto bone = m_skeletonBoneOwners.find(transform); bone != m_skeletonBoneOwners.end())
-            bone->second->MarkPoseDirty();
-        Scene *scene = gameObject->GetScene();
-        // A moving camera, light, audio source, or UI element must not force
-        // the renderer to rescan every geometry proxy. Invalidate the shared
-        // RenderWorld only for objects that actually contribute geometry.
-        // Transform invalidation walks descendants, so moving a plain parent
-        // still reaches and invalidates every child MeshRenderer correctly.
-        if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
-            ++m_renderTransformRevision;
-            if (m_renderTransformRevision == 0)
-                m_renderTransformRevision = 1;
-        }
-    });
+    auto *world = WorldExecutionScope::Current();
+    return world ? *world : m_runtimeWorlds.empty() ? *m_authoringWorld : *m_runtimeWorlds.front();
+}
+
+const RuntimeWorld &SceneManager::CurrentWorld() const noexcept
+{
+    auto *world = WorldExecutionScope::Current();
+    return world ? *world : m_runtimeWorlds.empty() ? *m_authoringWorld : *m_runtimeWorlds.front();
+}
+
+const RuntimeWorld *SceneManager::QueryWorld() const noexcept
+{
+    const auto *world = WorldExecutionScope::Current();
+    if (world)
+        return world;
+    if (!WorldQueryScope::AllowsDefaultWorld())
+        return nullptr;
+    return m_runtimeWorlds.empty() ? m_authoringWorld.get() : m_runtimeWorlds.front().get();
+}
+
+uint64_t SceneManager::GetCurrentRuntimeWorldId() const noexcept
+{
+    const auto *world = QueryWorld();
+    return world ? world->id : 0;
+}
+
+SceneManager::SceneManager()
+    : m_ownerThread(std::this_thread::get_id()), m_authoringWorld(std::make_unique<RuntimeWorld>())
+{
+    m_authoringWorld->random = Random::ToolStorage();
+    WorldStoreBundle::PublishSceneManager(this);
+    InstallTransformObserver(*m_authoringWorld);
+    RefreshThreadDefaultRandomStorage();
 
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     // Create editor camera
     m_editorCameraObject = std::make_unique<GameObject>("Editor Camera");
     m_editorCameraComponent = m_editorCameraObject->AddComponent<Camera>();
@@ -102,33 +89,131 @@ SceneManager::SceneManager()
 #endif
 }
 
+void SceneManager::InstallTransformObserver(RuntimeWorld &targetWorld)
+{
+    targetWorld.stores.transforms->SetInvalidationObserver([this](Transform *transform, const Transform *physicsSource,
+                                                                  const Transform *authoredSource,
+                                                                  bool rotationAuthored) {
+        auto *gameObject = transform ? transform->GetGameObject() : nullptr;
+        if (!gameObject)
+            return;
+        Scene *scene = gameObject->GetScene();
+        auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+        auto &physicsStore = world ? *world->stores.physics : PhysicsECSStore::Instance();
+        if (physicsSource || authoredSource)
+            physicsStore.MarkGameObjectDirty(gameObject, physicsSource, authoredSource, rotationAuthored);
+        if (!world)
+            return;
+        const bool onOwnerThread = IsOwnerThreadOrUnset();
+        const WorldExecutionScope worldScope(world);
+        world->transformPublicationPending = true;
+        if (authoredSource && onOwnerThread)
+            RequestPausedAuthorPresentation();
+        if (const auto bone = world->render.skeletonBoneOwners.find(transform);
+            bone != world->render.skeletonBoneOwners.end())
+            bone->second->MarkPoseDirty();
+        // A moving camera, light, audio source, or UI element must not force
+        // the renderer to rescan every geometry proxy. Invalidate the shared
+        // RenderWorld only for objects that actually contribute geometry.
+        // Transform invalidation walks descendants, so moving a plain parent
+        // still reaches and invalidates every child MeshRenderer correctly.
+        if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
+            ++world->render.renderTransformRevision;
+            if (world->render.renderTransformRevision == 0)
+                world->render.renderTransformRevision = 1;
+        }
+    });
+}
+
+Component *SceneManager::FindComponentAcrossWorlds(uint64_t componentId) const noexcept
+{
+    if (componentId == 0)
+        return nullptr;
+    const auto lookup = [componentId](const RuntimeWorld &world) -> Component * {
+        if (!world.stores.components)
+            return nullptr;
+        const auto &entries = world.stores.components->entries;
+        const auto it = entries.find(componentId);
+        return it != entries.end() ? it->second : nullptr;
+    };
+    for (const auto *worlds : {&m_runtimeWorlds, &m_preparingWorlds, &m_retiringWorlds}) {
+        for (const auto &world : *worlds) {
+            if (world) {
+                if (auto *found = lookup(*world))
+                    return found;
+            }
+        }
+    }
+    if (m_authoringWorld) {
+        if (auto *found = lookup(*m_authoringWorld))
+            return found;
+    }
+    return nullptr;
+}
+
+void SceneManager::ForEachLiveWorldStores(const std::function<void(WorldStoreBundle &)> &visitor)
+{
+    if (!visitor)
+        return;
+    if (m_authoringWorld)
+        visitor(m_authoringWorld->stores);
+    for (const auto *worlds : {&m_runtimeWorlds, &m_preparingWorlds}) {
+        for (const auto &world : *worlds) {
+            if (world)
+                visitor(world->stores);
+        }
+    }
+}
+
+void SceneManager::CompleteShutdown()
+{
+    // PhysicsWorld::Shutdown has settled its shared service, not a domain wait loop.
+    if (!CollectRetiredRuntimeWorlds() ||
+        (m_authoringWorld && !PhysicsWorld::Instance().CanRetireDomain(*m_authoringWorld)))
+        throw std::logic_error("shared physics shutdown retained an unfinished RuntimeWorld");
+    if (m_authoringWorld && m_runtimeWorldRetirementCallback) {
+        const WorldExecutionScope scope(m_authoringWorld.get());
+        m_runtimeWorldRetirementCallback(m_authoringWorld->id);
+    }
+    ClearRuntimeLifecycleCallbacks();
+    WorldStoreBundle::PublishSceneManager(nullptr);
+    m_authoringWorld.reset();
+    RefreshThreadDefaultRandomStorage();
+    m_runtimeFramePublication = nullptr;
+    m_pausedAuthorPublication = nullptr;
+    m_runtimeFrameRetirement = nullptr;
+    m_runtimeWorldBeginRetirementCallback = nullptr;
+    m_runtimeWorldRetirementCallback = nullptr;
+    UnbindRuntimeFrameWork();
+    m_onSceneLoaded = nullptr;
+    m_onSceneUnloaded = nullptr;
+    m_onPlayStateChanged = nullptr;
+}
+
 uint64_t SceneManager::GetGlobalTransformSerial() const
 {
     return TransformECSStore::Instance().GetGlobalTransformSerial();
 }
 
-void SceneManager::PublishPhysicsTransformsToRenderer() noexcept
-{
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
-    ++m_renderTransformRevision;
-    if (m_renderTransformRevision == 0)
-        m_renderTransformRevision = 1;
-}
-
 Scene *SceneManager::CreateScene(const std::string &name)
 {
+    const WorldExecutionScope worldScope(&CurrentWorld());
+    auto &world = CurrentWorld();
     auto scene = std::make_unique<Scene>(name);
+    scene->m_runtimeWorld = &world;
+    if ((&world != m_authoringWorld.get() || world.simulation.isPlaying) && world.scenes.active)
+        scene->m_physicsBackend = world.scenes.active->GetPhysicsBackend();
     scene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
     Scene *ptr = scene.get();
-    m_scenes.push_back(std::move(scene));
-    m_loadedSceneSet.insert(ptr);
+    world.scenes.loaded.push_back(std::move(scene));
+    world.scenes.loadedSet.insert(ptr);
 
     // If no active scene, make this one active
-    if (!m_activeScene) {
+    if (!world.scenes.active) {
         SetActiveScene(ptr);
     }
 
-    if (m_isPlaying) {
+    if (world.simulation.isPlaying) {
         ptr->SetPlaying(true);
         ptr->Start();
     }
@@ -142,6 +227,7 @@ Scene *SceneManager::CreateScene(const std::string &name)
 
 Scene *SceneManager::CreatePreviewScene(const std::string &name)
 {
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     auto scene = std::make_unique<Scene>(name, true);
     // Python records still need the binding bridge; execution is excluded by
     // preview membership, not by disabling authored component flags.
@@ -154,6 +240,7 @@ Scene *SceneManager::CreatePreviewScene(const std::string &name)
 void SceneManager::ClosePreviewScene(Scene *scene)
 {
     Scene::RequireNoWorldRetirement();
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     const auto it = std::find_if(m_previewScenes.begin(), m_previewScenes.end(),
                                  [scene](const auto &item) { return item.get() == scene; });
     if (it == m_previewScenes.end())
@@ -164,45 +251,46 @@ void SceneManager::ClosePreviewScene(Scene *scene)
 
 void SceneManager::SetActiveScene(Scene *scene)
 {
-    if (scene && m_loadedSceneSet.find(scene) == m_loadedSceneSet.end())
+    const WorldExecutionScope worldScope(scene ? scene->GetRuntimeWorld() : nullptr);
+    auto &world = CurrentWorld();
+    if (scene && world.scenes.loadedSet.find(scene) == world.scenes.loadedSet.end())
         throw std::invalid_argument("active Scene must be loaded in this SceneManager");
-    const bool activeSceneChanged = scene != m_activeScene;
-    if (activeSceneChanged && m_isPlaying)
+    const bool activeSceneChanged = scene != world.scenes.active;
+    const bool firstActiveScene = scene && !world.scenes.active;
+    if (scene && activeSceneChanged && !firstActiveScene &&
+        (&world != m_authoringWorld.get() || world.simulation.isPlaying) &&
+        scene->GetPhysicsBackend() != world.GetPhysicsBackend())
+        throw std::invalid_argument("Runtime Scenes in the same world must use the same physics backend");
+    if (activeSceneChanged && world.simulation.isPlaying)
         FlushPersistentPromotions();
 
-    m_activeScene = scene;
-    if (m_activeScene) {
-        m_activeScene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
-        m_activeScene->SetPlaying(m_isPlaying);
+    world.scenes.active = scene;
+    if (world.scenes.active) {
+        if (firstActiveScene)
+            PhysicsWorld::Instance().ConfigureSceneBackend(world, scene->GetPhysicsBackend());
+        world.scenes.active->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
+        world.scenes.active->SetPlaying(world.simulation.isPlaying);
     }
 
-    // Note: We do NOT auto-assign the editor camera as mainCamera.
-    // mainCamera == nullptr means "no game camera assigned" — the Game View
-    // will show a placeholder. Scene View always uses the editor camera
-    // via SceneRenderBridge / EditorCameraController, independent of mainCamera.
-}
-
-float SceneManager::ConsumeFrameDeltaTime(float deltaTime) noexcept
-{
-    if (!m_resetDeltaTimeOnNextFrame)
-        return deltaTime;
-    m_resetDeltaTimeOnNextFrame = false;
-    return 0.0f;
+    // Scene View uses the editor camera. Game View uses mainCamera and
+    // displays a placeholder until one is assigned.
 }
 
 void SceneManager::UnloadScene(Scene *scene)
 {
+    const WorldExecutionScope worldScope(scene ? scene->GetRuntimeWorld() : nullptr);
+    auto &world = CurrentWorld();
     Scene::RequireNoWorldRetirement();
-    if (!scene || m_loadedSceneSet.find(scene) == m_loadedSceneSet.end())
+    if (!scene || world.scenes.loadedSet.find(scene) == world.scenes.loadedSet.end())
         return;
 
-    if (m_isPlaying)
+    if (world.simulation.isPlaying)
         FlushPersistentPromotions();
 
-    const bool wasActive = m_activeScene == scene;
+    const bool wasActive = world.scenes.active == scene;
     Scene *replacement = nullptr;
     if (wasActive) {
-        for (const auto &candidate : m_scenes) {
+        for (const auto &candidate : world.scenes.loaded) {
             if (candidate && candidate.get() != scene) {
                 replacement = candidate.get();
                 break;
@@ -210,7 +298,7 @@ void SceneManager::UnloadScene(Scene *scene)
         }
         // Every active-scene transition goes through the same publication
         // path. Never leave registries and lifecycle flags behind by assigning
-        // m_activeScene directly.
+        // world.scenes.active directly.
         SetActiveScene(replacement);
     }
 
@@ -218,56 +306,79 @@ void SceneManager::UnloadScene(Scene *scene)
         callback(scene);
     }
 
-    m_loadedSceneSet.erase(scene);
+    world.scenes.loadedSet.erase(scene);
 
-    auto it = std::find_if(m_scenes.begin(), m_scenes.end(),
+    auto it = std::find_if(world.scenes.loaded.begin(), world.scenes.loaded.end(),
                            [scene](const std::unique_ptr<Scene> &s) { return s.get() == scene; });
 
-    if (it != m_scenes.end()) {
+    if (it != world.scenes.loaded.end()) {
         auto retiring = std::move(*it);
-        m_scenes.erase(it);
+        world.scenes.loaded.erase(it);
     }
 }
 
 bool SceneManager::MoveSceneAdjacent(uint64_t draggedWorldId, uint64_t targetWorldId, bool after)
 {
+    auto &world = CurrentWorld();
     if (draggedWorldId == 0 || targetWorldId == 0 || draggedWorldId == targetWorldId)
         return false;
 
-    auto draggedIt = std::find_if(m_scenes.begin(), m_scenes.end(), [draggedWorldId](const auto &candidate) {
-        return candidate && candidate->GetWorldId() == draggedWorldId;
-    });
-    auto targetIt = std::find_if(m_scenes.begin(), m_scenes.end(), [targetWorldId](const auto &candidate) {
-        return candidate && candidate->GetWorldId() == targetWorldId;
-    });
-    if (draggedIt == m_scenes.end() || targetIt == m_scenes.end())
+    auto draggedIt =
+        std::find_if(world.scenes.loaded.begin(), world.scenes.loaded.end(), [draggedWorldId](const auto &candidate) {
+            return candidate && candidate->GetWorldId() == draggedWorldId;
+        });
+    auto targetIt =
+        std::find_if(world.scenes.loaded.begin(), world.scenes.loaded.end(), [targetWorldId](const auto &candidate) {
+            return candidate && candidate->GetWorldId() == targetWorldId;
+        });
+    if (draggedIt == world.scenes.loaded.end() || targetIt == world.scenes.loaded.end())
         return false;
 
     std::unique_ptr<Scene> dragged = std::move(*draggedIt);
-    m_scenes.erase(draggedIt);
-    targetIt = std::find_if(m_scenes.begin(), m_scenes.end(), [targetWorldId](const auto &candidate) {
-        return candidate && candidate->GetWorldId() == targetWorldId;
-    });
+    world.scenes.loaded.erase(draggedIt);
+    targetIt =
+        std::find_if(world.scenes.loaded.begin(), world.scenes.loaded.end(), [targetWorldId](const auto &candidate) {
+            return candidate && candidate->GetWorldId() == targetWorldId;
+        });
     if (after)
         ++targetIt;
-    m_scenes.insert(targetIt, std::move(dragged));
+    world.scenes.loaded.insert(targetIt, std::move(dragged));
     return true;
 }
 
 void SceneManager::Shutdown()
 {
+    const WorldExecutionScope worldScope(m_authoringWorld.get());
+    auto &world = CurrentWorld();
     Scene::RequireNoWorldRetirement();
+    UnbindRuntimeFrameWork();
+    auto ids = GetRuntimeWorldIds();
+    for (const auto &candidate : m_preparingWorlds)
+        ids.push_back(candidate->id);
+    for (uint64_t id : ids)
+        BeginRuntimeWorldRetirement(id);
+    ids.clear();
+    for (const auto &candidate : m_retiringWorlds)
+        ids.push_back(candidate->id);
+    for (uint64_t id : ids) {
+        RetireRuntimeWorldScenes(id);
+    }
+    world.ClearPendingFrames();
+    CloseRuntimeFrame(false);
+    const InputReadScope hostInput({}, 0);
+    PhysicsWorld::Instance().BeginRetireDomain(world);
 
     // No play-mode restore logic here — this is irreversible engine teardown.
-    m_isPlaying = false;
-    m_isPaused = false;
-    m_startupPending = false;
-    m_fixedPhase = FixedPhase::Idle;
-    m_pausedStepPending = false;
-    m_isStepping = false;
-    m_stepFrameOpen = false;
-    m_fixedSceneWorlds.clear();
-    m_fixedSceneCursor = 0;
+    world.simulation.isPlaying = false;
+    world.simulation.isPaused = false;
+    ResetFrameTime();
+    world.simulation.startupPending = false;
+    world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+    world.simulation.pausedStepPending = false;
+    world.simulation.isStepping = false;
+    world.simulation.stepFrameOpen = false;
+    world.simulation.fixedSceneWorlds.clear();
+    world.simulation.fixedSceneCursor = 0;
 
     // Destroy the runtime-only persistent Scene first so its colliders release
     // Jolt bodies while PhysicsWorld is still initialized.
@@ -275,6 +386,8 @@ void SceneManager::Shutdown()
 
     // Destroy all scenes (GameObjects → Components → Colliders → bodies).
     UnloadAllScenes();
+    if (m_runtimeFrameRetirement)
+        m_runtimeFrameRetirement(world.id);
     std::vector<std::unique_ptr<Scene>> retiringPreviews;
     retiringPreviews.swap(m_previewScenes);
     retiringPreviews.clear();
@@ -291,34 +404,37 @@ void SceneManager::Shutdown()
 #endif
 
     // Drop callbacks so nothing external fires into a dead engine.
-    m_onSceneLoaded = nullptr;
-    m_onSceneUnloaded = nullptr;
-    m_onPlayStateChanged = nullptr;
 }
 
 void SceneManager::UnloadAllScenes()
 {
+    const WorldExecutionScope worldScope(&CurrentWorld());
+    auto &world = CurrentWorld();
     Scene::RequireNoWorldRetirement();
-    if (m_isPlaying)
+    if (world.simulation.isPlaying)
         FlushPersistentPromotions();
 
     SetActiveScene(nullptr);
 
-    for (auto &scene : m_scenes) {
+    for (auto &scene : world.scenes.loaded) {
         if (auto callback = m_onSceneUnloaded) {
             callback(scene.get());
         }
     }
 
     std::vector<std::unique_ptr<Scene>> retiring;
-    retiring.swap(m_scenes);
-    m_loadedSceneSet.clear();
+    retiring.swap(world.scenes.loaded);
+    world.scenes.loadedSet.clear();
     retiring.clear();
 }
 
 Scene *SceneManager::GetScene(const std::string &name) const
 {
-    for (const auto &scene : m_scenes) {
+    const auto *query = QueryWorld();
+    if (!query)
+        return nullptr;
+    const auto &world = *query;
+    for (const auto &scene : world.scenes.loaded) {
         if (scene->GetName() == name) {
             return scene.get();
         }
@@ -328,11 +444,13 @@ Scene *SceneManager::GetScene(const std::string &name) const
 
 void SceneManager::Start()
 {
-    for (const auto &scene : m_scenes)
+    const WorldExecutionScope worldScope(&CurrentWorld());
+    auto &world = CurrentWorld();
+    for (const auto &scene : world.scenes.loaded)
         if (scene)
             scene->Start();
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->Start();
+    if (world.scenes.persistent)
+        world.scenes.persistent->Start();
 }
 
 void SceneManager::SetRuntimeLifecycleCallbacks(RuntimeLifecycleBeginCallback beginFrame,
@@ -342,6 +460,7 @@ void SceneManager::SetRuntimeLifecycleCallbacks(RuntimeLifecycleBeginCallback be
                                                 RuntimeLifecyclePhaseCallback editorUpdate,
                                                 RuntimeLifecycleEndCallback endFrame)
 {
+    auto &world = CurrentWorld();
     m_runtimeLifecycleBegin = std::move(beginFrame);
     m_runtimeLifecycleFixedUpdate = std::move(fixedUpdate);
     m_runtimeLifecycleUpdate = std::move(update);
@@ -352,46 +471,75 @@ void SceneManager::SetRuntimeLifecycleCallbacks(RuntimeLifecycleBeginCallback be
         static_cast<bool>(m_runtimeLifecycleBegin) && static_cast<bool>(m_runtimeLifecycleFixedUpdate) &&
         static_cast<bool>(m_runtimeLifecycleUpdate) && static_cast<bool>(m_runtimeLifecycleLateUpdate) &&
         static_cast<bool>(m_runtimeLifecycleEditorUpdate) && static_cast<bool>(m_runtimeLifecycleEnd);
-    for (const auto &scene : m_scenes) {
+    for (const auto &scene : world.scenes.loaded) {
         if (scene)
             scene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
     }
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
+    if (world.scenes.persistent)
+        world.scenes.persistent->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
 }
 
 void SceneManager::SetRuntimeLifecycleWorkAvailable(bool available) noexcept
 {
-    if (m_runtimeLifecycleWorkAvailable == available)
+    auto &world = CurrentWorld();
+    if (world.lifecycle.runtimeLifecycleWorkAvailable == available)
         return;
 
-    m_runtimeLifecycleWorkAvailable = available;
+    world.lifecycle.runtimeLifecycleWorkAvailable = available;
 }
 
 void SceneManager::SetRuntimeLifecyclePlan(uint64_t revision, size_t fixedUpdateCount, size_t updateCount,
                                            size_t animationUpdateCount, size_t lateUpdateCount) noexcept
 {
-    if (revision < m_runtimeLifecyclePlanRevision)
+    auto &world = CurrentWorld();
+    if (revision < world.lifecycle.runtimeLifecyclePlanRevision)
         return;
-    m_runtimeLifecyclePlanRevision = revision;
-    m_runtimeLifecycleFixedUpdateCount = fixedUpdateCount;
-    m_runtimeLifecycleUpdateCount = updateCount;
-    m_runtimeLifecycleAnimationUpdateCount = animationUpdateCount;
-    m_runtimeLifecycleLateUpdateCount = lateUpdateCount;
+    world.lifecycle.runtimeLifecyclePlanRevision = revision;
+    world.lifecycle.runtimeLifecycleFixedUpdateCount = fixedUpdateCount;
+    world.lifecycle.runtimeLifecycleUpdateCount = updateCount;
+    world.lifecycle.runtimeLifecycleAnimationUpdateCount = animationUpdateCount;
+    world.lifecycle.runtimeLifecycleLateUpdateCount = lateUpdateCount;
 }
 
-void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback)
+void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork)
 {
     m_runtimeFrameBarrier = std::move(callback);
+    m_runtimeFrameBarrierTracksWorldWork = trackedWorldWork;
 }
 
-void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback)
+std::shared_ptr<const void> SceneManager::RetainRuntimeTransformConsumer(uint64_t worldId)
+{
+    auto *world = FindRuntimeWorld(worldId);
+    if (!world)
+        throw std::invalid_argument("A compute Transform binding requires a live World");
+    auto &consumers = world->lifecycle.runtimeTransformConsumers;
+    if (!consumers)
+        consumers = std::make_shared<const bool>(true);
+    return consumers;
+}
+
+void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork)
 {
     m_runtimeResultConsumer = std::move(callback);
+    m_runtimeResultConsumerTracksWorldWork = trackedWorldWork;
+}
+
+void SceneManager::SetRuntimePhysicsPreparationPending(uint64_t worldId, bool pending) noexcept
+{
+    if (auto *world = FindRuntimeWorld(worldId))
+        world->lifecycle.runtimePhysicsPreparationPending = pending;
 }
 
 bool SceneManager::RuntimeResultsReady(RuntimeFrameBarrier boundary) const
 {
+    // The managed callback resumes retained script cursors, waits for Python
+    // participant preparation, and applies requested engine results.
+    if (m_runtimeResultConsumerTracksWorldWork) {
+        const auto &world = CurrentWorld();
+        if (!world.frame.hadRuntimeLifecycleScope && !world.lifecycle.runtimePhysicsPreparationPending &&
+            !world.lifecycle.runtimeResultConsumersPresent)
+            return true;
+    }
     if (auto callback = m_runtimeResultConsumer)
         return callback(boundary);
     return true;
@@ -399,23 +547,63 @@ bool SceneManager::RuntimeResultsReady(RuntimeFrameBarrier boundary) const
 
 void SceneManager::EmitRuntimeFrameBarrier(RuntimeFrameBarrier barrier) const
 {
-    // Frame barriers are authoritative engine-phase notifications, not an
-    // implementation detail of script lifecycle dispatch.  Edit Mode and
-    // script-free scenes still cross RenderExtraction/RenderGraph and need
-    // render-facing services (component gizmos, compute pose bindings, UI)
-    // to publish against those exact phases.  The Python scheduler already
-    // ignores lifecycle consumption when no native execution frame is open.
+    // Host services and actual Transform publication still observe their
+    // barriers outside a script scope, including during Edit and Pause.
+    const auto &world = CurrentWorld();
+    if (m_runtimeFrameBarrierTracksWorldWork && !world.lifecycle.runtimeLifecycleFrameOpen) {
+        switch (barrier) {
+        case RuntimeFrameBarrier::PhysicsToTransform:
+            if (world.lifecycle.HasTransformConsumers())
+                break;
+            return;
+        case RuntimeFrameBarrier::RenderExtraction:
+        case RuntimeFrameBarrier::RenderGraph:
+        case RuntimeFrameBarrier::RenderSubmitted:
+        case RuntimeFrameBarrier::RenderPresented:
+            break;
+        case RuntimeFrameBarrier::SnapshotPublication:
+            if (world.transformPublicationPending)
+                break;
+            return;
+        default:
+            return;
+        }
+    }
     if (auto callback = m_runtimeFrameBarrier)
         callback(barrier);
 }
 
 void SceneManager::ClearRuntimeLifecycleCallbacks()
 {
-    if (m_runtimeLifecycleFrameOpen) {
-        m_runtimeLifecycleFrameOpen = false;
-        if (auto callback = m_runtimeLifecycleEnd)
-            callback();
-    }
+    const auto clear = [this](RuntimeWorld &world) {
+        const WorldExecutionScope scope(&world);
+        if (world.lifecycle.runtimeLifecycleFrameOpen) {
+            world.lifecycle.runtimeLifecycleFrameOpen = false;
+            if (auto callback = m_runtimeLifecycleEnd)
+                callback();
+        }
+        world.lifecycle.runtimeLifecycleWorkAvailable = false;
+        world.lifecycle.runtimeResultConsumersPresent = false;
+        world.lifecycle.runtimePhysicsPreparationPending = false;
+        world.lifecycle.runtimeLifecycleFrameOpen = false;
+        world.lifecycle.runtimeLifecyclePlanRevision = 0;
+        world.lifecycle.runtimeLifecycleFixedUpdateCount = 0;
+        world.lifecycle.runtimeLifecycleUpdateCount = 0;
+        world.lifecycle.runtimeLifecycleAnimationUpdateCount = 0;
+        world.lifecycle.runtimeLifecycleLateUpdateCount = 0;
+        for (const auto &scene : world.scenes.loaded) {
+            if (scene)
+                scene->SetRuntimeLifecycleSchedulerEnabled(false);
+        }
+        if (world.scenes.persistent)
+            world.scenes.persistent->SetRuntimeLifecycleSchedulerEnabled(false);
+    };
+    if (m_authoringWorld)
+        clear(*m_authoringWorld);
+    for (const auto *worlds : {&m_runtimeWorlds, &m_preparingWorlds, &m_retiringWorlds})
+        for (const auto &world : *worlds)
+            clear(*world);
+    m_runtimeInput = nullptr;
     m_runtimeLifecycleBegin = nullptr;
     m_runtimeLifecycleFixedUpdate = nullptr;
     m_runtimeLifecycleUpdate = nullptr;
@@ -424,610 +612,135 @@ void SceneManager::ClearRuntimeLifecycleCallbacks()
     m_runtimeLifecycleEnd = nullptr;
     m_runtimeFrameBarrier = nullptr;
     m_runtimeResultConsumer = nullptr;
+    m_runtimeFrameBarrierTracksWorldWork = false;
+    m_runtimeResultConsumerTracksWorldWork = false;
     m_runtimeLifecycleSchedulerEnabled = false;
-    m_runtimeLifecycleWorkAvailable = false;
-    m_runtimeResultConsumersPresent = false;
-    m_runtimeLifecycleFrameOpen = false;
-    m_runtimeLifecyclePlanRevision = 0;
-    m_runtimeLifecycleFixedUpdateCount = 0;
-    m_runtimeLifecycleUpdateCount = 0;
-    m_runtimeLifecycleAnimationUpdateCount = 0;
-    m_runtimeLifecycleLateUpdateCount = 0;
-    for (const auto &scene : m_scenes) {
-        if (scene)
-            scene->SetRuntimeLifecycleSchedulerEnabled(false);
-    }
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->SetRuntimeLifecycleSchedulerEnabled(false);
 }
 
-void SceneManager::Update(float deltaTime)
+SceneManager::SimulationState SceneManager::GetSimulationState() const noexcept
 {
-    m_lastFrameProfile = {};
-    const auto admittedState = GetSimulationState();
-
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    auto t0 = ProfileClock::now();
-    UpdateCapturedEditorCamera(m_editorCamera, deltaTime);
-    m_lastFrameProfile.editorCameraMs += ProfileMsSince(t0);
-#else
-    auto t0 = ProfileClock::now();
-#endif
-
-    if (m_pausedStepPending && m_isPlaying && m_isPaused) {
-        Step(m_pausedStepDeltaTime);
-        return;
-    }
-
-    if (!m_isPlaying && !m_scenes.empty()) {
-        const bool useRuntimeScheduler = m_runtimeLifecycleSchedulerEnabled && m_runtimeLifecycleWorkAvailable;
-        if (useRuntimeScheduler) {
-            m_runtimeLifecycleFrameOpen = true;
-            if (auto callback = m_runtimeLifecycleBegin)
-                callback();
-        }
-
-        t0 = ProfileClock::now();
-        for (const auto &scene : m_scenes) {
-            if (GetSimulationState() != admittedState)
-                return;
-            if (scene)
-                scene->EditorUpdate(deltaTime);
-        }
-        m_lastFrameProfile.editorUpdateMs += ProfileMsSince(t0);
-
-        if (useRuntimeScheduler && (m_runtimeLifecycleUpdateCount > 0 || m_runtimeLifecycleAnimationUpdateCount > 0 ||
-                                    m_runtimeLifecycleLateUpdateCount > 0)) {
-            if (auto callback = m_runtimeLifecycleEditorUpdate)
-                callback(deltaTime);
-        }
-        if (GetSimulationState() != admittedState)
-            return;
-    }
-
-    // Update active scene if playing
-    if (m_isPlaying && !m_isPaused && (!m_scenes.empty() || m_runtimePersistentScene)) {
-        t0 = ProfileClock::now();
-        for (const auto &scene : m_scenes) {
-            if (GetSimulationState() != admittedState)
-                return;
-            if (scene)
-                scene->ProcessPendingStarts();
-        }
-        if (GetSimulationState() != admittedState)
-            return;
-        if (m_runtimePersistentScene)
-            m_runtimePersistentScene->ProcessPendingStarts();
-        if (GetSimulationState() != admittedState)
-            return;
-        if (GetSimulationState() != admittedState)
-            return;
-        m_lastFrameProfile.pendingStartsMs += ProfileMsSince(t0);
-
-        const bool useRuntimeScheduler =
-            m_runtimeLifecycleSchedulerEnabled && (m_runtimeLifecycleWorkAvailable || HasPendingFixedStep());
-        if (useRuntimeScheduler) {
-            m_runtimeLifecycleFrameOpen = true;
-            if (auto callback = m_runtimeLifecycleBegin)
-                callback();
-        }
-
-        if (GetSimulationState() != admittedState)
-            return;
-
-        // Bound simulation catch-up after scaling; unscaled consumers keep the
-        // actual frame duration, including long frames and paused game time.
-        m_lastScaledDeltaTime = std::clamp(deltaTime * m_timeScale, 0.0f, m_maxFixedDeltaTime);
-
-        // ---- Fixed-update accumulator (Unity-style) ----
-        if (!HasPendingFixedStep())
-            m_fixedTimeAccumulator += m_lastScaledDeltaTime;
-        while (HasPendingFixedStep() || m_fixedTimeAccumulator >= m_fixedTimeStep) {
-            const bool current = RunFixedSimulationStep(useRuntimeScheduler, admittedState);
-            if (!current)
-                return;
-        }
-
-        t0 = ProfileClock::now();
-        ApplyInterpolatedRigidbodies(m_fixedTimeAccumulator / m_fixedTimeStep);
-        m_lastFrameProfile.interpolationMs += ProfileMsSince(t0);
-        EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformResolve);
-        if (GetSimulationState() != admittedState)
-            return;
-
-        t0 = ProfileClock::now();
-        if (useRuntimeScheduler && m_runtimeLifecycleUpdateCount > 0) {
-            if (auto callback = m_runtimeLifecycleUpdate)
-                callback(m_lastScaledDeltaTime);
-        }
-        for (const auto &scene : m_scenes) {
-            if (GetSimulationState() != admittedState)
-                return;
-            if (scene)
-                scene->Update(m_lastScaledDeltaTime);
-        }
-        if (GetSimulationState() != admittedState)
-            return;
-        if (m_runtimePersistentScene)
-            m_runtimePersistentScene->Update(m_lastScaledDeltaTime);
-        if (GetSimulationState() != admittedState)
-            return;
-        if (!TransformECSStore::Instance().IsFrameCacheActive())
-            FlushPersistentPromotions();
-        m_lastFrameProfile.gameplayUpdateMs += ProfileMsSince(t0);
-        ++m_runtimeFrameCount;
-    }
+    const auto &world = CurrentWorld();
+    return {world.simulation.simulationEpoch, world.simulation.isPlaying, world.simulation.isPaused,
+            world.frame.generation, !m_runtimeFrameWork || m_runtimeFrameWork->IsAccepting()};
 }
 
-void SceneManager::EnsurePhysicsQueriesCurrent()
+bool SceneManager::CanContinueRuntimeFrame() const noexcept
 {
-    if (HasPendingFixedStep() && !m_fixedExecuting)
-        return;
-    if (m_scenes.empty() && !m_runtimePersistentScene)
-        return;
-    FlushPendingBroadphase();
-    // Outside play mode nothing steps the simulation, so moved bodies must be
-    // teleported (dt = 0): the kinematic-velocity paths would otherwise leave
-    // bodies with a velocity that is never integrated nor settled.
-    SyncCollidersToPhysics(m_isPlaying ? GetFixedTimeStep() : 0.0f);
+    const auto &world = CurrentWorld();
+    return !world.physics->retainingSceneTopology &&
+           (!m_runtimeFrameWork ||
+            (m_runtimeFrameWork->IsAccepting() && (!world.simulation.isPlaying || !m_runtimeFrameWork->IsActive() ||
+                                                   m_runtimeFrameWork->ServiceRemaining() > 0)));
 }
 
-void SceneManager::LateUpdate(float deltaTime)
+std::optional<float> SceneManager::PendingRuntimeServiceInterval() const noexcept
 {
-    const auto admittedState = GetSimulationState();
-    if (m_isPlaying && !m_isPaused && !HasPendingFixedStep() && (!m_scenes.empty() || m_runtimePersistentScene)) {
-        auto t0 = ProfileClock::now();
-        for (const auto &scene : m_scenes) {
-            if (GetSimulationState() != admittedState)
-                return;
-            if (scene)
-                scene->ProcessPendingStarts();
+    std::optional<float> interval;
+    for (const auto &world : m_runtimeWorlds) {
+        if (world->simulation.isPlaying && !world->simulation.isPaused &&
+            (world->frame.phase != RuntimeWorld::FramePhase::Idle || !world->frame.pending.empty())) {
+            const float step = world->simulation.fixedTimeStep;
+            interval = interval ? std::min(*interval, step) : step;
         }
-        if (GetSimulationState() != admittedState)
-            return;
-        if (m_runtimePersistentScene)
-            m_runtimePersistentScene->ProcessPendingStarts();
-        if (GetSimulationState() != admittedState)
-            return;
-        m_lastFrameProfile.pendingStartsMs += ProfileMsSince(t0);
-
-        t0 = ProfileClock::now();
-        EmitRuntimeFrameBarrier(RuntimeFrameBarrier::AnimationEvaluation);
-        if (GetSimulationState() != admittedState)
-            return;
-        if (m_runtimeLifecycleSchedulerEnabled && m_runtimeLifecycleWorkAvailable &&
-            m_runtimeLifecycleLateUpdateCount > 0) {
-            if (auto callback = m_runtimeLifecycleLateUpdate)
-                callback(m_lastScaledDeltaTime);
-        }
-        for (const auto &scene : m_scenes) {
-            if (GetSimulationState() != admittedState)
-                return;
-            if (scene)
-                scene->LateUpdate(m_lastScaledDeltaTime);
-        }
-        if (GetSimulationState() != admittedState)
-            return;
-        if (m_runtimePersistentScene)
-            m_runtimePersistentScene->LateUpdate(m_lastScaledDeltaTime);
-        if (!TransformECSStore::Instance().IsFrameCacheActive())
-            FlushPersistentPromotions();
-        m_lastFrameProfile.lateUpdateMs += ProfileMsSince(t0);
     }
-
-    if (!HasPendingFixedStep())
-        PublishSkeletonPoses();
-
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    // Update spatial audio (runs even when paused so listener position stays synced)
-    auto t0 = ProfileClock::now();
-    AudioEngine::Instance().Update(deltaTime);
-    m_lastFrameProfile.audioMs += ProfileMsSince(t0);
-#else
-    (void)deltaTime;
-#endif
+    return interval;
 }
 
-void SceneManager::EndFrame(bool completeStep)
+void SceneManager::ReportRuntimeFrameProgress() noexcept
 {
-    EmitRuntimeFrameBarrier(RuntimeFrameBarrier::PendingDestroy);
-    if (!m_scenes.empty() || m_runtimePersistentScene) {
-        auto t0 = ProfileClock::now();
-        for (const auto &scene : m_scenes)
-            if (scene)
-                scene->ProcessPendingDestroys();
-        if (m_runtimePersistentScene)
-            m_runtimePersistentScene->ProcessPendingDestroys();
-        FlushPersistentPromotions();
-        m_lastFrameProfile.endFrameMs += ProfileMsSince(t0);
-    }
-    if (m_runtimeLifecycleFrameOpen) {
-        m_runtimeLifecycleFrameOpen = false;
-        if (auto callback = m_runtimeLifecycleEnd)
-            callback();
-    }
-    if (completeStep)
-        m_stepFrameOpen = false;
+    if (m_runtimeFrameWork && m_runtimeFrameWork->IsActive())
+        m_runtimeFrameWork->ReportProgress();
 }
 
-void SceneManager::Play()
+void SceneManager::BindRuntimeFrameWork(FrameWorkOwner &work)
 {
-    if (m_fixedPhase == FixedPhase::Failed)
-        throw std::runtime_error("the physical step failed; stop Play before restarting the simulation");
-    Scene::RequireNoWorldRetirement();
-    // Only reset accumulator on initial play, not on resume-from-pause.
-    const bool fresh = !m_isPlaying;
-    if (fresh) {
-        ClearRuntimePersistentScene();
-        m_resetDeltaTimeOnNextFrame = true;
-        m_fixedTimeAccumulator = 0.0f;
-        m_fixedTime = 0.0;
-        m_fixedUnscaledTime = 0.0;
-        m_lastScaledDeltaTime = 0.0f;
-        m_runtimeFrameCount = 0;
+    if (m_runtimeFrameWork == &work && m_runtimeFrameSource)
+        return;
+    UnbindRuntimeFrameWork();
+    m_runtimeFrameWork = &work;
+    for (const auto &world : m_runtimeWorlds) {
+        world->frame.automaticCompletionOpportunity = 0;
     }
+    FrameWorkSource source;
+    source.describe = [this] { return DescribeRuntimeFrames(); };
+    source.advance = [this](bool gpu, uint64_t worldId) { return AdvanceRuntimeFrame(gpu, worldId); };
+    m_runtimeFrameSource = work.AddSource(std::move(source));
 
-    m_isPlaying = true;
-    m_isPaused = false;
-    m_pausedStepPending = false;
-    m_stepFrameOpen = false;
-    if (fresh) {
-        ++m_simulationEpoch;
-        m_startupPending = true;
-        m_fixedStepIndex = 0;
-        m_completedFixedStepIndex = 0;
-        m_publishedFixedStepIndex = 0;
-        m_fixedPhase = FixedPhase::Idle;
-    }
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    AudioEngine::Instance().ResumeAll();
-#endif
-
-    // Notify renderer to exit idle mode immediately.
-    if (auto callback = m_onPlayStateChanged)
-        callback(true);
-
-    m_resetDeltaTimeOnNextFrame = true;
-    if (m_startupPending)
-        StartActiveSceneForPlay();
+    FrameWorkSource retirement;
+    retirement.describe = [this] { return DescribeRuntimeWorldRetirements(); };
+    retirement.advance = [this](bool, uint64_t worldId) { return AdvanceRuntimeWorldRetirement(worldId); };
+    m_runtimeRetirementSource = work.AddSource(std::move(retirement));
 }
 
-void SceneManager::StartActiveSceneForPlay()
+void SceneManager::UnbindRuntimeFrameWork() noexcept
 {
-    if (m_scenes.empty()) {
-        m_startupPending = false;
-        return;
-    }
-    const auto admittedState = GetSimulationState();
-
-    // Scene-relative frame numbering is the useful contract for deterministic
-    // capture and diagnostics. A transactional scene replacement therefore
-    // starts a fresh sequence even though the play session itself continues.
-    m_runtimeFrameCount = 0;
-
-    const auto transitionStart = ProfileClock::now();
-    for (const auto &scene : m_scenes)
-        if (scene)
-            scene->SetPlaying(true);
-
-    // A transactional runtime load publishes freshly-deserialized Transform
-    // rows immediately before this call. Their world caches can still contain
-    // values from recycled ECS slots. Jolt shapes consume world scale during
-    // body creation, so synchronize the graph before Collider::RegisterBody.
-    auto phaseStart = ProfileClock::now();
-    for (const auto &scene : m_scenes)
-        if (scene)
-            TransformECSStore::Instance().SyncSceneWorldMatrices(scene.get());
-    const double initialTransformMs = ProfileMsSince(phaseStart);
-
-    phaseStart = ProfileClock::now();
-    for (const auto &scene : m_scenes) {
-        if (GetSimulationState() != admittedState)
-            return;
-        if (scene)
-            scene->Start();
-    }
-    if (GetSimulationState() != admittedState)
-        return;
-    FlushPersistentPromotions();
-    const double startMs = ProfileMsSince(phaseStart);
-
-    // Start callbacks may author transforms. Publish those edits before shape
-    // creation as well, matching the transform state visible to gameplay.
-    phaseStart = ProfileClock::now();
-    for (const auto &scene : m_scenes)
-        if (scene)
-            TransformECSStore::Instance().SyncSceneWorldMatrices(scene.get());
-    const double postStartTransformMs = ProfileMsSince(phaseStart);
-
-    // Start callbacks can author transforms. The transform observer already
-    // records exactly which physics actors changed, so avoid rewriting every
-    // resident body when entering Play Mode.
-    phaseStart = ProfileClock::now();
-    SyncCollidersToPhysics(m_fixedTimeStep);
-    const double colliderSyncMs = ProfileMsSince(phaseStart);
-
-    phaseStart = ProfileClock::now();
-    FlushPendingBroadphase();
-    // Play is a cold publication boundary. Finish the shapes requested above
-    // before any link in a connected body assembly can integrate on its own.
-    MeshCollider::FlushCompletedCooking(true);
-    FlushPendingBroadphase();
-    const double flushMs = ProfileMsSince(phaseStart);
-
-    // Jolt bodies default to sleeping and need activation after broadphase
-    // publication for gravity and forces to apply on the first fixed step.
-    phaseStart = ProfileClock::now();
-    ActivateDynamicBodies();
-    m_startupPending = false;
-    const double activationMs = ProfileMsSince(phaseStart);
-
-    const double totalMs = ProfileMsSince(transitionStart);
-    if (totalMs > 25.0) {
-        // INXLOG_INFO("[Perf] StartActiveSceneForPlay: total=", totalMs, "ms transform=", initialTransformMs,
-        //             "ms lifecycle=", startMs, "ms postTransform=", postStartTransformMs,
-        //             "ms colliderSync=", colliderSyncMs, "ms broadphase=", flushMs, "ms activate=", activationMs,
-        //             "ms");
-    }
-}
-
-void SceneManager::StartSceneForPlay(Scene *scene)
-{
-    if (!scene || m_loadedSceneSet.find(scene) == m_loadedSceneSet.end())
-        throw std::invalid_argument("additive Scene must be loaded before entering Play");
-    if (!m_isPlaying)
-        throw std::logic_error("additive Scene can enter Play only during a play session");
-
-    scene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
-    scene->SetPlaying(true);
-    TransformECSStore::Instance().SyncSceneWorldMatrices(scene);
-    const auto admittedState = GetSimulationState();
-    scene->Start();
-    if (GetSimulationState() != admittedState)
-        return;
-    TransformECSStore::Instance().SyncSceneWorldMatrices(scene);
-    SyncCollidersToPhysics(m_fixedTimeStep);
-    FlushPendingBroadphase();
-    MeshCollider::FlushCompletedCooking(true);
-    FlushPendingBroadphase();
-    ActivateDynamicBodies(scene);
-}
-
-void SceneManager::Stop()
-{
-    Scene::RequireNoWorldRetirement();
-    const bool wasPlaying = m_isPlaying;
-    m_isPlaying = false;
-    m_isPaused = false;
-    if (wasPlaying) {
-        ++m_simulationEpoch;
-        m_fixedStepIndex = 0;
-        m_completedFixedStepIndex = 0;
-        m_publishedFixedStepIndex = 0;
-    }
-    m_fixedPhase = FixedPhase::Idle;
-    m_pausedStepPending = false;
-    m_stepFrameOpen = false;
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    AudioEngine::Instance().ResumeAll();
-#endif
-    m_fixedTimeAccumulator = 0.0f;
-    m_fixedTime = 0.0;
-    m_fixedUnscaledTime = 0.0;
-    m_lastScaledDeltaTime = 0.0f;
-    m_runtimeFrameCount = 0;
-
-    // Notify renderer that play stopped.
-    if (auto callback = m_onPlayStateChanged)
-        callback(false);
-
-    // Runtime persistence ends exactly at the Play boundary. Python restores
-    // the authored scene snapshot after this native graph has been destroyed.
-    ClearRuntimePersistentScene();
-    UpdateRuntimeScenePlayingState(false);
-
-    // Scene state restore is handled by Python PlayModeManager
-    // (serialize on Play, deserialize on Stop)
-}
-
-void SceneManager::Pause()
-{
-    if (!m_isPlaying || m_isPaused)
-        return;
-    m_isPaused = true;
-#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-    AudioEngine::Instance().PauseAll();
-#endif
-}
-
-void SceneManager::Step(float deltaTime)
-{
-    if (m_fixedPhase == FixedPhase::Failed)
-        throw std::runtime_error("the physical step failed; stop Play before restarting the simulation");
-    if (!m_isPaused || !m_isPlaying || (m_scenes.empty() && !m_runtimePersistentScene))
-        return;
-    if (m_isStepping || (m_stepFrameOpen && !m_pausedStepPending))
-        throw std::logic_error("a paused simulation step cannot be reentered");
-    m_isStepping = true;
-    m_pausedStepPending = true;
-    m_pausedStepDeltaTime = deltaTime;
-    struct StepScope
-    {
-        bool &active;
-        ~StepScope()
-        {
-            active = false;
-        }
-    } stepScope{m_isStepping};
-    const auto admittedState = GetSimulationState();
-
-    if (m_startupPending) {
-        StartActiveSceneForPlay();
-        if (GetSimulationState() != admittedState)
-            return;
-    }
-    m_lastFrameProfile = {};
-    auto phaseStarted = ProfileClock::now();
-    for (const auto &scene : m_scenes) {
-        if (GetSimulationState() != admittedState)
-            return;
-        if (scene)
-            scene->ProcessPendingStarts();
-    }
-    if (GetSimulationState() != admittedState)
-        return;
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->ProcessPendingStarts();
-    if (GetSimulationState() != admittedState)
-        return;
-    m_lastFrameProfile.pendingStartsMs += ProfileMsSince(phaseStarted);
-    const bool useRuntimeScheduler =
-        m_runtimeLifecycleSchedulerEnabled &&
-        (m_runtimeLifecycleWorkAvailable || HasPendingFixedStep() || m_runtimeResultConsumersPresent);
-    if (useRuntimeScheduler) {
-        m_runtimeLifecycleFrameOpen = true;
-        if (auto callback = m_runtimeLifecycleBegin)
-            callback();
-    }
-
-    if (GetSimulationState() != admittedState)
-        return;
-    m_lastScaledDeltaTime = deltaTime;
-    if (GetSimulationState() != admittedState || !RunFixedSimulationStep(useRuntimeScheduler, admittedState))
-        return;
-    m_pausedStepPending = false;
-    phaseStarted = ProfileClock::now();
-    ApplyInterpolatedRigidbodies(1.0f);
-    m_lastFrameProfile.interpolationMs += ProfileMsSince(phaseStarted);
-    EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformResolve);
-    if (GetSimulationState() != admittedState)
-        return;
-    phaseStarted = ProfileClock::now();
-    if (useRuntimeScheduler && m_runtimeLifecycleUpdateCount > 0) {
-        if (auto callback = m_runtimeLifecycleUpdate)
-            callback(deltaTime);
-    }
-    for (const auto &scene : m_scenes) {
-        if (GetSimulationState() != admittedState)
-            return;
-        if (scene)
-            scene->Update(deltaTime);
-    }
-    if (GetSimulationState() != admittedState)
-        return;
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->Update(deltaTime);
-    if (GetSimulationState() != admittedState)
-        return;
-    if (!TransformECSStore::Instance().IsFrameCacheActive())
-        FlushPersistentPromotions();
-    m_lastFrameProfile.gameplayUpdateMs += ProfileMsSince(phaseStarted);
-    phaseStarted = ProfileClock::now();
-    for (const auto &scene : m_scenes) {
-        if (GetSimulationState() != admittedState)
-            return;
-        if (scene)
-            scene->ProcessPendingStarts();
-    }
-    if (GetSimulationState() != admittedState)
-        return;
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->ProcessPendingStarts();
-    if (GetSimulationState() != admittedState)
-        return;
-    m_lastFrameProfile.pendingStartsMs += ProfileMsSince(phaseStarted);
-    phaseStarted = ProfileClock::now();
-    EmitRuntimeFrameBarrier(RuntimeFrameBarrier::AnimationEvaluation);
-    if (GetSimulationState() != admittedState)
-        return;
-    if (useRuntimeScheduler && m_runtimeLifecycleLateUpdateCount > 0) {
-        if (auto callback = m_runtimeLifecycleLateUpdate)
-            callback(deltaTime);
-    }
-    for (const auto &scene : m_scenes) {
-        if (GetSimulationState() != admittedState)
-            return;
-        if (scene)
-            scene->LateUpdate(deltaTime);
-    }
-    if (GetSimulationState() != admittedState)
-        return;
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->LateUpdate(deltaTime);
-    if (GetSimulationState() != admittedState)
-        return;
-    m_lastFrameProfile.lateUpdateMs += ProfileMsSince(phaseStarted);
-    ++m_runtimeFrameCount;
-    phaseStarted = ProfileClock::now();
-    if (!TransformECSStore::Instance().IsFrameCacheActive())
-        FlushPersistentPromotions();
-    for (const auto &scene : m_scenes)
-        if (scene)
-            TransformECSStore::Instance().SyncSceneWorldMatrices(scene.get());
-    if (GetSimulationState() != admittedState)
-        return;
-    if (m_runtimePersistentScene)
-        TransformECSStore::Instance().SyncSceneWorldMatrices(m_runtimePersistentScene.get());
-    PublishSkeletonPoses();
-    EmitRuntimeFrameBarrier(RuntimeFrameBarrier::FinalTransformResolve);
-    EmitRuntimeFrameBarrier(RuntimeFrameBarrier::AnimationTimeline);
-    m_lastFrameProfile.endFrameMs += ProfileMsSince(phaseStarted);
-    // Keep the lifecycle frame open. The renderer still has to publish
-    // RenderExtraction, RenderGraph and Snapshot before EndFrame owns pending
-    // destruction and retirement, exactly like an ordinary Play frame.
+    if (m_runtimeFrameWork && m_runtimeFrameSource)
+        m_runtimeFrameWork->RemoveSource(m_runtimeFrameSource);
+    if (m_runtimeFrameWork && m_runtimeRetirementSource)
+        m_runtimeFrameWork->RemoveSource(m_runtimeRetirementSource);
+    m_runtimeFrameSource = 0;
+    m_runtimeRetirementSource = 0;
+    m_runtimeFrameWork = nullptr;
 }
 
 void SceneManager::DontDestroyOnLoad(GameObject *gameObject)
 {
+    const WorldExecutionScope worldScope(
+        gameObject && gameObject->GetScene() ? gameObject->GetScene()->GetRuntimeWorld() : nullptr);
+    auto &world = CurrentWorld();
     // DontDestroyOnLoad is runtime residency, not an authored flag. Ignoring
     // Edit Mode calls prevents a script/tool invocation from leaking an object
     // across project or play-session boundaries.
-    if (!m_isPlaying || !gameObject)
+    if (!world.simulation.isPlaying || !gameObject)
         return;
 
     while (gameObject->GetParent())
         gameObject = gameObject->GetParent();
-    if (gameObject->GetScene() == m_runtimePersistentScene.get())
+    if (gameObject->GetScene() == world.scenes.persistent.get())
         return;
     if (!gameObject->GetScene())
         return;
 
     gameObject->SetPersistent(true);
-    if (m_pendingPersistentRootIdSet.insert(gameObject->GetID()).second)
-        m_pendingPersistentRootIds.push_back(gameObject->GetID());
+    if (world.scenes.pendingPersistentRootIdSet.insert(gameObject->GetID()).second)
+        world.scenes.pendingPersistentRootIds.push_back(gameObject->GetID());
 }
 
 Scene *SceneManager::EnsureRuntimePersistentScene()
 {
-    if (!m_isPlaying)
+    auto &world = CurrentWorld();
+    if (!world.simulation.isPlaying)
         return nullptr;
-    if (!m_runtimePersistentScene) {
-        m_runtimePersistentScene = std::make_unique<Scene>("DontDestroyOnLoad");
-        m_runtimePersistentScene->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
-        m_runtimePersistentScene->SetPlaying(true);
+    if (!world.scenes.persistent) {
+        world.scenes.persistent = std::make_unique<Scene>("DontDestroyOnLoad");
+        world.scenes.persistent->m_runtimeWorld = &world;
+        world.scenes.persistent->SetRuntimeLifecycleSchedulerEnabled(m_runtimeLifecycleSchedulerEnabled);
+        world.scenes.persistent->SetPlaying(true);
         // Start the empty Scene once. Trees transferred into it already own
         // their lifecycle state and must never replay Awake/Start/OnEnable.
-        m_runtimePersistentScene->Start();
+        world.scenes.persistent->Start();
     }
-    return m_runtimePersistentScene.get();
+    return world.scenes.persistent.get();
 }
 
 GameObject *SceneManager::FindRuntimeObjectByID(uint64_t id) const
 {
-    if (id == 0)
+    const auto *query = QueryWorld();
+    if (!query || id == 0)
         return nullptr;
-    if (m_activeScene) {
-        if (GameObject *object = m_activeScene->FindByID(id))
+    const auto &world = *query;
+    if (world.scenes.active) {
+        if (GameObject *object = world.scenes.active->FindByID(id))
             return object;
     }
-    for (const auto &scene : m_scenes) {
-        if (!scene || scene.get() == m_activeScene)
+    for (const auto &scene : world.scenes.loaded) {
+        if (!scene || scene.get() == world.scenes.active)
             continue;
         if (GameObject *object = scene->FindByID(id))
             return object;
     }
-    if (m_runtimePersistentScene) {
-        if (GameObject *object = m_runtimePersistentScene->FindByID(id))
+    if (world.scenes.persistent) {
+        if (GameObject *object = world.scenes.persistent->FindByID(id))
             return object;
     }
     return nullptr;
@@ -1035,14 +748,16 @@ GameObject *SceneManager::FindRuntimeObjectByID(uint64_t id) const
 
 Scene *SceneManager::GetSceneByWorldId(uint64_t worldId) const noexcept
 {
-    if (worldId == 0)
+    const auto *query = QueryWorld();
+    if (!query || worldId == 0)
         return nullptr;
-    for (const auto &scene : m_scenes) {
+    const auto &world = *query;
+    for (const auto &scene : world.scenes.loaded) {
         if (scene && scene->GetWorldId() == worldId)
             return scene.get();
     }
-    if (m_runtimePersistentScene && m_runtimePersistentScene->GetWorldId() == worldId)
-        return m_runtimePersistentScene.get();
+    if (world.scenes.persistent && world.scenes.persistent->GetWorldId() == worldId)
+        return world.scenes.persistent.get();
     for (const auto &scene : m_previewScenes)
         if (scene->GetWorldId() == worldId)
             return scene.get();
@@ -1051,36 +766,48 @@ Scene *SceneManager::GetSceneByWorldId(uint64_t worldId) const noexcept
 
 GameObject *SceneManager::FindRuntimeObject(const std::string &name) const
 {
-    if (m_activeScene) {
-        if (GameObject *object = m_activeScene->Find(name))
+    const auto *query = QueryWorld();
+    if (!query)
+        return nullptr;
+    const auto &world = *query;
+    if (world.scenes.active) {
+        if (GameObject *object = world.scenes.active->Find(name))
             return object;
     }
-    for (const auto &scene : m_scenes) {
-        if (!scene || scene.get() == m_activeScene)
+    for (const auto &scene : world.scenes.loaded) {
+        if (!scene || scene.get() == world.scenes.active)
             continue;
         if (GameObject *object = scene->Find(name))
             return object;
     }
-    return m_runtimePersistentScene ? m_runtimePersistentScene->Find(name) : nullptr;
+    return world.scenes.persistent ? world.scenes.persistent->Find(name) : nullptr;
 }
 
 GameObject *SceneManager::FindRuntimeObjectWithTag(const std::string &tag) const
 {
-    if (m_activeScene) {
-        if (GameObject *object = m_activeScene->FindWithTag(tag))
+    const auto *query = QueryWorld();
+    if (!query)
+        return nullptr;
+    const auto &world = *query;
+    if (world.scenes.active) {
+        if (GameObject *object = world.scenes.active->FindWithTag(tag))
             return object;
     }
-    for (const auto &scene : m_scenes) {
-        if (!scene || scene.get() == m_activeScene)
+    for (const auto &scene : world.scenes.loaded) {
+        if (!scene || scene.get() == world.scenes.active)
             continue;
         if (GameObject *object = scene->FindWithTag(tag))
             return object;
     }
-    return m_runtimePersistentScene ? m_runtimePersistentScene->FindWithTag(tag) : nullptr;
+    return world.scenes.persistent ? world.scenes.persistent->FindWithTag(tag) : nullptr;
 }
 
 std::vector<GameObject *> SceneManager::FindRuntimeObjectsWithTag(const std::string &tag) const
 {
+    const auto *query = QueryWorld();
+    if (!query)
+        return {};
+    const auto &world = *query;
     std::vector<GameObject *> objects;
     const auto append = [&](const Scene *scene) {
         if (!scene)
@@ -1088,17 +815,21 @@ std::vector<GameObject *> SceneManager::FindRuntimeObjectsWithTag(const std::str
         auto found = scene->FindGameObjectsWithTag(tag);
         objects.insert(objects.end(), found.begin(), found.end());
     };
-    append(m_activeScene);
-    for (const auto &scene : m_scenes) {
-        if (scene && scene.get() != m_activeScene)
+    append(world.scenes.active);
+    for (const auto &scene : world.scenes.loaded) {
+        if (scene && scene.get() != world.scenes.active)
             append(scene.get());
     }
-    append(m_runtimePersistentScene.get());
+    append(world.scenes.persistent.get());
     return objects;
 }
 
 std::vector<GameObject *> SceneManager::FindRuntimeObjectsInLayer(int layer) const
 {
+    const auto *query = QueryWorld();
+    if (!query)
+        return {};
+    const auto &world = *query;
     std::vector<GameObject *> objects;
     const auto append = [&](const Scene *scene) {
         if (!scene)
@@ -1106,20 +837,23 @@ std::vector<GameObject *> SceneManager::FindRuntimeObjectsInLayer(int layer) con
         auto found = scene->FindGameObjectsInLayer(layer);
         objects.insert(objects.end(), found.begin(), found.end());
     };
-    append(m_activeScene);
-    for (const auto &scene : m_scenes) {
-        if (scene && scene.get() != m_activeScene)
+    append(world.scenes.active);
+    for (const auto &scene : world.scenes.loaded) {
+        if (scene && scene.get() != world.scenes.active)
             append(scene.get());
     }
-    append(m_runtimePersistentScene.get());
+    append(world.scenes.persistent.get());
     return objects;
 }
 
 void SceneManager::MoveGameObjectToScene(GameObject *gameObject, Scene *destination)
 {
+    const WorldExecutionScope worldScope(
+        gameObject && gameObject->GetScene() ? gameObject->GetScene()->GetRuntimeWorld() : nullptr);
+    auto &world = CurrentWorld();
     if (!gameObject || !destination)
         throw std::invalid_argument("game object and destination Scene are required");
-    if (m_loadedSceneSet.find(destination) == m_loadedSceneSet.end())
+    if (world.scenes.loadedSet.find(destination) == world.scenes.loadedSet.end())
         throw std::invalid_argument("destination Scene must be loaded");
     Scene *source = gameObject->GetScene();
     if (!source || !IsRuntimeScene(source))
@@ -1134,12 +868,13 @@ void SceneManager::MoveGameObjectToScene(GameObject *gameObject, Scene *destinat
 
 void SceneManager::FlushPersistentPromotions()
 {
-    if (!m_isPlaying || m_pendingPersistentRootIds.empty())
+    auto &world = CurrentWorld();
+    if (!world.simulation.isPlaying || world.scenes.pendingPersistentRootIds.empty())
         return;
 
     std::vector<uint64_t> requests;
-    requests.swap(m_pendingPersistentRootIds);
-    m_pendingPersistentRootIdSet.clear();
+    requests.swap(world.scenes.pendingPersistentRootIds);
+    world.scenes.pendingPersistentRootIdSet.clear();
     Scene *persistentScene = EnsureRuntimePersistentScene();
     if (!persistentScene)
         return;
@@ -1162,17 +897,41 @@ void SceneManager::FlushPersistentPromotions()
 
 void SceneManager::PrepareActiveSceneReplacement()
 {
+    auto &world = CurrentWorld();
+    // Finish accepted work against the old graph before retiring its actors.
+    // This does not run FixedUpdate or admit another solver step, and leaves
+    // additive/persistent actors on the same compute owner.
+    auto &physics = PhysicsWorld::Instance();
+    const bool retainedStep = physics.HasPendingStep();
+    const bool needsPublication =
+        world.simulation.fixedHasPhysics &&
+        (world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Publication ||
+         (retainedStep && world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Integration));
+    physics.CompletePendingStep();
+    if (retainedStep && world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Integration) {
+        if (!physics.Step(world.simulation.admittedFixedDeltaTime))
+            throw std::logic_error("Completed physical step did not retire at the scene replacement boundary");
+    }
+    if (needsPublication) {
+        PublishPhysicsStateToRenderer();
+    }
     // SceneDocumentTransaction replaces the active graph in place, so the
     // Scene pointer does not change and SetActiveScene cannot publish this
     // boundary. Discard both wall-clock loading time and old-scene fixed-step
     // remainder before the new graph is allowed to tick.
-    m_fixedTimeAccumulator = 0.0f;
-    m_fixedPhase = FixedPhase::Idle;
-    m_pausedStepPending = false;
-    m_stepFrameOpen = false;
-    m_lastScaledDeltaTime = 0.0f;
-    m_resetDeltaTimeOnNextFrame = true;
-    if (m_isPlaying) {
+    world.simulation.fixedTimeAccumulator = 0.0;
+    world.inputTimeline.reset();
+    world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+    world.simulation.scenePresentation = RuntimeWorld::ScenePresentation::Inactive;
+    SceneRenderBridge::Instance().DiscardPendingRuntimeFrame(world.id);
+    world.simulation.pausedStepPending = false;
+    world.simulation.stepFrameOpen = false;
+    world.ClearPendingFrames();
+    CloseRuntimeFrame(false);
+    world.frame.stepInput.reset();
+    world.frame.stepLogicalFrameTarget = 0;
+    ResetFrameDelta();
+    if (world.simulation.isPlaying) {
         FlushPersistentPromotions();
         // Publish promoted bodies at this explicit Single-replacement boundary.
         // Scene commits retain other Worlds' pending physics work.
@@ -1182,629 +941,26 @@ void SceneManager::PrepareActiveSceneReplacement()
 
 void SceneManager::UpdateRuntimeScenePlayingState(bool playing)
 {
-    for (const auto &scene : m_scenes)
+    auto &world = CurrentWorld();
+    for (const auto &scene : world.scenes.loaded)
         if (scene)
             scene->SetPlaying(playing);
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->SetPlaying(playing);
+    if (world.scenes.persistent)
+        world.scenes.persistent->SetPlaying(playing);
 }
 
 void SceneManager::ClearRuntimePersistentScene()
 {
+    auto &world = CurrentWorld();
     Scene::RequireNoWorldRetirement();
-    for (uint64_t id : m_pendingPersistentRootIds) {
+    for (uint64_t id : world.scenes.pendingPersistentRootIds) {
         if (GameObject *root = FindRuntimeObjectByID(id))
             root->SetPersistent(false);
     }
-    m_pendingPersistentRootIds.clear();
-    m_pendingPersistentRootIdSet.clear();
-    if (m_runtimePersistentScene)
-        m_runtimePersistentScene->SetPlaying(false);
-    m_runtimePersistentScene.reset();
+    world.scenes.pendingPersistentRootIds.clear();
+    world.scenes.pendingPersistentRootIdSet.clear();
+    if (world.scenes.persistent)
+        world.scenes.persistent->SetPlaying(false);
+    world.scenes.persistent.reset();
 }
-
-void SceneManager::RestoreResidentComponentRegistries(Scene *sceneBeingRebuilt)
-{
-    auto restore = [this](Scene *scene) {
-        if (!scene)
-            return;
-        for (GameObject *object : scene->GetAllObjects()) {
-            if (!object || !object->IsActiveInHierarchy())
-                continue;
-            for (MeshRenderer *renderer : object->GetComponents<MeshRenderer>()) {
-                if (renderer && renderer->IsEnabled())
-                    RegisterMeshRenderer(renderer);
-            }
-            for (Light *light : object->GetComponents<Light>()) {
-                if (light && light->IsEnabled())
-                    RegisterLight(light);
-            }
-        }
-    };
-    for (const auto &scene : m_scenes)
-        if (scene && scene.get() != sceneBeingRebuilt)
-            restore(scene.get());
-    restore(m_runtimePersistentScene.get());
-}
-
-void SceneManager::SyncCollidersToPhysics(float fixedDeltaTime)
-{
-    // FixedUpdate may have authored cached poses. They must reach physics
-    // before the solver, rather than waiting for the end-of-frame commit.
-    TransformECSStore::Instance().VisitAuthoredPoseWrites([](Transform *transform) {
-        PhysicsECSStore::Instance().MarkAuthoredHierarchyDirty(transform->GetGameObject());
-    });
-    auto &store = PhysicsECSStore::Instance();
-    const auto &dirtyColliders = store.ConsumeDirtyActors();
-    m_lastFrameProfile.colliderSyncCandidates += static_cast<double>(dirtyColliders.size());
-    static thread_local std::vector<PhysicsBodyPoseUpdate> staticPoseBatch;
-    staticPoseBatch.clear();
-    staticPoseBatch.reserve(dirtyColliders.size());
-
-    for (const auto handle : dirtyColliders) {
-        if (!store.IsValid(handle))
-            continue;
-        const auto &actor = store.GetActor(handle);
-        if (!actor.owner || !IsRuntimeScene(actor.owner->GetScene()))
-            continue;
-        const bool profilesRigidbodySync = actor.rigidbody && actor.rigidbody->IsEnabled();
-        const auto syncStart = profilesRigidbodySync ? ProfileClock::now() : ProfileClock::time_point{};
-        store.SyncActorTransform(handle, fixedDeltaTime, &staticPoseBatch);
-        if (profilesRigidbodySync)
-            m_lastFrameProfile.syncExternalMovesMs += ProfileMsSince(syncStart);
-    }
-    PhysicsWorld::Instance().SetBodyPositionsBatch(staticPoseBatch);
-}
-
-void SceneManager::PublishAuthoredTransformsToPhysics()
-{
-    if (HasPendingFixedStep())
-        return; // The retained step owns its original synchronization boundary and dt.
-    // Runtime persistence is committed only after the Transform frame cache
-    // has flushed. Moving a root while that cache still names the authored
-    // Scene would otherwise make EndFrameCache skip its dirty slots.
-    FlushPersistentPromotions();
-    if (m_runtimePersistentScene)
-        TransformECSStore::Instance().SyncSceneWorldMatrices(m_runtimePersistentScene.get());
-
-    auto &store = PhysicsECSStore::Instance();
-    if ((m_scenes.empty() && !m_runtimePersistentScene) || !store.HasDirtyColliders())
-        return;
-
-    // Transform writes performed by Update/LateUpdate are collected by the
-    // frame cache. Publish them once, after the cache commits, instead of
-    // synchronizing on every property setter. This preserves high-FPS editor
-    // performance while preventing Rigidbody interpolation from restoring an
-    // older pose on the following frame.
-    FlushPendingBroadphase();
-    SyncCollidersToPhysics(0.0f);
-}
-
-bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const SimulationState &admittedState)
-{
-    if (m_fixedPhase == FixedPhase::Failed)
-        throw std::runtime_error("the physical step failed; stop Play before restarting the simulation");
-    if (m_fixedExecuting)
-        throw std::logic_error("a fixed simulation step cannot be reentered");
-    m_fixedExecuting = true;
-    struct ExecutionScope
-    {
-        bool &active;
-        ~ExecutionScope()
-        {
-            active = false;
-        }
-    } executionScope{m_fixedExecuting};
-    const auto validWorld = [&] {
-        return m_simulationEpoch == std::get<0>(admittedState) && m_isPlaying && m_fixedPhase != FixedPhase::Idle;
-    };
-    const auto current = [&] { return validWorld() && GetSimulationState() == admittedState; };
-    if (m_fixedPhase == FixedPhase::Idle) {
-        m_admittedFixedDeltaTime = m_fixedTimeStep;
-        m_fixedAccumulatorDebit = !m_isStepping;
-        ++m_fixedStepIndex;
-        m_fixedTime += static_cast<double>(m_admittedFixedDeltaTime);
-        if (m_timeScale > 0.0f)
-            m_fixedUnscaledTime += static_cast<double>(m_admittedFixedDeltaTime / m_timeScale);
-        m_fixedSceneWorlds.clear();
-        for (const auto &scene : m_scenes)
-            if (scene)
-                m_fixedSceneWorlds.push_back(scene->GetWorldId());
-        if (m_runtimePersistentScene)
-            m_fixedSceneWorlds.push_back(m_runtimePersistentScene->GetWorldId());
-        m_fixedSceneCursor = 0;
-        m_fixedPhase = FixedPhase::SceneScripts;
-        FlushPendingBroadphase();
-        if (!current())
-            return false;
-        const auto phaseStart = ProfileClock::now();
-        if (useRuntimeScheduler && m_runtimeLifecycleFixedUpdateCount > 0)
-            if (auto callback = m_runtimeLifecycleFixedUpdate)
-                callback(m_admittedFixedDeltaTime);
-        m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
-        if (!current())
-            return false;
-    }
-    if (m_fixedPhase == FixedPhase::SceneScripts) {
-        if (!RuntimeResultsReady(RuntimeFrameBarrier::FixedScript) || !current())
-            return false;
-        const auto phaseStart = ProfileClock::now();
-        while (m_fixedSceneCursor < m_fixedSceneWorlds.size()) {
-            if (auto *scene = GetSceneByWorldId(m_fixedSceneWorlds[m_fixedSceneCursor]))
-                scene->FixedUpdate(m_admittedFixedDeltaTime);
-            if (!current())
-                return false;
-            ++m_fixedSceneCursor;
-        }
-        if (!TransformECSStore::Instance().IsFrameCacheActive())
-            FlushPersistentPromotions();
-        m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
-        m_fixedPhase = FixedPhase::Control;
-        EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformToPhysics);
-        if (!current())
-            return false;
-    }
-    if (m_fixedPhase == FixedPhase::Control) {
-        if (!RuntimeResultsReady(RuntimeFrameBarrier::PhysicsSimulation) || !current())
-            return false;
-        // Applying a result may author Transform, body, or joint data. The
-        // admitted dt belongs to this step even when settings changed while waiting.
-        FlushPendingBroadphase();
-        SyncCollidersToPhysics(m_admittedFixedDeltaTime);
-        m_fixedPhase = FixedPhase::Integration;
-        EmitRuntimeFrameBarrier(RuntimeFrameBarrier::PhysicsSimulation);
-        if (!current())
-            return false;
-    }
-    if (m_fixedPhase == FixedPhase::Integration) {
-        if (PhysicsECSStore::Instance().GetAliveRigidbodyCount() > 0) {
-            const auto phaseStart = ProfileClock::now();
-            PhysicsStepProfile profile;
-            try {
-                PhysicsWorld::Instance().Step(m_admittedFixedDeltaTime, &profile);
-            } catch (...) {
-                // Jolt may already have changed internal bodies. Preserve the
-                // last published world and never replay this admitted step.
-                m_fixedPhase = FixedPhase::Failed;
-                m_pausedStepPending = false;
-                Pause();
-                throw;
-            }
-            m_lastFrameProfile.physicsStepMs += ProfileMsSince(phaseStart);
-            m_lastFrameProfile.physicsPrepareMs += profile.prepareNs * 1e-6;
-            m_lastFrameProfile.physicsCCDMs += profile.ccdNs * 1e-6;
-            m_lastFrameProfile.physicsJoltMs += profile.joltNs * 1e-6;
-            m_lastFrameProfile.physicsFinishMs += profile.finishNs * 1e-6;
-            m_lastFrameProfile.dynamicCCDSplits +=
-                static_cast<double>(PhysicsWorld::Instance().GetLastDynamicCCDSplitCount());
-        }
-        m_completedFixedStepIndex = m_fixedStepIndex;
-        m_lastFrameProfile.fixedSteps += 1.0;
-        if (m_fixedAccumulatorDebit)
-            m_fixedTimeAccumulator -= m_admittedFixedDeltaTime;
-        // Mark before user collision callbacks: a Pause or delayed publication
-        // must never repeat the solver or dispatch this batch a second time.
-        m_fixedPhase = FixedPhase::Publication;
-        if (PhysicsECSStore::Instance().GetAliveRigidbodyCount() > 0) {
-            const auto phaseStart = ProfileClock::now();
-            m_lastFrameProfile.contactEvents += static_cast<double>(PhysicsWorld::Instance().DispatchContactEvents());
-            m_lastFrameProfile.physicsEventsMs += ProfileMsSince(phaseStart);
-        }
-        if (!validWorld())
-            return false;
-    }
-    if (m_fixedPhase == FixedPhase::Publication) {
-        if (!RuntimeResultsReady(RuntimeFrameBarrier::PhysicsToTransform) || !validWorld())
-            return false;
-        if (PhysicsECSStore::Instance().GetAliveRigidbodyCount() > 0) {
-            const auto phaseStart = ProfileClock::now();
-            SyncRigidbodiesToTransform();
-            m_lastFrameProfile.syncRigidbodiesMs += ProfileMsSince(phaseStart);
-        }
-        m_publishedFixedStepIndex = m_completedFixedStepIndex;
-        m_fixedPhase = FixedPhase::PostNotification;
-        if (!current()) {
-            ApplyInterpolatedRigidbodies(1.0f);
-            return false;
-        }
-    }
-    if (m_fixedPhase == FixedPhase::PostNotification) {
-        m_fixedPhase = FixedPhase::PostStep;
-        EmitRuntimeFrameBarrier(RuntimeFrameBarrier::PhysicsToTransform);
-        if (!current()) {
-            if (validWorld())
-                ApplyInterpolatedRigidbodies(1.0f);
-            return false;
-        }
-    }
-    if (!RuntimeResultsReady(RuntimeFrameBarrier::PhysicsPostScript) || !current())
-        return false;
-    m_fixedPhase = FixedPhase::Idle;
-    return true;
-}
-
-void SceneManager::FlushPendingBroadphase()
-{
-    MeshCollider::FlushCompletedCooking();
-    auto &store = PhysicsECSStore::Instance();
-    auto &pw = PhysicsWorld::Instance();
-    if (!pw.IsInitialized())
-        return;
-
-    // ── Create deferred Jolt bodies ──
-    auto pendingBodies = store.ConsumePendingBodyCreations();
-    if (pendingBodies.empty() && !store.HasPendingBroadphaseAdds() && !store.HasPendingBroadphaseRemoves())
-        return;
-
-    auto t0 = ProfileClock::now();
-    const size_t bodyCount = pendingBodies.size();
-
-    for (auto handle : pendingBodies) {
-        if (store.IsValid(handle) && store.GetActor(handle).bodyId == 0xFFFFFFFF)
-            store.RegisterActor(handle);
-    }
-
-    double createBodiesMs = ProfileMsSince(t0);
-
-    // ── Remove before add ──
-    // Gameplay Update/FixedUpdate may toggle Collider.enabled. Submit those
-    // mutations only at this fixed-step boundary so Jolt never observes a
-    // broadphase change from inside a component callback.
-    for (const uint32_t bodyId : store.ConsumePendingBroadphaseRemoves()) {
-        pw.RemoveBodyFromBroadphase(bodyId);
-    }
-
-    // ── Batch add to broadphase ──
-    auto t1 = ProfileClock::now();
-    auto pending = store.ConsumePendingBroadphaseAdds();
-    if (pending.empty())
-        return;
-
-    // Use Jolt batch API (AddBodiesPrepare/Finalize) for large batches,
-    // which is significantly faster than individual AddBody calls.
-    pw.AddBodiesBatch(pending);
-
-    double addBodiesMs = ProfileMsSince(t1);
-
-    // Jolt incrementally maintains its broad phase when bodies are added.
-    // Rebuilding the complete tree for one or two runtime spawns creates a
-    // periodic main-thread spike (particularly visible in continuous physics
-    // piles) without improving the query structure. Reserve the explicit
-    // optimization for genuinely large scene-import batches.
-    double optimizeMs = 0.0;
-    constexpr size_t kBroadphaseRebuildBatchThreshold = 128;
-    if (pending.size() >= kBroadphaseRebuildBatchThreshold) {
-        auto t2 = ProfileClock::now();
-        pw.OptimizeBroadPhase();
-        optimizeMs = ProfileMsSince(t2);
-    }
-
-    // if (bodyCount >= 100) {
-    //     INXLOG_INFO("[Perf] FlushPendingBroadphase: ", bodyCount, " bodies — "
-    //                 "CreateBody: ", static_cast<int>(createBodiesMs), "ms, "
-    //                 "AddBatch: ", static_cast<int>(addBodiesMs), "ms, "
-    //                 "Optimize: ", static_cast<int>(optimizeMs), "ms");
-    // }
-}
-
-void SceneManager::SyncTransforms(float motionDeltaTime)
-{
-    // First pass starts any deferred mesh cooking. Explicit SyncTransforms is
-    // a barrier: wait for those immutable CPU jobs, commit them on this main
-    // thread, then create/rebuild bodies before returning.
-    FlushPendingBroadphase();
-    PhysicsECSStore::Instance().MarkAllCollidersDirty();
-    // The ordinary barrier publishes immediately. Editor drag explicitly
-    // supplies a step when its movement must impart contact velocity.
-    SyncCollidersToPhysics(motionDeltaTime);
-    // Scale changes discovered above can start mesh cooking too. Include
-    // those jobs in this explicit barrier rather than waiting before discovery.
-    MeshCollider::FlushCompletedCooking(true);
-    FlushPendingBroadphase();
-    SyncCollidersToPhysics(motionDeltaTime);
-}
-
-void SceneManager::ForceAllBodiesToCurrentTransform()
-{
-    auto &pw = PhysicsWorld::Instance();
-    if (!pw.IsInitialized())
-        return;
-
-    PhysicsECSStore::Instance().ForEachAliveCollider([&pw](ColliderECSData &data) {
-        auto *col = data.owner;
-        if (!col || col->GetBodyId() == 0xFFFFFFFF)
-            return;
-
-        auto *go = col->GetGameObject();
-        if (!go)
-            return;
-
-        Transform *tf = go->GetTransform();
-        if (!tf)
-            return;
-
-        glm::quat rot = tf->GetWorldRotation();
-        glm::vec3 pos = tf->GetPosition();
-        pw.SetBodyPosition(col->GetBodyId(), pos, rot);
-    });
-}
-
-void SceneManager::ActivateDynamicBodies(Scene *scene)
-{
-    auto &pw = PhysicsWorld::Instance();
-    if (!pw.IsInitialized())
-        return;
-
-    PhysicsECSStore::Instance().ForEachAliveRigidbody([this, scene](RigidbodyECSData &data) {
-        auto *rb = data.owner;
-        if (!rb || !rb->IsEnabled() || rb->IsKinematic())
-            return;
-        auto *go = rb->GetGameObject();
-        if (!go || !go->IsActiveInHierarchy() || !IsRuntimeScene(go->GetScene()) || (scene && go->GetScene() != scene))
-            return;
-        rb->WakeUp();
-    });
-}
-
-void SceneManager::SyncRigidbodiesToTransform()
-{
-    auto &physics = PhysicsWorld::Instance();
-    const auto &bodyIds = physics.GetPoseReadbackBodyIds();
-    m_lastFrameProfile.rigidbodySyncCandidates += static_cast<double>(bodyIds.size());
-
-    // A body absent from the new active union has gone to sleep or been
-    // deactivated. Finish its previous interpolation at the exact solver pose
-    // before removing it from the dense presentation set.
-    for (const uint32_t previousBodyId : m_posePresentationBodyIds) {
-        if (std::binary_search(bodyIds.begin(), bodyIds.end(), previousBodyId))
-            continue;
-        auto *rb = physics.FindRigidbodyByBodyId(previousBodyId);
-        if (!rb || !rb->IsEnabled())
-            continue;
-        auto *go = rb->GetGameObject();
-        if (go && IsRuntimeScene(go->GetScene()))
-            rb->ApplyInterpolatedTransform(1.0f);
-    }
-    m_posePresentationBodyIds.assign(bodyIds.begin(), bodyIds.end());
-
-    for (const uint32_t bodyId : bodyIds) {
-        auto *rb = physics.FindRigidbodyByBodyId(bodyId);
-        if (!rb || !rb->IsEnabled())
-            continue;
-        auto *go = rb->GetGameObject();
-        if (!go || !IsRuntimeScene(go->GetScene()))
-            continue;
-        rb->SyncPhysicsToTransform();
-    }
-}
-
-void SceneManager::ApplyInterpolatedRigidbodies(float alpha)
-{
-    if (m_scenes.empty() && !m_runtimePersistentScene)
-        return;
-
-    auto &physics = PhysicsWorld::Instance();
-    m_lastFrameProfile.interpolationCandidates += static_cast<double>(m_posePresentationBodyIds.size());
-    for (const uint32_t bodyId : m_posePresentationBodyIds) {
-        auto *rb = physics.FindRigidbodyByBodyId(bodyId);
-        if (!rb || !rb->IsEnabled())
-            continue;
-        auto *go = rb->GetGameObject();
-        if (!go || !IsRuntimeScene(go->GetScene()))
-            continue;
-        rb->ApplyInterpolatedTransform(alpha);
-    }
-}
-
-// ============================================================================
-// Component registries
-// ============================================================================
-
-void SceneManager::ClearComponentRegistries(Scene *sceneBeingRebuilt)
-{
-    // Renderer-facing registries: MeshRenderer/Light keep raw component
-    // pointers, so we must drop them before the owning GameObjects die during
-    // a Scene::DeserializeDocument() commit (see the Scene Rebuild Contract).
-    m_activeMeshRenderers.clear();
-    m_activeMeshRendererSet.clear();
-    m_pendingSkinPoseHistoryCommits.clear();
-    m_activeLights.clear();
-    ++m_meshRendererVersion;
-
-    // Physics queues belong to individual actors across all resident Worlds.
-    // Collider/actor handles include their generation, and body destruction
-    // cancels its own pending broadphase commands. Clearing those queues here
-    // would discard live Worlds' creation, enabled-state and transform edits.
-    m_posePresentationBodyIds.clear();
-
-    // Scene document replacement clears process-wide registries. Re-publish
-    // every other loaded Scene plus the runtime-persistent Scene; the caller
-    // publishes the rebuilt Scene after its transaction commits.
-    RestoreResidentComponentRegistries(sceneBeingRebuilt);
-}
-
-// ========================================================================
-// MeshRenderer component registry
-// ========================================================================
-
-void SceneManager::ReserveRendererCapacity(size_t count)
-{
-    m_activeMeshRenderers.reserve(m_activeMeshRenderers.size() + count);
-    m_activeMeshRendererSet.reserve(m_activeMeshRendererSet.size() + count);
-}
-
-void SceneManager::BeginRendererRegistryTransaction()
-{
-    ++m_rendererRegistryTransactionDepth;
-}
-
-void SceneManager::EndRendererRegistryTransaction()
-{
-    if (m_rendererRegistryTransactionDepth == 0)
-        throw std::logic_error("renderer registry transaction underflow");
-    --m_rendererRegistryTransactionDepth;
-    if (m_rendererRegistryTransactionDepth == 0 && m_rendererRegistryTransactionDirty) {
-        m_rendererRegistryTransactionDirty = false;
-        ++m_meshRendererVersion;
-    }
-}
-
-namespace
-{
-void MarkRendererRegistryChanged(uint32_t transactionDepth, bool &transactionDirty, uint64_t &version)
-{
-    if (transactionDepth != 0)
-        transactionDirty = true;
-    else
-        ++version;
-}
-} // namespace
-
-void SceneManager::RegisterMeshRenderer(MeshRenderer *renderer)
-{
-    if (!renderer)
-        return;
-    if (m_activeMeshRendererSet.insert(renderer).second) {
-        m_activeMeshRenderers.push_back(renderer);
-        if (auto *skinned = dynamic_cast<SkinnedMeshRenderer *>(renderer))
-            QueueSkinPoseHistoryCommit(skinned);
-        MarkRendererRegistryChanged(m_rendererRegistryTransactionDepth, m_rendererRegistryTransactionDirty,
-                                    m_meshRendererVersion);
-    }
-}
-
-void SceneManager::UnregisterMeshRenderer(MeshRenderer *renderer)
-{
-    m_pendingSkinPoseHistoryCommits.erase(renderer);
-    if (!m_activeMeshRendererSet.erase(renderer))
-        return;
-    MarkRendererRegistryChanged(m_rendererRegistryTransactionDepth, m_rendererRegistryTransactionDirty,
-                                m_meshRendererVersion);
-    // Swap-and-pop for O(1) removal from vector
-    for (size_t i = 0; i < m_activeMeshRenderers.size(); ++i) {
-        if (m_activeMeshRenderers[i] == renderer) {
-            m_activeMeshRenderers[i] = m_activeMeshRenderers.back();
-            m_activeMeshRenderers.pop_back();
-            return;
-        }
-    }
-}
-
-void SceneManager::NotifyMeshRendererChanged(MeshRenderer *renderer)
-{
-    if (!renderer)
-        return;
-    if (m_activeMeshRendererSet.find(renderer) != m_activeMeshRendererSet.end())
-        MarkRendererRegistryChanged(m_rendererRegistryTransactionDepth, m_rendererRegistryTransactionDirty,
-                                    m_meshRendererVersion);
-}
-
-void SceneManager::NotifyMeshRendererContentChanged(MeshRenderer *renderer)
-{
-    if (!renderer || m_activeMeshRendererSet.find(renderer) == m_activeMeshRendererSet.end())
-        return;
-    ++m_renderContentRevision;
-    if (m_renderContentRevision == 0)
-        m_renderContentRevision = 1;
-}
-
-void SceneManager::QueueSkinPoseHistoryCommit(SkinnedMeshRenderer *renderer)
-{
-    if (renderer && m_activeMeshRendererSet.find(renderer) != m_activeMeshRendererSet.end())
-        m_pendingSkinPoseHistoryCommits.emplace(renderer, renderer);
-}
-
-void SceneManager::RegisterSkeletonBone(Transform *bone, SkeletonInstance *skeleton)
-{
-    m_skeletonBoneOwners[bone] = skeleton;
-}
-
-void SceneManager::ForgetSkeletonBone(Transform *bone)
-{
-    if (const auto found = m_skeletonBoneOwners.find(bone); found != m_skeletonBoneOwners.end()) {
-        auto *skeleton = found->second;
-        m_skeletonBoneOwners.erase(found);
-        skeleton->MarkPoseDirty();
-    }
-}
-
-void SceneManager::NotifySkeletonBoneChanged(Transform *bone)
-{
-    if (const auto found = m_skeletonBoneOwners.find(bone); found != m_skeletonBoneOwners.end())
-        found->second->MarkPoseDirty();
-}
-
-void SceneManager::ReleaseSkeletonBones(SkeletonInstance *skeleton, const std::vector<Transform *> &bones)
-{
-    for (auto *bone : bones)
-        if (const auto found = m_skeletonBoneOwners.find(bone);
-            found != m_skeletonBoneOwners.end() && found->second == skeleton)
-            m_skeletonBoneOwners.erase(found);
-    m_pendingSkeletonPoses.erase(std::remove(m_pendingSkeletonPoses.begin(), m_pendingSkeletonPoses.end(), skeleton),
-                                 m_pendingSkeletonPoses.end());
-}
-
-void SceneManager::QueueSkeletonPose(SkeletonInstance *skeleton)
-{
-    m_pendingSkeletonPoses.push_back(skeleton);
-}
-
-void SceneManager::PublishSkeletonPoses()
-{
-    while (!m_pendingSkeletonPoses.empty()) {
-        auto *skeleton = m_pendingSkeletonPoses.back();
-        m_pendingSkeletonPoses.pop_back();
-        skeleton->PublishRenderPoses();
-    }
-}
-
-void SceneManager::CommitSkinPoseHistories()
-{
-    // Unregistration removes queued entries before component destruction.
-    // Static scenes take the empty path without scanning all mesh renderers.
-    for (const auto &[identity, renderer] : m_pendingSkinPoseHistoryCommits)
-        renderer->CommitRuntimeSkinPoseHistory();
-    m_pendingSkinPoseHistoryCommits.clear();
-}
-
-void SceneManager::NotifyMeshRendererGeometryChanged(MeshRenderer *renderer)
-{
-    if (!renderer || m_activeMeshRendererSet.find(renderer) == m_activeMeshRendererSet.end())
-        return;
-    ++m_renderContentRevision;
-    if (m_renderContentRevision == 0)
-        m_renderContentRevision = 1;
-    // Camera visibility caches use this revision for every bounds-affecting
-    // change, including procedural geometry that moves in world space.
-    ++m_renderTransformRevision;
-    if (m_renderTransformRevision == 0)
-        m_renderTransformRevision = 1;
-}
-
-// ========================================================================
-// Light component registry
-// ========================================================================
-
-void SceneManager::RegisterLight(Light *light)
-{
-    if (!light)
-        return;
-    for (auto *l : m_activeLights) {
-        if (l == light)
-            return;
-    }
-    m_activeLights.push_back(light);
-}
-
-void SceneManager::UnregisterLight(Light *light)
-{
-    for (size_t i = 0; i < m_activeLights.size(); ++i) {
-        if (m_activeLights[i] == light) {
-            m_activeLights[i] = m_activeLights.back();
-            m_activeLights.pop_back();
-            return;
-        }
-    }
-}
-
 } // namespace infernux

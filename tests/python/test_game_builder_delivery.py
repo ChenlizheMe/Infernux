@@ -35,6 +35,78 @@ from test_game_builder import (
 )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource handling")
+def test_export_brands_only_the_game_launcher(tmp_path):
+    import os
+    import shutil
+    from PIL import Image
+    from infernux.engine.build.windows_icon import _icon_resources, has_embedded_certificate
+
+    source = Path(os.environ.get("INFERNUX_PLAYER_HOST_PATH") or
+                  Path(__file__).resolve().parents[2] / "out/build/windows-msvc-release/player-runtime/InfernuxPlayerHost.exe")
+    if not source.is_file():
+        pytest.skip("Build the Windows Player launcher first")
+    builder = _make_builder(tmp_path, tmp_path / "Game")
+    builder.icon_guid = "test-icon"
+    project = Path(builder.project_path)
+    icon = project / "Assets/icon.png"
+    Image.new("RGBA", (64, 64), "gold").save(icon)
+    _write_asset_index(project, [_asset_index_entry(project, icon, builder.icon_guid, "", "Texture")])
+    runtime = Path(builder.player_runtime_root)
+    runtime.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, runtime / "InfernuxPlayerHost.exe")
+    dll = runtime / "InfernuxPlayer.dll"
+    dll.write_bytes(b"immutable runtime")
+    stage = tmp_path / "stage" / "player.dist"
+    stage.mkdir(parents=True)
+    output = Path(builder._organize_output(str(stage)))
+    builder._process_build_icon(str(output))
+    game = output / "TestGame.exe"
+    assert not has_embedded_certificate(str(game))
+    assert all(blob in game.read_bytes() for _, _, blob in _icon_resources(icon))
+    assert (runtime / source.name).read_bytes() == source.read_bytes()
+    assert dll.read_bytes() == b"immutable runtime"
+    assert (output / "Data/Branding/icon.png").read_bytes() == icon.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource handling")
+def test_cannot_write_a_custom_icon_into_a_signed_launcher(tmp_path):
+    import shutil
+    from infernux.engine.build.windows_icon import embed_player_icon, has_embedded_certificate
+
+    source = next((Path(candidate) for candidate in (sys.executable, shutil.which("pwsh"))
+                   if candidate and has_embedded_certificate(candidate)), None)
+    if source is None:
+        pytest.skip("No embedded Authenticode fixture available")
+    output = tmp_path / "TestGame.exe"
+    shutil.copyfile(source, output)
+    with pytest.raises(RuntimeError, match="must be unsigned"):
+        embed_player_icon(str(output), str(tmp_path / "icon.png"))
+    assert output.read_bytes() == source.read_bytes()
+
+
+def test_windows_player_icon_group_matches_the_embedded_sizes(tmp_path):
+    import struct
+    from io import BytesIO
+
+    from PIL import Image
+    from infernux.engine.build.windows_icon import _icon_resources
+
+    path = tmp_path / "Knight.png"
+    Image.new("RGB", (512, 256), "red").save(path)
+    *images, (kind, group_id, group) = _icon_resources(path)
+    assert (kind, group_id) == (14, 101)
+    assert struct.unpack_from("<HHH", group) == (0, 1, 7)
+    entries = list(struct.iter_unpack("<BBBBHHIH", group[6:]))
+    assert [entry[0] or 256 for entry in entries] == [16, 24, 32, 48, 64, 128, 256]
+    for entry, (resource, index, data) in zip(entries, images, strict=True):
+        assert resource == 3 and entry[-2:] == (len(data), index)
+        with Image.open(BytesIO(data)) as icon:
+            assert icon.size == (entry[0] or 256, entry[1] or 256)
+            assert icon.getpixel((0, 0))[3] == 0
+            assert icon.getpixel((icon.width // 2, icon.height // 2)) == (255, 0, 0, 255)
+
+
 def test_player_path_audit_distinguishes_model_names_from_absolute_paths():
     from infernux.engine.player_package_audit import _contains_absolute_author_path
 
@@ -46,6 +118,41 @@ def test_player_path_audit_distinguishes_model_names_from_absolute_paths():
         reference = {"$type": "asset_ref", "path_hint": path}
         assert _contains_absolute_author_path(json.dumps(reference), game_content=True)
     assert not _contains_absolute_author_path(json.dumps({"source": "Assets/Models/Model.glb"}))
+
+
+@pytest.mark.parametrize("archive_name,prefix,programs_allowed", [
+    ("Runtime.inxrt", "infernux/resources/shaders/", True),
+    ("Content.inxpkg", "Library/Artifacts/Blob/", True),
+    ("Content.inxpkg", "infernux/resources/shaders/", True),
+    ("Parallel.inxmod", "infernux/resources/shaders/", False),
+    ("Content.inxpkg", "Assets/Shaders/", False),
+])
+def test_player_audit_retains_static_program_inputs_and_rejects_host_sources(
+    tmp_path, archive_name, prefix, programs_allowed,
+):
+    from collections import defaultdict
+    from infernux._source_kinds import GPU_SOURCE_SUFFIXES
+    from infernux.engine.player_package_audit import _archive_entry_records
+
+    programs = {"program" + suffix for suffix in (*GPU_SOURCE_SUFFIXES, ".particle.py")}
+    host_sources = {"component.py", "api.pyi", "native.pyx", "obsolete.frag"}
+    files = []
+    for name in sorted(programs | host_sources):
+        source = tmp_path / name
+        source.write_text("pass\n", encoding="utf-8")
+        files.append((prefix + name, source))
+    archive = tmp_path / archive_name
+    write_pack(files, archive)
+    observations = {name: [] for name in (
+        "archive_entries", "forbidden", "author_sources", "meta_files", "absolute_paths",
+        "native_files", "hidden_executables", "authoring_tree_files", "unknown_author_documents",
+        "unsafe_entry_paths",
+    )}
+    relative = "Game_Data/" + archive_name
+    _archive_entry_records(archive, relative, payload_candidates=defaultdict(list), **observations)
+    assert not observations["forbidden"], observations
+    rejected = host_sources | (set() if programs_allowed else programs)
+    assert set(observations["author_sources"]) == {relative + "::" + prefix + name for name in rejected}
 
 
 def test_cooked_python_component_keeps_script_and_runtime_guid_identity(tmp_path):
@@ -97,6 +204,56 @@ def test_cooked_python_component_keeps_script_and_runtime_guid_identity(tmp_path
     assert script_record["runtime_artifact_ids"] == [expected_artifact_id]
     assert builder._runtime_asset_identity_bindings["Assets/Scripts/Mover.pyc"]["source_guid"] == script_guid
     assert str(project).replace("\\", "/") not in json.dumps(records, ensure_ascii=False)
+
+
+def test_player_cooks_native_compute_sources_as_catalog_blobs(tmp_path):
+    from infernux.lib import ResourceType
+
+    builder = _make_builder(tmp_path, tmp_path / "build_output")
+    project = Path(builder.project_path)
+    source_root = project / "Assets" / "Kernels"
+    source_root.mkdir()
+    sources = {
+        "reduce.slang": ("a" * 32, b"import contribution;\n"),
+        "contribution.slang": ("b" * 32, b"import scale;\n"),
+        "scale.slang": ("c" * 32, b"public float scale(float x) { return 2.0 * x; }\n"),
+    }
+    entries = [_asset_index_entry(project, project / "Assets" / "Main.scene", "scene-guid", "", "Scene")]
+    for name, (guid, source) in sources.items():
+        path = source_root / name
+        path.write_bytes(source)
+        entry = _asset_index_entry(project, path, guid, "", "DefaultText")
+        entry["resource_type"] = int(ResourceType.DefaultText)
+        entry["metadata"]["metadata"] = {
+            "guid": {"type": "string", "value": guid},
+            "file_extension": {"type": "string", "value": ".slang"},
+            "file_path": {"type": "string", "value": path.relative_to(project).as_posix()},
+            "resource_type": {"type": "enum infernux::ResourceType", "value": "DefaultText"},
+        }
+        entries.append(entry)
+    _write_asset_index(project, entries)
+
+    final_dir = tmp_path / "dist"
+    builder._copy_game_data(str(final_dir))
+    builder._write_runtime_asset_records(str(final_dir))
+    data = final_dir / "Data"
+    records = json.loads((data / "Library" / "RuntimeAssetRecords.json").read_text(encoding="utf-8"))
+    by_guid = {record["guid"]: record for record in records["entries"]}
+    for name, (guid, source) in sources.items():
+        path = f"Library/Artifacts/Blob/{guid}.slang"
+        record = by_guid[guid]
+        assert record["runtime_path"] == f"Assets/Kernels/{name}"
+        assert record["runtime_artifacts"][0]["runtime_path"] == path
+        assert (data / path).read_bytes() == source
+
+    _write_player_executable(final_dir)
+    builder._organize_player_layout(str(final_dir))
+    builder._pack_content_archive(str(final_dir))
+    package = final_dir / "TestGame_Data" / builder._CONTENT_ARCHIVE_FILENAME
+    names = {item["path"] for item in read_manifest(package)["files"]}
+    assert not any(name.startswith("Assets/Kernels/") or name.endswith(".inxgpu") for name in names)
+    for guid, source in sources.values():
+        assert read_entry(package, f"Library/Artifacts/Blob/{guid}.slang") == source
 
 
 def test_cooked_python_component_includes_imported_project_helper(tmp_path):
@@ -264,24 +421,19 @@ def test_player_component_inheritance_keeps_cross_script_identity(tmp_path, monk
 def test_player_data_inheritance_survives_cook_and_catalog_publication(
     tmp_path,
     monkeypatch,
+    isolated_author_data_types,
     split_modules,
     data_base,
     explicit_ids,
 ):
     from types import ModuleType
 
-    from infernux.components import serializable_object
     from infernux.engine.runtime_type_registry import (
         clear_runtime_type_registry,
         install_runtime_type_registry,
     )
     from infernux.lib import _Infernux as native
 
-    monkeypatch.setattr(
-        serializable_object,
-        "_SERIALIZABLE_REGISTRY",
-        dict(serializable_object._SERIALIZABLE_REGISTRY),
-    )
     base_module = "Scripts.player_base"
     child_module = "Scripts.player_derived" if split_modules else base_module
     base_source = (
@@ -432,8 +584,8 @@ def test_cooked_catalog_keeps_ui_material_shader_and_texture_guids():
                 },
             }
         ).encode("utf-8"),
-        f"Library/Artifacts/Document/{vertex_guid}.vert": b"#version 450\n",
-        f"Library/Artifacts/Document/{fragment_guid}.frag": b"#version 450\n",
+        f"Library/Artifacts/Blob/{vertex_guid}.vert.py": b"import infernux.shader as shader\n",
+        f"Library/Artifacts/Blob/{fragment_guid}.frag.py": b"import infernux.shader as shader\n",
         f"Library/Artifacts/Textures/{texture_guid}.inxtex": b"texture artifact",
     }
     catalog = build_catalog(
@@ -444,7 +596,7 @@ def test_cooked_catalog_keeps_ui_material_shader_and_texture_guids():
                 "bytes": len(payload),
                 "payload": payload,
                 "asset_binding": {
-                    "source_guid": Path(path).stem,
+                    "source_guid": Path(path).name.split(".", 1)[0],
                     "source_path": f"Assets/{Path(path).name}",
                     "dependencies": [],
                 },
@@ -461,15 +613,28 @@ def test_cooked_catalog_keeps_ui_material_shader_and_texture_guids():
     assert material["unresolved_dependencies"] == []
 
 
-def test_generated_player_boot_requires_build_manifest_in_the_data_tree(tmp_path):
+def test_generated_player_boot_requires_sealed_catalog_not_loose_manifest(tmp_path):
+    import pytest
+    from infernux.engine.platform_player_bootstrap import read_player_build_manifest
+
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     source = Path(builder._generate_boot_script()).read_text(encoding="utf-8")
 
-    required = "if not os.path.isfile(_BUILD_MANIFEST_PATH):"
-    assert required in source
-    assert '_BUILD_MANIFEST_PATH = os.path.join(_DATA_DIR, "BuildManifest.json")' in source
+    assert "_data_dir = prepare_platform_player(_data_root, _cache_root)" in source
+    assert "BuildManifest.json" not in source
     assert "_copy_player_file_atomic" not in source
-    assert "if os.path.isfile(_BUILD_MANIFEST_PATH):" not in source
+    (tmp_path / "BuildManifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="package index is unreadable"):
+        read_player_build_manifest(tmp_path)
+
+
+def _player_dll_entries(builder):
+    if sys.platform != "win32":
+        return ()
+    dll = Path(builder.player_runtime_root) / "InfernuxPlayer.dll"
+    dll.parent.mkdir(parents=True, exist_ok=True)
+    dll.write_bytes(b"platform runtime")
+    return ((dll.name, dll),)
 
 
 def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
@@ -484,6 +649,7 @@ def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
         (
             ("_InfernuxBootstrap.pyd", bootstrap_source),
             ("python313.dll", python_source),
+            *_player_dll_entries(builder),
         ),
         data_root / "Bootstrap.inxrt",
     )
@@ -491,6 +657,10 @@ def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
     builder._write_payload_manifest(str(final_dir))
 
     builder._materialize_desktop_player_layout(str(final_dir))
+    shader_root = data_root / "Runtime/infernux/resources/shaders"
+    shader_root.mkdir(parents=True, exist_ok=True)
+    (shader_root / "color.frag.py").write_text("pass\n", encoding="utf-8")
+    (shader_root / "color.shaderlib.py").write_text("pass\n", encoding="utf-8")
     builder._audit_direct_player_layout(str(final_dir))
 
     assert (data_root / "Runtime" / "_InfernuxBootstrap.pyd").read_bytes() == b"bootstrap"
@@ -521,6 +691,10 @@ def test_desktop_player_keeps_project_content_in_native_package(tmp_path):
     assert "catalog\t" in package_index
     assert "runtime\t" not in package_index
 
+    (shader_root / "component.py").write_text("pass\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="authoring files"):
+        builder._audit_direct_player_layout(str(final_dir))
+
 
 def test_desktop_player_indexes_the_sealed_parallel_module(tmp_path):
     project_root = _make_project(tmp_path)
@@ -537,7 +711,7 @@ def test_desktop_player_indexes_the_sealed_parallel_module(tmp_path):
     bootstrap_source.write_bytes(b"bootstrap")
     parallel_source.write_bytes(b"parallel")
     write_pack(
-        (("_InfernuxBootstrap.pyd", bootstrap_source),),
+        (("_InfernuxBootstrap.pyd", bootstrap_source), *_player_dll_entries(builder)),
         data_root / "Bootstrap.inxrt",
     )
     parallel_archive = data_root / "Modules" / builder._PARALLEL_ARCHIVE_FILENAME
@@ -550,6 +724,11 @@ def test_desktop_player_indexes_the_sealed_parallel_module(tmp_path):
 
     builder._materialize_desktop_player_layout(str(final_dir))
     builder._audit_direct_player_layout(str(final_dir))
+
+    if sys.platform == "win32":
+        (data_root / "Runtime/InfernuxPlayer.dll").write_bytes(b"changed")
+        with pytest.raises(RuntimeError, match="differs from the platform plugin"):
+            builder._audit_direct_player_layout(str(final_dir))
 
     package_index = (data_root / builder._PLAYER_PACKAGE_INDEX_FILENAME).read_text(encoding="ascii").splitlines()
     records = {parts[0]: (parts[1], int(parts[2])) for parts in (line.split("\t") for line in package_index[1:])}

@@ -52,17 +52,13 @@ def test_graphical_frames_keep_sleeping_descendant_bodies_fixed(tmp_path, interp
 def exercise(project, order, interpolation, sleeping, rotate, reparent, graphical):
     from infernux import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, Physics, RuntimeMode, SceneManager, Vector3
+    from infernux.lib import LogLevel, Physics, RuntimeMode, Vector3
+    from runtime_play import engine_world, fixed_step
 
     (project / "Assets").mkdir()
     (project / "ProjectSettings").mkdir()
     PreferencesStore()._path = str(project / "preferences.json")
     engine = Engine(LogLevel.Warn, RuntimeMode.Graphical if graphical else RuntimeMode.Headless)
-    if graphical:
-        engine.init_renderer(64, 64, str(project))
-    else:
-        engine.init_headless(str(project))
-    manager = SceneManager.instance()
     dt = 1.0 / 60.0
 
     def xyz(value):
@@ -72,7 +68,7 @@ def exercise(project, order, interpolation, sleeping, rotate, reparent, graphica
         dot = sum(getattr(actual, axis) * getattr(expected, axis) for axis in "xyzw")
         assert abs(dot) == pytest.approx(1.0, abs=2e-5)
 
-    try:
+    with engine_world(engine, project, graphical=graphical) as manager:
         scene = manager.get_active_scene()
         objects = [scene.create_game_object(f"Actor{i}") for i in range(3)]
         objects[1].set_parent(objects[0], False)
@@ -86,7 +82,6 @@ def exercise(project, order, interpolation, sleeping, rotate, reparent, graphica
         follower.set_parent(objects[0], False)
         follower.transform.local_position = Vector3(0, 3, 0)
         manager.set_fixed_time_step(dt)
-        manager.play()
         bodies = {}
         body_ids = {}
         for key in order:
@@ -103,16 +98,16 @@ def exercise(project, order, interpolation, sleeping, rotate, reparent, graphica
             assert hit is not None and hit.game_object is objects[i]
             body_ids[i] = int(hit.body_id)
         assert [i for i in sorted(body_ids, key=body_ids.get)] == [int(key) for key in order]
-        engine.tick(dt)
-        engine.tick(dt)
+        fixed_step(engine, manager)
+        fixed_step(engine, manager)
         initial_positions = {i: xyz(bodies[i].position) for i in (1, 2)}
         initial_rotations = {i: bodies[i].rotation for i in (1, 2)}
         if sleeping:
             for i in (1, 2):
                 bodies[i].sleep()
                 assert bodies[i].is_sleeping()
-            engine.tick(dt)
-            engine.tick(dt)
+            fixed_step(engine, manager)
+            fixed_step(engine, manager)
         bodies[0].velocity = Vector3(2, 0, 0)
         if rotate:
             bodies[0].angular_velocity = Vector3(0, 0, 1)
@@ -122,7 +117,7 @@ def exercise(project, order, interpolation, sleeping, rotate, reparent, graphica
         for frame in range(12):
             if reparent and frame == 5:
                 objects[1].set_parent(alternate_parent, True)
-            engine.tick(dt)
+            fixed_step(engine, manager)
             for i in (1, 2):
                 assert xyz(bodies[i].position) == pytest.approx(initial_positions[i], abs=2e-4), (
                     frame, i, order, xyz(bodies[i].position), initial_positions[i]
@@ -148,14 +143,12 @@ def exercise(project, order, interpolation, sleeping, rotate, reparent, graphica
         for i in (1, 2):
             expected = (initial_positions[i][0] + 4, *initial_positions[i][1:])
             assert xyz(bodies[i].position) == pytest.approx(expected, abs=2e-4)
-        engine.tick(dt)
+        fixed_step(engine, manager)
         for i in (1, 2):
             expected = (initial_positions[i][0] + 4, *initial_positions[i][1:])
             assert xyz(bodies[i].position) == pytest.approx(expected, abs=2e-4)
             assert xyz(objects[i].transform.position) == pytest.approx(expected, abs=2e-4)
         print("HIERARCHY_PUBLICATION passed", order, interpolation, sleeping, rotate, reparent, flush=True)
-    finally:
-        engine.exit()
 
 
 if __name__ == "__main__":

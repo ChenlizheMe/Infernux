@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import TYPE_CHECKING, Any, Optional
 
 from infernux.debug import Debug
 from infernux.engine.path_utils import resolved_path
-from infernux.engine.player_log import write_player_log
+from infernux.engine.player_log import profile_scene_request, write_player_log
 from infernux.engine.runtime_scene_transaction import SceneDocumentTransaction
 
 if TYPE_CHECKING:
@@ -29,6 +30,9 @@ class PlayerSceneService:
         self._asset_database = asset_database
         self._native_engine = native_engine
         self._runtime_catalog: Any = None
+        self._compilation = None
+        self._transaction_warmup = None
+        self._transaction_compiled = False
         self._scene_paths: dict[int, str] = {}
         self._active_scene_path: Optional[str] = None
         self._pending_scene_path: Optional[str] = None
@@ -37,11 +41,21 @@ class PlayerSceneService:
         self._transaction_path: Optional[str] = None
         self._transaction_mode = "single"
         self._transaction_target: Any = None
-        self._wait_for_ready = False
+        self._start_for_play = True
         self._hold_for_activation = False
         self._request_generation = 0
         self._transaction_generation = 0
         self._last_error = ""
+
+    def clone_for_runtime(self, scene_map):
+        """Create the mutable load owner for one cloned runtime graph."""
+        result = PlayerSceneService(asset_database=self._asset_database, native_engine=self._native_engine)
+        result.bind_runtime_catalog(self._runtime_catalog)
+        result.configure_compilation(self._compilation)
+        result._scene_paths = {int(scene_map[source].world_id): path
+                               for source, path in self._scene_paths.items() if source in scene_map}
+        result._active_scene_path = self._active_scene_path
+        return result
 
     @property
     def active_scene_path(self) -> Optional[str]:
@@ -97,6 +111,7 @@ class PlayerSceneService:
             self._hold_for_activation
             and self._transaction is not None
             and self._transaction.status == "ready_to_commit"
+            and (self._compilation is None or self._transaction_compiled)
         )
 
     def bind_runtime_catalog(self, runtime_catalog: PlayerRuntimeAssetCatalog) -> None:
@@ -106,6 +121,9 @@ class PlayerSceneService:
         if not isinstance(runtime_catalog, PlayerRuntimeAssetCatalog):
             raise TypeError("PlayerSceneService requires a RuntimeAssetCatalog")
         self._runtime_catalog = runtime_catalog
+
+    def configure_compilation(self, compilation) -> None:
+        self._compilation = compilation
 
     @property
     def additional_scene_guids(self) -> tuple[str, ...]:
@@ -120,6 +138,7 @@ class PlayerSceneService:
 
     def load_initial(self, path: str, *, on_tick=None) -> bool:
         """Synchronously load the first Player scene before activation."""
+        requested_ns = time.perf_counter_ns()
         target = self._validated_scene_path(path)
         if target is None:
             self._last_error = f"scene file is unavailable: {path}"
@@ -134,6 +153,7 @@ class PlayerSceneService:
             return False
         self._log_transaction_timings(target, transaction, initial=True)
         self._publish_completed_scene(target, start_for_play=False)
+        profile_scene_request("initial", requested_ns, self, target=target, mode="single", accepted=True)
         return True
 
     def request_load(self, path: str, *, mode: Any = "single") -> bool:
@@ -149,10 +169,13 @@ class PlayerSceneService:
         self._last_error = ""
         self._pending_scene_path = target
         self._pending_scene_mode = load_mode
+        if self._compilation is not None:
+            self._compilation.request(self, target, urgent=True)
         return True
 
     def request_prepared_load(
-        self, path: str, *, hold_for_activation: bool = False, mode: Any = "single"
+        self, path: str, *, hold_for_activation: bool = False, mode: Any = "single",
+        start_for_play: bool = True,
     ) -> bool:
         """Start preparing a replacement now and publish it when ready."""
         load_mode = self._normalize_mode(mode)
@@ -179,12 +202,16 @@ class PlayerSceneService:
         self._transaction_mode = load_mode
         self._transaction_target = additive_target
         self._transaction_generation = generation
-        self._wait_for_ready = True
+        self._start_for_play = start_for_play
         self._hold_for_activation = bool(hold_for_activation)
+        if self._compilation is not None:
+            self._compilation.request(self, target, urgent=not hold_for_activation)
         return True
 
     def activate_prepared_load(self) -> bool:
         """Release a held prepared transaction for its owner-thread commit."""
+        if self._hold_for_activation and self._compilation is not None:
+            self._compilation.request(self, self._transaction_path, urgent=True)
         if not self.is_prepared:
             return False
         self._hold_for_activation = False
@@ -206,6 +233,7 @@ class PlayerSceneService:
                 if additive_target is not None:
                     from infernux.lib import SceneManager
                     SceneManager.instance().unload_scene(additive_target)
+                self._clear_pending_load()
                 self._last_error = str(exc) or type(exc).__name__
                 Debug.log_error(f"Player scene load could not start: {exc}")
                 return
@@ -214,7 +242,6 @@ class PlayerSceneService:
             self._transaction_mode = load_mode
             self._transaction_target = additive_target
             self._transaction_generation = self._request_generation
-            self._wait_for_ready = False
             return
 
         transaction = self._transaction
@@ -224,8 +251,13 @@ class PlayerSceneService:
             self._discard_additive_target()
             self._clear_pending_load()
             return
-        if self._hold_for_activation and transaction.status == "ready_to_commit":
-            return
+        prepare_programs = getattr(transaction, "prepare_background_programs", None)
+        if callable(prepare_programs):
+            prepare_programs()
+        if (self._compilation is not None or self._hold_for_activation) and transaction.status == "ready_to_commit":
+            self._transaction_compiled = self._prepare_transaction_compilation(transaction)
+            if not self._transaction_compiled or self._hold_for_activation:
+                return
         # Keep Player loading genuinely asynchronous too.  A prepared-load
         # request may spend many frames in worker-backed resource preflight;
         # spinning here would freeze the Player until those jobs finish.
@@ -234,6 +266,7 @@ class PlayerSceneService:
 
         target = self._transaction_path
         load_mode = self._transaction_mode
+        start_for_play = self._start_for_play
         additive_target = self._transaction_target
         # Phase timings are optional diagnostics, not part of the scene
         # transaction protocol.  Alternate/test transactions must remain
@@ -252,11 +285,11 @@ class PlayerSceneService:
             return
         assert target is not None
         if phase_timings:
-            self._log_transaction_timings(target, transaction, initial=False)
+            self._log_transaction_timings(target, transaction, initial=not start_for_play)
         if load_mode == "additive":
             self._publish_completed_additive_scene(target, additive_target)
         else:
-            self._publish_completed_scene(target, start_for_play=True)
+            self._publish_completed_scene(target, start_for_play=start_for_play)
 
     @staticmethod
     def _log_transaction_timings(
@@ -283,6 +316,12 @@ class PlayerSceneService:
         self._clear_pending_load()
 
     def _clear_pending_load(self) -> None:
+        if self._compilation is not None:
+            self._compilation.release(self)
+        if self._transaction_warmup is not None:
+            self._transaction_warmup.close()
+            self._transaction_warmup = None
+        self._transaction_compiled = False
         self._pending_scene_path = None
         self._pending_scene_mode = "single"
         self._transaction = None
@@ -290,8 +329,30 @@ class PlayerSceneService:
         self._transaction_mode = "single"
         self._transaction_target = None
         self._transaction_generation = 0
-        self._wait_for_ready = False
+        self._start_for_play = True
         self._hold_for_activation = False
+
+    def _prepare_transaction_compilation(self, transaction) -> bool:
+        compilation = self._compilation
+        target = self._transaction_path
+        if compilation is None:
+            return True
+        if self._start_for_play and self._transaction_warmup is None:
+            from infernux.engine.startup_warmup import PlayerStartupWarmup
+
+            self._transaction_warmup = PlayerStartupWarmup(compilation.warmup_records(target), scope=target)
+        if self._transaction_warmup is not None:
+            try:
+                if not self._transaction_warmup.pump():
+                    return False
+            except Exception as error:
+                transaction.cancel()
+                self._discard_additive_target()
+                self._clear_pending_load()
+                self._last_error = str(error) or type(error).__name__
+                Debug.log_error(f"Player scene compilation failed for '{target}': {self._last_error}")
+                return False
+        return compilation.ready(target)
 
     def _begin_load_request(self) -> Optional[int]:
         transaction = self._transaction
@@ -320,6 +381,14 @@ class PlayerSceneService:
         scene = scene_manager.get_active_scene()
         if scene is None:
             scene = scene_manager.create_scene("PlayerScene")
+        prepare_replacement = getattr(scene_manager, "prepare_active_scene_replacement", None)
+
+        def before_commit():
+            if prepare_replacement is not None:
+                prepare_replacement()
+            if self._start_for_play and getattr(self._native_engine, "has_renderer", False):
+                self._native_engine._retire_active_scene_views()
+
         return SceneDocumentTransaction(
             scene,
             path=path,
@@ -327,9 +396,8 @@ class PlayerSceneService:
             native_engine=self._native_engine,
             clear_registries=True,
             allow_missing_scripts=False,
-            before_commit=getattr(
-                scene_manager, "prepare_active_scene_replacement", None
-            ),
+            interactive=False,
+            before_commit=before_commit,
         )
 
     def _new_additive_transaction(self, path: str):
@@ -346,6 +414,7 @@ class PlayerSceneService:
                 native_engine=self._native_engine,
                 clear_registries=False,
                 allow_missing_scripts=False,
+                interactive=False,
             ),
             scene,
         )
@@ -396,10 +465,8 @@ class PlayerSceneService:
         self._scene_paths = {int(scene.world_id): path} if scene is not None else {}
         self._active_scene_path = path if scene is not None else None
         self._last_error = ""
-        from infernux.timing import Time
-        Time._reset_frame_delta()
         if start_for_play:
-            scene_manager._start_active_scene_for_play()
+            scene_manager._start_active_scene_for_play(present_before_update=True)
         authored_camera = scene is not None and scene.main_camera is not None
         effective_camera = (
             scene is not None and scene.effective_game_camera is not None

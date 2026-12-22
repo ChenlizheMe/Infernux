@@ -14,16 +14,16 @@ namespace infernux::particle
 
 struct GpuParticleCullProgram
 {
-    ShaderBytecode reset;
-    ShaderBytecode cull;
-    ShaderBytecode finalize;
+    CompiledParticleShader reset;
+    CompiledParticleShader cull;
+    CompiledParticleShader finalize;
 
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool IsValid() const noexcept;
 };
 
 struct GpuParticleCullProgramStorage
 {
-    std::array<std::vector<uint32_t>, 3> shaders;
+    std::array<CompiledParticleShader, 3> shaders;
 
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool Assign(const GpuParticleCullProgram &program);
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool IsValid() const noexcept;
@@ -36,17 +36,11 @@ enum class GpuParticleCullMode : uint32_t
     RibbonSegments = 1,
 };
 
-struct GpuParticleCullShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reset() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Cull() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Finalize() noexcept;
-};
-
 struct GpuParticleCullerDesc
 {
     uint32_t capacity = 0;
     uint32_t vertexCount = 0;
+    float visibilityRadiusScale = 1.0f;
     rhi::BufferHandle visibility;
     // Ribbon connectivity still needs authored ribbon flags. Ordinary
     // instance culling never dereferences this full render payload.
@@ -57,6 +51,7 @@ struct GpuParticleCullerDesc
     rhi::BufferHandle simulationControl;
     GpuParticleCullMode mode = GpuParticleCullMode::Instances;
     GpuParticleCullProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 struct alignas(16) GpuParticleCullConstants
@@ -85,7 +80,7 @@ class ParticleGpuCuller
     static constexpr uint32_t WorkgroupSize = 256;
     static constexpr uint32_t PlaneCount = 6;
 
-    ParticleGpuCuller() = default;
+    INFERNUX_PARTICLE_RUNTIME_API ParticleGpuCuller();
     INFERNUX_PARTICLE_RUNTIME_API ~ParticleGpuCuller();
 
     ParticleGpuCuller(const ParticleGpuCuller &) = delete;
@@ -104,6 +99,10 @@ class ParticleGpuCuller
     [[nodiscard]] uint32_t VertexCount() const noexcept
     {
         return m_vertexCount;
+    }
+    [[nodiscard]] float VisibilityRadiusScale() const noexcept
+    {
+        return m_visibilityRadiusScale;
     }
     [[nodiscard]] rhi::BufferHandle VisibilityBuffer() const noexcept
     {
@@ -145,16 +144,19 @@ class ParticleGpuCuller
                                                    const std::array<float, PlaneCount * 4> &frustumPlanes,
                                                    bool viewEnabled = true) const;
     INFERNUX_PARTICLE_RUNTIME_API void RecordCull(const rhi::ComputeCommandEncoder &encoder,
-                                                  const std::array<float, PlaneCount * 4> &frustumPlanes) const;
+                                                  const std::array<float, PlaneCount * 4> &frustumPlanes,
+                                                  rhi::BufferHandle sceneHiZ = {}) const;
     INFERNUX_PARTICLE_RUNTIME_API void RecordFinalize(const rhi::ComputeCommandEncoder &encoder) const;
 
   private:
-    void Record(const rhi::ComputeCommandEncoder &encoder, rhi::ComputePipelineHandle pipeline,
+    void Record(const rhi::ComputeCommandEncoder &encoder, const ParticleComputePipeline &pipeline,
                 const GpuParticleCullConstants &constants, uint32_t groups) const;
+    [[nodiscard]] rhi::BindGroupHandle ResolveHiZBindGroup(rhi::BufferHandle sceneHiZ) const;
 
     rhi::Device *m_device = nullptr;
     uint32_t m_capacity = 0;
     uint32_t m_vertexCount = 0;
+    float m_visibilityRadiusScale = 1.0f;
     rhi::BufferHandle m_visibility;
     rhi::BufferHandle m_ribbonInstances;
     rhi::BufferHandle m_sourceIndirectArguments;
@@ -165,11 +167,10 @@ class ParticleGpuCuller
     rhi::BufferHandle m_visibleIndices;
     rhi::BufferHandle m_drawIndirectArguments;
     rhi::BufferHandle m_sortDispatchArguments;
-    rhi::BindingLayoutHandle m_layout;
-    rhi::BindGroupHandle m_group;
-    rhi::ComputePipelineHandle m_resetPipeline;
-    rhi::ComputePipelineHandle m_cullPipeline;
-    rhi::ComputePipelineHandle m_finalizePipeline;
+    mutable std::vector<std::pair<rhi::BufferHandle, rhi::BindGroupHandle>> m_hizGroups;
+    std::unique_ptr<ParticleComputePipeline> m_resetPipeline;
+    std::unique_ptr<ParticleComputePipeline> m_cullPipeline;
+    std::unique_ptr<ParticleComputePipeline> m_finalizePipeline;
 };
 
 static_assert(sizeof(GpuParticleCullConstants) == 112);

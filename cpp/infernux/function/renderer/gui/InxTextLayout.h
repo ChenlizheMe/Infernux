@@ -39,6 +39,9 @@ struct TextLayoutParams
     float letterSpacing = 0.0f;
     std::vector<std::string> fallbackFontPaths;
     bool richText = false;
+    // Editor draw-list labels inherit the active UI/mono font stack. Runtime
+    // text keeps resolving authored font paths through the resource cache.
+    ImFont *fontOverride = nullptr;
 };
 
 struct TextLine
@@ -62,6 +65,7 @@ struct TextGlyph
     float inkMinY = 0.0f;
     float inkMaxY = 0.0f;
     bool visible = false;
+    bool useFallback = false;
     uint32_t codepoint = 0;
     size_t character = 0;
     size_t line = text::NoWord;
@@ -105,6 +109,12 @@ struct TextLayoutResult
     std::vector<TextGlyph> glyphs;
     std::vector<TextCharacter> characters;
     text::Segments segments;
+
+    // A nonempty layout publishes its lines after all glyph metrics exist.
+    [[nodiscard]] bool GlyphsReady() const noexcept
+    {
+        return displayText.empty() || !lines.empty();
+    }
 };
 
 inline uint16_t ReadSfntU16(const unsigned char *data)
@@ -174,21 +184,6 @@ inline float ReadSfntEmRasterScale(const void *fontData, int fontDataSize)
     return scale >= 0.5f && scale <= 4.0f ? scale : 1.0f;
 }
 
-inline float ResolveEmRasterScale(ImFont *font)
-{
-    if (font == nullptr || font->Sources.empty() || font->Sources[0] == nullptr)
-        return 1.0f;
-    const ImFontConfig *source = font->Sources[0];
-    return ReadSfntEmRasterScale(source->FontData, source->FontDataSize);
-}
-
-// Font cache and missing-font set.  Accessed only from the main/render thread
-// (ImGui is single-threaded by design).  Wrapped in accessors to avoid static
-// initialization order issues across translation units.
-//
-// Debug-mode assertion records the first caller's thread ID and asserts on
-// subsequent calls from a different thread, catching accidental cross-thread use.
-
 namespace detail
 {
 inline void AssertMainThread()
@@ -199,6 +194,33 @@ inline void AssertMainThread()
 #endif
 }
 } // namespace detail
+
+inline std::unordered_map<ImFont *, float> &GetEmRasterScaleCache()
+{
+    detail::AssertMainThread();
+    static std::unordered_map<ImFont *, float> cache;
+    return cache;
+}
+
+inline float ResolveEmRasterScale(ImFont *font)
+{
+    if (font == nullptr || font->Sources.empty() || font->Sources[0] == nullptr)
+        return 1.0f;
+    auto &cache = GetEmRasterScaleCache();
+    if (const auto found = cache.find(font); found != cache.end())
+        return found->second;
+    const ImFontConfig *source = font->Sources[0];
+    const float scale = ReadSfntEmRasterScale(source->FontData, source->FontDataSize);
+    cache.emplace(font, scale);
+    return scale;
+}
+
+// Font cache and missing-font set.  Accessed only from the main/render thread
+// (ImGui is single-threaded by design).  Wrapped in accessors to avoid static
+// initialization order issues across translation units.
+//
+// Debug-mode assertion records the first caller's thread ID and asserts on
+// subsequent calls from a different thread, catching accidental cross-thread use.
 
 inline std::unordered_map<std::string, ImFont *> &GetFontCache()
 {
@@ -227,8 +249,17 @@ inline std::unordered_set<ImFont *> &GetRetiredFonts()
     return fonts;
 }
 
+// Faces installed by the GUI bootstrap. Font-asset invalidation must never
+// retire them: the GUI, DefaultFont() and pushed font stacks hold the pointers.
+inline std::unordered_set<ImFont *> &GetEngineFonts()
+{
+    detail::AssertMainThread();
+    static std::unordered_set<ImFont *> fonts;
+    return fonts;
+}
+
 // Remove path aliases immediately, but keep atlas-owned font storage alive
-// until the GUI's next frame boundary has drained its submitted GPU work.
+// until submitted GPU work and cached GUI draw data no longer use it.
 inline bool InvalidateFontPath(const std::string &path)
 {
     const std::string requestKey = LexicalFilesystemPathKey(path);
@@ -241,13 +272,15 @@ inline bool InvalidateFontPath(const std::string &path)
         if (key.empty())
             continue;
         changed = missing.erase(key) != 0 || changed;
-        if (const auto found = cache.find(key); found != cache.end()) {
+        if (const auto found = cache.find(key); found != cache.end() && !GetEngineFonts().count(found->second)) {
             retired.insert(found->second);
             changed = true;
         }
     }
     if (!changed)
         return false;
+    for (ImFont *font : retired)
+        GetEmRasterScaleCache().erase(font);
     for (auto entry = cache.begin(); entry != cache.end();) {
         if (retired.count(entry->second))
             entry = cache.erase(entry);
@@ -260,10 +293,12 @@ inline bool InvalidateFontPath(const std::string &path)
 
 inline void CollectRetiredFonts()
 {
-    // Caller owns the main-thread, between-frame and GPU-completion boundary.
-    for (ImFont *font : GetRetiredFonts())
-        font->OwnerAtlas->RemoveFont(font);
-    GetRetiredFonts().clear();
+    auto &retired = GetRetiredFonts();
+    for (ImFont *font : retired) {
+        if (font != nullptr && font->OwnerAtlas != nullptr && !GetEngineFonts().count(font))
+            font->OwnerAtlas->RemoveFont(font);
+    }
+    retired.clear();
 }
 
 // The editor/player GUI installs one authoritative engine font at startup.
@@ -279,15 +314,20 @@ inline ImFont *&DefaultFont()
 
 inline void SetDefaultFont(ImFont *font)
 {
-    DefaultFont() = font;
+    if (DefaultFont() != font) {
+        DefaultFont() = font;
+        ++FontCacheGeneration();
+    }
 }
 
 inline void ClearFontCache()
 {
     GetFontCache().clear();
     GetMissingFonts().clear();
+    GetEmRasterScaleCache().clear();
     // Atlas Clear/Destroy owns these objects when the entire GUI is reset.
     GetRetiredFonts().clear();
+    GetEngineFonts().clear();
     ++FontCacheGeneration();
 }
 
@@ -363,8 +403,58 @@ inline ImFont *ResolveFont(const std::string &fontPath)
     return font;
 }
 
-inline ImFont *ResolveGlyphFont(const TextLayoutResult &layout, ImWchar codepoint)
+// Load an engine face from `path` and merge every `mergePaths` face into the
+// same ImFont (MergeMode). The result is published under `path`, so UIText
+// that names the engine font path resolves to the merged face rather than a
+// second, CJK-less copy of the primary file. Returns nullptr after logging if
+// any face fails; nothing is left in the atlas in that case.
+inline ImFont *LoadEngineFont(const std::string &path, const std::vector<std::string> &mergePaths, float sizePixels)
 {
+    ImFontAtlas *atlas = ImGui::GetIO().Fonts;
+    ImFontConfig config{};
+    // World-space UIText can be magnified by a camera. Keep enough atlas
+    // coverage for that path while retaining ImGui's dynamic size baking.
+    config.OversampleH = 2;
+    config.OversampleV = 2;
+    config.Flags |= ImFontFlags_NoLoadError;
+
+    const std::string normalizedPath = NormalizeFontPath(path);
+    ImFont *font =
+        normalizedPath.empty() ? nullptr : atlas->AddFontFromFileTTF(normalizedPath.c_str(), sizePixels, &config);
+    if (font == nullptr) {
+        INXLOG_ERROR("Engine font could not be loaded: '", path, "'");
+        return nullptr;
+    }
+
+    // ImGui 1.92 bakes glyphs on demand, so merged CJK sources cost nothing
+    // until a codepoint is requested.
+    config.MergeMode = true;
+    config.DstFont = font;
+    for (const std::string &mergePath : mergePaths) {
+        if (mergePath == path)
+            continue;
+        const std::string normalizedMerge = NormalizeFontPath(mergePath);
+        if (normalizedMerge == normalizedPath)
+            continue;
+        if (normalizedMerge.empty() ||
+            atlas->AddFontFromFileTTF(normalizedMerge.c_str(), sizePixels, &config) == nullptr) {
+            INXLOG_ERROR("Engine font merge source could not be loaded: '", mergePath, "' (into '", path, "')");
+            atlas->RemoveFont(font);
+            return nullptr;
+        }
+    }
+
+    auto &fontCache = GetFontCache();
+    fontCache[LexicalFilesystemPathKey(path)] = font;
+    fontCache[FoldFilesystemPathCase(normalizedPath)] = font;
+    GetEngineFonts().insert(font);
+    return font;
+}
+
+inline ImFont *ResolveGlyphFont(const TextLayoutResult &layout, ImWchar codepoint, bool *useFallback = nullptr)
+{
+    if (useFallback != nullptr)
+        *useFallback = false;
     if (layout.font == nullptr)
         return nullptr;
     if (layout.font->IsGlyphInFont(codepoint))
@@ -375,7 +465,40 @@ inline ImFont *ResolveGlyphFont(const TextLayoutResult &layout, ImWchar codepoin
     }
     // The chain itself is explicit. If no face contains the codepoint, use the
     // primary face's replacement glyph instead of consulting an ambient font.
+    if (useFallback != nullptr)
+        *useFallback = true;
     return layout.font;
+}
+
+inline bool IsLegacyLockedFontAtlas(const ImFont &font) noexcept
+{
+    return font.OwnerAtlas != nullptr && !font.OwnerAtlas->RendererHasTextures && font.OwnerAtlas->Locked;
+}
+
+inline bool IsExactFontBake(const ImFont &font, const ImFontBaked &baked, float requestedSize) noexcept
+{
+    return (font.Flags & ImFontFlags_LockBakedSizes) != 0 || IsLegacyLockedFontAtlas(font) ||
+           baked.Size == ImGui::GetRoundedFontSize(requestedSize);
+}
+
+inline const ImFontGlyph *FindLayoutGlyph(const TextGlyph &glyph, ImFontBaked &baked, ImWchar codepoint)
+{
+    // Legacy atlases without RendererHasTextures lock the atlas for the entire
+    // frame and never load glyphs on demand, so their prebuilt fallback glyph is
+    // final. Dynamic atlases must not cache transient pack/lock fallback metrics.
+    if (glyph.useFallback || (glyph.font != nullptr && IsLegacyLockedFontAtlas(*glyph.font)))
+        return baked.FindGlyph(codepoint);
+    constexpr ImU16 kGlyphIndexUnused = static_cast<ImU16>(-1);
+    constexpr ImU16 kGlyphIndexNotFound = static_cast<ImU16>(-2);
+    if (codepoint < static_cast<size_t>(baked.IndexLookup.Size) &&
+        baked.IndexLookup.Data[codepoint] == kGlyphIndexNotFound && baked.OwnerFont != nullptr &&
+        baked.OwnerFont->OwnerAtlas != nullptr && !baked.OwnerFont->OwnerAtlas->Locked &&
+        (baked.OwnerFont->Flags & ImFontFlags_NoLoadGlyphs) == 0) {
+        baked.IndexLookup.Data[codepoint] = kGlyphIndexUnused;
+        if (static_cast<int>(codepoint) < baked.IndexAdvanceX.Size)
+            baked.IndexAdvanceX.Data[codepoint] = -1.0f;
+    }
+    return baked.FindGlyphNoFallback(codepoint);
 }
 
 inline float ResolveGlyphRasterSize(const TextLayoutResult &layout, ImFont *font)
@@ -459,7 +582,28 @@ inline void PushLine(TextLayoutResult &result, const char *textBegin, const char
 }
 
 TextLayoutResult LayoutText(const TextLayoutParams &params);
+const TextLayoutResult &LayoutTextCached(const TextLayoutParams &params);
+TextLayoutResult LayoutTextIncremental(const TextLayoutParams &params, const TextLayoutResult *previous);
 std::shared_ptr<TextLayoutResult> CreateTextLayout(const TextLayoutParams &params);
+
+class GlyphDrawScope
+{
+  public:
+    GlyphDrawScope(ImDrawList &draw, const TextGlyph &glyph, float size);
+    ~GlyphDrawScope();
+    GlyphDrawScope(const GlyphDrawScope &) = delete;
+    GlyphDrawScope &operator=(const GlyphDrawScope &) = delete;
+
+    void Render(ImVec2 position, ImU32 color, const ImVec4 *clipRect = nullptr) const;
+
+  private:
+    ImDrawList &m_draw;
+    ImFont &m_font;
+    float m_size;
+    ImWchar m_codepoint;
+    bool m_drawable;
+    bool m_rebind;
+};
 
 void RenderLine(ImDrawList *drawList, const TextLayoutResult &layout, const TextLine &line, float x, float y,
                 ImU32 color, const ImVec4 *clipRect = nullptr);

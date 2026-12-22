@@ -75,10 +75,14 @@ def deserialize_dict_ref(value: dict) -> Any:
     document_type = value.get(TYPE_KEY)
     if document_type == GAME_OBJECT_REF:
         from .ref_wrappers import GameObjectRef
-        return GameObjectRef(persistent_id=value["object_id"])
+        from .value_ownership import typed_creation_owner
+        owner = typed_creation_owner() if value["object_id"] else None
+        return GameObjectRef(persistent_id=value["object_id"], _owner_world_id=owner)
     if document_type == COMPONENT_REF:
         from .ref_wrappers import ComponentRef
-        return ComponentRef._from_dict(value)
+        from .value_ownership import typed_creation_owner
+        owner = typed_creation_owner() if value["game_object_id"] else None
+        return ComponentRef._from_dict(value, _owner_world_id=owner)
     if document_type == ASSET_REF:
         asset_type = value["asset_type"]
         guid = value["guid"]
@@ -94,6 +98,12 @@ def deserialize_dict_ref(value: dict) -> Any:
         if asset_type == "Shader":
             from infernux.core.asset_ref import ShaderRef
             return ShaderRef(guid=guid)
+        from infernux.core.asset_reference_types import asset_type_registry
+        if asset_type_registry.require(asset_type).type_id == "DataAsset":
+            from infernux.core.asset_ref import DataAssetRef
+            from .value_ownership import typed_creation_owner
+            owner = typed_creation_owner() if guid else None
+            return DataAssetRef(guid=guid, _owner_world_id=owner)
         from infernux.core.asset_ref import create_asset_ref
 
         return create_asset_ref(asset_type, guid=guid)
@@ -138,6 +148,9 @@ def make_null_ref(field_type, field_meta=None) -> Any:
         if descriptor.compatible_types:
             return None
         asset_type = descriptor.type_id
+        if asset_type == "DataAsset":
+            from infernux.core.asset_ref import DataAssetRef
+            return DataAssetRef(_owner_world_id=None)
         from infernux.core.asset_ref import create_asset_ref
 
         return create_asset_ref(asset_type)

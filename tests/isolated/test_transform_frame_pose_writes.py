@@ -29,19 +29,64 @@ def test_animation_final_pose_survives_native_frame_commit(tmp_path, fps, nested
 
 
 def exercise(project, fps, nested, write_mode):
-    import numpy as np
-    from infernux.batch import batch_write
-    from infernux import Engine, InxComponent
-    from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe
+    from textwrap import dedent
+
+    from infernux import Engine
+    from infernux.components.component_identity import bind_asset_script_guid
+    from infernux.components.script_loader import load_all_components_from_file
+    from infernux.core.assets import AssetManager
     from infernux.engine.preferences_store import PreferencesStore
     from infernux.lib import LogLevel, RuntimeMode, SceneManager, Vector3, quatf
 
-    (project / "Assets").mkdir()
+    scripts = project / "Assets" / "Scripts"
+    scripts.mkdir(parents=True)
     (project / "ProjectSettings").mkdir()
+    script = scripts / "animate_bridge.py"
+    script.write_text(dedent('''\
+        import numpy as np
+
+        from infernux import InxComponent, serialized_field
+        from infernux.batch import batch_write
+        from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe
+
+        _timeline = AnimationTimeline(duration=1.5, apply_mode="absolute", keyframes=[
+            TimelineKeyframe(time=0, position=[0, 0, 0], rotation=[0, 90, 0], scale=[2, .6, 12]),
+            TimelineKeyframe(time=1.5, position=[1, 0, 0], rotation=[0, 0, 0],
+                             scale=[2, .6, 12], interp="ease_in_out"),
+        ])
+
+        class Animate(InxComponent):
+            mode: str = serialized_field(default="scalar")
+            elapsed = 0.0
+
+            def update(self, dt):
+                if self.elapsed >= _timeline.duration:
+                    return
+                self.elapsed = min(self.elapsed + dt, _timeline.duration)
+                position, rotation, scale = _timeline.sample(self.elapsed)
+                owner = self.game_object
+                transform = owner.transform
+                if self.mode == "scalar":
+                    transform.set_local_trs(*position, *rotation, *scale)
+                    return
+                if self.mode == "batch_world_position":
+                    from infernux.lib import Vector3
+                    parent = owner.get_parent()
+                    world = tuple(parent.transform.transform_point(Vector3(*position))) if parent else position
+                    batch_write([transform], np.array([world], dtype=np.float32), "position")
+                else:
+                    batch_write([transform], np.array([position], dtype=np.float32), "local_position")
+                batch_write([transform], np.array([rotation], dtype=np.float32), "local_euler_angles")
+                batch_write([transform], np.array([scale], dtype=np.float32), "local_scale")
+        '''), encoding="utf-8")
     PreferencesStore()._path = str(project / "preferences.json")
     engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
     engine.init_headless(str(project))
     try:
+        imported = AssetManager.import_asset(str(script), database=engine.get_asset_database())
+        assert imported, imported.error
+        animate, = load_all_components_from_file(str(script))
+        bind_asset_script_guid(animate, imported.guid)
         manager = SceneManager.instance()
         scene = manager.get_active_scene()
         owner = scene.create_game_object("Animated bridge")
@@ -54,36 +99,26 @@ def exercise(project, fps, nested, write_mode):
         body = owner.add_component("Rigidbody")
         body.is_kinematic = True
         body.use_gravity = False
-        timeline = AnimationTimeline(duration=1.5, apply_mode="absolute", keyframes=[
-            TimelineKeyframe(time=0, position=[0, 0, 0], rotation=[0, 90, 0], scale=[2, .6, 12]),
-            TimelineKeyframe(time=1.5, position=[1, 0, 0], rotation=[0, 0, 0],
-                             scale=[2, .6, 12], interp="ease_in_out"),
-        ])
-        elapsed = 0.0
+        component = animate()
+        component.mode = write_mode
+        owner.add_py_component(component)
 
-        class Animate(InxComponent):
-            def update(self, dt):
-                nonlocal elapsed
-                if elapsed >= timeline.duration:
-                    return
-                elapsed = min(elapsed + dt, timeline.duration)
-                position, rotation, scale = timeline.sample(elapsed)
-                if write_mode == "scalar":
-                    owner.transform.set_local_trs(*position, *rotation, *scale)
-                else:
-                    if write_mode == "batch_world_position":
-                        world = tuple(parent.transform.transform_point(Vector3(*position))) if nested else position
-                        batch_write([owner.transform], np.array([world], dtype=np.float32), "position")
-                    else:
-                        batch_write([owner.transform], np.array([position], dtype=np.float32), "local_position")
-                    batch_write([owner.transform], np.array([rotation], dtype=np.float32), "local_euler_angles")
-                    batch_write([owner.transform], np.array([scale], dtype=np.float32), "local_scale")
-
-        owner.add_component(Animate)
-        manager.play()
+        play = engine.get_play_mode_manager()
+        assert play.enter_play_mode()
+        for _ in range(64):
+            if play.is_playing and manager.is_playing():
+                break
+            engine.tick(1 / fps)
+        assert play.is_playing and manager.is_playing()
+        runtime = manager.get_active_scene()
+        assert runtime is not scene
+        owner = runtime.find("Animated bridge")
+        parent = runtime.find("Rotated parent") if nested else None
+        body = owner.get_component("Rigidbody")
+        component, = owner.get_py_components()
         for _ in range(fps * 2):
             engine.tick(1 / fps)
-        assert elapsed == timeline.duration
+        assert component.elapsed == 1.5
         expected_position = parent.transform.transform_point(Vector3(1, 0, 0)) if nested else Vector3(1, 0, 0)
         expected_rotation = parent.transform.rotation if nested else quatf.identity()
         for _ in range(8):

@@ -193,6 +193,9 @@ FrameWorkSource DocumentStore::BeginFrameWork(FrameWorkOwner &owner)
         store.m_publishPrediction = 0;
     }
     FrameWorkSource source;
+    // These writes have already been accepted by a document transaction.
+    // Do not leave Save/import/capture pending until gameplay becomes idle.
+    source.interactive = true;
     source.observe = [&store, &owner] {
         std::lock_guard lock(store.m_mutex);
         store.ObserveFrameWriteLocked(owner);
@@ -547,6 +550,73 @@ DocumentFileState DocumentStore::CaptureFileState(const std::string &path) const
     return CaptureAtomicFileState(ResolvePath(path));
 }
 
+bool DocumentStore::MatchesRecentSelfWrite(const std::string &path, const DocumentFileState &state) const
+{
+    if (path.empty() || !state.exists)
+        return false;
+    const std::string resolvedKey = FilesystemPathKey(path);
+    const std::string lexicalKey = LexicalFilesystemPathKey(path);
+    std::lock_guard lock(m_mutex);
+    if (const auto it = m_history.find(resolvedKey); it != m_history.end() && it->second.ContainsSelfWrite(state))
+        return true;
+    if (lexicalKey != resolvedKey) {
+        if (const auto it = m_history.find(lexicalKey); it != m_history.end() && it->second.ContainsSelfWrite(state))
+            return true;
+    }
+    return false;
+}
+
+bool DocumentStore::IsCurrentDiskSelfWrite(const std::string &path) const
+{
+    if (path.empty())
+        return false;
+    try {
+        const auto current = CaptureFileState(path);
+        return current.exists && MatchesRecentSelfWrite(path, current);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DocumentStore::HasInFlightWrite(const std::string &path) const
+{
+    if (path.empty())
+        return false;
+    const std::string resolvedKey = FilesystemPathKey(path);
+    const std::string lexicalKey = LexicalFilesystemPathKey(path);
+    std::lock_guard lock(m_mutex);
+    const auto activeOrPending = [&](const std::string &key) {
+        const auto found = m_paths.find(key);
+        return found != m_paths.end() && (found->second.active.has_value() || found->second.pending.has_value());
+    };
+    return activeOrPending(resolvedKey) || (lexicalKey != resolvedKey && activeOrPending(lexicalKey));
+}
+
+void DocumentStore::RecordSelfWriteState(const std::string &path, const DocumentFileState &state)
+{
+    if (path.empty() || !state.exists)
+        return;
+    const std::string key = LexicalFilesystemPathKey(ResolvePath(path));
+    std::lock_guard lock(m_mutex);
+    auto &history = m_history[key];
+    history.PushSelfWrite(state, m_nextSequence++);
+}
+
+void DocumentStore::ClearSelfWriteHistory(const std::string &path)
+{
+    if (path.empty())
+        return;
+    const std::string resolvedKey = FilesystemPathKey(path);
+    const std::string lexicalKey = LexicalFilesystemPathKey(path);
+    std::lock_guard lock(m_mutex);
+    if (const auto it = m_history.find(resolvedKey); it != m_history.end())
+        it->second.ClearSelfWrites();
+    if (lexicalKey != resolvedKey) {
+        if (const auto it = m_history.find(lexicalKey); it != m_history.end())
+            it->second.ClearSelfWrites();
+    }
+}
+
 bool DocumentStore::IsIdle() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -774,6 +844,8 @@ void DocumentStore::CompleteWriteLocked(const std::string &key, std::optional<At
     auto *request = NextRequestLocked(key);
     const auto ticket = request->ticket;
     if (receipt && receipt->publication == FilePublication::Written) {
+        if (!request->staged && receipt->fileState)
+            history.PushSelfWrite(*receipt->fileState, ticket->GetGeneration());
         auto &chain = request->options.commitChainToken;
         if (!chain.empty() && receipt->fileState)
             history.committed.emplace(CommittedChainState{std::move(chain), *receipt->fileState});

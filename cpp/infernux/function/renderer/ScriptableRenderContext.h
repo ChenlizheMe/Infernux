@@ -4,14 +4,19 @@
 #include "InxRenderStruct.h"
 #include "ProfileConfig.h"
 #include "RenderGraphDescription.h"
+#include "RenderWorld.h"
 #include "RendererList.h"
+#include "gui/CompletedUISnapshot.h"
+#include "host/RendererBackendHost.h"
 #include <function/scene/Camera.h>
 #include <function/scene/PrimitiveMeshes.h>
-#include <function/scene/SceneSystem.h>
+#include <function/scene/RuntimeWorld.h>
+#include <function/scene/SceneRenderer.h>
 
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,12 +25,15 @@ namespace infernux
 {
 
 // Forward declarations
-class InxVkCoreModular;
+class InxScreenUIRenderer;
 class SceneRenderGraph;
 class EditorGizmos;
 class EditorTools;
 class GizmosDrawCallBuffer;
 class InxMaterial;
+class GameObject;
+// First list reads world poses, second list reads local poses, as UITransformDependencies does.
+using PresentationPoseObjects = std::pair<std::vector<GameObject *>, std::vector<GameObject *>>;
 
 // ============================================================================
 // CullingResults
@@ -56,6 +64,40 @@ struct CullingResults
     }
 };
 
+/// CPU-authored work for one completed World view. GPU recording, private
+/// Work state, temporal history and shader time stay on actual Host executions.
+enum class RenderViewPlanState : uint8_t
+{
+    Pending,
+    Skipped,
+    Submitted,
+};
+
+struct RenderViewPlan
+{
+    // Keep the captured camera and its World alive independently of capture
+    // order. Hosts can schedule several views before recording any of them.
+    std::shared_ptr<const RenderWorldFrame> world;
+    std::shared_ptr<const RenderViewData> view;
+    std::shared_ptr<const RenderGraphDescription> graph;
+    std::vector<GraphParameterBlockUpdate> parameters;
+    CullingResults culling;
+    std::vector<DrawCall> draws;
+    std::vector<DrawMeshCommand> commands;
+    RenderViewPlanState state = RenderViewPlanState::Pending;
+    CompletedUIFrame ui;
+    CompletedUIFrame worldUI;
+    // The native on-demand camera can cull its retained World when admitted.
+    std::optional<bool> deferredShadowCasters;
+    // A standalone graph with no Screen UI carries no snapshot to retain on refresh.
+    bool screenUIOmitted = false;
+
+    [[nodiscard]] bool HasCompletedScreenUI() const noexcept
+    {
+        return ui || screenUIOmitted;
+    }
+};
+
 // ============================================================================
 // Editor Gizmos Context (internal — not exposed to Python)
 // ============================================================================
@@ -82,6 +124,17 @@ struct EditorGizmosContext
     uint64_t selectedObjectId = 0;
     Scene *activeScene = nullptr;
     float iconDpiScale = 1.0f;
+};
+
+/// Services used only while authoring a completed view. No backend types cross this boundary.
+struct RenderViewCaptureServices
+{
+    SceneRenderer *culler = nullptr;
+    std::function<void(const std::shared_ptr<InxMaterial> &)> prepareMaterial;
+    std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> acquireProgram;
+    std::function<bool(const RenderGraphDescription &)> prepareFullscreenShaders;
+    std::function<std::shared_ptr<const RenderViewPlan>(uint64_t cameraId)> retainedPlan;
+    bool includeShadowCasters = true;
 };
 
 // ============================================================================
@@ -136,15 +189,47 @@ class ScriptableRenderContext
     static void ResetProfileSnapshot();
 #endif
 
-    ScriptableRenderContext(InxVkCoreModular *vkCore, SceneRenderGraph *graph, uint64_t draw,
-                            const EditorGizmosContext &gizmoCtx);
+    /// Capture the same pipeline callback on any RHI backend.
+    ScriptableRenderContext(std::shared_ptr<const RenderWorldFrame> world, const RenderViewData &view,
+                            RenderViewCaptureServices services, bool completedWorld = false);
 
-    /// @brief Set camera VP matrices for rendering
-    void SetupCameraProperties(Camera *camera);
+    /// UI capture on the actual immutable World, with no view/camera/projection.
+    explicit ScriptableRenderContext(std::shared_ptr<const RenderWorldFrame> world);
+    [[nodiscard]] bool IsWorldUICapture() const noexcept
+    {
+        return !m_cachedCameraView;
+    }
+    [[nodiscard]] const RenderWorldFrame &UIWorld() const noexcept
+    {
+        return *m_renderWorldOwner;
+    }
+    void SetWorldUISnapshot(CompletedUIFrame snapshot);
 
-    /// @brief Cull scene objects visible to the given camera. Returns culling results.
-    CullingResults &Cull(Camera *camera);
+    ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph, uint64_t draw,
+                            const EditorGizmosContext &gizmoCtx, std::shared_ptr<const RenderWorldFrame> world,
+                            const RenderViewData &view, bool completedWorld = false);
+    ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph, uint64_t draw,
+                            const EditorGizmosContext &gizmoCtx, const RenderViewPlan &plan);
 
+    [[nodiscard]] const RenderViewData &GetView() const noexcept
+    {
+        return *m_cachedCameraView;
+    }
+    [[nodiscard]] const std::shared_ptr<const RenderViewData> &GetViewPublication() const noexcept
+    {
+        return m_cachedCameraView;
+    }
+    CullingResults &Cull();
+    [[nodiscard]] const std::string &GetGraphRejection() const noexcept
+    {
+        return m_graphRejection;
+    }
+    /// Select a legal omission before any view/UI work is captured.
+    void SkipView()
+    {
+        if (m_recordedPlan)
+            m_recordedPlan->state = RenderViewPlanState::Skipped;
+    }
     // ====================================================================
     // RenderGraph-driven API (replaces DrawRenderers + Submit combo)
     // ====================================================================
@@ -161,7 +246,8 @@ class ScriptableRenderContext
     /// Stable identity used by Python upload caches for this native graph.
     [[nodiscard]] uintptr_t GetGraphInstanceId() const noexcept
     {
-        return reinterpret_cast<uintptr_t>(m_graph);
+        return m_recordedPlan ? static_cast<uintptr_t>(m_cachedCameraView->cameraId)
+                              : reinterpret_cast<uintptr_t>(m_graph);
     }
 
     /// Fixed Camera target samples, or zero when the pipeline owns screen MSAA.
@@ -174,17 +260,18 @@ class ScriptableRenderContext
     /// single-submit, matching the context's single-submit lifetime.
     void SubmitCulling(CullingResults &culling);
 
-    /// @brief Single-call render path: setup + cull + apply_graph + submit.
-    /// Avoids 3 extra Python→C++ round-trips compared to calling each step separately.
+    /// @brief Prepare this view, apply a changed graph, publish values, cull and submit.
+    /// Unchanged revisions reuse topology. Value publication follows graph
+    /// application, including the first frame of a new camera or Play view.
     /// Returns false without submitting culling when native validation rejects the graph.
-    bool RenderWithGraph(Camera *camera, const RenderGraphDescription &desc);
+    bool RenderWithGraph(const RenderGraphDescription &desc,
+                         const std::vector<GraphParameterBlockUpdate> &updates = {});
+
+    /// Submit a selected graph after its screen UI has been prepared.
+    void SubmitPreparedGraph();
 
     /// Check whether the active SceneRenderGraph already owns an artifact.
     [[nodiscard]] bool IsGraphRevisionCurrent(uint64_t sourceRevision) const;
-
-    /// Single-call steady-state render path that does not upload graph topology.
-    /// Returns false when the caller must fall back to RenderWithGraph().
-    bool RenderCompiled(Camera *camera, uint64_t sourceRevision);
 
     // ====================================================================
     // CommandBuffer integration
@@ -194,55 +281,92 @@ class ScriptableRenderContext
     /// Commands are buffered and actually executed during Submit().
     void ExecuteCommandBuffer(CommandBuffer &cmd);
 
-    /// @brief Static predicate: does the Vulkan backend currently honour @p type?
-    ///
-    /// CommandBuffer rejects unsupported target setters and clears before
-    /// recording. This native predicate describes the accepted command set;
-    /// attachment selection and clear values belong to RenderGraph passes.
-    [[nodiscard]] static bool IsCommandImplemented(RenderCommandType type) noexcept;
-
-    // ====================================================================
-    // Render target operations
-    // ====================================================================
-
-    /// @brief Get a handle representing the final camera render target.
-    RenderTargetHandle GetCameraTarget(Camera *camera) const;
-
     // ====================================================================
     // Scene access (RenderStack integration)
     // ====================================================================
 
-    /// @brief Get the scene associated with this render context.
-    /// Returns the gizmo context's active scene, or falls back to
-    /// SceneManager::GetActiveScene().
-    [[nodiscard]] Scene *GetScene() const
+    [[nodiscard]] std::shared_ptr<const RenderViewPlan> CapturePlan() const
     {
-        return m_scene;
+        return m_recordedPlan;
     }
+    bool ExecutePlan(const std::shared_ptr<const RenderViewPlan> &plan);
+    void SetInitialFullscreenPreparation(std::function<bool(const RenderGraphDescription &)> prepare)
+    {
+        m_captureServices.prepareFullscreenShaders = std::move(prepare);
+        m_prepareInitialFullscreen = true;
+    }
+    [[nodiscard]] bool IsCapturingCompletedWorld() const noexcept
+    {
+        return m_captureCompletedWorld;
+    }
+    void SetScreenUISnapshot(CompletedUIFrame snapshot);
+    bool TryOmitScreenUI();
+    bool CaptureScreenUI(InxScreenUIRenderer &renderer);
+    bool CaptureEmptyScreenUI(InxScreenUIRenderer &renderer, uint32_t width, uint32_t height);
+    [[nodiscard]] bool UsesSharedSceneUI() const noexcept
+    {
+        return m_renderWorldOwner->IsSharedSceneView();
+    }
+    /// Runtime views require their sealed owner; authoring/preview use live UI.
+    [[nodiscard]] bool UsesPublishedWorldUI() const;
+
+    /// Scene captured with the view's owning World.
+    [[nodiscard]] Scene *GetScene() const noexcept;
 
   private:
     void MarkSubmitted(uint64_t objectBindingIdentity, bool reusesObjectBindings);
+    void RecordViewSubmission(const CullingResults *culling);
+    void SetupCameraProperties();
 
-    InxVkCoreModular *m_vkCore;
-    SceneRenderGraph *m_graph;
-    uint64_t m_draw;
+    struct Execution
+    {
+        void (*setup)(ScriptableRenderContext &);
+        bool (*apply)(ScriptableRenderContext &, const RenderGraphDescription &);
+        void (*update)(ScriptableRenderContext &, const std::vector<GraphParameterBlockUpdate> &);
+        void (*submit)(ScriptableRenderContext &, CullingResults &);
+        bool (*isCurrent)(const ScriptableRenderContext &, uint64_t);
+    };
+    static const Execution s_nativeExecution;
+    const Execution *m_execution = nullptr;
+    RenderViewCaptureServices m_captureServices;
+    void BeginViewCapture(std::shared_ptr<const RenderWorldFrame> world, const RenderViewData &view,
+                          bool completedWorld);
+    void SetupNativeCameraProperties();
+    bool ApplyNativeGraph(const RenderGraphDescription &desc);
+    void UpdateNativeParameterBlocks(const std::vector<GraphParameterBlockUpdate> &updates);
+    void SubmitNativeCulling(CullingResults &culling);
+    bool IsNativeGraphCurrent(uint64_t revision) const;
+
+    rhi::RendererBackendHost *m_vkCore = nullptr;
+    SceneRenderGraph *m_graph = nullptr;
+    uint64_t m_draw = 0;
     EditorGizmosContext m_gizmoCtx;
 
     // Draw calls accumulated by DrawRenderers() (in submission order)
     std::vector<DrawCall> m_orderedDrawCalls;
 
     Scene *m_scene = nullptr;
-    Camera *m_activeCamera = nullptr;
+    std::shared_ptr<const RenderViewData> m_cachedCameraView;
+    std::shared_ptr<const RenderWorldFrame> m_renderWorldOwner;
     glm::mat4 m_cachedView{1.0f};
     glm::mat4 m_cachedProj{1.0f};
     bool m_hasCullData = false;
     CullingResults m_cachedCullingResults; ///< Cached for repeated Cull() calls
     bool m_submitted = false;
+    std::string m_graphRejection;
+    std::shared_ptr<const RenderViewPlan> m_retainedPlan;
+    std::shared_ptr<RenderViewPlan> m_recordedPlan;
+    bool m_captureCompletedWorld = false;
+    bool m_retainUnappliedParameters = false;
+    bool m_waitingForFullscreenShaders = false;
+    bool m_prepareInitialFullscreen = false;
+    mutable std::optional<std::pair<uint64_t, bool>> m_checkedGraphRevision;
+    std::optional<WorldExecutionScope> m_captureWorldScope;
 
     // Deferred CommandBuffer execution state
     // ExecuteCommandBuffer captures commands immediately; the Python/local
     // CommandBuffer may be cleared or destroyed before this context submits.
-    std::vector<RenderCommand> m_pendingCommands;
+    std::vector<DrawMeshCommand> m_pendingCommands;
 
     /// @brief Process all pending CommandBuffers' commands (RT management, globals).
     RenderDomainMask ProcessPendingCommandBuffers();
@@ -272,8 +396,36 @@ class RenderPipelineCallback
   public:
     virtual ~RenderPipelineCallback() = default;
 
+    virtual bool PrepareWorldUI(ScriptableRenderContext &)
+    {
+        return true;
+    }
+    virtual bool PrepareViewUI(ScriptableRenderContext &, const RenderViewData &)
+    {
+        return true;
+    }
+
+    /// Pure collection for built-in presentation readers; never renders or runs layout.
+    virtual PresentationPoseObjects CollectPresentationPoseObjects()
+    {
+        return {};
+    }
+
+    /// Participation is selected once when the World frame is sealed.
+    virtual bool ShouldRenderView(const RenderViewData &)
+    {
+        return true;
+    }
+    void RenderSelectedView(ScriptableRenderContext &context, const RenderViewData &view)
+    {
+        if (ShouldRenderView(view))
+            Render(context, view);
+        else
+            context.SkipView();
+    }
+
     /// @brief Render one camera through its dedicated context and RenderView.
-    virtual void Render(ScriptableRenderContext &context, Camera *camera) = 0;
+    virtual void Render(ScriptableRenderContext &context, const RenderViewData &view) = 0;
 
     /// @brief Called when the pipeline is being replaced or engine is shutting down.
     virtual void Dispose()

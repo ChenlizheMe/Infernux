@@ -1,4 +1,4 @@
-bool VerifyParticleSceneSources(TestResources &resources, infernux::InxShaderLoader &compiler,
+bool VerifyParticleSceneSources(TestResources &resources,
                                 const infernux::particle::GpuParticleEmitterProgram &prototype,
                                 const infernux::particle::GpuParticleSortProgram &sortProgram,
                                 const infernux::particle::GpuParticleCullProgram &cullProgram,
@@ -22,15 +22,21 @@ try {
     auto &scenes = SceneManager::Instance();
     scenes.Stop();
     scenes.UnloadAllScenes();
+    auto &runtimeWorld = scenes.BeginRuntimeWorld();
+    std::optional<WorldExecutionScope> runtimeScope(std::in_place, &runtimeWorld);
     struct SceneOwner
     {
         SceneManager &scenes;
+        std::optional<WorldExecutionScope> &runtimeScope;
         ~SceneOwner()
         {
             scenes.Stop();
+            runtimeScope.reset();
+            const bool retired = scenes.CollectRetiredRuntimeWorlds();
+            assert(retired);
             scenes.UnloadAllScenes();
         }
-    } sceneOwner{scenes};
+    } sceneOwner{scenes, runtimeScope};
     auto model = std::make_shared<InxSkinnedMesh>();
     model->scaleFactor = 1.0f;
     model->baseVertices.resize(3);
@@ -76,6 +82,10 @@ try {
     source->SetRuntimeAnimationTime(0.25f);
     object->GetTransform()->SetPosition({10, 0, 0});
     scenes.SetActiveScene(sceneB);
+    // The bound skin, both loaded Scenes and all six GPU samples belong to
+    // this published runtime graph before Play promotes the source.
+    if (!Require(scenes.PublishRuntimeWorld(runtimeWorld.id), "Scene source runtime graph did not publish"))
+        return false;
     const ObjectHandle initialHandle = source->GetHandle();
     const auto active = ResolveSceneSkinnedMeshSource(initialHandle);
     if (!Require(active && active->currentPalette && active->currentPalette->size() == 1,
@@ -88,45 +98,45 @@ try {
                  "Live skin source in a nonactive loaded scene could not be resolved"))
         return false;
 
-    const auto noop = SpirvWords(compiler.CompileComputeGlsl(
-        "#version 450\nlayout(local_size_x=256) in; void main() {}", "Tests/SceneSourceNoop.comp"));
-    const auto bootstrap = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=256) in;
-layout(std430, set=0, binding=0) buffer States { uvec4 states[]; };
-layout(std430, set=0, binding=2) buffer Counters { uint counters[]; };
-layout(std430, set=0, binding=4) buffer Indirect { uvec4 indirectArgs; };
-layout(std430, set=0, binding=9) buffer Dispatch { uvec4 dispatches[]; };
-void main() {
-    if (gl_GlobalInvocationID.x < 32u) states[gl_GlobalInvocationID.x] = uvec4(0u);
-    if (gl_GlobalInvocationID.x != 0u) return;
+    const auto noop = CompileTestComputeTarget("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
+                                         "Tests/SceneSourceNoop.comp.slang");
+    const auto bootstrap = CompileTestComputeTarget(R"slang(
+
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint4> states;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> counters;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint4> indirectArgs;
+[[vk::binding(9, 0)]] RWStructuredBuffer<uint4> dispatches;
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+    if (dispatch_id.x < 32u) states[dispatch_id.x] = uint4(0u);
+    if (dispatch_id.x != 0u) return;
     counters[0] = 32u;
-    indirectArgs = uvec4(0u);
-    dispatches[0] = dispatches[1] = uvec4(1u, 1u, 1u, 0u);
+    indirectArgs[0] = uint4(0u);
+    dispatches[0] = dispatches[1] = uint4(1u, 1u, 1u, 0u);
 }
-)glsl",
-                                                                  "Tests/SceneSourceBootstrap.comp"));
-    const auto rendering = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=256) in;
-layout(std430, set=0, binding=3) writeonly buffer Instances { vec4 snapshots[]; };
-layout(std430, set=1, binding=0) readonly buffer Metadata { uint metadata[]; };
-layout(std430, set=1, binding=4) readonly buffer Palette { mat4 bones[]; };
-void main() {
-    if (gl_GlobalInvocationID.x == 0u)
-        snapshots[0] = vec4(bones[0][3].x, uintBitsToFloat(metadata[16]), float(metadata[3]), 1.0);
+)slang",
+                                              "Tests/SceneSourceBootstrap.comp.slang");
+    const auto rendering = CompileTestComputeTarget(R"slang(
+
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> snapshots;
+[[vk::binding(0, 1)]] StructuredBuffer<uint> metadata;
+[[vk::binding(4, 1)]] StructuredBuffer<float4x4> bones;
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+    if (dispatch_id.x == 0u)
+        snapshots[0] = float4(bones[0][3].x, asfloat(metadata[16]), float(metadata[3]), 1.0);
 }
-)glsl",
-                                                                  "Tests/SceneSourceRendering.comp"));
-    const auto readbackCode = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=1) in;
-layout(std430, set=0, binding=0) readonly buffer Input { vec4 snapshot; };
-layout(std430, set=0, binding=1) writeonly buffer Output { vec4 result; };
-void main() { result = snapshot; }
-)glsl",
-                                                                     "Tests/SceneSourceReadback.comp"));
-    if (!Require(!noop.empty() && !bootstrap.empty() && !rendering.empty() && !readbackCode.empty(),
+)slang",
+                                              "Tests/SceneSourceRendering.comp.slang");
+    const auto readbackCode = CompileTestCompute(R"slang(
+
+[[vk::binding(0, 0)]] StructuredBuffer<float4> snapshot;
+[[vk::binding(1, 0)]] RWStructuredBuffer<float4> result;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
+)slang",
+                                                 "Tests/SceneSourceReadback.comp.slang");
+    if (!Require(!noop.entries.empty() && !bootstrap.entries.empty() && !rendering.entries.empty() && !readbackCode.empty(),
                  "Scene source probe shaders failed"))
         return false;
     struct Owner
@@ -160,20 +170,21 @@ void main() { result = snapshot; }
         }
     } owner{resources.context};
     owner.retirement.BindSerialSource([] { return rhi::SubmissionSerial{1}; });
-    if (!Require(owner.manager.Initialize(resources.context, resources.pipelines, resources.resources, owner.retirement,
-                                          owner.draws, {}, {}, ResolveSceneSkinnedMeshSource, sortProgram, cullProgram,
-                                          boundsProgram, migrationProgram, spawnProgram),
+    if (!Require(InitializeVulkanParticleGpuSystemManager(
+                     owner.manager, resources.context, resources.pipelines, resources.resources, owner.retirement,
+                     owner.draws, {}, {}, ResolveSceneSkinnedMeshSource, sortProgram, cullProgram, boundsProgram,
+                     migrationProgram, spawnProgram, {}, {}, particle_test::GeometryPrograms()),
                  "Scene source particle manager initialization failed"))
         return false;
     auto program = prototype;
     program.id = 99701;
     program.graphInstanceId = 9971;
     program.outputs.front().id = 997011;
-    for (auto &kernel : program.kernels)
-        kernel = noop;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
-    program.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)].clear();
+    auto targets = std::make_shared<ParticleSimulationTargets>();
+    targets->fill(noop);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
+    (*targets)[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
+    program.shaderTargets = std::move(targets);
     GpuParticleMeshInterfaceProgram meshInterface;
     meshInterface.stableId = "scene-source";
     meshInterface.mesh = mesh;
@@ -267,7 +278,7 @@ void main() { result = snapshot; }
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0,
                              nullptr, 0, nullptr);
-        owner.manager.Execute(command);
+        owner.manager.Execute(rhi::CommandRecordingHandle{command});
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
@@ -355,6 +366,9 @@ void main() { result = snapshot; }
     scenes.Stop();
     if (!Require(!ResolveSceneSkinnedMeshSource(persistentHandle) && !meshInterface.skinnedRendererHandle().IsValid(),
                  "Destroyed persistent source remained bound"))
+        return false;
+    runtimeScope.reset();
+    if (!Require(scenes.CollectRetiredRuntimeWorlds(), "Scene source runtime graph did not retire"))
         return false;
     // Reusing an authored ID must never revive a binding to a destroyed native
     // instance, even while the old graph and callback copies remain resident.

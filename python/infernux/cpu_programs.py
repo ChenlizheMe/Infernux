@@ -1,5 +1,5 @@
 """Target-native CPU programs on the common range binding and JobSystem ABI."""
-import ctypes
+from functools import cache
 import os
 from pathlib import Path
 
@@ -7,9 +7,26 @@ from .cpu_execution import CpuRangeProgram, _range_payload
 from ._compiler.kernel_contract import ARRAY_DTYPES
 from .jit_hir import ContinuationPlan, InnerRangeContract, OrderedReductionRegion, ResourceExtent
 
-_SUFFIX = {"windows-x86_64": ".dll", "linux-x86_64": ".so"}
-_CALL = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p),
-                        ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32)
+_SUFFIX = {
+    "windows-x86_64": ".dll",
+    "linux-x86_64": ".so",
+    "linux-arm64": ".so",
+    "android-arm64": ".so",
+    "android-x86_64": ".so",
+    "macos-arm64": ".dylib",
+    "macos-x86_64": ".dylib",
+    "wasm32": ".wasm",
+}
+
+
+@cache
+def _call_type():
+    # Model recipes and GPU programs also import this module. Loading an OS
+    # call ABI belongs to the native CPU entry, not to recipe declaration.
+    import ctypes
+
+    return ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p),
+                           ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32)
 
 
 def library_directory(model_directory):
@@ -27,19 +44,17 @@ def _library_path(directory, record):
 
 
 def library_filename(target, digest):
-    return "nn-" + digest + _SUFFIX[target]
+    try:
+        suffix = _SUFFIX[target]
+    except KeyError:
+        raise ValueError(f"unknown native CPU program target {target!r}") from None
+    return "nn-" + digest + suffix
 
 
 def native_cpu_target():
     from . import lib
 
     return lib._Infernux._native_cpu_program_target
-
-
-def _require_cpu_target(target):
-    host = native_cpu_target()
-    if host is None or target != host:
-        raise ValueError(f"CPU program target {target} cannot run on {host or 'this host'}")
 
 
 def stage_library(source, directory, record):
@@ -110,7 +125,7 @@ class _NativeEntry:
         self.library = library
         self.module = library._module
         self.address = self.module.address(symbol)
-        self.call = _CALL(self.address)
+        self.call = _call_type()(self.address)
 
 
 class NativeCpuProgram(CpuRangeProgram):
@@ -147,6 +162,8 @@ class NativeCpuProgram(CpuRangeProgram):
         return () if not owner.identity else ((("cpu-code", owner.identity), owner.image_bytes),)
 
     def __call__(self, *params, begin, end):
+        import ctypes
+
         self._c_entry.module.require_published()
         storage, owners, slots, count, begin, end = _range_payload(self, params, begin, end)
         pointers = (ctypes.c_void_p * len(slots))(*(slot[0] for slot in slots))

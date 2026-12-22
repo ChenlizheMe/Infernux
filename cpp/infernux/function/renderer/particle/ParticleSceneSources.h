@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ParticleGpuSystemManager.h"
+#include "ParticleGpuProgramTypes.h"
 #include <function/scene/GameObject.h>
 #include <function/scene/Scene.h>
 #include <function/scene/SceneManager.h>

@@ -55,6 +55,8 @@ def test_build_settings_reject_invalid_platform_target_and_option_shape():
 
 
 def test_build_branding_uses_asset_guid_identity():
+    import pytest
+
     settings = normalize_build_settings(
         {
             "icon_guid": "icon-guid",
@@ -62,6 +64,7 @@ def test_build_branding_uses_asset_guid_identity():
                 {
                     "type": "image",
                     "asset_guid": "splash-guid",
+                    "splash_only": True,
                     "duration": 1.5,
                     "fade_in": 0.25,
                     "fade_out": 0.25,
@@ -72,6 +75,10 @@ def test_build_branding_uses_asset_guid_identity():
 
     assert settings["icon_guid"] == "icon-guid"
     assert settings["splash_items"][0]["asset_guid"] == "splash-guid"
+    assert settings["splash_items"][0]["splash_only"] is True
+    settings["splash_items"][0]["splash_only"] = "false"
+    with pytest.raises(TypeError, match="splash_only"):
+        normalize_build_settings(settings)
 
 
 class _TagManager:
@@ -188,6 +195,42 @@ def test_project_settings_document_is_shared_by_all_settings_views(tmp_path):
         }
     finally:
         DocumentRegistry._instance = previous_registry
+
+
+def test_reopened_project_settings_keeps_the_host_document_bound(tmp_path):
+    from infernux.engine.ui.closable_panel import ClosablePanel
+    from infernux.engine.ui.tag_layer_settings import PhysicsLayerMatrixPanel, TagLayerSettingsPanel
+
+    registry = DocumentRegistry.instance()
+    tags = _TagManager()
+    physics = _PhysicsModule()
+    owner = ClosablePanel("Project Settings", "project_settings")
+    pages = (PhysicsLayerMatrixPanel(), TagLayerSettingsPanel())
+    for page in pages:
+        page.set_panel_identity("project_settings", owner.window_id)
+        page.set_project_path(str(tmp_path))
+        page._mgr = tags
+
+    def bind_host():
+        controller = ensure_project_settings_document(
+            str(tmp_path), view_id=owner.window_id, tag_layer_manager=tags, physics_module=physics,
+        )
+        owner.bind_document(controller.document_id)
+        return controller
+
+    initial = bind_host()
+    for page in pages:
+        page.on_enable()
+        page.on_disable()
+    owner.unbind_document()
+    assert registry.get(initial.document_id) is None
+
+    reopened = bind_host()
+    assert reopened.document_id != initial.document_id
+    for page in pages:
+        page.on_enable()
+        assert page.document_id == reopened.document_id
+    assert registry.document_for_view(owner.window_id).controller is reopened
 
 
 def test_project_settings_edit_undo_and_redo_restore_runtime_sections(tmp_path):

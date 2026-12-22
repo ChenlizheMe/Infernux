@@ -3,6 +3,7 @@
 #include <core/types/ShaderTypes.h>
 #include <function/renderer/rhi/RhiDescriptors.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,23 @@
 
 namespace infernux
 {
+
+inline constexpr std::array kGBufferColorFormats{
+    rhi::PixelFormat::RGBA16SFloat,
+    rhi::PixelFormat::RGBA16SFloat,
+    rhi::PixelFormat::RGBA16SFloat,
+    rhi::PixelFormat::RG32UInt,
+};
+
+// Both backends compare each shadow tap on the receiver plane. A slope offset
+// on the caster would move silhouettes away from thin or grazing contacts.
+inline constexpr float kShadowCasterDepthBias = -1.0f;
+inline constexpr float kShadowCasterSlopeBias = 0.0f;
+
+inline constexpr bool UsesInstanceMotion(ShaderCompileTarget target) noexcept
+{
+    return target == ShaderCompileTarget::Motion || target == ShaderCompileTarget::RaySurface;
+}
 
 /// Immutable render-target contract for one material pass. It is deliberately
 /// backend-neutral so RenderGraph can key pipelines without leaking Vulkan
@@ -21,6 +39,7 @@ struct MaterialPassPipelineDescriptor
     rhi::PixelFormat depthFormat = rhi::PixelFormat::Undefined;
     rhi::SampleCount samples = rhi::SampleCount::One;
     bool depthReadOnly = false;
+    bool depthPrepassCompleted = false;
     bool invertCulling = false;
     [[nodiscard]] rhi::GraphicsRenderingSignature RenderingSignature() const noexcept
     {
@@ -77,6 +96,10 @@ struct MaterialPassPipelineDescriptor
         case ShaderCompileTarget::Picking:
             return colorFormats.size() == 1 && colorFormats.front() == rhi::PixelFormat::RG32UInt &&
                    depthFormat != rhi::PixelFormat::Undefined;
+        case ShaderCompileTarget::RaySurface:
+            return colorFormats.size() == 2 && colorFormats[0] == rhi::PixelFormat::RGBA32UInt &&
+                   colorFormats[1] == rhi::PixelFormat::RG16SFloat && depthFormat == rhi::PixelFormat::D32SFloat &&
+                   samples == rhi::SampleCount::One && !depthReadOnly;
         case ShaderCompileTarget::Forward:
         case ShaderCompileTarget::ForwardPlus:
         case ShaderCompileTarget::GBuffer:
@@ -97,7 +120,7 @@ struct MaterialPassPipelineDescriptor
     {
         return lhs.target == rhs.target && lhs.colorFormats == rhs.colorFormats && lhs.depthFormat == rhs.depthFormat &&
                lhs.samples == rhs.samples && lhs.depthReadOnly == rhs.depthReadOnly &&
-               lhs.invertCulling == rhs.invertCulling;
+               lhs.depthPrepassCompleted == rhs.depthPrepassCompleted && lhs.invertCulling == rhs.invertCulling;
     }
 
     friend bool operator!=(const MaterialPassPipelineDescriptor &lhs,
@@ -119,6 +142,7 @@ struct MaterialPassPipelineDescriptorHash
         combine(static_cast<size_t>(descriptor.samples));
         combine(static_cast<size_t>(descriptor.depthFormat));
         combine(static_cast<size_t>(descriptor.depthReadOnly));
+        combine(static_cast<size_t>(descriptor.depthPrepassCompleted));
         combine(static_cast<size_t>(descriptor.invertCulling));
         combine(descriptor.colorFormats.size());
         for (const rhi::PixelFormat format : descriptor.colorFormats)

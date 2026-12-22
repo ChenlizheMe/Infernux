@@ -29,7 +29,8 @@ def exercise(project, wait_name, cleanup_fails):
     from infernux import coroutine
     from infernux.engine.engine import Engine
     from infernux.engine.preferences_store import PreferencesStore
-    from infernux.lib import LogLevel, RuntimeMode, SceneManager
+    from infernux.lib import LogLevel, RuntimeMode
+    from runtime_play import engine_world
 
     calls = []
     wait_type = getattr(coroutine, wait_name)
@@ -63,22 +64,17 @@ def exercise(project, wait_name, cleanup_fails):
     (project / "ProjectSettings").mkdir()
     PreferencesStore()._path = str(project / "preferences.json")
     engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
-    try:
-        engine.init_headless(str(project))
-        manager = SceneManager.instance()
+    with engine_world(engine, project) as manager:
         scene = manager.create_scene("CoroutineIsolation")
         manager.set_active_scene(scene)
         bad = scene.create_game_object("Failing").add_component(Failing)
         scene.create_game_object("Healthy").add_component(Healthy)
-        manager.play()
         for _ in range(4):
             engine.tick(1 / 60)
         assert calls == ["update", "late"] * 4, calls
         assert bad.predicate_calls == bad.close_calls == 1
         assert bad.handle.is_finished
         assert bad._coroutine_scheduler.count == 0
-    finally:
-        engine.exit()
 
 
 if __name__ == "__main__":

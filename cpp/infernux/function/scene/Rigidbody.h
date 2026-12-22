@@ -8,7 +8,9 @@
 
 #pragma once
 
-#include "Component.h"
+#include "PhysicsBody.h"
+#include "RigidbodyMassProperties.h"
+#include "physics/PhysicsBodyState.h"
 #include "physics/PhysicsECSStore.h"
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -19,13 +21,6 @@
 namespace infernux
 {
 
-/// Authored configuration, kept outside the per-frame physics data pool.
-struct RigidbodyMassProperties
-{
-    glm::vec3 center{0.0f};
-    glm::vec3 moments{1.0f};
-    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
-};
 struct PhysicsBodyMotionState;
 enum class PhysicsStateFields : uint32_t;
 
@@ -73,7 +68,7 @@ inline RigidbodyConstraints operator~(RigidbodyConstraints a)
     return static_cast<RigidbodyConstraints>(~static_cast<int>(a));
 }
 
-/// Collision algorithms actually supported by the Jolt backend.
+/// Collision detection modes for scene rigidbodies.
 enum class CollisionDetectionMode : int
 {
     Discrete = 0,
@@ -93,13 +88,18 @@ enum class RigidbodyInterpolation : int
  * Owns one physics actor. Collider components supply its collision shapes;
  * a Rigidbody with no Collider still participates in dynamics and joints.
  */
-class Rigidbody : public Component
+class Rigidbody : public PhysicsBody
 {
   public:
     using ECSHandle = PhysicsECSStore::RigidbodyHandle;
 
     Rigidbody();
     ~Rigidbody() override;
+
+    [[nodiscard]] virtual bool IsArticulationBody() const noexcept
+    {
+        return false;
+    }
 
     [[nodiscard]] uint32_t GetBodyId() const;
     [[nodiscard]] uint32_t GetParticipatingBodyId() const;
@@ -108,6 +108,12 @@ class Rigidbody : public Component
     {
         return m_ecsHandle;
     }
+
+    [[nodiscard]] PhysicsECSStore &Store() const noexcept
+    {
+        return *m_store;
+    }
+    void MigrateToStore(PhysicsECSStore &targetStore);
 
     // ====================================================================
     // Lifecycle
@@ -251,6 +257,8 @@ class Rigidbody : public Component
 
     /// @brief World-space center of mass (Unity: Rigidbody.worldCenterOfMass).
     [[nodiscard]] glm::vec3 GetWorldCenterOfMass() const;
+    [[nodiscard]] glm::vec3 GetInertiaTensor() const;
+    [[nodiscard]] glm::quat GetInertiaTensorRotation() const;
     [[nodiscard]] PhysicsBodyMotionState GetMotionState() const;
     [[nodiscard]] PhysicsBodyMotionState GetMotionState(PhysicsStateFields fields) const;
 
@@ -281,12 +289,28 @@ class Rigidbody : public Component
     // Internal — used by Collider and SceneManager
     // ====================================================================
 
-    /// @brief Sync physics → Transform after Jolt step.
-    ///        Called by SceneManager's post-step pass.
-    void SyncPhysicsToTransform();
+    /// Publish a completed body-origin sample in parent-first order. The
+    /// physics owner supplies the state once; this does not query a backend.
+    bool SyncPhysicsToTransform(const PhysicsBodyMotionState &state, bool sleeping, bool snap = false);
+    bool RebaseCpuPhysicsPose();
+    [[nodiscard]] std::optional<PhysicsBodyPoseUpdate> PreviewCpuPresentationPose(const PhysicsBodyPoseUpdate *update,
+                                                                                  bool sleeping, bool fixed,
+                                                                                  bool interpolated, float alpha) const;
+    [[nodiscard]] uint8_t WritablePhysicsPoseChannels(bool gpuRead = false) const;
+    /// Cache only a pose explicitly requested by a CPU consumer, after that
+    /// consumer applied its author-channel protection to the Transform.
+    /// The latest requested sample is retained; no fixed-step history is read.
+    void CacheCpuPhysicsPose(const glm::vec3 &position, const glm::quat &rotation, bool positionApplied = true,
+                             bool rotationApplied = true);
+
+    /// Whether a queued authored target still owns either requested CPU pose channel.
+    [[nodiscard]] bool HasPendingPhysicsTarget(uint8_t channels) const;
+    /// Complete only the matching source after its numerical publication.
+    /// This releases metadata; it does not materialize or apply a CPU pose.
+    void CompletePhysicsTarget(const PhysicsTargetSource &source, uint8_t channels);
 
     /// @brief Apply render interpolation between previous and current physics poses.
-    void ApplyInterpolatedTransform(float alpha);
+    bool ApplyInterpolatedTransform(float alpha);
 
     /// @brief Publish an authored Transform pose to the physics body.
     ///
@@ -295,19 +319,18 @@ class Rigidbody : public Component
     /// interpolation history, so an older presentation pose cannot overwrite
     /// the authored value on the next frame. During a fixed step, kinematic
     /// bodies retain their velocity-producing drive semantics.
-    void SyncExternalMovesToPhysics(float fixedDeltaTime = 0.0f);
+    void SyncExternalMovesToPhysics(float fixedDeltaTime, uint8_t ancestorPoseChannels);
 
     /// @brief Does this Rigidbody have a native body?
     ///        Returns true when the actor is allocated.
     [[nodiscard]] bool HasBody() const;
 
-    /// @brief Apply the complete Rigidbody configuration to a newly created or
-    ///        motion-type-changed actor body.
-    void ApplyConfigurationToBody(uint32_t bodyId);
+    /// Capture the authored Transform baseline when staging an actor. Model
+    /// Configuration is captured when the physics actor is prepared.
+    void CaptureAuthorPoseCache();
 
-    /// @brief Submit forces queued before deferred body creation.
-    ///        Called after the body has entered the Jolt broadphase.
-    void FlushPendingForceCommands();
+    /// Submit commands waiting for this Rigidbody's model or broadphase add.
+    void FlushPendingBodyCommands();
 
     // ====================================================================
     // Type info
@@ -327,30 +350,41 @@ class Rigidbody : public Component
     bool DeserializeDocument(const nlohmann::json &document) override;
     [[nodiscard]] std::unique_ptr<Component> Clone() const override;
 
+  protected:
+    void CopyRigidbodyAuthoringTo(Rigidbody &clone) const;
+
   private:
     friend class Ragdoll;
-    enum class ForceCommandKind : uint8_t
+    enum class BodyCommandKind : uint8_t
     {
         Force,
         Torque,
         ForceAtPosition,
+        SetLinearVelocity,
+        SetAngularVelocity,
     };
 
-    struct ForceCommand
+    struct BodyCommand
     {
-        ForceCommandKind kind = ForceCommandKind::Force;
-        glm::vec3 value{0.0f};
+        BodyCommandKind kind;
+        glm::vec3 value;
         glm::vec3 position{0.0f};
         ForceMode mode = ForceMode::Force;
+
+        [[nodiscard]] bool RequiresResidency() const
+        {
+            return kind <= BodyCommandKind::ForceAtPosition;
+        }
     };
 
-    void SubmitForceCommand(ForceCommand command);
-    void ApplyForceCommand(class PhysicsWorld &world, uint32_t bodyId, const ForceCommand &command);
+    [[nodiscard]] glm::vec3 GetPendingVelocity(BodyCommandKind kind, const glm::vec3 &initial) const;
+    void SubmitBodyCommand(BodyCommand command);
+    void ApplyBodyCommand(class PhysicsWorld &world, uint32_t bodyId, const BodyCommand &command);
 
     /// Notify all sibling Colliders to rebuild their Jolt body type.
-    void NotifyCollidersBodyTypeChanged(bool refreshShape = true);
+    void NotifyCollidersBodyTypeChanged();
     void CacheActorPose(const glm::vec3 &position, const glm::quat &rotation);
-    void PublishPhysicsPose(const glm::vec3 &position, const glm::quat &rotation);
+    bool PublishPhysicsPose(const glm::vec3 &position, const glm::quat &rotation);
 
     /// Apply drag damping (called via Jolt motion properties).
     void ApplyDragSettings();
@@ -359,7 +393,6 @@ class Rigidbody : public Component
     void ApplyConstraints();
 
     /// Apply motion quality to all sibling Collider bodies.
-    void ApplyMotionQuality();
 
     /// Apply velocity limits to all sibling Collider bodies.
     void ApplyVelocityLimits();
@@ -379,24 +412,23 @@ class Rigidbody : public Component
 
     /// Nested dynamic actors keep independent solver poses when this actor
     /// moves, including sleeping actors absent from the active readback list.
-    void PreserveDescendantPhysicsPoses();
 
     /// Pool-backed data — read access
     [[nodiscard]] const RigidbodyECSData &Data() const
     {
-        return PhysicsECSStore::Instance().GetRigidbody(m_ecsHandle);
+        return m_store->GetRigidbody(m_ecsHandle);
     }
     /// Pool-backed data — write access
     [[nodiscard]] RigidbodyECSData &DataMut() const
     {
-        return PhysicsECSStore::Instance().GetRigidbody(m_ecsHandle);
+        return m_store->GetRigidbody(m_ecsHandle);
     }
 
+    PhysicsECSStore *m_store = nullptr;
     ECSHandle m_ecsHandle;
-    uint64_t m_resultEpoch = 0;
     std::optional<RigidbodyMassProperties> PrepareMass(float mass) const;
     std::optional<RigidbodyMassProperties> m_massProperties;
-    std::vector<ForceCommand> m_pendingForceCommands;
+    std::vector<BodyCommand> m_pendingBodyCommands;
 };
 
 } // namespace infernux

@@ -214,7 +214,7 @@ inline void RenderResizedWindows(vk::VkDeviceContext &context, vk::VulkanQueueMa
         submit.pSignalSemaphores = &finished;
         submit.pCommandBuffers = &command;
         assert(queues.SubmitReserved(queues.Reserve(rhi::QueueRole::Graphics), submit, VK_NULL_HANDLE) == VK_SUCCESS);
-        assert(presentation.Present(queues, index) == vk::SwapchainResult::Success);
+        assert(presentation.Present(queues, index, false) == vk::SwapchainResult::Success);
         assert(queues.WaitIdleForPresentation() == VK_SUCCESS);
         vkDestroyFramebuffer(device, framebuffer, nullptr);
         vkDestroyRenderPass(device, pass, nullptr);

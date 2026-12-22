@@ -3,7 +3,7 @@ name: Desktop Release And Tests
 on:
   pull_request:
   push:
-    branches: [master, main, '041-post/**']
+    branches: [master, main, '041-post/**', '050/**']
   workflow_call:
     inputs:
       hub_only:
@@ -126,12 +126,14 @@ jobs:
     if: ${{ !inputs.hub_only }}
     needs: [portable-hub, python-correctness]
     runs-on: windows-2022
-    timeout-minutes: 240
+    # Cold software Vulkan runs can spend 215 minutes before the serial
+    # tests, physics profile, release wheel and Hub packaging begin.
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: read
     env:
-      VULKAN_SDK_VERSION: "1.3.296.0"
+      VULKAN_SDK_VERSION: "1.4.328.1"
       SDL_AUDIODRIVER: dummy
     steps:
       - uses: actions/checkout@v4
@@ -156,18 +158,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out\toolchains\windows-swiftshader
-          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v2
+          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v4
 
       - name: Install Vulkan SDK
         if: steps.cache-vulkan.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           conda activate infernux
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
-          $installer = Join-Path $env:RUNNER_TEMP 'vulkan_sdk.exe'
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Start-Process -Wait -WindowStyle Hidden -WorkingDirectory $env:RUNNER_TEMP -FilePath $installer -ArgumentList `
-            "--accept-licenses","--default-answer","--confirm-command","install"
+          ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
       - name: Install build and test dependencies
         shell: pwsh
@@ -253,18 +251,6 @@ jobs:
           cmake --build --preset windows-msvc-install-wheel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run project shader declaration tests
-        id: shader-declarations
-        shell: pwsh
-        run: |
-          conda activate infernux
-          $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
-          Remove-Item Env:PYTHONPATH, Env:INFERNUX_NATIVE_MODULE_DIR -ErrorAction SilentlyContinue
-          # Builtin-name overrides affect the entire project. Give these tests
-          # a fresh native project before other scenarios author missing references.
-          python -m pytest -o pythonpath= tests/python/test_shader_declaration_discovery.py -q --durations=10 --junitxml out/test-results/pytest-shader-declarations-windows.xml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Run native Python tests
         id: native-python
         shell: pwsh
@@ -280,7 +266,6 @@ jobs:
           $env:INFERNUX_SURFACE_DISCARD_EVIDENCE = "$PWD/out/test-results/surface-discard-windows"
           python -m pytest -n 2 --dist loadfile --max-worker-restart=0 -o pythonpath= `
             tests\python tests\isolated `
-            --ignore=tests\python\test_shader_declaration_discovery.py `
             --ignore=tests\python\test_engine_play_mode.py `
             --ignore=tests\python\test_ui_shader_dependency_runtime.py `
             --ignore=tests\python\test_model_refresh_subassets.py `
@@ -352,7 +337,8 @@ jobs:
     if: ${{ !inputs.hub_only }}
     needs: [portable-hub, python-correctness]
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    # Both desktop jobs build the Player and exercise a software Vulkan device.
+    timeout-minutes: 240
     env:
       SDL_AUDIODRIVER: dummy
       QT_QPA_PLATFORM: offscreen
@@ -414,14 +400,6 @@ jobs:
           conda activate infernux
           cmake --build --preset linux-clang-install-wheel
 
-      - name: Run project shader declaration tests
-        id: shader-declarations
-        run: |
-          conda activate infernux
-          unset PYTHONPATH INFERNUX_NATIVE_MODULE_DIR
-          # Builtin-name overrides require their own native project.
-          xvfb-run --auto-servernum python -m pytest -o pythonpath= tests/python/test_shader_declaration_discovery.py -q --durations=10 --junitxml out/test-results/pytest-shader-declarations-linux.xml
-
       - name: Run native Python tests
         id: native-python
         env:
@@ -429,7 +407,7 @@ jobs:
         run: |
           conda activate infernux
           unset PYTHONPATH INFERNUX_NATIVE_MODULE_DIR
-          xvfb-run --auto-servernum python -m pytest -o pythonpath= tests/python tests/isolated --ignore=tests/python/test_shader_declaration_discovery.py -q --durations=20 --junitxml out/test-results/pytest-linux.xml
+          xvfb-run --auto-servernum python -m pytest -o pythonpath= tests/python tests/isolated -q --durations=20 --junitxml out/test-results/pytest-linux.xml
 
       - name: Run Linux headless physics profile gate
         run: |
@@ -483,9 +461,18 @@ jobs:
     name: Build matching platform plugins for this engine release
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      inputs.publish_release &&
+      !inputs.hub_only &&
+      (inputs.publish_release || inputs.sign_windows_release) &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/engine-platform-plugins.yml
+    with:
+      windows_signing: ${{ inputs.sign_windows_release && 'release-signing' || 'none' }}
+      windows_only: ${{ !inputs.publish_release }}
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ inputs.sign_windows_release && secrets.SIGNPATH_API_TOKEN || '' }}
 
   publish-release:
     name: Publish verified distributions

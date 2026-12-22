@@ -1,19 +1,34 @@
-"""ShaderInfo queries and runtime shader publication."""
+"""GPU shader schema queries and runtime program publication."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from infernux._source_kinds import SHADER_SOURCE_KINDS, source_extension
+
+_SHADER_STAGES = tuple(dict.fromkeys(kind[0] for kind in SHADER_SOURCE_KINDS.values()))
 
 
 class Shader:
-    """Query published shaders and reimport edited ShaderInfo source assets."""
+    """Query published shaders and reimport edited GPU author assets."""
 
     _runtime_revision = 0
     _runtime_revisions: dict[str, int] = {}
     _surface_metadata: dict[str, tuple] = {}
     _surface_schemas: dict[str, tuple[tuple, int]] = {}
-    _surface_catalog_generation = None
+
+    @staticmethod
+    def _fragment_key(material) -> str:
+        from infernux.core.assets import AssetManager
+
+        reference = material.native.frag_shader_reference
+        if reference["guid"]:
+            return reference["guid"]
+        database = AssetManager._asset_database
+        if database is None:
+            return reference["shader_id"]
+        path = database.find_shader_path_by_id(reference["shader_id"], "fragment")
+        return database.get_guid_from_path(path)
 
     @staticmethod
     def _read_surface_metadata(meta) -> tuple:
@@ -31,9 +46,9 @@ class Shader:
     @staticmethod
     def _read_surface_schema(meta) -> tuple:
         # File coordinates describe diagnostics, not particle output ports.
-        properties = json.loads(meta.get_string("properties") or "[]")
+        properties = Shader.get_schema(meta.get_guid())["parameters"]
         return tuple(
-            (item["name"], item["type"], item.get("default"), bool(item.get("internal")))
+            (item["name"], item["kind"], item["default"], item["internal"])
             for item in properties
         )
 
@@ -42,16 +57,18 @@ class Shader:
         if database is None:
             return
         for path in paths:
-            stage = Path(path).suffix.lower()
-            if stage not in {".vert", ".frag"}:
+            extension = source_extension(path)
+            kind = SHADER_SOURCE_KINDS.get(extension)
+            if kind is None:
                 continue
+            stage = kind[0]
             meta = database.get_meta_by_path(path)
             if meta is None or not meta.has_key("shader_id"):
                 continue
-            shader_id = meta.get_string("shader_id")
+            shader_id = meta.get_guid()
             cls._runtime_revision += 1
             cls._runtime_revisions[shader_id] = cls._runtime_revision
-            if stage == ".frag":
+            if stage == "fragment":
                 cls._surface_metadata[shader_id] = cls._read_surface_metadata(meta)
                 schema = cls._read_surface_schema(meta)
                 if schema != cls._surface_schemas.get(shader_id, ((), 0))[0]:
@@ -64,19 +81,12 @@ class Shader:
         database = AssetManager._asset_database
         if database is None:
             return
-        shader_id = material.frag_shader_name
-        generation = database.query_generation
-        if shader_id not in cls._surface_metadata and cls._surface_catalog_generation != generation:
-            for path in database.get_all_asset_paths():
-                if not path.lower().endswith(".frag"):
-                    continue
-                meta = database.get_meta_by_path(path)
-                if meta is not None and meta.has_key("shader_id") and meta.has_key("shader_queue"):
-                    name = meta.get_string("shader_id")
-                    if name not in cls._surface_metadata:
-                        cls._surface_metadata[name] = cls._read_surface_metadata(meta)
-                        cls._surface_schemas[name] = (cls._read_surface_schema(meta), 0)
-            cls._surface_catalog_generation = generation
+        shader_id = cls._fragment_key(material)
+        if shader_id not in cls._surface_metadata:
+            meta = database.get_meta_by_guid(shader_id)
+            if meta is not None and meta.has_key("shader_queue"):
+                cls._surface_metadata[shader_id] = cls._read_surface_metadata(meta)
+                cls._surface_schemas[shader_id] = (cls._read_surface_schema(meta), 0)
         state = cls._surface_metadata.get(shader_id)
         if state is not None:
             material.native.apply_shader_render_meta(*state)
@@ -86,7 +96,6 @@ class Shader:
         cls._runtime_revisions.clear()
         cls._surface_metadata.clear()
         cls._surface_schemas.clear()
-        cls._surface_catalog_generation = None
 
     @staticmethod
     def property_to_id(name: str) -> int:
@@ -96,21 +105,69 @@ class Shader:
         return InxMaterial.property_to_id(name)
 
     @staticmethod
+    def _author_source(asset: str):
+        from infernux.core.assets import AssetManager
+
+        database = AssetManager.require_asset_database()
+        selector = str(asset)
+        path = database.get_path_from_guid(selector)
+        if path:
+            return database, path, selector
+        if source_extension(selector) not in SHADER_SOURCE_KINDS:
+            path = database.find_shader_path_by_id(selector)
+            if not path:
+                raise FileNotFoundError(f"Shader ID is not registered: {selector}")
+            return database, path, database.get_guid_from_path(path)
+        candidate = Path(selector)
+        if not candidate.is_absolute():
+            candidate = Path(database.project_root) / candidate
+        path = str(candidate.resolve())
+        return database, path, database.get_guid_from_path(path)
+
+    @staticmethod
+    def check(asset: str, *, source: str | None = None) -> dict:
+        """Check a GPU file or unsaved draft with the same native preparation service.
+
+        Returns ``valid``, the logical ``schema``, and source diagnostics for both
+        GPU targets. It does not publish an asset or create a device pipeline.
+        Shader source is statically parsed; host imports and statements never run.
+        """
+        from infernux.lib import _Infernux
+
+        _, path, _ = Shader._author_source(asset)
+        if source_extension(path) not in SHADER_SOURCE_KINDS:
+            raise ValueError(f"Expected a GPU author source file: {path}")
+        report = _Infernux._check_shader_source(path, source)
+        report["schema"] = json.loads(report["schema"]) if report["schema"] else None
+        return report
+
+    @staticmethod
+    def get_schema(asset: str) -> dict:
+        """Read a static GPU asset's logical fields and graph input ports.
+
+        Accepts an asset GUID or registered project path. The native asset
+        owner prepares the source revision; querying fields creates no PSO.
+        """
+        from infernux.lib import _Infernux
+
+        _, _, guid = Shader._author_source(asset)
+        if not guid:
+            raise FileNotFoundError(f"GPU author asset is not registered: {asset}")
+        return json.loads(_Infernux._shader_source_schema(guid))
+
+    @staticmethod
     def _validate_shader_type(shader_type: str) -> str:
         normalized = str(shader_type).strip().lower()
-        if normalized not in {"vertex", "fragment"}:
-            raise ValueError(
-                "shader_type must be 'vertex' or 'fragment'; "
-                "compute shaders are not supported (use an external parallel backend)"
-            )
+        if normalized not in _SHADER_STAGES:
+            raise ValueError("shader_type must name a registered GPU source stage")
         return normalized
 
     @classmethod
     def is_loaded(cls, name: str, shader_type: str = "vertex") -> bool:
-        """Query GPU publication by ShaderInfo Name and stage, without loading.
+        """Query GPU publication by asset GUID, imported path or built-in name.
 
         Returns False before startup, after shutdown, or without a renderer.
-        Both standalone stages and linked material programs are included.
+        Static author assets, standalone stages and linked programs are included.
         This does not claim the last source edit compiled successfully.
         """
         from infernux.core.assets import AssetManager
@@ -121,11 +178,11 @@ class Shader:
 
     @classmethod
     def reload(cls, shader_id: str, shader_type: str | None = None) -> bool:
-        """Reimport a ShaderInfo Name or registered .vert/.frag asset path.
+        """Reimport a GPU asset GUID, registered ID or author source path.
 
         Editor/headless authoring only; frozen Player assets are read-only.
-        A Name shared by vertex and fragment stages reloads both unless a stage
-        is specified. Duplicate Names within a stage require an explicit path.
+        An ID shared by different stages reloads them unless a stage is
+        specified. Duplicate IDs within a stage require a GUID or explicit path.
         Returns True after every selected reimport succeeds; import/compiler
         errors raise RuntimeError instead of silently claiming success.
         """
@@ -137,16 +194,19 @@ class Shader:
             raise RuntimeError("Shader.reload requires authoring assets; frozen Player shaders are read-only")
         database = AssetManager.require_asset_database()
         selector = str(shader_id)
-        candidate = Path(selector)
+        path = database.get_path_from_guid(selector)
+        candidate = Path(path or selector)
         if not candidate.is_absolute():
             candidate = Path(database.project_root) / candidate
         direct_guid = database.get_guid_from_path(str(candidate))
         paths = []
         if direct_guid:
             path = database.get_path_from_guid(direct_guid)
-            path_stage = {".vert": "vertex", ".frag": "fragment"}.get(Path(path).suffix.lower())
+            extension = source_extension(path)
+            kind = SHADER_SOURCE_KINDS.get(extension)
+            path_stage = kind[0] if kind else None
             if path_stage is None or (stage is not None and path_stage != stage):
-                raise ValueError(f"Not a matching ShaderInfo stage asset: {selector}")
+                raise ValueError(f"Not a matching GPU source stage: {selector}")
             paths.append(path)
         else:
             by_stage = {}
@@ -155,16 +215,16 @@ class Shader:
                 if meta is None or not meta.has_key("shader_id") or not meta.has_key("type"):
                     continue
                 current_stage = meta.get_string("type")
-                if current_stage not in {"vertex", "fragment"} or (stage is not None and current_stage != stage):
+                if current_stage not in _SHADER_STAGES or (stage is not None and current_stage != stage):
                     continue
                 if meta.get_string("shader_id") != selector:
                     continue
                 if current_stage in by_stage:
-                    raise ValueError(f"Ambiguous ShaderInfo Name {selector!r}; use an asset path")
+                    raise ValueError(f"Ambiguous Shader ID {selector!r}; use an asset GUID or path")
                 by_stage[current_stage] = database.get_path_from_guid(guid)
-            paths = [by_stage[key] for key in ("vertex", "fragment") if key in by_stage]
+            paths = [by_stage[kind] for kind in _SHADER_STAGES if kind in by_stage]
         if not paths:
-            raise FileNotFoundError(f"ShaderInfo asset is not registered: {selector}")
+            raise FileNotFoundError(f"GPU source asset is not registered: {selector}")
         for path in paths:
             result = AssetManager.reimport_asset(path, database=database)
             if not result:

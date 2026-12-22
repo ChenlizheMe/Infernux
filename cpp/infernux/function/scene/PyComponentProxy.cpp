@@ -1,7 +1,10 @@
 #include "PyComponentProxy.h"
 #include "Collider.h"
 #include "GameObject.h"
-#include "physics/PhysicsContactListener.h"
+#include "Joint.h"
+#include "Scene.h"
+#include "SceneManager.h"
+#include "physics/PhysicsContactTypes.h"
 #include <algorithm>
 #include <bindings/python/JsonPyBridge.h>
 #include <core/log/InxLog.h>
@@ -178,12 +181,14 @@ PyComponentProxy::~PyComponentProxy()
     m_pyComponent = py::object();
 }
 
-void CallCachedLifecycleNoArg(py::object callable, std::string typeName, const char *displayName)
+bool CallCachedLifecycleNoArg(py::object callable, std::string typeName, const char *displayName)
 {
     try {
-        callable();
+        const py::object result = callable();
+        return result.ptr() != Py_False;
     } catch (const py::error_already_set &e) {
         INXLOG_ERROR("[PyComponentProxy] Error in ", typeName, ".", displayName, "(): ", e.what());
+        return false;
     }
 }
 
@@ -212,7 +217,8 @@ PyComponentProxy::PyComponentProxy(PyComponentProxy &&other) noexcept
       m_executeInEditMode(other.m_executeInEditMode), m_overridesCollisionEnter(other.m_overridesCollisionEnter),
       m_overridesCollisionStay(other.m_overridesCollisionStay),
       m_overridesCollisionExit(other.m_overridesCollisionExit), m_overridesTriggerEnter(other.m_overridesTriggerEnter),
-      m_overridesTriggerStay(other.m_overridesTriggerStay), m_overridesTriggerExit(other.m_overridesTriggerExit)
+      m_overridesTriggerStay(other.m_overridesTriggerStay), m_overridesTriggerExit(other.m_overridesTriggerExit),
+      m_overridesJointBreak(other.m_overridesJointBreak)
 {
     other.m_pyComponent = py::none();
 }
@@ -243,6 +249,7 @@ PyComponentProxy &PyComponentProxy::operator=(PyComponentProxy &&other) noexcept
         m_overridesTriggerEnter = other.m_overridesTriggerEnter;
         m_overridesTriggerStay = other.m_overridesTriggerStay;
         m_overridesTriggerExit = other.m_overridesTriggerExit;
+        m_overridesJointBreak = other.m_overridesJointBreak;
         other.m_pyComponent = py::none();
     }
     return *this;
@@ -331,9 +338,32 @@ void PyComponentProxy::ResetLifecycleForPlay()
     SyncPythonMirror();
 }
 
+void PyComponentProxy::InitializeRecoveredScript(bool enabled)
+{
+    ResetLifecycleForPlay();
+    SetEnabled(enabled);
+    auto *object = GetGameObject();
+    if (!object || !object->IsActiveInHierarchy())
+        return;
+    auto *scene = object->GetScene();
+    if (!scene)
+        return;
+
+    const ObjectHandle identity = GetHandle();
+    const auto epoch = SceneManager::Instance().GetSimulationEpoch();
+    CallAwake();
+    if (SceneManager::Instance().GetSimulationEpoch() != epoch)
+        return;
+    auto *current = Component::FindByComponentId(identity.id);
+    if (current == this && current->GetLifetimeGeneration() == identity.generation && IsEnabled() &&
+        scene->HasStarted())
+        scene->QueueComponentStart(this);
+}
+
 void PyComponentProxy::RefreshPythonLifecycleDispatch()
 {
     py::gil_scoped_acquire acquire;
+    const bool hadContactCallback = WantsPhysicsCallbacks();
     if (!m_pyComponent.is_none()) {
         // A body reload retains this proxy and its component/script identity. Authored
         // declaration names must still follow the published Python class so
@@ -353,6 +383,8 @@ void PyComponentProxy::RefreshPythonLifecycleDispatch()
     }
     RefreshPythonLifecycleDispatchPlan();
     RefreshPythonLifecycleOverrideMask();
+    if (hadContactCallback != WantsPhysicsCallbacks() && m_gameObject && m_gameObject->GetScene())
+        m_gameObject->GetScene()->BumpStructureVersion();
 }
 
 void PyComponentProxy::RefreshPythonLifecycleOverrideMask()
@@ -364,6 +396,7 @@ void PyComponentProxy::RefreshPythonLifecycleOverrideMask()
         m_overridesTriggerEnter = false;
         m_overridesTriggerStay = false;
         m_overridesTriggerExit = false;
+        m_overridesJointBreak = false;
         return;
     }
 
@@ -375,6 +408,7 @@ void PyComponentProxy::RefreshPythonLifecycleOverrideMask()
     m_overridesTriggerEnter = !pyType.attr("on_trigger_enter").is(inxComponentType.attr("on_trigger_enter"));
     m_overridesTriggerStay = !pyType.attr("on_trigger_stay").is(inxComponentType.attr("on_trigger_stay"));
     m_overridesTriggerExit = !pyType.attr("on_trigger_exit").is(inxComponentType.attr("on_trigger_exit"));
+    m_overridesJointBreak = !pyType.attr("on_joint_break").is(inxComponentType.attr("on_joint_break"));
 }
 
 void PyComponentProxy::RefreshPythonMirrorIdentity() noexcept
@@ -403,6 +437,14 @@ void PyComponentProxy::InvalidatePythonMirrorBinding() noexcept
     }
 }
 
+bool PyComponentProxy::RequestPhysicsActivation()
+{
+    PythonLifecyclePhaseScope acquire;
+    if (m_pyComponent.is_none() || !py::hasattr(m_pyComponent, "_request_physics_activation"))
+        return true;
+    return m_pyComponent.attr("_request_physics_activation")().cast<bool>();
+}
+
 void PyComponentProxy::Awake()
 {
     PythonLifecyclePhaseScope acquire;
@@ -422,10 +464,12 @@ void PyComponentProxy::Awake()
 
         // Call Python awake
         const ObjectHandle identity = GetHandle();
-        CallCachedLifecycleNoArg(m_callAwake, m_typeName, "awake");
+        const bool initialized = CallCachedLifecycleNoArg(m_callAwake, m_typeName, "awake");
         auto *current = Component::FindByComponentId(identity.id);
-        if (current == this && current->GetLifetimeGeneration() == identity.generation)
+        if (current == this && current->GetLifetimeGeneration() == identity.generation) {
+            m_hasAwake = initialized;
             SyncPythonMirror();
+        }
     } catch (const py::error_already_set &e) {
         INXLOG_ERROR("[PyComponentProxy] Error in ", m_typeName, ".awake setup: ", e.what());
     }
@@ -448,10 +492,12 @@ void PyComponentProxy::Start()
         return;
 
     const ObjectHandle identity = GetHandle();
-    CallCachedLifecycleNoArg(m_callStart, m_typeName, "start");
+    const bool initialized = CallCachedLifecycleNoArg(m_callStart, m_typeName, "start");
     auto *current = Component::FindByComponentId(identity.id);
-    if (current == this && current->GetLifetimeGeneration() == identity.generation)
+    if (current == this && current->GetLifetimeGeneration() == identity.generation) {
+        m_hasStarted = initialized;
         SyncPythonMirror();
+    }
 }
 
 void PyComponentProxy::OnDisable()
@@ -557,6 +603,14 @@ void PyComponentProxy::OnTriggerExit(Collider *other)
         return;
     CallPythonLifecycleOneArg(m_pyComponent, m_typeName, "_call_on_trigger_exit", "on_trigger_exit",
                               py::cast(other, py::return_value_policy::reference));
+}
+
+void PyComponentProxy::OnJointBreak(Joint &joint)
+{
+    PythonLifecyclePhaseScope acquire;
+    if (!m_pyComponent.is_none())
+        CallPythonLifecycleOneArg(m_pyComponent, m_typeName, "_call_on_joint_break", "on_joint_break",
+                                  py::cast(&joint, py::return_value_policy::reference));
 }
 
 const char *PyComponentProxy::GetTypeName() const

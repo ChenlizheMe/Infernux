@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy as _copy
+from dataclasses import fields as _dataclass_fields, is_dataclass as _is_dataclass, replace as _dataclass_replace
+import math as _math
 import time as _time
 import uuid as _uuid
 from abc import ABC, abstractmethod
-from typing import Any, Callable, List
+from typing import Any, Callable, List, Optional
 
 
 class UndoCommand(ABC):
@@ -99,6 +101,14 @@ class UndoCommand(ABC):
         """Worlds whose document revisions this command changes; 0 means active."""
         return (self.scene_world_id(),)
 
+    def uses_scene_world(self) -> bool:
+        """Whether the command must replay in its submission world."""
+        return self.marks_dirty
+
+    def _replay_runtime_world_ids(self) -> tuple[int, ...]:
+        identity = int(getattr(self, "_runtime_world_id", 0) or 0)
+        return (identity,) if identity else ()
+
     def merge(self, other: UndoCommand) -> None:
         pass
 
@@ -108,9 +118,21 @@ class CompoundCommand(UndoCommand):
 
     supports_redo = True
 
-    def __init__(self, commands: List[UndoCommand], description: str = ""):
+    def __init__(
+        self,
+        commands: List[UndoCommand],
+        description: str = "",
+        *,
+        world_ids: Optional[List[int]] = None,
+    ):
         super().__init__(description or "Compound")
         self._commands = list(commands)
+        if world_ids is not None and len(world_ids) == len(self._commands):
+            self._command_world_ids: tuple[int, ...] = tuple(int(w or 0) for w in world_ids)
+        else:
+            # Without explicit per-command owners, children inherit the
+            # enclosing replay scope. Scene IDs identify documents only.
+            self._command_world_ids = (0,) * len(self._commands)
         self.marks_dirty = any(c.marks_dirty for c in self._commands)
         self.preserves_explicit_context = bool(self._commands) and all(
             command.preserves_explicit_context for command in self._commands
@@ -135,37 +157,48 @@ class CompoundCommand(UndoCommand):
             self.before_selection_snapshot = before_selection
             self.after_selection_snapshot = after_selection
 
+    @staticmethod
+    def _invoke_in_world(world_id: int, fn: Callable[[], None]) -> None:
+        wid = int(world_id or 0)
+        if wid > 0:
+            from infernux.lib import _Infernux
+
+            with _Infernux._RuntimeWorldScope(wid):
+                fn()
+        else:
+            fn()
+
     def execute(self) -> None:
-        applied: list[UndoCommand] = []
+        applied: list[tuple[int, UndoCommand]] = []
         try:
-            for cmd in self._commands:
-                cmd.execute()
-                applied.append(cmd)
+            for wid, cmd in zip(self._command_world_ids, self._commands):
+                self._invoke_in_world(wid, cmd.execute)
+                applied.append((wid, cmd))
         except Exception:
-            for cmd in reversed(applied):
-                cmd.undo()
+            for wid, cmd in reversed(applied):
+                self._invoke_in_world(wid, cmd.undo)
             raise
 
     def undo(self) -> None:
-        undone: list[UndoCommand] = []
+        undone: list[tuple[int, UndoCommand]] = []
         try:
-            for cmd in reversed(self._commands):
-                cmd.undo()
-                undone.append(cmd)
+            for wid, cmd in reversed(list(zip(self._command_world_ids, self._commands))):
+                self._invoke_in_world(wid, cmd.undo)
+                undone.append((wid, cmd))
         except Exception:
-            for cmd in reversed(undone):
-                cmd.redo()
+            for wid, cmd in reversed(undone):
+                self._invoke_in_world(wid, cmd.redo)
             raise
 
     def redo(self) -> None:
-        applied: list[UndoCommand] = []
+        applied: list[tuple[int, UndoCommand]] = []
         try:
-            for cmd in self._commands:
-                cmd.redo()
-                applied.append(cmd)
+            for wid, cmd in zip(self._command_world_ids, self._commands):
+                self._invoke_in_world(wid, cmd.redo)
+                applied.append((wid, cmd))
         except Exception:
-            for cmd in reversed(applied):
-                cmd.undo()
+            for wid, cmd in reversed(applied):
+                self._invoke_in_world(wid, cmd.undo)
             raise
 
     def dispose(self) -> None:
@@ -182,12 +215,25 @@ class CompoundCommand(UndoCommand):
         return world_ids[0] if len(world_ids) == 1 else 0
 
     def scene_world_ids(self) -> tuple[int, ...]:
-        return tuple(dict.fromkeys(
-            world_id
-            for command in self._commands
-            if command.marks_dirty
-            for world_id in command.scene_world_ids()
-        ))
+        collected: list[int] = []
+        for command in self._commands:
+            if not command.marks_dirty:
+                continue
+            for sub_wid in command.scene_world_ids():
+                if int(sub_wid or 0) > 0:
+                    collected.append(int(sub_wid))
+                elif not collected:
+                    collected.append(0)
+        return tuple(dict.fromkeys(collected))
+
+    def uses_scene_world(self) -> bool:
+        return any(command.uses_scene_world() for command in self._commands)
+
+    def _replay_runtime_world_ids(self) -> tuple[int, ...]:
+        identities = [identity for identity in self._command_world_ids if identity]
+        for command in self._commands:
+            identities.extend(command._replay_runtime_world_ids())
+        return tuple(dict.fromkeys(identities))
 
 
 class LambdaCommand(UndoCommand):
@@ -230,6 +276,195 @@ class LambdaCommand(UndoCommand):
 _SNAPSHOT_UNHANDLED = object()
 
 
+def _is_numpy_array(val: Any) -> bool:
+    cls = type(val)
+    mod = getattr(cls, "__module__", "") or ""
+    return mod.startswith("numpy") and hasattr(val, "shape") and hasattr(val, "dtype")
+
+
+def _extract_math_signature(val: Any) -> tuple[str, tuple[float, ...]] | None:
+    cls = type(val)
+    module_name = getattr(cls, "__module__", "") or ""
+    type_name = getattr(cls, "__name__", "") or ""
+    if not module_name.startswith(("infernux.lib", "infernux.math")):
+        return None
+    if type_name == "Vector2":
+        return ("Vector2", (float(val.x), float(val.y)))
+    if type_name == "Vector3":
+        return ("Vector3", (float(val.x), float(val.y), float(val.z)))
+    if type_name in ("vec4f", "Vector4"):
+        return ("vec4f", (float(val.x), float(val.y), float(val.z), float(val.w)))
+    if type_name in ("quatf", "Quaternion"):
+        return ("quatf", (float(val.w), float(val.x), float(val.y), float(val.z)))
+    return None
+
+
+def _floats_equal(a: float, b: float, *, rel_tol: float = 0.0, abs_tol: float = 0.0) -> bool:
+    if _math.isnan(a) and _math.isnan(b):
+        return True
+    if _math.isnan(a) or _math.isnan(b):
+        return False
+    if _math.isinf(a) or _math.isinf(b):
+        return a == b
+    if rel_tol > 0.0 or abs_tol > 0.0:
+        return _math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+    return a == b
+
+
+def safe_values_equal(
+    left: Any,
+    right: Any,
+    *,
+    rel_tol: float = 0.0,
+    abs_tol: float = 0.0,
+) -> bool:
+    """Compare two values safely without crashing on NaN, vectors, or ndarrays."""
+    if left is None or right is None:
+        return left is right
+
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        if isinstance(left, float) or isinstance(right, float):
+            return _floats_equal(float(left), float(right), rel_tol=rel_tol, abs_tol=abs_tol)
+        return int(left) == int(right)
+
+    if _is_numpy_array(left) or _is_numpy_array(right):
+        if not (_is_numpy_array(left) and _is_numpy_array(right)):
+            return False
+        if left.shape != right.shape or left.dtype != right.dtype:
+            return False
+        try:
+            import numpy as _np
+
+            if _np.issubdtype(left.dtype, _np.floating) and (rel_tol > 0.0 or abs_tol > 0.0):
+                return bool(_np.all(_np.isclose(left, right, rtol=rel_tol, atol=abs_tol, equal_nan=True)))
+            if _np.issubdtype(left.dtype, _np.number) or left.dtype == _np.bool_:
+                return bool(_np.array_equal(left, right, equal_nan=_np.issubdtype(left.dtype, _np.floating)))
+            return all(
+                safe_values_equal(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+                for a, b in zip(left.flat, right.flat)
+            )
+        except (TypeError, ValueError):
+            return False
+
+    left_math = _extract_math_signature(left)
+    right_math = _extract_math_signature(right)
+    if left_math is not None or right_math is not None:
+        if left_math is None or right_math is None or left_math[0] != right_math[0]:
+            return False
+        return all(
+            _floats_equal(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+            for a, b in zip(left_math[1], right_math[1])
+        )
+
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            safe_values_equal(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+            for a, b in zip(left, right)
+        )
+
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            safe_values_equal(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+            for a, b in zip(left, right)
+        )
+
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right) or set(left.keys()) != set(right.keys()):
+            return False
+        return all(
+            safe_values_equal(left[k], right[k], rel_tol=rel_tol, abs_tol=abs_tol)
+            for k in left
+        )
+
+    if isinstance(left, (set, frozenset)) and type(left) is type(right):
+        if len(left) != len(right):
+            return False
+        try:
+            return left == right
+        except TypeError:
+            return left is right
+
+    if (
+        type(left) is type(right)
+        and _is_dataclass(left)
+        and not isinstance(left, type)
+    ):
+        return all(
+            safe_values_equal(
+                getattr(left, field.name),
+                getattr(right, field.name),
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            for field in _dataclass_fields(left)
+        )
+
+    try:
+        from infernux.components.serializable_object import SerializableObject
+
+        if isinstance(left, SerializableObject) and isinstance(right, SerializableObject):
+            if type(left) is not type(right):
+                return False
+            return safe_values_equal(
+                left._to_dict(),
+                right._to_dict(),
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+    except ImportError:
+        pass
+
+    if left is right:
+        return True
+
+    try:
+        result = left == right
+        if result is NotImplemented:
+            return False
+        if isinstance(result, bool):
+            return result
+        all_fn = getattr(result, "all", None)
+        if callable(all_fn):
+            return bool(all_fn())
+        return bool(result)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_live_engine_handle(val: Any) -> bool:
+    cls = type(val)
+    mod = getattr(cls, "__module__", "") or ""
+    if mod.startswith("infernux.lib"):
+        name = getattr(cls, "__name__", "")
+        if name not in ("Vector2", "Vector3", "vec4f", "quatf"):
+            return True
+    try:
+        from infernux.components.component import InxComponent
+
+        if isinstance(val, InxComponent):
+            return True
+    except ImportError:
+        pass
+    try:
+        from infernux.components.builtin_component import BuiltinComponent
+
+        if isinstance(val, BuiltinComponent):
+            return True
+    except ImportError:
+        pass
+    try:
+        from infernux.core._resource_proxy import ResourceProxy
+
+        if isinstance(val, ResourceProxy):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
 def _snapshot_math_value(val: Any) -> Any:
     cls = type(val)
     module_name = getattr(cls, "__module__", "")
@@ -259,29 +494,76 @@ def _snapshot_custom_copy(val: Any) -> Any:
     return _copy.deepcopy(val)
 
 
-def _snapshot_value(val: Any) -> Any:
-    """Return a simple deep-ish copy suitable for undo storage."""
-    if val is None or isinstance(val, (int, float, str, bool)):
+def capture_write_barrier_value(val: Any) -> Any:
+    """Capture a detached snapshot before mutating the value in place."""
+    if val is None or isinstance(val, (int, float, str, bool, bytes)):
         return val
+    if isinstance(val, bytearray):
+        return bytearray(val)
 
     # RGBA colour fields: material ptype-7 ``[r,g,b,a]`` lists.
-    from infernux.components.fields import is_rgba_storage, snapshot_rgba
-    if is_rgba_storage(val):
-        return snapshot_rgba(val)
+    try:
+        from infernux.components.fields import is_rgba_storage, snapshot_rgba
 
-    if isinstance(val, list):
-        return [_snapshot_value(v) for v in val]
+        if is_rgba_storage(val):
+            return snapshot_rgba(val)
+    except ImportError:
+        pass
+
+    from infernux.components.adaptive_list import AdaptiveListProxy
+    if isinstance(val, (list, AdaptiveListProxy)):
+        return [capture_write_barrier_value(v) for v in val]
     if isinstance(val, tuple):
-        return tuple(_snapshot_value(v) for v in val)
+        return tuple(capture_write_barrier_value(v) for v in val)
     if isinstance(val, dict):
-        return {k: _snapshot_value(v) for k, v in val.items()}
+        return {
+            capture_write_barrier_value(k): capture_write_barrier_value(v)
+            for k, v in val.items()
+        }
+    if isinstance(val, set):
+        return {capture_write_barrier_value(v) for v in val}
+    if isinstance(val, frozenset):
+        return frozenset(capture_write_barrier_value(v) for v in val)
+
+    if _is_numpy_array(val):
+        return val.copy()
 
     math_snapshot = _snapshot_math_value(val)
     if math_snapshot is not _SNAPSHOT_UNHANDLED:
         return math_snapshot
+
+    if _is_live_engine_handle(val):
+        return val
+
+    try:
+        from infernux.components.serializable_object import SerializableObject
+
+        if isinstance(val, SerializableObject):
+            copy_method = getattr(val, "copy", None)
+            if callable(copy_method):
+                return copy_method()
+            return type(val)._from_dict(_copy.deepcopy(val._to_dict()))
+    except ImportError:
+        pass
+
+    if _is_dataclass(val) and not isinstance(val, type):
+        init_fields = [f for f in _dataclass_fields(val) if f.init]
+        if len(init_fields) == len(_dataclass_fields(val)):
+            return _dataclass_replace(
+                val,
+                **{
+                    field.name: capture_write_barrier_value(getattr(val, field.name))
+                    for field in init_fields
+                },
+            )
 
     copied_value = _snapshot_custom_copy(val)
     if copied_value is not _SNAPSHOT_UNHANDLED:
         return copied_value
 
     return val
+
+
+def _snapshot_value(val: Any) -> Any:
+    """Return a detached deep-ish copy suitable for undo storage."""
+    return capture_write_barrier_value(val)

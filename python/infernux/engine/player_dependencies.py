@@ -23,6 +23,28 @@ from packaging.utils import canonicalize_name
 from .path_utils import resolved_path
 
 
+_NUMPY_RUNTIME_EXCLUDED_DIRECTORIES = frozenset(
+    {"__pycache__", "_examples", "doc", "docs", "include", "testing", "tests"}
+)
+_NUMPY_RUNTIME_EXCLUDED_SUFFIXES = frozenset(
+    {".c", ".cc", ".cpp", ".h", ".hpp", ".html", ".md", ".pc", ".pxd", ".pxi", ".pyi", ".pyx", ".rst", ".txt"}
+)
+_NUMPY_RUNTIME_LEGAL_FILE_MARKERS = ("license", "copying", "notice", "authors")
+
+
+def include_numpy_runtime_file(relative: Path) -> bool:
+    """Select a file relative to the NumPy package for a desktop Player."""
+    if any(part.casefold() in _NUMPY_RUNTIME_EXCLUDED_DIRECTORIES for part in relative.parts[:-1]):
+        return False
+    name = relative.name.casefold()
+    if name == "py.typed" or (name.endswith(".pyd") and "_tests" in name):
+        return False
+    return (
+        any(marker in name for marker in _NUMPY_RUNTIME_LEGAL_FILE_MARKERS)
+        or relative.suffix.casefold() not in _NUMPY_RUNTIME_EXCLUDED_SUFFIXES
+    )
+
+
 @dataclass(frozen=True)
 class DependencyFile:
     source: Path
@@ -39,7 +61,8 @@ class RuntimeDependency:
 
 def stage_engine_licenses(destination: Path) -> tuple[Path, ...]:
     """Ship source-declared or installed PEP 639 notices with a Player."""
-    project = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    site = Path(__file__).resolve().parents[2]
+    project = site.parent / "pyproject.toml"
     if project.is_file():
         configuration = tomllib.loads(project.read_text(encoding="utf-8"))
         notices = []
@@ -49,7 +72,11 @@ def stage_engine_licenses(destination: Path) -> tuple[Path, ...]:
                 raise FileNotFoundError(f"Infernux license declaration has no files: {pattern}")
             notices.extend((path, path.relative_to(project.parent)) for path in paths)
     else:
-        distribution = metadata.distribution("infernux")
+        # A tool can prepend a source checkout to sys.path after the engine
+        # loaded. Only ship notices from the installation owning this module.
+        distribution = next(iter(metadata.distributions(name="infernux", path=[str(site)])), None)
+        if distribution is None:
+            raise RuntimeError(f"Missing installed Infernux distribution metadata in {site}")
         record = distribution.read_text("RECORD")
         if record is None:
             raise RuntimeError("Installed Infernux has no license file inventory")

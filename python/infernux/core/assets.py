@@ -27,7 +27,9 @@ import threading
 import time
 import weakref
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type
 
@@ -37,7 +39,9 @@ from infernux.core.shader import Shader
 from infernux.core.mesh import Mesh
 from infernux.core.audio_clip import AudioClip
 from infernux.core.physic_material import PhysicMaterial
+from infernux.core.asset_editor_hooks import asset_editor_observer
 from infernux.core.document_store import PathWriteScope
+from infernux._source_kinds import is_gpu_source, is_host_python_source, source_extension
 from infernux.core.asset_types import (
     IMAGE_EXTENSIONS, SHADER_EXTENSIONS, SHADER_DEPENDENCY_EXTENSIONS,
     SHADER_SOURCE_EXTENSIONS, MATERIAL_EXTENSIONS, AUDIO_EXTENSIONS,
@@ -86,10 +90,12 @@ class _AssetRevisionState:
 class _PendingDocumentWrite:
     path: str
     ticket: DocumentWriteTicket
-    edit_revision: int
-    requested_write_revision: int
-    commit_token: str
-    content_token: str
+    edit_revision: int = 0
+    requested_write_revision: int = 0
+    commit_token: str = ""
+    content_token: str = ""
+    file_path: str = ""
+    document_id: str = ""
     imported_disk_revision: int = 0
     callback: Optional[Callable[[str], None]] = None
 
@@ -157,8 +163,9 @@ class AssetFile:
     def read_bytes(self) -> bytes:
         """Read the current managed payload while retaining GUID identity."""
         path = self._read_path()
-        with open(path, "rb") as stream:
-            return stream.read()
+        from infernux.engine.platform_player_bootstrap import read_project_bytes
+
+        return read_project_bytes(path)
 
     def read_text(self, encoding: str = "utf-8") -> str:
         """Decode the current managed payload as text."""
@@ -188,19 +195,17 @@ class AssetManager:
     _cache: Dict[str, weakref.ref] = {}
     _reference_revisions = weakref.WeakValueDictionary()
 
-    # DataAsset values resolved by gameplay live in a separate strong cache.
-    # The cache exists only between the Play enter/exit boundaries, so runtime
-    # mutation cannot leak into the authored asset object.
-    _play_data_asset_cache: Optional[Dict[str, Any]] = None
+    # Runtime DataAsset values live in their actual World's Python companion;
+    # this Host catalog keeps authored wrappers and immutable resource publications.
 
-    # Strong-ref cache for textures: guid → Texture
-    # Textures are expensive to reload from disk, so keep them alive.
-    _texture_cache: Dict[str, Any] = {}
+    # Bounded LRU cache for textures: guid → Texture (OrderedDict capped at _MAX_TEXTURE_CACHE_ENTRIES).
+    # _cache keeps weak references to externally owned textures.
+    _MAX_TEXTURE_CACHE_ENTRIES: int = 256
+    _texture_cache: Dict[str, Any] = OrderedDict()
 
-    # Native GPU texture reloads are deferred to a post-draw safe point.
-    # Applying import settings can happen inside ImGui callbacks while the
-    # current scene still has pending destroy/update work; doing Vulkan cache
-    # eviction there is fragile in large live scenes.
+    # Defer native texture eviction until after drawing.
+    # ImGui callbacks can apply import settings while scene updates or
+    # destruction are still pending.
     _pending_gpu_texture_reloads: Dict[str, str] = {}
     _pending_gpu_texture_reloads_lock = threading.Lock()
 
@@ -249,6 +254,8 @@ class AssetManager:
     # A dependency error may outlive its file. Accepted compiler receipts
     # resolve it when all of its rejected consumers have been repaired.
     _shader_diagnostic_roots: Dict[str, tuple[str, frozenset[str]]] = {}
+    _shader_refresh_diagnostics: set[str] = set()
+    _rejected_refreshed_shader_sources: set[str] = set()
 
     @classmethod
     def initialize(cls, engine) -> None:
@@ -286,7 +293,6 @@ class AssetManager:
         if engine is not None and cls._engine is not engine:
             return
         cls.flush()
-        cls._play_data_asset_cache = None
         with cls._pending_gpu_texture_reloads_lock:
             cls._pending_gpu_texture_reloads.clear()
         cls._scheduled_saves.clear()
@@ -301,6 +307,8 @@ class AssetManager:
         cls._watcher_echo_suppression.clear()
         cls._pending_model_instance_sync.clear()
         cls._shader_diagnostic_roots.clear()
+        cls._clear_shader_refresh_diagnostics()
+        cls._rejected_refreshed_shader_sources.clear()
         Shader._clear_runtime_publications()
         cls._asset_database = None
         cls._registry = None
@@ -363,6 +371,10 @@ class AssetManager:
     def load_by_guid(cls, guid: str, asset_type: Optional[Type] = None) -> Optional[Any]:
         """Load an asset by its GUID.
 
+        ParticleGraph and ParticleScript assets return their cooked
+        ``ParticleArtifact`` in Player. Editor loading returns the authoring
+        ``ParticleGraphAsset``.
+
         Args:
             guid: The asset GUID string.
             asset_type: Optional type hint.
@@ -370,7 +382,9 @@ class AssetManager:
         Returns:
             The loaded asset wrapper, or None.
         """
-        # Check cache
+        if cls._current_asset_error(guid):
+            cls.invalidate(guid)
+            return None
         cached = cls._get_cached(guid)
         if cached is not None:
             return cached
@@ -380,7 +394,8 @@ class AssetManager:
         # authored source path.
         from infernux.application import Application
 
-        if Application.is_player():
+        player = Application.is_player()
+        if player:
             from infernux.engine.project_context import resolve_runtime_asset_guid, runtime_asset_extension
 
             path = resolve_runtime_asset_guid(guid)
@@ -389,18 +404,35 @@ class AssetManager:
             ext = runtime_asset_extension(guid)
         else:
             path = cls._get_path_from_guid(guid)
-            ext = os.path.splitext(path or "")[1].lower()
+            ext = source_extension(path or "")
         if not path:
             return None
 
-        resolved_type = asset_type or (AnimationClip3D if "::subanim:" in path else cls._type_from_extension(ext))
+        try:
+            if player and (ext in PARTICLE_GRAPH_EXTENSIONS or ext == ".particle.py"):
+                from infernux.particle.artifact import ParticleArtifactRegistry
 
-        if resolved_type is Texture:
-            asset = Texture._load_asset(guid)
-        elif resolved_type is AnimationClip3D and "::subanim:" in path:
-            asset = AnimationClip3D._load_imported_guid(guid, path, cls.require_asset_database())
-        else:
-            asset = cls._load_by_type(path, resolved_type)
+                asset = ParticleArtifactRegistry.get(guid=guid)
+                if asset is None:
+                    asset = ParticleArtifactRegistry.load_runtime_reference(guid=guid)
+            else:
+                resolved_type = asset_type or (
+                    AnimationClip3D if "::subanim:" in path else cls._type_from_extension(ext)
+                )
+                if resolved_type is Texture:
+                    asset = Texture._load_asset(guid)
+                elif resolved_type is AnimationClip3D and "::subanim:" in path:
+                    asset = AnimationClip3D._load_imported_guid(guid, path, cls.require_asset_database())
+                else:
+                    asset = cls._load_by_type(path, resolved_type)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            error = f"Runtime load failed: {exc}"
+            if player:
+                from infernux.debug import Debug
+                Debug.log_error(error, source_file=path)
+            else:
+                cls._report_import_failure(path, error, guid=guid, runtime=True)
+            return None
         if asset is not None:
             if hasattr(asset, "_guid"):
                 try:
@@ -501,7 +533,7 @@ class AssetManager:
         for guid, path in entries:
             if not path or "::" in path:
                 continue
-            if asset_type is not None and cls._type_from_extension(os.path.splitext(path)[1].lower()) != asset_type:
+            if asset_type is not None and cls._type_from_extension(source_extension(path)) != asset_type:
                 continue
             if has_glob:
                 try:
@@ -618,18 +650,15 @@ class AssetManager:
         for revision in cls._reference_revisions.values():
             revision.current = False
         cls._reference_revisions.clear()
-        if cls._play_data_asset_cache is not None:
-            cls._play_data_asset_cache.clear()
+        runtime_cache = cls._runtime_data_asset_cache()
+        if runtime_cache is not None:
+            runtime_cache.clear()
 
     @classmethod
-    def _begin_play_data_asset_isolation(cls) -> None:
-        if cls._play_data_asset_cache is not None:
-            raise RuntimeError("DataAsset Play isolation is already active")
-        cls._play_data_asset_cache = {}
-
-    @classmethod
-    def _end_play_data_asset_isolation(cls) -> None:
-        cls._play_data_asset_cache = None
+    def _runtime_data_asset_cache(cls):
+        from infernux.engine.runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        return domain.data_assets if domain is not None else None
 
     # ======================================================================
     # Unified execution APIs (Inspector-facing)
@@ -783,11 +812,10 @@ class AssetManager:
         """Feed successful internal Python mutations into the shared collector.
 
         Asset mutations suppress their matching watchdog echo, so ordinary
-        Python files need an explicit ingress here.  ParticleScript source is
-        owned by the particle compiler and is intentionally excluded.
+        Host Python files need an explicit ingress here. Static GPU and
+        particle sources remain with their respective compilers.
         """
-        lower = str(path or "").lower()
-        if not lower.endswith(".py") or lower.endswith(".particle.py"):
+        if not is_host_python_source(path):
             return
         # A lost script-change event silently breaks component/script refresh;
         # failures here must surface instead of being suppressed.
@@ -802,23 +830,6 @@ class AssetManager:
         }.get(origin_value, "editor")
         manager = ResourcesManager.instance()
         if manager is not None:
-            from infernux.engine.project_context import package_script_role
-
-            project_root = (
-                manager.project_path
-                if isinstance(manager, ResourcesManager)
-                else None
-            )
-            if project_root and package_script_role(path, project_root) == "editor":
-                # Editor package code belongs to the package preload lifetime.
-                # Sending it through the gameplay component frontend rejects
-                # legitimate lifecycle declarations (threads, sockets, and
-                # process-owned services) before the package manager can
-                # publish the new generation.
-                manager.notify_script_catalog_changed(
-                    path, catalog_event or "modified"
-                )
-                return
             manager.submit_script_change(
                 path,
                 origin=collector_origin,
@@ -829,6 +840,37 @@ class AssetManager:
     @classmethod
     def import_asset(cls, path: str, *, database=None, suppress_watcher_echo: bool = True, write_scope=None):
         """Import one new asset and publish its editor-visible creation."""
+        return cls._import_asset(path, database, suppress_watcher_echo, write_scope)
+
+    @classmethod
+    def _import_project_asset(cls, path: str, database, *, write_scope=None):
+        """Register a Project command's asset before its GPU program is ready."""
+        shader_handler = None
+        if source_extension(path) in SHADER_EXTENSIONS | SHADER_DEPENDENCY_EXTENSIONS:
+            shader_handler = cls._editor_shader_handler(database)
+        if shader_handler is None:
+            return cls.import_asset(path, database=database, write_scope=write_scope)
+        return cls._import_asset(path, database, True, write_scope, shader_handler=shader_handler)
+
+    @staticmethod
+    def _editor_shader_handler(database):
+        from infernux.engine.resources_manager import ResourcesManager
+
+        manager = ResourcesManager.instance()
+        return manager._shader_import_handler(database) if manager is not None else None
+
+    @classmethod
+    def _queue_project_shader_edit(cls, path: str, database) -> bool:
+        if source_extension(path) not in SHADER_EXTENSIONS | SHADER_DEPENDENCY_EXTENSIONS:
+            return False
+        handler = cls._editor_shader_handler(database)
+        if handler is None:
+            return False
+        handler.submit_project_shader_edit(path)
+        return True
+
+    @classmethod
+    def _import_asset(cls, path, database, suppress_watcher_echo, write_scope, *, shader_handler=None):
         asset_database = cls._mutation_database(database)
         # Meta sidecars are written through DocumentStore atomic replace, which
         # briefly deletes the previous .meta and must not trigger rebuild work.
@@ -837,24 +879,64 @@ class AssetManager:
         if not result:
             if not result.database_committed:
                 cls._meta_write_suppression.pop(cls._normalize_asset_path(path), None)
+            if not cls._publish_shader_import_failure(path, result):
+                cls._report_import_failure(path, result.error, guid=result.guid, database=asset_database)
             return result
 
+        native = cls._native_engine() if shader_handler is not None else None
+        shader_pending = native is not None and native.has_renderer
+        if shader_pending:
+            shader_handler.prepare_registered_shader(path, result.guid)
         return cls._publish_import_result(
             path, result, database=asset_database, suppress_watcher_echo=suppress_watcher_echo,
-            write_scope=write_scope,
+            write_scope=write_scope, shader_pending=shader_pending,
         )
 
     @classmethod
-    def _publish_import_result(cls, path, result, *, database, suppress_watcher_echo, write_scope=None):
-        dependency_error = cls._compile_shader_dependency_runtime(path)
-        if dependency_error:
+    def _report_import_failure(cls, path, error, *, guid="", database=None, runtime=False) -> None:
+        """Publish a failed import through the shared asset-error presenter."""
+        from infernux.application import Application
+
+        database = database if database is not None else cls._asset_database
+        if not guid and database is not None:
+            guid = database.get_guid_from_path(path)
+        if guid:
+            cls.invalidate(guid)
+            if runtime and database is not None:
+                database.report_runtime_load_failure(guid, error)
+        if Application.is_player():
+            from infernux.debug import Debug
+
+            Debug.log_error(f"Asset load failed for {path}: {error}")
+            return
+
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_resource_preview(path)
+        cls._invalidate_font_ui_cache(path)
+        from infernux.core.asset_load_reporting import report_asset_load_error
+
+        report_asset_load_error(path, error)
+
+    @classmethod
+    def _publish_import_result(cls, path, result, *, database, suppress_watcher_echo, write_scope=None,
+                               shader_reload=None, shader_pending=False):
+        if shader_pending:
+            shader_error = ""
+        elif shader_reload is None:
+            shader_error = cls._compile_shader_dependency_runtime(path)
+        else:
+            native, shader_error = shader_reload
+            cls._publish_shader_compile_result(path, shader_error, native)
+        if shader_error:
             from infernux.lib import AssetMutationErrorCode
             result.succeeded = False
             result.error_code = AssetMutationErrorCode.RUNTIME_APPLY_FAILED
-            result.error = dependency_error
+            result.error = shader_error
+            cls._invalidate_project_panel_cache()
             return result
 
-        effect_error = cls._compile_render_effect_runtime(path, result.guid)
+        effect_error = cls._compile_render_effect_runtime(path, result.guid, database=database)
         if effect_error:
             from infernux.lib import AssetMutationErrorCode
 
@@ -877,6 +959,8 @@ class AssetManager:
             return result
         if suppress_watcher_echo:
             cls._suppress_watcher_echo("created", path)
+        if shader_reload is not None:
+            cls.note_imported_disk_change(path, capture_file_state=False)
         cls._invalidate_shader_authoring_cache(path)
         cls._invalidate_project_panel_cache()
         cls._prime_material_preview(path)
@@ -909,40 +993,60 @@ class AssetManager:
         # first and could abort reimport (and meta rebuild) on transient IO races
         # while DocumentStore was still publishing the asset or its .meta sidecar.
         cls._suppress_meta_watcher(path)
+        registry = cls._get_registry()
+        before_version = None
+        if registry is not None and registry.is_loaded(guid):
+            before_version = registry.get_asset_residency(guid).runtime_version
         result = (asset_database.reimport_asset(path) if import_settings is None
                   else asset_database.reimport_asset(path, settings=import_settings))
         if not result:
             cls._meta_write_suppression.pop(cls._normalize_asset_path(path), None)
+            # A rejected settings Apply did not replace the source metadata or
+            # its cooked publication. Marking that committed asset unavailable
+            # would discard a valid model because an unpublished draft failed.
+            # The native Apply reports its error; the caller retains the draft.
+            if (import_settings is None or result.database_committed) and not cls._publish_shader_import_failure(
+                path, result
+            ):
+                cls._report_import_failure(path, result.error, guid=guid, database=asset_database)
             return result
+        runtime_already_reloaded = bool(
+            before_version is not None and registry is not None
+            and registry.is_loaded(guid)
+            and registry.get_asset_residency(guid).runtime_version != before_version
+        )
 
         if "::subtex:" in path:
             path = result.path
             cls._suppress_meta_watcher(path)
         return cls._publish_reimport_result(
             path, result, database=asset_database, suppress_watcher_echo=suppress_watcher_echo,
-            model_baseline=model_baseline, source_unchanged=import_settings is not None, **runtime,
+            model_baseline=model_baseline, source_unchanged=import_settings is not None,
+            runtime_already_reloaded=runtime_already_reloaded, **runtime,
         )
 
     @classmethod
     def _reimport_shader_runtime(cls, path, metadata):
-        ext = os.path.splitext(path)[1].lower()
+        ext = source_extension(path)
         previous_shader_id = ""
         if ext in SHADER_EXTENSIONS and metadata is not None and metadata.has_key("shader_id"):
             previous_shader_id = metadata.get_string("shader_id")
         native = cls._native_engine()
         return dict(native=native, previous_shader_id=previous_shader_id,
-                    has_shader_runtime=bool(ext in SHADER_SOURCE_EXTENSIONS and native is not None and native.has_renderer))
+                    has_shader_runtime=bool((ext in SHADER_SOURCE_EXTENSIONS or is_gpu_source(path))
+                                            and native is not None and native.has_renderer))
 
     @classmethod
     def _publish_reimport_result(cls, path, result, *, database, suppress_watcher_echo=True,
                                  native=None, has_shader_runtime=False, previous_shader_id="",
-                                 model_baseline=(0, None), source_unchanged=False, capture_file_state=True):
+                                 model_baseline=(0, None), source_unchanged=False, capture_file_state=True,
+                                 runtime_already_reloaded=False, shader_reload_error=None):
         from infernux.lib import ResourceType
 
         guid = result.guid
         ext = os.path.splitext(path)[1].lower()
         is_mesh = result.resource_type == ResourceType.Mesh
-        is_ordinary_script = ext == ".py" and not str(path).lower().endswith(".particle.py")
+        is_ordinary_script = is_host_python_source(path)
         if is_ordinary_script:
             # Ordinary scripts have their own validated collector and atomic
             # class-publication transaction. Broadcasting the same edit to
@@ -958,7 +1062,7 @@ class AssetManager:
                 cls._submit_internal_script_change(path, catalog_event="modified")
             return result
 
-        effect_error = cls._compile_render_effect_runtime(path, guid)
+        effect_error = cls._compile_render_effect_runtime(path, guid, database=database)
         if effect_error:
             from infernux.lib import AssetMutationErrorCode
 
@@ -980,7 +1084,8 @@ class AssetManager:
             return result
 
         if has_shader_runtime:
-            error = native.reload_shader_runtime(path, previous_shader_id)
+            error = (native.reload_shader_runtime(path, previous_shader_id)
+                     if shader_reload_error is None else shader_reload_error)
             cls._publish_shader_compile_result(path, error, native)
             if error:
                 from infernux.lib import AssetMutationErrorCode
@@ -1002,7 +1107,8 @@ class AssetManager:
             # exception: their immutable volume generation is owned by the
             # loaded registry object and must advance in place on reimport.
             registry = cls._get_registry()
-            if registry and registry.is_loaded(guid) and not registry.reload_asset(guid):
+            if (registry and not runtime_already_reloaded and registry.is_loaded(guid)
+                    and not registry.reload_asset(guid)):
                 from infernux.lib import AssetMutationErrorCode
                 result.succeeded = False
                 result.error_code = AssetMutationErrorCode.RUNTIME_APPLY_FAILED
@@ -1040,20 +1146,152 @@ class AssetManager:
             cls._submit_internal_script_change(path, catalog_event="modified")
         return result
 
-    @staticmethod
-    def _publish_compile_diagnostic(path: str, error: str = "") -> None:
+    @classmethod
+    def _publish_compile_diagnostic(cls, path: str, error: str = "", *, line: int = 0,
+                                    key_path: str = "", summary: str = "") -> None:
         """Replace this source's diagnostic after one compiler result."""
-        Debug.clear_source_entries(path)
+        key = path_key(key_path or path)
+        cls._shader_refresh_diagnostics.discard(key)
         if error:
-            from datetime import datetime
-            from infernux.debug import DebugConsole, LogEntry, LogType
+            Debug.set_diagnostic("asset.compile", key, summary or error.splitlines()[0],
+                                 source_file=path, source_line=line, details=error)
+        else:
+            Debug.resolve_diagnostic("asset.compile", key)
 
-            DebugConsole.instance().log(LogEntry(
-                message=error,
-                log_type=LogType.ERROR,
-                timestamp=datetime.now(),
-                source_file=path,
-            ))
+    @classmethod
+    def _publish_shader_error(cls, path: str, error: str, diagnostics) -> None:
+        diagnostic = next((item for item in diagnostics if item["severity"] in {"error", "fatal error"}), None)
+        if diagnostic is None:
+            cls._publish_compile_diagnostic(path, error)
+        else:
+            cls._publish_compile_diagnostic(diagnostic["path"] or path, error, line=diagnostic["line"], key_path=path,
+                                             summary=diagnostic.get("message", ""))
+
+    @classmethod
+    def _publish_shader_import_failure(cls, path: str, result) -> bool:
+        diagnostics = result.shader_diagnostics
+        if not diagnostics:
+            return False
+        key = path_key(path)
+        # A watcher can finish preparing the same rejected draft after the
+        # refresh. Keep the diagnostic eligible for the next catalog result.
+        tracked_by_refresh = key in cls._shader_refresh_diagnostics
+        cls._shader_diagnostic_roots.pop(key, None)
+        cls._publish_shader_error(path, result.error, diagnostics)
+        if tracked_by_refresh:
+            cls._shader_refresh_diagnostics.add(key)
+        return True
+
+    @classmethod
+    def _clear_shader_refresh_diagnostics(cls, retained: set[str] | None = None) -> None:
+        stale = cls._shader_refresh_diagnostics - (retained or set())
+        for key in stale:
+            Debug.resolve_diagnostic("asset.compile", key)
+        cls._shader_refresh_diagnostics.difference_update(stale)
+
+    @classmethod
+    def _publish_catalog_shader_diagnostics(cls, diagnostics) -> None:
+        by_source = {}
+        for diagnostic in diagnostics:
+            path = diagnostic["path"]
+            by_source.setdefault(path_key(path), []).append(diagnostic)
+        cls._clear_shader_refresh_diagnostics(set(by_source))
+        for key, rows in by_source.items():
+            path = rows[0]["path"]
+            details = "\n".join(item["message"] for item in rows if item["message"])
+            cls._shader_diagnostic_roots.pop(key, None)
+            cls._publish_shader_error(path, details, rows)
+            cls._shader_refresh_diagnostics.add(key)
+
+    @classmethod
+    def _run_catalog_refresh(cls, complete: Callable[[], bool | None]) -> bool | None:
+        """Publish source diagnostics at the same boundary as a refresh result."""
+        from infernux.lib import ShaderCompilationError
+
+        try:
+            result = complete()
+        except ShaderCompilationError as error:
+            cls._publish_catalog_shader_diagnostics(error.diagnostics)
+            raise
+        if result is not False:
+            cls._clear_shader_refresh_diagnostics()
+            cls._publish_refreshed_shader_sources()
+        return result
+
+    @classmethod
+    def _publish_refreshed_shader_sources(cls) -> None:
+        database = cls._asset_database
+        if database is None:
+            return
+        changes = database._take_refreshed_shader_sources()
+        if not changes:
+            return
+        handler = cls._editor_shader_handler(database)
+        native = cls._native_engine()
+        live = {}
+        removed = []
+        for guid, path, previous_path in changes:
+            if not path:
+                if not database.get_path_from_guid(guid):
+                    cls._invalidate_shader_authoring_cache(previous_path)
+                    cls._rejected_refreshed_shader_sources.discard(guid)
+                    removed.append((guid, previous_path))
+                continue
+            if database.get_guid_from_path(path) != guid:
+                continue
+            cls._invalidate_shader_authoring_cache(path)
+            if previous_path:
+                cls._move_shader_diagnostics(previous_path, path)
+            live[guid] = (path, previous_path)
+        if live and native is not None and native.has_renderer:
+            pending = {guid for guid in cls._rejected_refreshed_shader_sources if database.get_path_from_guid(guid)}
+            cls._rejected_refreshed_shader_sources = pending
+            if handler is not None:
+                pending = pending | {guid for guid in handler.pending_refreshed_shader_sources()
+                                     if database.get_path_from_guid(guid)}
+            for group in native._group_refreshed_shader_sources(sorted(live.keys() | pending)):
+                # A corrected source retries the rest of its previously rejected material pair.
+                guid = next((key for key in group if key in live), None)
+                if guid is None:
+                    continue
+                path, previous_path = live[guid]
+                if handler is not None:
+                    handler.prepare_registered_shader(path, guid, previous_path=previous_path, refreshed_sources=group)
+                else:
+                    ticket = native._begin_shader_author_reload(path, refreshed_sources=group)
+                    error = native._try_commit_shader_author_reload(ticket, wait=True)
+                    if not ticket.superseded:
+                        cls._record_refreshed_shader_outcome(group, error)
+                        cls._publish_shader_compile_result(path, error, native)
+        for guid, previous_path in removed:
+            cls._retire_shader_source(previous_path, guid, database)
+
+    @classmethod
+    def _record_refreshed_shader_outcome(cls, sources, error: str) -> None:
+        if error:
+            cls._rejected_refreshed_shader_sources.update(sources)
+        else:
+            cls._rejected_refreshed_shader_sources.difference_update(sources)
+
+    @classmethod
+    def _finish_editor_catalog_refresh(cls, complete: Callable[[], bool | None]) -> None:
+        """Finish refresh observation while the editor can keep using its published catalog."""
+        from infernux.lib import ShaderCompilationError
+
+        try:
+            cls._run_catalog_refresh(complete)
+        except ShaderCompilationError:
+            # The rejected transaction left the previous catalog intact.
+            pass
+
+    @staticmethod
+    def _catalog_refresh_counts(database) -> dict[str, int]:
+        return {
+            "asset_count": int(database.asset_count),
+            "imported": int(database.last_refresh_imported_count),
+            "reused": int(database.last_refresh_reused_count),
+            "scanned": int(database.last_refresh_scanned_count),
+        }
 
     @classmethod
     def _publish_shader_compile_result(cls, path: str, error: str, native) -> None:
@@ -1061,13 +1299,16 @@ class AssetManager:
         sources = tuple(native._shader_reload_sources)
         roots = frozenset(path_key(source) for source in sources)
         key = path_key(path)
-        cls._publish_compile_diagnostic(path, error)
-        cls._shader_diagnostic_roots.pop(key, None)
         if error:
+            cls._publish_shader_error(path, error, native._shader_reload_diagnostics)
             if roots:
                 cls._shader_diagnostic_roots[key] = (path, roots)
+            else:
+                cls._shader_diagnostic_roots.pop(key, None)
             return
         Shader._record_runtime_publication(cls._asset_database, sources or (path,))
+        if key not in cls._shader_diagnostic_roots:
+            cls._publish_compile_diagnostic(path)
         for owner, (source, outstanding) in tuple(cls._shader_diagnostic_roots.items()):
             remaining = outstanding - roots
             if not remaining:
@@ -1077,7 +1318,7 @@ class AssetManager:
                 cls._shader_diagnostic_roots[owner] = (source, remaining)
 
     @classmethod
-    def _compile_render_effect_runtime(cls, path: str, guid: str) -> str:
+    def _compile_render_effect_runtime(cls, path: str, guid: str, *, database=None) -> str:
         """Compile and publish an effect artifact before notifying live users."""
         if os.path.splitext(path)[1].lower() not in RENDER_EFFECT_EXTENSIONS:
             return ""
@@ -1088,6 +1329,7 @@ class AssetManager:
                 RenderEffectArtifactRegistry,
             )
 
+            previous_error = RenderEffectArtifactRegistry.error(path, guid)
             artifact, document = RenderEffectArtifactRegistry.compile_and_publish(
                 path,
                 guid=guid,
@@ -1100,11 +1342,18 @@ class AssetManager:
                     file_path=path,
                     guid=guid,
                 )
+            if previous_error:
+                database = database if database is not None else cls._asset_database
+                clear_failure = getattr(database, "clear_runtime_load_failure", None)
+                if clear_failure is not None and clear_failure(guid):
+                    from infernux.core.asset_load_reporting import clear_asset_load_error
+
+                    clear_asset_load_error(path)
             cls._publish_compile_diagnostic(path)
             return ""
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            error = f"render effect compile failed; keeping last-known-good: {exc}"
-            cls._publish_compile_diagnostic(path, error)
+            error = f"render effect compile failed: {exc}"
+            cls._report_import_failure(path, error, guid=guid, database=database, runtime=True)
             return error
 
     @staticmethod
@@ -1117,6 +1366,7 @@ class AssetManager:
         return (
             os.path.splitext(path)[1].lower() in RENDER_EFFECT_EXTENSIONS
             or cls._is_particle_source(path)
+            or is_gpu_source(path)
         )
 
     @classmethod
@@ -1124,9 +1374,9 @@ class AssetManager:
         """Compile ParticleGraph/ParticleScript before publishing file changes."""
         if not cls._is_particle_source(path):
             return ""
-        try:
-            from infernux.particle.artifact import ParticleArtifactRegistry
+        from infernux.particle.artifact import ParticleArtifactRegistry, ParticleArtifactSuperseded
 
+        try:
             runtime_artifact_path = ""
             if database is not None:
                 from infernux.lib import ResourceType
@@ -1146,9 +1396,11 @@ class AssetManager:
             )
             cls._publish_compile_diagnostic(path)
             return ""
+        except ParticleArtifactSuperseded:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            error = f"particle compile failed; keeping last-known-good: {exc}"
-            cls._publish_compile_diagnostic(path, error)
+            error = f"particle compile failed: {exc}"
+            cls._report_import_failure(path, error, guid=guid, database=database, runtime=True)
             return error
 
     @classmethod
@@ -1162,6 +1414,13 @@ class AssetManager:
         """Publish one committed database consequence to Interaction Core."""
         if not path:
             return
+        from infernux.application import Application
+
+        if Application.is_player():
+            return
+        from infernux.core.asset_load_reporting import clear_asset_load_error
+
+        clear_asset_load_error(path)
         cls._invalidate_font_ui_cache(path)
         # Dropped mutation events desynchronize every listener (panels,
         # preload catalogs, undo); failures must surface.
@@ -1190,18 +1449,15 @@ class AssetManager:
     @staticmethod
     def _invalidate_shader_authoring_cache(path: str) -> None:
         """Publish shader catalog changes independently of runtime renderer state."""
-        if os.path.splitext(path)[1].lower() not in SHADER_SOURCE_EXTENSIONS:
+        if source_extension(path) not in SHADER_SOURCE_EXTENSIONS:
             return
-        try:
-            from infernux.engine.ui import inspector_shader_utils
+        from infernux.core._shader_catalog import bump_shader_property_generation
 
-            inspector_shader_utils.bump_shader_property_generation()
-        except ImportError:
-            pass
+        bump_shader_property_generation()
 
     @classmethod
     def _compile_shader_dependency_runtime(cls, path: str, previous_path: str = "") -> str:
-        if not any(os.path.splitext(source)[1].lower() in SHADER_DEPENDENCY_EXTENSIONS
+        if not any(source_extension(source) in SHADER_DEPENDENCY_EXTENSIONS
                    for source in (path, previous_path)):
             return ""
         native = cls._native_engine()
@@ -1209,11 +1465,54 @@ class AssetManager:
             return ""
         error = (native.reload_shader_runtime(path, "", previous_path) if previous_path
                  else native.reload_shader_runtime(path, ""))
-        if previous_path:
-            cls._publish_compile_diagnostic(previous_path)
-            cls._shader_diagnostic_roots.pop(path_key(previous_path), None)
         cls._publish_shader_compile_result(path, error, native)
         return error
+
+    @classmethod
+    def _move_shader_diagnostics(cls, old_path: str, new_path: str) -> None:
+        old, new = path_key(old_path), path_key(new_path)
+        if old == new:
+            return
+        cls._publish_compile_diagnostic(old_path)
+        cls._shader_diagnostic_roots.pop(old, None)
+        for key, (source, roots) in cls._shader_diagnostic_roots.items():
+            if old in roots:
+                cls._shader_diagnostic_roots[key] = (source, (roots - {old}) | {new})
+
+    @classmethod
+    def _retire_shader_source(cls, path: str, guid: str, database) -> None:
+        extension = source_extension(path)
+        if not guid or extension not in SHADER_SOURCE_EXTENSIONS:
+            return
+        # Published consumers keep their dependency edges until they accept a replacement.
+        registry = cls._get_registry()
+        published = (database.get_path_from_guid(consumer)
+                     for consumer in database.dependency_graph.get_dependents(guid)
+                     if registry is not None and registry.get_asset_version(consumer))
+        roots = frozenset(path_key(source) for source in published
+                          if source_extension(source) in SHADER_SOURCE_EXTENSIONS)
+        key = path_key(path)
+        if extension == ".frag.py":
+            cls._shader_diagnostic_roots.pop(key, None)
+            cls._publish_compile_diagnostic(path)
+            native = cls._native_engine()
+            if not roots or native is None or not native.has_renderer:
+                return
+            handler = cls._editor_shader_handler(database)
+            if handler is not None:
+                handler.prepare_registered_shader(path, guid, removed_surface=True)
+            else:
+                ticket = native._begin_shader_author_reload(path, guid)
+                error = native._try_commit_shader_author_reload(ticket, wait=True)
+                if not ticket.superseded and native._shader_reload_sources:
+                    cls._publish_shader_compile_result(native._shader_reload_sources[0], error, native)
+            return
+        if roots:
+            cls._shader_diagnostic_roots[key] = (path, roots)
+            cls._publish_compile_diagnostic(path, f"Shader dependency deleted: {os.path.basename(path)}")
+        else:
+            cls._shader_diagnostic_roots.pop(key, None)
+            cls._publish_compile_diagnostic(path)
 
     @classmethod
     def move_asset(
@@ -1233,6 +1532,22 @@ class AssetManager:
         Project workspace operations preflight and publish a complete relocation
         batch themselves, so they disable the per-entry interaction publication.
         """
+        return cls._move_asset(
+            old_path, new_path, database=database, suppress_watcher_echo=suppress_watcher_echo,
+            origin=origin, operation_id=operation_id, publish_interaction=publish_interaction,
+            write_scope=write_scope,
+        )
+
+    @classmethod
+    def _move_project_asset(cls, old_path: str, new_path: str, *, database=None, **options):
+        handler = cls._editor_shader_handler(database if database is not None else cls._asset_database)
+        if handler is None:
+            return cls.move_asset(old_path, new_path, database=database, **options)
+        return cls._move_asset(old_path, new_path, database=database, shader_handler=handler, **options)
+
+    @classmethod
+    def _move_asset(cls, old_path, new_path, *, database=None, suppress_watcher_echo=True, origin="system",
+                    operation_id="", publish_interaction=True, write_scope=None, shader_handler=None):
         asset_database = cls._mutation_database(database)
         guid = asset_database.get_guid_from_path(old_path)
         mutations = None
@@ -1258,6 +1573,7 @@ class AssetManager:
             new_path,
             guid=guid,
             suppress_watcher_echo=suppress_watcher_echo,
+            shader_handler=shader_handler,
         )
         if mutations is not None:
             if plan is not None:
@@ -1285,6 +1601,7 @@ class AssetManager:
         *,
         guid: str = "",
         suppress_watcher_echo: bool = True,
+        shader_handler=None,
     ) -> str:
         """Project a completed native catalog move into editor caches."""
         cls._invalidate_font_ui_cache(old_path)
@@ -1296,7 +1613,13 @@ class AssetManager:
         if suppress_watcher_echo:
             cls._suppress_watcher_echo("moved", old_path, new_path)
         cls._invalidate_shader_authoring_cache(old_path)
-        runtime_error = cls._compile_shader_dependency_runtime(new_path, old_path)
+        runtime_error = ""
+        if is_gpu_source(old_path) or is_gpu_source(new_path):
+            cls._move_shader_diagnostics(old_path, new_path)
+            if shader_handler is not None and cls._can_prepare_shader_move(old_path, new_path):
+                shader_handler.prepare_registered_shader(new_path, guid, previous_path=old_path)
+            else:
+                runtime_error = cls._compile_shader_dependency_runtime(new_path, old_path)
         if os.path.splitext(old_path)[1].lower() != os.path.splitext(new_path)[1].lower():
             cls._invalidate_shader_authoring_cache(new_path)
         cls._invalidate_project_panel_cache()
@@ -1310,6 +1633,12 @@ class AssetManager:
                 resources.reload_moved_script(old_path, new_path)
         return runtime_error
 
+    @staticmethod
+    def _can_prepare_shader_move(old_path: str, new_path: str) -> bool:
+        extension = source_extension(new_path)
+        return (extension in SHADER_EXTENSIONS | SHADER_DEPENDENCY_EXTENSIONS
+                and extension == source_extension(old_path))
+
     @classmethod
     def move_assets_batch(
         cls,
@@ -1320,6 +1649,18 @@ class AssetManager:
         write_scope=None,
     ):
         """Commit one native catalog batch, then project runtime consequences."""
+        return cls._move_assets_batch(moves, database=database, suppress_watcher_echo=suppress_watcher_echo,
+                                      write_scope=write_scope)
+
+    @classmethod
+    def _move_project_assets(cls, moves, *, database, write_scope=None):
+        handler = cls._editor_shader_handler(database)
+        if handler is None:
+            return cls.move_assets_batch(moves, database=database, write_scope=write_scope)
+        return cls._move_assets_batch(moves, database=database, write_scope=write_scope, shader_handler=handler)
+
+    @classmethod
+    def _move_assets_batch(cls, moves, *, database, suppress_watcher_echo=True, write_scope=None, shader_handler=None):
         asset_database = cls._mutation_database(database)
         pairs = tuple((str(old), str(new)) for old, new in moves)
         results = asset_database.move_assets_batch(pairs, write_scope=write_scope or PathWriteScope())
@@ -1331,6 +1672,7 @@ class AssetManager:
                 new_path,
                 guid=str(result.guid or ""),
                 suppress_watcher_echo=suppress_watcher_echo,
+                shader_handler=shader_handler,
             )
             if runtime_error:
                 from infernux.lib import AssetMutationErrorCode
@@ -1401,7 +1743,7 @@ class AssetManager:
         cls._invalidate_shader_authoring_cache(path)
         cls._invalidate_project_panel_cache()
         cls._publish_asset_content_change(path, "deleted", guid=guid)
-        cls._compile_shader_dependency_runtime(path)
+        cls._retire_shader_source(path, guid, asset_database)
         return result
 
     @classmethod
@@ -1497,14 +1839,18 @@ class AssetManager:
 
     @staticmethod
     def _file_state_signature(state: Any):
-        """Return the CAS identity without using modified time as ordering."""
+        """Return the exact published file revision, never a content-only match."""
         if state is None:
             return None
-        return bool(state.exists), int(state.size), int(state.content_hash)
+        revision = getattr(state, "file_revision", None)
+        return (
+            bool(state.exists), int(state.size), int(state.content_hash), revision,
+            getattr(state, "modified_ns", None) if revision is None else None,
+        )
 
     @classmethod
     def _capture_file_fingerprint(cls, file_path: str):
-        """Capture the same content identity used by native DocumentStore."""
+        """Capture the same file revision used by native DocumentStore."""
         from infernux.core.document_store import capture_document_file_state
 
         return cls._file_state_signature(capture_document_file_state(file_path))
@@ -1519,6 +1865,14 @@ class AssetManager:
         committed_state = record.ticket.committed_file_state
         if committed_state is None:
             return
+        try:
+            from infernux.core.document_store import DocumentStore
+
+            DocumentStore.record_self_write_state(record.file_path, committed_state)
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_suppressed("AssetManager._register_self_write_commit", exc)
         entries = cls._self_write_commits.setdefault(record.path, [])
         if any(entry.commit_token == record.commit_token for entry in entries):
             return
@@ -1530,6 +1884,40 @@ class AssetManager:
                 file_state=committed_state,
             )
         )
+        if len(entries) > 16:
+            del entries[:-16]
+
+    @classmethod
+    def register_external_controller_write(
+        cls,
+        file_path: str,
+        ticket: Any,
+        *,
+        document_id: str = "",
+        content_token: str = "",
+    ) -> None:
+        """Track an async DocumentStore ticket submitted by AuthoringDocumentController."""
+        normalized = path_key(file_path) if file_path else ""
+        if not normalized or ticket is None:
+            return
+        records = cls._pending_document_write_records.setdefault(normalized, [])
+        if any(r.ticket is ticket for r in records):
+            return
+        generation = getattr(ticket, "generation", 0)
+        commit_token = f"authoring:{document_id or normalized}:{generation}"
+        records.append(
+            _PendingDocumentWrite(
+                path=normalized,
+                file_path=str(file_path),
+                ticket=ticket,
+                edit_revision=0,
+                document_id=str(document_id or ""),
+                commit_token=commit_token,
+                content_token=str(content_token or ""),
+            )
+        )
+        if len(records) > 16:
+            del records[:-16]
 
     @classmethod
     def register_local_commit(
@@ -1583,6 +1971,16 @@ class AssetManager:
                 file_state=file_state,
             )
         )
+        if len(entries) > 16:
+            del entries[:-16]
+        try:
+            from infernux.core.document_store import DocumentStore
+
+            DocumentStore.record_self_write_state(file_path, file_state)
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_suppressed("AssetManager._register_self_write_commit", exc)
         return file_state
 
     @classmethod
@@ -1609,8 +2007,16 @@ class AssetManager:
         normalized = path_key(file_path) if file_path else ""
         if not normalized:
             return "none"
+        try:
+            from infernux.core.document_store import DocumentStore
+
+            in_flight_native = DocumentStore.has_in_flight_write(file_path)
+        except Exception:
+            in_flight_native = False
         if cls._acknowledge_self_write(normalized, file_path):
             return "ack"
+        if in_flight_native:
+            return "pending"
         records = cls._pending_document_write_records.get(normalized, ())
         for record in records:
             ticket = record.ticket
@@ -1641,19 +2047,24 @@ class AssetManager:
 
     @classmethod
     def _acknowledge_self_write(cls, normalized: str, file_path: str) -> bool:
-        """Consume an exact self-write fingerprint, never by elapsed time."""
+        """Match an exact published revision, including duplicate delayed notifications."""
+        try:
+            from infernux.core.document_store import DocumentStore
+
+            if DocumentStore.is_current_disk_self_write(file_path):
+                return True
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_suppressed("AssetManager._register_self_write_commit", exc)
         entries = cls._self_write_commits.get(normalized, ())
         if not entries:
             return False
-        for entry in entries:
+        for entry in reversed(entries):
             if cls._file_state_matches(file_path, entry.file_state):
-                # Keep the exact committed fingerprint alive: Windows can
-                # deliver several notifications for one atomic replace, and
-                # every duplicate must be acknowledged without a time window.
+                # Keep the 16-commit ring alive across burst edits and duplicate
+                # Windows ReadDirectoryChangesW notifications.
                 return True
-        # The path no longer contains the committed bytes.  Let the event pass
-        # through as a real external edit rather than swallowing it.
-        cls._self_write_commits.pop(normalized, None)
         return False
 
     @classmethod
@@ -1682,6 +2093,14 @@ class AssetManager:
             except (ImportError, OSError, RuntimeError, ValueError):
                 pass
         cls._self_write_commits.pop(normalized, None)
+        try:
+            from infernux.core.document_store import DocumentStore
+
+            DocumentStore.clear_self_write_history(file_path)
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_suppressed("AssetManager._register_self_write_commit", exc)
 
     @classmethod
     def note_asset_edit(
@@ -1882,6 +2301,7 @@ class AssetManager:
             requested_write_revision=requested_revision,
             commit_token=commit_token,
             content_token=content_token,
+            file_path=str(file_path),
             imported_disk_revision=state.imported_disk_revision,
             callback=callback,
         )
@@ -1934,6 +2354,10 @@ class AssetManager:
                 cls._pending_document_write_records[path] = remaining
             else:
                 cls._pending_document_write_records.pop(path, None)
+
+        from infernux.renderstack.render_effect_compiler import RenderEffectArtifactRegistry
+
+        RenderEffectArtifactRegistry.refresh_editor_sources()
 
     @classmethod
     def _save_render_effect_resource(cls, resource_obj):
@@ -2008,12 +2432,9 @@ class AssetManager:
             cls._prime_material_preview(path, material_json)
         cls.invalidate_path(path)
         cls._invalidate_material_ui_cache(path)
-        if not cls.has_pending_local_revision(path):
-            from infernux.engine.ui.asset_resource_preview import (
-                invalidate_live_material_preview,
-            )
-
-            invalidate_live_material_preview(path)
+        observer = asset_editor_observer()
+        if observer is not None and not cls.has_pending_local_revision(path):
+            observer.invalidate_live_material_preview(path)
 
     @classmethod
     def _save_animclip_resource(cls, resource_obj):
@@ -2055,6 +2476,8 @@ class AssetManager:
         if key is not None:
             record = cls._scheduled_saves.get(key)
             if not record:
+                if not cls._pending_document_write_records:
+                    return False
                 # A runtime owner (for example RenderEffect.flush()) may have
                 # submitted the shared path before its Inspector controller
                 # reaches the footer in the same frame. Return that exact
@@ -2169,15 +2592,25 @@ class AssetManager:
         return path if path else None
 
     @classmethod
+    def _current_asset_error(cls, guid: str) -> str:
+        from infernux.application import Application
+
+        if not guid or Application.is_player():
+            return ""
+        lookup = getattr(cls._asset_database, "get_import_error", None)
+        return str(lookup(guid) or "") if lookup is not None else ""
+
+    @classmethod
     def _get_cached(cls, guid: str) -> Optional[Any]:
-        play_cache = cls._play_data_asset_cache
+        play_cache = cls._runtime_data_asset_cache()
         if play_cache is not None:
             isolated = play_cache.get(guid)
             if isolated is not None:
                 return isolated
-        # Strong texture cache (never GC'd until explicit invalidation)
+        # Bounded LRU texture cache (move_to_end on hit)
         tex = cls._texture_cache.get(guid)
         if tex is not None:
+            cls._texture_cache.move_to_end(guid)
             return tex
         ref = cls._cache.get(guid)
         if ref is not None:
@@ -2206,7 +2639,7 @@ class AssetManager:
 
     @classmethod
     def _put_cache(cls, guid: str, asset) -> None:
-        play_cache = cls._play_data_asset_cache
+        play_cache = cls._runtime_data_asset_cache()
         if play_cache is not None:
             from infernux.core.data_asset import DataAsset
 
@@ -2216,6 +2649,9 @@ class AssetManager:
                 return
         if isinstance(asset, Texture):
             cls._texture_cache[guid] = asset
+            cls._texture_cache.move_to_end(guid)
+            while len(cls._texture_cache) > cls._MAX_TEXTURE_CACHE_ENTRIES:
+                cls._texture_cache.popitem(last=False)
         try:
             cls._cache[guid] = weakref.ref(asset)
         except TypeError:
@@ -2239,7 +2675,7 @@ class AssetManager:
             return Material
         if ext in IMAGE_EXTENSIONS:
             return Texture
-        if ext in SHADER_EXTENSIONS:
+        if ext in SHADER_SOURCE_EXTENSIONS:
             return Shader
         if ext in AUDIO_EXTENSIONS:
             return AudioClip
@@ -2319,6 +2755,7 @@ class AssetManager:
                     artifact, document = RenderEffectArtifactRegistry.compile_and_publish(
                         path,
                         guid=guid,
+                        replace_live_document=False,
                     )
                     cls._publish_compile_diagnostic(path)
                 if isinstance(document, RenderEffectAsset):
@@ -2377,16 +2814,18 @@ class AssetManager:
         if max_items is not None and max_items < 1:
             raise ValueError("max_items must be positive or None")
         with cls._pending_gpu_texture_reloads_lock:
+            if not cls._pending_gpu_texture_reloads:
+                return 0
             if paths is None:
-                keys = list(cls._pending_gpu_texture_reloads)
+                keys = list(islice(cls._pending_gpu_texture_reloads, max_items))
             else:
                 keys = []
                 for path in paths:
                     key = cls._normalize_asset_path(path) or path_key(path)
                     if key in cls._pending_gpu_texture_reloads and key not in keys:
                         keys.append(key)
-            if max_items is not None:
-                keys = keys[:max_items]
+                        if len(keys) == max_items:
+                            break
             pending = [
                 cls._pending_gpu_texture_reloads.pop(key)
                 for key in keys
@@ -2433,15 +2872,24 @@ class AssetManager:
         *,
         match_any: bool = False,
     ) -> None:
-        key = cls._watcher_echo_key(event_type, path, destination)
         if match_any:
             fingerprint = None
         else:
             target = destination if event_type == "moved" else path
             fingerprint = cls._capture_file_fingerprint(target)
+        cls._remember_watcher_echo(event_type, path, destination, fingerprint)
+
+    @classmethod
+    def _remember_watcher_echo(cls, event_type, path, destination, fingerprint):
         # Keep the exact fingerprint until the watcher presents it. A delayed
         # notification is a self-write only when its committed bytes match.
+        key = cls._watcher_echo_key(event_type, path, destination)
         cls._watcher_echo_suppression[key] = fingerprint
+        if event_type == "moved":
+            # The watcher can see the catalog after relocation and submit this
+            # rename as a write at the destination because the source is gone.
+            destination_key = cls._watcher_echo_key("modified", destination)
+            cls._watcher_echo_suppression[destination_key] = fingerprint
 
     @classmethod
     def is_watcher_echo_suppressed(cls, event_type: str, path: str, destination: str = "") -> bool:
@@ -2561,27 +3009,22 @@ class AssetManager:
 
         from infernux.ui import get_shared_cache
         cache = get_shared_cache()
-        for ident in identifiers:
-            if ident:
-                cache.invalidate(ident)
-
         native = cls._native_engine()
+        if guid:
+            cache.release_imported(native, (guid,))
+        for ident in identifiers:
+            if ident and ident != guid:
+                cache.invalidate(ident)
 
         if native is not None:
             for ident in identifiers:
                 if ident:
                     native.invalidate_texture_preview_task(f"ui_img|{ident}")
 
-        from infernux.engine.ui.asset_resource_preview import invalidate_resource_preview
-        invalidate_resource_preview(path)
-
-        from infernux.engine.ui.window_manager import WindowManager
-        wm = WindowManager.instance()
-        if wm is not None:
-            for panel in list(getattr(wm, "_window_instances", {}).values()):
-                invalidate = getattr(panel, "invalidate_texture_thumbnail", None)
-                if callable(invalidate):
-                    invalidate(path)
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_resource_preview(path)
+            observer.invalidate_texture_thumbnail(path)
 
     @classmethod
     def _invalidate_material_ui_cache(cls, path: str) -> None:
@@ -2589,21 +3032,13 @@ class AssetManager:
         if not path:
             return
 
-        # NOTE: We intentionally do NOT call invalidate_resource_preview() here.
-        # The C++ preview system is stamp-driven: the Inspector updates its
-        # cache_tag (and thus the stamp) 120 ms after editing settles, which
-        # naturally re-schedules a render.  The ProjectPanel detects mtime
-        # changes after each file save.  Forcing a C++ readyStamp reset on
-        # every save was causing unnecessary GPU render-pass stalls during
-        # continuous slider dragging.
+        # The Inspector changes the native preview stamp 120 ms after edits settle.
+        # The Project panel detects file timestamp changes after saving.
+        # Both paths schedule their own preview updates.
 
-        from infernux.engine.ui.window_manager import WindowManager
-        wm = WindowManager.instance()
-        if wm is not None:
-            for panel in list(getattr(wm, "_window_instances", {}).values()):
-                invalidate = getattr(panel, "invalidate_material_thumbnail", None)
-                if callable(invalidate):
-                    invalidate(path)
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_material_thumbnail(path)
 
     @classmethod
     def _remove_material_pipeline(cls, material_key: str) -> None:

@@ -39,11 +39,11 @@ def _get_width_curve(cpp):
     curve = AnimationCurve(pre_wrap=wrap_names[int(cpp.width_curve_pre_wrap)],
                            post_wrap=wrap_names[int(cpp.width_curve_post_wrap)])
     curve._replace_stored_keys(
-        (
+        
             Keyframe(key.time, key.value, key.in_tangent, key.out_tangent,
                      key.in_weight, key.out_weight, key.weighted_mode)
             for key in cpp.width_curve
-        )
+        
     )
     return curve
 

@@ -9,8 +9,8 @@ Replaces :class:`EditorBootstrap` with a stripped-down path that:
   5. Registers the fullscreen PlayerGUI (with optional splash sequence)
   6. Loads the first BuildManifest scene (or a Supervisor-approved Debug
      validation scene)
-  7. Leaves the scene loaded but not playing. The native window stays hidden
-     during engine loading; Play starts after an optional project splash
+  7. Starts the frame loop, services the initial scene's dependencies and
+     prepares later scenes while the Player runs
 
 No undo, no selection, no hierarchy, no inspector, no docking layout.
 """
@@ -57,6 +57,7 @@ class PlayerBootstrap:
         window_icon: str = "",
         window_resizable: bool = True,
         render_output: Optional[dict] = None,
+        gpu_physics: Optional[dict] = None,
     ):
         self.project_path = project_path
         self.engine_log_level = engine_log_level
@@ -69,6 +70,7 @@ class PlayerBootstrap:
         self.window_icon = window_icon
         self.window_resizable = window_resizable
         self.render_output = render_output
+        self._gpu_physics = gpu_physics or {}
         self.engine: Optional[Engine] = None
         self.runtime_session = None
         self._player_gui: Optional[PlayerGUI] = None
@@ -79,7 +81,7 @@ class PlayerBootstrap:
 
     # ── Public entry point ─────────────────────────────────────────────
 
-    def run(self):
+    def run(self, *, prepare_runtime_modules=None):
         """Execute all bootstrap phases and start the main loop."""
         startup_started = time.perf_counter()
         phase_started = startup_started
@@ -94,9 +96,10 @@ class PlayerBootstrap:
         phase("force player mode", self._force_player_mode)
         phase("load runtime contract", self._load_runtime_contract)
         phase("initialize engine", self._init_engine)
-        phase("prewarm builtin GPU pipelines", self._prewarm_builtin_pipelines)
         phase("load runtime asset catalog", self._load_runtime_asset_catalog)
         self._pump_startup_events()
+        if prepare_runtime_modules is not None:
+            phase("activate native runtime modules", prepare_runtime_modules)
         phase("create runtime managers", self._create_managers)
         self._pump_startup_events()
         # Preloads may resolve cooked assets before any scene is loaded.
@@ -107,62 +110,19 @@ class PlayerBootstrap:
         phase("register player GUI", self._register_player_gui)
         self._pump_startup_events()
         phase("schedule initial scene", self._load_initial_scene)
-        if self.engine is not None:
-            phase("prepare runtime scripts", self.engine.prepare_startup_refresh)
         self._pump_startup_events()
-        # Splash products activate from PlayerGUI after the authored splash.
-        if not self.splash_items:
-            phase("activate runtime scene", self._enter_play_mode)
-            self._pump_startup_events()
-        phase("finish project CPU and GPU declarations", self._finish_project_warmup)
         _plog(
             f"[Startup] bootstrap ready: "
             f"{(time.perf_counter() - startup_started) * 1000.0:.1f} ms"
         )
 
-    def _prewarm_builtin_pipelines(self) -> None:
-        """Build the builtin material pipelines before Player is visible."""
-        if self.engine is None:
-            raise RuntimeError("Player GPU pipeline prewarm requires an Engine")
-        native = self.engine.get_native_engine()
-        if native is None:
-            raise RuntimeError("Player GPU pipeline prewarm requires a native Engine")
-        from infernux.lib import AssetRegistry
-
-        registry = AssetRegistry.instance()
-        for name in ("DefaultLit", "SkyboxProcedural"):
-            material = registry.get_builtin_material(name)
-            if material is None:
-                raise RuntimeError(f"Required builtin material is unavailable: {name}")
-            if name == "SkyboxProcedural":
-                native.refresh_material_pipeline(material)
-        _plog(
-            "[Startup] builtin GPU material pipelines prewarmed "
-            "default_lit=engine-init skybox=explicit"
-        )
-
     def _schedule_project_warmup(self) -> None:
-        """Queue build-selected declarations for post-present materialization."""
-        from infernux.engine.startup_warmup import create_player_startup_warmup
-
+        """Choose declarations that each Player world prepares before publication."""
         if self.runtime_session is None:
             raise RuntimeError("Player startup warmup requires a runtime session")
-        self.runtime_session.schedule_startup_warmup(
-            create_player_startup_warmup(project_path=self.project_path)
-        )
-
-    def _finish_project_warmup(self) -> None:
-        """Finish the build-authored queue before the Player becomes interactive."""
-        runtime_session = self.runtime_session
-        engine = self.engine
-        if runtime_session is None or engine is None:
-            raise RuntimeError("Player startup warmup requires an initialized runtime")
-        while not runtime_session.pump_startup_warmup():
-            pump = getattr(engine, "pump_events", None)
-            if callable(pump) and pump() is False:
-                raise RuntimeError("Player startup cancelled")
-            # Yield the GIL when only the CPU declaration worker remains.
-            time.sleep(0.001)
+        gpu_archive = (os.path.join(self.project_path, "Library", "ShaderPrograms", "InxPhyGpu.bin")
+                       if self._gpu_physics.get("required") else None)
+        self.runtime_session.configure_startup_warmup(self.project_path, gpu_archive)
 
     @staticmethod
     def _force_player_mode() -> None:
@@ -231,6 +191,11 @@ class PlayerBootstrap:
         self._runtime_manifest = runtime_manifest
         self._runtime_manifest_document = manifest
         self._runtime_package_root = required_root
+        # Match the cook layout before the renderer can request its first material.
+        _resources._player_shader_root = (
+            os.path.join(self.project_path, "infernux", "resources", "shaders")
+            if layout == "platform_native_packages" else None
+        )
 
     def _load_runtime_asset_catalog(self) -> None:
         """Load the immutable asset catalog before revealing the game window."""
@@ -281,9 +246,10 @@ class PlayerBootstrap:
         records_path = os.path.join(
             self.project_path, "Library", "RuntimeAssetRecords.json"
         )
+        from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
         try:
-            with open(records_path, "r", encoding="utf-8") as records_stream:
-                asset_records = json.load(records_stream)
+            asset_records = read_project_json(records_path)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Player runtime asset records are unreadable") from exc
         if (
@@ -430,16 +396,8 @@ class PlayerBootstrap:
         if self.window_icon:
             os.environ["_INFERNUX_PLAYER_WINDOW_ICON"] = self.window_icon
 
-        # For windowed mode, use the requested size;
-        # for fullscreen borderless, start at a default size — native
-        # Init() applies borderless fullscreen from the environment.
-        if self.display_mode == "windowed":
-            w, h = self.window_width, self.window_height
-        else:
-            w, h = 1920, 1080
-
         self.engine.init_renderer(
-            width=w, height=h, project_path=self.project_path
+            width=self.window_width, height=self.window_height, project_path=self.project_path
         )
         native = self.engine.get_native_engine()
         if native is not None:
@@ -465,7 +423,12 @@ class PlayerBootstrap:
         # single full-screen renderable, so the editor docking system is waste.
         self.engine.set_gui_player_mode(True)
 
-        self.engine.set_gui_font(_resources.engine_font_path, 18)
+        self.engine.set_gui_fonts(
+            _resources.engine_ui_font_path,
+            _resources.engine_font_cjk_path,
+            _resources.engine_mono_font_path,
+            18,
+        )
         self._pump_startup_events()
 
     def _pump_startup_events(self) -> None:
@@ -476,9 +439,6 @@ class PlayerBootstrap:
         pump = getattr(engine, "pump_events", None)
         if callable(pump) and pump() is False:
             raise RuntimeError("Player startup cancelled")
-        runtime_session = self.runtime_session
-        if runtime_session is not None:
-            runtime_session.pump_startup_warmup()
 
     def _load_plugins(self) -> None:
         from infernux.plugins import PluginManager
@@ -542,6 +502,7 @@ class PlayerBootstrap:
             data_root=self.project_path,
             control_channel=control_channel,
             activate_play=self._activate_initial_scene_for_play,
+            startup_ready=lambda: self.runtime_session.startup_ready,
             render_output=self.render_output,
         )
         self.engine.register_gui("player_gui", self._player_gui)
@@ -574,7 +535,7 @@ class PlayerBootstrap:
         # resource identity and make packaged scene loading dependent on paths.
         if (
             self.runtime_session is None
-            or not self.runtime_session.load_scene(first_scene_guid)
+            or not self.runtime_session.queue_initial_scene(first_scene_guid)
         ):
             detail = (
                 str(getattr(self.runtime_session, "last_scene_error", ""))
@@ -585,11 +546,6 @@ class PlayerBootstrap:
                 f"Failed to load initial scene GUID {first_scene_guid}: "
                 f"{detail or 'scene transaction rejected the document'}"
             )
-
-    def _enter_play_mode(self):
-        """Activate the loaded Player scene once the window can present it."""
-        if not self._activate_initial_scene_for_play():
-            raise RuntimeError("Cannot activate the initial Player scene")
 
     def _activate_initial_scene_for_play(self):
         """Start the freshly loaded scene without rebuilding it a second time."""

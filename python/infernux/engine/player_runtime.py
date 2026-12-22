@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import time
 from typing import TYPE_CHECKING, Any, Optional
 
 from infernux.application import ContentPublication
 from infernux.debug import Debug
 from infernux.engine.player_scene import PlayerSceneService
-from infernux.timing import Time
+from infernux.engine.work_runtime import WorkRuntime
 
 if TYPE_CHECKING:
     from infernux.engine.player_service_graph import (
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
     )
 
 
-class PlayerRuntimeSession:
+class PlayerRuntimeSession(WorkRuntime):
     """Own the standalone Player scene without editor document services."""
 
     def __init__(
@@ -29,12 +28,19 @@ class PlayerRuntimeSession:
         native_engine: Any = None,
         scheduler: Any = None,
         scene_service: Any = None,
+        frame_work: Any = None,
+        initial_world_count: int = 1,
     ):
         from infernux.engine.runtime_dispatch import bind_runtime_dispatch_owner
 
         bind_runtime_dispatch_owner()
         self._asset_database = asset_database
         self._native_engine = native_engine
+        if frame_work is None:
+            from infernux.lib import _Infernux
+
+            frame_work = native_engine.frame_work if native_engine is not None else _Infernux._FrameWorkOwner()
+        self._initialize_work_runtime(frame_work, accepting=True)
         if scheduler is None:
             from infernux.components._component_lifecycle import RuntimeExecutionScheduler
 
@@ -45,31 +51,70 @@ class PlayerRuntimeSession:
             native_engine=native_engine,
         )
         self._scene_service_installed = False
+        self._compilation = None
+        self._startup_physics_ready = False
+        self._startup_gpu_archive = None
+        self._runtime_world_session = None
+        self._runtime_world_id = None
+        if type(initial_world_count) is not int or initial_world_count < 1:
+            raise ValueError('Player initial world count must be a positive integer')
+        self._initial_world_count = initial_world_count
         self._runtime_manifest: Optional[RuntimeProductManifest] = None
         self._runtime_catalog: Optional[PlayerRuntimeAssetCatalog] = None
         self._content_workspace: Optional[tempfile.TemporaryDirectory] = None
         self._pending_content: Optional[tuple[ContentPublication, str]] = None
         self._content_roots: tuple[str, ...] = ()
         self._state = "stopped"
-        self._last_frame_time = time.perf_counter()
+        self._activation = None
+        self._initial_scene_loading = False
         self._membership_warmup_frames = 0
-        self._startup_warmup = None
+        self._startup_warmup_records = ()
 
-    def schedule_startup_warmup(self, warmup: Any) -> None:
-        """Install the post-present warmup queue before the native loop starts."""
-        if self._startup_warmup is not None:
-            raise RuntimeError("Player startup warmup is already scheduled")
-        self._startup_warmup = warmup
+    @property
+    def initial_world_count(self) -> int:
+        """Packaged launch quantity; Editor temporary Play quantity is separate."""
+        return self._initial_world_count
 
-    def pump_startup_warmup(self) -> bool:
-        """Advance the bounded startup queue and report when it is drained."""
-        warmup = self._startup_warmup
-        if warmup is None:
-            return True
-        if warmup.pump():
-            self._startup_warmup = None
-            return True
-        return False
+    @initial_world_count.setter
+    def initial_world_count(self, count: int):
+        if type(count) is not int or count < 1:
+            raise ValueError('Player initial world count must be a positive integer')
+        if self._state != 'stopped':
+            raise RuntimeError('set the Player initial count before activation')
+        self._initial_world_count = count
+
+    def _current_scene_service(self):
+        from infernux.engine.runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        if domain is None and self.is_playing:
+            from infernux.application import Application
+            from infernux.lib import SceneManager
+            identities = SceneManager.instance()._runtime_world_ids
+            if not identities:
+                return None
+            domain = Application._current_engine()._world_runtimes[int(identities[0])]
+        return domain.scene_loads._runtime_scene_service if domain is not None else self._scene_service
+
+    def _request_full_speed_frame(self):
+        # Browser frames already run continuously; desktop sessions borrow the
+        # native loop's wake operation instead of creating a second driver.
+        if self._native_engine is not None:
+            self._native_engine.request_full_speed_frame()
+
+    def configure_startup_warmup(self, project_path: str, gpu_archive=None) -> None:
+        from pathlib import Path
+
+        from infernux.engine.platform_player_bootstrap import read_project_json
+        from infernux.engine.player_compilation import PlayerCompilation, SCENE_COMPILATION_FILENAME
+        from infernux.engine.startup_warmup import player_startup_warmup_records
+
+        self._startup_warmup_records = player_startup_warmup_records(project_path)
+        plans = read_project_json(Path(project_path, "Library", SCENE_COMPILATION_FILENAME))
+        self._compilation = PlayerCompilation(self._native_engine, self._runtime_catalog, plans,
+                                              self._startup_warmup_records)
+        self._startup_gpu_archive = gpu_archive
+        self._startup_physics_ready = self._compilation.physics_ready = gpu_archive is None
+        self._scene_service.configure_compilation(self._compilation)
 
     def _refresh_execution_membership(self) -> None:
         # Defer the registry scan to the scheduler's next safe point.  Calling
@@ -79,8 +124,8 @@ class PlayerRuntimeSession:
         # The native pre-scene callback may run while a frame transaction is
         # active.  Only mark the registry scan here; the scheduler consumes it
         # at its next owner safe point and publishes the immutable phase plan.
-        scheduler = self._execution_scheduler
-        scheduler._registry_scan_pending = True
+        scheduler = self.execution_scheduler
+        scheduler._mark_scene_membership_dirty()
         # Advertise that Python work exists immediately.  This only changes
         # the cheap native gate; the phase counts are published by
         # ``prepare_frame`` at the next owner safe point.
@@ -101,16 +146,26 @@ class PlayerRuntimeSession:
 
     @property
     def active_scene_path(self) -> Optional[str]:
-        return self._scene_service.active_scene_path
+        service = self._current_scene_service()
+        return service.active_scene_path if service is not None else None
 
     @property
     def last_scene_error(self) -> str:
-        return str(getattr(self._scene_service, "last_error", ""))
+        service = self._current_scene_service()
+        return str(service.last_error) if service is not None else ""
 
     @property
     def execution_scheduler(self) -> Any:
         """Return the shared on-demand phase-plan service for diagnostics."""
-        return self._execution_scheduler
+        from infernux.engine.runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        if domain is None and self.is_playing:
+            from infernux.application import Application
+            from infernux.lib import SceneManager
+            identities = SceneManager.instance()._runtime_world_ids
+            return (Application._current_engine()._world_runtimes[int(identities[0])].scheduler
+                    if identities else None)
+        return domain.scheduler if domain is not None else self._execution_scheduler
 
     def get_asset_database(self) -> Any:
         """Return the Player's already-published runtime asset database.
@@ -123,6 +178,10 @@ class PlayerRuntimeSession:
         if self._asset_database is None:
             raise RuntimeError("Player runtime asset database is not configured")
         return self._asset_database
+
+    def get_native_engine(self) -> Any:
+        """Return the desktop host, or None for a platform-owned frame loop."""
+        return self._native_engine
 
     @property
     def runtime_manifest(self) -> Optional[RuntimeProductManifest]:
@@ -208,7 +267,7 @@ class PlayerRuntimeSession:
         if self._pending_content is None:
             return
         from infernux.engine.player_service_graph import PlayerRuntimeAssetCatalog
-        from infernux.engine.platform_player_bootstrap import _parse_package_index
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, _parse_package_index
         from infernux.engine.project_context import (
             get_script_module_name,
             set_runtime_content_roots,
@@ -252,12 +311,23 @@ class PlayerRuntimeSession:
             asset_guids = tuple(sorted(guids))
             scene_guids = tuple(guid for guid in asset_guids if incoming.resolve_scene(guid) is not None)
             roots = (*self._content_roots, incoming.project_root)
+            _materialize_project_files(modules.values())
 
             # Both candidates have been validated. Commit the catalogs on the
             # same owner boundary before dispatching any scene or script work.
             types.publish()
             database._publish_runtime_asset_catalog()
             self._scene_service.bind_runtime_catalog(merged)
+            if self._runtime_world_session is not None:
+                from infernux.lib import SceneManager
+                from infernux.application import Application
+                engine = Application._current_engine()
+                for handle in SceneManager.instance()._managed_runtime_world_handles:
+                    domain = engine._world_runtimes.get(int(handle.id))
+                    if domain is not None and handle.state in {'preparing', 'ready'}:
+                        service = domain.scene_loads._runtime_scene_service
+                        if service is not None:
+                            service.bind_runtime_catalog(merged)
             self._set_runtime_catalog(merged)
             set_runtime_content_roots(roots, modules)
             self._content_roots = roots
@@ -291,6 +361,17 @@ class PlayerRuntimeSession:
         if self._runtime_manifest is None or self._runtime_catalog is None:
             Debug.log_error("Player scene load rejected: runtime contract is not configured")
             return False
+        if self.is_playing:
+            from infernux.lib import SceneManager, _Infernux
+            manager = SceneManager.instance()
+            identities = manager._runtime_world_ids
+            if not identities:
+                raise RuntimeError('Player scene load requires a published world')
+            identity = int(manager._current_runtime_world_id)
+            if identity == int(manager._authoring_runtime_world_id):
+                identity = int(identities[0])
+            with _Infernux._RuntimeWorldScope(identity):
+                return bool(self._current_scene_service().request_load(path))
         loaded = bool(
             self._scene_service.load_initial(path, on_tick=self._pump_startup_events)
         )
@@ -306,8 +387,56 @@ class PlayerRuntimeSession:
         if callable(pump) and pump() is False:
             raise RuntimeError("Player startup cancelled")
 
+    def queue_initial_scene(self, guid: str) -> bool:
+        self._initial_scene_loading = self._scene_service.request_prepared_load(guid, start_for_play=False)
+        return self._initial_scene_loading
+
+    @property
+    def initial_scene_loaded(self) -> bool:
+        return not self._initial_scene_loading and self._scene_service.active_scene_path is not None
+
+    @property
+    def startup_ready(self) -> bool:
+        if not self.initial_scene_loaded:
+            return False
+        if not getattr(self._native_engine, "has_renderer", False):
+            return True
+
+        from infernux.lib import PhysicsBackend, SceneManager
+
+        manager = SceneManager.instance()
+        scene = manager.get_active_scene()
+        if scene.physics_backend == PhysicsBackend.GPU and not self._startup_physics_ready:
+            return False
+        screen = self._native_engine._game_screen_status(manager._authoring_runtime_world_id)
+        if screen["error"]:
+            raise RuntimeError(f"Player startup screen failed: {screen['error']}")
+        return bool(screen["no_camera"] or screen["completed_sequence"])
+
     def activate(self) -> bool:
-        """Start the loaded scene without creating an editor play snapshot."""
+        """Accept activation; cold Worlds and real GPU init use the existing Host service."""
+        if self._activation is not None or self._state != 'stopped':
+            return False
+        self._activation = self._activate_steps()
+        self._state = 'starting'
+        self._advance_activation()
+        return self._state in {'starting', 'playing'}
+
+    def _advance_activation(self):
+        if self._activation is None:
+            return
+        try:
+            next(self._activation)
+        except StopIteration:
+            self._activation = None
+            if self._state != 'playing':
+                self._state = 'stopped'
+        except BaseException:
+            self._activation = None
+            raise
+
+    def _activate_steps(self):
+        """Start the loaded scene after restored participants are actually ready."""
         if self._runtime_manifest is None or self._runtime_catalog is None:
             Debug.log_error("Player activation rejected: runtime contract is not configured")
             return False
@@ -317,8 +446,6 @@ class PlayerRuntimeSession:
         if scene is None:
             Debug.log_warning("Player cannot start without an active scene")
             return False
-        Time._reset()
-        self._last_frame_time = time.perf_counter()
         from infernux.lib import _Infernux as native_module
 
         if getattr(native_module, "__runtime_profile__", "desktop") != "web-player":
@@ -327,37 +454,52 @@ class PlayerRuntimeSession:
             RenderStack.clear_active_instance()
         from infernux.scene import SceneManager as RuntimeSceneManager
 
-        # Install the packaged scene owner before native ``play()`` dispatches
-        # Awake/Start.  Startup scripts are allowed to prepare or load another
-        # BuildSettings scene immediately; those logical authoring paths only
-        # become loadable through the RuntimeAssetCatalog-backed service.
-        RuntimeSceneManager.install_runtime_service(self._scene_service)
-        self._scene_service_installed = True
+        from infernux.application import Application
+        from infernux.engine.runtime_worlds import (
+            RuntimeWorldSession, RuntimeWorldInitializationCancelled,
+            capture_runtime_sources,
+        )
+        engine = Application._current_engine()
+        startup_records = (self._compilation.warmup_records(self._scene_service.active_scene_path)
+                           if self._compilation is not None else self._startup_warmup_records)
+        session = RuntimeWorldSession(engine, capture_runtime_sources(), scene_service=self._scene_service,
+                                      player_startup_records=startup_records)
+        self._runtime_world_session = session
+        identity = None
         try:
-            scene.set_playing(True)
-            self._refresh_loaded_scene(scene)
-            self._refresh_execution_membership()
-            SceneManager.instance().play()
-            # SceneManager.Play() publishes Start callbacks and may materialize
-            # runtime component mirrors. Reconcile once after that publication
-            # so the native lifecycle fast path cannot start with an empty
-            # phase plan (which would leave GPU compute components idle).
-            self._refresh_execution_membership()
-            from infernux.components.component import InxComponent
-            from infernux.engine.startup_warmup import run_component_warmups
-            from infernux.engine.project_context import get_project_root
-            run_component_warmups(
-                (
-                    component
-                    for values in InxComponent._active_instances.values()
-                    for component in values
-                ),
-                scope="player",
-                project_path=get_project_root(),
-            )
-        except Exception:
-            RuntimeSceneManager.remove_runtime_service(self._scene_service)
-            self._scene_service_installed = False
+            identity = session.create(self.initial_world_count)
+            self._runtime_world_id = identity
+            handle = session.initial_handle
+            while handle.state == 'preparing':
+                yield
+            if not session.initialization_current(handle):
+                raise RuntimeWorldInitializationCancelled(handle.error or 'World preparation cancelled')
+            _ = engine._world_runtimes[identity]
+            self._scene_service_installed = True
+            with native_module._RuntimeWorldScope(identity):
+                scene = SceneManager.instance().get_active_scene()
+                self._refresh_loaded_scene(scene)
+                self._refresh_execution_membership()
+                manager = SceneManager.instance()
+                handle = manager._get_runtime_world_handle(identity)
+                session.release_initial_components()
+                manager.play()
+                if not session.initialization_current(handle, started=True):
+                    raise RuntimeWorldInitializationCancelled('Player Start cancelled activation')
+                self._refresh_execution_membership()
+                session.finish_initialization(identity)
+        except BaseException:
+            # A callback can close this session. Never stop or clear its successor.
+            if not session.closed and identity in engine._world_runtimes:
+                from infernux.lib import _Infernux
+                with _Infernux._RuntimeWorldScope(identity):
+                    SceneManager.instance().stop()
+            session.close()
+            if self._runtime_world_session is session:
+                self._runtime_world_session = None
+                self._runtime_world_id = None
+                self._scene_service_installed = False
+                self._state = "stopped"
             raise
         self._state = "playing"
         # Native Start may publish Python component mirrors one frame later
@@ -366,71 +508,96 @@ class PlayerRuntimeSession:
         self._membership_warmup_frames = 8
         return True
 
-    def tick(self, external_delta_time: Optional[float] = None) -> float:
-        """Advance one Player frame at the safe pre-scene boundary.
+    def prepare_frame(self) -> None:
+        """Service cold activation and each published world's existing scene loader."""
+        if self._compilation is not None:
+            self._compilation.pump()
+        if self._startup_gpu_archive and (self.is_playing or self._compilation.physics_requested):
+            from infernux.lib import Physics
 
-        Scene callbacks can queue a runtime load while the native scene is
-        being iterated. The editor advances that transaction before the next
-        native scene tick; Player must do the same without constructing any
-        editor-only scene services.
-        """
+            Physics._prepare_startup_gpu_programs(self._startup_gpu_archive)
+            self._startup_gpu_archive = None
+        if (self._startup_gpu_archive is None and not self._startup_physics_ready
+                and getattr(self._native_engine, "has_renderer", False)):
+            from infernux.lib import Physics
+
+            self._startup_physics_ready = Physics._poll_startup_gpu_programs()
+            if self._compilation is not None:
+                self._compilation.physics_ready = self._startup_physics_ready
+        if self._initial_scene_loading:
+            self._scene_service.process_pending_load()
+            self._request_full_speed_frame()
+            if self._scene_service.is_load_pending:
+                return
+            self._initial_scene_loading = False
+            if not self.initial_scene_loaded:
+                raise RuntimeError(f"Player initial scene failed to load: {self._scene_service.last_error}")
+            self._refresh_execution_membership()
+        self._advance_activation()
         if not self.is_playing:
-            return 0.0
-        self.pump_startup_warmup()
+            return
+        from infernux.lib import SceneManager, _Infernux
+        from infernux.application import Application
         self._publish_ready_content()
+        engine = Application._current_engine()
+        manager = SceneManager.instance()
+        for identity in manager._runtime_world_ids:
+            with _Infernux._RuntimeWorldScope(identity):
+                domain = engine._world_runtimes[int(identity)]
+                if self._membership_warmup_frames > 0:
+                    domain.scheduler._mark_scene_membership_dirty()
+                    domain.scheduler._sync_native_work_availability()
+                domain.scene_loads._runtime_scene_service.process_pending_load()
         if self._membership_warmup_frames > 0:
-            self._refresh_execution_membership()
             self._membership_warmup_frames -= 1
-        previous_scene_path = self._scene_service.active_scene_path
-        self._scene_service.process_pending_load()
-        if self._scene_service.active_scene_path != previous_scene_path:
-            self._refresh_execution_membership()
-
-        current_time = time.perf_counter()
-        delta_time = (
-            current_time - self._last_frame_time
-            if external_delta_time is None
-            else float(external_delta_time)
-        )
-        self._last_frame_time = current_time
-        if self.is_paused:
-            return 0.0
-        Time._tick(delta_time)
-        if self._native_engine is not None:
-            try:
-                Time._game_delta_time = (
-                    self._native_engine.get_game_only_frame_ms() / 1000.0
-                )
-            except Exception as exc:
-                Debug.log_suppressed("PlayerRuntimeSession.read_game_only_frame_ms", exc)
-        return delta_time
 
     def shutdown(self) -> None:
         """Retire Player scenes while their resource catalog is still bound."""
         from infernux.lib import SceneManager
 
+        was_playing = self._state == "playing"
         self._state = "stopping"
+        if self._compilation is not None:
+            self._compilation.close()
+        activation, self._activation = self._activation, None
+        if activation is not None:
+            activation.close()
+        self._shutdown_work_runtime()
         if self._pending_content is not None:
             publication, _ = self._pending_content
             self.get_asset_database()._discard_runtime_asset_catalog()
             publication.status = "cancelled"
             self._pending_content = None
-        self._scene_service.cancel_pending_load()
         native = SceneManager.instance()
+        if self._runtime_world_id is None:
+            from infernux.lib import _Infernux
+            with _Infernux._RuntimeWorldScope(native._authoring_runtime_world_id):
+                self._scene_service.cancel_pending_load()
+        if was_playing:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+            dispatch_application_lifecycle(
+                "on_application_quit",
+                world_ids=native._runtime_world_ids,
+            )
         native.stop()
-        # Native destruction owns OnDisable -> OnDestroy and Python bindings.
-        # Retiring only Python mirrors leaves native callbacks until GPU cleanup.
-        while native.scene_count:
-            native.unload_scene(native.get_scene_at(native.scene_count - 1))
-        self._execution_scheduler.clear()
-        if self._scene_service_installed:
-            try:
-                from infernux.scene import SceneManager as RuntimeSceneManager
+        if self._runtime_world_session is not None:
+            self._runtime_world_session.close()
+            self._runtime_world_session = None
+        # The Engine companion and shared service retain pending retired domains.
+        self._runtime_world_id = None
+        from infernux.application import Application
 
-                RuntimeSceneManager.remove_runtime_service(self._scene_service)
-            except Exception as exc:
-                Debug.log_suppressed("PlayerRuntimeSession.remove_scene_service", exc)
-            self._scene_service_installed = False
+        if Application._current_engine() is self:
+            from infernux.compute import _release_engine_resources
+
+            _release_engine_resources()
+            self._frame_work.stop()
+        self._graph_event_signals = None
+        self._scene_service_installed = False
+        self._state = "stopped"
+
+    def release_content(self) -> None:
+        """Release the extraction tree after the native asset worker drains."""
         from infernux.engine.project_context import (
             set_runtime_asset_extension_resolver,
             set_runtime_asset_query,
@@ -445,10 +612,6 @@ class PlayerRuntimeSession:
         set_runtime_asset_query(None)
         set_runtime_content_roots(())
         self._content_roots = ()
-        self._state = "stopped"
-
-    def release_content(self) -> None:
-        """Release the extraction tree after the native asset worker drains."""
         if self._content_workspace is not None:
             self._content_workspace.cleanup()
             self._content_workspace = None

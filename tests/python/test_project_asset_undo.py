@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import wave
+import json
 
 import pytest
 
@@ -71,6 +72,62 @@ def test_project_asset_create_redo_refuses_external_destination(tmp_path):
         command.redo()
     assert asset.read_text(encoding="utf-8") == "external"
     command.dispose()
+
+
+@pytest.mark.parametrize("operation", ["create", "delete"])
+def test_project_asset_refresh_failure_compensates_execute_undo_redo(tmp_path, operation):
+    target = tmp_path / "Asset.mat"
+    reject_refresh = True
+
+    def refresh():
+        if reject_refresh:
+            raise RuntimeError("refresh rejected")
+
+    def create():
+        target.write_text("owned source", encoding="utf-8")
+        return AssetCreationResult(True, "", str(target))
+
+    if operation == "create":
+        command = ProjectAssetCreateCommand(
+            str(tmp_path), create, on_changed=refresh,
+            delete_fn=_filesystem_delete, import_fn=_successful_import,
+        )
+        before_exists = False
+    else:
+        target.write_text("owned source", encoding="utf-8")
+        command = ProjectAssetDeleteCommand(
+            [str(target)], on_deleted=refresh, on_restored=refresh,
+            delete_fn=_filesystem_delete, import_fn=_successful_import,
+        )
+        before_exists = True
+    try:
+        with pytest.raises(RuntimeError, match="refresh rejected"):
+            command.execute()
+        assert target.exists() is before_exists
+
+        reject_refresh = False
+        command.execute()
+        assert target.exists() is not before_exists
+
+        reject_refresh = True
+        with pytest.raises(RuntimeError, match="refresh rejected"):
+            command.undo()
+        assert target.exists() is not before_exists
+
+        reject_refresh = False
+        command.undo()
+        assert target.exists() is before_exists
+
+        reject_refresh = True
+        with pytest.raises(RuntimeError, match="refresh rejected"):
+            command.redo()
+        assert target.exists() is before_exists
+
+        reject_refresh = False
+        command.redo()
+        assert target.exists() is not before_exists
+    finally:
+        command.dispose()
 
 
 def test_project_prefab_create_owns_asset_and_source_linkage(tmp_path):
@@ -176,32 +233,143 @@ def test_failed_asset_rename_undo_keeps_global_cursor_and_files(tmp_path):
     assert new_path.read_text(encoding="utf-8") == "original"
 
 
-def test_project_asset_delete_rolls_back_batch_failure(tmp_path):
+@pytest.fixture
+def asset_document_notifications(monkeypatch):
+    from infernux.core.asset_types import read_meta_guid
+    from infernux.engine.interaction import (
+        AssetMutationKind, AssetMutationService, DocumentKey, DocumentKind,
+        DocumentRegistry, SelectionService,
+    )
+    from infernux.engine.ui.window_manager import WindowManager
+
+    # Exercise real document retirement without opening an editor or renderer.
+    monkeypatch.setattr(DocumentRegistry, "_instance", None)
+    monkeypatch.setattr(AssetMutationService, "_instance", None)
+    documents = DocumentRegistry()
+    mutations = AssetMutationService(documents, SelectionService())
+    windows = WindowManager.__new__(WindowManager)
+    mutations.add_observer(windows.on_asset_mutation)
+    published = []
+    mutations.add_observer(published.append)
+
+    def dirty_document(path):
+        guid = "a" * 32
+        path.with_name(path.name + ".meta").write_text(
+            json.dumps({"metadata": {"guid": {"type": "string", "value": guid}}}),
+            encoding="utf-8",
+        )
+        document = documents.create(
+            DocumentKind.MATERIAL, path.stem,
+            key=DocumentKey.asset(DocumentKind.MATERIAL, guid),
+            resource_path=str(path), revision=1, saved_revision=0,
+        )
+        mutations.publish_content_change(str(path), AssetMutationKind.CREATED, guid=guid)
+        published.clear()
+        return document
+
+    def delete(path, database, *, write_scope=None):
+        guid = read_meta_guid(path)
+        result = _filesystem_delete(path, database, write_scope=write_scope)
+        mutations.publish_content_change(path, AssetMutationKind.DELETED, guid=guid)
+        return result
+
+    def restore(path, _database, *, write_scope=None):
+        mutations.publish_content_change(path, AssetMutationKind.CREATED, guid=read_meta_guid(path))
+        return True
+
+    yield documents, dirty_document, delete, restore, published
+    mutations.shutdown()
+
+
+@pytest.mark.parametrize("reject_batch", [False, True])
+def test_project_asset_delete_rolls_back_batch_failure(tmp_path, asset_document_notifications, reject_batch):
     assets = tmp_path / "Assets"
     assets.mkdir()
     first = assets / "A.mat"
     second = assets / "B.mat"
     first.write_text("A", encoding="utf-8")
     second.write_text("B", encoding="utf-8")
+    documents, dirty_document, delete, restore, published = asset_document_notifications
+    document = dirty_document(second)
 
     def _fail_after_one(path: str, database, *, write_scope=None):
-        if os.path.basename(path) == "A.mat":
+        if reject_batch and os.path.basename(path) == "A.mat":
             return False
-        return _filesystem_delete(path, database, write_scope=write_scope)
+        # The first successful delete must not retire a document until all
+        # native/file mutations in this command have been accepted.
+        assert documents.get(document.document_id) is document
+        return delete(path, database, write_scope=write_scope)
 
     command = ProjectAssetDeleteCommand(
         [str(first), str(second)],
         project_root=str(tmp_path),
         delete_fn=_fail_after_one,
-        import_fn=_successful_import,
+        import_fn=restore,
     )
 
-    with pytest.raises(RuntimeError, match="asset delete failed"):
+    if reject_batch:
+        with pytest.raises(RuntimeError, match="asset delete failed"):
+            command.execute()
+        assert first.read_text(encoding="utf-8") == "A"
+        assert second.read_text(encoding="utf-8") == "B"
+        assert documents.get(document.document_id) is document
+        assert document.is_dirty
+        assert published == []
+        from infernux.engine.interaction import AssetMutationService
+        assert AssetMutationService.instance().resolve_path_hint(document.key.identity) == str(second)
+    else:
         command.execute()
-
-    assert first.read_text(encoding="utf-8") == "A"
-    assert second.read_text(encoding="utf-8") == "B"
+        assert not first.exists() and not second.exists()
+        assert documents.get(document.document_id) is None
+        assert len(published) == 2
     command.dispose()
+
+
+@pytest.mark.parametrize("failure", ["copy", "selection", "none"])
+def test_overwrite_paste_defers_dirty_document_retirement(tmp_path, asset_document_notifications, failure):
+    source = tmp_path / "Source.mat"
+    target = tmp_path / "Target.mat"
+    source.write_text("source", encoding="utf-8")
+    target.write_text("original", encoding="utf-8")
+    documents, dirty_document, delete, restore, published = asset_document_notifications
+    document = dirty_document(target)
+
+    def copy(source_path, destination, database):
+        assert documents.get(document.document_id) is document
+        if failure == "copy":
+            raise RuntimeError("copy rejected")
+        result = _filesystem_copy(source_path, destination, database)
+        restore(destination, database)
+        return result
+
+    def selection(_paths):
+        assert documents.get(document.document_id) is document
+        if failure == "selection":
+            raise RuntimeError("selection rejected")
+
+    command = ProjectAssetPasteCommand([
+        ProjectAssetDeleteCommand([str(target)], project_root=str(tmp_path),
+                                  delete_fn=delete, import_fn=restore),
+        ProjectAssetCopyCommand(str(source), str(target), project_root=str(tmp_path),
+                                copy_fn=copy, delete_fn=delete, import_fn=restore),
+    ], [str(target)], on_applied=selection)
+    try:
+        if failure == "none":
+            command.execute()
+            assert target.read_text(encoding="utf-8") == "source"
+            assert documents.get(document.document_id) is None
+            assert len(published) == 2
+        else:
+            with pytest.raises(RuntimeError, match="rejected"):
+                command.execute()
+            assert target.read_text(encoding="utf-8") == "original"
+            assert documents.get(document.document_id) is document
+            assert document.is_dirty
+            assert published == []
+            from infernux.engine.interaction import AssetMutationService
+            assert AssetMutationService.instance().resolve_path_hint(document.key.identity) == str(target)
+    finally:
+        command.dispose()
 
 
 def test_failed_asset_delete_undo_keeps_cursor_and_external_file(tmp_path):

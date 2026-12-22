@@ -1,3 +1,4 @@
+#include "ImGuiTestFont.h"
 #include <platform/window/EditorDisplayScale.h>
 #include <function/renderer/gui/GuiPresentationGeometry.h>
 #include <function/renderer/gui/EditorGuiFrameScheduler.h>
@@ -47,8 +48,8 @@ void CheckPresentationResize()
     infernux::EditorGuiFrameScheduler scheduler;
     const auto now = infernux::EditorGuiFrameScheduler::Clock::now();
     Check(scheduler.Consume(now, true));
-    // A held force flag is deliberately throttled. Geometry changes must
-    // explicitly invalidate on EVERY resize, even within the same 60 Hz slot.
+    // Holding the force flag is throttled.
+    // A resize explicitly invalidates the geometry, even within the same 60 Hz slot.
     Check(!scheduler.Consume(now, true));
     for (int frame = 0; frame < 4; ++frame) {
         scheduler.Request();
@@ -73,7 +74,7 @@ void CheckFrame(float displayScale, float pixelDensity)
     io.Fonts->Clear();
     ImFontConfig font;
     font.SizePixels = 18.0f * uiScale;
-    io.Fonts->AddFontDefault(&font);
+    InstallImGuiTestFont(font.SizePixels);
     // Same publication as ReloadGUIFont: Clear() can write the *previous*
     // current font size back into style during a warm reload in ImGui 1.92.
     ImGui::GetStyle().FontSizeBase = font.SizePixels;

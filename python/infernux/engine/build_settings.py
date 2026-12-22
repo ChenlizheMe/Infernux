@@ -26,6 +26,9 @@ BUILD_SETTINGS_DEFAULTS: dict[str, Any] = {
     "icon_guid": "",
     "platform_options": {},
     "render_output": {"width": 0, "height": 0, "filter": "linear"},
+    "frame_pacing": {"vsync": True, "max_fps": 0},
+    "editor_vsync": False,
+    "player_initial_world_count": 1,
     "debug_mode": False,
     "lto": True,
     "splash_items": [],
@@ -50,6 +53,16 @@ def normalize_render_output(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def normalize_frame_pacing(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"vsync", "max_fps"}:
+        raise ValueError("frame_pacing requires vsync and max_fps")
+    if type(value["vsync"]) is not bool or type(value["max_fps"]) is not int:
+        raise TypeError("frame_pacing requires a boolean vsync and an integer max_fps")
+    if value["max_fps"] < 0:
+        raise ValueError("frame_pacing max_fps cannot be negative")
+    return dict(value)
+
+
 def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) -> dict[str, Any]:
     """Validate the current BuildSettings schema.
 
@@ -64,6 +77,9 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
     result = copy.deepcopy(BUILD_SETTINGS_DEFAULTS)
     result.update(copy.deepcopy(value))
     result["render_output"] = normalize_render_output(result["render_output"])
+    result["frame_pacing"] = normalize_frame_pacing(result["frame_pacing"])
+    if type(result['player_initial_world_count']) is not int or result['player_initial_world_count'] < 1:
+        raise ValueError('player_initial_world_count must be a positive integer')
     if not isinstance(result["scene_guids"], list) or not all(
         isinstance(item, str) and item for item in result["scene_guids"]
     ):
@@ -72,12 +88,14 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
         raise TypeError("build settings splash_items must be an array")
     splash_keys = {"type", "asset_guid", "duration", "fade_in", "fade_out"}
     for index, item in enumerate(result["splash_items"]):
-        if not isinstance(item, dict) or set(item) != splash_keys:
+        if not isinstance(item, dict) or set(item) - {"splash_only"} != splash_keys:
             raise TypeError(
                 f"build settings splash_items[{index}] must use the current asset GUID schema"
             )
         if item["type"] not in {"image", "video"}:
             raise ValueError(f"build settings splash_items[{index}].type is invalid")
+        if type(item.get("splash_only", False)) is not bool:
+            raise TypeError(f"build settings splash_items[{index}].splash_only must be a boolean")
         if not isinstance(item["asset_guid"], str) or not item["asset_guid"]:
             raise TypeError(
                 f"build settings splash_items[{index}].asset_guid must be a non-empty string"
@@ -123,7 +141,7 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
                     f"build settings platform_options.{target_id}.{key} "
                     "must be a JSON scalar"
                 )
-    for field in ("debug_mode", "lto"):
+    for field in ("debug_mode", "lto", "editor_vsync"):
         if not isinstance(result[field], bool):
             raise TypeError(f"build settings {field} must be a boolean")
     return _json_copy(result)
@@ -138,14 +156,15 @@ def build_settings_path(project_path: Optional[str] = None) -> Optional[str]:
 
 def load_build_settings(project_path: Optional[str] = None) -> dict:
     """Load the current BuildSettings document without editor UI imports."""
+    from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
     path = build_settings_path(project_path)
     if not path:
         raise ValueError("Build settings require an explicit project root")
-    if not os.path.isfile(path):
+    if not project_file_exists(path):
         raise FileNotFoundError(f"Build settings are missing: {path}")
     try:
-        with open(path, "r", encoding="utf-8") as stream:
-            data = json.load(stream)
+        data = read_project_json(path)
     except (json.JSONDecodeError, UnicodeError, OSError) as error:
         raise ValueError(f"Build settings are unreadable: {path}: {error}") from error
     if not isinstance(data, dict):

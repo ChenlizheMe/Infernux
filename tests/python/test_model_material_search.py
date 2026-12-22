@@ -73,6 +73,9 @@ def test_search_requires_explicit_confirmation_and_invalidates_catalog_changes(m
         def combo(self, label, index, choices):
             return index
 
+        def inspector_field_label(self, label, width):
+            pass
+
         def record_semantic_item(self, *a):
             pass
 

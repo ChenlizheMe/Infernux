@@ -240,13 +240,28 @@ class GameObject : public NativeLifetimeOwner
         if constexpr (std::is_same_v<Transform, T>) {
             return const_cast<Transform *>(&m_transform);
         }
+        if (m_components.empty()) {
+            return nullptr;
+        }
 
-        for (const auto &comp : m_components) {
-            if (T *casted = dynamic_cast<T *>(comp.get())) {
-                return casted;
+        const std::type_index key(typeid(T));
+        for (const auto &entry : m_exactComponentCache) {
+            if (entry.first == key) {
+                return static_cast<T *>(entry.second);
             }
         }
-        return nullptr;
+
+        T *found = nullptr;
+        for (const auto &comp : m_components) {
+            if (T *casted = dynamic_cast<T *>(comp.get())) {
+                found = casted;
+                break;
+            }
+        }
+        if (m_exactComponentCache.size() < 32) {
+            m_exactComponentCache.emplace_back(key, found);
+        }
+        return found;
     }
 
     /// @brief Get all components of type T
@@ -381,7 +396,9 @@ class GameObject : public NativeLifetimeOwner
     Component *AddPreparedPythonComponent(std::unique_ptr<Component> component, size_t componentIndex);
 
     /// Activate one proxy previously attached by AddPreparedPythonComponent.
-    void ActivatePreparedPythonComponent(Component *component);
+    void ActivatePreparedPythonComponent(Component *component, bool activate = true);
+    /// Reuse prepared publication for direct attach or a cold recipe rebuild.
+    void DeferPythonComponentActivation(Component *component);
 
     /// Remove an unactivated prepared proxy without RequireComponent blocking.
     bool RemovePreparedPythonComponent(Component *component);
@@ -553,17 +570,26 @@ class GameObject : public NativeLifetimeOwner
     bool m_hasUpdateReceivers = false;
     bool m_hasFixedUpdateReceivers = false;
     bool m_hasLateUpdateReceivers = false;
+    bool m_hasEditorUpdateReceivers = false;
+    bool m_hasEditorUpdateSubtreeReceivers = false;
     std::string m_tag = "Untagged";
     int m_layer = 0; // Default layer
 
     Transform m_transform;
     std::vector<std::unique_ptr<Component>> m_components;
     std::unordered_set<Component *> m_preparedPythonComponents;
+    mutable std::vector<std::pair<std::type_index, Component *>> m_exactComponentCache;
     mutable std::vector<Component *> m_executionOrderCache;
     mutable std::shared_ptr<const std::vector<ObjectHandle>> m_componentDispatchSnapshot;
-    std::pair<uint64_t, uint64_t> m_fixedDispatchStep{};
-    std::shared_ptr<const std::vector<ObjectHandle>> m_fixedDispatchSnapshot;
-    size_t m_fixedDispatchCursor = 0;
+    struct RuntimeDispatchState
+    {
+        std::pair<uint64_t, uint64_t> token{};
+        std::shared_ptr<const std::vector<ObjectHandle>> snapshot;
+        size_t cursor = 0;
+    };
+    RuntimeDispatchState m_fixedDispatch;
+    RuntimeDispatchState m_updateDispatch;
+    RuntimeDispatchState m_lateDispatch;
     mutable bool m_executionOrderCacheDirty = true;
 
     GameObject *m_parent = nullptr;

@@ -1,34 +1,9 @@
 /**
  * @file VkSwapchainManager.h
- * @brief Vulkan presentation management - surface swapchain and semaphores
+ * @brief Own the presentation surface, swapchain, and acquire/present semaphores.
  *
- * This class manages the swapchain lifecycle including:
- * - Initial creation with optimal settings
- * - Recreation on window resize
- * - Image-acquire and present semaphores
- * - Image acquisition and presentation
- *
- * Architecture Notes:
- * - Single responsibility: presentation surface, swapchain images, and
- *   acquire/present
- * semaphores only
- * - Queue handles, submission ordering, and frame-completion fences are owned
- *   by
- * VulkanQueueManager
- * - RAII: All Vulkan objects are automatically cleaned up on destruction
- * - Uses VkDeviceContext for device access
- *
- * Usage:
- *   VkSwapchainManager swapchain;
- *   if (!swapchain.Create(deviceContext, width, height)) { // error }
- *   // In render loop:
- *   uint32_t imageIndex;
- *   if (swapchain.AcquireNextImage(frameSlot, imageIndex) == SwapchainResult::NeedRecreate) {
- *
- * swapchain.Recreate(newWidth, newHeight);
- *   }
- *   // Render to imageIndex...
- *   swapchain.Present(queueManager, imageIndex);
+ * VkDeviceContext provides device access. VulkanQueueManager owns queues,
+ * submission ordering, and frame-completion fences.
  */
 
 #pragma once
@@ -40,6 +15,11 @@
 #include <function/renderer/rhi/RhiHandles.h>
 #include <functional>
 #include <vector>
+
+namespace infernux::rhi
+{
+struct PresentationCallTiming;
+}
 
 namespace infernux
 {
@@ -83,6 +63,7 @@ class VkSwapchainManager
         PFN_vkDestroySwapchainKHR destroySwapchain;
         PFN_vkDestroyImageView destroyImageView;
         PFN_vkDestroySemaphore destroySemaphore;
+        PFN_vkWaitForPresentKHR waitForPresent = nullptr;
     };
 
     VkSwapchainManager() = default;
@@ -149,6 +130,16 @@ class VkSwapchainManager
         return m_preferredPresentMode;
     }
 
+    [[nodiscard]] VkPresentModeKHR GetActivePresentMode() const noexcept
+    {
+        return m_generation.presentMode;
+    }
+
+    [[nodiscard]] bool HasDisplayCompletionFeedback() const noexcept
+    {
+        return m_dispatch.waitForPresent != nullptr;
+    }
+
     // ========================================================================
     // Frame Operations
     // ========================================================================
@@ -167,7 +158,12 @@ class VkSwapchainManager
      * @param imageIndex Index of the image to present
      * @return SwapchainResult indicating success or need for recreation
      */
-    INFERNUX_VULKAN_BACKEND_API SwapchainResult Present(VulkanQueueManager &queues, uint32_t imageIndex);
+    INFERNUX_VULKAN_BACKEND_API SwapchainResult Present(VulkanQueueManager &queues, uint32_t imageIndex,
+                                                        bool paceDisplay,
+                                                        rhi::PresentationCallTiming *timing = nullptr);
+
+    /// Wait for the last paced FIFO image to leave the display queue.
+    INFERNUX_VULKAN_BACKEND_API SwapchainResult WaitForDisplaySlot(uint64_t timeoutNanoseconds);
 
     // ========================================================================
     // Accessors
@@ -229,6 +225,8 @@ class VkSwapchainManager
     /// @brief Get image view at index
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkImageView GetImageView(size_t index) const;
 
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkImageCreateInfo GetImageDescription() const noexcept;
+
     [[nodiscard]] bool SupportsTransferSource() const noexcept
     {
         return (m_generation.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
@@ -250,6 +248,10 @@ class VkSwapchainManager
         VkFormat imageFormat = VK_FORMAT_UNDEFINED;
         VkExtent2D extent{};
         VkImageUsageFlags imageUsage = 0;
+        VkSharingMode sharing = VK_SHARING_MODE_EXCLUSIVE;
+        VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        uint64_t presentId = 0;
+        bool awaitingDisplay = false;
         bool retired = false;
     };
 
@@ -263,7 +265,7 @@ class VkSwapchainManager
     /// @brief Choose the best present mode
     VkPresentModeKHR ChoosePresentMode(const std::vector<VkPresentModeKHR> &modes) const;
 
-    /// @brief Choose the optimal extent
+    /// @brief Choose an extent supported by the surface.
     VkExtent2D ChooseExtent(const VkSurfaceCapabilitiesKHR &capabilities, uint32_t requestedWidth,
                             uint32_t requestedHeight) const;
 

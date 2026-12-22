@@ -28,12 +28,27 @@
 #include <mutex>
 #else
 #include <fcntl.h>
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#include <sys/stat.h>
+#elif defined(__ANDROID__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
 namespace infernux
 {
 #ifdef _WIN32
+namespace
+{
+bool IsUnsupportedPosixRenameError(DWORD code) noexcept
+{
+    return code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION ||
+           code == ERROR_CALL_NOT_IMPLEMENTED;
+}
+} // namespace
+
 bool detail::ReplaceOpenFileAtomically(void *handle, const std::filesystem::path &target, std::error_code &error)
 {
     const auto absolute = std::filesystem::absolute(target, error);
@@ -51,6 +66,19 @@ bool detail::ReplaceOpenFileAtomically(void *handle, const std::filesystem::path
         error.clear();
         return true;
     }
+    const DWORD posixErr = ::GetLastError();
+    if (IsUnsupportedPosixRenameError(posixErr)) {
+        // exFAT, FAT32, SMB/NAS, and VM shared folders reject POSIX_SEMANTICS
+        // or FileRenameInfoEx, fall back to FileRenameInfo.
+        std::memset(bytes.data(), 0, offsetof(FILE_RENAME_INFO, FileName));
+        rename->ReplaceIfExists = TRUE;
+        rename->RootDirectory = nullptr;
+        rename->FileNameLength = static_cast<DWORD>(nameBytes);
+        if (::SetFileInformationByHandle(handle, FileRenameInfo, rename, static_cast<DWORD>(bytes.size()))) {
+            error.clear();
+            return true;
+        }
+    }
     error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
     return false;
 }
@@ -60,16 +88,30 @@ bool ReplaceFileAtomically(const std::filesystem::path &source, const std::files
                            std::error_code &error)
 {
 #ifdef _WIN32
-    HANDLE handle =
-        ::CreateFileW(NativeFilePath(source).c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+    const auto nativeSource = NativeFilePath(source);
+    HANDLE handle = ::CreateFileW(nativeSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        const auto close = [](void *value) { ::CloseHandle(value); };
+        std::unique_ptr<void, decltype(close)> owned(handle, close);
+        if (detail::ReplaceOpenFileAtomically(owned.get(), target, error))
+            return true;
+        const int code = error.value();
+        owned.reset(); // Release source handle before MoveFileExW fallback.
+        if (IsUnsupportedPosixRenameError(static_cast<DWORD>(code))) {
+            const auto absoluteTarget = std::filesystem::absolute(target, error);
+            if (!error && ::MoveFileExW(nativeSource.c_str(), NativeFilePath(absoluteTarget).c_str(),
+                                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                error.clear();
+                return true;
+            }
+            if (!error)
+                error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+        }
         return false;
     }
-    const auto close = [](void *value) { ::CloseHandle(value); };
-    const std::unique_ptr<void, decltype(close)> owned(handle, close);
-    return detail::ReplaceOpenFileAtomically(owned.get(), target, error);
+    error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+    return false;
 #else
     std::filesystem::rename(source, target, error);
     return !error;
@@ -101,7 +143,28 @@ std::optional<FilePublication> detail::PublishFileIfAbsentAt(int directory, cons
                                                              const std::filesystem::path &target,
                                                              std::error_code &error)
 {
-    if (::linkat(directory, source.c_str(), directory, target.c_str(), 0) != 0) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    // The Player's MEMFS has no hard links. Both calls run synchronously on
+    // its only runtime thread, so no writer can publish between them.
+    struct stat status{};
+    if (::fstatat(directory, target.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        error.clear();
+        return FilePublication::AlreadyExists;
+    }
+    if (errno != ENOENT || ::renameat(directory, source.c_str(), directory, target.c_str()) != 0) {
+        error = std::error_code(errno, std::generic_category());
+        return std::nullopt;
+    }
+#else
+#ifdef __ANDROID__
+    // Android permits renameat2 in app sandboxes from API 26, while the
+    // Bionic function was added in API 30. App data can forbid hard links.
+    const auto result =
+        ::syscall(SYS_renameat2, directory, source.c_str(), directory, target.c_str(), RENAME_NOREPLACE);
+#else
+    const auto result = ::linkat(directory, source.c_str(), directory, target.c_str(), 0);
+#endif
+    if (result != 0) {
         if (errno == EEXIST) {
             error.clear();
             return FilePublication::AlreadyExists;
@@ -109,10 +172,13 @@ std::optional<FilePublication> detail::PublishFileIfAbsentAt(int directory, cons
         error = std::error_code(errno, std::generic_category());
         return std::nullopt;
     }
+#ifndef __ANDROID__
     if (::unlinkat(directory, source.c_str(), 0) != 0) {
         error = std::error_code(errno, std::generic_category());
         return std::nullopt;
     }
+#endif
+#endif
     error.clear();
     return FilePublication::Written;
 }
@@ -535,28 +601,37 @@ AtomicFileState CaptureAtomicFileState(const std::string &path)
     auto state = InspectDocumentPath(target, path);
     if (state.exists) {
         FileInput file(target);
+        const auto revision = file.InspectRevision();
         detail::FileFingerprint hash;
-        state.size = file.Size();
+        state.size = revision.data.size;
         HashFileRange(file, state.size, hash);
+        if (!(file.InspectRevision() == revision))
+            DocumentChanged();
         state.contentHash = hash.Value();
+        state.revision = revision;
     }
     return state;
 }
 
 AtomicTextFileSnapshot ReadTextFileSnapshot(const std::string &path)
 {
-    const auto target = NativeFilePath(ToFsPath(path));
+    const auto target = ToFsPath(path);
     FileInput input(target);
-    const auto size = input.Size();
+    const auto revision = input.InspectRevision();
+    const auto size = revision.data.size;
     AtomicTextFileSnapshot snapshot;
     snapshot.content.resize(static_cast<size_t>(size));
     input.Read(snapshot.content.data(), snapshot.content.size());
-    const auto modified = std::filesystem::last_write_time(target);
+    if (!(input.InspectRevision() == revision))
+        DocumentChanged();
+    const auto modified =
+        input.IsVirtual()
+            ? 0
+            : static_cast<int64_t>(std::filesystem::last_write_time(NativeFilePath(target)).time_since_epoch().count());
     // Even if an atomic replacement happened after opening the stream, the
     // hash/size describe the consumed bytes, never a second read of the path.
-    snapshot.state = {true, static_cast<uint64_t>(snapshot.content.size()),
-                      static_cast<int64_t>(modified.time_since_epoch().count()),
-                      detail::FileFingerprint::Of(snapshot.content)};
+    snapshot.state = {true, static_cast<uint64_t>(snapshot.content.size()), modified,
+                      detail::FileFingerprint::Of(snapshot.content), revision};
     return snapshot;
 }
 
@@ -670,7 +745,8 @@ void AtomicFileWriter::VerifyExpected(uint64_t maximumBytes)
             DocumentChanged();
         output.expectedInput = std::make_unique<FileInput>(output.target);
         output.expectedRevision = output.expectedInput->InspectRevision();
-        if (output.expectedRevision.data.size != expected->size)
+        if (output.expectedRevision.data.size != expected->size ||
+            (expected->revision && !(output.expectedRevision == *expected->revision)))
             DocumentChanged();
     }
     const auto bytes = (std::min)(maximumBytes, expected->size - output.verified);
@@ -705,6 +781,8 @@ AtomicWriteReceipt AtomicFileWriter::Publish()
             static_cast<int64_t>(std::filesystem::last_write_time(temporary->Path()).time_since_epoch().count()),
             output->writtenHash.Value()};
         if (output->namedStage) {
+            FileInput stagedInput(temporary->Path());
+            writtenState.revision = stagedInput.InspectRevision();
             temporary->Release();
             return {FilePublication::Written, writtenState};
         }
@@ -714,30 +792,45 @@ AtomicWriteReceipt AtomicFileWriter::Publish()
         writtenState = prepared.state;
     }
     const auto &source = temporary ? temporary->Path() : preparedPath;
+    // Keep the object that we publish open: a subsequent external replacement
+    // must never become this write's receipt through a read of the target path.
+    FileInput publishedInput(source, FileInput::Sharing::Snapshot);
 
     std::error_code publishError;
     std::optional<FilePublication> publication;
     constexpr unsigned kPublishAttempts = 8;
     for (unsigned attempt = 0; attempt < kPublishAttempts; ++attempt) {
-        std::optional<FileInput> current;
         if (revise) {
-            const auto state = InspectDocumentPath(target, output->path);
-            if (!state.exists || state.size != expected->size || state.modifiedNs != expected->modifiedNs)
-                DocumentChanged();
-            current.emplace(target, FileInput::Sharing::Snapshot);
-            if (!(current->InspectRevision() == output->expectedRevision))
-                DocumentChanged();
-#ifndef INX_PLATFORM_WINDOWS
-            if (output->verifiedInSlices) {
-                // Coarse inode timestamps can be identical across a write and
-                // a restored mtime. Reread at publication after a paced check.
-                detail::FileFingerprint fingerprint;
-                HashFileRange(*current, expected->size, fingerprint);
-                if (fingerprint.Value() != expected->contentHash ||
-                    !(current->InspectRevision() == output->expectedRevision))
+            try {
+                const auto state = InspectDocumentPath(target, output->path);
+                if (!state.exists || state.size != expected->size || state.modifiedNs != expected->modifiedNs)
                     DocumentChanged();
-            }
+                FileInput current(target, FileInput::Sharing::ReadWrite);
+                if (!(current.InspectRevision() == output->expectedRevision))
+                    DocumentChanged();
+#ifndef INX_PLATFORM_WINDOWS
+                if (output->verifiedInSlices) {
+                    // Coarse inode timestamps can be identical across a write and
+                    // a restored mtime. Reread at publication after a paced check.
+                    detail::FileFingerprint fingerprint;
+                    HashFileRange(current, expected->size, fingerprint);
+                    if (fingerprint.Value() != expected->contentHash ||
+                        !(current.InspectRevision() == output->expectedRevision))
+                        DocumentChanged();
+                }
 #endif
+                // Close `current` before ReplaceFileAtomically so
+                // non-POSIX filesystems (exFAT/FAT32/SMB/MoveFileExW) never
+                // encounter a self-inflicted sharing violation.
+                current.Close();
+            } catch (const std::system_error &openErr) {
+                if (IsTransientReplaceError(openErr.code()) && attempt + 1 < kPublishAttempts) {
+                    publishError = openErr.code();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2u << attempt));
+                    continue;
+                }
+                throw;
+            }
         }
         if (options.mode == FileWriteMode::Create || (expected && !expected->exists)) {
             publication = PublishFileIfAbsent(source, target, publishError);
@@ -754,6 +847,7 @@ AtomicWriteReceipt AtomicFileWriter::Publish()
     }
     if (*publication == FilePublication::AlreadyExists)
         return {FilePublication::AlreadyExists, std::nullopt};
+    writtenState.revision = publishedInput.InspectRevision();
     if (temporary) {
         if (const auto error = temporary->Published())
             throw std::system_error(error, "file published but parent directory flush failed");

@@ -1,5 +1,10 @@
+#include "FullscreenRenderer.h"
+#include "MaterialPassPipeline.h"
 #include "MsaaPolicy.h"
 #include "RenderGraphDescription.h"
+#include "RenderGraphFullscreen.h"
+#include "RenderGraphTransfer.h"
+#include "RenderGraphWork.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiComputeBuffer.h"
@@ -9,6 +14,7 @@
 #include <core/math/Intervals.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -107,8 +113,9 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
     for (const auto &buffer : graph.buffers) {
         if (!buffer.workBinding.empty())
             continue;
+        const bool readOnlyFrame = buffer.HasFrameBuffer();
         auto identity = buffer.computeBuffer ? importedIdentity(buffer.computeBuffer)
-                                             : Identity{nextIdentity++, buffer.viewLightList, false};
+                                             : Identity{nextIdentity++, readOnlyFrame, false};
         identity.work = buffer.exportLayout.has_value();
         identities.emplace(buffer.name, identity);
         if (buffer.computeBuffer)
@@ -228,13 +235,20 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
             const auto *binding = FindGraphWorkBinding(graph, command->workBinding);
             require(binding && binding->recipe, "Compute pass references an unknown work binding");
             const auto &physical = slots.at(binding->name);
+            const auto &dispatches = binding->recipe->GetDispatches();
             for (const auto &required : binding->recipe->GetRequiredInputs())
                 require(contains(physical[required.slot], required.offset, required.byteSize),
                         "Compute work requires a complete input writer: " + binding->name);
-            for (const auto &dispatch : binding->recipe->GetDispatches()) {
-                for (const auto &item : dispatch.bindings) {
+            for (const auto &dispatch : dispatches) {
+                for (uint32_t index = 0; index < dispatch.bindings.size(); ++index) {
+                    const auto &item = dispatch.bindings[index];
                     const auto identity = physical[item.range.slot];
-                    if ((static_cast<uint8_t>(item.access) & static_cast<uint8_t>(rhi::ComputeBufferAccess::Read)) != 0)
+                    // The recipe has already checked this paired read against an earlier counted writer.
+                    const bool readsPrefix = dispatch.prefix &&
+                                             dispatch.prefix->access == rhi::ComputeBufferAccess::Read &&
+                                             dispatch.prefix->payload.binding == index;
+                    if (!readsPrefix &&
+                        (static_cast<uint8_t>(item.access) & static_cast<uint8_t>(rhi::ComputeBufferAccess::Read)) != 0)
                         require(contains(identity, item.range.offset, item.range.byteSize),
                                 "Compute work binding is read before a complete writer: " + binding->name);
                     if ((static_cast<uint8_t>(item.access) & static_cast<uint8_t>(rhi::ComputeBufferAccess::Write)) !=
@@ -246,24 +260,26 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
                     add(physical[slot], write.offset, write.byteSize);
                 }
             }
+            for (const auto &write : ResolveGraphWorkTextureOverwrites(graph, pass, view)) {
+                const auto &output = textureContents.at(std::string(write.texture));
+                add(output.identity, 0, uint64_t(output.width) * output.height);
+            }
         } else if (command && command->type == GraphCommandType::CopyBuffer) {
             const auto &source = *buffers.at(command->sourceResource);
             const auto &destination = *buffers.at(command->destinationResource);
-            const auto count =
-                command->copyBytes ? command->copyBytes : std::min(source.byteSize, destination.byteSize);
+            const auto [sourceOffset, destinationOffset, count] = GraphBufferCopyRegion(*command, source, destination);
             writable(destination);
             require(identities.at(source.name).allocation != identities.at(destination.name).allocation ||
-                        source.byteOffset + count <= destination.byteOffset ||
-                        destination.byteOffset + count <= source.byteOffset,
+                        sourceOffset + count <= destinationOffset || destinationOffset + count <= sourceOffset,
                     "CopyBuffer source and destination ranges overlap in one allocation");
             const auto known = intervals::Intersect(initialized[identities.at(source.name).allocation],
-                                                    {{source.byteOffset, source.byteOffset + count}});
+                                                    {{sourceOffset, sourceOffset + count}});
             auto &target = initialized[identities.at(destination.name).allocation];
-            intervals::Remove(target, {{destination.byteOffset, destination.byteOffset + count}});
+            intervals::Remove(target, {{destinationOffset, destinationOffset + count}});
             Intervals mapped;
             for (const auto &range : known)
-                mapped.emplace_back(destination.byteOffset + range.first - source.byteOffset,
-                                    destination.byteOffset + range.second - source.byteOffset);
+                mapped.emplace_back(destinationOffset + range.first - sourceOffset,
+                                    destinationOffset + range.second - sourceOffset);
             intervals::Add(target, mapped);
         } else if (command && command->type == GraphCommandType::CopyTextureToBuffer) {
             const auto &destination = *buffers.at(command->destinationResource);
@@ -302,8 +318,7 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
                 intervals::Add(initialized[target.identity.allocation],
                                RectangleIntervals(target.width, extent.first, extent.second));
         };
-        const bool coversColor = pass.clearColor || (command && command->type == GraphCommandType::FullscreenQuad &&
-                                                     !command->alphaBlend && !command->depthTest);
+        const bool coversColor = pass.clearColor || GraphFullscreenReplacesColor(command);
         for (const auto &[slot, name] : pass.writeColors)
             coverAttachment(name, coversColor);
         if (!pass.writeDepth.empty()) {
@@ -419,6 +434,12 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 });
                 if (writer != desc.passes.end() &&
                     (!writer->PrimaryCommand() || !writer->PrimaryCommand()->CopiesToTexture()) &&
+                    std::none_of(aliases.begin(), aliases.end(),
+                                 [&](const auto &name) {
+                                     return std::find(writer->workTextureWrites.begin(),
+                                                      writer->workTextureWrites.end(),
+                                                      name) != writer->workTextureWrites.end();
+                                 }) &&
                     (tex.IsDepth()
                          ? !writer->clearDepth
                          : (!writer->clearColor &&
@@ -439,19 +460,28 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 }
             }
             for (const auto &pass : desc.passes) {
-                const bool sampled =
-                    std::any_of(pass.commands.begin(), pass.commands.end(), [&](const GraphCommandDesc &command) {
-                        return command.BindsResource(tex.name) ||
-                               (command.type == GraphCommandType::FullscreenQuad &&
-                                std::find(pass.readTextures.begin(), pass.readTextures.end(), tex.name) !=
-                                    pass.readTextures.end());
-                    });
-                const bool sampledByMaterial =
-                    std::any_of(pass.commands.begin(), pass.commands.end(), [&](const GraphCommandDesc &command) {
-                        return command.type != GraphCommandType::FullscreenQuad && command.BindsResource(tex.name);
-                    });
-                if (sampled && ((tex.samples != 1 && sampledByMaterial) ||
-                                (tex.IsDepth() && !generation->description.sampledDepth))) {
+                const auto *command = pass.PrimaryCommand();
+                if (!command)
+                    continue;
+                const bool attachmentOnlyDepth = tex.IsDepth() && !generation->description.sampledDepth;
+                if (command->type == GraphCommandType::ComputeWork) {
+                    // Multisampling is a reflected type, but sampling must be enabled on the import.
+                    if (attachmentOnlyDepth) {
+                        const auto port = std::find_if(command->inputBindings.begin(), command->inputBindings.end(),
+                                                       [&](const auto &input) { return input.second == tex.name; });
+                        if (port != command->inputBindings.end()) {
+                            INXLOG_ERROR("Graph compute input '", pass.name, ".", port->first,
+                                         "' requires Sampled usage for texture '", tex.name, "'");
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                const bool fullscreen = command->type == GraphCommandType::FullscreenQuad;
+                const bool sampled = command->BindsResource(tex.name) ||
+                                     (fullscreen && std::find(pass.readTextures.begin(), pass.readTextures.end(),
+                                                              tex.name) != pass.readTextures.end());
+                if (sampled && ((tex.samples != 1 && !fullscreen) || attachmentOnlyDepth)) {
                     INXLOG_ERROR("Material sampling requires resolved color; depth sampling requires sampledDepth: ",
                                  tex.name);
                     return false;
@@ -471,6 +501,26 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                                              [&](const GraphPassDesc &pass) { return pass.WritesTexture(tex.name); });
             if (written) {
                 INXLOG_ERROR("Sampled graph texture assets are read-only: ", tex.name);
+                return false;
+            }
+            continue;
+        }
+        if (tex.IsWorldRayPage()) {
+            const auto format = tex.role == GraphTextureRole::WorldRayColorPages ? rhi::PixelFormat::RGBA8Srgb
+                                                                                 : rhi::PixelFormat::RGBA8UNorm;
+            if (tex.format != format || tex.renderTexture || !tex.assetGuid.empty() || !tex.temporalKey.empty() ||
+                tex.width || tex.height || tex.sizeDivisor || tex.samples != 1 || tex.isVolume || tex.depth != 1) {
+                INXLOG_ERROR("World ray texture page must use its World publication layout: ", tex.name);
+                return false;
+            }
+            if (std::any_of(desc.passes.begin(), desc.passes.end(), [&](const auto &pass) {
+                    return pass.WritesTexture(tex.name) ||
+                           (pass.ReadsTexture(tex.name) &&
+                            (!pass.PrimaryCommand() ||
+                             (pass.PrimaryCommand()->type != GraphCommandType::FullscreenQuad &&
+                              pass.PrimaryCommand()->type != GraphCommandType::ComputeWork)));
+                })) {
+                INXLOG_ERROR("World ray texture pages are read-only graphics or compute inputs: ", tex.name);
                 return false;
             }
             continue;
@@ -505,7 +555,9 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
         const auto &pair = temporalEntry.second;
         if (!pair.read || !pair.write || pair.read->format != pair.write->format ||
             pair.read->width != pair.write->width || pair.read->height != pair.write->height ||
-            pair.read->sizeDivisor != pair.write->sizeDivisor) {
+            pair.read->sizeDivisor != pair.write->sizeDivisor ||
+            pair.read->dependsOnRayWorld != pair.write->dependsOnRayWorld ||
+            pair.read->respondsToLighting != pair.write->respondsToLighting) {
             INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: temporal history '", key,
                          "' requires one matching read/write pair");
             return false;
@@ -542,7 +594,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
     }
     std::unordered_map<std::string, const GraphBufferDesc *> buffers;
     buffers.reserve(desc.buffers.size());
-    size_t viewLightListCount = 0;
+    std::array<bool, static_cast<size_t>(GraphFrameBuffer::Count)> frameBuffers{};
     for (const auto &buffer : desc.buffers) {
         if (buffer.name.empty() || textures.find(buffer.name) != textures.end()) {
             INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: invalid or duplicate buffer name '", buffer.name, "'");
@@ -554,7 +606,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             return false;
         }
         const bool workBuffer = !buffer.workBinding.empty();
-        if (static_cast<unsigned>(buffer.computeBuffer != nullptr) + static_cast<unsigned>(buffer.viewLightList) +
+        if (static_cast<unsigned>(buffer.computeBuffer != nullptr) + static_cast<unsigned>(buffer.HasFrameBuffer()) +
                 static_cast<unsigned>(workBuffer) >
             1) {
             INXLOG_ERROR("Graph buffer has multiple storage sources: ", buffer.name);
@@ -573,8 +625,9 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             const auto capacity = owner.GetByteSize();
             const auto &type = owner.GetDesc();
             const auto producer = owner.GetLastWriteSubmission();
-            if (!owner.GetBuffer().IsValid() || type.lanes != 1 ||
+            if (!owner.GetBuffer().IsValid() || type.lanes < 1 || type.lanes > 4 ||
                 (type.scalarType != rhi::ComputeScalarType::Float32 &&
+                 type.scalarType != rhi::ComputeScalarType::Int32 &&
                  type.scalarType != rhi::ComputeScalarType::UInt32) ||
                 buffer.byteOffset % 4 != 0 || buffer.byteSize % 4 != 0 || buffer.byteOffset > capacity ||
                 buffer.byteSize > capacity - buffer.byteOffset || !producer.IsValid() ||
@@ -582,7 +635,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 !owner.HasInitializedRange(buffer.byteOffset, buffer.byteSize)) {
                 INXLOG_ERROR(
                     "SceneRenderGraph::ApplyPythonGraph: imported buffer '", buffer.name,
-                    "' requires a live scalar f32/u32 view with an accepted producer for its entire initialized range");
+                    "' requires a live 32-bit scalar/vector view with an accepted producer for its initialized range");
                 return false;
             }
         } else if (buffer.byteOffset != 0) {
@@ -590,19 +643,15 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                          buffer.name);
             return false;
         }
-        if (buffer.viewLightList) {
-            ++viewLightListCount;
-            if (buffer.computeBuffer || buffer.byteSize < sizeof(uint32_t) * 4 ||
+        if (buffer.HasFrameBuffer()) {
+            const auto index = static_cast<size_t>(buffer.frameBuffer);
+            if (index >= frameBuffers.size() || frameBuffers[index] || buffer.byteSize < sizeof(uint32_t) * 4 ||
                 buffer.usage != static_cast<uint32_t>(GraphBufferUsage::Storage)) {
-                INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: view light list '", buffer.name,
-                             "' must be a read-only storage resource with a 16-byte header");
+                INXLOG_ERROR("Invalid or duplicate renderer-owned frame buffer: ", buffer.name);
                 return false;
             }
+            frameBuffers[index] = true;
         }
-    }
-    if (viewLightListCount > 1) {
-        INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: only one view light list is allowed");
-        return false;
     }
 
     std::unordered_set<std::string> passNames;
@@ -639,8 +688,8 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
         const GraphCommandDesc *command = pass.PrimaryCommand();
         if (command) {
             if (command->type == GraphCommandType::FullscreenQuad) {
-                if (pass.writeColors.size() != 1 || pass.writeColors.front().first != 0 ||
-                    (command->depthTest && pass.writeDepth.empty()) || (command->depthWrite && !command->depthTest) ||
+                if (pass.writeColors.empty() || (command->depthTest && pass.writeDepth.empty()) ||
+                    (command->depthWrite && !command->depthTest) ||
                     static_cast<uint8_t>(command->depthCompare) > static_cast<uint8_t>(rhi::CompareFunction::Always)) {
                     INXLOG_ERROR("Fullscreen pass '", pass.name, "' has an invalid color/depth contract");
                     return false;
@@ -651,7 +700,8 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                            (texture->second->role != GraphTextureRole::Persistent && !producedTextures.count(name));
                 };
                 if (((command->alphaBlend || command->depthTest) && !pass.clearColor &&
-                     requiresExisting(pass.writeColors.front().second)) ||
+                     std::any_of(pass.writeColors.begin(), pass.writeColors.end(),
+                                 [&](const auto &color) { return requiresExisting(color.second); })) ||
                     (!pass.writeDepth.empty() && !pass.clearDepth && requiresExisting(pass.writeDepth))) {
                     INXLOG_ERROR("Fullscreen pass '", pass.name, "' must clear or load an earlier attachment output");
                     return false;
@@ -673,16 +723,11 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              pass.name, "'");
                 return false;
             }
-            if (command->pushConstants.size() > 32) {
-                INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name,
-                             "' exceeds the 32-float push constant limit");
-                return false;
-            }
             std::unordered_set<std::string> parameterNames;
-            for (const auto &[name, value] : command->pushConstants) {
-                if (name.empty() || !parameterNames.insert(name).second || !std::isfinite(value)) {
+            for (const auto &[name, value] : command->parameters) {
+                if (name.empty() || !parameterNames.insert(name).second) {
                     INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name,
-                                 "' has an invalid push constant layout");
+                                 "' has an invalid parameter layout");
                     return false;
                 }
             }
@@ -743,15 +788,20 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             case GraphBufferAccessType::TransferWrite:
                 requiredUsage = static_cast<uint32_t>(GraphBufferUsage::TransferDestination);
                 break;
+            case GraphBufferAccessType::VertexRead:
+                requiredUsage = static_cast<uint32_t>(GraphBufferUsage::Vertex);
+                break;
+            case GraphBufferAccessType::IndexRead:
+                requiredUsage = static_cast<uint32_t>(GraphBufferUsage::Index);
+                break;
             }
             if ((buffer->second->usage & requiredUsage) == 0) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name, "' buffer '", access.resource,
                              "' does not declare the required usage");
                 return false;
             }
-            if (buffer->second->viewLightList && access.type != GraphBufferAccessType::StorageRead) {
-                INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: view light list '", access.resource,
-                             "' is read-only");
+            if (buffer->second->HasFrameBuffer() && access.type != GraphBufferAccessType::StorageRead) {
+                INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: frame buffer '", access.resource, "' is read-only");
                 return false;
             }
             if (buffer->second->computeBuffer && (access.type == GraphBufferAccessType::StorageWrite ||
@@ -766,8 +816,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             const auto destination = textures.find(command->destinationResource);
             if (source == textures.end() || destination == textures.end() || source == destination ||
                 source->second->IsViewColor() || destination->second->IsViewColor() ||
-                source->second->role == GraphTextureRole::Asset ||
-                destination->second->role == GraphTextureRole::Asset ||
+                source->second->IsSampledImport() || destination->second->IsSampledImport() ||
                 source->second->EffectiveFormat(view) != destination->second->EffectiveFormat(view) ||
                 source->second->EffectiveSamples(frameSamples) != destination->second->EffectiveSamples(frameSamples) ||
                 (ResolveGraphTextureImport(*source->second).IsValid() &&
@@ -799,9 +848,8 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              "' cannot be a copy destination");
                 return false;
             }
-            const auto count = command->copyBytes ? command->copyBytes
-                                                  : std::min(source->second->byteSize, destination->second->byteSize);
-            if (source->second->byteOffset % 4 || destination->second->byteOffset % 4 || count % 4) {
+            const auto region = GraphBufferCopyRegion(*command, *source->second, *destination->second);
+            if (region.sourceOffset % 4 || region.destinationOffset % 4 || region.byteSize % 4) {
                 INXLOG_ERROR("Buffer copy offsets and size must be four-byte aligned");
                 return false;
             }
@@ -818,20 +866,15 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             const auto &range = *buffer->second;
             const auto [width, height] = texture.ResolveExtent(view.width, view.height);
             const auto format = texture.EffectiveFormat(view);
-            const rhi::TextureBufferCopyRegion region{rhi::TextureBufferCopyRegion::AspectFor(format),
-                                                      0,
-                                                      0,
-                                                      toBuffer ? command->copyWidth : width,
-                                                      toBuffer ? command->copyHeight : height,
-                                                      range.byteOffset + command->copyBufferOffset};
+            const auto region = GraphTextureBufferCopyRegion(*command, texture, range, view);
             const auto usage = toBuffer ? GraphBufferUsage::TransferDestination : GraphBufferUsage::TransferSource;
-            if (texture.IsViewColor() || texture.isVolume || texture.role == GraphTextureRole::Asset ||
+            if (texture.IsViewColor() || texture.isVolume || texture.IsSampledImport() ||
                 texture.EffectiveSamples(frameSamples) != 1 ||
                 (!toBuffer && texture.role != GraphTextureRole::Persistent &&
                  (!texture.width || !texture.height || texture.sizeDivisor)) ||
                 (width && region.width > width) || (height && region.height > height) ||
                 command->copyBufferOffset > range.byteSize ||
-                !region.Fits(format, range.byteSize - command->copyBufferOffset) || range.viewLightList ||
+                !region.Fits(format, range.byteSize - command->copyBufferOffset) || range.HasFrameBuffer() ||
                 (toBuffer && range.computeBuffer) || !(range.usage & static_cast<uint32_t>(usage))) {
                 INXLOG_ERROR("Texture-buffer copy requires a packed color or depth layout and aligned buffer range: ",
                              pass.name);
@@ -942,9 +985,9 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              textureName, "' as color slot ", slot);
                 return false;
             }
-            if (texIt->second->role == GraphTextureRole::Asset) {
+            if (texIt->second->IsSampledImport()) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name,
-                             "' cannot write sampled Texture asset '", textureName, "'");
+                             "' cannot write sampled texture import '", textureName, "'");
                 return false;
             }
             if (!acceptAttachmentSamples(*texIt->second)) {
@@ -961,6 +1004,33 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             }
         }
 
+        if (command && command->type == GraphCommandType::FullscreenQuad && command->fullscreenProgram) {
+            std::array<rhi::PixelFormat, rhi::GraphicsPipelineDesc::MaxColorTargets> formats{};
+            for (const auto &[slot, name] : pass.writeColors)
+                formats[slot] = textures.at(name)->EffectiveFormat(view);
+            if (command->alphaBlend &&
+                std::any_of(formats.begin(), formats.begin() + pass.writeColors.size(), rhi::IsIntegerFormat)) {
+                INXLOG_ERROR("Fullscreen pass '", pass.name, "' cannot blend integer color attachments");
+                return false;
+            }
+            try {
+                ValidateFullscreenColorOutputs(*command->fullscreenProgram, formats.data(),
+                                               static_cast<uint32_t>(pass.writeColors.size()));
+                const auto bindings = PrepareGraphFullscreenBindings(desc, pass, *command, *command->fullscreenProgram);
+                for (const auto &input : bindings.inputs) {
+                    if (!input.texture)
+                        continue;
+                    const auto &binding = input.resource->binding;
+                    const auto format = input.texture->EffectiveFormat(view);
+                    input.texture->ValidateSampledInput(binding, format, input.resource->name);
+                    (void)input.texture->NeedsSampleResolve(frameSamples, binding.multisampled, format);
+                }
+            } catch (const std::invalid_argument &error) {
+                INXLOG_ERROR("Fullscreen pass '", pass.name, "': ", error.what());
+                return false;
+            }
+        }
+
         if (!pass.writeDepth.empty()) {
             auto texIt = textures.find(pass.writeDepth);
             if (texIt == textures.end()) {
@@ -973,9 +1043,9 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              pass.writeDepth, "' as depth");
                 return false;
             }
-            if (texIt->second->role == GraphTextureRole::Asset) {
+            if (texIt->second->IsSampledImport()) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name,
-                             "' cannot write sampled Texture asset '", pass.writeDepth, "'");
+                             "' cannot write sampled texture import '", pass.writeDepth, "'");
                 return false;
             }
             if (!acceptAttachmentSamples(*texIt->second)) {
@@ -1007,14 +1077,20 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                          "' must declare exactly one depth attachment as either read-only or writable");
             return false;
         }
-
+        if (command && command->type == GraphCommandType::DrawRenderers &&
+            command->shaderTarget == ShaderCompileTarget::RaySurface &&
+            !ResolveMaterialPass(desc, pass, view).IsValid()) {
+            INXLOG_ERROR("Ray surface replay '", pass.name,
+                         "' requires 1x RGBA32UInt + RG16SFloat colors and writable D32SFloat depth");
+            return false;
+        }
         if (!pass.resolveColor.empty()) {
             const auto resolve = textures.find(pass.resolveColor);
             const auto source = pass.writeColors.size() == 1 && pass.writeColors.front().first == 0
                                     ? textures.find(pass.writeColors.front().second)
                                     : textures.end();
             if (resolve == textures.end() || source == textures.end() || resolve->second->IsViewColor() ||
-                resolve->second->role == GraphTextureRole::Asset || resolve->second->IsDepth() ||
+                resolve->second->IsSampledImport() || resolve->second->IsDepth() ||
                 pass.resolveColor == pass.writeColors.front().second ||
                 source->second->EffectiveSamples(frameSamples) <= 1 ||
                 resolve->second->EffectiveSamples(frameSamples) != 1 ||
@@ -1033,9 +1109,18 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 return false;
             }
         }
+        for (const auto &name : pass.workTextureReads) {
+            const auto texture = textures.find(name);
+            if (texture == textures.end() ||
+                (texture->second->role == GraphTextureRole::Transient && !producedTextures.count(name))) {
+                INXLOG_ERROR("Graph Work reads a texture without an earlier producer: ", pass.name, ".", name);
+                return false;
+            }
+        }
 
         for (const auto &[slot, name] : pass.writeColors)
             producedTextures.insert(name);
+        producedTextures.insert(pass.workTextureWrites.begin(), pass.workTextureWrites.end());
         if (!pass.writeDepth.empty())
             producedTextures.insert(pass.writeDepth);
         if (!pass.resolveColor.empty())
@@ -1046,8 +1131,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
         if (!command)
             continue;
         for (const auto &[samplerName, textureName] : command->inputBindings) {
-            if (textures.find(textureName) == textures.end() &&
-                (command->type != GraphCommandType::FullscreenQuad || buffers.find(textureName) == buffers.end())) {
+            if (textures.find(textureName) == textures.end() && buffers.find(textureName) == buffers.end()) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name, "' input '", samplerName,
                              "' references unknown resource '", textureName, "'");
                 return false;
@@ -1059,7 +1143,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
         INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: output texture '", desc.outputTexture, "' is not declared");
         return false;
     }
-    if (!desc.outputTexture.empty() && textures.at(desc.outputTexture)->role == GraphTextureRole::Asset) {
+    if (!desc.outputTexture.empty() && textures.at(desc.outputTexture)->IsSampledImport()) {
         INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: a sampled Texture asset cannot be the graph output");
         return false;
     }
@@ -1069,7 +1153,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             if (!buffer.exportLayout)
                 continue;
             const auto &layout = *buffer.exportLayout;
-            if (buffer.viewLightList || !layout.elementCount || layout.lanes == 0 || layout.lanes > 4 ||
+            if (buffer.HasFrameBuffer() || !layout.elementCount || layout.lanes == 0 || layout.lanes > 4 ||
                 layout.scalarType > rhi::ComputeScalarType::Int64 ||
                 layout.elementCount > (std::numeric_limits<uint64_t>::max)() / layout.GetElementStride())
                 throw std::invalid_argument("Buffer export requires an owned, valid numerical layout");

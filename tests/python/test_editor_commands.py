@@ -55,7 +55,9 @@ expected = {
     "inxpackage_import": "", "preferences": "", "physics_settings": "",
     "toolbar": "", "console": "Window", "game_view": "Window",
     "hierarchy": "Window", "history": "Window", "inspector": "Window",
-    "project": "Window", "scene_view": "Window", "tag_layer_settings": "Window",
+    "project": "Window", "scene_view": "Window", "tag_layer_settings": "",
+    "project_settings": "",
+      "themes": "",
     "ui_editor": "Window",
 }
 actual = {key: info.menu_path for key, info in bootstrap.window_manager.get_registered_types().items()}
@@ -205,14 +207,14 @@ def test_command_disabled_noop_failure_and_missing_results_are_structured():
     assert registry.execute("missing").status is CommandStatus.NOT_FOUND
 
 
-def test_command_registry_wraps_context_changes_in_one_user_action():
+def test_command_registry_wraps_context_changes_in_one_user_action(scene_locator):
     from infernux.engine.interaction import EditorContextSnapshot
     from infernux.engine.undo import UndoManager
 
     registry, focus, selection = _registry()
     manager = UndoManager()
     manager.set_context_hooks(
-        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot),
+        lambda: EditorContextSnapshot(focus.snapshot, selection.snapshot, scene=scene_locator),
         lambda context, _phase: (
             focus.apply_snapshot(context.focus, record_history=False),
             selection.apply_snapshot(context.selection, record_history=False),
@@ -361,6 +363,7 @@ def test_play_command_reveals_game_view_through_window_manager_only():
         def __init__(self):
             self.is_playing = False
             self.is_edit_mode = True
+            self.is_entering = False
             self.calls = []
 
         def enter_play_mode(self):
@@ -388,17 +391,24 @@ def test_play_command_reveals_game_view_through_window_manager_only():
     bootstrap.interaction_core = EditorInteractionCore()
     bootstrap.engine = SimpleNamespace(_play_mode_manager=play_mode)
 
+    scene_files = SimpleNamespace(is_loading=True)
     BootstrapWiringMixin._register_core_editor_commands(
         bootstrap,
         windows,
-        SimpleNamespace(new_scene=lambda: None),
+        scene_files,
     )
 
     registry = bootstrap.interaction_core.commands
+    assert not registry.can_execute("play.toggle")
+    registry.execute("play.toggle")
+    assert play_mode.calls == []
+    assert not window_calls
+    scene_files.is_loading = False
     assert registry.execute("play.toggle").accepted
     assert play_mode.calls == ["enter"]
     assert window_calls == [("game_view", "play_mode_enter")]
 
+    scene_files.is_loading = True
     assert registry.execute("play.toggle").accepted
     assert play_mode.calls == ["enter", "exit"]
     assert window_calls == [("game_view", "play_mode_enter")]
@@ -613,7 +623,7 @@ def test_console_copy_shortcut_routes_through_the_focused_panel_adapter():
         "error_pause": False,
         "follow": True,
     }
-    view = {"search": "", "detail_height": 90.0}
+    view = {"search": ""}
 
     def _clear():
         calls.append("clear")
@@ -631,8 +641,6 @@ def test_console_copy_shortcut_routes_through_the_focused_panel_adapter():
         set_view_option=lambda option, enabled: options.__setitem__(option, bool(enabled)),
         get_search_query=lambda: view["search"],
         set_search_query=lambda value: view.__setitem__("search", str(value)),
-        get_detail_height=lambda: view["detail_height"],
-        set_detail_height=lambda value: view.__setitem__("detail_height", float(value)),
         request_search_focus=lambda: calls.append("focus_search"),
     )
     bootstrap = BootstrapHarness()

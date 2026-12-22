@@ -16,6 +16,7 @@ from .dpi import scaled_editor_metric
 from .panel_registry import editor_panel
 from .theme import Theme, ImGuiCol
 from .igui import IGUI
+from .inspector_utils import field_label, render_section_kicker
 
 
 def _metric(ctx, value: float) -> float:
@@ -25,6 +26,7 @@ def _metric(ctx, value: float) -> float:
     "Tags & Layers",
     type_id="tag_layer_settings",
     title_key="panel.tags_layers",
+    menu_path="",
     interaction=PanelInteractionDescriptor(document_backed=True),
 )
 class TagLayerSettingsPanel(EditorPanel):
@@ -118,30 +120,33 @@ class TagLayerSettingsPanel(EditorPanel):
             for i, tag in enumerate(all_tags):
                 is_builtin = mgr.is_builtin_tag(tag)
                 ctx.push_id_str(f"tag_{i}")
+                row_right = ctx.get_cursor_pos_x() + ctx.get_content_region_avail_width()
 
                 if is_builtin:
                     ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DIM)
                     ctx.label(f"  {tag}")
-                    ctx.same_line(ctx.get_window_width() - _metric(ctx, 80.0))
-                    ctx.label("(built-in)")
+                    ctx.same_line(row_right - _metric(ctx, 80.0))
+                    ctx.label(t("tags.built_in"))
                     ctx.pop_style_color(1)
                 else:
                     ctx.label(f"  {tag}")
-                    ctx.same_line(ctx.get_window_width() - _metric(ctx, 30.0))
-                    if IGUI._mini_icon_button(ctx, "##rm", Theme.ICON_IMG_REMOVE, Theme.ICON_REMOVE):
+                    ctx.same_line(row_right - _metric(ctx, 24.0))
+                    if IGUI.icon_button(
+                        ctx, "##rm", Theme.ICON_IMG_REMOVE, tooltip=t("tags.remove_tag"), kind="ghost"
+                    ):
                         self._do_remove_tag(tag)
 
                 ctx.pop_id()
 
             ctx.separator()
             ctx.label(t("tags.add_tag"))
-            ctx.same_line(_metric(ctx, 70.0))
+            ctx.same_line()
             ctx.set_next_item_width(
                 ctx.get_content_region_avail_width() - _metric(ctx, 60.0)
             )
             self._new_tag_name = ctx.text_input("##new_tag", self._new_tag_name, 128)
             ctx.same_line()
-            if IGUI._mini_icon_button(ctx, "##add_tag", Theme.ICON_IMG_PLUS, Theme.ICON_PLUS):
+            if IGUI.icon_button(ctx, "##add_tag", Theme.ICON_IMG_PLUS, tooltip=t("tags.add_tag_button")):
                 self._do_add_tag()
             ctx.spacing()
 
@@ -155,14 +160,16 @@ class TagLayerSettingsPanel(EditorPanel):
                 name = all_layers[i] if i < len(all_layers) else ""
                 is_builtin = mgr.is_builtin_layer(i)
                 ctx.push_id_str(f"layer_{i}")
+                row_left = ctx.get_cursor_pos_x()
+                row_right = row_left + ctx.get_content_region_avail_width()
 
                 ctx.label(f"{i:2d}:")
-                ctx.same_line(_metric(ctx, 36.0))
+                ctx.same_line(row_left + _metric(ctx, 40.0))
 
                 if is_builtin:
                     ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DIM)
                     ctx.label(name if name else "---")
-                    ctx.same_line(ctx.get_window_width() - _metric(ctx, 80.0))
+                    ctx.same_line(row_right - _metric(ctx, 80.0))
                     ctx.label(t("tags.built_in"))
                     ctx.pop_style_color(1)
                     if capture_semantics:
@@ -395,26 +402,6 @@ class PhysicsLayerMatrixPanel(EditorPanel):
             view_id=self.window_id,
         )
 
-    @staticmethod
-    def _draw_vertical_text(ctx: InxGUIContext, child_id: str, text: str, width: float, height: float):
-        child_visible = ctx.begin_child(child_id, width, height, False)
-        if child_visible:
-            min_x = ctx.get_window_pos_x()
-            min_y = ctx.get_window_pos_y()
-            ctx.draw_text_aligned(
-                min_x,
-                min_y,
-                min_x + width,
-                min_y + height,
-                text,
-                *Theme.TEXT_DIM,
-                0.5,
-                0.5,
-                0.0,
-                True,
-            )
-        ctx.end_child()
-
     def on_render_content(self, ctx: InxGUIContext):
         mgr = self._get_mgr()
         if mgr is None:
@@ -446,49 +433,30 @@ class PhysicsLayerMatrixPanel(EditorPanel):
             ctx.label(t("physics.no_layers"))
             return
 
-        name_col_w = _metric(ctx, 180.0)
-        cell_w = _metric(ctx, 32.0)
-        header_h = _metric(ctx, 24.0)
+        # Scroll both axes inside the page when a project names all 32 layers.
+        scroll_xy = (1 << 24) | (1 << 25)
+        fixed_columns = 1 << 13
+        if not ctx.begin_table("##physics_matrix_scroll", len(visible_layers) + 1,
+                               scroll_xy | fixed_columns, 0):
+            return
+        try:
+            ctx.table_setup_column("##layer_name", 1 << 4, _metric(ctx, 180.0), 0)
+            for layer, _ in visible_layers:
+                ctx.table_setup_column(f"{layer:02d}", 1 << 4, _metric(ctx, 32.0), layer + 1)
+            ctx.table_headers_row()
 
-        if ctx.begin_child("##physics_matrix_scroll", 0, 0, True):
-            ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DIM)
-            ctx.begin_child("##physics_matrix_spacer", name_col_w, header_h, False)
-            ctx.end_child()
-            for col_idx, (layer_idx, _) in enumerate(visible_layers):
-                ctx.same_line(name_col_w + col_idx * cell_w)
-                self._draw_vertical_text(
-                    ctx,
-                    f"##physics_header_{layer_idx}",
-                    f"{layer_idx:02d}",
-                    cell_w,
-                    header_h,
-                )
-            ctx.pop_style_color(1)
-            ctx.separator()
-
-            for row_idx, (layer_a, name_a) in enumerate(visible_layers):
-                ctx.push_id_str(f"physics_matrix_row_{layer_a}")
-                ctx.begin_child(
-                    f"##physics_matrix_label_{layer_a}",
-                    name_col_w,
-                    _metric(ctx, 24.0),
-                    False,
-                )
+            for row, (layer_a, name_a) in enumerate(visible_layers):
+                ctx.table_next_row()
+                ctx.table_set_column_index(0)
                 ctx.label(f"{layer_a:2d} {name_a}")
                 if capture_semantics:
                     ctx.record_semantic_item(
-                        "status",
-                        f"Layer {layer_a}",
-                        False,
-                        f"physics_layer_matrix.layer.{layer_a}.name",
-                        string_value=name_a,
+                        "status", f"Layer {layer_a}", False,
+                        f"physics_layer_matrix.layer.{layer_a}.name", string_value=name_a,
                     )
-                ctx.end_child()
-
-                for col_idx in range(len(visible_layers)):
-                    layer_b, _ = visible_layers[col_idx]
-                    ctx.same_line(name_col_w + col_idx * cell_w)
-                    if col_idx < row_idx:
+                for col, (layer_b, name_b) in enumerate(visible_layers):
+                    ctx.table_set_column_index(col + 1)
+                    if col < row:
                         ctx.label(Theme.ICON_DOT)
                         continue
                     current = mgr.get_layers_collide(layer_a, layer_b)
@@ -497,22 +465,20 @@ class PhysicsLayerMatrixPanel(EditorPanel):
                         self._commit_collision_pair(layer_a, layer_b, new_value)
                         new_value = mgr.get_layers_collide(layer_a, layer_b)
                     if capture_semantics:
-                        low, high = sorted((layer_a, layer_b))
                         ctx.record_semantic_item(
-                            "checkbox",
-                            f"{name_a} / {visible_layers[col_idx][1]}",
-                            True,
-                            f"physics_layer_matrix.collision.{low}.{high}",
+                            "checkbox", f"{name_a} / {name_b}", True,
+                            f"physics_layer_matrix.collision.{layer_a}.{layer_b}",
                             bool_value=new_value,
                         )
-                ctx.pop_id()
-        ctx.end_child()
+        finally:
+            ctx.end_table()
 
     def _render_settings_section(self, ctx: InxGUIContext):
-        ctx.label(t("physics.simulation"))
+        render_section_kicker(ctx, t("physics.simulation"))
 
         hz = 1.0 / max(self._fixed_delta_time, 0.001)
-        new_hz = ctx.drag_float(t("physics.iteration_rate"), hz, 0.5, 1.0, 1000.0)
+        field_label(ctx, t("physics.iteration_rate"), ctx.inspector_label_width())
+        new_hz = ctx.drag_float("##physics_iteration_rate", hz, 0.5, 1.0, 1000.0)
         if abs(new_hz - hz) > 1e-6:
             self._fixed_delta_time = max(0.001, 1.0 / max(new_hz, 1.0))
             self._max_fixed_delta_time = max(self._max_fixed_delta_time, self._fixed_delta_time)
@@ -521,7 +487,8 @@ class PhysicsLayerMatrixPanel(EditorPanel):
                 description="Set Physics Iteration Rate",
             )
 
-        new_fixed_dt = ctx.input_float(t("physics.fixed_time_step"), self._fixed_delta_time, 0.001, 0.01, 0)
+        field_label(ctx, t("physics.fixed_time_step"), ctx.inspector_label_width())
+        new_fixed_dt = ctx.input_float("##physics_fixed_dt", self._fixed_delta_time, 0.001, 0.01, 0)
         if abs(new_fixed_dt - self._fixed_delta_time) > 1e-6:
             self._fixed_delta_time = max(0.001, float(new_fixed_dt))
             self._max_fixed_delta_time = max(self._max_fixed_delta_time, self._fixed_delta_time)
@@ -530,7 +497,8 @@ class PhysicsLayerMatrixPanel(EditorPanel):
                 description="Set Physics Fixed Time Step",
             )
 
-        new_max_dt = ctx.input_float(t("physics.max_catchup_delta"), self._max_fixed_delta_time, 0.01, 0.05, 0)
+        field_label(ctx, t("physics.max_catchup_delta"), ctx.inspector_label_width())
+        new_max_dt = ctx.input_float("##physics_max_dt", self._max_fixed_delta_time, 0.01, 0.05, 0)
         if abs(new_max_dt - self._max_fixed_delta_time) > 1e-6:
             self._max_fixed_delta_time = max(self._fixed_delta_time, float(new_max_dt))
             self._commit_physics_settings(
@@ -539,10 +507,7 @@ class PhysicsLayerMatrixPanel(EditorPanel):
             )
 
         ctx.spacing()
-        ctx.label(t("physics.gravity"))
-        gx = ctx.input_float("Gravity X", float(self._gravity[0]), 0.1, 1.0, 0)
-        gy = ctx.input_float("Gravity Y", float(self._gravity[1]), 0.1, 1.0, 0)
-        gz = ctx.input_float("Gravity Z", float(self._gravity[2]), 0.1, 1.0, 0)
+        gx, gy, gz = ctx.vector3(t("physics.gravity"), *self._gravity, 0.1, ctx.inspector_label_width())
         if abs(gx - self._gravity[0]) > 1e-6 or abs(gy - self._gravity[1]) > 1e-6 or abs(gz - self._gravity[2]) > 1e-6:
             self._gravity = [float(gx), float(gy), float(gz)]
             self._commit_physics_settings(
@@ -616,7 +581,8 @@ class PhysicsLayerMatrixPanel(EditorPanel):
         self, ctx: InxGUIContext, field: str, label_key: str, minimum: int, maximum: int
     ):
         current = int(self._physics_settings[field])
-        value = ctx.input_int(f"{t(label_key)}##{field}", current, 1, 4)
+        field_label(ctx, t(label_key), ctx.inspector_label_width())
+        value = ctx.input_int(f"##{field}", current, 1, 4)
         value = max(minimum, min(maximum, int(value)))
         if value != current:
             self._physics_settings[field] = value
@@ -635,7 +601,8 @@ class PhysicsLayerMatrixPanel(EditorPanel):
         step: float,
     ):
         current = float(self._physics_settings[field])
-        value = ctx.input_float(f"{t(label_key)}##{field}", current, step, step * 10.0, 0)
+        field_label(ctx, t(label_key), ctx.inspector_label_width())
+        value = ctx.input_float(f"##{field}", current, step, step * 10.0, 0)
         value = max(minimum, min(maximum, float(value)))
         if abs(value - current) > 1e-9:
             self._physics_settings[field] = value

@@ -16,6 +16,7 @@ class Renderer:
         self.font_epoch = 1
         self.captures = 0
         self.appends = 0
+        self.material_resets = 0
 
     def command_packet_epoch(self):
         return self.font_epoch
@@ -85,6 +86,13 @@ class Renderer:
         self.measures += 1
         return len(text) * size * 0.5, size
 
+    def set_material_binding(self, list_id, guid, *args):
+        if guid:
+            output = self.commands if self.capture is None else self.capture
+            output.append(("set_material_binding", (list_id, guid, *args), {}))
+        else:
+            self.material_resets += 1
+
     def __getattr__(self, name):
         if name not in {
             "begin_world_element",
@@ -118,7 +126,7 @@ def test_ui_material_generation_rebuilds_screen_and_world_packets(ui):
         _texture_assets_pending=False,
         get_version=lambda: revision[0],
         _get_render_texture=lambda _name: None,
-        has_property=lambda name: name == "texSampler",
+        has_property=lambda name: name == "albedo_map",
         get_texture=lambda _name: "material-texture",
         shader_name="Authored UI",
         vert_shader_name="ui-vertex-guid",
@@ -131,11 +139,6 @@ def test_ui_material_generation_rebuilds_screen_and_world_packets(ui):
     image.material = material
     assert element.material is material
 
-    def set_binding(*args):
-        output = ui.renderer.commands if ui.renderer.capture is None else ui.renderer.capture
-        output.append(("set_material_binding", args, {}))
-
-    ui.renderer.set_material_binding = set_binding
     rebuilt, commands = ui.frame()
     assert rebuilt
     assert any(
@@ -147,7 +150,7 @@ def test_ui_material_generation_rebuilds_screen_and_world_packets(ui):
     assert any(
         command[0] == "set_material_binding" and command[1][1:3] == ("ui-authored-guid", 4) for command in commands
     )
-    ui.published_textures["material-texture"] = 89
+    ui.published_textures["material-texture"] = (89, False)
     ui.textures.invalidate("material-texture")
     commands = ui.frame()[1]
     assert ui.extracted == [image]
@@ -176,10 +179,14 @@ def ui(scene, monkeypatch, request):
 
     engine = Engine()
     manager = SimpleNamespace(
+        _current_runtime_world_id=int(scene._runtime_world_id),
+        _authoring_runtime_world_id=int(scene._runtime_world_id),
+        _runtime_frame_generation=1,
         get_active_scene=lambda: scene,
         simulation_epoch=1,
         is_playing=lambda: False,
         is_paused=lambda: False,
+        _is_executing_step=lambda: False,
         get_runtime_persistent_scene=lambda: None,
         scene_count=1,
         get_scene_at=lambda index: scene if index == 0 else None,
@@ -188,7 +195,7 @@ def ui(scene, monkeypatch, request):
     texture_cache = UITextureCache()
     published_textures = {}
     native = SimpleNamespace(
-        _get_imported_texture_ui_texture_id=lambda _key, guid: published_textures.get(guid, 71),
+        _get_imported_texture_ui_texture_id=lambda _key, guid: published_textures.get(guid, (71, False)),
     )
     engine.get_native_engine = lambda: native
     monkeypatch.setattr(module, "_get_tex_cache", lambda: texture_cache)
@@ -250,6 +257,7 @@ def test_text_edit_and_font_epoch_preserve_packet_locality(ui, monkeypatch):
     ui.frame()
     assert ui.renderer.captures == 40
     assert ui.renderer.appends == 1
+    assert ui.renderer.material_resets == 0
     measures = ui.renderer.measures
     visits, classifications = [], []
     measure = packets.UICommandPackets.measure
@@ -281,6 +289,7 @@ def test_text_edit_and_font_epoch_preserve_packet_locality(ui, monkeypatch):
     assert ui.renderer.measures == measures + 1
     assert ui.renderer.captures == 42
     assert ui.renderer.appends == 3
+    assert ui.renderer.material_resets == 0
     assert classifications == []
     assert sum(name == "add_text" for name, _, _ in actual) == 40
     _assert_current_commands_match_fresh(ui, actual)
@@ -292,6 +301,97 @@ def test_text_edit_and_font_epoch_preserve_packet_locality(ui, monkeypatch):
     assert ui.renderer.captures == captures + 40
     assert ui.renderer.appends == appends + 1
     assert set(ui.extracted) == set(labels)
+
+
+def test_hidden_builtin_packets_capture_latest_text_and_ready_texture_on_reveal(ui, monkeypatch):
+    from infernux.core.asset_ref import TextureRef
+    from infernux.ui import UIImage, TextResizeMode
+    from infernux.ui.ui_command_packets import UICommandPackets
+
+    queued = []
+    queue_packet = UICommandPackets._queue_packet
+
+    def track_queue(packets, group, index):
+        queued.append(index)
+        return queue_packet(packets, group, index)
+
+    monkeypatch.setattr(UICommandPackets, '_queue_packet', track_queue)
+
+    label = ui.add()
+    label.text = "Short"
+    label.resize_mode = TextResizeMode.AutoWidth
+    image = ui.add(UIImage)
+    label.opacity = image.opacity = 0.0
+    image.texture = TextureRef(guid="hidden-texture")
+    ui.published_textures["hidden-texture"] = (0, True)
+    assert ui.frame() == (True, [])
+    assert ui.extracted == []
+    hidden_width = label.get_resolved_size()[0]
+
+    label.text = "Edited while hidden"
+    assert ui.frame() == (True, [])
+    assert ui.extracted == []
+    assert queued == []
+    assert label.get_resolved_size()[0] > hidden_width
+    packets = ui.submission._command_packets
+    assert not packets.selected_textures_pending
+
+    label.opacity = image.opacity = 1.0
+    _, commands = ui.frame()
+    assert [args[5] for name, args, _ in commands if name == "add_text"] == ["Edited while hidden"]
+    assert not any(name == "add_image" for name, _, _ in commands)
+    assert packets.selected_textures_pending
+
+    image.opacity = 0.0
+    ui.frame()
+    assert not packets.selected_textures_pending
+    ui.published_textures["hidden-texture"] = (83, False)
+    ui.textures.invalidate("hidden-texture")
+    ui.frame()
+    assert image not in ui.extracted
+
+    image.opacity = 1.0
+    _, commands = ui.frame()
+    assert [args[1] for name, args, _ in commands if name == "add_image"] == [83]
+    assert not packets.selected_textures_pending
+
+    image.opacity = 0.0
+    image.texture = TextureRef(guid='next-hidden-texture')
+    ui.published_textures['next-hidden-texture'] = (0, True)
+    ui.frame()
+    assert ui.textures.binding_state('next-hidden-texture') == (0, True)
+    assert not packets.selected_textures_pending
+
+    ui.published_textures['next-hidden-texture'] = (84, False)
+    ui.frame()
+    assert ui.textures.binding_state('next-hidden-texture') == (84, False)
+    assert image not in ui.extracted
+    image.opacity = 1.0
+    _, commands = ui.frame()
+    assert [args[1] for name, args, _ in commands if name == 'add_image'] == [84]
+
+
+@pytest.mark.parametrize('ui', [False], indirect=True, ids=['screen'])
+def test_atlas_reallocation_preserves_sealed_packets(ui):
+    from infernux.ui import UIImage
+
+    text = ui.add()
+    image = ui.add(UIImage)
+    ui.renderer.font_epoch = (3, 101, 17)
+    _, expected = ui.frame()
+    group = ui.submission._command_packets.groups[id(ui.canvas)]
+    sealed = tuple(group.geometry)
+    for atlas in (0, 102):
+        ui.renderer.font_epoch = (3, atlas, 17)
+        rebuilt, commands = ui.frame()
+        assert rebuilt and commands == expected
+        assert ui.extracted == []
+        assert ui.submission._command_packets.groups[id(ui.canvas)] is group
+        assert all(current is previous for current, previous in zip(group.geometry, sealed, strict=True))
+
+    ui.renderer.font_epoch = (4, 103, 17)
+    assert ui.frame() == (True, expected)
+    assert set(ui.extracted) == {image, text}
 
 
 def test_image_packets_track_atlas_region_and_async_texture_publication(ui):
@@ -330,22 +430,45 @@ def test_image_packets_track_atlas_region_and_async_texture_publication(ui):
     unrelated = ui.add(UIImage)
     unrelated.texture = TextureRef(guid="other-texture")
     ui.frame()
-    ui.published_textures["atlas-texture"] = 0
+    ui.published_textures["atlas-texture"] = (0, True)
     ui.textures.invalidate("atlas-texture")
     for _ in range(2):
         commands = ui.frame()[1]
         assert set(ui.extracted) == {image, alias}
         assert sum(name == "add_image" for name, _, _ in commands) == 1
-    ui.published_textures["atlas-texture"] = 83
+    ui.published_textures["atlas-texture"] = (83, False)
     commands = ui.frame()[1]
     assert set(ui.extracted) == {image, alias}
     assert [args[1] for name, args, _ in commands if name == "add_image"] == [83, 83, 71]
     _assert_current_commands_match_fresh(ui, commands)
     assert ui.frame() == (False, [])
-    ui.published_textures["unrelated-preview"] = 0
+
+    ui.published_textures["unrelated-preview"] = (0, True)
     ui.textures.get(ui.submission._engine_ref(), TextureRef(guid="unrelated-preview"))
     assert ui.textures.has_pending
     assert ui.frame() == (False, [])
+
+    failed = ui.add(UIImage)
+    failed.texture = TextureRef(guid="failed-texture")
+    ui.published_textures["failed-texture"] = (0, False)
+    commands = ui.frame()[1]
+    assert sum(name == "add_image" for name, _, _ in commands) == 3
+    assert ui.textures.binding_state("failed-texture") == (0, False)
+    assert ui.submission._command_packets.selected_textures_pending is False
+    assert ui.textures.has_pending  # The unrelated preview still cannot block this view.
+    assert ui.frame() == (False, [])
+
+    native = ui.submission._engine_ref().get_native_engine()
+    query = native._get_imported_texture_ui_texture_id
+    polled = []
+
+    def observe_query(key, guid):
+        polled.append(guid)
+        return query(key, guid)
+
+    native._get_imported_texture_ui_texture_id = observe_query
+    assert ui.submission.submit(force=True)
+    assert polled.count("atlas-texture") == 1
 
 
 @pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
@@ -473,6 +596,17 @@ def test_retained_submission_tracks_hierarchy_viewport_and_visibility_edits(ui):
     group.alpha = 0.25
     commands = ui.matches_fresh()
     assert all(args[9] == 0.25 for name, args, _ in commands if name == "add_text")
+
+    captures = ui.renderer.captures
+    label.opacity = 0.5
+    _, commands = ui.frame()
+    assert sorted(args[9] for name, args, _ in commands if name == "add_text") == [0.125, 0.25]
+    label.opacity = 0.0
+    _, commands = ui.frame()
+    assert [args[9] for name, args, _ in commands if name == "add_text"] == [0.25]
+    label.opacity = 1.0
+    ui.frame()
+    assert ui.renderer.captures == captures
 
     label.mirror_x = True
     ui.matches_fresh()
@@ -725,25 +859,31 @@ def _assert_current_commands_match_fresh(ui, actual):
 
 
 @pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
-def test_material_owner_replacement_does_not_hide_other_reference_owners(ui, monkeypatch):
+def test_material_owner_replacement_does_not_hide_other_reference_owners(ui):
     from infernux.core.material import Material
     from infernux.lib import InxMaterial
 
     original = Material(InxMaterial("Previous owner", "Unlit"))
     replacement = Material(InxMaterial("Replacement owner", "Unlit"))
-    replacement.set_color("baseColor", 0.1, 0.5, 0.9, 1.0)
+    replacement.set_color("base_color", 0.1, 0.5, 0.9, 1.0)
     first, second = ui.add(), ui.add()
     first.material = original
     second.material = original
     ui.frame()
+    ui.frame()
+    assert ui.frame() == (False, [])
     reference = type(first).material.get_raw(first)
-    reference.invalidate()
-    # Resource publication can replace one resolved alias without a field edit.
-    monkeypatch.setattr(reference, "_do_resolve", lambda: replacement)
+    # A runtime-only reference has no GUID from which to resolve a replacement.
+    reference._seed_cache(replacement)
+    assert first.material is replacement
+    assert second.material is original
     rebuilt, actual = ui.frame()
     assert rebuilt
     assert ui.extracted == [first]
     _assert_current_commands_match_fresh(ui, actual)
+    original.set_color("base_color", 0.8, 0.6, 0.4, 1.0)
+    assert ui.frame()[0]
+    assert ui.extracted == [second]
 
 
 @pytest.mark.parametrize("ui", [True], indirect=True, ids=["world"])
@@ -754,7 +894,7 @@ def test_material_binding_document_restore_and_removal_match_fresh(ui, monkeypat
     from infernux.lib import InxMaterial
 
     material = Material(InxMaterial("Inspector material", "Unlit"))
-    material.set_color("baseColor", 0.2, 0.4, 0.8, 1.0)
+    material.set_color("base_color", 0.2, 0.4, 0.8, 1.0)
     monkeypatch.setattr(AssetManager, "load_by_guid", lambda *_args, **_kwargs: material)
     label = ui.add()
     ui.add()
@@ -793,6 +933,448 @@ def test_destroyed_element_packets_do_not_survive_membership_change(ui):
     replacement.text = "Replacement"
     commands = ui.matches_fresh()
     assert sum(name == "add_text" for name, _, _ in commands) == 2
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
+    from infernux.ui import UIButton
+    from infernux.ui import ui_render_dispatch as dispatch
+    from infernux.ui.ui_render_revision import mark_runtime_ui_dirty
+
+    button = ui.add(UIButton)
+    world = int(ui.scene._runtime_world_id)
+    calls = []
+
+    def draw(element, renderer, **kwargs):
+        calls.append(element)
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, str(len(calls)))
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    original = dispatch.get_ui_renderer("UIButton", "runtime")
+    try:
+        dispatch.register_ui_renderer("UIButton", "runtime", draw, retain_commands=True)
+        first = submit(1)
+        assert submit(2) == first
+        assert calls == [button]
+        mark_runtime_ui_dirty(button)
+        assert submit(3) != first
+        assert calls == [button, button]
+        dispatch.register_ui_renderer("UIButton", "runtime", draw)
+        submit(4)
+        submit(5)
+        assert calls == [button] * 4
+    finally:
+        dispatch.register_ui_renderer("UIButton", "runtime", original)
+
+
+def test_canvas_membership_preserves_peer_packets_pose_and_custom_retry(ui):
+    from infernux.lib import Vector3
+    from infernux.ui import UICanvas, UIButton
+    from infernux.ui import ui_render_dispatch as dispatch
+    from infernux.ui.ui_render_revision import get_runtime_ui_revision
+
+    first = ui.add()
+    first.text = "first Canvas"
+    peer_root = ui.scene.create_game_object("Peer Canvas")
+    peer_canvas = UICanvas()
+    peer_root.add_py_component(peer_canvas)
+    moving = ui.add(parent=peer_root)
+    moving.text = "peer moving"
+    stable = ui.add(parent=peer_root)
+    stable.text = "peer retained"
+    custom = ui.add(UIButton, peer_root)
+    calls = []
+
+    def draw(element, renderer, **kwargs):
+        calls.append(element)
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, "peer custom")
+
+    original = dispatch.get_ui_renderer("UIButton", "runtime")
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.extracted.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    try:
+        dispatch.register_ui_renderer("UIButton", "runtime", draw)
+        before = submit(1)
+        packets = ui.submission._presentation_packets[world, 10][1]
+        peer_group = packets.groups[id(peer_canvas)]
+        stable_packet = peer_group.geometry[peer_group.indices[stable]]
+        captures = ui.renderer.captures
+        revision = get_runtime_ui_revision()
+        detached = UICanvas()
+        detached.reference_width = 1440
+        detached.target_camera_id = ui.root.id
+        detached.sort_order = 2
+        assert get_runtime_ui_revision() == revision
+        added = ui.add()
+        added.text = "added to first Canvas"
+        moving.transform.local_position = Vector3(140, -80, 0)
+        after = submit(2)
+        assert after != before
+        assert ui.renderer.captures == captures + 4  # First Canvas's two, moved peer, authored callback.
+        assert set(ui.extracted) == {first, added, moving, custom}
+        assert packets.groups[id(peer_canvas)] is peer_group
+        assert peer_group.geometry[peer_group.indices[stable]] is stable_packet
+        assert calls == [custom, custom]
+        captures = ui.renderer.captures
+        assert submit(2) == after
+        assert ui.renderer.captures == captures and calls == [custom, custom]
+
+        ui.scene.destroy_game_object(added.game_object)
+        ui.scene.process_pending_destroys()
+        removed = submit(3)
+        assert ui.renderer.captures == captures + 2  # Remaining first-Canvas label and callback only.
+        assert set(ui.extracted) == {first, custom}
+        assert "added to first Canvas" not in [args[5] for name, args, _ in removed if name == "add_text"]
+        assert all(added not in group.indices for group in packets.groups.values())
+        assert packets.groups[id(peer_canvas)] is peer_group
+        assert peer_group.geometry[peer_group.indices[stable]] is stable_packet
+        assert calls == [custom] * 3
+
+        first_scope = id(ui.canvas)
+        ui.scene.destroy_game_object(ui.root)
+        ui.scene.process_pending_destroys()
+        remaining = submit(4)
+        assert first_scope not in packets.groups
+        assert set(ui.extracted) == {custom}
+        assert [args[5] for name, args, _ in remaining if name == "add_text"] == [
+            moving.text, stable.text, "peer custom",
+        ]
+        assert packets.groups[id(peer_canvas)] is peer_group
+        assert calls == [custom] * 4
+        assert submit(4) == remaining and calls == [custom] * 4
+        ui.submission._presentation_packets.clear()
+        assert submit(4) == remaining  # Complete geometry and authored order match fresh capture.
+    finally:
+        dispatch.register_ui_renderer("UIButton", "runtime", original)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+@pytest.mark.parametrize("field", ["anchored_position", "anchored_position3d"])
+def test_independent_leaf_position_keeps_completed_packets_and_hits_local(ui, field):
+    from infernux.lib import Vector2, Vector3
+    from infernux.ui.inx_ui_screen_component import _get_layout_revision
+
+    moving, stable = ui.add(), ui.add()
+    moving.anchored_position = Vector2(100, -100)
+    stable.anchored_position = Vector2(1400, -800)
+    view = SimpleNamespace(camera_id=10, simulation_epoch=1, world_frame=1)
+    world = int(ui.scene._runtime_world_id)
+
+    def submit():
+        ui.renderer.commands.clear()
+        ui.extracted.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             camera_size=(1920, 1080), completed_view=view, include_world=False)
+        return tuple(ui.renderer.commands)
+
+    first = submit()
+    x, y, width, height = moving.get_visual_rect(1920, 1080)
+    old_hit = x + width / 2, y + height / 2
+    assert ui.canvas.raycast(*old_hit) is moving
+    captures, revision = ui.renderer.captures, _get_layout_revision()
+    setattr(moving, field, Vector2(700, -500) if field == "anchored_position" else Vector3(700, -500, 3))
+    assert _get_layout_revision() == revision
+    view.world_frame += 1
+    moved = submit()
+    assert moved != first and ui.extracted == [moving]
+    assert ui.renderer.captures == captures + 1
+    assert ui.canvas.raycast(*old_hit) is not moving
+    x, y, width, height = moving.get_visual_rect(1920, 1080)
+    assert ui.canvas.raycast(x + width / 2, y + height / 2) is moving
+    assert [args[5] for name, args, _ in moved if name == "add_text"] == [moving.text, stable.text]
+    ui.submission._completed_view_packets.retire_world(world)
+    assert submit() == moved
+
+
+def test_parent_and_flow_positions_keep_conservative_layout_invalidation(ui):
+    from infernux.lib import Vector2
+    from infernux.ui import UIFrame
+    from infernux.ui.enums import UILayoutDirection
+    from infernux.ui.inx_ui_screen_component import _get_layout_revision
+
+    parent = ui.add(UIFrame)
+    parent.layout_direction = UILayoutDirection.Horizontal
+    child = ui.add(parent=parent.game_object)
+    ui.add()
+    ui.frame()
+    for element in (parent, child):
+        revision = _get_layout_revision()
+        element.anchored_position = Vector2(200, 100)
+        assert _get_layout_revision() > revision
+        ui.matches_fresh()
+    parent.width += 80
+    ui.matches_fresh()
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_completed_views_retain_their_own_commands(ui, monkeypatch):
+    from infernux.lib import Vector2
+
+    label = ui.add()
+    label.anchored_position = Vector2(80.0, 90.0)
+    world = int(ui.scene._runtime_world_id)
+    views = [SimpleNamespace(camera_id=camera_id, simulation_epoch=1, world_frame=1) for camera_id in (10, 20)]
+    sizes = [(1920, 1080), (960, 1080)]
+    scale_inputs = []
+    compute_scale = ui.canvas.compute_scale
+
+    def observe_scale(width, height):
+        scale_inputs.append((width, height))
+        return compute_scale(width, height)
+
+    monkeypatch.setattr(ui.canvas, "compute_scale", observe_scale)
+
+    def submit(view, size):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=size, camera_size=size,
+                             completed_view=view, include_world=False)
+        return tuple(ui.renderer.commands)
+
+    first, second = [submit(view, size) for view, size in zip(views, sizes)]
+    assert first != second
+    assert scale_inputs == sizes
+    assert ui.renderer.captures == 2
+    for view in views:
+        view.world_frame += 1
+    assert [submit(view, size) for view, size in zip(views, sizes)] == [first, second]
+    assert ui.renderer.captures == 2
+
+    label.text = "Changed in Play"
+    for view, size in zip(views, sizes):
+        view.world_frame += 1
+        commands = submit(view, size)
+        assert [args[5] for name, args, _ in commands if name == "add_text"] == [label.text]
+    assert ui.renderer.captures == 4
+
+    views[0].world_frame += 1
+    submit(views[0], sizes[0])
+    views[0].world_frame += 1
+    submit(views[0], sizes[0])
+    views[1].world_frame = views[0].world_frame
+    submit(views[1], sizes[1])
+    assert ui.renderer.captures == 5
+
+
+def test_presentation_captures_retain_builtin_packets_across_sources(ui):
+    from infernux.lib import Vector3
+
+    label, stable = ui.add(), ui.add()
+    label.text, stable.text = "changing", "stable"
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    first = submit(1)
+    captures = ui.renderer.captures
+    assert captures == 2
+    assert submit(1) == first  # Retrying the same immutable capture.
+    assert submit(2) == first  # A new source can reuse its unchanged geometry.
+    assert ui.renderer.captures == captures
+    label.opacity = .4
+    faded = submit(3)
+    assert faded != first and ui.renderer.captures == captures
+    label.text = "current source"
+    updated = submit(4)
+    assert updated != faded and ui.renderer.captures == captures + 1
+    label.transform.local_position = Vector3(120, -80, 0)
+    moved = submit(5)
+    assert moved != updated
+    assert ui.renderer.captures == captures + (1 if ui.world else 2), (ui.world, captures, ui.renderer.captures)
+    # A fresh extraction must produce precisely the retained publication.
+    ui.submission._presentation_packets.clear()
+    assert submit(5) == moved
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_presentation_capture_cache_keeps_camera_and_epoch_ownership(ui):
+    ui.add().text = "per-camera"
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(camera, size, epoch=1, frame=1):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=size, camera_size=size,
+                             capture_key=(world, epoch, frame, 0, camera))
+        return tuple(ui.renderer.commands)
+
+    first = submit(10, (1920, 1080))
+    first_owner = ui.submission._presentation_packets[world, 10][1]
+    second = submit(20, (960, 1080))
+    assert first != second
+    assert ui.submission._presentation_packets[world, 20][1] is not first_owner
+    captures = ui.renderer.captures
+    assert submit(10, (1920, 1080)) == first
+    assert submit(20, (960, 1080)) == second
+    assert ui.renderer.captures == captures
+    submit(10, (1920, 1080), frame=2)
+    assert ui.submission._presentation_packets[world, 10][1] is first_owner
+    submit(10, (1920, 1080), epoch=2)
+    assert ui.submission._presentation_packets[world, 10][1] is not first_owner
+    ui.submission.retire_world(world)
+    assert not ui.submission._presentation_packets
+
+
+def test_presentation_capture_runs_custom_draw_once_per_new_source(ui, monkeypatch):
+    from infernux.ui import ui_render_dispatch as dispatch
+
+    label = ui.add()
+    state = {"text": "first", "calls": 0}
+
+    def custom(element, renderer, **kwargs):
+        state["calls"] += 1
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, state["text"])
+
+    original = dispatch.get_ui_renderer("UIText", "runtime")
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    try:
+        dispatch.register_ui_renderer("UIText", "runtime", custom)
+        first = submit(1)
+        assert state["calls"] == 1
+        state["text"] = "second"
+        assert submit(1) == first and state["calls"] == 1
+        second = submit(2)
+        assert second != first and state["calls"] == 2
+        assert submit(2) == second and state["calls"] == 2
+    finally:
+        dispatch.register_ui_renderer("UIText", "runtime", original)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_presentation_capture_custom_membership_keeps_retry_sealed(ui):
+    from infernux.ui import UIButton
+    from infernux.ui import ui_render_dispatch as dispatch
+
+    ui.add(UIButton)
+    added = []
+    calls = []
+
+    def draw(element, renderer, **kwargs):
+        calls.append(element)
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, "custom source")
+        if not added:
+            added.append(ui.add())
+            added[0].text = "next source member"
+
+    original = dispatch.get_ui_renderer("UIButton", "runtime")
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    try:
+        dispatch.register_ui_renderer("UIButton", "runtime", draw)
+        first = submit(1)
+        assert len(calls) == 1
+        assert submit(1) == first and len(calls) == 1
+        assert [args[5] for name, args, _ in first if name == "add_text"] == ["custom source"]
+        second = submit(2)
+        assert len(calls) == 2
+        assert [args[5] for name, args, _ in second if name == "add_text"] == [
+            "custom source", "next source member",
+        ]
+        assert submit(2) == second and len(calls) == 2
+    finally:
+        dispatch.register_ui_renderer("UIButton", "runtime", original)
+
+
+def test_presentation_capture_custom_reflow_keeps_retry_sealed(ui):
+    from infernux.ui import UIButton
+    from infernux.ui.enums import TextResizeMode
+    from infernux.ui import ui_render_dispatch as dispatch
+
+    ui.add(UIButton)
+    target = ui.add()
+    target.resize_mode = TextResizeMode.AutoWidth
+    state = {"text": "first source reflow", "calls": 0}
+
+    def custom(element, renderer, **kwargs):
+        state["calls"] += 1
+        target.text = state["text"]
+        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, "custom")
+
+    original = dispatch.get_ui_renderer("UIButton", "runtime")
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1920, 1080),
+                             capture_key=(world, 1, frame, 0, 10))
+        return tuple(ui.renderer.commands)
+
+    try:
+        dispatch.register_ui_renderer("UIButton", "runtime", custom)
+        first = submit(1)
+        assert state["calls"] == 1
+        assert submit(1) == first and state["calls"] == 1
+        state["text"] = "second source has a different intrinsic width"
+        second = submit(2)
+        assert second != first and state["calls"] == 2
+        assert submit(2) == second and state["calls"] == 2
+    finally:
+        dispatch.register_ui_renderer("UIButton", "runtime", original)
+
+
+def test_empty_ui_capture_does_not_wait_for_removed_texture(ui):
+    from infernux.core.asset_ref import TextureRef
+    from infernux.ui import UICanvas, UIImage
+
+    captures = []
+    ui.renderer._set_prepared_pose_reads = lambda _enabled: False
+    context = SimpleNamespace(
+        _has_screen_ui_snapshot=False,
+        _ui_author_revision=0,
+        _ui_world_only=False,
+        view=SimpleNamespace(paused_author_presentation=False),
+        capture_screen_ui=lambda renderer: captures.append(tuple(renderer.commands)) or True,
+    )
+    image = ui.add(UIImage)
+    image.texture = TextureRef(guid="pending-image")
+    ui.published_textures["pending-image"] = (0, True)
+    ui.frame()
+    assert ui.submission.capture_completed(context) is False
+    assert captures == []
+
+    ui.scene.destroy_game_object(ui.root)
+    ui.scene.process_pending_destroys()
+    assert ui.frame() == (True, [])
+    assert ui.submission.capture_completed(context) is True
+    assert captures == [()]
+    assert ui.frame() == (False, [])
+
+    replacement = ui.scene.create_game_object("Replacement root")
+    if not ui.world:
+        replacement.add_py_component(UICanvas())
+    ui.add(parent=replacement).text = "Ready"
+    rebuilt, commands = ui.frame()
+    assert rebuilt
+    assert [args[5] for name, args, _ in commands if name == "add_text"] == ["Ready"]
+    assert ui.submission.capture_completed(context) is True
+    assert captures[-1] == tuple(commands)
 
 
 @pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
@@ -876,6 +1458,112 @@ def test_equal_numeric_ui_assignments_keep_retained_packets(ui):
     assert ui.frame()[0] is True
 
 
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_flow_and_native_rect_edits_keep_other_canvas_packets(ui, monkeypatch):
+    from infernux.lib import Vector2
+    from infernux.ui import UICanvas, UIFrame, UILayoutElement, UIText, TextResizeMode
+    from infernux.ui import _layout_driver
+    from infernux.ui.enums import UILayoutDirection, UILayoutJustify
+
+    flow = ui.add(UIFrame)
+    flow.width, flow.height = 800.0, 80.0
+    flow.pivot = Vector2(0.0, 0.5)
+    flow.layout_direction = UILayoutDirection.Horizontal
+    flow.justify_content = UILayoutJustify.Center
+    flow.gap = 12.0
+    first = ui.add(UIText, flow.game_object)
+    first.text, first.resize_mode = "first", TextResizeMode.AutoWidth
+    preferred = UILayoutElement()
+    preferred.preferred_width = 120.0
+    first.game_object.add_py_component(preferred)
+    tail = ui.add(UIText, flow.game_object)
+    tail.text, tail.resize_mode = "tail", TextResizeMode.AutoWidth
+
+    peer_root = ui.scene.create_game_object("Independent Canvas")
+    peer_canvas = UICanvas()
+    peer_root.add_py_component(peer_canvas)
+    peer = ui.add(UIText, peer_root)
+    peer.text = "retained peer"
+
+    def text_command(commands, text):
+        return next(args for name, args, _ in commands if name == "add_text" and args[5] == text)
+
+    _, previous = ui.frame()
+    assert ui.frame() == (False, [])
+    tail_command = text_command(previous, tail.text)
+    scale = (tail_command[3] - tail_command[1]) / tail.get_resolved_size()[0]
+    published_layouts = []
+    publish_layout = _layout_driver._publish_layout
+
+    def track_layout(canvas, *args, **kwargs):
+        published_layouts.append(canvas)
+        return publish_layout(canvas, *args, **kwargs)
+
+    monkeypatch.setattr(_layout_driver, '_publish_layout', track_layout)
+
+    def check_edit(mutate, first_delta, tail_delta):
+        nonlocal previous
+        packets = ui.submission._command_packets
+        peer_group = packets.groups[id(peer_canvas)]
+        peer_index = peer_group.indices[peer]
+        peer_packet = peer_group.geometry[peer_index]
+        captures = ui.renderer.captures
+        published_layouts.clear()
+        mutate()
+        rebuilt, actual = ui.frame()
+        assert rebuilt
+        assert published_layouts and set(published_layouts) == {ui.canvas}
+        assert first in ui.extracted and tail in ui.extracted
+        assert set(ui.extracted) <= {flow, first, tail}
+        assert ui.renderer.captures - captures == len(ui.extracted)
+        assert ui.submission._command_packets.groups[id(peer_canvas)] is peer_group
+        assert peer_group.geometry[peer_index] is peer_packet
+        assert text_command(actual, peer.text) == text_command(previous, peer.text)
+        assert text_command(actual, first.text)[1] - text_command(previous, first.text)[1] == pytest.approx(
+            first_delta * scale
+        )
+        assert text_command(actual, tail.text)[1] - text_command(previous, tail.text)[1] == pytest.approx(
+            tail_delta * scale
+        )
+        # Fresh extraction validates complete geometry/order, not just the
+        # expected horizontal displacement. Start the next edit fully warm.
+        _assert_current_commands_match_fresh(ui, actual)
+        assert ui.frame() == (False, [])
+        previous = actual
+
+    check_edit(lambda: setattr(flow, "gap", 28.0), -8.0, 8.0)
+    check_edit(lambda: setattr(preferred, "preferred_width", 180.0), -30.0, 30.0)
+    # Bypass UI setters: native rectangle input must wake only this Canvas's
+    # layout preparation, then move both centered siblings by half the delta.
+    width = flow.width
+    check_edit(lambda: flow.rect_transform.set_size_with_current_anchors(0, width + 120.0), 60.0, 60.0)
+
+
+@pytest.mark.parametrize('ui', [False], indirect=True, ids=['screen'])
+def test_ancestor_clipping_updates_cached_child_packets(ui):
+    from infernux.ui import UIFrame
+
+    frame = ui.add(UIFrame)
+    child = ui.add(parent=frame.game_object)
+    child.text = 'inside frame'
+    sibling = ui.add()
+    sibling.text = 'outside frame'
+    assert 'push_clip_rect' not in [name for name, _, _ in ui.frame()[1]]
+
+    frame.clip_content = True
+    rebuilt, commands = ui.frame()
+    assert rebuilt
+    assert child in ui.extracted and sibling not in ui.extracted
+    assert sum(name == 'push_clip_rect' for name, _, _ in commands) == 1
+    _assert_current_commands_match_fresh(ui, commands)
+
+    child.game_object.set_parent(ui.root)
+    rebuilt, commands = ui.frame()
+    assert rebuilt
+    assert 'push_clip_rect' not in [name for name, _, _ in commands]
+    _assert_current_commands_match_fresh(ui, commands)
+
+
 def test_custom_renderer_preserves_order_between_retained_packets(ui, monkeypatch):
     from infernux.ui import UIButton
     from infernux.ui import ui_render_dispatch as dispatch
@@ -884,6 +1572,7 @@ def test_custom_renderer_preserves_order_between_retained_packets(ui, monkeypatc
     first.label = "before"
     custom = ui.add()
     custom.text = "middle"
+    custom.opacity = 0.0
     last = ui.add(UIButton)
     last.label = "after"
 
@@ -899,3 +1588,149 @@ def test_custom_renderer_preserves_order_between_retained_packets(ui, monkeypatc
     commands = ui.matches_fresh()
     assert [args[5] for name, args, _ in commands if name == "add_text"] == ["before", "middle", "after"]
     dispatch._RESOLVED_RENDERERS.clear()
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_bridge_node_and_non_raycast_parent_moves_update_retained_packets_and_raycast(ui):
+    from infernux.lib import Vector3
+    from infernux.ui import UIButton, UIFrame, UIText
+
+    bridge = ui.scene.create_game_object("Bridge Group")
+    bridge.set_parent(ui.root)
+    btn = ui.add(UIButton, parent=bridge)
+    btn.width, btn.height = 120.0, 40.0
+    btn.set_rect(40.0, 50.0, 120.0, 40.0, 1920.0, 1080.0)
+    sibling = ui.add(UIText, parent=bridge)
+    sibling.text = "Bridge Sibling"
+    sibling.set_rect(40.0, 110.0, 200.0, 32.0, 1920.0, 1080.0)
+
+    panel = ui.add(UIFrame)
+    panel.raycast_target = False
+    panel.set_rect(300.0, 200.0, 240.0, 120.0, 1920.0, 1080.0)
+    panel_btn = ui.add(UIButton, parent=panel.game_object)
+    panel_btn.set_rect(320.0, 220.0, 100.0, 40.0, 1920.0, 1080.0)
+
+    rebuilt, _ = ui.frame()
+    assert rebuilt
+    assert ui.canvas.raycast(60.0, 60.0, layout_width=1920.0, layout_height=1080.0) is btn
+    assert ui.canvas.raycast(340.0, 235.0, layout_width=1920.0, layout_height=1080.0) is panel_btn
+
+    # Moving an ordinary bridge GameObject (no UI component) must invalidate all
+    # descendant packets together and move raycast hitboxes in lockstep.
+    bridge.transform.local_position = Vector3(
+        bridge.transform.local_position.x + 200.0,
+        bridge.transform.local_position.y - 80.0,
+        0.0,
+    )
+    ui.matches_fresh()
+    assert ui.canvas.raycast(60.0, 60.0, layout_width=1920.0, layout_height=1080.0) is None
+    assert ui.canvas.raycast(260.0, 140.0, layout_width=1920.0, layout_height=1080.0) is btn
+    # Materializing native RectLayout on one sibling must not shift it away from unbound siblings.
+    _ = btn.rect_transform
+    assert btn.get_rect(1920.0, 1080.0) == pytest.approx((240.0, 130.0, 120.0, 40.0))
+    assert sibling.get_rect(1920.0, 1080.0) == pytest.approx((240.0, 190.0, 200.0, 32.0))
+
+    # Moving a non-raycast_target UIFrame container must also update child hitboxes.
+    panel.game_object.transform.local_position = Vector3(
+        panel.game_object.transform.local_position.x + 150.0,
+        panel.game_object.transform.local_position.y,
+        0.0,
+    )
+    ui.matches_fresh()
+    assert ui.canvas.raycast(340.0, 235.0, layout_width=1920.0, layout_height=1080.0) is None
+    assert ui.canvas.raycast(490.0, 235.0, layout_width=1920.0, layout_height=1080.0) is panel_btn
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_parent_min_size_constraint_reflows_fast_rect_chain_children(ui):
+    from infernux.ui import ScreenAlignH, UIFrame, UIText
+
+    parent = ui.add(UIFrame)
+    parent.width, parent.height = 160.0, 80.0
+    parent.set_rect(100.0, 100.0, 160.0, 80.0, 1920.0, 1080.0)
+    child = ui.add(UIText, parent=parent.game_object)
+    child.align_h = ScreenAlignH.Right
+    child.width, child.height = 60.0, 24.0
+    child.set_rect(200.0, 110.0, 60.0, 24.0, 1920.0, 1080.0)
+    # Materialize native RectLayout chain so _fast_rect_chain_unchanged is active.
+    _ = parent.rect_transform, child.rect_transform
+
+    ui.frame()
+    assert ui.frame() == (False, [])
+    parent.min_width = 460.0
+    commands = ui.matches_fresh()
+    text_cmd = next(args for name, args, _ in commands if name == "add_text")
+    assert text_cmd[1] == pytest.approx(350.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_sealed_presentation_retry_defers_transform_invalidation_to_next_capture(ui):
+    from infernux.lib import Vector3
+
+    bridge = ui.scene.create_game_object("Retry Bridge")
+    bridge.set_parent(ui.root)
+    label = ui.add(parent=bridge)
+    label.text = "Deferred move"
+    label.set_rect(50.0, 60.0, 120.0, 30.0, 1920.0, 1080.0)
+    world = int(ui.scene._runtime_world_id)
+
+    def submit(frame):
+        ui.renderer.commands.clear()
+        ui.submission.submit(
+            force=True,
+            world_id=world,
+            target_size=(1920, 1080),
+            capture_key=(world, 1, frame, 0, 10),
+        )
+        return tuple(ui.renderer.commands)
+
+    first = submit(1)
+    # Move parent bridge before retrying sealed frame 1: frame 1 must stay sealed,
+    # while frame 2 must observe the buffered invalidation and re-capture at +300px.
+    bridge.transform.local_position = Vector3(
+        bridge.transform.local_position.x + 300.0,
+        bridge.transform.local_position.y,
+        0.0,
+    )
+    assert submit(1) == first
+    second = submit(2)
+    assert second != first
+    first_x = next(args[1] for name, args, _ in first if name == "add_text")
+    second_x = next(args[1] for name, args, _ in second if name == "add_text")
+    assert second_x - first_x == pytest.approx(300.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_incomplete_glyph_packet_and_zero_measure_retry_until_atlas_ready(ui, monkeypatch):
+    from infernux.ui import TextResizeMode, UIText
+
+    label = ui.add(UIText)
+    label.text = "大.远.征"
+    label.font_size = 176.0
+    label.resize_mode = TextResizeMode.AutoWidth
+
+    ready = [False]
+    real_measure = ui.renderer.measure_text
+
+    def staged_measure(text, size, *rest):
+        if not ready[0]:
+            return 0.0, 0.0
+        return real_measure(text, size, *rest)
+
+    monkeypatch.setattr(ui.renderer, "measure_text", staged_measure)
+    ui.renderer._packet_glyphs_incomplete = True
+
+    rebuilt1, _ = ui.frame()
+    assert rebuilt1
+    # Must not lock _text_layout_key to 1x1 while glyphs are unavailable.
+    assert getattr(label, "_text_layout_key", None) is None
+    assert ui.submission._command_packets.has_pending_glyphs
+
+    ready[0] = True
+    ui.renderer._packet_glyphs_incomplete = False
+    rebuilt2, commands2 = ui.frame()
+    assert rebuilt2
+    assert not ui.submission._command_packets.has_pending_glyphs
+    assert label.get_resolved_size()[0] > 400.0
+    text_cmd = next(args for name, args, _ in commands2 if name == "add_text")
+    assert text_cmd[3] - text_cmd[1] > 400.0

@@ -240,7 +240,7 @@ void Camera::SetDepth(float depth)
     if (m_depth == depth)
         return;
 
-    m_depth = depth;
+    SetPresentationValue(m_depth, decltype(m_depth)(depth));
     if (GameObject *owner = GetGameObject()) {
         if (Scene *scene = owner->GetScene())
             scene->BumpStructureVersion();
@@ -250,16 +250,17 @@ void Camera::SetDepth(float depth)
 void Camera::SetProjectionMode(CameraProjection mode)
 {
     RequireProjectionMode(static_cast<int>(mode));
-    m_projectionMode = mode;
+    SetPresentationValue(m_projectionMode, decltype(m_projectionMode)(mode));
     m_projectionDirty = true;
 }
 
 void Camera::SetFieldOfView(float fov)
 {
     RequireFieldOfView(fov);
-    m_fov = fov;
+    SetPresentationValue(m_fov, decltype(m_fov)(fov));
     if (m_usePhysicalProperties)
-        m_focalLength = VerticalFieldOfViewToFocalLength(fov, m_sensorSize.y);
+        SetPresentationValue(m_focalLength,
+                             decltype(m_focalLength)(VerticalFieldOfViewToFocalLength(fov, m_sensorSize.y)));
     m_projectionDirty = true;
 }
 
@@ -267,9 +268,9 @@ void Camera::SetUsePhysicalProperties(bool enabled)
 {
     if (m_usePhysicalProperties == enabled)
         return;
-    m_usePhysicalProperties = enabled;
+    SetPresentationValue(m_usePhysicalProperties, decltype(m_usePhysicalProperties)(enabled));
     if (enabled)
-        m_fov = FocalLengthToVerticalFieldOfView(m_focalLength, m_sensorSize.y);
+        SetPresentationValue(m_fov, decltype(m_fov)(FocalLengthToVerticalFieldOfView(m_focalLength, m_sensorSize.y)));
     m_projectionDirty = true;
 }
 
@@ -277,32 +278,32 @@ void Camera::SetIso(int value)
 {
     if (value <= 0)
         throw std::invalid_argument("Camera.iso must be positive");
-    m_iso = value;
+    SetPresentationValue(m_iso, decltype(m_iso)(value));
 }
 
 void Camera::SetShutterSpeed(float value)
 {
     RequirePositive(value, "shutterSpeed");
-    m_shutterSpeed = value;
+    SetPresentationValue(m_shutterSpeed, decltype(m_shutterSpeed)(value));
 }
 
 void Camera::SetAperture(float value)
 {
     RequireFiniteRange(value, MinAperture, MaxAperture, "aperture");
-    m_aperture = value;
+    SetPresentationValue(m_aperture, decltype(m_aperture)(value));
 }
 
 void Camera::SetFocusDistance(float value)
 {
     RequirePositive(value, "focusDistance");
-    m_focusDistance = value;
+    SetPresentationValue(m_focusDistance, decltype(m_focusDistance)(value));
 }
 
 void Camera::SetBladeCount(int value)
 {
     if (value < MinBladeCount || value > MaxBladeCount)
         throw std::invalid_argument("Camera.bladeCount must be in [3, 11]");
-    m_bladeCount = value;
+    SetPresentationValue(m_bladeCount, decltype(m_bladeCount)(value));
 }
 
 void Camera::SetCurvature(const glm::vec2 &value)
@@ -311,27 +312,27 @@ void Camera::SetCurvature(const glm::vec2 &value)
     RequireFiniteRange(value.y, MinAperture, MaxAperture, "curvature.y");
     if (value.x > value.y)
         throw std::invalid_argument("Camera.curvature requires x <= y");
-    m_curvature = value;
+    SetPresentationValue(m_curvature, decltype(m_curvature)(value));
 }
 
 void Camera::SetBarrelClipping(float value)
 {
     RequireFiniteRange(value, 0.0f, 1.0f, "barrelClipping");
-    m_barrelClipping = value;
+    SetPresentationValue(m_barrelClipping, decltype(m_barrelClipping)(value));
 }
 
 void Camera::SetAnamorphism(float value)
 {
     RequireFiniteRange(value, -1.0f, 1.0f, "anamorphism");
-    m_anamorphism = value;
+    SetPresentationValue(m_anamorphism, decltype(m_anamorphism)(value));
 }
 
 void Camera::SetFocalLength(float value)
 {
     RequirePositive(value, "focalLength");
-    m_focalLength = value;
+    SetPresentationValue(m_focalLength, decltype(m_focalLength)(value));
     if (m_usePhysicalProperties)
-        m_fov = FocalLengthToVerticalFieldOfView(value, m_sensorSize.y);
+        SetPresentationValue(m_fov, decltype(m_fov)(FocalLengthToVerticalFieldOfView(value, m_sensorSize.y)));
     m_projectionDirty = true;
 }
 
@@ -358,9 +359,9 @@ void Camera::SetSensorSize(const glm::vec2 &value)
 {
     RequirePositive(value.x, "sensorSize.x");
     RequirePositive(value.y, "sensorSize.y");
-    m_sensorSize = value;
+    SetPresentationValue(m_sensorSize, decltype(m_sensorSize)(value));
     if (m_usePhysicalProperties)
-        m_fov = FocalLengthToVerticalFieldOfView(m_focalLength, value.y);
+        SetPresentationValue(m_fov, decltype(m_fov)(FocalLengthToVerticalFieldOfView(m_focalLength, value.y)));
     m_projectionDirty = true;
 }
 
@@ -368,29 +369,29 @@ void Camera::SetLensShift(const glm::vec2 &value)
 {
     if (!std::isfinite(value.x) || !std::isfinite(value.y))
         throw std::invalid_argument("Camera.lensShift must be finite");
-    m_lensShift = value;
+    SetPresentationValue(m_lensShift, decltype(m_lensShift)(value));
     m_projectionDirty = true;
 }
 
 void Camera::SetGateFit(PhysicalGateFit value)
 {
     RequireGateFit(static_cast<int>(value));
-    m_gateFit = value;
+    SetPresentationValue(m_gateFit, decltype(m_gateFit)(value));
     m_projectionDirty = true;
 }
 
 void Camera::SetAspectRatio(float aspect)
 {
     RequirePositive(aspect, "aspectRatio");
-    m_aspectRatio = std::max(0.01f, aspect);
-    m_hasCustomAspectRatio = true;
+    SetPresentationValue(m_aspectRatio, decltype(m_aspectRatio)(std::max(0.01f, aspect)));
+    SetPresentationValue(m_hasCustomAspectRatio, decltype(m_hasCustomAspectRatio)(true));
     m_projectionDirty = true;
 }
 
 void Camera::ResetAspectRatio()
 {
-    m_hasCustomAspectRatio = false;
-    m_aspectRatio = m_automaticAspectRatio;
+    SetPresentationValue(m_hasCustomAspectRatio, decltype(m_hasCustomAspectRatio)(false));
+    SetPresentationValue(m_aspectRatio, decltype(m_aspectRatio)(m_automaticAspectRatio));
     m_projectionDirty = true;
 }
 
@@ -403,8 +404,11 @@ void Camera::UpdateAutomaticAspectRatio(float aspect)
 
 void Camera::RefreshViewportAspect()
 {
-    const auto rect = ClipViewportRect(m_rect);
-    m_automaticAspectRatio = rect.w > 0 ? m_outputAspectRatio * rect.z / rect.w : 0.0f;
+    const auto size = GetOutputDimensions();
+    const auto rect = GetRasterRect();
+    m_automaticAspectRatio = rect.z && rect.w ? m_outputAspectRatio * (static_cast<float>(rect.z) / size.x) /
+                                                    (static_cast<float>(rect.w) / size.y)
+                                              : 0.0f;
     if (!m_hasCustomAspectRatio && m_aspectRatio != m_automaticAspectRatio) {
         m_aspectRatio = m_automaticAspectRatio;
         m_projectionDirty = true;
@@ -421,6 +425,12 @@ glm::vec2 Camera::GetOutputDimensions() const
     return glm::vec2(m_screenWidth, m_screenHeight);
 }
 
+glm::uvec4 Camera::GetRasterRect() const
+{
+    const auto size = GetOutputDimensions();
+    return RasterViewportRect(m_rect, static_cast<uint32_t>(size.x), static_cast<uint32_t>(size.y));
+}
+
 void Camera::SetRect(const glm::vec4 &rect)
 {
     for (int index = 0; index < 4; ++index)
@@ -429,7 +439,7 @@ void Camera::SetRect(const glm::vec4 &rect)
     if (m_rect == rect)
         return;
     const bool wasVisible = GetPixelWidth() != 0 && GetPixelHeight() != 0;
-    m_rect = rect;
+    SetPresentationValue(m_rect, decltype(m_rect)(rect));
     RefreshViewportAspect();
     ResetHistory();
     if (wasVisible != (GetPixelWidth() != 0 && GetPixelHeight() != 0))
@@ -453,12 +463,12 @@ void Camera::SetPixelRect(const glm::vec4 &rect)
 
 uint32_t Camera::GetPixelWidth() const
 {
-    return static_cast<uint32_t>(std::round(GetPixelRect().z));
+    return GetRasterRect().z;
 }
 
 uint32_t Camera::GetPixelHeight() const
 {
-    return static_cast<uint32_t>(std::round(GetPixelRect().w));
+    return GetRasterRect().w;
 }
 
 void Camera::SetScreenDimensions(uint32_t width, uint32_t height)
@@ -469,27 +479,29 @@ void Camera::SetScreenDimensions(uint32_t width, uint32_t height)
     m_screenHeight = height;
     if (width && height)
         UpdateAutomaticAspectRatio(static_cast<float>(width) / height);
+    else
+        RefreshViewportAspect();
 }
 
 void Camera::SetOrthographicSize(float size)
 {
     RequirePositive(size, "orthoSize");
-    m_orthoSize = size;
+    SetPresentationValue(m_orthoSize, decltype(m_orthoSize)(size));
     m_projectionDirty = true;
 }
 
 void Camera::SetClipPlanes(float nearClip, float farClip)
 {
     RequireClipPlanes(nearClip, farClip);
-    m_nearClip = nearClip;
-    m_farClip = farClip;
+    SetPresentationValue(m_nearClip, decltype(m_nearClip)(nearClip));
+    SetPresentationValue(m_farClip, decltype(m_farClip)(farClip));
     m_projectionDirty = true;
 }
 
 void Camera::SetClearFlags(CameraClearFlags flags)
 {
     RequireClearFlags(static_cast<int>(flags));
-    m_clearFlags = flags;
+    SetPresentationValue(m_clearFlags, decltype(m_clearFlags)(flags));
 }
 
 void Camera::SetBackgroundColor(const glm::vec4 &color)
@@ -497,7 +509,7 @@ void Camera::SetBackgroundColor(const glm::vec4 &color)
     for (unsigned i = 0; i < 4; ++i)
         if (!std::isfinite(color[i]))
             throw std::invalid_argument("Camera.backgroundColor must be finite");
-    m_backgroundColor = color;
+    SetPresentationValue(m_backgroundColor, decltype(m_backgroundColor)(color));
 }
 
 // ============================================================================
@@ -672,7 +684,7 @@ glm::mat4 Camera::GetViewMatrix() const
 
     // Build orientation independently of translation. At distant coordinates,
     // position + forward can round back to position and make lookAt normalize
-    // a zero vector even though the authored direction is perfectly valid.
+    // a zero vector.
     const glm::mat4 orientation = glm::lookAt(glm::vec3(0.0f), forward, up);
     return glm::translate(orientation, -position);
 }
@@ -707,13 +719,13 @@ void Camera::SetViewMatrix(const glm::mat4 &view)
         for (int row = 0; row < 4; ++row)
             if (!std::isfinite(inverse[column][row]))
                 throw std::invalid_argument("Camera inverse view matrix must fit finite float32 values");
-    m_viewOverride = view;
-    m_cameraToWorldOverride = inverse;
+    SetPresentationValue(m_viewOverride, decltype(m_viewOverride)(view));
+    SetPresentationValue(m_cameraToWorldOverride, decltype(m_cameraToWorldOverride)(inverse));
 }
 
 void Camera::ResetViewMatrix()
 {
-    m_viewOverride.reset();
+    SetPresentationValue(m_viewOverride, decltype(m_viewOverride){});
 }
 
 glm::mat4 Camera::GetProjectionMatrix() const
@@ -789,13 +801,13 @@ void Camera::SetProjectionMatrix(const glm::mat4 &projection)
     const double determinant = glm::determinant(glm::dmat4(projection));
     if (!std::isfinite(determinant) || determinant == 0.0)
         throw std::invalid_argument("Camera projection matrix must be invertible");
-    m_projectionOverride = projection;
+    SetPresentationValue(m_projectionOverride, decltype(m_projectionOverride)(projection));
     m_inverseRayProjectionDirty = true;
 }
 
 void Camera::ResetProjectionMatrix()
 {
-    m_projectionOverride.reset();
+    SetPresentationValue(m_projectionOverride, decltype(m_projectionOverride){});
     m_inverseRayProjectionDirty = true;
 }
 
@@ -841,18 +853,13 @@ glm::mat4 Camera::CalculateObliqueMatrix(const glm::vec4 &clipPlane) const
 
 glm::vec3 Camera::ScreenToWorldPoint(const glm::vec2 &screenPos, float depth) const
 {
-    if (m_screenWidth == 0 || m_screenHeight == 0) {
-        return glm::vec3(0.0f);
-    }
-
     // Normalise screen coords to NDC [-1, 1]
     // Vulkan uses top-left origin → invert Y in projection (already done),
     // so we keep standard NDC conversion here.
-    const auto rect = GetPixelRect();
-    const auto output = GetOutputDimensions();
-    if (rect.z <= 0 || rect.w <= 0)
+    const auto rect = GetRasterRect();
+    if (rect.z == 0 || rect.w == 0)
         throw std::invalid_argument("Camera unprojection requires a non-empty viewport");
-    const float top = output.y - rect.y - rect.w;
+    const float top = static_cast<float>(rect.y);
     float ndcX = (2.0f * (screenPos.x - rect.x) / rect.z) - 1.0f;
     float ndcY = (2.0f * (screenPos.y - top) / rect.w) - 1.0f;
 
@@ -874,10 +881,9 @@ glm::vec3 Camera::ScreenToWorldPoint(const glm::vec2 &screenPos, float depth) co
 
 glm::vec2 Camera::WorldToScreenPoint(const glm::vec3 &worldPos) const
 {
-    if (m_screenWidth == 0 || m_screenHeight == 0) {
-        return glm::vec2(0.0f);
-    }
-
+    const auto rect = GetRasterRect();
+    if (rect.z == 0 || rect.w == 0)
+        throw std::invalid_argument("Camera projection requires a non-empty viewport");
     glm::vec4 clipPos = GetProjectionMatrix() * GetViewMatrix() * glm::vec4(worldPos, 1.0f);
 
     if (std::abs(clipPos.w) < 1e-8f) {
@@ -888,8 +894,7 @@ glm::vec2 Camera::WorldToScreenPoint(const glm::vec3 &worldPos) const
     glm::vec3 ndc = glm::vec3(clipPos) / clipPos.w;
 
     // NDC → top-left screen coordinates (projection already contains Y-flip).
-    const auto rect = GetPixelRect();
-    const float top = GetOutputDimensions().y - rect.y - rect.w;
+    const float top = static_cast<float>(rect.y);
     float screenX = rect.x + (ndc.x + 1.0f) * 0.5f * rect.z;
     float screenY = top + (ndc.y + 1.0f) * 0.5f * rect.w;
 
@@ -909,14 +914,18 @@ std::pair<glm::vec3, glm::vec3> Camera::ScreenPointToRay(const glm::vec2 &screen
     RequirePositive(viewportHeight, "ray viewport height");
     if (!m_gameObject)
         throw std::logic_error("Camera ray requires an attached camera");
-    const auto rect = ClipViewportRect(m_rect);
-    const double width = viewportWidth * rect.z;
-    const double height = viewportHeight * rect.w;
-    if (width <= 0 || height <= 0)
+    if (static_cast<double>(viewportWidth) > std::numeric_limits<uint32_t>::max() ||
+        static_cast<double>(viewportHeight) > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("Camera ray viewport exceeds the raster extent range");
+    const auto rect =
+        RasterViewportRect(m_rect, static_cast<uint32_t>(viewportWidth), static_cast<uint32_t>(viewportHeight));
+    if (rect.z == 0 || rect.w == 0)
         throw std::invalid_argument("Camera ray requires a non-empty viewport");
+    const double width = rect.z;
+    const double height = rect.w;
     const auto &inverse = GetInverseRayProjection(static_cast<float>(width / height));
-    const double x = 2.0 * (screenPos.x - viewportWidth * rect.x) / width - 1.0;
-    const double y = 2.0 * (screenPos.y - viewportHeight * (1.0 - rect.y - rect.w)) / height - 1.0;
+    const double x = 2.0 * (screenPos.x - rect.x) / width - 1.0;
+    const double y = 2.0 * (screenPos.y - rect.y) / height - 1.0;
     const glm::dvec4 nearH = inverse * glm::dvec4(x, y, depth::Near, 1.0);
     const glm::dvec4 middleH = inverse * glm::dvec4(x, y, 0.5, 1.0);
     if (nearH.w == 0.0 || middleH.w == 0.0)
@@ -927,6 +936,21 @@ std::pair<glm::vec3, glm::vec3> Camera::ScreenPointToRay(const glm::vec2 &screen
     const auto cameraToWorld = GetCameraToWorldMatrix();
     return {glm::vec3(cameraToWorld * glm::vec4(glm::vec3(nearPoint), 1.0f)),
             glm::normalize(glm::mat3(cameraToWorld) * glm::vec3(direction))};
+}
+
+void Camera::PrepareMemoryOutput(rhi::Device &device)
+{
+    rhi::RenderTextureDesc description;
+    description.width = m_memoryOutputSize.x;
+    description.height = m_memoryOutputSize.y;
+    description.colorFormat = rhi::PixelFormat::RGBA32SFloat;
+    description.depthFormat = rhi::PixelFormat::D32SFloat;
+    description.sampledDepth = true;
+    if (!m_memoryOutputTexture)
+        m_memoryOutputTexture = std::make_shared<rhi::RenderTexture>(
+            device, "camera/memory/" + std::to_string(GetComponentID()), description);
+    else
+        m_memoryOutputTexture->Reconfigure(description);
 }
 
 void Camera::SetTargetTexture(std::shared_ptr<rhi::RenderTexture> target)
@@ -962,11 +986,11 @@ void Camera::AssignTargetTexture(std::shared_ptr<rhi::RenderTexture> target, con
             graph.RemoveRuntimeDependency(GetInstanceGuid(), m_targetTextureGuid);
         if (!guid.empty())
             graph.AddRuntimeDependency(GetInstanceGuid(), guid);
-        m_targetTextureGuid = guid;
+        SetPresentationValue(m_targetTextureGuid, decltype(m_targetTextureGuid)(guid));
     }
     if (target || !guid.empty())
-        m_memoryOutputTexture.reset();
-    m_targetTexture = std::move(target);
+        SetPresentationValue(m_memoryOutputTexture, decltype(m_memoryOutputTexture){});
+    SetPresentationValue(m_targetTexture, decltype(m_targetTexture)(std::move(target)));
     const auto outputSize = GetOutputDimensions();
     if (outputSize.y > 0)
         UpdateAutomaticAspectRatio(outputSize.x / outputSize.y);
@@ -977,10 +1001,10 @@ void Camera::SetRenderToTexture(bool enabled)
 {
     if (m_renderToTexture == enabled)
         return;
-    m_renderToTexture = enabled;
-    m_requestedRenderSerials = {};
+    SetPresentationValue(m_renderToTexture, decltype(m_renderToTexture)(enabled));
+    SetPresentationValue(m_requestedRenderSerials, decltype(m_requestedRenderSerials){});
     if (!enabled)
-        m_memoryOutputTexture.reset();
+        SetPresentationValue(m_memoryOutputTexture, decltype(m_memoryOutputTexture){});
     ResetHistory();
     InvalidateOutput();
 }
@@ -989,8 +1013,8 @@ void Camera::SetRenderOnDemand(bool enabled) noexcept
 {
     if (m_renderOnDemand == enabled)
         return;
-    m_renderOnDemand = enabled;
-    m_requestedRenderSerials = {};
+    SetPresentationValue(m_renderOnDemand, decltype(m_renderOnDemand)(enabled));
+    SetPresentationValue(m_requestedRenderSerials, decltype(m_requestedRenderSerials){});
 }
 
 void Camera::SetMemoryOutputSize(const glm::vec2 &size)
@@ -998,7 +1022,7 @@ void Camera::SetMemoryOutputSize(const glm::vec2 &size)
     const auto pixels = MemoryOutputPixels(size);
     if (m_memoryOutputSize == pixels)
         return;
-    m_memoryOutputSize = pixels;
+    SetPresentationValue(m_memoryOutputSize, decltype(m_memoryOutputSize)(pixels));
     if (WantsMemoryOutput()) {
         ResetHistory();
         InvalidateOutput();

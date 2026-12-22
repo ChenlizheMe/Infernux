@@ -47,6 +47,17 @@ try {
     $AbiPatch = Join-Path $PSScriptRoot 'patches/swiftshader-infernux-abi.patch'
     git -C $Source apply $AbiPatch
     if ($LASTEXITCODE -ne 0) { throw 'Could not apply the pinned Infernux shader ABI profile.' }
+    # This revision's optional loop unroller leaves dangling SSA uses in
+    # valid shadow sampling loops. Keep inlining and the other optimizer passes.
+    git -C $Source apply (Join-Path $PSScriptRoot 'patches/swiftshader-spirv-unroll.patch')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the SwiftShader optimizer fix.' }
+    # Dynamic MSAA resolves must preserve pixels outside the render area.
+    git -C $Source apply --unidiff-zero (Join-Path $PSScriptRoot 'patches/swiftshader-render-area.patch')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the SwiftShader resolve fix.' }
+    # Deduplicate control-flow paths on enqueue and keep atomic accesses per lane.
+    # Widening them to SIMD vectors emits unresolved __atomic_* calls on Windows.
+    git -C $Source apply --unidiff-zero (Join-Path $PSScriptRoot 'patches/swiftshader-compute.patch')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the SwiftShader compute fixes.' }
 
     cmake -S $Source -B $Build -A x64 -T host=x64 `
         -DSWIFTSHADER_BUILD_TESTS=OFF `
@@ -76,7 +87,7 @@ try {
     }
     Move-Item -LiteralPath $StagedRuntime -Destination $Runtime
     Set-Content -LiteralPath (Join-Path $Root 'commit.txt') -Value $SwiftShaderCommit -Encoding ascii
-    Set-Content -LiteralPath (Join-Path $Root 'profile.txt') -Value 'infernux-8sets-256push-v1' -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $Root 'profile.txt') -Value 'infernux-8sets-256push-v4' -Encoding ascii
 }
 finally {
     Remove-SwiftShaderWork

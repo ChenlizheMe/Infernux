@@ -8,6 +8,7 @@ import numpy as np
 from infernux import Engine, Mesh
 from infernux.lib import SceneManager
 from infernux.renderstack import DefaultForwardPipeline
+from renderer_fixture import SceneFrames
 
 
 def main() -> None:
@@ -42,9 +43,13 @@ def main() -> None:
             for owner in objects:
                 owner.add_component("MeshRenderer").set_mesh_asset_guid(mesh.guid)
 
+            scene_frames = SceneFrames(engine)
+
             def after_draw() -> None:
                 nonlocal frames, destroyed, settled, expected_bytes_after_destroy
                 try:
+                    if not scene_frames.advance():
+                        return
                     frames += 1
                     if frames == 24:
                         frame = engine.renderer_frame_snapshot

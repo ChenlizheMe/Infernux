@@ -15,7 +15,9 @@ import json
 import math
 import os
 import uuid
+from bisect import bisect_left
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import List, Optional, Tuple
 
 Vec3 = List[float]
@@ -65,35 +67,51 @@ def _lerp3(a: Vec3, b: Vec3, w: float) -> Vec3:
     return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w]
 
 
-def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tuple[Vec3, Vec3, Vec3]]:
-    """Sample ``(position, rotation, scale)`` at *t* from an already time-sorted list.
+_key_time = attrgetter("time")
 
-    Hot-path helper shared by :meth:`AnimationTimeline.sample` (editor) and the
-    runtime (which caches the sorted list once per state, avoiding a per-frame
-    re-sort).  ``keys`` MUST be sorted ascending by ``time``.
+
+def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tuple[Vec3, Vec3, Vec3]]:
+    """Sample independent position, rotation and scale lists from sorted keys."""
+    return _sample_pose(keys, t, False)
+
+
+def _sample_pose(keys, t, borrow, times=None):
+    """Sample position, rotation, and scale from keys sorted by ascending time.
+
+    Playback consumes the vectors synchronously and stores a flattened pose.
+    All other callers receive independent, mutable samples.
     """
     if not keys:
         return None
     if t <= keys[0].time:
         k = keys[0]
+        if borrow:
+            return k.position, k.rotation, k.scale
         return (list(k.position), list(k.rotation), list(k.scale))
-    if t >= keys[-1].time:
+    if not t < keys[-1].time:
         k = keys[-1]
+        if borrow:
+            return k.position, k.rotation, k.scale
         return (list(k.position), list(k.rotation), list(k.scale))
-    for i in range(1, len(keys)):
-        a = keys[i - 1]
-        b = keys[i]
-        if a.time <= t <= b.time:
-            span = b.time - a.time
-            u = 0.0 if span <= 1e-9 else (t - a.time) / span
-            w = _apply_interp(b.interp, u)  # b.interp = transition INTO b
-            return (
-                _lerp3(a.position, b.position, w),
-                _lerp3(a.rotation, b.rotation, w),
-                _lerp3(a.scale, b.scale, w),
-            )
-    k = keys[-1]
-    return (list(k.position), list(k.rotation), list(k.scale))
+    # At an exact key time the first segment ending there owns the sample.
+    # This matters for hold curves and for multiple keys at the same time.
+    i = (bisect_left(times, t, 1, len(keys) - 1) if times is not None
+         else bisect_left(keys, t, 1, len(keys) - 1, key=_key_time))
+    a, b = keys[i - 1], keys[i]
+    span = b.time - a.time
+    u = 0.0 if span <= 1e-9 else (t - a.time) / span
+    w = _apply_interp(b.interp, u)
+    if borrow:
+        return (
+            a.position if a.position == b.position else _lerp3(a.position, b.position, w),
+            a.rotation if a.rotation == b.rotation else _lerp3(a.rotation, b.rotation, w),
+            a.scale if a.scale == b.scale else _lerp3(a.scale, b.scale, w),
+        )
+    return (
+        _lerp3(a.position, b.position, w),
+        _lerp3(a.rotation, b.rotation, w),
+        _lerp3(a.scale, b.scale, w),
+    )
 
 
 def _vec3(v, location: str) -> Vec3:
@@ -256,7 +274,9 @@ class AnimationTimeline:
 
     @classmethod
     def load(cls, path: str) -> Optional["AnimationTimeline"]:
-        if not path or not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if not path or not project_file_exists(path):
             return None
         try:
             from infernux.core.asset_document import read_asset_document

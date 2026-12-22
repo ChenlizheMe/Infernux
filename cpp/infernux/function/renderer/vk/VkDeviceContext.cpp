@@ -10,6 +10,7 @@
 #include "VulkanBindlessTextureTable.h"
 #include "VulkanRhiDevice.h"
 #include <core/error/InxError.h>
+#include <platform/filesystem/InxPath.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +31,30 @@ namespace vk
 
 namespace
 {
+std::vector<VkQueueFamilyProperties> ReadQueueFamilyProperties(VkPhysicalDevice device)
+{
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+    families.resize(count);
+    return families;
+}
+
+std::string PipelineCachePath(const DeviceConfig &config, const VkPhysicalDeviceProperties &properties)
+{
+    if (config.pipelineCacheDirectory.empty())
+        return {};
+    std::string name =
+        "VulkanPipelineCache-" + std::to_string(properties.vendorID) + "-" + std::to_string(properties.deviceID) + "-";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto byte : properties.pipelineCacheUUID) {
+        name += hex[byte >> 4];
+        name += hex[byte & 15];
+    }
+    return FromFsPath(ToFsPath(config.pipelineCacheDirectory) / (name + ".bin"));
+}
+
 bool ForceBoundedDescriptors() noexcept
 {
     const char *value = std::getenv("INFERNUX_FORCE_BOUNDED_DESCRIPTORS");
@@ -244,10 +270,10 @@ VkDeviceContext::VkDeviceContext(VkDeviceContext &&other) noexcept
       m_presentQueue(other.m_presentQueue), m_transferQueue(other.m_transferQueue),
       m_hasDedicatedTransferQueue(other.m_hasDedicatedTransferQueue),
       m_hasIndependentComputeQueue(other.m_hasIndependentComputeQueue), m_queueIndices(other.m_queueIndices),
-      m_deviceProperties(other.m_deviceProperties), m_deviceFeatures(other.m_deviceFeatures),
-      m_instanceApiVersion(other.m_instanceApiVersion), m_capabilities(other.m_capabilities),
-      m_vulkanFeatures(other.m_vulkanFeatures), m_rhiDevice(std::move(other.m_rhiDevice)),
-      m_descriptorIndexingEnabled(other.m_descriptorIndexingEnabled),
+      m_queueFamilies(std::move(other.m_queueFamilies)), m_deviceProperties(other.m_deviceProperties),
+      m_deviceFeatures(other.m_deviceFeatures), m_instanceApiVersion(other.m_instanceApiVersion),
+      m_capabilities(other.m_capabilities), m_vulkanFeatures(other.m_vulkanFeatures),
+      m_rhiDevice(std::move(other.m_rhiDevice)), m_descriptorIndexingEnabled(other.m_descriptorIndexingEnabled),
       m_timelineSemaphoreEnabled(other.m_timelineSemaphoreEnabled), m_validationEnabled(other.m_validationEnabled),
       m_shuttingDown(other.m_shuttingDown), m_waitIdleCount(other.m_waitIdleCount)
 {
@@ -290,6 +316,7 @@ VkDeviceContext &VkDeviceContext::operator=(VkDeviceContext &&other) noexcept
         m_hasDedicatedTransferQueue = other.m_hasDedicatedTransferQueue;
         m_hasIndependentComputeQueue = other.m_hasIndependentComputeQueue;
         m_queueIndices = other.m_queueIndices;
+        m_queueFamilies = std::move(other.m_queueFamilies);
         m_deviceProperties = other.m_deviceProperties;
         m_deviceFeatures = other.m_deviceFeatures;
         m_instanceApiVersion = other.m_instanceApiVersion;
@@ -389,7 +416,8 @@ bool VkDeviceContext::Initialize(SDL_Window *window, const DeviceConfig &config)
     }
     m_rhiDevice = std::make_unique<VulkanRhiDevice>(
         m_device, m_vmaAllocator, m_capabilities, m_queueIndices.graphicsFamily.value(),
-        m_queueIndices.computeFamily.value(), m_queueIndices.transferFamily.value(), m_vulkanFeatures);
+        m_queueIndices.computeFamily.value(), m_queueIndices.transferFamily.value(), m_vulkanFeatures,
+        PipelineCachePath(config, m_deviceProperties));
 
     INXLOG_INFO("Vulkan device context initialized successfully");
     INXLOG_INFO("  GPU: ", m_deviceProperties.deviceName);
@@ -457,7 +485,8 @@ bool VkDeviceContext::InitializeDevice(VkSurfaceKHR surface, const DeviceConfig 
     }
     m_rhiDevice = std::make_unique<VulkanRhiDevice>(
         m_device, m_vmaAllocator, m_capabilities, m_queueIndices.graphicsFamily.value(),
-        m_queueIndices.computeFamily.value(), m_queueIndices.transferFamily.value(), m_vulkanFeatures);
+        m_queueIndices.computeFamily.value(), m_queueIndices.transferFamily.value(), m_vulkanFeatures,
+        PipelineCachePath(config, m_deviceProperties));
 
     INXLOG_INFO("Vulkan device initialized successfully");
     INXLOG_INFO("  GPU: ", m_deviceProperties.deviceName);
@@ -525,6 +554,7 @@ void VkDeviceContext::Destroy() noexcept
     }
 
     m_physicalDevice = VK_NULL_HANDLE;
+    m_queueFamilies.clear();
     m_capabilities = {};
     m_vulkanFeatures = {};
     m_descriptorIndexingEnabled = false;
@@ -747,6 +777,17 @@ bool VkDeviceContext::CreateSurface(SDL_Window *window)
     return true;
 }
 
+bool VkDeviceContext::CreateWindowSurface(SDL_Window *window)
+{
+    return CreateSurface(window);
+}
+
+bool VkDeviceContext::RecreateWindowSurface(SDL_Window *window)
+{
+    DestroySurface();
+    return CreateSurface(window);
+}
+
 bool VkDeviceContext::PickPhysicalDevice(const DeviceConfig &config)
 {
     uint32_t deviceCount = 0;
@@ -765,7 +806,7 @@ bool VkDeviceContext::PickPhysicalDevice(const DeviceConfig &config)
     for (const auto &device : devices) {
         if (IsDeviceSuitable(device, config)) {
             candidates.push_back({device, RateDeviceSuitability(device),
-                                  VulkanCapabilitySnapshot::QueryProbe(device, m_instanceApiVersion)});
+                                  VulkanCapabilitySnapshot::QueryProbe(device, m_instanceApiVersion, m_instance)});
         }
     }
 
@@ -779,7 +820,8 @@ bool VkDeviceContext::PickPhysicalDevice(const DeviceConfig &config)
     }
 
     m_physicalDevice = best->device;
-    m_queueIndices = FindQueueFamilies(m_physicalDevice);
+    m_queueFamilies = ReadQueueFamilyProperties(m_physicalDevice);
+    m_queueIndices = FindQueueFamilies(m_physicalDevice, m_queueFamilies);
 
     // Cache device properties
     m_deviceProperties = best->probe.properties;
@@ -799,7 +841,7 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
 
     // Create queue create infos
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    std::vector<std::array<float, 2>> queuePriorities(uniqueQueueFamilies.size(), {1.0f, 1.0f});
+    std::vector<std::array<float, 3>> queuePriorities(uniqueQueueFamilies.size(), {1.0f, 1.0f, 1.0f});
 
     for (size_t familyIndex = 0; familyIndex < uniqueQueueFamilies.size(); ++familyIndex) {
         const uint32_t queueFamily = uniqueQueueFamilies[familyIndex];
@@ -808,6 +850,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
         queueCreateInfo.queueFamilyIndex = queueFamily;
         queueCreateInfo.queueCount =
             queueFamily == m_queueIndices.computeFamily.value() ? m_queueIndices.computeQueueIndex + 1u : 1u;
+        if (queueFamily == m_queueIndices.presentFamily)
+            queueCreateInfo.queueCount = (std::max)(queueCreateInfo.queueCount, m_queueIndices.presentQueueIndex + 1u);
         queueCreateInfo.pQueuePriorities = queuePriorities[familyIndex].data();
         queueCreateInfos.push_back(queueCreateInfo);
     }
@@ -815,7 +859,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     // Build the production VkDevice from the same capability contract exposed
     // through the RHI. This keeps feature discovery, device pNext state, and
     // renderer-visible enabled flags in lockstep.
-    const auto capabilityProbe = VulkanCapabilitySnapshot::QueryProbe(m_physicalDevice, m_instanceApiVersion);
+    const auto capabilityProbe =
+        VulkanCapabilitySnapshot::QueryProbe(m_physicalDevice, m_instanceApiVersion, m_instance);
     const auto capabilitySnapshot = VulkanCapabilitySnapshot::FromProbe(capabilityProbe);
     VulkanDeviceFeatureChain featureChain(capabilitySnapshot);
     vk::DeviceCapabilityRequest capabilityRequest{};
@@ -827,15 +872,20 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     capabilityRequest.descriptorIndexing =
         capabilitySnapshot.supported.bindless.IsSupported() && !forceBoundedDescriptors;
     capabilityRequest.timelineSemaphore = capabilitySnapshot.supported.timelineSemaphore.supported;
-    capabilityRequest.dynamicRendering = config.presentation;
+    const bool graphicsFeatures = config.presentation || config.compileGraphicsPipelines;
+    capabilityRequest.dynamicRendering = graphicsFeatures;
     capabilityRequest.synchronization2 = true;
     capabilityRequest.submit2 = capabilitySnapshot.supported.submit2.supported;
     // Enable optional arithmetic once on the engine-owned device. Compute
     // providers consume the published enabled state, not a second device probe.
+    // HLSL-style vertex/instance IDs can consume BaseVertex/BaseInstance.
+    // Core promotion does not enable shaderDrawParameters on a logical device.
+    capabilityRequest.shaderDrawParameters = capabilitySnapshot.supported.shaderDrawParameters.supported;
     capabilityRequest.shaderInt16 = capabilitySnapshot.supported.shaderInt16.supported;
     capabilityRequest.shaderInt64 = capabilitySnapshot.supported.shaderInt64.supported;
     capabilityRequest.shaderFloat64 = capabilitySnapshot.supported.shaderFloat64.supported;
     capabilityRequest.hostQueryReset = capabilitySnapshot.supported.hostQueryReset.supported;
+    capabilityRequest.enableOptionalComputeAccelerators = true;
     if (forceBoundedDescriptors)
         INXLOG_INFO("Descriptor indexing disabled by INFERNUX_FORCE_BOUNDED_DESCRIPTORS; validating bounded "
                     "descriptor fallback");
@@ -847,11 +897,12 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     const VkPhysicalDeviceFeatures &supportedFeatures = capabilityProbe.coreFeatures;
 
     VkPhysicalDeviceFeatures deviceFeatures = featureChain.GetFeatures2().features;
-    deviceFeatures.samplerAnisotropy = config.presentation ? VK_TRUE : VK_FALSE;
+    deviceFeatures.samplerAnisotropy = graphicsFeatures ? VK_TRUE : VK_FALSE;
     deviceFeatures.fillModeNonSolid = supportedFeatures.fillModeNonSolid; // Optional wireframe support
     deviceFeatures.depthBiasClamp = supportedFeatures.depthBiasClamp;     // Optional shadow bias clamping
     deviceFeatures.wideLines = supportedFeatures.wideLines;               // For debug lines (when available)
     deviceFeatures.sampleRateShading = supportedFeatures.sampleRateShading;
+    deviceFeatures.independentBlend = supportedFeatures.independentBlend;
 
     const vk::VulkanFeatureState enabledCapabilityState = featureChain.GetEnabledState();
     m_vulkanFeatures = {};
@@ -869,15 +920,57 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
         if (std::find(deviceExtensions.begin(), deviceExtensions.end(), extension) == deviceExtensions.end())
             deviceExtensions.push_back(extension);
     };
+#ifdef _WIN32
+    if (config.presentation &&
+        CheckDeviceExtensionSupport(m_physicalDevice, {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})) {
+        const auto queryDomains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT>(
+            vkGetInstanceProcAddr(GetInstance(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+        uint32_t domainCount = 0;
+        if (queryDomains && queryDomains(m_physicalDevice, &domainCount, nullptr) == VK_SUCCESS && domainCount) {
+            std::vector<VkTimeDomainEXT> domains(domainCount);
+            if (queryDomains(m_physicalDevice, &domainCount, domains.data()) == VK_SUCCESS &&
+                std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) !=
+                    domains.end())
+                appendExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        }
+    }
+#endif
     if (capabilityProbe.apiVersion < VK_API_VERSION_1_3) {
         if (capabilityRequest.dynamicRendering)
             appendExtension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         if (capabilityRequest.synchronization2 || capabilityRequest.submit2)
             appendExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     }
+    if (enabledCapabilityState.shaderBufferFloat32Atomics.enabled ||
+        enabledCapabilityState.shaderBufferFloat32AtomicAdd.enabled ||
+        enabledCapabilityState.shaderSharedFloat32AtomicAdd.enabled) {
+        appendExtension("VK_EXT_shader_atomic_float");
+    }
+    if (enabledCapabilityState.cooperativeMatrix.enabled) {
+        appendExtension("VK_KHR_cooperative_matrix");
+    }
+    if (enabledCapabilityState.cooperativeVector.enabled) {
+        appendExtension("VK_NV_cooperative_vector");
+    }
 #ifdef __APPLE__
     deviceExtensions.push_back("VK_KHR_portability_subset");
 #endif
+
+    VkPhysicalDevicePresentWaitFeaturesKHR presentWait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR presentId{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    if (config.presentation && CheckDeviceExtensionSupport(m_physicalDevice, {VK_KHR_PRESENT_ID_EXTENSION_NAME,
+                                                                              VK_KHR_PRESENT_WAIT_EXTENSION_NAME})) {
+        VkPhysicalDeviceFeatures2 presentationFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        presentationFeatures.pNext = &presentWait;
+        presentWait.pNext = &presentId;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &presentationFeatures);
+        if (presentId.presentId && presentWait.presentWait) {
+            appendExtension(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            appendExtension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+            presentId.pNext = enabledFeatures2.pNext;
+            enabledFeatures2.pNext = &presentWait;
+        }
+    }
 
     // Device create info — enabledFeatures lives inside pNext (features2),
     // so pEnabledFeatures must be NULL per the Vulkan spec.
@@ -907,7 +1000,7 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     vkGetDeviceQueue(m_device, m_queueIndices.graphicsFamily.value(), 0, &m_graphicsQueue);
     vkGetDeviceQueue(m_device, m_queueIndices.computeFamily.value(), m_queueIndices.computeQueueIndex, &m_computeQueue);
     if (m_queueIndices.presentFamily)
-        vkGetDeviceQueue(m_device, *m_queueIndices.presentFamily, 0, &m_presentQueue);
+        vkGetDeviceQueue(m_device, *m_queueIndices.presentFamily, m_queueIndices.presentQueueIndex, &m_presentQueue);
     m_hasIndependentComputeQueue = m_computeQueue != VK_NULL_HANDLE && m_computeQueue != m_graphicsQueue;
     if (m_hasIndependentComputeQueue) {
         INXLOG_INFO("Async compute queue enabled (family ", m_queueIndices.computeFamily.value(), ", queue ",
@@ -957,6 +1050,8 @@ void VkDeviceContext::BuildCapabilities()
     capabilities.limits.maxTextureDimension3D = limits.maxImageDimension3D;
     capabilities.limits.maxTextureArrayLayers = limits.maxImageArrayLayers;
     capabilities.limits.maxColorAttachments = limits.maxColorAttachments;
+    // Vulkan constrains attachment count and format support, without WebGPU's separate byte-sum limit.
+    capabilities.limits.maxColorAttachmentBytesPerSample = std::numeric_limits<uint32_t>::max();
     capabilities.limits.maxPushConstantBytes = limits.maxPushConstantsSize;
     capabilities.limits.maxBindingLayouts = limits.maxBoundDescriptorSets;
     capabilities.limits.maxSampledTexturesPerStage = limits.maxPerStageDescriptorSampledImages;
@@ -984,6 +1079,7 @@ void VkDeviceContext::BuildCapabilities()
     std::copy_n(limits.maxComputeWorkGroupCount, 3, capabilities.limits.maxComputeWorkgroupCount);
     std::copy_n(limits.maxComputeWorkGroupSize, 3, capabilities.limits.maxComputeWorkgroupSize);
     capabilities.limits.maxComputeWorkgroupInvocations = limits.maxComputeWorkGroupInvocations;
+    capabilities.limits.maxComputeWorkgroupStorageSize = limits.maxComputeSharedMemorySize;
 
     capabilities.features.samplerAnisotropy = m_deviceFeatures.samplerAnisotropy == VK_TRUE;
     capabilities.features.fillModeNonSolid = m_deviceFeatures.fillModeNonSolid == VK_TRUE;
@@ -991,6 +1087,8 @@ void VkDeviceContext::BuildCapabilities()
     capabilities.features.independentComputeQueue = m_hasIndependentComputeQueue;
     capabilities.features.dedicatedTransferQueue = m_hasDedicatedTransferQueue;
     capabilities.features.multisampleTextureCopies = true;
+    capabilities.features.partialDepthTextureCopies = true;
+    capabilities.features.sampleRateShading = m_deviceFeatures.sampleRateShading == VK_TRUE;
     m_vulkanFeatures.PublishShaderCapabilities(capabilities.portable);
     capabilities.portable.shaderFloat32Preserve = vulkan12Properties.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE;
     capabilities.portable.maxBindlessSampledTextures =
@@ -1001,6 +1099,10 @@ void VkDeviceContext::BuildCapabilities()
     std::copy_n(limits.maxComputeWorkGroupSize, 3, capabilities.portable.maxWorkgroupSize);
     capabilities.portable.maxWorkgroupInvocations = limits.maxComputeWorkGroupInvocations;
     capabilities.portable.maxStorageBufferBinding = limits.maxStorageBufferRange;
+    capabilities.portable.maxBufferSize =
+        vulkan12Properties.maxUpdateAfterBindDescriptorsInAllPools != 0 || limits.maxStorageBufferRange != 0
+            ? static_cast<uint64_t>(limits.maxStorageBufferRange)
+            : 0;
     capabilities.portable.pushConstantBytes = limits.maxPushConstantsSize;
     capabilities.portable.mappableReadback = true;
 
@@ -1044,19 +1146,38 @@ void VkDeviceContext::BuildCapabilities()
 
 VkDeviceContext::QueueTimestampSupport VkDeviceContext::QueryTimestampSupport(uint32_t queueFamily) const
 {
-    uint32_t count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &count, nullptr);
-    if (queueFamily >= count)
+    if (queueFamily >= m_queueFamilies.size())
         return {};
-    std::vector<VkQueueFamilyProperties> families(count);
-    vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &count, families.data());
-    const auto &family = families[queueFamily];
+    const auto &family = m_queueFamilies[queueFamily];
     // A transfer-only pool can write timestamps but cannot reset query
     // pools in a command buffer.
     const bool resetOnHost = (family.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0;
     if (resetOnHost && !m_vulkanFeatures.hostQueryReset.enabled)
         return {};
     return {family.timestampValidBits, resetOnHost};
+}
+
+bool VkDeviceContext::SupportsQueueStages(uint32_t queueFamily, rhi::PipelineStage stages) const noexcept
+{
+    if (queueFamily >= m_queueFamilies.size())
+        return true;
+
+    const auto flags = m_queueFamilies[queueFamily].queueFlags;
+    const auto mask = rhi::ToVkPipelineStages(stages);
+    constexpr VkPipelineStageFlags graphicsOnly =
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+        VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    if ((mask & graphicsOnly) && !(flags & VK_QUEUE_GRAPHICS_BIT))
+        return false;
+    if ((mask & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) && !(flags & VK_QUEUE_COMPUTE_BIT))
+        return false;
+    const bool drawOrCompute = (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
+    if ((mask & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) && !drawOrCompute)
+        return false;
+    return !(mask & VK_PIPELINE_STAGE_TRANSFER_BIT) || drawOrCompute || (flags & VK_QUEUE_TRANSFER_BIT) != 0;
 }
 
 rhi::SampleCountMask VkDeviceContext::GetImageSampleCountMask(VkFormat format, VkImageUsageFlags usage) const noexcept
@@ -1072,15 +1193,11 @@ rhi::SampleCountMask VkDeviceContext::GetImageSampleCountMask(VkFormat format, V
     return ToRhiSampleCountMask(properties.sampleCounts);
 }
 
-QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device) const
+QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device,
+                                                      const std::vector<VkQueueFamilyProperties> &queueFamilies) const
 {
     QueueFamilyIndices indices;
-
-    uint32_t queueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, nullptr);
-
-    std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, queueFamilies.data());
+    const auto queueFamilyCount = static_cast<uint32_t>(queueFamilies.size());
 
     // First pass: pick the canonical graphics+present queue family. Most
     // discrete GPUs put graphics, present, transfer and compute on family 0.
@@ -1137,6 +1254,13 @@ QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device) c
         }
     }
 
+    if (indices.presentFamily && indices.presentFamily == indices.graphicsFamily) {
+        const uint32_t firstAvailable =
+            indices.computeFamily == indices.presentFamily ? indices.computeQueueIndex + 1 : 1;
+        if (queueFamilies[*indices.presentFamily].queueCount > firstAvailable)
+            indices.presentQueueIndex = firstAvailable;
+    }
+
     return indices;
 }
 
@@ -1148,7 +1272,7 @@ bool VkDeviceContext::IsDeviceSuitable(VkPhysicalDevice device, const DeviceConf
         return false;
 
     // Check queue families
-    QueueFamilyIndices indices = FindQueueFamilies(device);
+    QueueFamilyIndices indices = FindQueueFamilies(device, ReadQueueFamilyProperties(device));
     if (!indices.IsComplete(config.presentation)) {
         return false;
     }

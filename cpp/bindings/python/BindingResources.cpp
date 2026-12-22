@@ -1,6 +1,7 @@
 #include "InxPackPyBridge.h"
 #include "JsonPyBridge.h"
 #include "MaterialPropertyName.h"
+#include "MaterialPropertyPyBridge.h"
 #include "MatrixPyBridge.h"
 #include "ResourceMetaPyView.h"
 #include <array>
@@ -9,14 +10,17 @@
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
+#include <function/resources/AssetFormatRegistry.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/AssetRegistry/AssetSource.h>
 #include <function/resources/InxFileLoader/InxTextureLoader.hpp>
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <function/resources/InxNeural/InxNeuralAsset.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
 #include <function/resources/InxTexture/TextureLoader.h>
 #include <function/resources/InxTexture/TexturePixels.h>
 #include <function/resources/PhysicMaterial/PhysicMaterial.h>
+#include <function/resources/ShaderAsset/ShaderAsset.h>
 #include <iomanip>
 #include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/AtomicFile.h>
@@ -41,50 +45,6 @@ namespace infernux
 
 namespace
 {
-
-/// Shared conversion from one reflected material property to its Python value.
-///
-/// The single-property and bulk getters both use this so their two switches
-/// cannot drift apart. The returned shapes are a public binding contract:
-/// Mat4 is a flat 16-float list in GLM column-major order, Float4Array is a
-/// list of 4-tuples, and Color shares the Float4 branch.
-py::object PyValueFromMaterialProperty(const MaterialProperty &prop)
-{
-    switch (prop.type) {
-    case MaterialPropertyType::Float:
-        return py::cast(std::get<float>(prop.value));
-    case MaterialPropertyType::Float2:
-        return py::cast(std::get<glm::vec2>(prop.value));
-    case MaterialPropertyType::Float3:
-        return py::cast(std::get<glm::vec3>(prop.value));
-    case MaterialPropertyType::Float4:
-    case MaterialPropertyType::Color:
-        return py::cast(std::get<glm::vec4>(prop.value));
-    case MaterialPropertyType::Int:
-        return py::cast(std::get<int>(prop.value));
-    case MaterialPropertyType::Mat4: {
-        // mat4 is not registered as a pybind11 type: expose the GLM storage
-        // order (column-major) as 16 floats.
-        auto &matrix = std::get<glm::mat4>(prop.value);
-        py::list result;
-        const float *data = &matrix[0][0];
-        for (int index = 0; index < 16; ++index)
-            result.append(data[index]);
-        return result;
-    }
-    case MaterialPropertyType::Texture2D:
-        return py::cast(std::get<std::string>(prop.value));
-    case MaterialPropertyType::FloatArray:
-        return py::cast(std::get<std::vector<float>>(prop.value));
-    case MaterialPropertyType::Float4Array: {
-        py::list result;
-        for (const auto &value : std::get<std::vector<glm::vec4>>(prop.value))
-            result.append(py::make_tuple(value.x, value.y, value.z, value.w));
-        return result;
-    }
-    }
-    return py::none();
-}
 
 template <typename Value, typename... Options, typename Access>
 void BindMetadataReadMethods(py::class_<Value, Options...> &binding, Access access)
@@ -165,6 +125,12 @@ ShaderAssetReference ShaderReferenceFromPython(py::handle value)
 
 void RegisterResourceBindings(py::module_ &m)
 {
+    py::tuple shaderSourceKinds(asset_formats::kShaderSourceKinds.size());
+    size_t sourceKindIndex = 0;
+    for (const auto &kind : asset_formats::kShaderSourceKinds)
+        shaderSourceKinds[sourceKindIndex++] = py::make_tuple(kind.suffix, kind.stage, kind.icon, kind.dragPayload);
+    m.attr("_shader_source_kinds") = std::move(shaderSourceKinds);
+
     py::register_exception<PathWriteBusy>(m, "PathWriteBusy", PyExc_RuntimeError);
     py::class_<PathWriteScope>(m, "PathWriteScope")
         .def(py::init<>())
@@ -232,12 +198,23 @@ void RegisterResourceBindings(py::module_ &m)
         .def_property_readonly("retained_bytes", &VerifiedFile::RetainedBytes);
 #if defined(INX_PLATFORM_WINDOWS) && (defined(_M_X64) || defined(__x86_64__))
     m.attr("_native_cpu_program_target") = "windows-x86_64";
+#elif defined(INX_PLATFORM_ANDROID) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "android-arm64";
+#elif defined(INX_PLATFORM_ANDROID) && defined(__x86_64__)
+    m.attr("_native_cpu_program_target") = "android-x86_64";
 #elif defined(INX_PLATFORM_LINUX) && defined(__x86_64__)
     m.attr("_native_cpu_program_target") = "linux-x86_64";
+#elif defined(INX_PLATFORM_LINUX) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "linux-arm64";
+#elif defined(INX_PLATFORM_MACOS) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "macos-arm64";
+#elif defined(INX_PLATFORM_MACOS) && defined(__x86_64__)
+    m.attr("_native_cpu_program_target") = "macos-x86_64";
 #else
     m.attr("_native_cpu_program_target") = py::none();
 #endif
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS) || defined(__EMSCRIPTEN__)
     py::class_<NativeModule, std::shared_ptr<NativeModule>>(m, "_NativeModule")
         .def_static("load", &NativeModule::Load, py::arg("file"), py::arg("symbols"),
                     py::call_guard<py::gil_scoped_release>())
@@ -469,7 +446,12 @@ void RegisterResourceBindings(py::module_ &m)
         .def_readwrite("exists", &DocumentFileState::exists)
         .def_readwrite("size", &DocumentFileState::size)
         .def_readwrite("modified_ns", &DocumentFileState::modifiedNs)
-        .def_readwrite("content_hash", &DocumentFileState::contentHash);
+        .def_readwrite("content_hash", &DocumentFileState::contentHash)
+        .def_property_readonly("file_revision", [](const DocumentFileState &state) -> py::object {
+            if (!state.revision)
+                return py::none();
+            return py::make_tuple(state.revision->identity, state.revision->data.modified, state.revision->changed);
+        });
 
     py::enum_<FileWriteMode>(m, "FileWriteMode")
         .value("Replace", FileWriteMode::Replace)
@@ -679,6 +661,20 @@ void RegisterResourceBindings(py::module_ &m)
 
     // InxMaterial - material definition (named InxMaterial to avoid conflict with ResourceType.Material)
     py::class_<InxMaterial, std::shared_ptr<InxMaterial>>(m, "InxMaterial")
+        .def_static(
+            "from_shader",
+            [](const std::string &guid, const std::string &name) {
+                auto &registry = AssetRegistry::Instance();
+                const auto shader = registry.LoadAsset<ShaderAsset>(guid, ResourceType::Shader);
+                if (!shader || !shader->materialProgram)
+                    throw std::invalid_argument("Material requires an imported graphics fragment author");
+                auto material = std::make_shared<InxMaterial>(name);
+                material->SetVertShader(shader->materialProgram->key.stages.vertexKey);
+                material->SetFragShaderReference({guid, shader->shaderId, shader->filePath});
+                material->PrepareShaderDefaults();
+                return material;
+            },
+            py::arg("guid"), py::arg("name") = "New Material", py::call_guard<py::gil_scoped_release>())
         .def_static("property_to_id", &ShaderPropertyIds::Get, py::arg("name"))
         .def_static(
             "property_name", [](const bindings::MaterialPropertyName &name) { return std::string(name); },
@@ -816,29 +812,29 @@ void RegisterResourceBindings(py::module_ &m)
                 mat.SetColor(name, color);
             },
             py::arg("name"), "Set a color property: set_color(name, r, g, b[, a]) or set_color(name, (r,g,b,a))")
+        .def("set_bool", bindings::MaterialNameMethod(&InxMaterial::SetBool), py::arg("name"), py::arg("value"))
+        .def("set_uint", bindings::MaterialNameMethod(&InxMaterial::SetUInt), py::arg("name"), py::arg("value"))
         .def("set_int", bindings::MaterialNameMethod(&InxMaterial::SetInt), py::arg("name"), py::arg("value"),
              "Set an int property")
         .def(
             "set_matrix",
             [](InxMaterial &mat, const bindings::MaterialPropertyName &name, py::handle value) {
-                mat.SetMatrix(name, binding::Matrix4FromPython(value, "Material matrix"));
+                const auto *property = mat.GetProperty(name);
+                if (property && property->type == MaterialPropertyType::Mat3)
+                    mat.SetMatrix(name, binding::MatrixFromPython<3>(value, "Material matrix"));
+                else if (property)
+                    mat.SetMatrix(name, binding::Matrix4FromPython(value, "Material matrix"));
+                else
+                    binding::ApplyMaterialMatrixFromPython(value,
+                                                           [&](const auto &matrix) { mat.SetMatrix(name, matrix); });
             },
-            py::arg("name"), py::arg("value"), "Set a mat4 from a [row, column] array")
+            py::arg("name"), py::arg("value"), "Set a mat3 or mat4 from a [row, column] array")
         .def("set_float_array", bindings::MaterialNameMethod(&InxMaterial::SetFloatArray), py::arg("name"),
              py::arg("values"), "Set a reflected float array property")
         .def(
             "set_vector4_array",
             [](InxMaterial &material, const bindings::MaterialPropertyName &name, py::sequence values) {
-                std::vector<glm::vec4> native;
-                native.reserve(py::len(values));
-                for (py::handle item : values) {
-                    py::sequence vector = py::reinterpret_borrow<py::sequence>(item);
-                    if (py::len(vector) != 4)
-                        throw py::value_error("set_vector4_array requires four-component vectors");
-                    native.emplace_back(vector[0].cast<float>(), vector[1].cast<float>(), vector[2].cast<float>(),
-                                        vector[3].cast<float>());
-                }
-                material.SetVector4Array(name, native);
+                material.SetVector4Array(name, binding::MaterialVectorArrayFromPython(values));
             },
             py::arg("name"), py::arg("values"), "Set a reflected vec4 array property")
         .def("set_texture_guid", bindings::MaterialNameMethod(&InxMaterial::SetTextureGuid), py::arg("name"),
@@ -849,79 +845,15 @@ void RegisterResourceBindings(py::module_ &m)
              "Get a reflected runtime storage buffer binding")
         .def(
             "set_param",
-            [](InxMaterial &mat, const bindings::MaterialPropertyName &name, py::object value) {
-                const MaterialProperty *prop = mat.GetProperty(name);
-
-                if ((prop && prop->type == MaterialPropertyType::Mat4) || py::isinstance<py::array>(value)) {
-                    mat.SetMatrix(name, binding::Matrix4FromPython(value, "Material matrix"));
-                    return;
-                }
-
-                if (py::isinstance<py::bool_>(value)) {
-                    mat.SetInt(name, value.cast<bool>() ? 1 : 0);
-                    return;
-                }
-                if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value)) {
-                    if (prop && prop->type == MaterialPropertyType::Float) {
-                        mat.SetFloat(name, value.cast<float>());
-                    } else {
-                        mat.SetInt(name, value.cast<int>());
-                    }
-                    return;
-                }
-                if (py::isinstance<py::float_>(value)) {
-                    if (prop && prop->type == MaterialPropertyType::Int) {
-                        mat.SetInt(name, static_cast<int>(value.cast<float>()));
-                    } else {
-                        mat.SetFloat(name, value.cast<float>());
-                    }
-                    return;
-                }
-                if (py::isinstance<py::tuple>(value) || py::isinstance<py::list>(value)) {
-                    py::sequence seq = value.cast<py::sequence>();
-                    const auto len = py::len(seq);
-                    if (prop && prop->type == MaterialPropertyType::FloatArray) {
-                        mat.SetFloatArray(name, value.cast<std::vector<float>>());
-                        return;
-                    }
-                    if (prop && prop->type == MaterialPropertyType::Float4Array) {
-                        std::vector<glm::vec4> values;
-                        values.reserve(len);
-                        for (py::handle item : seq) {
-                            py::sequence vector = py::reinterpret_borrow<py::sequence>(item);
-                            if (py::len(vector) != 4)
-                                throw py::value_error("Float4Array values require four-component vectors");
-                            values.emplace_back(vector[0].cast<float>(), vector[1].cast<float>(),
-                                                vector[2].cast<float>(), vector[3].cast<float>());
-                        }
-                        mat.SetVector4Array(name, values);
-                        return;
-                    }
-                    if (len == 2) {
-                        mat.SetVector2(name, glm::vec2(seq[0].cast<float>(), seq[1].cast<float>()));
-                        return;
-                    }
-                    if (len == 3) {
-                        mat.SetVector3(name,
-                                       glm::vec3(seq[0].cast<float>(), seq[1].cast<float>(), seq[2].cast<float>()));
-                        return;
-                    }
-                    if (len == 4) {
-                        glm::vec4 v(seq[0].cast<float>(), seq[1].cast<float>(), seq[2].cast<float>(),
-                                    seq[3].cast<float>());
-                        if (prop && prop->type == MaterialPropertyType::Color) {
-                            mat.SetColor(name, v);
-                        } else {
-                            mat.SetVector4(name, v);
-                        }
-                        return;
-                    }
-                }
-
-                throw std::runtime_error(
-                    "set_param: unsupported value type. Expected int/float/bool, vec2/3/4 tuple, or a (4, 4) matrix.");
+            [](InxMaterial &mat, const bindings::MaterialPropertyName &name, py::handle value) {
+                const auto *property = mat.GetProperty(name);
+                if (!property)
+                    throw py::key_error("Material has no declared property: " + name);
+                if (property->type == MaterialPropertyType::Texture2D)
+                    throw py::type_error("Use set_texture for a texture property: " + name);
+                mat.SetParameter(name, binding::MaterialPropertyFromPython(property->type, value));
             },
-            py::arg("name"), py::arg("value"), "Set a non-texture material property using value-shape/type dispatch")
+            py::arg("name"), py::arg("value"), "Set a value using its declared shader type")
         .def("clear_texture", bindings::MaterialNameMethod(&InxMaterial::ClearTexture), py::arg("name"),
              "Clear a texture property (remove texture reference)")
         .def("_set_render_texture", bindings::MaterialNameMethod(&InxMaterial::SetRenderTexture), py::arg("name"),
@@ -966,77 +898,37 @@ void RegisterResourceBindings(py::module_ &m)
                     "set_texture: expected None, a Texture GUID/builtin token, or an object with guid.");
             },
             py::arg("name"), py::arg("value"), "Set a texture property from a Texture GUID or texture object")
-        // Individual property getters (convenience wrappers over GetProperty)
+        // Typed access uses the same native declaration as setters and upload.
+        .def("get_float", bindings::MaterialNameMethod(&InxMaterial::GetFloat), py::arg("name"))
+        .def("get_int", bindings::MaterialNameMethod(&InxMaterial::GetInt), py::arg("name"))
+        .def("get_bool", bindings::MaterialNameMethod(&InxMaterial::GetBool), py::arg("name"))
+        .def("get_uint", bindings::MaterialNameMethod(&InxMaterial::GetUInt), py::arg("name"))
+        .def("get_vector2", bindings::MaterialNameMethod(&InxMaterial::GetVector2), py::arg("name"))
+        .def("get_vector3", bindings::MaterialNameMethod(&InxMaterial::GetVector3), py::arg("name"))
+        .def("get_vector4", bindings::MaterialNameMethod(&InxMaterial::GetVector4), py::arg("name"))
+        .def("get_color", bindings::MaterialNameMethod(&InxMaterial::GetColor), py::arg("name"))
+        .def("get_texture", bindings::MaterialNameMethod(&InxMaterial::GetTextureGuid), py::arg("name"))
         .def(
-            "get_float",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name, float defaultVal) -> float {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && prop->type == MaterialPropertyType::Float)
-                    return std::get<float>(prop->value);
-                return defaultVal;
+            "get_matrix",
+            [](const InxMaterial &material, const bindings::MaterialPropertyName &name) {
+                const auto *property = material.GetProperty(name);
+                if (property && property->type == MaterialPropertyType::Mat3)
+                    return binding::MatrixToPython(material.GetMatrix3(name));
+                return binding::Matrix4ToPython(material.GetMatrix(name));
             },
-            py::arg("name"), py::arg("default_value") = 0.0f, "Get a float property")
-        .def(
-            "get_int",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name, int defaultVal) -> int {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && prop->type == MaterialPropertyType::Int)
-                    return std::get<int>(prop->value);
-                return defaultVal;
-            },
-            py::arg("name"), py::arg("default_value") = 0, "Get an int property")
-        .def(
-            "get_color",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> glm::vec4 {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && (prop->type == MaterialPropertyType::Float4 || prop->type == MaterialPropertyType::Color)) {
-                    return std::get<glm::vec4>(prop->value);
-                }
-                return glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
-            },
-            py::arg("name"), "Get a color property as vec4f")
-        .def(
-            "get_vector2",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> glm::vec2 {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && prop->type == MaterialPropertyType::Float2) {
-                    return std::get<glm::vec2>(prop->value);
-                }
-                return glm::vec2(0.0f);
-            },
-            py::arg("name"), "Get a vec2 property as Vector2")
-        .def(
-            "get_vector3",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> glm::vec3 {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && prop->type == MaterialPropertyType::Float3) {
-                    return std::get<glm::vec3>(prop->value);
-                }
-                return glm::vec3(0.0f);
-            },
-            py::arg("name"), "Get a vec3 property as Vector3")
-        .def(
-            "get_vector4",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> glm::vec4 {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && (prop->type == MaterialPropertyType::Float4 || prop->type == MaterialPropertyType::Color)) {
-                    return std::get<glm::vec4>(prop->value);
-                }
-                return glm::vec4(0.0f);
-            },
-            py::arg("name"), "Get a vec4 property as vec4f")
-        .def(
-            "get_texture",
-            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> py::object {
-                const MaterialProperty *prop = mat.GetProperty(name);
-                if (prop && prop->type == MaterialPropertyType::Texture2D)
-                    return py::cast(std::get<std::string>(prop->value));
-                return py::none();
-            },
-            py::arg("name"), "Get a texture property GUID (or None)")
+            py::arg("name"))
         // Generic property access
         .def("has_property", bindings::MaterialNameMethod(&InxMaterial::HasProperty), py::arg("name"),
              "Check if material has a property")
+        .def(
+            "_property_kind",
+            [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) {
+                const auto *prop = mat.GetProperty(name);
+                if (!prop)
+                    throw py::key_error("Material property does not exist");
+                return MaterialPropertyTypeNames[static_cast<size_t>(prop->type)];
+            },
+            py::arg("name"))
         .def(
             "get_property",
             [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> py::object {
@@ -1044,7 +936,7 @@ void RegisterResourceBindings(py::module_ &m)
                 if (!prop) {
                     return py::none();
                 }
-                return PyValueFromMaterialProperty(*prop);
+                return binding::MaterialPropertyToPython(prop->value);
             },
             py::arg("name"), "Get a property value by name")
         .def(
@@ -1052,7 +944,7 @@ void RegisterResourceBindings(py::module_ &m)
             [](const InxMaterial &mat) -> py::dict {
                 py::dict result;
                 for (const auto &[name, prop] : mat.GetAllProperties()) {
-                    result[py::str(name)] = PyValueFromMaterialProperty(prop);
+                    result[py::str(name)] = binding::MaterialPropertyToPython(prop.value);
                 }
                 return result;
             },
@@ -1062,6 +954,13 @@ void RegisterResourceBindings(py::module_ &m)
         .def("clear_pipeline_dirty", &InxMaterial::ClearPipelineDirty, "Clear the pipeline dirty flag")
         .def("get_pipeline_hash", &InxMaterial::GetPipelineHash, "Get a hash of the pipeline configuration")
         .def("get_version", &InxMaterial::GetVersion, "Monotonic version counter incremented on every property change")
+        .def_property_readonly(
+            "runtime_key",
+            [](const std::shared_ptr<InxMaterial> &self) {
+                InxMaterial::RegisterRuntimeMaterial(self);
+                return self->GetMaterialKey();
+            },
+            "Stable runtime key registered for GUID-less UI/scene materials")
         // Serialization
         .def("serialize", &InxMaterial::Serialize, "Serialize material to JSON string")
         .def("deserialize", &InxMaterial::Deserialize, py::arg("json_str"), "Deserialize material from JSON string")
@@ -1070,14 +969,29 @@ void RegisterResourceBindings(py::module_ &m)
             [](const InxMaterial &material) { return JsonToPython(material.SerializeDocument()); },
             "Serialize material to a Python document")
         .def(
+            "serialize_authoring_document",
+            [](const InxMaterial &material) { return JsonToPython(material.SerializeAuthoringDocument()); },
+            "Serialize committed authoring material document, ignoring uncommitted preview overlays")
+        .def("begin_preview_overlay", &InxMaterial::BeginPreviewOverlay,
+             "Push a transient preview overlay frame isolating uncommitted drag/hover edits")
+        .def("end_preview_overlay", &InxMaterial::EndPreviewOverlay, py::arg("commit") = false,
+             "Pop the active preview overlay frame, either committing or restoring base state")
+        .def("clear_preview_overlays", &InxMaterial::ClearPreviewOverlays, py::arg("commit") = false,
+             "Unwind all active preview overlay frames")
+        .def("has_preview_overlay", &InxMaterial::HasPreviewOverlay,
+             "Return whether a transient preview overlay is currently active")
+        .def_property_readonly("preview_overlay_depth", &InxMaterial::GetPreviewOverlayDepth,
+                               "Current nesting depth of transient preview overlays")
+        .def(
             "deserialize_document",
             [](InxMaterial &material, py::handle document) {
                 return material.DeserializeDocument(PythonToJson(document));
             },
             py::arg("document"), "Deserialize material from a Python document")
-        .def_static("create_default_lit", &InxMaterial::CreateDefaultLit,
+        .def_static("create_default_lit", &InxMaterial::CreateDefaultLit, py::call_guard<py::gil_scoped_release>(),
                     "Create the default lit opaque material (built-in)")
-        .def_static("create_default_unlit", &InxMaterial::CreateDefaultUnlit, "Create a default unlit opaque material")
+        .def_static("create_default_unlit", &InxMaterial::CreateDefaultUnlit, py::call_guard<py::gil_scoped_release>(),
+                    "Create a default unlit opaque material")
         // Render state access
         .def(
             "get_render_state", [](const InxMaterial &mat) -> RenderState { return mat.GetRenderState(); },
@@ -1183,6 +1097,51 @@ void RegisterResourceBindings(py::module_ &m)
         // Alpha clip
         .def_readwrite("alpha_clip_enabled", &RenderState::alphaClipEnabled, "Whether alpha clipping is enabled")
         .def_readwrite("alpha_clip_threshold", &RenderState::alphaClipThreshold, "Alpha clip threshold (0.0-1.0)");
+
+    struct NeuralBlobPyView
+    {
+        std::shared_ptr<const SharedNeuralBlob> blob;
+    };
+    py::class_<NeuralBlobPyView, std::shared_ptr<NeuralBlobPyView>>(m, "_NeuralBlobPyView", py::buffer_protocol())
+        .def_buffer([](NeuralBlobPyView &view) {
+            return py::buffer_info(const_cast<uint8_t *>(view.blob ? view.blob->Data() : nullptr), sizeof(uint8_t),
+                                   py::format_descriptor<uint8_t>::format(), 1,
+                                   {static_cast<py::ssize_t>(view.blob ? view.blob->byteSize : 0)}, {sizeof(uint8_t)},
+                                   true);
+        });
+
+    py::class_<InxNeuralAsset, std::shared_ptr<InxNeuralAsset>>(m, "_InxNeuralAsset")
+        .def_property_readonly("asset_key", &InxNeuralAsset::GetAssetKey)
+        .def_property_readonly("format_version", &InxNeuralAsset::GetFormatVersion)
+        .def_property_readonly("metadata_json", &InxNeuralAsset::GetMetadataJson)
+        .def_property_readonly("resident_bytes", &InxNeuralAsset::GetResidentBytes)
+        .def_property_readonly("blob_count", &InxNeuralAsset::GetBlobCount)
+        .def(
+            "blob_memoryview",
+            [](const InxNeuralAsset &asset, const std::string &tensorName) {
+                auto blob = asset.GetBlob(tensorName);
+                if (!blob)
+                    throw std::runtime_error("NeuralAsset tensor blob not found: " + tensorName);
+                auto holder = std::make_shared<NeuralBlobPyView>();
+                holder->blob = std::move(blob);
+                return py::memoryview(py::cast(std::move(holder)));
+            },
+            py::arg("tensor_name"));
+
+    m.def(
+        "_neural_registry_load_or_get",
+        [](const std::string &assetKey, const std::string &archivePath, bool preferMmap) {
+            py::gil_scoped_release release;
+            return NeuralWeightRegistry::Instance().LoadOrGetFromVfs(assetKey, archivePath, preferMmap);
+        },
+        py::arg("asset_key"), py::arg("archive_path"), py::arg("prefer_mmap") = true);
+    m.def("_neural_registry_find",
+          [](const std::string &assetKey) { return NeuralWeightRegistry::Instance().Find(assetKey); });
+    m.def("_neural_registry_evict",
+          [](const std::string &assetKey) { return NeuralWeightRegistry::Instance().Evict(assetKey); });
+    m.def("_neural_registry_clear", []() { NeuralWeightRegistry::Instance().Clear(); });
+    m.def("_neural_registry_resident_bytes", []() { return NeuralWeightRegistry::Instance().TotalResidentBytes(); });
+    m.def("_neural_registry_cached_count", []() { return NeuralWeightRegistry::Instance().CachedAssetCount(); });
 }
 
 } // namespace infernux

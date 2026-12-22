@@ -1,4 +1,5 @@
 #include "core/threading/JobSystem.h"
+#include "core/threading/FrameWorkOwner.h"
 #include "platform/filesystem/DocumentStore.h"
 
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -386,6 +388,85 @@ void TestCommitChainRejectsAnInterveningExternalEdit()
     Require(contents == "other", "same commit chain overwrote external content");
 }
 
+void TestAcceptedWriteCompletesWhileForegroundIsBusy()
+{
+    uint64_t now = 0;
+    infernux::FrameWorkOwner owner([&] { return now; });
+    owner.Configure(100, 20);
+    owner.ConfigureResources(1'000'000, 1'000'000, 1'000'000, 1'000'000);
+    const auto source = owner.AddSource(DocumentStore::BeginFrameWork(owner));
+    const auto path = std::filesystem::temp_directory_path() / "infernux-foreground-busy-save.txt";
+    try {
+        auto ticket = DocumentStore::Instance().Submit(path.u8string(), "accepted during gameplay");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ticket->IsComplete() && std::chrono::steady_clock::now() < deadline) {
+            owner.BeginOpportunity();
+            owner.BeginScope();
+            now += 200; // Foreground has exhausted every background allowance.
+            owner.EndScope();
+            owner.Wake(source);
+            owner.AdvanceLate([] { return infernux::FrameGpuAvailability::Ready; });
+            owner.EndOpportunity();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(ticket->IsComplete(), "accepted save starved behind foreground work");
+        ticket->Wait();
+        DocumentStore::EndFrameWork(owner);
+    } catch (...) {
+        DocumentStore::EndFrameWork(owner);
+        throw;
+    }
+    std::ifstream file(path);
+    const std::string contents((std::istreambuf_iterator<char>(file)), {});
+    Require(contents == "accepted during gameplay", "foreground save wrote different contents");
+    file.close();
+    std::filesystem::remove(path);
+}
+
+void TestSelfWriteHistoryTracksPublishedRevisions()
+{
+    DocumentStore store;
+    const auto path = std::filesystem::temp_directory_path() / "infernux-self-write-revision.txt";
+    std::vector<infernux::DocumentFileState> states;
+    for (int i = 0; i < 12; ++i) {
+        store.WriteAndWait(path.u8string(), "version " + std::to_string(i));
+        states.push_back(store.CaptureFileState(path.u8string()));
+    }
+    for (const auto &state : states)
+        Require(store.MatchesRecentSelfWrite(path.u8string(), state), "self-write revision evicted too early");
+    for (int i = 0; i < 3; ++i)
+        Require(store.IsCurrentDiskSelfWrite(path.u8string()), "duplicate self-write notification was lost");
+
+    // A replacement with old bytes and a restored timestamp is a new revision.
+    const auto modified = std::filesystem::last_write_time(path);
+    auto replacement = path;
+    replacement += ".external";
+    { std::ofstream file(replacement); file << "version 0"; }
+    std::filesystem::last_write_time(replacement, modified);
+    std::filesystem::remove(path);
+    std::filesystem::rename(replacement, path);
+    Require(!store.IsCurrentDiskSelfWrite(path.u8string()), "external revert matched historical self-written bytes");
+
+    // Rewriting the current bytes in place also changes the file revision.
+    store.WriteAndWait(path.u8string(), "same bytes");
+    const auto savedModified = std::filesystem::last_write_time(path);
+    const auto savedState = store.CaptureFileState(path.u8string());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    // Some Windows volumes give adjacent writes the same change time. Establish
+    // a distinct revision before testing the self-write history lookup.
+    do {
+        { std::ofstream file(path); file << "same bytes"; }
+        std::filesystem::last_write_time(path, savedModified);
+        if (!(store.CaptureFileState(path.u8string()) == savedState))
+            break;
+        Require(std::chrono::steady_clock::now() < deadline, "volume did not expose a distinct change time");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (true);
+    Require(!store.IsCurrentDiskSelfWrite(path.u8string()), "same-byte external rewrite matched a self-write");
+    store.Shutdown();
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main()
@@ -404,6 +485,8 @@ int main()
         TestExplicitCommitChainAdvancesItsCasBaseline();
         TestDifferentCommitChainsDoNotShareCasBaseline();
         TestCommitChainRejectsAnInterveningExternalEdit();
+        TestSelfWriteHistoryTracksPublishedRevisions();
+        TestAcceptedWriteCompletesWhileForegroundIsBusy();
         infernux::JobSystem::Shutdown();
         std::cout << "DocumentStore tests passed\n";
         return 0;

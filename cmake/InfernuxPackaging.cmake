@@ -12,10 +12,15 @@ endif()
 # LLVM's CMake package must already be provided through CMAKE_PREFIX_PATH.
 # Keep this separate from package_python until every supported installation
 # channel can resolve the patched dependency without a source build.
+set(_infernux_cpu_jit_wheel_args)
+if(CMAKE_HOST_WIN32 AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+    list(APPEND _infernux_cpu_jit_wheel_args --native-target-only)
+endif()
 add_custom_target(package_cpu_jit_dependency
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/package_cpu_jit_dependency.py"
         --source-dir "${CMAKE_SOURCE_DIR}/external/llvmlite_for_infernux"
         --wheel-dir "${INFERNUX_STAGE_DIR}/cpu-jit-wheels"
+        ${_infernux_cpu_jit_wheel_args}
     COMMENT "Building the pinned llvmlite dependency wheel (requires an LLVM build toolchain)"
     VERBATIM
 )
@@ -47,9 +52,6 @@ add_custom_target(stage_python_package
     COMMENT "Assembling the Python wheel source tree after native and official plugin builds"
     VERBATIM
 )
-if(TARGET infernux_gpu_jit_compiler)
-    add_dependencies(stage_python_package infernux_gpu_jit_compiler)
-endif()
 if(TARGET InfernuxPlayerHost)
     add_dependencies(stage_python_package InfernuxPlayerHost)
 endif()
@@ -91,12 +93,6 @@ add_custom_target(update_native_platform_plugin
     USES_TERMINAL VERBATIM)
 
 add_custom_target(package_python
-    COMMAND ${CMAKE_COMMAND} -E echo "Ensuring Python packaging tools are available..."
-    COMMAND ${CMAKE_COMMAND}
-        -DINFERNUX_SOURCE_DIR=${CMAKE_SOURCE_DIR}
-        -DPYTHON_EXECUTABLE=${Python3_EXECUTABLE}
-        -P "${CMAKE_SOURCE_DIR}/cmake/ensure_python_packaging_tools.cmake"
-
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${INFERNUX_PYTHON_STAGE_DIR}/build"
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${INFERNUX_PYTHON_STAGE_DIR}/python/infernux.egg-info"
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${INFERNUX_PYTHON_WHEEL_DIR}"
@@ -111,6 +107,8 @@ add_custom_target(package_python
     COMMAND ${CMAKE_COMMAND}
         -DINFERNUX_SOURCE_DIR=${INFERNUX_PYTHON_STAGE_DIR}
         -DINFERNUX_WHEEL_DIR=${INFERNUX_PYTHON_WHEEL_DIR}
+        "-DPE_INSPECTOR=${INFERNUX_PE_INSPECTOR}"
+        "-DPYTHON_EXECUTABLE=${Python3_EXECUTABLE}"
         -P "${CMAKE_SOURCE_DIR}/cmake/verify_python_wheel.cmake"
 
     ${_infernux_repair_linux_wheel}

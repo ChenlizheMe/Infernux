@@ -70,6 +70,14 @@ class _ProjectDeleteSemanticContext:
         self.semantics: list[str] = []
         self.buttons: dict[str, object] = {}
 
+    @staticmethod
+    def push_mono_font() -> None:
+        pass
+
+    @staticmethod
+    def pop_font() -> None:
+        pass
+
     def open_popup(self, popup_id: str) -> None:
         self.opened.append(popup_id)
 
@@ -86,8 +94,20 @@ class _ProjectDeleteSemanticContext:
         pass
 
     @staticmethod
+    def set_next_window_size(_width, _height, _condition) -> None:
+        pass
+
+    @staticmethod
     def begin_popup_modal(_popup_id: str, _flags: int) -> bool:
         return True
+
+    @staticmethod
+    def begin_child(_label, _width=0.0, _height=0.0, _border=False):
+        return True
+
+    @staticmethod
+    def end_child():
+        pass
 
     def record_semantic_window(self, _kind, _label, semantic_id) -> None:
         self.semantics.append(semantic_id)
@@ -108,7 +128,59 @@ class _ProjectDeleteSemanticContext:
         pass
 
     @staticmethod
-    def same_line() -> None:
+    def same_line(*_args) -> None:
+        pass
+
+    @staticmethod
+    def get_content_region_avail_height() -> float:
+        return 400.0
+
+    @staticmethod
+    def get_content_region_avail_width() -> float:
+        return 600.0
+
+    @staticmethod
+    def get_cursor_pos_x() -> float:
+        return 0.0
+
+    @staticmethod
+    def get_cursor_pos_y() -> float:
+        return 0.0
+
+    @staticmethod
+    def set_cursor_pos_x(_value: float) -> None:
+        pass
+
+    @staticmethod
+    def set_cursor_pos_y(_value: float) -> None:
+        pass
+
+    @staticmethod
+    def calc_text_width(text: str) -> float:
+        return 7.0 * len(text)
+
+    @staticmethod
+    def push_style_color(*_args) -> None:
+        pass
+
+    @staticmethod
+    def pop_style_color(_count: int = 1) -> None:
+        pass
+
+    @staticmethod
+    def push_style_var_float(*_args) -> None:
+        pass
+
+    @staticmethod
+    def pop_style_var(_count: int = 1) -> None:
+        pass
+
+    @staticmethod
+    def begin_disabled(_disabled: bool = True) -> None:
+        pass
+
+    @staticmethod
+    def end_disabled() -> None:
         pass
 
     @staticmethod
@@ -117,6 +189,18 @@ class _ProjectDeleteSemanticContext:
 
     def button(self, label: str, callback, width: float = 0.0, height: float = 0.0) -> None:
         self.buttons[label] = callback
+
+    @staticmethod
+    def get_item_rect_max_x() -> float:
+        return 0.0
+
+    @staticmethod
+    def get_item_rect_min_y() -> float:
+        return 0.0
+
+    @staticmethod
+    def draw_triangle_filled(*_args) -> None:
+        pass
 
     def close_current_popup(self) -> None:
         self.closed = True
@@ -189,8 +273,9 @@ def test_project_delete_confirmation_rejects_reentrant_double_submit(tmp_path):
     assert ctx.closed is True
 
 
-def test_asset_error_cancel_does_not_repeat_until_user_reopens(monkeypatch, tmp_path):
+def test_asset_error_reports_without_blocking_and_offers_inline_recovery(monkeypatch, tmp_path):
     from types import SimpleNamespace
+    from infernux.core.assets import AssetManager
     from infernux.engine.ui.asset_load_errors import AssetLoadErrors
     from infernux.engine.path_utils import lexical_path_key
 
@@ -205,45 +290,49 @@ def test_asset_error_cancel_does_not_repeat_until_user_reopens(monkeypatch, tmp_
                                get_import_error=lambda guid: failure["error"] if failures else "",
                                get_guid_from_path=lambda path: "damaged",
                                report_asset_load_failure=lambda guid, error: None)
-    coordinator = _project_delete_confirmation()
-    monkeypatch.setattr(ProjectDeleteConfirmationCoordinator, "instance", classmethod(lambda cls: coordinator))
+    from infernux.engine.interaction import EditorInteractionCore
+    core = EditorInteractionCore()
+    monkeypatch.setattr(EditorInteractionCore, "_instance", core)
     monkeypatch.setattr(AssetLoadErrors, "_instance", None)
-    deleted = []
-    errors = AssetLoadErrors(database, SimpleNamespace(delete=lambda paths: deleted.extend(paths) or True))
+    delete_requests, revealed = [], []
+    errors = AssetLoadErrors(database, SimpleNamespace(
+        request_delete=lambda paths: delete_requests.extend(paths),
+        reveal=revealed.append,
+    ))
     errors.poll()
-    assert coordinator.is_active
-    assert coordinator._load_error == "Damaged.mat\nInvalid material document"
+    errors.report(str(asset), failure["error"])
+    errors.poll()
+    assert core.modals.active_stack == ()
+
     ctx = _ProjectDeleteSemanticContext()
-    coordinator.render(ctx)
-    next(callback for label, callback in ctx.buttons.items() if label.endswith("##cancel"))()
-    errors.poll()
-    assert not coordinator.is_active
+    errors.render_recovery(ctx, str(asset))
+    actions = {label.partition("##")[2]: callback for label, callback in ctx.buttons.items()}
+    assert set(actions) == {"asset.load_error.retry", "asset.load_error.delete", "asset.load_error.reveal"}
+    assert ctx.opened == []
+    actions["asset.load_error.delete"]()
+    actions["asset.load_error.reveal"]()
+    assert delete_requests == revealed == [str(asset)]
     assert asset.read_bytes() == damaged
-    assert deleted == []
     with monkeypatch.context() as lookup:
         lookup.setattr(__import__("os").path, "realpath", lambda *_: pytest.fail("Inspector lookup touched disk"))
         assert errors.error(str(asset)) == failure["error"]
     assert errors.errors[lexical_path_key(str(asset))]["error"] == failure["error"]
 
-    errors.report(str(asset), failure["error"])
-    errors.poll()
-    assert coordinator.is_active
-    failures.clear()
-    database.query_generation += 1
-    errors.poll()
-    ctx = _ProjectDeleteSemanticContext()
-    coordinator.render(ctx)
-    assert not coordinator.is_active and ctx.closed
-    assert asset.read_bytes() == damaged and not deleted
+    def reimport(path, *, database):
+        assert path == str(asset)
+        if asset.read_bytes() == damaged:
+            return False
+        failures.clear()
+        database.query_generation += 1
+        return True
 
-    failures.append(failure)
-    database.query_generation += 1
-    errors.poll()
-    ctx = _ProjectDeleteSemanticContext()
-    coordinator.render(ctx)
-    next(callback for label, callback in ctx.buttons.items() if label.endswith("##confirm"))()
-    assert deleted == [str(asset.resolve())]
-    assert not coordinator.is_active
+    monkeypatch.setattr(AssetManager, "reimport_asset", staticmethod(reimport))
+    actions["asset.load_error.retry"]()
+    assert errors.error(str(asset)) == failure["error"]
+    asset.write_bytes(b"{}")
+    actions["asset.load_error.retry"]()
+    assert not errors.error(str(asset))
+    assert core.modals.active_stack == ()
 
 
 def test_project_script_delete_uses_meta_guid_when_database_path_lookup_misses(monkeypatch, tmp_path):

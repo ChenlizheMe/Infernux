@@ -79,3 +79,29 @@ def test_timeline_load_rejects_unreadable_documents(tmp_path, contents):
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
     assert AnimationTimeline.load(str(path)) is None
+
+
+def test_prepared_track_keeps_key_boundaries_and_rebinds_constant_pose():
+    from infernux.core._timeline_playback import TimelinePlayback
+
+    class Target:
+        def __init__(self):
+            self.writes = []
+
+        def set_local_trs(self, *pose):
+            self.writes.append(pose)
+
+    a, b = Target(), Target()
+    for values in ((1, 1, 1, 1), (1, 3, 4, 7)):
+        clip = AnimationTimeline(apply_mode=APPLY_ABSOLUTE, keyframes=[
+            TimelineKeyframe(time=t, position=[v, 0, 0])
+            for v, t in zip(values, (0., .4, .4, 1.))
+        ])
+        track = TimelinePlayback(clip, None)
+        for t in (0., .1, .4, .41, 1., .1):
+            track.apply(a, t)
+            assert a.writes[-1][:3] == tuple(clip.sample(t)[0])
+        if values[0] == values[-1]:
+            assert len(a.writes) == 1
+        track.apply(b, .2)
+        assert b.writes[-1][:3] == tuple(clip.sample(.2)[0])

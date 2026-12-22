@@ -6,7 +6,7 @@ Leaving activate() restores the caller context, not the task's lifetime.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter_ns
 import weakref
 
@@ -22,11 +22,16 @@ class ClockStamp:
     kind: str
     epoch: int
     tick: int
+    world_id: int | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
 class PresentationStamp(ClockStamp):
-    """Host opportunity and native monotonic time of window queue acceptance."""
+    """Window queue acceptance time and the host opportunity that observed it.
+
+    Presentation may run asynchronously. `host_frame` identifies delivery
+    of the receipt to the host, while `accepted_ns` comes from the present call.
+    """
 
     host_frame: int | None
     accepted_ns: int | None
@@ -38,6 +43,9 @@ class Clock:
     physics counts completed fixed integrations in the current Play world;
     render counts submitted foreground frames; presentation counts accepted
     window presentations; host counts main-loop service cycles.
+    Display pacing limits window output. Simulation and render submissions
+    advance on their own sequences. Pausing simulation leaves rendering and
+    presentation active.
     The presentation stamp has no host frame or time before the first acceptance.
     Explicit work may run while its reference clock is stationary.
     """
@@ -49,6 +57,8 @@ class Clock:
         if engine is None:
             raise RuntimeError('an execution clock requires an active Engine')
         self._kind = kind
+        from infernux.lib import SceneManager
+        self._world_id = int(SceneManager.instance()._current_runtime_world_id) if kind == 'physics' else None
         self._engine = weakref.ref(engine)
 
     @property
@@ -64,7 +74,9 @@ class Clock:
         if self.kind == 'physics':
             from infernux.lib import SceneManager
             manager = SceneManager.instance()
-            return ClockStamp(self.kind, int(manager.simulation_epoch), int(manager.completed_fixed_step_index))
+            from infernux.lib import _Infernux
+            with _Infernux._RuntimeWorldScope(self._world_id):
+                return ClockStamp(self.kind, int(manager.simulation_epoch), int(manager.completed_fixed_step_index), world_id=self._world_id)
         if self.kind == 'presentation':
             sequence, host_frame, accepted_ns = engine.get_native_engine()._last_presentation
             return PresentationStamp(self.kind, id(engine), sequence, host_frame or None, accepted_ns or None)
@@ -75,29 +87,52 @@ class Clock:
 
 class ExecutionScope:
     def __init__(self):
+        # Explicit caller scopes own work, independently of a simulation World.
+        # Component scopes and the World domain scope bind this field below.
+        self._world_id = None
         self._closed = False
         self._paused = False
         self._component_state = None
         self._requests = weakref.WeakSet()
         self._resources = weakref.WeakSet()
+        # Work created under an admitted source retires with that source even
+        # when no simulation World is involved.
+        from infernux.engine.reload.owners import owner_for
+
+        source = owner_for()
+        self._reload_owner = source.child() if source is not None else None
+        if self._reload_owner is not None:
+            self._reload_owner.add_cleanup(self.close)
 
     @property
     def state(self):
-        if self._component_state is not None:
-            return self._component_state.state(self, _active_step.get())
         if self._closed:
             return 'closed'
-        return 'paused' if self._paused else 'active'
+        if self._reload_owner is not None:
+            if self._reload_owner.closed:
+                return 'closed'
+            if not self._reload_owner.active:
+                return 'paused'
+        if self._component_state is not None:
+            return self._component_state.state(self, _active_step.get())
+        if self._paused:
+            return 'paused'
+        if self._world_id is not None:
+            from infernux.lib import SceneManager, _Infernux
+            with _Infernux._RuntimeWorldScope(self._world_id):
+                manager = SceneManager.instance()
+                if manager.is_playing() and manager.is_paused():
+                    permission = _active_step.get()
+                    return ('stepping' if permission is not None and permission[0] == self._world_id
+                            and step_permission_current(permission) else 'paused')
+        return 'active'
 
     @contextmanager
     def activate(self):
         if self.state == 'closed':
             raise RuntimeError('execution scope has closed')
-        token = _current_owner.set(self)
-        try:
+        with component_execution(self):
             yield self
-        finally:
-            _current_owner.reset(token)
 
     def pause(self):
         self._paused = True
@@ -117,6 +152,18 @@ class ExecutionScope:
             request.cancel()
         for resource in tuple(self._resources):
             resource.cancel()
+        owner = self._reload_owner
+        if owner is not None:
+            try:
+                owner.close()
+            except Exception as exc:
+                from infernux.debug import Debug
+
+                Debug.log_exception(exc)
+
+    def cancel(self):
+        """A World scope cancels this component child through its weak resources."""
+        self.close()
 
     def _wake(self):
         for request in self._requests:
@@ -127,27 +174,108 @@ class ExecutionScope:
                     engine._wake_cpu_request(owner, request)
 
 
-@contextmanager
+_scene_manager_cls = None
+_infernux_mod = None
+_component_world_id_fn = None
+_decode_world_var = None
+_reload_current_var = None
+
+
+def _ensure_fast_execution_bindings():
+    global _scene_manager_cls, _infernux_mod, _component_world_id_fn, _decode_world_var, _reload_current_var
+    if _scene_manager_cls is None:
+        from infernux.lib import SceneManager, _Infernux
+        from infernux.components.value_ownership import _decode_world
+        from infernux.engine.reload.owners import _current as _reload_current
+        from infernux.engine.runtime_worlds import component_world_id
+
+        _scene_manager_cls = SceneManager
+        _infernux_mod = _Infernux
+        _decode_world_var = _decode_world
+        _reload_current_var = _reload_current
+        _component_world_id_fn = component_world_id
+
+
+class _ComponentExecutionGuard:
+    __slots__ = ("_component", "_owner_token", "_reload_token", "_decode_token", "_world_scope")
+
+    def __init__(self, component):
+        self._component = component
+        self._owner_token = None
+        self._reload_token = None
+        self._decode_token = None
+        self._world_scope = None
+
+    def __enter__(self):
+        if _scene_manager_cls is None:
+            _ensure_fast_execution_bindings()
+        component = self._component
+        identity = (
+            component._world_id
+            if isinstance(component, ExecutionScope)
+            else (_component_world_id_fn(component) if component is not None else None)
+        )
+        reload_owner = getattr(component, "_reload_owner", None)
+        if reload_owner is not None:
+            self._reload_token = _reload_current_var.set(reload_owner)
+        self._owner_token = _current_owner.set(component)
+        if identity:
+            self._decode_token = _decode_world_var.set(identity)
+            manager = _scene_manager_cls.instance()
+            if int(manager._current_runtime_world_id) != identity:
+                scope = _infernux_mod._RuntimeWorldScope(identity)
+                scope.__enter__()
+                self._world_scope = scope
+        return component
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._world_scope is not None:
+            try:
+                self._world_scope.__exit__(exc_type, exc, tb)
+            finally:
+                self._world_scope = None
+        if self._decode_token is not None:
+            _decode_world_var.reset(self._decode_token)
+            self._decode_token = None
+        if self._owner_token is not None:
+            _current_owner.reset(self._owner_token)
+            self._owner_token = None
+        if self._reload_token is not None:
+            _reload_current_var.reset(self._reload_token)
+            self._reload_token = None
+        return False
+
+
 def component_execution(component):
-    token = _current_owner.set(component)
-    try:
-        yield
-    finally:
-        _current_owner.reset(token)
+    return _ComponentExecutionGuard(component)
 
 
 def component_scope(component):
     from infernux.lib import SceneManager, _Infernux
     manager = SceneManager.instance()
-    playing = bool(manager.is_playing())
-    domain = (int(manager.simulation_epoch), playing)
+    from infernux.engine.runtime_worlds import component_world_id
+    identity = component_world_id(component) or int(manager._current_runtime_world_id)
+    native = component._get_bound_native_component()
+    if native is None:
+        raise RuntimeError('the calling component has retired')
+    handle = native.handle
+    domain = identity, int(handle.id), int(handle.generation)
     stored = component.__dict__.get('_runtime_execution_scope')
     if stored is not None and stored[0] == domain:
         return stored[1]
     if stored is not None:
         stored[1].close()
     scope = ExecutionScope()
-    scope._component_state = _Infernux._ComponentExecutionState(component, manager, *domain)
+    scope._world_id = identity
+    scope._component_state = _Infernux._ComponentExecutionState(component, manager, identity)
+    from infernux.application import Application
+    engine = Application._current_engine()
+    parent = engine._world_runtimes.get(identity) if engine is not None else None
+    if parent is not None:
+        if parent.scope._closed:
+            scope.close()
+        else:
+            parent.scope._resources.add(scope)
     component.__dict__['_runtime_execution_scope'] = domain, scope
     return scope
 
@@ -163,6 +291,20 @@ def capture_execution_scope(default_owner=None):
     if owner is not None and not explicit and phase is not None and phase != simulation_state():
         raise RuntimeError('the calling component phase has ended')
     scope = owner if owner is None or isinstance(owner, ExecutionScope) else component_scope(owner)
+    if scope is None:
+        from infernux.engine.runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        scope = domain.scope if domain is not None else None
+    if scope is None:
+        from infernux.engine.reload.owners import current_owner
+
+        source = current_owner()
+        if source is not None:
+            scope = getattr(source, '_execution_scope', None)
+            if scope is None:
+                # Preloads and ordinary service callbacks share the work
+                # lifetime of components without inheriting simulation Pause.
+                scope = source._execution_scope = ExecutionScope()
     if scope is not None and scope.state == 'closed':
         raise RuntimeError('the calling execution owner has retired')
     return scope
@@ -178,22 +320,27 @@ def step_permission_current(permission):
         return False
     from infernux.lib import SceneManager
     manager = SceneManager.instance()
-    return manager.is_stepping() and permission == (
-        int(manager.simulation_epoch), int(manager._step_permission_index))
+    from infernux.lib import _Infernux
+    with _Infernux._RuntimeWorldScope(permission[0]):
+        return manager.is_stepping() and permission == (
+            int(manager._current_runtime_world_id), int(manager.simulation_epoch), int(manager._step_permission_index))
 
 
 @contextmanager
-def step_execution():
+def step_execution(permission=None):
     """Native simulation dispatch and required consumers enter the admitted step."""
     from infernux.lib import SceneManager
     manager = SceneManager.instance()
-    permission = ((int(manager.simulation_epoch), int(manager._step_permission_index))
-                  if manager.is_stepping() else None)
-    token = _active_step.set(permission)
-    try:
-        yield
-    finally:
-        _active_step.reset(token)
+    from contextlib import nullcontext
+    from infernux.lib import _Infernux
+    with (_Infernux._RuntimeWorldScope(permission[0]) if permission is not None else nullcontext()):
+        permission = ((int(manager._current_runtime_world_id), int(manager.simulation_epoch), int(manager._step_permission_index))
+                      if manager.is_stepping() else None)
+        token = _active_step.set(permission)
+        try:
+            yield
+        finally:
+            _active_step.reset(token)
 
 
 @contextmanager
@@ -246,6 +393,7 @@ class ResultConsumer:
         )
         self._apply = apply
         self._scope = capture_execution_scope()
+        self._world_id = int(manager._current_runtime_world_id)
         self._epoch = int(manager.simulation_epoch)
         self._playing = bool(manager.is_playing())
         index = int(manager.fixed_step_index)
@@ -290,6 +438,16 @@ class ResultConsumer:
     def _resolve(self, manager, *, require_body_ready=False, collect=False):
         if not self._attached:
             return None
+        if self._scope is not None and self._scope.state == 'closed':
+            self.cancel()
+            return None
+        from infernux.lib import _Infernux
+        with _Infernux._RuntimeWorldScope(self._world_id):
+            return self._resolve_current_world(manager, require_body_ready=require_body_ready, collect=collect)
+
+    def _resolve_current_world(self, manager, *, require_body_ready=False, collect=False):
+        if not self._attached:
+            return None
         frame = self.request._owner()._frame
         active = frame.active
         if active:
@@ -323,7 +481,7 @@ class ResultConsumer:
     def _step_allowed(self):
         if not step_permission_current(self.request.step_permission):
             return False
-        with step_execution():
+        with step_execution(self.request.step_permission):
             return self._scope is None or self._scope.state in ('active', 'stepping')
 
     def _suspended(self):
@@ -354,7 +512,8 @@ class ResultConsumer:
             self._hold_render_input()
             if self._suspended():
                 return True
-        permission = int(manager.simulation_epoch), int(manager.fixed_step_index)
+        physics_identity = int(manager._current_runtime_world_id), int(manager.simulation_epoch), int(manager.fixed_step_index)
+        permission = (*physics_identity[:2], int(manager._step_permission_index))
         stepping = manager.is_stepping() and (self.boundary == 'physics'
                     or self._step_allowed())
         if stepping:
@@ -386,7 +545,7 @@ class ResultConsumer:
                 self.status = 'applying'
                 frame = self.request._owner()._frame
                 host_frame = int(frame.opportunity) if frame.active else None
-                physics_step = (ClockStamp('physics', *permission) if self.boundary == 'physics' else None)
+                physics_step = (ClockStamp('physics', *physics_identity[1:], world_id=physics_identity[0]) if self.boundary == 'physics' else None)
                 if host_frame is not None:
                     frame.begin_scope()
                 started = perf_counter_ns()
@@ -421,12 +580,25 @@ def close_component_execution(component):
     stored = component.__dict__.pop('_runtime_execution_scope', None)
     if stored is not None:
         stored[1].close()
+    owner = component.__dict__.get('_reload_owner')
+    if owner is not None:
+        try:
+            owner.close()
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_exception(exc)
 
 
 def simulation_state():
-    from infernux.lib import SceneManager
-    manager = SceneManager.instance()
-    return int(manager.simulation_epoch), bool(manager.is_playing()), bool(manager.is_paused())
+    if _scene_manager_cls is None:
+        _ensure_fast_execution_bindings()
+    manager = _scene_manager_cls.instance()
+    fast_state = getattr(manager, "_simulation_state", None)
+    if fast_state is not None:
+        return fast_state()
+    return (int(manager.simulation_epoch), bool(manager.is_playing()), bool(manager.is_paused()),
+            int(manager._runtime_frame_generation), int(manager._current_runtime_world_id))
 
 
 @contextmanager

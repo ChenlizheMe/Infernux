@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ import infernux as inx
 from infernux.application import Application
 from infernux.components.fields import get_serialized_fields
 from infernux.core import AssetManager, RenderTexture, RenderTextureRef
-from infernux.lib import AssetRegistry, PixelFormat
+from infernux.lib import AssetRegistry, PixelFormat, SceneManager
 
 
 class MonitorDescription(inx.SerializableObject):
@@ -48,14 +49,14 @@ def test_image_target_reimport_delete_and_restore_keeps_saved_guid(imported_targ
     assert image.texture.width == 71
 
 
-def test_image_object_field_document_transaction_clear_override_and_undo(imported_target):
+def test_image_object_field_document_transaction_clear_override_and_undo(imported_target, scene, scene_locator):
     from infernux.ui import UIImage
     from infernux.engine.ui._inspector_references import _create_asset_ref_from_payload
     from infernux.engine.interaction import AssetReferenceFieldModel, make_python_component_property_transaction
     from infernux.engine.undo import UndoManager
 
     source, guid, _, _ = imported_target
-    image = UIImage()
+    image = scene.create_game_object("Monitor").add_py_component(UIImage())
     meta = get_serialized_fields(UIImage)["texture"]
     previous, manager = UndoManager._instance, UndoManager()
     try:
@@ -138,24 +139,24 @@ def test_material_target_reimport_delete_restore_includes_runtime_clones(importe
     metadata = meta_path.read_text(encoding="utf-8")
     material = inx.Material.create_unlit("OriginalMonitor")
     target = RenderTexture.load_by_guid(guid)
-    material.set_texture("texSampler", target)
-    assert material.to_dict()["properties"]["texSampler"]["guid"] == guid
+    material.set_texture("albedo_map", target)
+    assert material.to_dict()["properties"]["albedo_map"]["guid"] == guid
     clone = material.clone()
     for item in (material, clone):
         engine._prepare_material_texture_assets(item.native)
-        assert item.native._get_render_texture("texSampler") is target._native
+        assert item.native._get_render_texture("albedo_map") is target._native
     document["size"] = {"width": 91, "height": 47}
     publish(source, document, database)
     for item in (material, clone):
         # Reimport already replaced the resource generation atomically. Do not
         # drop a live owner and allocate another while rebuilding descriptors.
-        assert item.native._get_render_texture("texSampler") is target._native
+        assert item.native._get_render_texture("albedo_map") is target._native
         engine._prepare_material_texture_assets(item.native)
-        assert item.native._get_render_texture("texSampler").width == 91
+        assert item.native._get_render_texture("albedo_map").width == 91
     assert AssetManager.delete_asset(str(source), database=database).succeeded
     for item in (material, clone):
-        assert item.native._get_render_texture("texSampler") is None
-        assert item.to_dict()["properties"]["texSampler"]["guid"] == guid
+        assert item.native._get_render_texture("albedo_map") is None
+        assert item.to_dict()["properties"]["albedo_map"]["guid"] == guid
         engine._prepare_material_texture_assets(item.native)
     source.write_text(json.dumps(document), encoding="utf-8")
     meta_path.write_text(metadata, encoding="utf-8")
@@ -163,27 +164,27 @@ def test_material_target_reimport_delete_restore_includes_runtime_clones(importe
     assert result.succeeded, result.error
     for item in (material, clone):
         engine._prepare_material_texture_assets(item.native)
-        assert item.native._get_render_texture("texSampler") is target._native
+        assert item.native._get_render_texture("albedo_map") is target._native
 
 
 def test_material_runtime_override_does_not_replace_persistent_slot(imported_target, engine):
     source, guid, _, database = imported_target
     material = inx.Material.create_unlit("OverrideMonitor")
-    material.set_texture_guid("texSampler", guid)
+    material.set_texture_guid("albedo_map", guid)
     transient = RenderTexture(7, 5)
-    material.set_texture("texSampler", transient)
+    material.set_texture("albedo_map", transient)
     engine._prepare_material_texture_assets(material.native)
-    assert material.native._get_render_texture("texSampler") is transient._native
-    assert material.to_dict()["properties"]["texSampler"]["guid"] == guid
+    assert material.native._get_render_texture("albedo_map") is transient._native
+    assert material.to_dict()["properties"]["albedo_map"]["guid"] == guid
     clone = material.clone()
     engine._prepare_material_texture_assets(clone.native)
-    assert clone.native._get_render_texture("texSampler") is transient._native
+    assert clone.native._get_render_texture("albedo_map") is transient._native
     assert AssetManager.delete_asset(str(source), database=database).succeeded
-    assert clone.native._get_render_texture("texSampler") is transient._native
-    clone.clear_texture("texSampler")
+    assert clone.native._get_render_texture("albedo_map") is transient._native
+    clone.clear_texture("albedo_map")
     engine._prepare_material_texture_assets(clone.native)
-    assert clone.native._get_render_texture("texSampler") is None
-    assert clone.to_dict()["properties"]["texSampler"]["guid"] == ""
+    assert clone.native._get_render_texture("albedo_map") is None
+    assert clone.to_dict()["properties"]["albedo_map"]["guid"] == ""
 
 
 def test_ui_material_samples_imported_target_without_source_path_lookup(imported_target, engine):
@@ -191,7 +192,7 @@ def test_ui_material_samples_imported_target_without_source_path_lookup(imported
 
     _, guid, _, _ = imported_target
     material = inx.Material.create_unlit("UIMonitor")
-    material.set_texture_guid("texSampler", guid)
+    material.set_texture_guid("albedo_map", guid)
     from infernux.ui import UIImage
 
     image = UIImage()
@@ -268,11 +269,12 @@ def test_camera_scene_identity_decodes_without_allocating_then_renders(imported_
         projected = {name: value for name, _, _, value in _declared_native_fields(instance)}
         assert projected["targetTextureGuid"].guid == guid
     assert not AssetRegistry.instance().is_loaded(guid)
-    # A normal renderer query prepares the authored camera, including Edit mode.
+    # Resolve the authored output in Edit mode without scheduling a screen draw.
     engine.resize_game_render_target(320, 180)
     assert engine.get_game_texture_id() == 0  # No screen-output camera in this scene.
-    target = camera.target_texture
+    target = camera.output_texture
     assert isinstance(target, RenderTexture) and target.guid == guid
+    assert camera.target_texture is target
     assert (target.width, target.height) == (53, 29)
     version = scene.structure_version
     for _ in range(8):
@@ -282,18 +284,47 @@ def test_camera_scene_identity_decodes_without_allocating_then_renders(imported_
 
 
 def test_camera_missing_target_does_not_become_screen_camera(scene, engine):
+    from infernux.renderstack import DefaultForwardPipeline
+
+    world = SceneManager.instance()._authoring_runtime_world_id
     engine.resize_game_render_target(320, 180)
     camera = scene.create_game_object("MissingTargetCamera").add_component("Camera")
     camera.render_to_texture = True
     missing_guid = "1234567890abcdef1234567890abcdef"
     camera._require_cpp_component().target_texture_guid = missing_guid
     assert camera.target_texture.guid == missing_guid
-    assert engine.get_game_texture_id() == 0
-    screen = scene.create_game_object("ScreenCamera").add_component("Camera")
-    assert engine.get_game_texture_id() != 0
-    screen.enabled = False
-    assert engine.get_game_texture_id() == 0
-    assert camera.serialize_document()["targetTextureGuid"] == missing_guid
+    pipeline = DefaultForwardPipeline()
+    pipeline.msaa_samples = 1
+    pipeline.shadows_enabled = False
+    engine.set_render_pipeline(pipeline)
+    engine.set_game_camera_enabled(True)
+
+    def wait_for(predicate):
+        deadline = monotonic() + 5
+        while True:
+            engine.request_full_speed_frame()
+            engine.tick(1 / 60)
+            status = engine._game_screen_status(world)
+            if predicate(status):
+                return status
+            assert monotonic() < deadline, status
+
+    try:
+        status = wait_for(lambda status: status["no_camera"])
+        assert status["allocated_slots"] == 0
+        assert status["completed_sequence"] == 0
+        assert engine.get_game_texture_id() == 0
+        screen = scene.create_game_object("ScreenCamera").add_component("Camera")
+        scene.main_camera = screen
+        wait_for(lambda status: status["completed_sequence"] > 0)
+        assert engine.get_game_texture_id() != 0
+        screen.enabled = False
+        status = wait_for(lambda status: status["no_camera"])
+        assert status["completed_sequence"] > 0  # The last completed image stays available.
+        assert camera.serialize_document()["targetTextureGuid"] == missing_guid
+    finally:
+        engine.set_render_pipeline(None)
+        engine.set_game_camera_enabled(False)
 
 
 def test_camera_delete_and_restore_preserve_guid_and_reconnect(imported_target, scene, engine):
@@ -313,6 +344,7 @@ def test_camera_delete_and_restore_preserve_guid_and_reconnect(imported_target, 
     Path(str(source) + ".meta").write_bytes(metadata)
     assert database.import_asset(str(source)).guid == guid
     assert engine.get_game_texture_id() == 0
+    assert camera.output_texture is lease
     assert camera.target_texture._native is lease._native
     assert (camera.target_texture.width, camera.target_texture.height) == (83, 43)
 
@@ -336,8 +368,8 @@ def test_camera_asset_events_follow_published_component_identity(imported_target
     camera = scene.find("ReopenedTargetCamera").get_component(inx.Camera)
     assert camera.component_id == published_id
     engine.resize_game_render_target(320, 180)
-    engine.get_game_texture_id()
-    assert isinstance(camera.target_texture, RenderTexture)
+    assert isinstance(camera.output_texture, RenderTexture)
+    assert camera.target_texture is camera.output_texture
     assert AssetManager.delete_asset(str(source), database=database).succeeded
     assert camera._require_cpp_component().target_texture is None
     assert camera.target_texture.guid == guid
@@ -433,7 +465,18 @@ def test_reimport_updates_live_owner_across_fixed_and_relative_modes(imported_ta
         publish(source, document, database)
         engine.resize_game_render_target(803, 601)
         assert (target.width, target.height) == (402, 301)
+        world = SceneManager.instance()._authoring_runtime_world_id
+        engine._request_game_screen("test/relative-extent", world, 600, 400)
+        assert (target.width, target.height) == (300, 200)
+        engine.resize_game_render_target(640, 360)
+        assert (target.width, target.height) == (300, 200)
+        engine._release_game_screen("test/relative-extent")
+        # No consumer means no reallocation. The next request supplies the new extent.
+        assert (target.width, target.height) == (300, 200)
+        engine._request_game_screen("test/relative-extent", world, 640, 360)
+        assert (target.width, target.height) == (320, 180)
     finally:
+        engine._release_game_screen("test/relative-extent")
         camera.target_texture = None
         if all(previous):
             engine.resize_game_render_target(*previous)
@@ -447,14 +490,15 @@ def test_device_rejection_does_not_publish_cpu_or_gpu_generation(imported_target
     document["size"] = {"width": 2**32 - 1, "height": 29}
     # This is a valid portable description, but cannot be allocated on this GPU.
     source.write_text(json.dumps(document), encoding="utf-8")
-    assert database.reimport_asset(str(source)).succeeded
-    with pytest.raises(ValueError, match="limits"):
-        registry.reload_asset(guid)
+    rejected = database.reimport_asset(str(source))
+    assert not rejected.succeeded and "limits" in rejected.error, rejected.error
+    assert registry.is_loaded(guid)
     assert (registry.get_asset_version(guid), target.revision) == previous
     assert (target.width, target.height) == (53, 29)
     document["size"] = {"width": 57, "height": 31}
     publish(source, document, database)
     assert (target.width, target.height) == (57, 31)
+    assert registry.get_asset_version(guid) > previous[0] and target.revision > previous[1]
 
 
 def test_camera_depth_requirement_survives_disable_clone_and_owner_removal(imported_target, scene):
@@ -462,24 +506,27 @@ def test_camera_depth_requirement_survives_disable_clone_and_owner_removal(impor
     target = RenderTexture.load_by_guid(guid)
     owner = scene.create_game_object("DepthConsumer")
     camera = owner.add_component("Camera")
+    camera.render_to_texture = True
     camera.target_texture = target
     clone, _ = scene._clone_game_object(owner)
     clone_camera = clone.get_component("Camera")
+    assert clone_camera.output_texture is target
     camera.enabled = clone_camera.enabled = False
     document["depth_format"] = "undefined"
     source.write_text(json.dumps(document), encoding="utf-8")
-    assert database.reimport_asset(str(source)).succeeded
     registry = AssetRegistry.instance()
     before = registry.get_asset_version(guid), target.revision
-    with pytest.raises(ValueError, match="depth attachment"):
-        registry.reload_asset(guid)
+    rejected = database.reimport_asset(str(source))
+    assert not rejected.succeeded and "depth attachment" in rejected.error, rejected.error
+    assert camera.target_texture is target and clone_camera.target_texture is target
     assert (registry.get_asset_version(guid), target.revision) == before
     owner.remove_component(camera)
-    with pytest.raises(ValueError, match="depth attachment"):
-        registry.reload_asset(guid)
+    rejected = database.reimport_asset(str(source))
+    assert not rejected.succeeded and "depth attachment" in rejected.error, rejected.error
     scene.destroy_game_object(clone)
     scene.process_pending_destroys()
-    assert registry.reload_asset(guid)
+    accepted = database.reimport_asset(str(source))
+    assert accepted.succeeded, accepted.error
     assert target.depth_format == PixelFormat.UNDEFINED
 
 

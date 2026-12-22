@@ -9,7 +9,6 @@ const source = JSON.parse(await readFile(path.join(docsRoot, "tools", "i18n-sour
 const routeKeys = {
     "404": "error.title",
     index: "home.hero.title",
-    tutorials: "pageTitle.tutorials",
     start: "pageTitle.start",
     changelog: "pageTitle.changelog",
     roadmap: "roadmap.hero.title",
@@ -43,7 +42,7 @@ for (const [page, pageKey] of Object.entries(routeKeys)) {
 
     const translate = (key, language) => vm.runInContext(`translateSiteKey(${JSON.stringify(key)}, ${JSON.stringify(language)})`, sandbox);
     for (const language of ["en", "zh"]) {
-        assert.equal(translate("nav.tutorials", language), source[language]["nav.tutorials"], `${page}: shared Tutorials navigation copy must resolve in ${language}`);
+        assert.equal(translate("nav.start", language), source[language]["nav.start"], `${page}: shared Get started navigation copy must resolve in ${language}`);
         assert.equal(translate(pageKey, language), source[language][pageKey], `${page}: route copy must resolve in ${language}`);
     }
     const foreignKey = page === "index" ? routeKeys.download : routeKeys.index;
@@ -86,7 +85,7 @@ for (const [page, pageKey] of Object.entries(routeKeys)) {
 }
 
 assert.ok(Buffer.byteLength(core) < 8 * 1024, "shared localization runtime should stay below 8 KiB");
-for (const obsolete of ["nav.home", "nav.features", "nav.showcase", "hero.roadmap", "wiki.library.loading"]) {
+for (const obsolete of ["nav.home", "nav.features", "nav.showcase", "nav.tutorials", "hero.roadmap", "wiki.library.loading"]) {
     assert.equal(Object.hasOwn(source.en, obsolete), false, `unused key '${obsolete}' should stay removed`);
 }
 

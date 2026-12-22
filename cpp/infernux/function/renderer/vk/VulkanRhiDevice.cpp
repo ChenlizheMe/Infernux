@@ -1,14 +1,22 @@
 #include "VulkanRhiDevice.h"
+#include "GraphicsPipelineStateVulkan.h"
 #include "VulkanCommandUploads.h"
+#include <core/types/ShaderBuildStatistics.h>
 
 #include "DescriptorBindTrace.h"
+#include "RenderStatisticsScope.h"
 #include "RhiVulkanTypes.h"
 
 #include <core/log/InxLog.h>
+#include <function/renderer/rhi/RhiComputeHost.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/rhi/RhiUpload.h>
+#include <platform/filesystem/AtomicFile.h>
+#include <platform/filesystem/InxPath.h>
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -174,37 +182,6 @@ VkDescriptorType ToVkDescriptorType(rhi::BindingType type)
     return VK_DESCRIPTOR_TYPE_MAX_ENUM;
 }
 
-VkPrimitiveTopology ToVkTopology(rhi::PrimitiveTopology topology)
-{
-    switch (topology) {
-    case rhi::PrimitiveTopology::TriangleList:
-        return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    case rhi::PrimitiveTopology::TriangleStrip:
-        return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    case rhi::PrimitiveTopology::LineList:
-        return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-    }
-    return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
-}
-
-VkCullModeFlags ToVkCullMode(rhi::CullMode mode)
-{
-    switch (mode) {
-    case rhi::CullMode::None:
-        return VK_CULL_MODE_NONE;
-    case rhi::CullMode::Front:
-        return VK_CULL_MODE_FRONT_BIT;
-    case rhi::CullMode::Back:
-        return VK_CULL_MODE_BACK_BIT;
-    }
-    return VK_CULL_MODE_FLAG_BITS_MAX_ENUM;
-}
-
-VkFrontFace ToVkFrontFace(rhi::FrontFace face)
-{
-    return face == rhi::FrontFace::Clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-}
-
 VkCompareOp ToVkCompareOp(rhi::CompareFunction function)
 {
     switch (function) {
@@ -272,7 +249,7 @@ void SetEnabled(vk::DeviceCapabilityStatus &status) noexcept
 } // namespace
 
 VulkanCapabilityProbeData VulkanCapabilitySnapshot::QueryProbe(VkPhysicalDevice physicalDevice,
-                                                               uint32_t apiVersionLimit)
+                                                               uint32_t apiVersionLimit, VkInstance instance)
 {
     VulkanCapabilityProbeData probe{};
     if (physicalDevice == VK_NULL_HANDLE)
@@ -297,17 +274,31 @@ VulkanCapabilityProbeData VulkanCapabilitySnapshot::QueryProbe(VkPhysicalDevice 
     probe.timelineSemaphoreExtension = HasExtension(extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     probe.dynamicRenderingExtension = HasExtension(extensions, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
     probe.synchronization2Extension = HasExtension(extensions, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    probe.shaderAtomicFloatExtension = HasExtension(extensions, "VK_EXT_shader_atomic_float");
+    probe.cooperativeMatrixExtension = HasExtension(extensions, "VK_KHR_cooperative_matrix");
+    probe.cooperativeVectorExtension = HasExtension(extensions, "VK_NV_cooperative_vector");
 
     if (IsCoreVersionAtLeast(probe.apiVersion, 1, 1)) {
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        probe.shaderDrawParametersFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+        probe.storage16BitFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
         probe.vulkan12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         probe.vulkan13Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         probe.descriptorIndexingFeaturesEXT.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
         probe.timelineSemaphoreFeaturesKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
         probe.dynamicRenderingFeaturesKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
         probe.synchronization2FeaturesKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
+        probe.shaderAtomicFloatFeaturesEXT.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+#if defined(VK_KHR_cooperative_matrix)
+        probe.cooperativeMatrixFeaturesKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+#endif
+#if defined(VK_NV_cooperative_vector)
+        probe.cooperativeVectorFeaturesNV.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV;
+#endif
         void *tail = nullptr;
+        AppendFeature(tail, features2, probe.shaderDrawParametersFeatures);
+        AppendFeature(tail, features2, probe.storage16BitFeatures);
         if (IsCoreVersionAtLeast(probe.apiVersion, 1, 2))
             AppendFeature(tail, features2, probe.vulkan12Features);
         if (IsCoreVersionAtLeast(probe.apiVersion, 1, 3))
@@ -320,20 +311,88 @@ VulkanCapabilityProbeData VulkanCapabilitySnapshot::QueryProbe(VkPhysicalDevice 
             AppendFeature(tail, features2, probe.dynamicRenderingFeaturesKHR);
         if (!IsCoreVersionAtLeast(probe.apiVersion, 1, 3) && probe.synchronization2Extension)
             AppendFeature(tail, features2, probe.synchronization2FeaturesKHR);
+        if (probe.shaderAtomicFloatExtension)
+            AppendFeature(tail, features2, probe.shaderAtomicFloatFeaturesEXT);
+#if defined(VK_KHR_cooperative_matrix)
+        if (probe.cooperativeMatrixExtension)
+            AppendFeature(tail, features2, probe.cooperativeMatrixFeaturesKHR);
+#endif
+#if defined(VK_NV_cooperative_vector)
+        if (probe.cooperativeVectorExtension)
+            AppendFeature(tail, features2, probe.cooperativeVectorFeaturesNV);
+#endif
         vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
         probe.coreFeatures = features2.features;
 
         VkPhysicalDeviceProperties2 properties2{};
         properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        probe.subgroupProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         probe.vulkan12Properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
         probe.vulkan13Properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
         void *propertyTail = nullptr;
+        AppendProperty(propertyTail, properties2, probe.subgroupProperties);
         if (IsCoreVersionAtLeast(probe.apiVersion, 1, 2))
             AppendProperty(propertyTail, properties2, probe.vulkan12Properties);
         if (IsCoreVersionAtLeast(probe.apiVersion, 1, 3))
             AppendProperty(propertyTail, properties2, probe.vulkan13Properties);
         vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
         probe.properties = properties2.properties;
+
+#if defined(VK_KHR_cooperative_matrix)
+        if (instance != VK_NULL_HANDLE && probe.cooperativeMatrixExtension &&
+            probe.cooperativeMatrixFeaturesKHR.cooperativeMatrix == VK_TRUE) {
+            auto pfnGetCoopMat = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (pfnGetCoopMat != nullptr) {
+                uint32_t propCount = 0;
+                if (pfnGetCoopMat(physicalDevice, &propCount, nullptr) == VK_SUCCESS && propCount > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> matProps(
+                        propCount, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                    if (pfnGetCoopMat(physicalDevice, &propCount, matProps.data()) == VK_SUCCESS) {
+                        for (const auto &mp : matProps) {
+                            if (mp.MSize == 16 && mp.NSize == 16 && mp.KSize == 16 &&
+                                mp.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                mp.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && mp.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                if (mp.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                    mp.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                                    probe.coopMatFp16AccFp32_16x16x16 = true;
+                                }
+                                if (mp.CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                    mp.ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR) {
+                                    probe.coopMatFp16AccFp16_16x16x16 = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+#if defined(VK_NV_cooperative_vector)
+        if (instance != VK_NULL_HANDLE && probe.cooperativeVectorExtension &&
+            probe.cooperativeVectorFeaturesNV.cooperativeVector == VK_TRUE) {
+            auto pfnGetCoopVec = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeVectorPropertiesNV"));
+            if (pfnGetCoopVec != nullptr) {
+                uint32_t propCount = 0;
+                if (pfnGetCoopVec(physicalDevice, &propCount, nullptr) == VK_SUCCESS && propCount > 0) {
+                    std::vector<VkCooperativeVectorPropertiesNV> vecProps(
+                        propCount, {VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV});
+                    if (pfnGetCoopVec(physicalDevice, &propCount, vecProps.data()) == VK_SUCCESS) {
+                        for (const auto &vp : vecProps) {
+                            if (vp.inputType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                vp.matrixInterpretation == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                (vp.resultType == VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                                 vp.resultType == VK_COMPONENT_TYPE_FLOAT32_KHR)) {
+                                probe.coopVecFp16 = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
     return probe;
 }
@@ -343,20 +402,88 @@ VulkanCapabilitySnapshot VulkanCapabilitySnapshot::FromProbe(const VulkanCapabil
     VulkanCapabilitySnapshot result{};
     result.apiVersion = probe.apiVersion;
     result.properties = probe.properties;
+    result.subgroupProperties = probe.subgroupProperties;
     result.vulkan12Properties = probe.vulkan12Properties;
     result.vulkan13Properties = probe.vulkan13Properties;
     result.descriptorIndexingExtension = probe.descriptorIndexingExtension;
     result.timelineSemaphoreExtension = probe.timelineSemaphoreExtension;
     result.dynamicRenderingExtension = probe.dynamicRenderingExtension;
     result.synchronization2Extension = probe.synchronization2Extension;
+    result.shaderAtomicFloatExtension = probe.shaderAtomicFloatExtension;
+    result.cooperativeMatrixExtension = probe.cooperativeMatrixExtension;
+    result.cooperativeVectorExtension = probe.cooperativeVectorExtension;
+    result.supported.shaderDrawParameters = {IsCoreVersionAtLeast(probe.apiVersion, 1, 1) &&
+                                                 probe.shaderDrawParametersFeatures.shaderDrawParameters == VK_TRUE,
+                                             false};
     result.supported.shaderInt16 = {probe.coreFeatures.shaderInt16 == VK_TRUE, false};
     result.supported.shaderInt64 = {probe.coreFeatures.shaderInt64 == VK_TRUE, false};
     result.supported.shaderFloat64 = {probe.coreFeatures.shaderFloat64 == VK_TRUE, false};
 
+    const bool core11 = IsCoreVersionAtLeast(probe.apiVersion, 1, 1);
     const bool core12 = IsCoreVersionAtLeast(probe.apiVersion, 1, 2);
     const bool core13 = IsCoreVersionAtLeast(probe.apiVersion, 1, 3);
     const auto &v12 = probe.vulkan12Features;
     const auto &v13 = probe.vulkan13Features;
+    result.supported.shaderFloat16 = {core12 && v12.shaderFloat16 == VK_TRUE, false};
+    result.supported.shaderInt8 = {core12 && v12.shaderInt8 == VK_TRUE, false};
+    result.supported.storageBuffer16BitAccess = {
+        core11 && probe.storage16BitFeatures.storageBuffer16BitAccess == VK_TRUE, false};
+    result.supported.uniformAndStorageBuffer16BitAccess = {
+        core11 && probe.storage16BitFeatures.uniformAndStorageBuffer16BitAccess == VK_TRUE, false};
+    result.supported.storageBuffer8BitAccess = {core12 && v12.storageBuffer8BitAccess == VK_TRUE, false};
+    result.supported.vulkanMemoryModel = {core12 && v12.vulkanMemoryModel == VK_TRUE, false};
+    result.supported.vulkanMemoryModelDeviceScope = {
+        core12 && v12.vulkanMemoryModel == VK_TRUE && v12.vulkanMemoryModelDeviceScope == VK_TRUE, false};
+    result.supported.shaderBufferFloat32Atomics = {
+        probe.shaderAtomicFloatExtension && probe.shaderAtomicFloatFeaturesEXT.shaderBufferFloat32Atomics == VK_TRUE,
+        false};
+    result.supported.shaderBufferFloat32AtomicAdd = {
+        probe.shaderAtomicFloatExtension && probe.shaderAtomicFloatFeaturesEXT.shaderBufferFloat32AtomicAdd == VK_TRUE,
+        false};
+    result.supported.shaderSharedFloat32AtomicAdd = {
+        probe.shaderAtomicFloatExtension && probe.shaderAtomicFloatFeaturesEXT.shaderSharedFloat32AtomicAdd == VK_TRUE,
+        false};
+#if defined(VK_KHR_cooperative_matrix)
+    result.supported.cooperativeMatrix = {
+        probe.cooperativeMatrixExtension && probe.cooperativeMatrixFeaturesKHR.cooperativeMatrix == VK_TRUE &&
+            result.supported.vulkanMemoryModel.supported && result.supported.shaderFloat16.supported &&
+            result.supported.storageBuffer16BitAccess.supported,
+        false};
+#endif
+#if defined(VK_NV_cooperative_vector)
+    result.supported.cooperativeVector = {
+        probe.cooperativeVectorExtension && probe.cooperativeVectorFeaturesNV.cooperativeVector == VK_TRUE &&
+            result.supported.shaderFloat16.supported && result.supported.storageBuffer16BitAccess.supported,
+        false};
+    result.supported.cooperativeVectorTraining = {result.supported.cooperativeVector.supported &&
+                                                      probe.cooperativeVectorFeaturesNV.cooperativeVectorTraining ==
+                                                          VK_TRUE,
+                                                  false};
+#endif
+    result.supported.coopMatFp16AccFp32_16x16x16 = probe.coopMatFp16AccFp32_16x16x16;
+    result.supported.coopMatFp16AccFp16_16x16x16 = probe.coopMatFp16AccFp16_16x16x16;
+    result.supported.coopVecFp16 = probe.coopVecFp16;
+    result.supported.subgroupSize = probe.subgroupProperties.subgroupSize;
+    result.supported.minSubgroupSize = core13 && probe.vulkan13Properties.minSubgroupSize != 0
+                                           ? probe.vulkan13Properties.minSubgroupSize
+                                           : probe.subgroupProperties.subgroupSize;
+    result.supported.maxSubgroupSize = core13 && probe.vulkan13Properties.maxSubgroupSize != 0
+                                           ? probe.vulkan13Properties.maxSubgroupSize
+                                           : probe.subgroupProperties.subgroupSize;
+    const bool computeSubgroupStage = (probe.subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                      probe.subgroupProperties.subgroupSize > 0;
+    result.supported.subgroupComputeArithmetic = computeSubgroupStage && (probe.subgroupProperties.supportedOperations &
+                                                                          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    result.supported.subgroupComputeShuffle =
+        computeSubgroupStage && (probe.subgroupProperties.supportedOperations &
+                                 (VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT)) != 0;
+    result.supported.subgroupComputeBallot =
+        computeSubgroupStage && (probe.subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+    constexpr VkSubgroupFeatureFlags fragmentQuadOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    result.supported.subgroupFragmentQuad =
+        probe.subgroupProperties.subgroupSize >= 4 &&
+        (probe.subgroupProperties.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+        (probe.subgroupProperties.supportedOperations & fragmentQuadOps) == fragmentQuadOps;
     result.supported.hostQueryReset = {core12 && v12.hostQueryReset == VK_TRUE, false};
     const auto &descriptor = probe.descriptorIndexingFeaturesEXT;
     const bool descriptorIndexing = core12 ? v12.descriptorIndexing == VK_TRUE
@@ -450,6 +577,10 @@ void VulkanDeviceFeatureChain::ResetChain() noexcept
 {
     m_features2 = {};
     m_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    m_shaderDrawParameters = {};
+    m_shaderDrawParameters.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+    m_storage16Bit = {};
+    m_storage16Bit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     m_vulkan12 = {};
     m_vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     m_vulkan13 = {};
@@ -462,6 +593,16 @@ void VulkanDeviceFeatureChain::ResetChain() noexcept
     m_dynamicRenderingKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
     m_synchronization2KHR = {};
     m_synchronization2KHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
+    m_shaderAtomicFloatEXT = {};
+    m_shaderAtomicFloatEXT.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+#if defined(VK_KHR_cooperative_matrix)
+    m_cooperativeMatrixKHR = {};
+    m_cooperativeMatrixKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+#endif
+#if defined(VK_NV_cooperative_vector)
+    m_cooperativeVectorNV = {};
+    m_cooperativeVectorNV.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV;
+#endif
     m_lastFeature = nullptr;
     m_vulkan12Linked = false;
     m_vulkan13Linked = false;
@@ -483,10 +624,24 @@ void VulkanDeviceFeatureChain::ResetChain() noexcept
     m_enabled.timelineSemaphore.enabled = false;
     m_enabled.synchronization2.enabled = false;
     m_enabled.submit2.enabled = false;
+    m_enabled.shaderFloat16.enabled = false;
+    m_enabled.shaderInt8.enabled = false;
     m_enabled.shaderInt16.enabled = false;
     m_enabled.shaderInt64.enabled = false;
     m_enabled.shaderFloat64.enabled = false;
+    m_enabled.storageBuffer16BitAccess.enabled = false;
+    m_enabled.uniformAndStorageBuffer16BitAccess.enabled = false;
+    m_enabled.storageBuffer8BitAccess.enabled = false;
+    m_enabled.vulkanMemoryModel.enabled = false;
+    m_enabled.vulkanMemoryModelDeviceScope.enabled = false;
+    m_enabled.shaderBufferFloat32Atomics.enabled = false;
+    m_enabled.shaderBufferFloat32AtomicAdd.enabled = false;
+    m_enabled.shaderSharedFloat32AtomicAdd.enabled = false;
+    m_enabled.cooperativeMatrix.enabled = false;
+    m_enabled.cooperativeVector.enabled = false;
+    m_enabled.cooperativeVectorTraining.enabled = false;
     m_enabled.hostQueryReset.enabled = false;
+    m_enabled.shaderDrawParameters.enabled = false;
 }
 
 void VulkanDeviceFeatureChain::Link(void *feature) noexcept
@@ -669,30 +824,123 @@ bool VulkanDeviceFeatureChain::Enable(const vk::DeviceCapabilityRequest &request
         m_vulkan12.hostQueryReset = VK_TRUE;
         m_enabled.hostQueryReset.enabled = true;
     }
-    struct NumericRequest
+    struct ShaderFeatureRequest
     {
         bool requested;
         vk::DeviceCapability capability;
         vk::DeviceCapabilityStatus *status;
         VkBool32 *feature;
     };
-    const NumericRequest numericRequests[] = {
+    const ShaderFeatureRequest shaderRequests[] = {
         {request.shaderInt16, vk::DeviceCapability::ShaderInt16, &m_enabled.shaderInt16,
          &m_features2.features.shaderInt16},
         {request.shaderInt64, vk::DeviceCapability::ShaderInt64, &m_enabled.shaderInt64,
          &m_features2.features.shaderInt64},
         {request.shaderFloat64, vk::DeviceCapability::ShaderFloat64, &m_enabled.shaderFloat64,
          &m_features2.features.shaderFloat64},
+        {request.shaderDrawParameters, vk::DeviceCapability::ShaderDrawParameters, &m_enabled.shaderDrawParameters,
+         &m_shaderDrawParameters.shaderDrawParameters},
     };
-    for (const auto &numeric : numericRequests) {
-        if (!numeric.requested)
+    for (const auto &feature : shaderRequests) {
+        if (!feature.requested)
             continue;
-        if (!numeric.status->supported) {
-            m_failure = {vk::DeviceCapabilityDiagnosticCode::Unsupported, numeric.capability};
+        if (!feature.status->supported) {
+            m_failure = {vk::DeviceCapabilityDiagnosticCode::Unsupported, feature.capability};
             return reject();
         }
-        *numeric.feature = VK_TRUE;
-        numeric.status->enabled = true;
+        *feature.feature = VK_TRUE;
+        feature.status->enabled = true;
+    }
+    if (request.shaderDrawParameters)
+        Link(&m_shaderDrawParameters);
+
+    if (request.enableOptionalComputeAccelerators) {
+        const bool core11 = IsCoreVersionAtLeast(m_supported.apiVersion, 1, 1);
+        const bool core12 = IsCoreVersionAtLeast(m_supported.apiVersion, 1, 2);
+        if (core11 &&
+            (m_enabled.storageBuffer16BitAccess.supported || m_enabled.uniformAndStorageBuffer16BitAccess.supported)) {
+            if (m_enabled.storageBuffer16BitAccess.supported) {
+                m_storage16Bit.storageBuffer16BitAccess = VK_TRUE;
+                m_enabled.storageBuffer16BitAccess.enabled = true;
+            }
+            if (m_enabled.uniformAndStorageBuffer16BitAccess.supported) {
+                m_storage16Bit.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                m_enabled.uniformAndStorageBuffer16BitAccess.enabled = true;
+            }
+            Link(&m_storage16Bit);
+        }
+        if (core12) {
+            bool anyV12 = false;
+            if (m_enabled.shaderFloat16.supported) {
+                m_vulkan12.shaderFloat16 = VK_TRUE;
+                m_enabled.shaderFloat16.enabled = true;
+                anyV12 = true;
+            }
+            if (m_enabled.shaderInt8.supported) {
+                m_vulkan12.shaderInt8 = VK_TRUE;
+                m_enabled.shaderInt8.enabled = true;
+                anyV12 = true;
+            }
+            if (m_enabled.storageBuffer8BitAccess.supported) {
+                m_vulkan12.storageBuffer8BitAccess = VK_TRUE;
+                m_enabled.storageBuffer8BitAccess.enabled = true;
+                anyV12 = true;
+            }
+            if (m_enabled.vulkanMemoryModel.supported) {
+                m_vulkan12.vulkanMemoryModel = VK_TRUE;
+                m_enabled.vulkanMemoryModel.enabled = true;
+                anyV12 = true;
+                if (m_enabled.vulkanMemoryModelDeviceScope.supported) {
+                    m_vulkan12.vulkanMemoryModelDeviceScope = VK_TRUE;
+                    m_enabled.vulkanMemoryModelDeviceScope.enabled = true;
+                }
+            }
+            if (anyV12 && !m_vulkan12Linked) {
+                Link(&m_vulkan12);
+                m_vulkan12Linked = true;
+            }
+        }
+        if (m_supported.shaderAtomicFloatExtension) {
+            bool anyAtomicFloat = false;
+            if (m_enabled.shaderBufferFloat32Atomics.supported) {
+                m_shaderAtomicFloatEXT.shaderBufferFloat32Atomics = VK_TRUE;
+                m_enabled.shaderBufferFloat32Atomics.enabled = true;
+                anyAtomicFloat = true;
+            }
+            if (m_enabled.shaderBufferFloat32AtomicAdd.supported) {
+                m_shaderAtomicFloatEXT.shaderBufferFloat32AtomicAdd = VK_TRUE;
+                m_enabled.shaderBufferFloat32AtomicAdd.enabled = true;
+                anyAtomicFloat = true;
+            }
+            if (m_enabled.shaderSharedFloat32AtomicAdd.supported) {
+                m_shaderAtomicFloatEXT.shaderSharedFloat32AtomicAdd = VK_TRUE;
+                m_enabled.shaderSharedFloat32AtomicAdd.enabled = true;
+                anyAtomicFloat = true;
+            }
+            if (anyAtomicFloat)
+                Link(&m_shaderAtomicFloatEXT);
+        }
+#if defined(VK_KHR_cooperative_matrix)
+        if (m_supported.cooperativeMatrixExtension && m_enabled.cooperativeMatrix.supported &&
+            m_enabled.vulkanMemoryModel.enabled && m_enabled.shaderFloat16.enabled &&
+            m_enabled.storageBuffer16BitAccess.enabled) {
+            m_cooperativeMatrixKHR.cooperativeMatrix = VK_TRUE;
+            m_enabled.cooperativeMatrix.enabled = true;
+            Link(&m_cooperativeMatrixKHR);
+        }
+#endif
+#if defined(VK_NV_cooperative_vector)
+        if (m_supported.cooperativeVectorExtension && m_enabled.cooperativeVector.supported &&
+            m_enabled.shaderFloat16.enabled && m_enabled.storageBuffer16BitAccess.enabled) {
+            m_cooperativeVectorNV.cooperativeVector = VK_TRUE;
+            m_enabled.cooperativeVector.enabled = true;
+            if (m_enabled.cooperativeVectorTraining.supported) {
+                m_cooperativeVectorNV.cooperativeVectorTraining = VK_TRUE;
+                m_enabled.cooperativeVectorTraining.enabled = true;
+            }
+            Link(&m_cooperativeVectorNV);
+        }
+#endif
     }
     return true;
 }
@@ -717,8 +965,12 @@ bool VulkanRhiDevice::IsValidTextureDesc(const rhi::TextureDesc &desc) noexcept
 }
 
 const rhi::GraphicsCommandEncoder::Dispatch VulkanRhiDevice::s_graphicsDispatch = {
-    &VulkanRhiDevice::BindPipeline, &VulkanRhiDevice::BindGroup, &VulkanRhiDevice::PushConstants,
-    &VulkanRhiDevice::Draw, &VulkanRhiDevice::DrawIndirect};
+    &VulkanRhiDevice::BindPipeline,        &VulkanRhiDevice::BindGroup,
+    &VulkanRhiDevice::PushConstants,       &VulkanRhiDevice::Draw,
+    &VulkanRhiDevice::DrawIndirect,        &VulkanRhiDevice::BindVertexBuffer,
+    &VulkanRhiDevice::BindIndexBuffer,     &VulkanRhiDevice::DrawIndexed,
+    &VulkanRhiDevice::DrawIndexedIndirect, &VulkanRhiDevice::BindGroupDynamic,
+    &VulkanRhiDevice::SetScissor,          &VulkanRhiDevice::SetViewport};
 
 const rhi::ComputeCommandEncoder::DispatchTable VulkanRhiDevice::s_computeDispatch = {
     &VulkanRhiDevice::BindComputePipeline,  &VulkanRhiDevice::BindComputeGroup,
@@ -731,23 +983,37 @@ const rhi::TransferCommandEncoder::DispatchTable VulkanRhiDevice::s_transferDisp
     &VulkanRhiDevice::CopyBufferToTexture,
 };
 
+const rhi::CommandEncoder::DispatchTable VulkanRhiDevice::s_commandDispatch = {
+    &VulkanRhiDevice::BeginRasterPass,     &VulkanRhiDevice::BeginComputePass,
+    &VulkanRhiDevice::RecordTransfer,      &VulkanRhiDevice::TransitionTextures,
+    &VulkanRhiDevice::TransitionBuffers,   &VulkanRhiDevice::RequireBufferUpload,
+    &VulkanRhiDevice::TransitionResources, &VulkanRhiDevice::RequireTextureUpload,
+};
+
 VulkanRhiDevice::VulkanRhiDevice() : m_deviceId(rhi::AllocateDeviceId())
 {
 }
 
 VulkanRhiDevice::VulkanRhiDevice(VkDevice device, VmaAllocator allocator, const rhi::DeviceCaps &capabilities,
                                  uint32_t graphicsQueueFamily, uint32_t computeQueueFamily,
-                                 uint32_t transferQueueFamily, const vk::VulkanFeatureState &capabilityState)
+                                 uint32_t transferQueueFamily, const vk::VulkanFeatureState &capabilityState,
+                                 std::string pipelineCachePath)
     : m_deviceId(rhi::AllocateDeviceId()), m_device(device), m_allocator(allocator), m_capabilities(capabilities),
       m_graphicsQueueFamily(graphicsQueueFamily), m_computeQueueFamily(computeQueueFamily),
       m_transferQueueFamily(transferQueueFamily), m_capabilityState(capabilityState),
+      m_dynamicRenderingCommands(rhi::ResolveDynamicRenderingCommands(device)),
+      m_cmdPipelineBarrier2(capabilityState.synchronization2.IsEnabled()
+                                ? rhi::ResolveSynchronization2Commands(device).barrier
+                                : nullptr),
       m_descriptorManager(device, m_deviceId)
 {
+    m_pipelineCachePath = std::move(pipelineCachePath);
     CreatePipelineCache();
 }
 
 VulkanRhiDevice::~VulkanRhiDevice()
 {
+    DrainPipelinePreparations();
     // Cached native wrappers release against the still-live device gate.
     m_stagingPool.clear();
     if (m_lifetime) {
@@ -769,11 +1035,14 @@ void VulkanRhiDevice::UseSubmissionSerials(std::function<rhi::SubmissionSerial()
 
 void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::DeviceCaps &capabilities,
                             uint32_t graphicsQueueFamily, uint32_t computeQueueFamily, uint32_t transferQueueFamily,
-                            const vk::VulkanFeatureState &capabilityState) noexcept
+                            const vk::VulkanFeatureState &capabilityState, std::string pipelineCachePath) noexcept
 {
+    DrainPipelinePreparations();
     m_stagingPool.clear();
     m_stagingStats = {};
+    ClearPrivateReadbackPool();
     m_deviceLocalAllocationPressure = 0;
+    m_managedDeviceLocalPressure = {};
     if (m_lifetime) {
         std::unique_lock lock(m_lifetime->gate);
         m_lifetime->alive.store(false, std::memory_order_release);
@@ -786,10 +1055,14 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
     m_allocator = allocator;
     m_capabilities = capabilities;
     m_capabilityState = capabilityState;
+    m_dynamicRenderingCommands = rhi::ResolveDynamicRenderingCommands(device);
+    m_cmdPipelineBarrier2 =
+        capabilityState.synchronization2.IsEnabled() ? rhi::ResolveSynchronization2Commands(device).barrier : nullptr;
     m_graphicsQueueFamily = graphicsQueueFamily;
     m_computeQueueFamily = computeQueueFamily;
     m_transferQueueFamily = transferQueueFamily;
     m_descriptorManager.Reset(device, m_deviceId);
+    m_pipelineCachePath = std::move(pipelineCachePath);
     CreatePipelineCache();
     ResetSlots(m_buffers, m_freeBuffer);
     ResetSlots(m_textures, m_freeTexture);
@@ -806,26 +1079,25 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
 void VulkanRhiDevice::CreatePipelineCache() noexcept
 {
     m_pipelineCache = VK_NULL_HANDLE;
-    m_pipelineCachePath.clear();
+    m_pipelineCacheRevision.store(0, std::memory_order_relaxed);
+    m_persistedPipelineCacheRevision.store(0, std::memory_order_relaxed);
+    m_observedPipelineCacheRevision = 0;
     if (m_device == VK_NULL_HANDLE)
         return;
 
-    const char *root = std::getenv("_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT");
     std::vector<char> initialData;
-    if (root != nullptr && *root != '\0') {
+    if (!m_pipelineCachePath.empty()) {
         try {
-            const auto directory = std::filesystem::path(root) / "Cache";
-            std::filesystem::create_directories(directory);
-            m_pipelineCachePath = (directory / "VulkanPipelineCache.bin").string();
-            std::ifstream input(m_pipelineCachePath, std::ios::binary | std::ios::ate);
-            if (input) {
-                const auto size = input.tellg();
+            const auto path = ToFsPath(m_pipelineCachePath);
+            std::filesystem::create_directories(path.parent_path());
+            if (std::filesystem::exists(path)) {
+                // Retain one file object while another process replaces its
+                // name. Windows readers must also share delete access.
+                FileInput input(path, FileInput::Sharing::Snapshot);
+                const auto size = input.Size();
                 if (size > 0) {
                     initialData.resize(static_cast<size_t>(size));
-                    input.seekg(0);
-                    input.read(initialData.data(), static_cast<std::streamsize>(size));
-                    if (!input)
-                        initialData.clear();
+                    input.Read(initialData.data(), initialData.size());
                 }
             }
         } catch (const std::exception &error) {
@@ -855,34 +1127,99 @@ void VulkanRhiDevice::CreatePipelineCache() noexcept
         m_pipelineCache = VK_NULL_HANDLE;
 }
 
+bool VulkanRhiDevice::PersistPipelineCache() const noexcept
+{
+    try {
+        std::shared_lock access(m_pipelineCacheAccess);
+        size_t size = 0;
+        if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0)
+            return false;
+        std::vector<char> data(size);
+        if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS)
+            return false;
+        access.unlock();
+        // Readers keep their snapshot while another Player replaces the file.
+        AtomicFileWriter output(m_pipelineCachePath);
+        output.Append(std::string_view(data.data(), size));
+        return output.Publish().publication == FilePublication::Written;
+    } catch (const std::exception &error) {
+        INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: ", error.what());
+    } catch (...) {
+        INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: unknown filesystem error");
+    }
+    return false;
+}
+
+void VulkanRhiDevice::MergePipelineCache(const std::string &sourcePath)
+{
+    const auto path = ToFsPath(sourcePath);
+    if (!m_pipelineCache || path.filename() != ToFsPath(m_pipelineCachePath).filename())
+        throw std::runtime_error("Compile worker selected a different Vulkan pipeline cache device");
+    std::ifstream input(path, std::ios::binary);
+    std::vector<char> data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (data.empty())
+        throw std::runtime_error("Compile worker did not publish a Vulkan pipeline cache");
+
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    VkPipelineCache source = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(m_device, &info, nullptr, &source) != VK_SUCCESS)
+        throw std::runtime_error("Could not open the Vulkan compile worker cache");
+    std::unique_lock access(m_pipelineCacheAccess);
+    const auto result = vkMergePipelineCaches(m_device, m_pipelineCache, 1, &source);
+    access.unlock();
+    vkDestroyPipelineCache(m_device, source, nullptr);
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Could not merge the Vulkan compile worker cache");
+    m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
+}
+
+void VulkanRhiDevice::CheckpointPipelineCache()
+{
+    if (m_pipelineCachePath.empty() || m_pipelineCache == VK_NULL_HANDLE)
+        return;
+    const auto revision = m_pipelineCacheRevision.load(std::memory_order_relaxed);
+    if (revision == m_persistedPipelineCacheRevision.load(std::memory_order_relaxed))
+        return;
+
+    // Coalesce newly published pipelines so drawing a frame never serializes the cache.
+    constexpr auto quietPeriod = std::chrono::milliseconds(500);
+    const auto now = std::chrono::steady_clock::now();
+    if (revision != m_observedPipelineCacheRevision) {
+        m_observedPipelineCacheRevision = revision;
+        m_pipelineCacheCheckpointDue = now + quietPeriod;
+    }
+    if (now < m_pipelineCacheCheckpointDue ||
+        (m_pipelineCacheCheckpoint.IsValid() && !m_pipelineCacheCheckpoint.IsComplete()))
+        return;
+
+    m_pipelineCacheCheckpointDue = now + quietPeriod;
+    m_pipelineCacheCheckpoint = JobSystem::Get().Schedule(
+        [this, revision] {
+            if (PersistPipelineCache())
+                m_persistedPipelineCacheRevision.store(revision, std::memory_order_relaxed);
+        },
+        JobDomain::IO, JobPriority::Low, JobAffinity::WorkerOnly);
+}
+
+void VulkanRhiDevice::FlushPipelineCache() noexcept
+{
+    if (m_pipelineCache == VK_NULL_HANDLE || m_pipelineCachePath.empty())
+        return;
+    if (m_pipelineCacheCheckpoint.IsValid() && !m_pipelineCacheCheckpoint.IsComplete())
+        JobSystem::Get().WaitPassiveCompletion(m_pipelineCacheCheckpoint);
+    m_pipelineCacheCheckpoint = {};
+    const auto revision = m_pipelineCacheRevision.load(std::memory_order_relaxed);
+    if (revision != m_persistedPipelineCacheRevision.load(std::memory_order_relaxed) && PersistPipelineCache())
+        m_persistedPipelineCacheRevision.store(revision, std::memory_order_relaxed);
+}
+
 void VulkanRhiDevice::SaveAndDestroyPipelineCache() noexcept
 {
     if (m_device == VK_NULL_HANDLE || m_pipelineCache == VK_NULL_HANDLE)
         return;
-    if (!m_pipelineCachePath.empty()) {
-        try {
-            size_t size = 0;
-            if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) == VK_SUCCESS && size > 0) {
-                std::vector<char> data(size);
-                if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) == VK_SUCCESS) {
-                    const auto temporary = m_pipelineCachePath + ".tmp";
-                    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-                    output.write(data.data(), static_cast<std::streamsize>(size));
-                    output.close();
-                    if (output) {
-                        std::filesystem::remove(m_pipelineCachePath);
-                        std::filesystem::rename(temporary, m_pipelineCachePath);
-                    } else {
-                        std::filesystem::remove(temporary);
-                    }
-                }
-            }
-        } catch (const std::exception &error) {
-            INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: ", error.what());
-        } catch (...) {
-            INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: unknown filesystem error");
-        }
-    }
+    FlushPipelineCache();
     vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
     m_pipelineCache = VK_NULL_HANDLE;
 }
@@ -912,16 +1249,15 @@ rhi::BufferHandle VulkanRhiDevice::RegisterBuffer(VkBuffer buffer, const VkBuffe
 {
     if (buffer == VK_NULL_HANDLE || info.sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO || info.size == 0)
         return {};
-    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer,
-                                       BufferPayload{buffer,
-                                                     {},
-                                                     nullptr,
-                                                     info.size,
-                                                     false,
-                                                     memory,
-                                                     info.sharingMode == VK_SHARING_MODE_CONCURRENT,
-                                                     rhi::FromVkBufferUsage(info.usage),
-                                                     true});
+    const bool concurrent = info.sharingMode == VK_SHARING_MODE_CONCURRENT;
+    if (concurrent && (info.queueFamilyIndexCount < 2 || !info.pQueueFamilyIndices))
+        return {};
+    BufferPayload payload{buffer, {}, nullptr, info.size, false, memory, concurrent, rhi::FromVkBufferUsage(info.usage),
+                          true};
+    if (concurrent)
+        payload.concurrentFamilies = std::make_shared<const std::vector<uint32_t>>(
+            info.pQueueFamilyIndices, info.pQueueFamilyIndices + info.queueFamilyIndexCount);
+    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
 }
 
 rhi::BufferHandle VulkanRhiDevice::RegisterBuffer(rhi::BufferHandle source)
@@ -1031,71 +1367,6 @@ uint64_t VulkanRhiDevice::GetTextureResidentBytes(rhi::TextureHandle handle) con
 {
     const auto *payload = Resolve(m_textures, handle);
     return payload ? AllocationResidentBytes(m_allocator, payload->allocation) : 0;
-}
-
-template <typename HandleType, typename Payload>
-HandleType VulkanRhiDevice::Register(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, const Payload &payload)
-{
-    if (freeHead != UINT32_MAX) {
-        const uint32_t index = freeHead;
-        auto &slot = slots[index];
-        freeHead = slot.nextFree;
-        slot.nextFree = UINT32_MAX;
-        slot.payload = payload;
-        slot.occupied = true;
-        return {index, rhi::ComposeHandleGeneration(m_deviceId, slot.generation)};
-    }
-
-    const uint32_t index = static_cast<uint32_t>(slots.size());
-    slots.push_back({payload, 1, UINT32_MAX, true});
-    return {index, rhi::ComposeHandleGeneration(m_deviceId, 1)};
-}
-
-template <typename HandleType, typename Payload>
-void VulkanRhiDevice::Release(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, HandleType handle) noexcept
-{
-    if (!handle.IsValid() || handle.Device() != m_deviceId || handle.index >= slots.size())
-        return;
-
-    auto &slot = slots[handle.index];
-    if (!slot.occupied || slot.generation != handle.Version())
-        return;
-
-    slot.payload = {};
-    slot.occupied = false;
-    if (!rhi::AdvanceHandleVersion(slot.generation)) {
-        slot.nextFree = UINT32_MAX;
-        return;
-    }
-    slot.nextFree = freeHead;
-    freeHead = handle.index;
-}
-
-template <typename Payload>
-void VulkanRhiDevice::ResetSlots(std::vector<Slot<Payload>> &slots, uint32_t &freeHead) noexcept
-{
-    freeHead = UINT32_MAX;
-    for (size_t i = slots.size(); i > 0; --i) {
-        auto &slot = slots[i - 1];
-        slot.payload = {};
-        if (slot.occupied)
-            (void)rhi::AdvanceHandleVersion(slot.generation);
-        slot.occupied = false;
-        slot.nextFree = UINT32_MAX;
-        if (slot.generation == 0)
-            continue;
-        slot.nextFree = freeHead;
-        freeHead = static_cast<uint32_t>(i - 1);
-    }
-}
-
-template <typename HandleType, typename Payload>
-const Payload *VulkanRhiDevice::Resolve(const std::vector<Slot<Payload>> &slots, HandleType handle) const noexcept
-{
-    if (!handle.IsValid() || handle.Device() != m_deviceId || handle.index >= slots.size())
-        return nullptr;
-    const auto &slot = slots[handle.index];
-    return slot.occupied && slot.generation == handle.Version() ? &slot.payload : nullptr;
 }
 
 rhi::TextureViewHandle VulkanRhiDevice::RegisterTextureView(VkImageView view, rhi::TextureHandle texture)
@@ -1331,6 +1602,13 @@ bool VulkanRhiDevice::ReclaimStaging(const VkPhysicalDeviceMemoryProperties &mem
             available[heap] += bytes;
         }
     }
+    for (const auto &entry : m_privateReadbackPool) {
+        for (const auto &pooled : entry.second) {
+            VmaAllocationInfo allocation{};
+            vmaGetAllocationInfo(m_allocator, pooled.allocation, &allocation);
+            available[memory.memoryTypes[allocation.memoryType].heapIndex] += allocation.size;
+        }
+    }
     VkDeviceSize localAvailable = 0, heapNeeded = 0, unmetLocalHeaps = 0;
     for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
         heapNeeded += needed[heap];
@@ -1346,6 +1624,8 @@ bool VulkanRhiDevice::ReclaimStaging(const VkPhysicalDeviceMemoryProperties &mem
         // The renderer can retire unused assets at its frame boundary. The
         // next allocation still checks the actual heap after retirement.
         m_deviceLocalAllocationPressure = (std::max)(m_deviceLocalAllocationPressure, unmetLocal);
+        ++m_managedDeviceLocalPressure.serial;
+        m_managedDeviceLocalPressure.unmetBytes = unmetLocal;
         return false;
     }
 
@@ -1377,8 +1657,70 @@ bool VulkanRhiDevice::ReclaimStaging(const VkPhysicalDeviceMemoryProperties &mem
             else
                 ++entry;
         }
+        for (auto entry = m_privateReadbackPool.begin(); entry != m_privateReadbackPool.end() && remaining;) {
+            auto &buffers = entry->second;
+            for (auto it = buffers.begin(); it != buffers.end() && remaining;) {
+                VmaAllocationInfo allocation{};
+                vmaGetAllocationInfo(m_allocator, it->allocation, &allocation);
+                const uint32_t heap = memory.memoryTypes[allocation.memoryType].heapIndex;
+                const VkDeviceSize bytes = allocation.size;
+                const bool local = isDeviceLocal(heap);
+                if (perHeap ? !needed[heap] : !local) {
+                    ++it;
+                    continue;
+                }
+                const auto reclaimed = (std::min)(needed[heap], bytes);
+                needed[heap] -= reclaimed;
+                heapNeeded -= reclaimed;
+                if (local)
+                    localNeeded -= (std::min)(localNeeded, bytes);
+                m_privateReadbackPoolBytes -= it->byteSize;
+                vmaDestroyBuffer(m_allocator, it->buffer, it->allocation);
+                it = buffers.erase(it);
+            }
+            if (buffers.empty())
+                entry = m_privateReadbackPool.erase(entry);
+            else
+                ++entry;
+        }
     }
     return true;
+}
+
+void VulkanRhiDevice::RecyclePrivateReadbackBuffer(PooledReadbackBuffer entry) noexcept
+{
+    if (entry.buffer == VK_NULL_HANDLE || m_allocator == VK_NULL_HANDLE)
+        return;
+    if (entry.byteSize > rhi::MaxPooledUploadStagingClass ||
+        entry.byteSize > rhi::UploadStagingPoolBytes - m_privateReadbackPoolBytes) {
+        vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+        return;
+    }
+    uint32_t familyKey = 0;
+    if (entry.concurrentQueueSharing && entry.concurrentFamilies) {
+        for (uint32_t f : *entry.concurrentFamilies)
+            familyKey = familyKey * 131u + (f + 1u);
+    }
+    try {
+        m_privateReadbackPool[{entry.byteSize, familyKey}].push_back(std::move(entry));
+        m_privateReadbackPoolBytes += entry.byteSize;
+    } catch (...) {
+        vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+    }
+}
+
+void VulkanRhiDevice::ClearPrivateReadbackPool() noexcept
+{
+    if (m_allocator != VK_NULL_HANDLE) {
+        for (auto &bucket : m_privateReadbackPool) {
+            for (auto &entry : bucket.second) {
+                if (entry.buffer != VK_NULL_HANDLE)
+                    vmaDestroyBuffer(m_allocator, entry.buffer, entry.allocation);
+            }
+        }
+    }
+    m_privateReadbackPool.clear();
+    m_privateReadbackPoolBytes = 0;
 }
 
 rhi::BufferHandle VulkanRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
@@ -1406,9 +1748,14 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
         (desc.initialDataBytes > 0 && desc.memory == rhi::BufferMemory::DeviceLocal))
         return rhi::BufferHandle{};
 
+    const bool poolableReadback = submissionOwned && desc.memory == rhi::BufferMemory::Readback &&
+                                  desc.usage == rhi::BufferUsageFlags::TransferDestination &&
+                                  desc.initialDataBytes == 0 && desc.byteSize <= rhi::MaxPooledUploadStagingClass;
+    const VkDeviceSize allocationBytes = poolableReadback ? rhi::UploadStagingClass(desc.byteSize) : desc.byteSize;
+
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = desc.byteSize;
+    bufferInfo.size = allocationBytes;
     bufferInfo.usage = usage;
     std::array<uint32_t, 3> requestedFamilies{};
     uint32_t requestedFamilyCount = 0;
@@ -1428,6 +1775,41 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
     bufferInfo.queueFamilyIndexCount = requestedFamilyCount > 1 ? requestedFamilyCount : 0;
     bufferInfo.pQueueFamilyIndices = requestedFamilyCount > 1 ? requestedFamilies.data() : nullptr;
 
+    if (poolableReadback && allocationBytes > 0) {
+        uint32_t familyKey = 0;
+        if (requestedFamilyCount > 1) {
+            for (uint32_t i = 0; i < requestedFamilyCount; ++i)
+                familyKey = familyKey * 131u + (requestedFamilies[i] + 1u);
+        }
+        if (auto found = m_privateReadbackPool.find({allocationBytes, familyKey});
+            found != m_privateReadbackPool.end() && !found->second.empty()) {
+            auto reused = std::move(found->second.back());
+            found->second.pop_back();
+            if (found->second.empty())
+                m_privateReadbackPool.erase(found);
+            m_privateReadbackPoolBytes -= allocationBytes;
+            BufferPayload payload{reused.buffer,
+                                  reused.allocation,
+                                  reused.mappedData,
+                                  desc.byteSize,
+                                  true,
+                                  desc.memory,
+                                  reused.concurrentQueueSharing,
+                                  desc.usage,
+                                  true,
+                                  submissionOwned};
+            payload.concurrentFamilies = std::move(reused.concurrentFamilies);
+            payload.pooledReadbackBytes = allocationBytes;
+            return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
+        }
+    }
+
+    // Capture before native allocation: metadata allocation failure must not leak a new VkBuffer.
+    std::shared_ptr<const std::vector<uint32_t>> concurrentFamilies;
+    if (requestedFamilyCount > 1)
+        concurrentFamilies = std::make_shared<const std::vector<uint32_t>>(
+            requestedFamilies.begin(), requestedFamilies.begin() + requestedFamilyCount);
+
     VmaAllocationCreateInfo allocationInfo{};
     switch (desc.memory) {
     case rhi::BufferMemory::DeviceLocal:
@@ -1437,6 +1819,7 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
         allocationInfo.flags =
             VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         break;
     case rhi::BufferMemory::Readback:
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -1455,6 +1838,8 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
                                            : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         if (desc.memory == rhi::BufferMemory::Readback)
             allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        else if (desc.memory == rhi::BufferMemory::Upload)
+            allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         result = CreateManagedBuffer(
             m_allocator, m_device, bufferInfo, allocationInfo,
             [this](uint32_t type, VkDeviceSize bytes) { return AdmitAllocation(type, bytes); }, buffer, allocation,
@@ -1476,10 +1861,12 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
         vmaFlushAllocation(m_allocator, allocation, 0, desc.initialDataBytes);
     }
 
-    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer,
-                                       BufferPayload{buffer, allocation, resultInfo.pMappedData, desc.byteSize, true,
-                                                     desc.memory, requestedFamilyCount > 1, desc.usage, true,
-                                                     submissionOwned});
+    BufferPayload payload{buffer, allocation,     resultInfo.pMappedData,   desc.byteSize,
+                          true,   desc.memory,    requestedFamilyCount > 1, desc.usage,
+                          true,   submissionOwned};
+    payload.concurrentFamilies = std::move(concurrentFamilies);
+    payload.pooledReadbackBytes = poolableReadback ? allocationBytes : 0;
+    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(payload));
 }
 
 bool VulkanRhiDevice::ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void *data, uint64_t byteSize)
@@ -1506,37 +1893,34 @@ std::optional<rhi::TextureHandle> VulkanRhiDevice::CreateUploadTexture(const rhi
     return CreateTextureInternal(desc, managed ? &admit : nullptr, true);
 }
 
-VulkanRhiDevice::TextureAllocation VulkanRhiDevice::CreateTransientTexture2D(const VkImageCreateInfo &info)
+rhi::TextureHandle VulkanRhiDevice::CreateExclusiveGraphTexture(const rhi::TextureDesc &desc)
 {
-    const auto desc = DescribeNativeTexture(info);
-    if (!m_allocator || !desc || desc->dimension != rhi::TextureDimension::Texture2D)
+    if (!m_allocator || desc.dimension != rhi::TextureDimension::Texture2D)
         return {};
+
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = rhi::ToVkFormat(desc.format);
+    info.extent = {desc.width, desc.height, 1};
+    info.mipLevels = desc.mipLevels;
+    info.arrayLayers = desc.depthOrLayers;
+    info.samples = rhi::ToVkSampleCount(desc.samples);
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = rhi::ToVkTextureUsage(desc.usage);
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VmaAllocatorInfo allocatorInfo{};
     vmaGetAllocatorInfo(m_allocator, &allocatorInfo);
     VkImageFormatProperties limits{};
-    const VkResult supported = vkGetPhysicalDeviceImageFormatProperties(
-        allocatorInfo.physicalDevice, info.format, info.imageType, info.tiling, info.usage, info.flags, &limits);
-    if (supported != VK_SUCCESS || (limits.sampleCounts & info.samples) == 0 || info.extent.width == 0 ||
-        info.extent.width > limits.maxExtent.width || info.extent.height == 0 ||
-        info.extent.height > limits.maxExtent.height || info.mipLevels == 0 || info.mipLevels > limits.maxMipLevels ||
-        info.arrayLayers == 0 || info.arrayLayers > limits.maxArrayLayers)
+    if (info.format == VK_FORMAT_UNDEFINED || !info.usage ||
+        vkGetPhysicalDeviceImageFormatProperties(allocatorInfo.physicalDevice, info.format, info.imageType, info.tiling,
+                                                 info.usage, info.flags, &limits) != VK_SUCCESS ||
+        (limits.sampleCounts & info.samples) == 0 || desc.width == 0 || desc.width > limits.maxExtent.width ||
+        desc.height == 0 || desc.height > limits.maxExtent.height || desc.mipLevels == 0 ||
+        desc.mipLevels > limits.maxMipLevels || desc.depthOrLayers == 0 || desc.depthOrLayers > limits.maxArrayLayers)
         return {};
-
-    const auto texture = AllocateTexture(*desc, info, nullptr).value_or(rhi::TextureHandle{});
-    if (!texture.IsValid())
-        return {};
-    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    viewInfo.image = Resolve(texture);
-    viewInfo.viewType = info.arrayLayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = info.format;
-    viewInfo.subresourceRange = {rhi::ToVkImageAspectMask(info.format), 0, info.mipLevels, 0, info.arrayLayers};
-    const auto view = CreateTextureViewNative(texture, viewInfo);
-    if (!view.IsValid()) {
-        Release(texture);
-        return {};
-    }
-    return {texture, view};
+    return AllocateTexture(desc, info, nullptr).value_or(rhi::TextureHandle{});
 }
 
 std::optional<rhi::TextureHandle> VulkanRhiDevice::CreateTextureInternal(const rhi::TextureDesc &desc,
@@ -1588,10 +1972,12 @@ std::optional<rhi::TextureHandle> VulkanRhiDevice::CreateTextureInternal(const r
         if (std::find(queueFamilies.begin(), end, family) == end)
             queueFamilies[familyCount++] = family;
     };
-    if (HasTextureUsage(desc.usage, rhi::TextureUsageFlags::TransferDestination))
+    if (HasTextureUsage(desc.usage, rhi::TextureUsageFlags::TransferDestination) ||
+        HasTextureUsage(desc.usage, rhi::TextureUsageFlags::TransferSource))
         includeFamily(m_transferQueueFamily);
-    // Sampled assets can be read by a particle or graph compute pass.
-    if (sampledAsset)
+    // A concurrent image can also be bound to compute as a sampled or storage image.
+    if (sampledAsset || HasTextureUsage(desc.usage, rhi::TextureUsageFlags::Storage) ||
+        (familyCount > 1 && HasTextureUsage(desc.usage, rhi::TextureUsageFlags::Sampled)))
         includeFamily(m_computeQueueFamily);
     const bool concurrent = familyCount > 1;
     createInfo.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
@@ -1626,6 +2012,9 @@ rhi::TextureViewHandle VulkanRhiDevice::CreateTextureView(const rhi::TextureView
     if (m_device == VK_NULL_HANDLE || !texture || texture->image == VK_NULL_HANDLE || desc.mipCount == 0 ||
         desc.layerCount == 0 || desc.baseMip >= texture->desc.mipLevels ||
         desc.mipCount > texture->desc.mipLevels - desc.baseMip)
+        return {};
+
+    if (desc.usage != rhi::TextureUsageFlags::None && !rhi::HasTextureUsage(texture->desc.usage, desc.usage))
         return {};
 
     const rhi::PixelFormat format = desc.format == rhi::PixelFormat::Undefined ? texture->desc.format : desc.format;
@@ -1679,6 +2068,9 @@ rhi::TextureViewHandle VulkanRhiDevice::CreateTextureView(const rhi::TextureView
     createInfo.format = rhi::ToVkFormat(format);
     createInfo.subresourceRange = {ToVkImageAspect(desc.aspect), desc.baseMip, desc.mipCount, desc.baseLayer,
                                    desc.layerCount};
+    VkImageViewUsageCreateInfo viewUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    viewUsage.usage = rhi::ToVkTextureUsage(desc.usage);
+    createInfo.pNext = desc.usage == rhi::TextureUsageFlags::None ? nullptr : &viewUsage;
     return CreateTextureViewNative(desc.texture, createInfo);
 }
 
@@ -1711,7 +2103,8 @@ rhi::SamplerHandle VulkanRhiDevice::CreateSampler(const rhi::SamplerDesc &desc)
     createInfo.addressModeW = ToVkAddressMode(desc.addressW);
     createInfo.anisotropyEnable = desc.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
     createInfo.maxAnisotropy = desc.maxAnisotropy;
-    createInfo.compareEnable = VK_FALSE;
+    createInfo.compareEnable = desc.compareEnabled ? VK_TRUE : VK_FALSE;
+    createInfo.compareOp = ToVkCompareOp(desc.compare);
     createInfo.minLod = desc.minLod;
     createInfo.maxLod = desc.maxLod;
     createInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
@@ -1738,12 +2131,21 @@ rhi::ShaderModuleHandle VulkanRhiDevice::CreateShaderModule(const rhi::ShaderMod
 
 rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc)
 {
+    return CreateBindingLayout(desc, std::nullopt);
+}
+
+rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc,
+                                                              std::optional<uint32_t> dynamicUniformBinding)
+{
     if (m_device == VK_NULL_HANDLE || desc.entryCount > desc.entries.size())
         return {};
     std::array<VkDescriptorSetLayoutBinding, rhi::BindingLayoutDesc::MaxEntries> bindings{};
     for (uint32_t index = 0; index < desc.entryCount; ++index) {
         const auto &entry = desc.entries[index];
-        const VkDescriptorType type = ToVkDescriptorType(entry.type);
+        const bool isDynamicUniform =
+            dynamicUniformBinding == entry.binding && entry.type == rhi::BindingType::UniformBuffer;
+        const VkDescriptorType type =
+            isDynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : ToVkDescriptorType(entry.type);
         if (type == VK_DESCRIPTOR_TYPE_MAX_ENUM || entry.count == 0 || entry.visibility == rhi::ShaderStage::None)
             return {};
         bindings[index] = {entry.binding, type, entry.count, rhi::ToVkShaderStages(entry.visibility), nullptr};
@@ -1756,7 +2158,7 @@ rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::Binding
     if (vkCreateDescriptorSetLayout(m_device, &createInfo, nullptr, &layout) != VK_SUCCESS)
         return {};
     return Register<rhi::BindingLayoutHandle>(m_bindingLayouts, m_freeBindingLayout,
-                                              BindingLayoutPayload{layout, true});
+                                              BindingLayoutPayload{layout, true, dynamicUniformBinding});
 }
 
 rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &desc)
@@ -1764,7 +2166,8 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
     if (m_device == VK_NULL_HANDLE || !desc.layout.IsValid() || desc.bufferCount > desc.buffers.size() ||
         desc.textureCount > desc.textures.size())
         return {};
-    const VkDescriptorSetLayout layout = Resolve(desc.layout);
+    const auto *layoutPayload = Resolve(m_bindingLayouts, desc.layout);
+    const VkDescriptorSetLayout layout = layoutPayload ? layoutPayload->layout : VK_NULL_HANDLE;
     if (layout == VK_NULL_HANDLE)
         return {};
     DescriptorArena arena = DescriptorArena::Persistent;
@@ -1793,6 +2196,9 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
             (buffer->byteSize > 0 &&
              (binding.offset >= buffer->byteSize ||
               (binding.byteSize > 0 && binding.byteSize > buffer->byteSize - binding.offset)))) {
+            INXLOG_ERROR("Bind group buffer is unavailable or out of range: binding=", binding.binding,
+                         " offset=", binding.offset, " bytes=", binding.byteSize,
+                         " buffer bytes=", buffer ? buffer->byteSize : 0);
             m_descriptorManager.Retire(lease);
             return {};
         }
@@ -1809,12 +2215,15 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
                 return {};
             }
         }
+        const bool isDynamicUniform =
+            binding.type == rhi::BindingType::UniformBuffer && layoutPayload->dynamicUniformBinding == binding.binding;
         infos[index] = {buffer->buffer, binding.offset, binding.byteSize > 0 ? binding.byteSize : VK_WHOLE_SIZE};
         writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[index].dstSet = set;
         writes[index].dstBinding = binding.binding;
         writes[index].descriptorCount = 1;
-        writes[index].descriptorType = ToVkDescriptorType(binding.type);
+        writes[index].descriptorType =
+            isDynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : ToVkDescriptorType(binding.type);
         writes[index].pBufferInfo = &infos[index];
         uploadSources.Add(buffer->uploadSubmission);
     }
@@ -1832,6 +2241,9 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
         const VkImageView texture = view ? view->view : VK_NULL_HANDLE;
         const VkSampler sampler = needsSampler ? Resolve(binding.sampler) : VK_NULL_HANDLE;
         if ((needsTexture && texture == VK_NULL_HANDLE) || (needsSampler && sampler == VK_NULL_HANDLE)) {
+            INXLOG_ERROR("Bind group texture or sampler is unavailable: binding=", binding.binding,
+                         " texture ready=", !needsTexture || texture != VK_NULL_HANDLE,
+                         " sampler ready=", !needsSampler || sampler != VK_NULL_HANDLE);
             m_descriptorManager.Retire(lease);
             return {};
         }
@@ -1913,896 +2325,6 @@ bool VulkanRhiDevice::UnmapBuffer(rhi::BufferHandle handle, uint64_t offset, uin
     default:
         return false;
     }
-}
-
-rhi::GraphicsPipelineHandle VulkanRhiDevice::RegisterGraphicsPipeline(VkPipeline pipeline, VkPipelineLayout layout)
-{
-    return pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE
-               ? rhi::GraphicsPipelineHandle{}
-               : Register<rhi::GraphicsPipelineHandle>(m_graphicsPipelines, m_freeGraphicsPipeline,
-                                                       GraphicsPipelinePayload{pipeline, layout});
-}
-
-rhi::ComputePipelineHandle VulkanRhiDevice::RegisterComputePipeline(VkPipeline pipeline, VkPipelineLayout layout)
-{
-    return pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE
-               ? rhi::ComputePipelineHandle{}
-               : Register<rhi::ComputePipelineHandle>(m_computePipelines, m_freeComputePipeline,
-                                                      GraphicsPipelinePayload{pipeline, layout});
-}
-
-bool VulkanRhiDevice::SupportsPipelineLayout(uint32_t bindingLayoutCount, uint32_t pushConstantBytes,
-                                             const char *pipelineKind) const
-{
-    const auto &limits = m_capabilities.limits;
-    if (bindingLayoutCount > limits.maxBindingLayouts || pushConstantBytes > limits.maxPushConstantBytes) {
-        INXLOG_ERROR(pipelineKind, " pipeline layout requires ", bindingLayoutCount, " descriptor sets and ",
-                     pushConstantBytes, " push-constant bytes; device supports ", limits.maxBindingLayouts,
-                     " descriptor sets and ", limits.maxPushConstantBytes, " push-constant bytes");
-        return false;
-    }
-    return true;
-}
-
-rhi::ComputePipelineHandle VulkanRhiDevice::CreateComputePipeline(const rhi::ComputePipelineDesc &desc)
-{
-    if (m_device == VK_NULL_HANDLE || !desc.computeShader.IsValid() ||
-        desc.bindingLayoutCount > desc.bindingLayouts.size() || (desc.pushConstantBytes % 4u) != 0u)
-        return {};
-    if (!SupportsPipelineLayout(desc.bindingLayoutCount, desc.pushConstantBytes, "Compute"))
-        return {};
-
-    const VkShaderModule shader = Resolve(desc.computeShader);
-    if (shader == VK_NULL_HANDLE)
-        return {};
-
-    std::array<VkDescriptorSetLayout, rhi::ComputePipelineDesc::MaxBindingLayouts> layouts{};
-    for (uint32_t index = 0; index < desc.bindingLayoutCount; ++index) {
-        layouts[index] = Resolve(desc.bindingLayouts[index]);
-        if (layouts[index] == VK_NULL_HANDLE)
-            return {};
-    }
-
-    VkPushConstantRange pushConstants{};
-    if (desc.pushConstantBytes > 0) {
-        pushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        pushConstants.offset = 0;
-        pushConstants.size = desc.pushConstantBytes;
-    }
-
-    VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = desc.bindingLayoutCount;
-    layoutInfo.pSetLayouts = desc.bindingLayoutCount > 0 ? layouts.data() : nullptr;
-    layoutInfo.pushConstantRangeCount = desc.pushConstantBytes > 0 ? 1u : 0u;
-    layoutInfo.pPushConstantRanges = desc.pushConstantBytes > 0 ? &pushConstants : nullptr;
-
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    if (vkCreatePipelineLayout(m_device, &layoutInfo, nullptr, &layout) != VK_SUCCESS)
-        return {};
-
-    VkPipelineShaderStageCreateInfo stage{};
-    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = shader;
-    stage.pName = "main";
-
-    VkComputePipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipelineInfo.stage = stage;
-    pipelineInfo.layout = layout;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(m_device, m_pipelineCache, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
-        vkDestroyPipelineLayout(m_device, layout, nullptr);
-        return {};
-    }
-
-    return Register<rhi::ComputePipelineHandle>(
-        m_computePipelines, m_freeComputePipeline,
-        GraphicsPipelinePayload{pipeline, layout, true, true,
-                                desc.bindingLayoutCount > 0 ? desc.bindingLayouts[0] : rhi::BindingLayoutHandle{}});
-}
-
-rhi::GraphicsPipelineHandle VulkanRhiDevice::CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
-{
-    if (m_device == VK_NULL_HANDLE || !desc.vertexShader.IsValid() || !desc.fragmentShader.IsValid() ||
-        !desc.HasValidRenderingContract() || desc.bindingLayoutCount > desc.bindingLayouts.size() ||
-        desc.colorTargetCount > desc.colorTargets.size() || (desc.pushConstantBytes % 4u) != 0u ||
-        (desc.pushConstantBytes > 0 && desc.pushConstantStages == rhi::ShaderStage::None))
-        return {};
-    if (!SupportsPipelineLayout(desc.bindingLayoutCount, desc.pushConstantBytes, "Graphics"))
-        return {};
-
-    std::array<VkFormat, rhi::GraphicsRenderingSignature::MaxColorTargets> dynamicColorFormats{};
-    VkPipelineRenderingCreateInfo dynamicRenderingInfo{};
-    if (desc.useDynamicRendering &&
-        (!m_capabilityState.dynamicRendering.IsEnabled() || desc.renderingSignature.viewMask != 0 ||
-         !rhi::BuildVkPipelineRenderingInfo(desc.renderingSignature, dynamicColorFormats, dynamicRenderingInfo)))
-        return {};
-
-    const VkShaderModule vertex = Resolve(desc.vertexShader);
-    const VkShaderModule fragment = Resolve(desc.fragmentShader);
-    const VkRenderPass renderPass = desc.useDynamicRendering ? VK_NULL_HANDLE : Resolve(desc.renderTargetLayout);
-    if (vertex == VK_NULL_HANDLE || fragment == VK_NULL_HANDLE ||
-        (!desc.useDynamicRendering && renderPass == VK_NULL_HANDLE))
-        return {};
-
-    std::array<VkDescriptorSetLayout, rhi::GraphicsPipelineDesc::MaxBindingLayouts> layouts{};
-    for (uint32_t index = 0; index < desc.bindingLayoutCount; ++index) {
-        layouts[index] = Resolve(desc.bindingLayouts[index]);
-        if (layouts[index] == VK_NULL_HANDLE)
-            return {};
-    }
-
-    VkPushConstantRange pushConstants{};
-    if (desc.pushConstantBytes > 0) {
-        pushConstants.stageFlags = rhi::ToVkShaderStages(desc.pushConstantStages);
-        pushConstants.size = desc.pushConstantBytes;
-    }
-    VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = desc.bindingLayoutCount;
-    layoutInfo.pSetLayouts = desc.bindingLayoutCount > 0 ? layouts.data() : nullptr;
-    layoutInfo.pushConstantRangeCount = desc.pushConstantBytes > 0 ? 1u : 0u;
-    layoutInfo.pPushConstantRanges = desc.pushConstantBytes > 0 ? &pushConstants : nullptr;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    if (vkCreatePipelineLayout(m_device, &layoutInfo, nullptr, &layout) != VK_SUCCESS)
-        return {};
-
-    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertex;
-    stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment;
-    stages[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
-    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = ToVkTopology(desc.topology);
-
-    VkPipelineViewportStateCreateInfo viewport{};
-    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewport.viewportCount = 1;
-    viewport.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo raster{};
-    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    raster.polygonMode = desc.raster.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
-    raster.cullMode = ToVkCullMode(desc.raster.cullMode);
-    raster.frontFace = ToVkFrontFace(desc.raster.frontFace);
-    raster.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo multisample{};
-    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = rhi::ToVkSampleCount(desc.samples);
-
-    VkPipelineDepthStencilStateCreateInfo depth{};
-    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depth.depthTestEnable = desc.depth.testEnabled ? VK_TRUE : VK_FALSE;
-    depth.depthWriteEnable = desc.depth.writeEnabled ? VK_TRUE : VK_FALSE;
-    depth.depthCompareOp = ToVkCompareOp(desc.depth.compare);
-
-    std::array<VkPipelineColorBlendAttachmentState, rhi::GraphicsPipelineDesc::MaxColorTargets> attachments{};
-    for (uint32_t index = 0; index < desc.colorTargetCount; ++index) {
-        const auto &target = desc.colorTargets[index];
-        if (!rhi::IsValidPixelFormat(target.format) || rhi::IsDepthFormat(target.format)) {
-            vkDestroyPipelineLayout(m_device, layout, nullptr);
-            return {};
-        }
-        auto &attachment = attachments[index];
-        attachment.blendEnable = target.blendEnabled ? VK_TRUE : VK_FALSE;
-        attachment.srcColorBlendFactor = target.premultipliedAlpha ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
-        attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        attachment.colorBlendOp = VK_BLEND_OP_ADD;
-        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-        attachment.colorWriteMask = target.writeMask;
-    }
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = desc.colorTargetCount;
-    blend.pAttachments = desc.colorTargetCount > 0 ? attachments.data() : nullptr;
-
-    constexpr std::array<VkDynamicState, 2> dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamic{};
-    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
-    dynamic.pDynamicStates = dynamicStates.data();
-
-    VkGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.pNext = desc.useDynamicRendering ? &dynamicRenderingInfo : nullptr;
-    pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
-    pipelineInfo.pStages = stages.data();
-    pipelineInfo.pVertexInputState = &vertexInput;
-    pipelineInfo.pInputAssemblyState = &inputAssembly;
-    pipelineInfo.pViewportState = &viewport;
-    pipelineInfo.pRasterizationState = &raster;
-    pipelineInfo.pMultisampleState = &multisample;
-    pipelineInfo.pDepthStencilState = &depth;
-    pipelineInfo.pColorBlendState = &blend;
-    pipelineInfo.pDynamicState = &dynamic;
-    pipelineInfo.layout = layout;
-    pipelineInfo.renderPass = renderPass;
-    pipelineInfo.subpass = 0;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(m_device, m_pipelineCache, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
-        vkDestroyPipelineLayout(m_device, layout, nullptr);
-        return {};
-    }
-    return Register<rhi::GraphicsPipelineHandle>(m_graphicsPipelines, m_freeGraphicsPipeline,
-                                                 GraphicsPipelinePayload{pipeline, layout, true, true});
-}
-
-rhi::RenderTargetLayoutHandle VulkanRhiDevice::RegisterRenderTargetLayout(VkRenderPass renderPass)
-{
-    return renderPass == VK_NULL_HANDLE
-               ? rhi::RenderTargetLayoutHandle{}
-               : Register<rhi::RenderTargetLayoutHandle>(m_renderTargetLayouts, m_freeRenderTargetLayout, renderPass);
-}
-
-void VulkanRhiDevice::Release(rhi::TextureViewHandle handle) noexcept
-{
-    Release({{}, handle}, nullptr);
-}
-void VulkanRhiDevice::Release(rhi::BufferHandle handle) noexcept
-{
-    Release(handle, nullptr);
-}
-
-void VulkanRhiDevice::Release(rhi::BufferHandle handle, GpuRetirementQueue *completionDomain) noexcept
-{
-    const auto *payload = Resolve(m_buffers, handle);
-    if (payload && payload->owned && m_allocator != VK_NULL_HANDLE && payload->buffer != VK_NULL_HANDLE) {
-        const VmaAllocator allocator = m_allocator;
-        const VkBuffer buffer = payload->buffer;
-        const VmaAllocation allocation = payload->allocation;
-        if (payload->submissionOwned)
-            vmaDestroyBuffer(allocator, buffer, allocation);
-        else
-            RetireNativeResource([allocator, buffer, allocation] { vmaDestroyBuffer(allocator, buffer, allocation); },
-                                 completionDomain);
-    }
-    Release(m_buffers, m_freeBuffer, handle);
-}
-
-void VulkanRhiDevice::Release(rhi::TextureHandle handle) noexcept
-{
-    Release({handle, {}}, nullptr);
-}
-
-void VulkanRhiDevice::Release(TextureAllocation storage, GpuRetirementQueue *completionDomain, bool deviceIdle) noexcept
-{
-    const auto *imagePayload = Resolve(m_textures, storage.texture);
-    const auto *viewPayload = Resolve(m_textureViews, storage.view);
-    const VkImage image = imagePayload && imagePayload->owned ? imagePayload->image : VK_NULL_HANDLE;
-    const VkImageView view = viewPayload && viewPayload->owned ? viewPayload->view : VK_NULL_HANDLE;
-    if (image || view) {
-        const VkDevice device = m_device;
-        const VmaAllocator allocator = m_allocator;
-        const VmaAllocation allocation = image ? imagePayload->allocation : VK_NULL_HANDLE;
-        auto destroy = [device, view, allocator, image, allocation] {
-            if (view)
-                vkDestroyImageView(device, view, nullptr);
-            if (image)
-                vmaDestroyImage(allocator, image, allocation);
-        };
-        if (deviceIdle)
-            destroy();
-        else
-            RetireNativeResource(std::move(destroy), completionDomain);
-    }
-    Release(m_textureViews, m_freeTextureView, storage.view);
-    Release(m_textures, m_freeTexture, storage.texture);
-}
-void VulkanRhiDevice::Release(rhi::SamplerHandle handle) noexcept
-{
-    const auto *payload = Resolve(m_samplers, handle);
-    if (payload && payload->owned && m_device != VK_NULL_HANDLE && payload->sampler != VK_NULL_HANDLE) {
-        const VkDevice device = m_device;
-        const VkSampler sampler = payload->sampler;
-        RetireNativeResource([device, sampler] { vkDestroySampler(device, sampler, nullptr); });
-    }
-    Release(m_samplers, m_freeSampler, handle);
-}
-void VulkanRhiDevice::Release(rhi::ShaderModuleHandle handle) noexcept
-{
-    const auto *payload = Resolve(m_shaderModules, handle);
-    if (payload && payload->owned && m_device != VK_NULL_HANDLE && payload->module != VK_NULL_HANDLE) {
-        const VkDevice device = m_device;
-        const VkShaderModule module = payload->module;
-        RetireNativeResource([device, module] { vkDestroyShaderModule(device, module, nullptr); });
-    }
-    Release(m_shaderModules, m_freeShaderModule, handle);
-}
-void VulkanRhiDevice::Release(rhi::BindingLayoutHandle handle) noexcept
-{
-    const auto *payload = Resolve(m_bindingLayouts, handle);
-    if (payload && payload->owned && m_device != VK_NULL_HANDLE && payload->layout != VK_NULL_HANDLE) {
-        const VkDevice device = m_device;
-        const VkDescriptorSetLayout layout = payload->layout;
-        RetireNativeResource([device, layout] { vkDestroyDescriptorSetLayout(device, layout, nullptr); });
-    }
-    Release(m_bindingLayouts, m_freeBindingLayout, handle);
-}
-void VulkanRhiDevice::Release(rhi::BindGroupHandle handle) noexcept
-{
-    const auto *payload = Resolve(m_bindGroups, handle);
-    if (payload && payload->owned && m_device != VK_NULL_HANDLE)
-        m_descriptorManager.Retire(payload->lease, vkdebug::GetDescriptorRecordingSubmissionSerial());
-    Release(m_bindGroups, m_freeBindGroup, handle);
-}
-void VulkanRhiDevice::Release(rhi::GraphicsPipelineHandle handle) noexcept
-{
-    const auto *payload = ResolvePipeline(handle);
-    if (payload && m_device != VK_NULL_HANDLE) {
-        const VkDevice device = m_device;
-        const VkPipeline pipeline = payload->ownsPipeline ? payload->pipeline : VK_NULL_HANDLE;
-        const VkPipelineLayout layout = payload->ownsLayout ? payload->layout : VK_NULL_HANDLE;
-        if (pipeline != VK_NULL_HANDLE || layout != VK_NULL_HANDLE) {
-            RetireNativeResource([device, pipeline, layout] {
-                if (pipeline != VK_NULL_HANDLE)
-                    vkDestroyPipeline(device, pipeline, nullptr);
-                if (layout != VK_NULL_HANDLE)
-                    vkDestroyPipelineLayout(device, layout, nullptr);
-            });
-        }
-    }
-    Release(m_graphicsPipelines, m_freeGraphicsPipeline, handle);
-}
-void VulkanRhiDevice::Release(rhi::ComputePipelineHandle handle) noexcept
-{
-    const auto *payload = ResolvePipeline(handle);
-    if (payload && m_device != VK_NULL_HANDLE) {
-        const VkDevice device = m_device;
-        const VkPipeline pipeline = payload->ownsPipeline ? payload->pipeline : VK_NULL_HANDLE;
-        const VkPipelineLayout layout = payload->ownsLayout ? payload->layout : VK_NULL_HANDLE;
-        if (pipeline != VK_NULL_HANDLE || layout != VK_NULL_HANDLE) {
-            RetireNativeResource([device, pipeline, layout] {
-                if (pipeline != VK_NULL_HANDLE)
-                    vkDestroyPipeline(device, pipeline, nullptr);
-                if (layout != VK_NULL_HANDLE)
-                    vkDestroyPipelineLayout(device, layout, nullptr);
-            });
-        }
-    }
-    Release(m_computePipelines, m_freeComputePipeline, handle);
-}
-void VulkanRhiDevice::Release(rhi::RenderTargetLayoutHandle handle) noexcept
-{
-    Release(m_renderTargetLayouts, m_freeRenderTargetLayout, handle);
-}
-
-VkImageView VulkanRhiDevice::Resolve(rhi::TextureViewHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_textureViews, handle);
-    return payload ? payload->view : VK_NULL_HANDLE;
-}
-VkBuffer VulkanRhiDevice::Resolve(rhi::BufferHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_buffers, handle);
-    return payload ? payload->buffer : VK_NULL_HANDLE;
-}
-
-bool VulkanRhiDevice::UsesConcurrentQueueSharing(rhi::BufferHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_buffers, handle);
-    return payload && payload->concurrentQueueSharing;
-}
-
-VkImage VulkanRhiDevice::Resolve(rhi::TextureHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_textures, handle);
-    return payload ? payload->image : VK_NULL_HANDLE;
-}
-
-bool VulkanRhiDevice::UsesConcurrentQueueSharing(rhi::TextureHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_textures, handle);
-    return payload && payload->concurrentQueueSharing;
-}
-
-VkSampler VulkanRhiDevice::Resolve(rhi::SamplerHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_samplers, handle);
-    return payload ? payload->sampler : VK_NULL_HANDLE;
-}
-VkShaderModule VulkanRhiDevice::Resolve(rhi::ShaderModuleHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_shaderModules, handle);
-    return payload ? payload->module : VK_NULL_HANDLE;
-}
-VkDescriptorSetLayout VulkanRhiDevice::Resolve(rhi::BindingLayoutHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_bindingLayouts, handle);
-    return payload ? payload->layout : VK_NULL_HANDLE;
-}
-VkDescriptorSet VulkanRhiDevice::Resolve(rhi::BindGroupHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_bindGroups, handle);
-    return payload ? payload->lease.set : VK_NULL_HANDLE;
-}
-VkRenderPass VulkanRhiDevice::Resolve(rhi::RenderTargetLayoutHandle handle) const noexcept
-{
-    const auto *payload = Resolve(m_renderTargetLayouts, handle);
-    return payload ? *payload : VK_NULL_HANDLE;
-}
-
-const VulkanRhiDevice::GraphicsPipelinePayload *
-VulkanRhiDevice::ResolvePipeline(rhi::GraphicsPipelineHandle handle) const noexcept
-{
-    return Resolve(m_graphicsPipelines, handle);
-}
-
-const VulkanRhiDevice::GraphicsPipelinePayload *
-VulkanRhiDevice::ResolvePipeline(rhi::ComputePipelineHandle handle) const noexcept
-{
-    return Resolve(m_computePipelines, handle);
-}
-
-void VulkanRhiDevice::RetireNativeResource(std::function<void()> deleter, GpuRetirementQueue *completionDomain) noexcept
-{
-    if (!deleter)
-        return;
-    if (!completionDomain && !UsesSubmissionSerials()) {
-        deleter();
-        return;
-    }
-
-    try {
-        auto &retirement = completionDomain ? *completionDomain : m_resourceRetirementQueue;
-        retirement.Retire(std::move(deleter));
-    } catch (const std::exception &error) {
-        INXLOG_ERROR("GPU resource retirement failed; native allocation retained until device teardown: ",
-                     error.what());
-    }
-}
-
-void VulkanRhiDevice::DestroyOwnedResources() noexcept
-{
-    m_bindlessTexturePublisher = {};
-    m_bindlessTextureUsageMarker = {};
-    m_bindlessTextureTableBinding = {};
-    // VkDeviceContext drains the device before destroying the RHI adapter.
-    // Flush resources retired by earlier releases before destroying objects
-    // that are still present in the live slot arrays.
-    m_resourceRetirementQueue.FlushAll();
-    if (m_device == VK_NULL_HANDLE)
-        return;
-    for (auto &slot : m_textureViews) {
-        if (slot.occupied && slot.payload.owned && slot.payload.view != VK_NULL_HANDLE)
-            vkDestroyImageView(m_device, slot.payload.view, nullptr);
-        slot.payload.owned = false;
-    }
-    for (auto &slot : m_samplers) {
-        if (slot.occupied && slot.payload.owned && slot.payload.sampler != VK_NULL_HANDLE)
-            vkDestroySampler(m_device, slot.payload.sampler, nullptr);
-        slot.payload.owned = false;
-    }
-    for (auto &slot : m_graphicsPipelines) {
-        if (!slot.occupied)
-            continue;
-        if (slot.payload.ownsPipeline && slot.payload.pipeline != VK_NULL_HANDLE)
-            vkDestroyPipeline(m_device, slot.payload.pipeline, nullptr);
-        if (slot.payload.ownsLayout && slot.payload.layout != VK_NULL_HANDLE)
-            vkDestroyPipelineLayout(m_device, slot.payload.layout, nullptr);
-        slot.payload.ownsPipeline = false;
-        slot.payload.ownsLayout = false;
-    }
-    for (auto &slot : m_computePipelines) {
-        if (!slot.occupied)
-            continue;
-        if (slot.payload.ownsPipeline && slot.payload.pipeline != VK_NULL_HANDLE)
-            vkDestroyPipeline(m_device, slot.payload.pipeline, nullptr);
-        if (slot.payload.ownsLayout && slot.payload.layout != VK_NULL_HANDLE)
-            vkDestroyPipelineLayout(m_device, slot.payload.layout, nullptr);
-        slot.payload.ownsPipeline = false;
-        slot.payload.ownsLayout = false;
-    }
-    for (auto &slot : m_bindGroups) {
-        if (slot.occupied && slot.payload.owned && slot.payload.lease.IsValid())
-            m_descriptorManager.Retire(slot.payload.lease, vkdebug::GetDescriptorRecordingSubmissionSerial());
-        slot.payload.owned = false;
-    }
-    for (auto &slot : m_bindingLayouts) {
-        if (slot.occupied && slot.payload.owned && slot.payload.layout != VK_NULL_HANDLE)
-            vkDestroyDescriptorSetLayout(m_device, slot.payload.layout, nullptr);
-        slot.payload.owned = false;
-    }
-    for (auto &slot : m_shaderModules) {
-        if (slot.occupied && slot.payload.owned && slot.payload.module != VK_NULL_HANDLE)
-            vkDestroyShaderModule(m_device, slot.payload.module, nullptr);
-        slot.payload.owned = false;
-    }
-    if (m_allocator != VK_NULL_HANDLE) {
-        for (auto &slot : m_textures) {
-            if (slot.occupied && slot.payload.owned && slot.payload.image != VK_NULL_HANDLE)
-                vmaDestroyImage(m_allocator, slot.payload.image, slot.payload.allocation);
-            slot.payload.owned = false;
-        }
-        for (auto &slot : m_buffers) {
-            if (slot.occupied && slot.payload.owned && slot.payload.buffer != VK_NULL_HANDLE)
-                vmaDestroyBuffer(m_allocator, slot.payload.buffer, slot.payload.allocation);
-            slot.payload.owned = false;
-        }
-    }
-    m_descriptorManager.Destroy();
-    SaveAndDestroyPipelineCache();
-}
-
-rhi::GraphicsCommandEncoder VulkanRhiDevice::MakeGraphicsCommandEncoder(VulkanGraphicsCommandContext &context,
-                                                                        VkCommandBuffer commandBuffer) noexcept
-{
-    context.device = this;
-    context.commandBuffer = commandBuffer;
-    context.ResetBindingState();
-    context.ResetMetrics();
-    return {&context, &s_graphicsDispatch};
-}
-
-rhi::ComputeCommandEncoder VulkanRhiDevice::MakeComputeCommandEncoder(VulkanComputeCommandContext &context,
-                                                                      VkCommandBuffer commandBuffer) noexcept
-{
-    context.device = this;
-    context.commandBuffer = commandBuffer;
-    context.ResetBindingState();
-    context.ResetMetrics();
-    return {&context, &s_computeDispatch};
-}
-
-rhi::TransferCommandEncoder VulkanRhiDevice::MakeTransferCommandEncoder(VulkanTransferCommandContext &context,
-                                                                        VkCommandBuffer commandBuffer) noexcept
-{
-    context = {this, commandBuffer};
-    return {&context, &s_transferDispatch};
-}
-
-void VulkanRhiDevice::BindPipeline(void *context, rhi::GraphicsPipelineHandle pipeline)
-{
-    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    const auto *native = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    if (!native || command.commandBuffer == VK_NULL_HANDLE) {
-        command.ResetBindingState();
-        return;
-    }
-    if (command.boundPipeline == pipeline) {
-#if INFERNUX_FRAME_PROFILE
-        ++command.pipelineBindSkips;
-#endif
-        return;
-    }
-    vkCmdBindPipeline(command.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, native->pipeline);
-#if INFERNUX_FRAME_PROFILE
-    ++command.pipelineBinds;
-#endif
-    command.boundPipeline = pipeline;
-    command.boundGroups.fill({});
-}
-
-void VulkanRhiDevice::BindGroup(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
-                                rhi::BindGroupHandle group)
-{
-    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    const auto *nativePipeline = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    const VkDescriptorSet nativeGroup = command.device ? command.device->Resolve(group) : VK_NULL_HANDLE;
-    if (nativePipeline && nativeGroup != VK_NULL_HANDLE && command.commandBuffer != VK_NULL_HANDLE &&
-        command.boundPipeline == pipeline) {
-        if (setIndex < command.boundGroups.size() && command.boundGroups[setIndex] == group) {
-#if INFERNUX_FRAME_PROFILE
-            ++command.groupBindSkips;
-#endif
-            return;
-        }
-        vkdebug::CmdBindDescriptorSetsTracked("RHI.GraphicsCommandEncoder.BindGroup", command.commandBuffer,
-                                              VK_PIPELINE_BIND_POINT_GRAPHICS, nativePipeline->layout, setIndex, 1,
-                                              &nativeGroup, 0, nullptr);
-#if INFERNUX_FRAME_PROFILE
-        ++command.groupBinds;
-#endif
-        if (setIndex < command.boundGroups.size())
-            command.boundGroups[setIndex] = group;
-        const auto *payload = command.device->Resolve(command.device->m_bindGroups, group);
-        if (payload)
-            command.device->m_descriptorManager.MarkUsed(payload->lease,
-                                                         vkdebug::GetDescriptorRecordingSubmissionSerial());
-    }
-}
-
-void VulkanRhiDevice::PushConstants(void *context, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage stages,
-                                    uint32_t byteSize, const void *data)
-{
-    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    const auto *native = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    if (native && command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline == pipeline && byteSize > 0 &&
-        data) {
-        vkCmdPushConstants(command.commandBuffer, native->layout, rhi::ToVkShaderStages(stages), 0, byteSize, data);
-    }
-}
-
-void VulkanRhiDevice::Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
-                           uint32_t firstInstance)
-{
-    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid())
-        vkCmdDraw(command.commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
-}
-
-void VulkanRhiDevice::DrawIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset, uint32_t drawCount,
-                                   uint32_t stride)
-{
-    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    const VkBuffer native = command.device ? command.device->Resolve(arguments) : VK_NULL_HANDLE;
-    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid() && native != VK_NULL_HANDLE &&
-        drawCount > 0)
-        vkCmdDrawIndirect(command.commandBuffer, native, offset, drawCount, stride);
-}
-
-bool VulkanRhiDevice::CanRecordCompute(void *context, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group)
-{
-    const auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    if (!command.device || command.commandBuffer == VK_NULL_HANDLE)
-        return false;
-    const auto *nativePipeline = command.device->ResolvePipeline(pipeline);
-    const auto *nativeGroup = command.device->Resolve(command.device->m_bindGroups, group);
-    if (!nativePipeline || nativePipeline->pipeline == VK_NULL_HANDLE || nativePipeline->layout == VK_NULL_HANDLE ||
-        !nativeGroup || !nativeGroup->lease.IsValid() || nativeGroup->lease.device != command.device->m_deviceId)
-        return false;
-    const auto layout = command.device->Resolve(nativePipeline->computeSetZeroLayout);
-    return layout != VK_NULL_HANDLE && layout == nativeGroup->lease.layout;
-}
-
-void VulkanRhiDevice::BindComputePipeline(void *context, rhi::ComputePipelineHandle pipeline)
-{
-    auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    const auto *native = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    if (!native || command.commandBuffer == VK_NULL_HANDLE) {
-        command.ResetBindingState();
-        return;
-    }
-    if (command.boundPipeline == pipeline) {
-#if INFERNUX_FRAME_PROFILE
-        ++command.pipelineBindSkips;
-#endif
-        return;
-    }
-    vkCmdBindPipeline(command.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, native->pipeline);
-#if INFERNUX_FRAME_PROFILE
-    ++command.pipelineBinds;
-#endif
-    command.boundPipeline = pipeline;
-    command.boundGroups.fill({});
-}
-
-void VulkanRhiDevice::BindComputeGroup(void *context, rhi::ComputePipelineHandle pipeline, uint32_t setIndex,
-                                       rhi::BindGroupHandle group)
-{
-    auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    const auto *nativePipeline = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    const VkDescriptorSet nativeGroup = command.device ? command.device->Resolve(group) : VK_NULL_HANDLE;
-    if (nativePipeline && nativeGroup != VK_NULL_HANDLE && command.commandBuffer != VK_NULL_HANDLE &&
-        command.boundPipeline == pipeline) {
-        if (setIndex < command.boundGroups.size() && command.boundGroups[setIndex] == group) {
-#if INFERNUX_FRAME_PROFILE
-            ++command.groupBindSkips;
-#endif
-            return;
-        }
-        vkdebug::CmdBindDescriptorSetsTracked("RHI.ComputeCommandEncoder.BindGroup", command.commandBuffer,
-                                              VK_PIPELINE_BIND_POINT_COMPUTE, nativePipeline->layout, setIndex, 1,
-                                              &nativeGroup, 0, nullptr);
-#if INFERNUX_FRAME_PROFILE
-        ++command.groupBinds;
-#endif
-        if (setIndex < command.boundGroups.size())
-            command.boundGroups[setIndex] = group;
-        const auto *payload = command.device->Resolve(command.device->m_bindGroups, group);
-        if (payload)
-            command.device->m_descriptorManager.MarkUsed(payload->lease,
-                                                         vkdebug::GetDescriptorRecordingSubmissionSerial());
-    }
-}
-
-void VulkanRhiDevice::PushComputeConstants(void *context, rhi::ComputePipelineHandle pipeline, uint32_t byteSize,
-                                           const void *data)
-{
-    auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    const auto *native = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
-    if (native && command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline == pipeline && byteSize > 0 && data)
-        vkCmdPushConstants(command.commandBuffer, native->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, byteSize, data);
-}
-
-void VulkanRhiDevice::Dispatch(void *context, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
-{
-    auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid() && groupCountX > 0 &&
-        groupCountY > 0 && groupCountZ > 0)
-        vkCmdDispatch(command.commandBuffer, groupCountX, groupCountY, groupCountZ);
-}
-
-void VulkanRhiDevice::DispatchIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset)
-{
-    auto &command = *static_cast<VulkanComputeCommandContext *>(context);
-    const VkBuffer native = command.device ? command.device->Resolve(arguments) : VK_NULL_HANDLE;
-    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid() && native != VK_NULL_HANDLE)
-        vkCmdDispatchIndirect(command.commandBuffer, native, offset);
-}
-
-void VulkanRhiDevice::CopyBuffer(void *context, rhi::BufferHandle source, rhi::BufferHandle destination,
-                                 const rhi::BufferCopyRegion &region)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const VkBuffer nativeSource = command.device ? command.device->Resolve(source) : VK_NULL_HANDLE;
-    const VkBuffer nativeDestination = command.device ? command.device->Resolve(destination) : VK_NULL_HANDLE;
-    if (command.commandBuffer == VK_NULL_HANDLE || nativeSource == VK_NULL_HANDLE ||
-        nativeDestination == VK_NULL_HANDLE || region.byteSize == 0)
-        return;
-    if (auto *reads = SubmissionReadScope::Current(command.commandBuffer)) {
-        reads->Add(command.device->GetUploadSubmission(source), VK_PIPELINE_STAGE_TRANSFER_BIT);
-        reads->Add(command.device->GetUploadSubmission(destination), VK_PIPELINE_STAGE_TRANSFER_BIT);
-    }
-    const VkBufferCopy copy{region.sourceOffset, region.destinationOffset, region.byteSize};
-    vkCmdCopyBuffer(command.commandBuffer, nativeSource, nativeDestination, 1, &copy);
-}
-
-bool VulkanRhiDevice::FillBuffer(void *context, rhi::BufferHandle destination, uint64_t offset, uint64_t byteSize,
-                                 uint32_t value)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const auto *buffer = command.device ? command.device->Resolve(command.device->m_buffers, destination) : nullptr;
-    if (command.commandBuffer == VK_NULL_HANDLE || !buffer || buffer->buffer == VK_NULL_HANDLE ||
-        offset > buffer->byteSize || byteSize > buffer->byteSize - offset)
-        return false;
-    vkCmdFillBuffer(command.commandBuffer, buffer->buffer, offset, byteSize, value);
-    return true;
-}
-
-bool VulkanRhiDevice::UpdateBuffer(void *context, rhi::BufferHandle destination, uint64_t offset, const void *data,
-                                   uint64_t byteSize)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const auto *buffer = command.device ? command.device->Resolve(command.device->m_buffers, destination) : nullptr;
-    if (command.commandBuffer == VK_NULL_HANDLE || !buffer || buffer->buffer == VK_NULL_HANDLE ||
-        offset > buffer->byteSize || byteSize > buffer->byteSize - offset)
-        return false;
-    if (byteSize <= rhi::InlineBufferUpdateBytes) {
-        // Small control blocks stay directly in the command recording.
-        vkCmdUpdateBuffer(command.commandBuffer, buffer->buffer, offset, byteSize, data);
-        return true;
-    }
-    auto *uploads = VulkanCommandUploads::Current(*command.device, command.commandBuffer);
-    return uploads && uploads->Update(command.commandBuffer, buffer->buffer, offset, data, byteSize);
-}
-
-bool VulkanRhiDevice::CopyTextureToBuffer(void *context, rhi::TextureHandle source, rhi::BufferHandle destination,
-                                          const rhi::TextureBufferCopyRegion &region)
-{
-    return CopyTextureBuffer(context, source, destination, region, true);
-}
-
-bool VulkanRhiDevice::CopyBufferToTexture(void *context, rhi::BufferHandle source, rhi::TextureHandle destination,
-                                          const rhi::TextureBufferCopyRegion &region)
-{
-    return CopyTextureBuffer(context, destination, source, region, false);
-}
-
-bool VulkanRhiDevice::CopyTextureBuffer(void *context, rhi::TextureHandle texture, rhi::BufferHandle handle,
-                                        const rhi::TextureBufferCopyRegion &region, bool toBuffer)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const auto *image = command.device ? command.device->Resolve(command.device->m_textures, texture) : nullptr;
-    const auto *buffer = command.device ? command.device->Resolve(command.device->m_buffers, handle) : nullptr;
-    const auto textureUsage =
-        toBuffer ? rhi::TextureUsageFlags::TransferSource : rhi::TextureUsageFlags::TransferDestination;
-    const auto bufferUsage =
-        toBuffer ? rhi::BufferUsageFlags::TransferDestination : rhi::BufferUsageFlags::TransferSource;
-    if (command.commandBuffer == VK_NULL_HANDLE || !image || !buffer || image->image == VK_NULL_HANDLE ||
-        buffer->buffer == VK_NULL_HANDLE || image->desc.dimension != rhi::TextureDimension::Texture2D ||
-        image->desc.samples != rhi::SampleCount::One || !rhi::HasTextureUsage(image->desc.usage, textureUsage) ||
-        !rhi::HasBufferUsage(buffer->usage, bufferUsage) || region.textureMip >= image->desc.mipLevels ||
-        region.textureMip >= 32 || region.textureLayer >= image->desc.depthOrLayers ||
-        region.width > std::max(1u, image->desc.width >> region.textureMip) ||
-        region.height > std::max(1u, image->desc.height >> region.textureMip) ||
-        region.bufferOffset > buffer->byteSize ||
-        !region.Fits(image->desc.format, buffer->byteSize - region.bufferOffset))
-        return false;
-    if (auto *reads = SubmissionReadScope::Current(command.commandBuffer)) {
-        reads->Add(image->uploadSubmission, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        reads->Add(buffer->uploadSubmission, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    }
-    VkBufferImageCopy copy{};
-    copy.bufferOffset = region.bufferOffset;
-    copy.imageSubresource = {ToVkImageAspect(region.aspect), region.textureMip, region.textureLayer, 1};
-    copy.imageExtent = {region.width, region.height, 1};
-    if (toBuffer)
-        vkCmdCopyImageToBuffer(command.commandBuffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               buffer->buffer, 1, &copy);
-    else
-        vkCmdCopyBufferToImage(command.commandBuffer, buffer->buffer, image->image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    return true;
-}
-
-void VulkanRhiDevice::CopyTexture(void *context, rhi::TextureHandle source, rhi::TextureHandle destination,
-                                  const rhi::TextureCopyRegion &region)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const VkImage nativeSource = command.device ? command.device->Resolve(source) : VK_NULL_HANDLE;
-    const VkImage nativeDestination = command.device ? command.device->Resolve(destination) : VK_NULL_HANDLE;
-    if (command.commandBuffer == VK_NULL_HANDLE || nativeSource == VK_NULL_HANDLE ||
-        nativeDestination == VK_NULL_HANDLE || region.width == 0 || region.height == 0 || region.depth == 0)
-        return;
-    if (auto *reads = SubmissionReadScope::Current(command.commandBuffer)) {
-        reads->Add(command.device->GetUploadSubmission(source), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        reads->Add(command.device->GetUploadSubmission(destination), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }
-
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    switch (region.aspect) {
-    case rhi::TextureAspect::Color:
-        break;
-    case rhi::TextureAspect::Depth:
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-        break;
-    case rhi::TextureAspect::Stencil:
-        aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-        break;
-    case rhi::TextureAspect::DepthStencil:
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        break;
-    }
-
-    VkImageCopy copy{};
-    copy.srcSubresource = {aspect, region.sourceMip, region.sourceLayer, 1};
-    copy.dstSubresource = {aspect, region.destinationMip, region.destinationLayer, 1};
-    copy.srcOffset = {static_cast<int32_t>(region.sourceX), static_cast<int32_t>(region.sourceY),
-                      static_cast<int32_t>(region.sourceZ)};
-    copy.dstOffset = {static_cast<int32_t>(region.destinationX), static_cast<int32_t>(region.destinationY),
-                      static_cast<int32_t>(region.destinationZ)};
-    copy.extent = {region.width, region.height, region.depth};
-    vkCmdCopyImage(command.commandBuffer, nativeSource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, nativeDestination,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-}
-
-void VulkanRhiDevice::ResolveTexture(void *context, rhi::TextureHandle source, rhi::TextureHandle destination,
-                                     const rhi::TextureResolveRegion &region)
-{
-    auto &command = *static_cast<VulkanTransferCommandContext *>(context);
-    const VkImage nativeSource = command.device ? command.device->Resolve(source) : VK_NULL_HANDLE;
-    const VkImage nativeDestination = command.device ? command.device->Resolve(destination) : VK_NULL_HANDLE;
-    if (command.commandBuffer == VK_NULL_HANDLE || nativeSource == VK_NULL_HANDLE ||
-        nativeDestination == VK_NULL_HANDLE || nativeSource == nativeDestination || region.width == 0 ||
-        region.height == 0 || region.depth == 0)
-        return;
-
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    switch (region.aspect) {
-    case rhi::TextureAspect::Color:
-        break;
-    case rhi::TextureAspect::Depth:
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-        break;
-    case rhi::TextureAspect::Stencil:
-        aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-        break;
-    case rhi::TextureAspect::DepthStencil:
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        break;
-    }
-
-    VkImageResolve resolve{};
-    resolve.srcSubresource = {aspect, region.sourceMip, region.sourceLayer, 1};
-    resolve.dstSubresource = {aspect, region.destinationMip, region.destinationLayer, 1};
-    resolve.extent = {region.width, region.height, region.depth};
-    vkCmdResolveImage(command.commandBuffer, nativeSource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, nativeDestination,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &resolve);
 }
 
 } // namespace infernux::vk

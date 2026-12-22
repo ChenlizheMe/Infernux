@@ -21,13 +21,14 @@ struct alignas(16) GpuParticleRenderInstance
     std::array<float, 4> scaleCustom{};
     std::array<uint32_t, 4> ribbonData{};
     std::array<float, 4> customData{};
+    std::array<float, 4> customData1{};
     // xyz: previous world-space center; w: current spawn generation bits.
     std::array<float, 4> previousPositionHistory{};
 };
 
 static_assert(alignof(GpuParticleRenderInstance) == 16);
-static_assert(sizeof(GpuParticleRenderInstance) == 112);
-static_assert(offsetof(GpuParticleRenderInstance, previousPositionHistory) == 96);
+static_assert(sizeof(GpuParticleRenderInstance) == 128);
+static_assert(offsetof(GpuParticleRenderInstance, previousPositionHistory) == 112);
 
 /// Compact camera-independent export consumed by bounds, culling, and sort.
 /// The radius includes authored size, particle scale, and the conservative

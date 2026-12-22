@@ -12,6 +12,7 @@ import uuid
 from typing import Any
 
 from infernux.engine.path_utils import is_path_within, resolved_path
+from infernux.engine.filesystem import replace_path
 
 
 _MAX_COMMAND_BYTES = 64 * 1024
@@ -1154,6 +1155,9 @@ def _observe_player(
     from infernux.application import _renderer_state_from_native
 
     renderer_state = _renderer_state_from_native(native)
+    screen = native._acquire_game_screen(native_scene_manager._current_runtime_world_id)
+    scene_id = scene.world_id if scene is not None else None
+    scene_revision = scene.temporal_discontinuity_revision if scene is not None else None
     try:
         renderer_state["frame"]["scene_manager_profile"] = dict(
             native_scene_manager.get_last_frame_profile() or {}
@@ -1187,6 +1191,18 @@ def _observe_player(
         "gpu_residency": renderer_state["gpu_residency"],
         "msaa": renderer_state["msaa"],
         "submission_ready": renderer_state["submission_ready"],
+        "scene_frame_completed": bool(
+            screen is not None and screen.simulation_epoch == native_scene_manager.simulation_epoch
+            and screen.active_scene_id == scene_id
+            and screen.active_scene_revision == scene_revision and screen.has_screen_view
+        ),
+        "completed_screen": None if screen is None else {
+            "sequence": screen.sequence, "world_frame": screen.world_frame,
+            "simulation_epoch": screen.simulation_epoch, "active_scene_id": screen.active_scene_id,
+            "scene_revision": screen.active_scene_revision, "has_screen_view": screen.has_screen_view,
+        },
+        "active_scene_id": scene_id,
+        "active_scene_revision": scene_revision,
         "last_processed_input_sequence": int(native.last_processed_synthetic_input_sequence),
         "pending_input_count": int(native.pending_synthetic_input_count),
         "game_focused": bool(Input.is_game_focused()),
@@ -1267,7 +1283,8 @@ def _observe_motion_state(
     from infernux.scene import GameObjectQuery
 
     native = engine.get_native_engine()
-    scene = SceneManager.instance().get_active_scene()
+    manager = SceneManager.instance()
+    scene = manager.get_active_scene()
     objects: dict[str, Any] = {}
     for name in object_names:
         obj = GameObjectQuery.find(name)
@@ -1285,6 +1302,9 @@ def _observe_motion_state(
     return {
         "scene_name": str(getattr(scene, "name", "") or ""),
         "renderer_frame": int(frame.get("frame", 0) or 0),
+        "runtime_frame_count": int(manager.runtime_frame_count),
+        "fixed_time": float(manager.fixed_time),
+        "completed_fixed_step_index": int(manager.completed_fixed_step_index),
         "objects": objects,
     }
 
@@ -1368,7 +1388,7 @@ def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
             json.dump(payload, stream, ensure_ascii=False)
             stream.write("\n")
             stream.flush()
-        os.replace(temporary_path, path)
+        replace_path(temporary_path, path)
     except Exception:
         try:
             os.remove(temporary_path)

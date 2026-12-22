@@ -108,9 +108,29 @@ def resolve_project_path(path: PathLike, root: PathLike, *, destination: bool = 
     return resolve(os.path.join(resolved_path(root), *portable.split("/")))
 
 
+_native_fold_case = None
+
+
+def _fold_case_ordinal(value: str) -> str:
+    """Fold path case using the unified C++ Win32 Ordinal Uppercase rules on Windows."""
+    if not value or os.name != "nt":
+        return value
+    global _native_fold_case
+    if _native_fold_case is None:
+        try:
+            from infernux.lib import _Infernux
+
+            _native_fold_case = getattr(_Infernux, "_fold_case_ordinal_upper", False)
+        except Exception:
+            return value.upper()
+    if _native_fold_case:
+        return _native_fold_case(value)
+    return value.upper()
+
+
 def path_key(path: PathLike) -> str:
     """Return the cross-platform identity key for a filesystem path."""
-    return os.path.normcase(resolved_path(path))
+    return _fold_case_ordinal(resolved_path(path))
 
 
 def path_fingerprint(path: PathLike) -> str:
@@ -125,7 +145,7 @@ def lexical_path_key(path: PathLike) -> str:
     """Return a disk-independent key for a path that has no known identity."""
     if not path:
         return ""
-    return os.path.normcase(lexical_path(path))
+    return _fold_case_ordinal(lexical_path(path))
 
 
 def same_path(left: PathLike, right: PathLike) -> bool:
@@ -149,7 +169,7 @@ def is_case_only_rename(left: PathLike, right: PathLike) -> bool:
     if not left or not right:
         return False
     source, destination = lexical_path(left), lexical_path(right)
-    return source != destination and os.path.normcase(source) == os.path.normcase(destination)
+    return source != destination and _fold_case_ordinal(source) == _fold_case_ordinal(destination)
 
 
 def is_path_within(path: PathLike, root: PathLike, *, allow_root: bool = True) -> bool:
@@ -201,8 +221,8 @@ def relative_path(
     normalize = resolved_path if resolve else lexical_path
     candidate = normalize(path)
     parent = normalize(root)
-    candidate_key = os.path.normcase(candidate)
-    parent_key = os.path.normcase(parent)
+    candidate_key = _fold_case_ordinal(candidate)
+    parent_key = _fold_case_ordinal(parent)
     try:
         inside = os.path.commonpath((candidate_key, parent_key)) == parent_key
     except ValueError:

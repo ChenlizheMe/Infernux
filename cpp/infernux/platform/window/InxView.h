@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,10 +16,7 @@
 
 #include "WindowPresentationPolicy.h"
 
-#include <vulkan/vulkan.h>
-
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 
 namespace infernux
 {
@@ -31,7 +29,6 @@ struct FpsIdling
 {
     float fpsIdle = 10.0f;     ///< Target FPS when idling (0 = disable idle)
     float editorFpsCap = 0.0f; ///< Max FPS in editor mode (0 = uncapped)
-    float playFpsCap = 0.0f;   ///< Max FPS in play/player mode (0 = uncapped)
     bool enableIdling = true;  ///< Master switch for idle detection
     bool isIdling = false;     ///< Output — true when the last frame went idle
 };
@@ -59,8 +56,8 @@ struct FramePacingSample
     uint32_t mouseMotionEventCount = 0;
     uint32_t dispatchedMouseMotionCount = 0;
     double inputBeginFrameMs = 0.0;
-    double inputPumpEventsMs = 0.0;
-    double inputPeepEventsMs = 0.0;
+    double inputSdlPollMs = 0.0;
+    double inputQueuedDispatchMs = 0.0;
     double inputImGuiDispatchMs = 0.0;
     double inputManagerDispatchMs = 0.0;
     double inputSyntheticDispatchMs = 0.0;
@@ -79,10 +76,8 @@ class InxView
     InxView &operator=(const InxView &) = delete;
     InxView &operator=(InxView &&) = delete;
 
-    const char *const *GetVkExtensions(uint32_t *count);
-
     void Init(int width, int height);
-    void ProcessEvent(bool pace);
+    void ProcessEvent(bool pace, bool profileInput);
     void Quit();
 
     // Synthetic input is intentionally consumed through ProcessEvent(), so
@@ -116,6 +111,11 @@ class InxView
     void SetWindowTitle(const std::string &title);
     void SetWindowMaximized(bool maximized);
     void SetWindowResizable(bool resizable);
+
+    [[nodiscard]] std::chrono::steady_clock::duration GetDisplayRefreshPeriod() const noexcept
+    {
+        return m_displayRefreshPeriod;
+    }
 
     /// Close-request interception: SDL_EVENT_QUIT sets this flag instead of
     /// immediately terminating.  Python checks the flag each frame and may
@@ -182,6 +182,10 @@ class InxView
     {
         m_isPlayMode = play;
     }
+    void SetRuntimePlayActive(bool active) noexcept
+    {
+        m_runtimePlayActive = active;
+    }
     bool IsPlayMode() const
     {
         return m_isPlayMode;
@@ -201,9 +205,23 @@ class InxView
     /// touching the non-atomic idle deadline.
     void RequestExternalWake() noexcept;
 
-    void CreateSurface(VkInstance *vkInstance, VkSurfaceKHR *vkSurface);
-    [[nodiscard]] bool TryCreateSurface(VkInstance vkInstance, VkSurfaceKHR *vkSurface) noexcept;
+    /// Publish the current window pixel extent after the backend created or
+    /// replaced the presentation surface.
+    void RefreshSurfaceExtent();
     void SetAppMetadata(InxAppMetadata appMetaData);
+
+    [[nodiscard]] SDL_Window *GetNativeWindow() const noexcept
+    {
+        return m_window;
+    }
+    [[nodiscard]] int GetFramebufferWidth() const noexcept
+    {
+        return m_framebufferWidth;
+    }
+    [[nodiscard]] int GetFramebufferHeight() const noexcept
+    {
+        return m_framebufferHeight;
+    }
 
   private:
     enum class SyntheticInputType
@@ -238,6 +256,7 @@ class InxView
     int m_framebufferHeight = 0;
 
     SDL_Window *m_window = nullptr;
+    std::optional<SDL_Point> m_initialWindowedSize;
 
     bool m_keepRunning;
     bool m_closeRequested = false;
@@ -249,16 +268,17 @@ class InxView
     bool m_eventWatchInstalled = false;
     bool m_ownsMotionSensors = false;
     bool m_isPlayMode = false;
+    bool m_runtimePlayActive = false;
     bool m_activateWhenShown = true;
     bool m_revealAfterFirstPresentation = false;
     bool m_activateAfterFirstPresentation = false;
     bool m_needsImmediateGuiRefresh = false;
     std::function<void()> m_presentationSuspendHandler;
     InxAppMetadata m_appMetadata;
-    std::vector<std::string> m_vkInstanceExtensionNames;
-    std::vector<const char *> m_vkInstanceExtensions;
 
     // ---- Power-save idle state ----
+    void UpdateDisplayRefreshPeriod();
+    std::chrono::steady_clock::duration m_displayRefreshPeriod{};
     FpsIdling m_idling;
     FramePacingSample m_lastPacingSample;
     // Keep editor activity time-based. A frame-count cooldown expires almost
@@ -278,6 +298,7 @@ class InxView
     std::deque<SyntheticInputEvent> m_syntheticInputEvents;
     uint64_t m_nextSyntheticInputSequence = 1;
     std::atomic<uint64_t> m_lastProcessedSyntheticInputSequence{0};
+    bool m_profileInput = false;
     double m_currentImGuiEventDispatchMs = 0.0;
     double m_currentInputManagerDispatchMs = 0.0;
     // A synthetic mouse release is held until InxRenderer confirms that a

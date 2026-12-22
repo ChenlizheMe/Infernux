@@ -4,13 +4,45 @@
 #include <function/scene/Light.h>
 #include <function/scene/Scene.h>
 #include <function/scene/SceneManager.h>
+#include <function/scene/SkeletonInstance.h>
 
 #include <cassert>
+#include <optional>
 
 using namespace infernux;
 
 namespace
 {
+void TestRetainedSceneRetiresSkeletonPoses(SceneManager &manager)
+{
+    auto *replaced = manager.CreateScene("Retained skeleton scene");
+    const auto empty = replaced->SerializeDocument();
+    auto *skeleton = replaced->CreateGameObject("Retained rig")->AddComponent<SkeletonInstance>();
+    auto *bone = replaced->CreateGameObject("Retained bone")->GetTransform();
+    auto *other = manager.CreateScene("Additive skeleton scene");
+    auto *survivor = other->CreateGameObject("Additive rig")->AddComponent<SkeletonInstance>();
+    auto *survivingBone = other->CreateGameObject("Additive bone")->GetTransform();
+    manager.RegisterSkeletonBone(bone, skeleton);
+    manager.RegisterSkeletonBone(survivingBone, survivor);
+    skeleton->MarkPoseDirty();
+    survivor->MarkPoseDirty();
+
+    auto &render = replaced->GetRuntimeWorld()->render;
+    auto token = replaced->CommitDocumentRetainingCurrentWorld(empty);
+    const bool restored = token && token->Rollback();
+    assert(restored && render.pendingSkeletonPoses.size() == 2);
+    assert(render.skeletonBoneOwners.at(bone) == skeleton);
+    token = replaced->CommitDocumentRetainingCurrentWorld(empty);
+    assert(token);
+    token->Finalize();
+    assert(render.pendingSkeletonPoses == std::vector<SkeletonInstance *>{survivor});
+    assert(render.skeletonBoneOwners.size() == 1 && render.skeletonBoneOwners.at(survivingBone) == survivor);
+    manager.ForgetSkeletonBone(survivingBone);
+    manager.PublishSkeletonPoses();
+    manager.UnloadScene(other);
+    manager.UnloadScene(replaced);
+}
+
 class LifecycleProbe final : public Component
 {
   public:
@@ -73,7 +105,10 @@ int main()
     SceneManager &manager = SceneManager::Instance();
     manager.Stop();
     manager.UnloadAllScenes();
+    TestRetainedSceneRetiresSkeletonPoses(manager);
 
+    auto &world = manager.BeginRuntimeWorld();
+    std::optional<WorldExecutionScope> scope(std::in_place, &world);
     Scene *sceneA = manager.CreateScene("PersistentA");
     GameObject *root = sceneA->CreateGameObject("PersistentRoot");
     GameObject *child = sceneA->CreateGameObject("ChildRequest");
@@ -82,6 +117,9 @@ int main()
     Light *light = root->AddComponent<Light>();
     assert(probe && light);
 
+    const bool published = manager.PublishRuntimeWorld(world.id);
+    assert(published);
+    scope.reset();
     manager.Play();
     assert(LifecycleProbe::awakeCount == 1);
     assert(LifecycleProbe::enableCount == 1);
@@ -153,6 +191,8 @@ int main()
     assert(LifecycleProbe::updateCount == 2);
 
     manager.Stop();
+    const bool retired = manager.CollectRetiredRuntimeWorlds();
+    assert(retired);
     assert(manager.GetRuntimePersistentScene() == nullptr);
     assert(manager.FindRuntimeObjectByID(rootId) == nullptr);
     assert(LifecycleProbe::destroyCount == 1);

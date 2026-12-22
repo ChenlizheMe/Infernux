@@ -24,6 +24,7 @@ class DemoCpp:
 
     def __init__(self):
         self.component_id = 42
+        self._preparation_ready = True
         self.execution_order = 0
         self.enabled = True
         self.mode = 2
@@ -64,7 +65,7 @@ class TestCppPropertyReadWrite:
 
 
 class TestCppPropertyEdgeCases:
-    @pytest.mark.parametrize("operation", ["get", "set"])
+    @pytest.mark.parametrize("operation", ["get", "set", "native_get"])
     def test_business_runtime_error_preserves_live_binding(self, operation):
         class BadCpp:
             component_id = 42
@@ -77,14 +78,20 @@ class TestCppPropertyEdgeCases:
             def raw(self, value):
                 raise RuntimeError("operation rejected")
 
+            @property
+            def native_only(self):
+                raise RuntimeError("operation rejected")
+
         demo = DemoBuiltin()
         demo._cpp_component = BadCpp()
         cpp = demo._cpp_component
         with pytest.raises(RuntimeError, match="operation rejected"):
             if operation == "get":
                 _ = demo.raw
-            else:
+            elif operation == "set":
                 demo.raw = 1
+            else:
+                _ = demo.native_only
         assert demo._require_cpp_component() is cpp
 
     @pytest.mark.parametrize("operation", ["get", "set"])
@@ -242,7 +249,7 @@ class TestBuiltinComponent:
         assert again is wrapper
         assert again._get_bound_native_component() is first_cpp
 
-    def test_sprite_renderer_invalidation_releases_event_and_material_refs(self):
+    def test_sprite_renderer_invalidation_releases_event_and_material_refs(self, callback_scope):
         import gc
         import weakref
 
@@ -281,15 +288,17 @@ class TestBuiltinComponent:
         bus.shutdown()
 
     @pytest.mark.parametrize("clear_cache", [False, True])
-    def test_sprite_renderer_retirement_does_not_resolve_dead_native_owner(self, clear_cache):
+    def test_sprite_renderer_retirement_does_not_resolve_dead_native_owner(self, clear_cache, callback_scope):
         from infernux.components.builtin.sprite_renderer import SpriteRenderer
         from infernux.engine.interaction import AssetMutationService, DocumentRegistry, SelectionService
 
         class NativeOwner:
+            _preparation_ready = True
             alive = True
             enabled = True
             execution_order = 0
             handle = object()
+            game_object = None
 
             @property
             def component_id(self):
@@ -411,6 +420,7 @@ class TestInxComponentSceneMutation:
                 self.seen_id = int(self.game_object.id)
 
         class _Scene:
+            _runtime_world_id = 0  # Explicit unbound native-owner double.
             structure_version = 4
 
             def _resolve_native_component(self, _handle, _owner):

@@ -7,17 +7,10 @@ from collections.abc import Callable
 from typing import Optional
 
 from infernux.debug import Debug
-from infernux.engine.i18n import t
 from infernux.engine.path_utils import is_path_within, path_key, resolved_path
 from infernux.engine.project_context import get_project_root
 from infernux.engine.interaction import ModalService
-from infernux.engine.ui._dialogs import is_synthetic_input_frame, save_file_dialog
-from .editor_modal import (
-    EditorModalAction,
-    begin_editor_modal,
-    end_editor_modal,
-    render_editor_modal_actions,
-)
+from .save_as_form import SaveAsForm
 
 
 class AssetSaveAsDialog:
@@ -45,14 +38,7 @@ class AssetSaveAsDialog:
         self._extension = ""
         self._project_root = ""
         self._current_path = ""
-        self._folder = "Assets"
-        self._name = ""
-        self._error = ""
-        self._open = False
-        self._requested = False
-        self._focus_name = False
-        self._agent_modal = False
-        self._native_dialog_pending = False
+        self._form = SaveAsForm()
         self._save_callback: Optional[Callable[[str], bool]] = None
         self._cancel_callback: Optional[Callable[[], None]] = None
         if modal_service is not None:
@@ -89,23 +75,23 @@ class AssetSaveAsDialog:
 
     @property
     def is_open(self) -> bool:
-        return self._open or self._native_dialog_pending
+        return self._form.active
 
     @property
     def folder(self) -> str:
-        return self._folder
+        return self._form.folder
 
     @folder.setter
     def folder(self, value: str) -> None:
-        self._folder = str(value or "")
+        self._form.folder = str(value or "")
 
     @property
     def name(self) -> str:
-        return self._name
+        return self._form.name
 
     @name.setter
     def name(self, value: str) -> None:
-        self._name = str(value or "")
+        self._form.name = str(value or "")
 
     def request(
         self,
@@ -137,14 +123,7 @@ class AssetSaveAsDialog:
         self._extension = normalized_extension
         self._project_root = root
         self._current_path = path_key(current_path) if current_path else ""
-        self._folder = "Assets"
-        self._name = self._strip_extension(default_name)
-        self._error = ""
-        self._agent_modal = is_synthetic_input_frame()
-        self._open = self._agent_modal
-        self._requested = self._agent_modal
-        self._focus_name = self._agent_modal
-        self._native_dialog_pending = not self._agent_modal
+        self._form = SaveAsForm.open(self._strip_extension(default_name))
         self._save_callback = save_callback
         self._cancel_callback = cancel_callback
         return True
@@ -154,7 +133,7 @@ class AssetSaveAsDialog:
         if not self._project_root:
             return "", "No project root is available."
 
-        folder = self._folder.strip().replace("\\", "/") or "Assets"
+        folder = self._form.folder.strip().replace("\\", "/") or "Assets"
         if os.path.isabs(folder):
             return "", "Folder must be a project-relative path under Assets."
 
@@ -163,7 +142,7 @@ class AssetSaveAsDialog:
         if not is_path_within(target_folder, assets_root):
             return "", "Assets must be saved under the project's Assets directory."
 
-        name = self._strip_extension(self._name)
+        name = self._strip_extension(self._form.name)
         if not name:
             return "", f"Enter a {self._asset_label} name."
         if name != os.path.basename(name) or any(ch in name for ch in '<>:"/\\|?*'):
@@ -192,88 +171,19 @@ class AssetSaveAsDialog:
 
     def render(self, ctx) -> None:
         """Render through the global ModalPortal."""
-        if self._native_dialog_pending:
-            self._native_dialog_pending = False
-            self._save_with_native_dialog()
-            return
-
-        if not self._open:
-            return
-
-        popup_id = f"{self._title}###{self._semantic_prefix.replace('.', '_')}"
-        request_open = self._requested
-        self._requested = False
-        if not begin_editor_modal(
-            ctx,
-            popup_id=popup_id,
-            title=self._title,
-            semantic_id=f"{self._semantic_prefix}.dialog",
-            request_open=request_open,
-            height=280.0,
-        ):
-            return
-        ctx.text_wrapped(t("editor.asset_save.message").format(asset=self._asset_label))
-        ctx.spacing()
-
-        self._folder = ctx.text_input(
-            f"{t('editor.asset_save.folder')}##{self._semantic_prefix}_folder", self._folder, 512
-        )
-        ctx.record_semantic_item(
-            "text_input", t("editor.asset_save.folder"), True,
-            f"{self._semantic_prefix}.folder",
-        )
-        if self._focus_name:
-            ctx.set_keyboard_focus_here()
-            self._focus_name = False
-        self._name = ctx.text_input(
-            f"{t('editor.asset_save.name')}##{self._semantic_prefix}_name", self._name, 256
-        )
-        ctx.record_semantic_item(
-            "text_input", t("editor.asset_save.name"), True,
-            f"{self._semantic_prefix}.name",
+        self._form.render(
+            ctx, title=self._title, prefix=self._semantic_prefix, semantic_id=f"{self._semantic_prefix}.dialog",
+            widget_id=self._semantic_prefix, asset_label=self._asset_label, save=self._submit_form,
+            finish=self._finish, cancel=self.cancel, native=self._save_with_native_dialog,
         )
 
-        if self._error:
-            ctx.spacing()
-            ctx.text_wrapped(self._error)
-
-        def _save() -> None:
-            path, error = self.resolve_path()
-            if error:
-                self._error = error
-                return
-            if not self._save_path(path):
-                self._error = self._error or f"The {self._asset_label} could not be saved. Check the Console for details."
-                return
-            ctx.close_current_popup()
-            self._finish()
-
-        def _cancel() -> None:
-            ctx.close_current_popup()
-            self.cancel()
-
-        render_editor_modal_actions(
-            ctx,
-            [
-                EditorModalAction(t("editor.unsaved.save"), "confirm", _save),
-                EditorModalAction(t("editor.unsaved.cancel"), "cancel", _cancel),
-            ],
-            semantic_prefix=self._semantic_prefix,
-        )
-        end_editor_modal(ctx)
+    def _submit_form(self) -> bool:
+        path, self._form.error = self.resolve_path()
+        return not self._form.error and self._save_path(path)
 
     def _save_with_native_dialog(self) -> None:
-        assets_dir = os.path.join(self._project_root, "Assets")
-        default_filename = f"{self._strip_extension(self._name)}.{self._extension}"
-        label = self._asset_label.capitalize()
-        path = save_file_dialog(
-            title=self._title,
-            win32_filter=f"{label} (*.{self._extension})\0*.{self._extension}\0\0",
-            initial_dir=assets_dir,
-            default_filename=default_filename,
-            default_ext=self._extension,
-            tk_filetypes=[(f"{label} (*.{self._extension})", f"*.{self._extension}")],
-        )
+        path = self._form.choose_file(title=self._title, label=self._asset_label.capitalize(),
+                                      extension=self._extension, project_root=self._project_root)
         if not path:
             self.cancel()
             return
@@ -294,8 +204,8 @@ class AssetSaveAsDialog:
             raise RuntimeError("asset Save As has no save callback")
         normalized_path = path_key(path)
         if os.path.exists(path) and normalized_path != self._current_path:
-            self._error = "An asset already exists at this location. Choose another name to avoid overwriting it."
-            Debug.log_warning(f"[AssetSaveAsDialog] {self._error}")
+            self._form.error = "An asset already exists at this location. Choose another name to avoid overwriting it."
+            Debug.log_warning(f"[AssetSaveAsDialog] {self._form.error}")
             return False
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -304,7 +214,7 @@ class AssetSaveAsDialog:
             Debug.log_warning(f"[AssetSaveAsDialog] Save failed: {exc}")
             saved = False
         if not saved:
-            self._error = f"The {self._asset_label} could not be saved. Check the Console for details."
+            self._form.error = f"The {self._asset_label} could not be saved. Check the Console for details."
         return saved
 
     def _strip_extension(self, value: str) -> str:
@@ -324,12 +234,7 @@ class AssetSaveAsDialog:
         self._reset()
 
     def _reset(self) -> None:
-        self._open = False
-        self._requested = False
-        self._focus_name = False
-        self._agent_modal = False
-        self._native_dialog_pending = False
-        self._error = ""
+        self._form = SaveAsForm(folder=self.folder, name=self.name)
         self._save_callback = None
         self._cancel_callback = None
         if self._modal_service is not None:

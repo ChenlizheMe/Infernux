@@ -9,7 +9,7 @@ from .content import (
     resolve_plugin_page_asset,
     split_markdown_images,
 )
-from .manager import PackageConflictError, PackageUpdateConflict, PluginManager, PluginState
+from .manager import PackageConflictError, PluginManager, PluginState
 from .cache import SharedPackageCache, package_cache_root
 from .package import (
     InxPackage,
@@ -19,6 +19,13 @@ from .package import (
 )
 from .registry import PluginRegistry
 from .categories import OFFICIAL_PLUGIN_CATEGORIES, normalize_plugin_category
+from .themes import (
+    THEMES_DIRECTORY,
+    is_theme_package,
+    scan_installed_themes,
+    theme_package_errors,
+    theme_packages,
+)
 
 __all__ = [
     "InxPackage",
@@ -26,7 +33,6 @@ __all__ = [
     "InxPreload",
     "PLUGIN_PAGES_DIRECTORY",
     "PackageConflictError",
-    "PackageUpdateConflict",
     "SharedPackageCache",
     "PreloadContext",
     "PluginManager",
@@ -42,4 +48,9 @@ __all__ = [
     "player_file_exported",
     "OFFICIAL_PLUGIN_CATEGORIES",
     "normalize_plugin_category",
+    "THEMES_DIRECTORY",
+    "is_theme_package",
+    "scan_installed_themes",
+    "theme_package_errors",
+    "theme_packages",
 ]

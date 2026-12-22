@@ -55,7 +55,7 @@ if [ "$checked" -eq 0 ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then
-  echo "[pre-push] clang-format check failed. Run: cmake --build --preset format"
+  echo "[pre-push] clang-format check failed. Run: cmake --build --preset windows-format (or --target clang_format)"
   exit 1
 fi
 

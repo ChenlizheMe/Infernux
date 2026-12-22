@@ -18,7 +18,7 @@ from packaging.version import InvalidVersion, Version
 
 from infernux.version import ENGINE_COMPATIBILITY_VERSION, ENGINE_VERSION
 
-from ._download import download_file
+from ._download import download_file, is_sha256
 from .package import InxPackage, PACKAGE_EXTENSION, validate_reference
 RELEASE_MANIFEST_NAME = "infernux-plugin-release.json"
 RELEASE_MANIFEST_SCHEMA = "infernux.plugin_release"
@@ -87,12 +87,12 @@ def _release_manifest(asset: Mapping[str, object]) -> dict[str, object]:
         document = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RuntimeError("GitHub plugin release manifest is invalid JSON") from exc
-    required = {"$schema", "reference", "version", "engine", "artifact", "generator"}
+    required = {"$schema", "reference", "version", "engine", "artifact"}
     if not isinstance(document, dict) or document.get("$schema") != RELEASE_MANIFEST_SCHEMA:
         raise RuntimeError("Unsupported GitHub plugin release manifest")
-    optional = {"release_tag", "engine_release", "source_revision", "plugin_source_revision", "python_abi"}
-    if not required <= document.keys() or document.keys() - required - optional:
-        raise RuntimeError("Unsupported GitHub plugin release manifest")
+    missing = required - document.keys()
+    if missing:
+        raise RuntimeError(f"GitHub plugin release manifest is missing: {', '.join(sorted(missing))}")
     return document
 
 
@@ -139,8 +139,37 @@ def _validated_candidate(
         "engine": engine,
         "compatible": compatible,
         "artifact_name": name,
+        "sha256": _published_artifact_sha256(artifact, assets[name]),
     }
     return version, normalized, assets[name]
+
+
+def _published_artifact_sha256(
+    artifact: Mapping[str, object], asset: Mapping[str, object]
+) -> str:
+    """Return the archive digest published by the release manifest and GitHub.
+
+    A release manifest may record ``artifact.sha256``; GitHub records the
+    uploaded asset digest as ``sha256:<hex>``. Each published value must be
+    well formed and they must agree; at least one is required.
+    """
+    published = []
+    manifest_digest = artifact.get("sha256")
+    if manifest_digest is not None:
+        if not is_sha256(manifest_digest):
+            raise RuntimeError("GitHub plugin release manifest has an invalid artifact sha256")
+        published.append(manifest_digest)
+    asset_digest = asset.get("digest")
+    if asset_digest:
+        algorithm, _, value = str(asset_digest).partition(":")
+        if algorithm != "sha256" or not is_sha256(value):
+            raise RuntimeError(f"GitHub plugin release asset has an invalid digest: {asset_digest}")
+        published.append(value)
+    if not published:
+        raise RuntimeError("GitHub plugin release artifact has no published sha256")
+    if len(set(published)) != 1:
+        raise RuntimeError("GitHub plugin release manifest sha256 disagrees with the asset digest")
+    return published[0]
 
 
 def _source_path_parts(value: str, *, directory: bool = False) -> tuple[str, ...]:
@@ -414,6 +443,7 @@ def resolve_github_release(
         destination,
         progress=progress,
         headers={"Accept": "application/octet-stream"},
+        sha256=str(selected["sha256"]),
     )
     preview = InxPackage.inspect(destination)
     metadata = preview.metadata

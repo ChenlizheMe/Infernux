@@ -10,6 +10,7 @@ from infernux.engine.interaction import (
 )
 from infernux.engine.ui.dirty_panel_confirmation import DirtyPanelConfirmationCoordinator
 import infernux.engine._scene_save as scene_save
+import infernux.engine.ui.save_as_form as save_as_form
 
 
 class _TestResourceDocumentController:
@@ -77,18 +78,18 @@ def _set_scene_dirty(manager: SceneFileManager, dirty: bool) -> None:
 
 def test_unsaved_scene_agent_save_uses_editor_owned_save_as_state(scene, tmp_path, monkeypatch):
     monkeypatch.setattr(scene_save, "_effective_project_root", lambda: str(tmp_path))
-    monkeypatch.setattr(scene_save, "is_synthetic_input_frame", lambda: True)
+    monkeypatch.setattr(save_as_form, "is_synthetic_input_frame", lambda: True)
     manager = _scene_manager()
     try:
         manager._current_scene_path = None
         result = DocumentRegistry.instance().request_save(manager.document_id, save_as=True)
 
         assert result.status is DocumentActionStatus.PENDING
-        assert manager._save_as_popup_open is True
-        assert manager._save_as_popup_requested is True
-        assert manager._save_as_focus_name is True
-        assert manager._save_as_folder == "Assets"
-        assert manager._save_as_name == "UntitledScene"
+        assert manager._save_as_form.editor_open is True
+        assert manager._save_as_form.request_open is True
+        assert manager._save_as_form.focus_name is True
+        assert manager._save_as_form.folder == "Assets"
+        assert manager._save_as_form.name == "UntitledScene"
         assert manager._test_interaction_core.modals.active_modal_id == "scene.save_as"
     finally:
         _restore_scene_manager(manager)
@@ -96,10 +97,10 @@ def test_unsaved_scene_agent_save_uses_editor_owned_save_as_state(scene, tmp_pat
 
 def test_unsaved_scene_user_save_uses_native_dialog(scene, tmp_path, monkeypatch):
     monkeypatch.setattr(scene_save, "_effective_project_root", lambda: str(tmp_path))
-    monkeypatch.setattr(scene_save, "is_synthetic_input_frame", lambda: False)
+    monkeypatch.setattr(save_as_form, "is_synthetic_input_frame", lambda: False)
     target = tmp_path / "Assets" / "Scenes" / "RacingEntry.scene"
     saved: list[str] = []
-    monkeypatch.setattr(scene_save, "save_file_dialog", lambda **_kwargs: str(target))
+    monkeypatch.setattr(save_as_form, "save_file_dialog", lambda **_kwargs: str(target))
     manager = _scene_manager()
     try:
         manager._current_scene_path = None
@@ -107,8 +108,8 @@ def test_unsaved_scene_user_save_uses_native_dialog(scene, tmp_path, monkeypatch
         result = DocumentRegistry.instance().request_save(manager.document_id, save_as=True)
 
         assert result.status is DocumentActionStatus.PENDING
-        assert manager._save_as_popup_open is False
-        assert manager._save_as_native_dialog_pending is True
+        assert manager._save_as_form.editor_open is False
+        assert manager._save_as_form.native_pending is True
 
         manager._test_interaction_core.modals.render(None)
 
@@ -120,7 +121,7 @@ def test_unsaved_scene_user_save_uses_native_dialog(scene, tmp_path, monkeypatch
 
 def test_scene_save_as_nests_under_unsaved_confirmation(scene, tmp_path, monkeypatch):
     monkeypatch.setattr(scene_save, "_effective_project_root", lambda: str(tmp_path))
-    monkeypatch.setattr(scene_save, "is_synthetic_input_frame", lambda: True)
+    monkeypatch.setattr(save_as_form, "is_synthetic_input_frame", lambda: True)
     manager = _scene_manager()
     parent_active = {"value": True}
     modals = manager._test_interaction_core.modals

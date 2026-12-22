@@ -39,7 +39,7 @@ def load_document(path: str):
 
 def render_preview(ctx, panel, state):
     from infernux.engine.i18n import t
-    from .asset_resource_preview import _draw_preview_image
+    from .asset_resource_preview import _draw_preview_image, render_preview_wait
     from .editor_services import EditorServices
 
     guid = (state.meta or {}).get("guid")
@@ -51,7 +51,7 @@ def render_preview(ctx, panel, state):
         available_width = max(1.0, ctx.get_content_region_avail_width())
         _draw_preview_image(ctx, texture_id, available_width, 160.0, width, height, True, True)
     else:
-        ctx.label(t("asset.rt_waiting_for_frame"))
+        render_preview_wait(ctx, guid, t("asset.rt_waiting_for_frame"), 160.0)
     ctx.separator()
 
 

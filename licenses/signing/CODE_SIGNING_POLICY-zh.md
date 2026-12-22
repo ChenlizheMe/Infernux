@@ -1,11 +1,10 @@
 # 代码签名策略（Code signing policy）
 
-**当前状态：**SignPath 尚在审核，Infernux 0.4.1 本次按 Windows 未签名包发布。
-以下政策说明获批后的签名流程，不代表本期已经签名。
+SignPath Foundation 已为 Infernux 签发正式证书，用于官方 Windows 版 Infernux Hub.exe、Hub 安装器和 Windows 平台插件内的 InfernuxPlayer.dll。各版本的签名情况请查看对应发布说明，并在 Windows 文件属性中核验数字签名。已发布的文件保留原有签名状态。
 
 本策略适用于从
 [`ChenlizheMe/Infernux`](https://github.com/ChenlizheMe/Infernux)
-仓库发布的 Infernux 官方制品，不覆盖社区插件、第三方包、下游构建或用户使用引擎导出的游戏。
+仓库发布的 Infernux 官方制品。编辑器将项目图标写入未签名的游戏 EXE，独立的 InfernuxPlayer.dll 保留原有签名。该签名只覆盖此 DLL，不为游戏发行商、脚本、资源、模组、依赖库、社区插件及下游构建提供背书。
 如中英文内容存在差异，以[英文策略](CODE_SIGNING_POLICY.md)为准。
 
 **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
@@ -20,9 +19,8 @@ SignPath 中单独进行人工批准。
 
 ## 可以签名的内容
 
-只有由已关联、可验证来源的 GitHub Actions 流程从本仓库构建的 Infernux 官方可执行文件和安装器，
-才可以获得发布签名。构建定义与源码一起接受版本控制。发布制品必须将产品标识为 Infernux，
-并在一次构建中使用一致的产品版本。
+只有由已关联、可验证来源的 GitHub Actions 流程从本仓库构建的 Infernux 官方 Hub 程序、安装器和 Player 运行时 DLL，
+才可以获得发布签名。构建定义与源码一起接受版本控制。发布制品必须将产品标识为 Infernux。Hub 与安装器使用 Hub 的产品版本，InfernuxPlayer.dll 使用引擎产品版本。
 
 Infernux 软件包可以携带上游开源依赖，但不会把这些依赖重新签名成 Infernux 自己生产的软件。
 测试签名不会作为受信任的发布签名对外分发。
@@ -58,4 +56,4 @@ HTTPS 请求元数据，例如客户端 IP 地址、User-Agent 和所请求的�
 与 SignPath Foundation 证书有关的问题也可以发送至
 [`support@signpath.io`](mailto:support@signpath.io)。
 
-最后更新：2026-09-30。
+最后更新：2026-12-19。

@@ -26,7 +26,8 @@ from infernux.engine.ui import (
 )
 from infernux.engine.ui import panel_state as _panel_state
 
-_TOTAL_STEPS = 14
+_TOTAL_STEPS = 15
+_INITIAL_GAME_WARMUP_TIMEOUT_SECONDS = 12.0
 
 
 def _signal_progress(current_step: int, total: int, message: str) -> None:
@@ -111,6 +112,18 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         from infernux.host import install_editor_operations
 
         install_editor_operations(self.project_path)
+        # Automation Host transport: the editor owns the loopback bridge and
+        # the operation registry; automation clients discover it through the
+        # project descriptor and never own the world.
+        self.automation_bridge = None
+        try:
+            from infernux.host.bridge import start
+
+            self.automation_bridge = start(self.project_path)
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_warning(f"Automation bridge is unavailable: {exc}")
 
         self._report_progress("Preloading project plugins\u2026")
         self._load_plugins()
@@ -133,26 +146,43 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         self._report_progress("Preparing scene system\u2026")
         self._setup_scene_change_cleanup()
 
-        self._report_progress("Loading scene\u2026")
-        self._load_initial_scene()
-
-        self._report_progress("Compiling builtin shaders\u2026")
-        self._prewarm_builtin_pipelines()
-
         self._report_progress("Refreshing project resources\u2026")
         if self.engine:
+            resources = getattr(self.engine, "_resources_manager", None)
+            if resources is not None:
+                try:
+                    resources.watch_engine_sources()
+                except Exception as exc:
+                    from infernux.debug import Debug
+
+                    Debug.log_warning(f"Engine source reload is unavailable: {exc}")
             self.engine.prepare_startup_refresh()
             # Lifecycle scripts created without a .meta sidecar only enter the
             # GUID catalog with this refresh commit; load them now instead of
             # on the next editor restart.
             if self.plugin_manager is not None:
                 self.plugin_manager.catch_up_preloads()
+            self._prewarm_inspector_metadata()
+
+        self._report_progress("Preparing particle artifacts\u2026")
+        self._ensure_particle_artifacts()
+
+        self._report_progress("Loading scene\u2026")
+        self._load_initial_scene()
+        self._warmup_initial_editor_scene()
 
         self._finish_progress()
 
+        if self.automation_bridge is not None:
+            try:
+                self.automation_bridge.attach_editor_signals()
+            except Exception as exc:
+                from infernux.debug import Debug
+
+                Debug.log_warning(f"Automation signals are unavailable: {exc}")
+
         if self.engine is None:
             raise RuntimeError("Editor startup completed without an Engine")
-        self.engine.set_game_camera_enabled(True)
         native = self.engine.get_native_engine()
         if native is None:
             raise RuntimeError("Editor startup completed without a native Engine")
@@ -190,12 +220,12 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
             Debug.log(message)
 
     def _ensure_particle_artifacts(self) -> None:
-        """Compile missing or stale particle Library products before the first frame."""
+        """Prepare particle Library products before starting interactive rendering."""
         from infernux.particle.artifact import ParticleArtifactRegistry
 
         ParticleArtifactRegistry.ensure_project_compiled(
             self.project_path,
-            raise_on_error=True,
+            prepare_runtime=True,
         )
 
     def _ensure_project_requirements(self):
@@ -233,12 +263,19 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
                     for name, milliseconds in sorted(timings.items())
                 )
             )
-        # Match Unity's default UI text density more closely. Player bootstrap
-        # uses the same base size; explicit project UIText sizes stay unchanged.
-        self.engine.set_gui_font(_resources.engine_font_path, 18)
+        from infernux.engine.ui.theme import Theme
+
+        # Editor typography follows the visual guide; scene UIText keeps its own size.
+        self.engine.set_gui_fonts(
+            _resources.engine_ui_font_path,
+            _resources.engine_font_cjk_path,
+            _resources.engine_mono_font_path,
+            Theme.EDITOR_FONT_SIZE,
+        )
 
     def _complete_initial_asset_catalog(self) -> None:
         """Publish the native catalog before any scene or icon consumes it."""
+        from infernux.core.assets import AssetManager
 
         if self.engine is None:
             raise RuntimeError("Asset catalog publication requires an Engine")
@@ -246,35 +283,27 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         if database is None:
             raise RuntimeError("Asset catalog publication requires an AssetDatabase")
         if bool(database.refresh_pending):
-            database.complete_pending_refresh()
+            # Native startup takes the deferred path after restoring a committed catalog.
+            AssetManager._finish_editor_catalog_refresh(database.complete_pending_refresh)
+        diagnostics = database._take_editor_startup_shader_diagnostics()
+        if diagnostics:
+            AssetManager._publish_catalog_shader_diagnostics(diagnostics)
 
-    def _prewarm_builtin_pipelines(self):
-        """Compile builtin material shader programs during startup.
-
-        Without this, the first mesh drawn with a builtin material (e.g. the
-        first primitive created in a fresh session) pays the full glslang
-        compilation of every pass variant (Forward / Forward+ / GBuffer /
-        Shadow / Depth / Picking / Motion) synchronously on the render
-        thread — a multi-second stall. Moving it here folds the cost into
-        the splash screen, where the launcher already shows progress.
-        """
-        if self.engine is None:
-            raise RuntimeError("Builtin pipeline prewarm requires an Engine")
-        native = self.engine.get_native_engine()
-        if native is None:
-            raise RuntimeError("Builtin pipeline prewarm requires a native Engine")
+    def _prewarm_inspector_metadata(self):
+        # These catalogs and logical fields used to be discovered on the first
+        # click. Prepare them while startup progress is still visible; schema
+        # inspection does not load a GPU shader or create a device pipeline.
+        # Import the material view here too: its first import used to land in
+        # the first Cube's Inspector frame, after startup had already finished.
+        from infernux.engine.ui.inspector_material import shader_utils
         from infernux.lib import AssetRegistry
 
+        for stage in (".vert", ".frag"):
+            shader_utils.get_shader_candidates(stage)
         registry = AssetRegistry.instance()
-        for name in ("DefaultLit", "SkyboxProcedural"):
-            material = registry.get_builtin_material(name)
-            if material is None:
-                raise RuntimeError(f"Required builtin material is unavailable: {name}")
-            # DefaultLit is created by native InitializeMaterialSystem during
-            # renderer initialization. Refreshing it here destroys and
-            # rebuilds the pipeline we just compiled.
-            if name == "SkyboxProcedural":
-                native.refresh_material_pipeline(material)
+        default_material = registry.get_builtin_material("DefaultLit").serialize_document()
+        shaders = default_material["shaders"]
+        shader_utils.get_all_shader_property_names(shaders["vertex"], shaders["fragment"])
 
     def _create_managers(self):
         from infernux.engine.interaction import EditorInteractionCore
@@ -331,6 +360,7 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
 
     def _wire_toolbar_callbacks_on(self, tb, engine):
         """Shared helper: attach play/camera/grid callbacks to a ToolbarPanel."""
+        EditorServices.instance().editor_controls = tb
         pmm = engine._play_mode_manager if engine else None
         from infernux.lib import PlayState
         from infernux.engine.play_mode import PlayModeState
@@ -629,3 +659,78 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         self.scene_file_manager.load_last_scene_or_default()
         if self.scene_file_manager.last_scene_load["status"] != "failed":
             self.scene_file_manager.restore_session_state(_panel_state.get("scene_session"))
+
+    def _warmup_initial_editor_scene(self) -> None:
+        """Complete startup scene work and prepare both editor camera paths."""
+        if self.engine is None or self.scene_file_manager is None:
+            return
+        native = self.engine.get_native_engine()
+        if native is None or getattr(native, "exit_requested", False):
+            return
+        complete_startup = getattr(self.scene_file_manager, "complete_pending_startup_load", None)
+        if callable(complete_startup):
+            complete_startup()
+        if not getattr(native, "has_renderer", False):
+            return
+        try:
+            # Tick 0 builds the docked ImGui layout, resizes SceneRenderTarget
+            # to the real viewport dimensions, marks SceneView visible, and
+            # flushes initial physics broadphase while the window is still hidden.
+            # Tick 1 renders the initial Scene View texture at that final size
+            # so revealing the window never flashes "Loading scene...".
+            self.engine.tick(0.0)
+            if not native.exit_requested and self.engine.get_scene_texture_id() == 0:
+                self.engine.tick(0.0)
+            self.engine._initial_game_warmup = self._warmup_initial_game_view(
+                native, self.scene_file_manager.document_id,
+            )
+        except Exception as exc:
+            Debug.log_suppressed("EditorBootstrap.warmup_initial_editor_scene", exc)
+
+    def _warmup_initial_game_view(self, native, document_id):
+        from infernux.lib import SceneManager
+
+        def still_editing():
+            play_mode = self.engine.get_play_mode_manager()
+            return (
+                not native.exit_requested
+                and not self.scene_file_manager.is_loading
+                and self.scene_file_manager.document_id == document_id
+                and play_mode is not None
+                and play_mode.is_edit_mode
+                and not play_mode.is_entering
+            )
+
+        if not still_editing():
+            return
+        world = SceneManager.instance()._authoring_runtime_world_id
+        status = native._game_screen_status(world)
+        if status["no_camera"] or status["completed_sequence"] or status["consumers"]:
+            return
+
+        # Scene and Game have distinct graph permutations. Drive the authored
+        # Game view through its normal graph even when its tab is closed, so
+        # the runtime clone inherits warm shader, pipeline and asset caches.
+        width, height = self.game_view.render_target_size
+        if not width or not height:
+            # Auto resolution has no measured viewport until its tab opens.
+            width, height = 1920, 1080
+        consumer = "editor/startup-game"
+        start = time.perf_counter()
+        try:
+            native._request_game_screen(consumer, world, width, height, required=True)
+            while still_editing():
+                status = native._game_screen_status(world)
+                if status["completed_sequence"] or status["no_camera"] or status["error"] or status["consumers"] > 1:
+                    break
+                # A custom graph can legally omit screen color. It must not
+                # keep the launcher splash waiting indefinitely for a sample.
+                if time.perf_counter() - start >= _INITIAL_GAME_WARMUP_TIMEOUT_SECONDS:
+                    break
+                yield True
+        finally:
+            native._release_game_screen(consumer)
+            self._log_startup_profile(
+                f"Initial Game view preparation took {(time.perf_counter() - start) * 1000.0:.1f} ms "
+                f"(completed sequence {status['completed_sequence']})"
+            )

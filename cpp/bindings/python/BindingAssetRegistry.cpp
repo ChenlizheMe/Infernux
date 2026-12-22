@@ -1,6 +1,7 @@
 #include "BindingRegistration.h"
 #include "JsonPyBridge.h"
 #include "ResourceMetaPyView.h"
+#include <function/audio/AudioClip.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -210,6 +211,8 @@ void RegisterAssetRegistryBindings(py::module_ &m)
     NativeClass<AssetDatabase>(m, "AssetDatabase")
         .def("contains_guid", &AssetDatabase::ContainsGuid, py::arg("guid"))
         .def("contains_path", &AssetDatabase::ContainsPath, py::arg("path"))
+        .def("find_shader_path_by_id", &AssetDatabase::FindShaderPathById, py::arg("shader_id"),
+             py::arg("shader_type") = "")
         .def("get_guid_from_path", &AssetDatabase::GetGuidFromPath, py::arg("path"))
         .def("get_path_from_guid", &AssetDatabase::GetPathFromGuid, py::arg("guid"))
         .def(
@@ -220,6 +223,8 @@ void RegisterAssetRegistryBindings(py::module_ &m)
             py::arg("guid"), py::call_guard<py::gil_scoped_release>(), "Get immutable meta by GUID")
         .def("get_all_guids", &AssetDatabase::GetAllGuids, py::call_guard<py::gil_scoped_release>(),
              "Get all cooked Player GUIDs in one published generation")
+        .def("get_script_guid_paths", &AssetDatabase::GetScriptGuidPaths, py::call_guard<py::gil_scoped_release>(),
+             "Get source and compiled script identities from one published generation, without file IO")
         .def("get_resource_type", &AssetDatabase::GetResourceTypeForPath, py::arg("file_path"))
         .def("get_runtime_artifact_path", &AssetDatabase::GetRuntimeArtifactPath, py::arg("guid"), py::arg("type"))
         .def_property_readonly("asset_count", &AssetDatabase::GetAssetCount)
@@ -452,6 +457,7 @@ void RegisterAssetRegistryBindings(py::module_ &m)
             },
             "Get per-slot material data extracted from model file")
         .def("create_material_copy", &InxMesh::CreateMaterialCopy, py::arg("slot"),
+             py::call_guard<py::gil_scoped_release>(),
              "Create an independent material instance from one imported model slot; does not save a file")
         .def(
             "get_bounds",
@@ -593,13 +599,23 @@ void RegisterAssetRegistryBindings(py::module_ &m)
             [](AssetRegistry &self, const std::string &path) {
                 return self.LoadAssetByPath<InxMaterial>(path, ResourceType::Material);
             },
-            py::arg("path"), "Load a material by file path (GUID resolved internally)")
+            py::arg("path"), "Load a material by file path (GUID resolved internally)",
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "load_material_by_guid",
             [](AssetRegistry &self, const std::string &guid) {
                 return self.LoadAsset<InxMaterial>(guid, ResourceType::Material);
             },
-            py::arg("guid"), "Load a material by its GUID")
+            py::arg("guid"), "Load a material by its GUID", py::call_guard<py::gil_scoped_release>())
+        .def(
+            "load_audio_by_guid",
+            [](AssetRegistry &self, const std::string &guid) {
+                return self.LoadAsset<AudioClip>(guid, ResourceType::Audio);
+            },
+            py::arg("guid"), "Load the current imported audio source through its registry identity")
+        .def(
+            "get_audio", [](AssetRegistry &self, const std::string &guid) { return self.GetAsset<AudioClip>(guid); },
+            py::arg("guid"))
         .def(
             "get_material",
             [](AssetRegistry &self, const std::string &guid) { return self.GetAsset<InxMaterial>(guid); },

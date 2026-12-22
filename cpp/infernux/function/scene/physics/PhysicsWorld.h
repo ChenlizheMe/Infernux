@@ -2,21 +2,39 @@
 
 /**
  * @file PhysicsWorld.h
- * @brief Singleton physics world backed by Jolt Physics.
+ * @brief Shared physics world, body ownership and execution facade.
  *
  * Manages Jolt initialisation/shutdown, stepping, body management,
  * and raycast queries. Stepped by SceneManager's fixed-time accumulator.
  */
 
+#include "PhysicsBodyCommand.h"
+#include "PhysicsBodyState.h"
 #include "PhysicsConstraintOwner.h"
+#include "PhysicsContactPublication.h"
+#include "PhysicsContactTypes.h"
+#include "PhysicsDeviceBufferRange.h"
+#include "PhysicsDeviceQueryOutput.h"
+#include "PhysicsECSStore.h"
+#include "PhysicsGpuWork.h"
+#include "PhysicsJointReaction.h"
+#include "PhysicsParticipant.h"
+#include "PhysicsQueryShape.h"
+#include "PhysicsRaycastHit.h"
+#include "PhysicsShapeState.h"
 #include "PhysicsTargetReference.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <thread>
@@ -27,87 +45,96 @@
 // Forward declaration
 namespace infernux
 {
-class InxContactListener;
-struct ContactEvent;
+class FrameWorkOwner;
+class RuntimeWorld;
+enum class PhysicsBackend : uint8_t;
+struct PhysicsDomain;
+struct PhysicsGpuSceneBatch;
+struct PhysicsGpuSceneEdit;
+struct PhysicsFixedInputs;
+struct PhysicsActorAuthoring;
+struct PhysicsSceneJointAuthor;
+struct PhysicsGpuRenderJob;
+class PhysicsGpuRenderPoses;
+class Infernux;
+class JoltCpuQueries;
+struct PhysicsGpuMotionRead;
+struct PhysicsGpuMotionExport;
+struct PhysicsGpuBoxExport;
+namespace physics::inxphygpu
+{
+struct InxPhyGpuConstraintTape;
+}
+struct PreparedCpuActor;
+struct PreparedObjectGraphPhysics;
+struct PhysicsStaticBoundaryModel;
+namespace particle
+{
+struct GpuParticleCollisionDevicePayload;
+}
+namespace rhi
+{
+class ComputeHost;
+class PreparedComputeBatch;
+} // namespace rhi
+namespace physics::inxphygpu
+{
+enum class InxPhyGpuSceneJointKind : uint32_t;
+struct InxPhyGpuSceneSetup;
+struct InxPhyGpuFixedPublication;
+class InxPhyGpuSceneRuntime;
+struct InxPhyGpuQueryVolume;
+struct InxPhyGpuRay;
+struct InxPhyGpuDeviceRays;
+struct InxPhyGpuPreparedRayBatch;
+class InxPhyGpuPairQuery;
+class InxPhyGpuParticleExport;
+} // namespace physics::inxphygpu
 } // namespace infernux
 
-// Forward-declare Jolt types to avoid Jolt.h leak into every TU
+// Author geometry is shared; native bodies remain private to their backend.
 namespace JPH
 {
-class PhysicsSystem;
-class TempAllocatorImpl;
-class Body;
-class BodyID;
 class Shape;
-class Constraint;
-class TwoBodyConstraintSettings;
-} // namespace JPH
+}
 
 namespace infernux
 {
 
 class GameObject;
+class Transform;
 class Component;
 class HingeJoint;
 class Collider;
+class ArticulationBody;
 class BoxCollider;
 class Rigidbody;
 class Joint;
+class Ragdoll;
 struct RigidbodyMassProperties;
 struct SwingTwistJointSettings;
 struct SixDOFJointSettings;
 enum class JointSwingType;
-class InfernuxJoltJobSystemAdapter;
 
-struct PhysicsBodyPoseUpdate
+class PhysicsPresentationPosePending final : public std::exception
 {
-    uint32_t bodyId = 0xFFFFFFFF;
-    glm::vec3 position{0.0f};
-    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+  public:
+    const char *what() const noexcept override
+    {
+        return "Presentation CPU pose dependency is not ready";
+    }
 };
 
-/// Requested solver fields. Body identity is read under the same Jolt lock;
-/// shape revision is actor metadata supplied by the owner-thread Rigidbody.
-enum class PhysicsStateFields : uint32_t
+class PhysicsPresentationPoseReadScope final
 {
-    None = 0,
-    Position = 1u << 0,
-    CenterOfMass = 1u << 1,
-    LinearVelocity = 1u << 2,
-    AngularVelocity = 1u << 3,
-    InverseMass = 1u << 4,
-    Rotation = 1u << 5,
-    InverseInertia = 1u << 6,
-    BodyId = 1u << 7,
-    ShapeRevision = 1u << 8,
-    All = (1u << 7) - 1,
-};
+  public:
+    PhysicsPresentationPoseReadScope();
+    ~PhysicsPresentationPoseReadScope();
+    PhysicsPresentationPoseReadScope(const PhysicsPresentationPoseReadScope &) = delete;
+    PhysicsPresentationPoseReadScope &operator=(const PhysicsPresentationPoseReadScope &) = delete;
 
-constexpr bool HasPhysicsStateField(PhysicsStateFields fields, PhysicsStateFields field)
-{
-    return (static_cast<uint32_t>(fields) & static_cast<uint32_t>(field)) != 0;
-}
-
-/// Solver state read under one body lock. Translation locks are world-axis masks.
-struct PhysicsBodyMotionState
-{
-    uint32_t bodyId = 0xFFFFFFFF;
-    uint64_t shapeRevision = 0;
-    glm::vec3 position{0.0f};
-    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
-    glm::vec3 centerOfMass{0.0f};
-    glm::vec3 linearVelocity{0.0f};
-    glm::vec3 angularVelocity{0.0f};
-    glm::vec3 inverseMass{0.0f};
-    glm::mat3 inverseInertia{0.0f};
-};
-
-struct PhysicsPenetrationResult
-{
-    glm::vec3 direction{0.0f}; ///< Unit direction that separates A from B.
-    float distance = 0.0f;
-    glm::vec3 pointA{0.0f};
-    glm::vec3 pointB{0.0f};
+  private:
+    PhysicsDomain *m_domain = nullptr;
 };
 
 /// One Box leaf from the currently installed Jolt body shape, in solver space.
@@ -121,81 +148,46 @@ struct PhysicsBoxShapeState
     float bounciness = 0.0f;
 };
 
-enum class PhysicsShapeType : uint32_t
+struct PhysicsRigidbodyBoxState
 {
-    Box,
-    Sphere,
-    Capsule,
-    Mesh
+    uint32_t bodyIndex = 0;
+    PhysicsBoxShapeState shape;
 };
 
-/// Immutable geometry from an installed Jolt leaf. Dimensions and triangles
-/// already contain leaf scale; poses below are rigid transforms about its COM.
-struct PhysicsShapeGeometry
+/// One publication and input order for a whole state request. With GPU export
+/// targets, states contains identity metadata only and boxes stays on-device.
+struct PhysicsRigidbodyBatchSource
 {
-    uint64_t identity = 0;
-    PhysicsShapeType type = PhysicsShapeType::Mesh;
-    glm::vec4 dimensions{0.0f};
-    glm::vec3 boundsMin{0.0f};
-    glm::vec3 boundsMax{0.0f};
-    bool convex = false;
-    [[nodiscard]] std::vector<glm::vec3> GetTriangles() const;
-
-  private:
-    friend class PhysicsWorld;
-    std::shared_ptr<const JPH::Shape> shape;
-    glm::vec3 scale{1.0f};
+    uint64_t worldId = 0, simulationEpoch = 0, fixedStepIndex = 0, numericalGeneration = 0;
+};
+struct PhysicsRigidbodyStateBatch
+{
+    std::vector<Rigidbody *> bodies;
+    std::vector<PhysicsBodyMotionState> states;
+    std::vector<PhysicsRigidbodyBoxState> boxes;
+    size_t boxCount = 0;
+    std::vector<PhysicsRigidbodyBatchSource> sources;
+    std::vector<uint32_t> sourceForBody;
 };
 
-struct PhysicsShapeState
+struct PhysicsFixedMotionRows
 {
-    Collider *collider = nullptr;
-    uint32_t memberIndex = 0;
-    uint32_t layerBit = 0;
-    bool trigger = false;
-    bool moving = false;
-    std::shared_ptr<const PhysicsShapeGeometry> geometry;
-    glm::vec3 center{0.0f};
-    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
-    glm::vec3 bodyCenterOfMass{0.0f};
-    glm::vec3 linearVelocity{0.0f};
-    glm::vec3 angularVelocity{0.0f};
+    std::vector<uint32_t> bodies;
+    PhysicsStateFields fields;
 };
 
-/// Actual velocity-solver impulse from the most recent fixed step. The
-/// impulse is applied to body B (its negative to A). Each solver midpoint
-/// retains its normal impulse and an equal share of manifold tangent friction.
-/// Independent torsional-friction angular impulses are not included. Opt-in.
-struct ContactImpulse
+struct PhysicsRigidbodyStateSelection
 {
-    uint32_t bodyIdA = 0xFFFFFFFF;
-    uint32_t bodyIdB = 0xFFFFFFFF;
-    uint32_t subShapeIdA = 0;
-    uint32_t subShapeIdB = 0;
-    glm::vec3 contactPoint{0.0f};
-    glm::vec3 contactNormal{0.0f};
-    glm::vec3 impulse{0.0f};
-};
-
-/**
- * @brief Result of a physics raycast (Unity: RaycastHit).
- */
-struct RaycastHit
-{
-    glm::vec3 point{0.0f};               ///< World-space hit point
-    glm::vec3 normal{0.0f};              ///< Surface normal at hit
-    float distance = 0.0f;               ///< Distance from ray origin
-    uint32_t bodyId = 0xFFFFFFFF;        ///< Hit Jolt body id (index+sequence)
-    uint32_t subShapeId = 0;             ///< Jolt sub-shape identity inside the body
-    uint32_t triangleIndex = 0xFFFFFFFF; ///< Cooked triangle index for non-convex mesh hits
-    GameObject *gameObject = nullptr;    ///< Hit GameObject
-    Collider *collider = nullptr;        ///< Hit Collider component
-    PhysicsTargetReference target;       ///< Safe identity for retained query values
-    // Stable numeric identities captured while the published query epoch
-    // is held.  Batch bindings must use these rather than dereferencing the
-    // raw convenience pointers after the native query boundary has ended.
-    uint64_t gameObjectId = 0;
-    uint64_t colliderId = 0;
+    struct World
+    {
+        uint64_t id, simulationEpoch;
+        mutable uint64_t bodyIdentityRevision;
+        bool gpu;
+        std::shared_ptr<const PhysicsFixedMotionRows> rows;
+    };
+    PhysicsStateFields fields = PhysicsStateFields::None;
+    std::vector<World> worlds;
+    std::vector<std::pair<size_t, uint32_t>> order; // World slot and index in its sorted selection.
 };
 
 /// Fixed-step wall time. Jolt includes its collision/solver jobs and their wait.
@@ -205,6 +197,14 @@ struct PhysicsStepProfile
     uint64_t ccdNs = 0;
     uint64_t joltNs = 0;
     uint64_t finishNs = 0;
+};
+
+/// CPU Transform work performed while publishing the selected world's physics poses.
+struct PhysicsPosePublication
+{
+    bool changed = false;
+    size_t syncedBodies = 0;
+    size_t interpolatedBodies = 0;
 };
 
 /// Optional diagnostic counters for one RaycastBatch call. Timings inside
@@ -224,32 +224,38 @@ struct RaycastBatchProfile
     uint64_t publishedHits = 0;
 };
 
+struct PhysicsCpuRaycastEpoch;
+
 /**
  * @brief Singleton physics world wrapping Jolt Physics.
  */
 class PhysicsWorld
 {
+    friend class PhysicsPresentationPoseReadScope;
+
   public:
     static PhysicsWorld &Instance();
+    void BeginRetireDomain(RuntimeWorld &world) noexcept;
+    [[nodiscard]] bool CanRetireDomain(const RuntimeWorld &world) const noexcept;
+    void RetireDomain(PhysicsDomain &domain) noexcept;
 
     /// Initialise Jolt (call once after engine starts)
-    void Initialize();
+    /// Native hosts supply device services before initialization. These are
+    /// host-owned facilities, not part of the Python Rigidbody interface.
+    void BindGpuServices(std::unique_ptr<rhi::ComputeHost> host, FrameWorkOwner *work);
+    void Initialize(bool exportGpuRenderPoses = true);
 
     /// Shut down Jolt (call on engine cleanup).
     ///
     /// Tear-down order is fixed:
     ///   1. ContactListener::ClearAll() — drop pair tracking before bodies die.
     ///   2. Body ownership and query publications are cleared.
-    ///   3. ContactListener / PhysicsSystem / JobSystem / TempAllocator / Layers
-    ///      destroyed in dependency order.
-    ///   4. Jolt globals (Factory, registered types) torn down.
+    ///   3. GPU scene resources and their host services are released.
+    /// Geometry authoring types outlive numerical execution and remain usable
+    /// before Play and between engine instances.
     /// Idempotent: subsequent calls are no-ops.
     void Shutdown();
-    [[nodiscard]] size_t GetBodyCount() const
-    {
-        std::shared_lock lock(m_querySnapshotMutex);
-        return m_bodies.size();
-    }
+    [[nodiscard]] size_t GetBodyCount() const;
 
     /// @return true if initialised
     [[nodiscard]] bool IsInitialized() const
@@ -257,21 +263,86 @@ class PhysicsWorld
         return m_initialized;
     }
 
+    [[nodiscard]] bool HasGpuServicesBound() const noexcept
+    {
+        return m_gpuHost != nullptr;
+    }
+
+    /// Global gravity; authored configuration is available before initialization.
+    [[nodiscard]] glm::vec3 GetGravity() const;
+    void SetGravity(const glm::vec3 &gravity);
+
     /// Advance the simulation by one fixed step.
-    void Step(float deltaTime, PhysicsStepProfile *profile = nullptr);
-
-    /// Bodies that were active immediately before or after the latest step.
-    /// The union includes bodies that entered sleep during the step so their
-    /// final solver pose is still read back exactly once.
-    [[nodiscard]] const std::vector<uint32_t> &GetPoseReadbackBodyIds() const
+    /// True only when this admitted fixed step has completed and published.
+    /// False retains the same epoch/step and its shared-source continuation.
+    bool Step(float deltaTime, PhysicsStepProfile *profile = nullptr, uint32_t requestedFixedTicks = 1);
+    void SetInxPhyGpuConstraintRecording(bool enabled);
+    [[nodiscard]] std::shared_ptr<const physics::inxphygpu::InxPhyGpuConstraintTape>
+    GetInxPhyGpuConstraintTape(uint32_t &worldRow, uint64_t &fixedStep) const;
+    /// Step multiple RuntimeWorlds synchronously: CPU Jolt scenes execute in parallel
+    /// across JobSystem worker threads; GPU scenes execute in one batched InxPhyGpu submission.
+    struct DomainStepFailure
     {
-        return m_poseReadbackBodyIds;
-    }
-
-    [[nodiscard]] size_t GetLastDynamicCCDSplitCount() const
-    {
-        return m_lastDynamicCCDSplitCount;
-    }
+        PhysicsDomain *domain;
+        std::exception_ptr error;
+    };
+    std::vector<DomainStepFailure> StepDomainsParallel(const std::vector<PhysicsDomain *> &domains, float deltaTime,
+                                                       const std::function<void(RuntimeWorld &)> &publish);
+    void ConfigureSceneBackend(RuntimeWorld &world, PhysicsBackend backend);
+    std::shared_ptr<PhysicsParticipant> RegisterParticipant(const Component &component,
+                                                            PhysicsParticipant::Recipes recipes,
+                                                            PhysicsParticipant::Controls controls, uint32_t count,
+                                                            const std::vector<Rigidbody *> &rigidbodies,
+                                                            const PhysicsParticipant::ExchangeStates &exchangeStates);
+    std::shared_ptr<PhysicsParticipant>
+    RegisterCpuParticipant(const Component &component, PhysicsParticipant::CpuRecipes recipes,
+                           PhysicsParticipant::CpuControls controls, uint32_t count,
+                           const std::vector<Rigidbody *> &rigidbodies,
+                           const PhysicsParticipant::ExchangeStates &exchangeStates);
+    /// Queue a packed 6-float-per-body (linear.xyz, angular.xyz) GPU impulse buffer directly for the next fixed step
+    /// on InxPhyGpu domains, falling back to host readback only when the active domain runs CPU Jolt.
+    void ApplyDeviceImpulses(const std::vector<Rigidbody *> &rigidbodies,
+                             const std::shared_ptr<rhi::ComputeBuffer> &packedImpulses, size_t byteOffset = 0,
+                             const uint32_t *expectedBodyIds = nullptr,
+                             const uint64_t *expectedShapeRevisions = nullptr);
+    /// Existing Host service / Tick source only; never waits for GPU completion.
+    bool ServiceParticipantPreparation();
+    void ServiceParticipantOutputs();
+    [[nodiscard]] bool HasActiveParticipants() const;
+    void CompletePendingStep();
+    /// Budgeted author-only GPU pose publication after the Transform frame cache.
+    /// Retains the previous complete pose while this same-source control waits.
+    void RefreshRenderPoses();
+    /// Bind the initial device poses before the first zero-Fixed render extraction.
+    [[nodiscard]] bool ServiceInitialRenderPoses();
+    [[nodiscard]] bool PrepareInitialGpuFixed();
+    /// Background programs for a scene's authored model; no body state or Fixed admission.
+    /// False means authored geometry is still being published; a true result
+    /// may have no work for CPU scenes or scenes without rigid bodies.
+    [[nodiscard]] std::pair<bool, std::shared_ptr<rhi::PreparedComputeBatch>> PrepareScenePrograms(class Scene *scene);
+    [[nodiscard]] std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
+    PrepareCoreScenePrograms(bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
+    void LoadGpuProgramArchive(const std::string &path);
+    void PrepareStartupGpuPrograms();
+    bool PollStartupGpuPrograms();
+    /// Settle the admitted physical prefix and zero-dt authors without consuming Fixed.
+    [[nodiscard]] bool ServicePausedAuthorPresentation();
+    [[nodiscard]] bool ServicePresentationPoseReads(const std::vector<Transform *> &world,
+                                                    const std::vector<Transform *> &local);
+    /// Continue an existing managed control within this host's shared budget.
+    /// Does not capture author input, admit a solver or wait synchronously.
+    /// Promote a complete immutable export after the fixed publication gate.
+    /// Control-only callers promote immediately when no fixed gate is pending.
+    [[nodiscard]] PhysicsPosePublication PublishRenderPoses() const;
+    [[nodiscard]] bool HasPendingStep() const noexcept;
+    [[nodiscard]] bool HasPendingControl() const noexcept;
+    /// Whole-runtime Stop only; never cancel other loaded actors for a Scene swap.
+    void CancelPendingStep() noexcept;
+    /// Implemented at the CPU Transform access boundary; never returns a Future.
+    void EnsureCpuPhysicsPose(Transform &transform);
+    /// Transfer a surviving object's final pose before detaching its Rigidbody.
+    /// Destruction of the whole object does not require this CPU consumer.
+    void MaterializeCpuPoseForRelease(Transform &transform);
 
     /// Enable the engine contact stream used by custom solvers and tooling.
     /// When enabled, resolved collision/trigger events remain available after
@@ -279,24 +350,16 @@ class PhysicsWorld
     /// independent and follows the normal component interest mask.
     void SetContactEventStreamEnabled(bool enabled, bool includeTriggers = false);
 
-    [[nodiscard]] bool IsContactEventStreamEnabled() const noexcept
-    {
-        return m_contactEventStreamEnabled;
-    }
+    [[nodiscard]] bool IsContactEventStreamEnabled() const noexcept;
 
     /// Resolved events from the most recent completed fixed step. The buffer
     /// is replaced at the next step; callers must consume it before then.
     [[nodiscard]] const std::vector<ContactEvent> &GetContactEvents() const;
 
     void SetContactImpulseStreamEnabled(bool enabled);
-    [[nodiscard]] bool IsContactImpulseStreamEnabled() const noexcept
-    {
-        return m_contactImpulseStreamEnabled;
-    }
-    [[nodiscard]] const std::vector<ContactImpulse> &GetContactImpulses() const
-    {
-        return m_contactImpulses;
-    }
+    [[nodiscard]] bool IsContactImpulseStreamEnabled() const noexcept;
+    [[nodiscard]] const std::vector<ContactImpulse> &GetContactImpulses() const;
+    [[nodiscard]] ContactStreamIdentity GetContactStreamIdentity() const;
 
     // ========================================================================
     // Body management (published by PhysicsECSStore actors)
@@ -313,7 +376,10 @@ class PhysicsWorld
     void DestroyConstraintsForBody(uint32_t bodyId);
 
     /// Inform the physics world that a body has moved (kinematic / editor move).
-    void SetBodyPosition(uint32_t bodyId, const glm::vec3 &pos, const glm::quat &rot, bool cancelKinematicMove = false);
+    void SetBodyPosition(uint32_t bodyId, const glm::vec3 &pos, const glm::quat &rot, bool cancelKinematicMove = true);
+
+    void SetBodyPositionOnly(uint32_t bodyId, const glm::vec3 &position);
+    void SetBodyRotationOnly(uint32_t bodyId, const glm::quat &rotation);
 
     /// Update many static body poses with one broadphase notification.
     void SetBodyPositionsBatch(const std::vector<PhysicsBodyPoseUpdate> &updates);
@@ -330,10 +396,6 @@ class PhysicsWorld
 
     /// Update a body's sensor (trigger) flag at runtime without recreating the body.
     void RefreshBodyTriggerState(uint32_t bodyId);
-
-    /// Clear cached contact-pair tracking for a body so the next physics step
-    /// produces fresh Enter events.  Call after changing sensor flag at runtime.
-    void InvalidateContactPairsForBody(uint32_t bodyId);
 
     /// Batch-add bodies to the broadphase using Jolt's AddBodiesPrepare/Finalize.
     /// Publish final motion state and queued forces once for each resident body.
@@ -383,6 +445,10 @@ class PhysicsWorld
     void AddBodyTorque(uint32_t bodyId, const glm::vec3 &torque);
     void AddBodyAngularImpulse(uint32_t bodyId, const glm::vec3 &impulse);
 
+    /// Raw component command: kind 0=Force, 1=Torque, 2=ForceAtPosition;
+    /// mode is the existing ForceMode 0..3, interpreted on the device.
+    void QueueBodyForce(uint32_t bodyId, int kind, int mode, const glm::vec3 &value, const glm::vec3 &point = {});
+
     // ---- Forces at position ----
 
     void AddBodyForceAtPosition(uint32_t bodyId, const glm::vec3 &force, const glm::vec3 &point);
@@ -395,10 +461,6 @@ class PhysicsWorld
     /// Pure candidate validation before a component publishes mass properties.
     void ValidateBodyMassProperties(const Rigidbody &body, float mass, const RigidbodyMassProperties *properties) const;
 
-    /// Set collision mode: 0 = Discrete, 1 = Continuous static sweep,
-    /// 2 = ContinuousDynamic with dynamic-pair TOI subdivision.
-    void SetBodyMotionQuality(uint32_t bodyId, int quality);
-
     /// Set max angular velocity (rad/s).
     void SetBodyMaxAngularVelocity(uint32_t bodyId, float maxVel);
 
@@ -407,38 +469,40 @@ class PhysicsWorld
 
     /// Create a world-space hinge between body A and body B, or body A and
     /// the fixed world when body B is invalid. Limits are radians.
-    uint64_t CreateHingeConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                   const glm::vec3 &worldAnchor, const glm::vec3 &worldAxis,
-                                   const glm::vec3 &localAnchor, bool useLimits, float minimumAngle, float maximumAngle,
-                                   bool enableCollision);
+    uint64_t CreateHingeConstraint(HingeJoint &owner, uint32_t bodyIdA, uint32_t bodyIdB,
+                                   const glm::vec3 &localBakedAnchor, const glm::vec3 &localAnchor);
     /// Create a prismatic constraint that permits only translation along one
-    /// world-space axis. Limits are metres relative to the creation pose.
+    /// captured owner-local axis. Limits are metres relative to the creation pose.
     uint64_t CreateSliderConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                    const glm::vec3 &worldAnchor, const glm::vec3 &worldAxis,
+                                    const glm::vec3 &localBakedAnchor, const glm::vec3 &ownerAxis,
                                     const glm::vec3 &localAnchor, bool useLimits, float minimumDistance,
                                     float maximumDistance, bool enableCollision);
     void DestroyConstraint(uint64_t constraintId);
+    void SetJointReactionSettings(uint64_t jointId, const PhysicsJointReactionSettings &settings);
+    [[nodiscard]] const PhysicsJointReaction *ReadJointReaction(uint64_t jointId) const;
     uint64_t CreateFixedConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                   const glm::vec3 &worldAnchor, const glm::vec3 &localAnchor, bool enableCollision);
+                                   const glm::vec3 &localBakedAnchor, const glm::vec3 &localAnchor,
+                                   bool enableCollision);
     void SetConstraintCollisionEnabled(uint64_t constraintId, bool enabled);
     uint64_t CreateDistanceConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                      const glm::vec3 &localAnchor, const glm::vec3 &connectedLocalAnchor,
+                                      const glm::vec3 &localBakedAnchor, const glm::vec3 &localAnchor,
+                                      const glm::vec3 &connectedBakedAnchor, const glm::vec3 &connectedLocalAnchor,
                                       bool autoDistance, float minimum, float maximum, float stiffness, float damping,
                                       bool enableCollision);
     void UpdateDistanceConstraintSettings(uint64_t constraintId, bool updateLimits, float minimum, float maximum,
                                           float stiffness, float damping, bool enableCollision);
     float GetDistanceConstraintLength(uint64_t constraintId) const;
     uint64_t CreateSwingTwistConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                        const glm::vec3 &localAnchor, const SwingTwistJointSettings &settings,
-                                        bool enableCollision);
+                                        const glm::vec3 &localBakedAnchor, const glm::vec3 &localAnchor,
+                                        const SwingTwistJointSettings &settings, bool enableCollision);
     void UpdateSwingTwistConstraint(uint64_t constraintId, const SwingTwistJointSettings &settings,
-                                    bool enableCollision);
-    void SetSwingTwistConstraintType(uint64_t constraintId, JointSwingType type);
+                                    bool enableCollision, bool claimTarget = false);
     glm::quat GetAngularConstraintOrientation(uint64_t constraintId) const;
     uint64_t CreateSixDOFConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                    const glm::vec3 &localAnchor, const SixDOFJointSettings &settings,
-                                    bool enableCollision);
-    void UpdateSixDOFConstraint(uint64_t constraintId, const SixDOFJointSettings &settings, bool enableCollision);
+                                    const glm::vec3 &localBakedAnchor, const glm::vec3 &localAnchor,
+                                    const SixDOFJointSettings &settings, bool enableCollision);
+    void UpdateSixDOFConstraint(uint64_t constraintId, const SixDOFJointSettings &settings, bool enableCollision,
+                                bool claimTarget = false);
     glm::vec3 GetSixDOFConstraintPosition(uint64_t constraintId) const;
     void UpdateHingeConstraintSettings(uint64_t constraintId, bool useLimits, float minimum, float maximum,
                                        bool enableCollision);
@@ -452,6 +516,7 @@ class PhysicsWorld
     [[nodiscard]] float GetHingeConstraintAngle(uint64_t constraintId) const;
     [[nodiscard]] float GetHingeConstraintAngularVelocity(uint64_t constraintId) const;
     [[nodiscard]] glm::vec2 GetHingeConstraintMotionState(uint64_t constraintId) const;
+    [[nodiscard]] std::optional<glm::vec2> ReadJointInspectorMotion(const Joint &joint) const;
     /// Scene/constraint identities may only be traversed on the physics owner.
     void RequireOwnerThread() const;
     [[nodiscard]] float GetSliderConstraintPosition(uint64_t constraintId) const;
@@ -483,31 +548,26 @@ class PhysicsWorld
     void MoveBodyKinematicPosition(uint32_t bodyId, const glm::vec3 &targetPos, float deltaTime);
     void MoveBodyKinematicRotation(uint32_t bodyId, const glm::quat &targetRot, float deltaTime);
 
+    /// Internal Transform authoring path. The returned source protects only
+    /// the authored channels until their numerical publication is complete.
+    PhysicsTargetSource MoveBodyKinematicAuthored(uint32_t bodyId, const glm::vec3 &targetPos,
+                                                  const glm::quat &targetRot, uint32_t channels, float deltaTime,
+                                                  float maxSpeed, const std::array<uint64_t, 2> &authoredRevision);
+
     /// Move a collider-only (static) body to a new pose with real velocity so
     /// overlapping dynamic bodies receive momentum (Unity-like drag push).
     ///
-    /// Teleporting a static body only produces positional depenetration in
-    /// Jolt: dynamic bodies are squeezed out with zero exit velocity and stop
-    /// dead. This call temporarily switches the body to Kinematic and drives
-    /// it with MoveKinematic; once move commands stop arriving the body is
-    /// stopped and restored to Static (see SettleKinematicMoves).
+    /// The device gives this static author model temporary kinematic velocity
+    /// for one logical tick. Its authored motion type stays Static; without a
+    /// new target the following tick clears only the movement-owned velocity.
     void MoveStaticBodyWithVelocity(uint32_t bodyId, const glm::vec3 &targetPos, const glm::quat &targetRot,
                                     float deltaTime);
 
     // ---- Sleep ----
 
     [[nodiscard]] bool IsBodySleeping(uint32_t bodyId) const;
-    [[nodiscard]] bool IsBodySensor(uint32_t bodyId) const;
     void ActivateBody(uint32_t bodyId);
     void DeactivateBody(uint32_t bodyId);
-
-    /// Wake all dynamic bodies whose AABBs overlap the given world-space box.
-    /// Used after moving a static collider to wake sleeping bodies that were resting on it.
-    void ActivateBodiesInAABB(const glm::vec3 &min, const glm::vec3 &max);
-
-    /// Wake dynamic bodies overlapping a specific body's world-space AABB.
-    /// Convenience wrapper for use after moving a static collider.
-    void WakeBodiesTouchingStatic(uint32_t bodyId);
 
     // ---- Read-back (physics → transform) ----
 
@@ -516,6 +576,19 @@ class PhysicsWorld
     [[nodiscard]] glm::vec3 GetBodyCenterOfMassPosition(uint32_t bodyId) const;
     [[nodiscard]] PhysicsBodyMotionState GetBodyMotionState(uint32_t bodyId,
                                                             PhysicsStateFields fields = PhysicsStateFields::All) const;
+    [[nodiscard]] PhysicsRigidbodyStateSelection SelectRigidbodyStates(const std::vector<Rigidbody *> &bodies,
+                                                                       PhysicsStateFields fields) const;
+    void PrepareRigidbodyStates(const PhysicsRigidbodyStateSelection &selection);
+    /// Borrowed rows are valid until the owner next advances or edits a publication.
+    [[nodiscard]] std::optional<std::vector<const PhysicsBodyMotionState *>>
+    ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &selection) const;
+    [[nodiscard]] PhysicsRigidbodyStateBatch
+    GatherRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields, bool includeBoxes,
+                          bool queryTriggers, const std::vector<PhysicsDeviceQueryOutput> &exports = {}) const;
+    [[nodiscard]] PhysicsRigidbodyStateBatch
+    GatherRigidbodyStatesInBounds(const glm::vec3 &minimum, const glm::vec3 &maximum, uint32_t layers,
+                                  bool queryTriggers, PhysicsStateFields fields, bool includeBoxes,
+                                  const std::vector<PhysicsDeviceQueryOutput> &exports = {}) const;
     [[nodiscard]] std::optional<PhysicsPenetrationResult>
     ComputePenetration(const Collider &a, const glm::vec3 &positionA, const glm::quat &rotationA, const Collider &b,
                        const glm::vec3 &positionB, const glm::quat &rotationB) const;
@@ -523,6 +596,8 @@ class PhysicsWorld
     /// Get the world-space inertia tensor on the body's allowed angular subspace.
     /// Frozen axes and invalid/static bodies produce zero rows and columns.
     [[nodiscard]] glm::mat3 GetBodyWorldSpaceInertiaTensor(uint32_t bodyId) const;
+    [[nodiscard]] glm::vec3 GetBodyPrincipalInertia(uint32_t bodyId) const;
+    [[nodiscard]] glm::quat GetBodyPrincipalInertiaRotation(uint32_t bodyId) const;
 
     // ========================================================================
     // Raycast API (Unity: Physics.Raycast)
@@ -536,10 +611,8 @@ class PhysicsWorld
                  uint32_t layerMask = GetDefaultQueryLayerMask(), bool queryTriggers = true) const;
 
     /// Cast a contiguous batch of XYZ float rays against one stable world epoch.
-    /// The owner thread first publishes pending authoring state; worker callers
-    /// consume the last complete published epoch. Large batches fan out through
-    /// the engine JobSystem. Fixed-step and collider mutation publication wait
-    /// until the batch releases its epoch.
+    /// The engine owner publishes pending authoring state and queries the
+    /// backend of the current scene at one completed world boundary.
     /// Every input row produces one mask entry and one initialized result row;
     /// caller-owned storage must contain @p count elements.
     void RaycastBatch(const float *originsXYZ, const float *directionsXYZ, size_t count, float maxDistance,
@@ -547,37 +620,56 @@ class PhysicsWorld
                       bool queryTriggers = true, uint64_t *outQueryGeneration = nullptr,
                       RaycastBatchProfile *outProfile = nullptr) const;
 
-    /// Publish pending authored collider state only when called by the physics
-    /// owner thread. Worker threads deliberately consume the last complete
-    /// query epoch and never touch SceneManager-owned authoring state.
-    /// @return true when owner-thread synchronization was performed.
+    /// Project closest-hit rows directly to compute buffers in the current GPU scene.
+    /// The completed buffers retain their RHI writer dependency with no ray readback.
+    [[nodiscard]] PhysicsRigidbodyBatchSource RaycastInto(const float *originsXYZ, const float *directionsXYZ,
+                                                          size_t count, float maxDistance,
+                                                          const PhysicsDeviceRayOutputs &outputs,
+                                                          uint32_t layerMask = GetDefaultQueryLayerMask(),
+                                                          bool queryTriggers = true) const;
+
+    /// Read packed float3 sensor buffers directly on the GPU. Inputs are staged
+    /// before any export, including when input and output views share storage.
+    [[nodiscard]] PhysicsRigidbodyBatchSource RaycastInto(const PhysicsDeviceBufferRange &origins,
+                                                          const PhysicsDeviceBufferRange &directions, size_t count,
+                                                          float maxDistance, const PhysicsDeviceRayOutputs &outputs,
+                                                          uint32_t layerMask = GetDefaultQueryLayerMask(),
+                                                          bool queryTriggers = true) const;
+
+    /// Publish pending authored collider state on the engine owner thread.
+    /// @return true when the synchronization boundary has completed.
     bool PrepareRaycastBatchQuery() const;
 
-    /// Consume the last complete published query epoch without touching
-    /// SceneManager. Call PrepareRaycastBatchQuery first on the owner thread;
-    /// background workers call this method directly.
+    /// Retain the accepted CPU scene and read epoch before releasing the calling language's lock.
+    [[nodiscard]] std::shared_ptr<PhysicsCpuRaycastEpoch> CaptureCpuRaycastBatchQuery() const;
+
+    /// Dispatch against a complete publication on the engine owner thread.
+    /// Results retain the common publication identity used by both backends.
     void RaycastBatchPublished(const float *originsXYZ, const float *directionsXYZ, size_t count, float maxDistance,
                                RaycastHit *outHits, uint8_t *outHitMask,
                                uint32_t layerMask = GetDefaultQueryLayerMask(), bool queryTriggers = true,
                                uint64_t *outQueryGeneration = nullptr, RaycastBatchProfile *outProfile = nullptr,
-                               bool directionsNormalized = false) const;
+                               bool directionsNormalized = false,
+                               const std::shared_ptr<PhysicsCpuRaycastEpoch> &cpuEpoch = {}) const;
 
     /// Monotonic identity of the currently published query world. The value
     /// changes whenever body membership, pose, layer/trigger state, or a
     /// collider shape changes. Query consumers can retain this token with
     /// their results instead of inferring validity from object counts.
-    [[nodiscard]] uint64_t GetQueryGeneration() const noexcept
-    {
-        return m_queryGeneration.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint64_t GetQueryGeneration() const noexcept;
+
+    /// Sample the last completed physics state without draining GPU work.
+    /// False means no hover sample is ready yet; a ready miss has no body.
+    bool SamplePointerHover(const glm::vec3 &origin, const glm::vec3 &direction, uint32_t layers, RaycastHit &hit);
+    void CancelPointerHover() noexcept;
 
     /// Cast a ray against one authored Collider sub-shape. Unlike a world
     /// query, this intentionally ignores layer, trigger and pair filters.
     bool RaycastCollider(const Collider &collider, const glm::vec3 &origin, const glm::vec3 &direction,
                          float maxDistance, RaycastHit &outHit) const;
 
-    /// Return the closest world-space point on one primitive Collider. A point
-    /// already inside the collider is returned unchanged.
+    /// Return the closest world-space point on an authored Collider. Convex
+    /// colliders preserve interior points. Non-convex meshes use triangle surfaces.
     [[nodiscard]] glm::vec3 ClosestPointOnCollider(const Collider &collider, const glm::vec3 &point) const;
 
     /// Cast a ray and return all hits.
@@ -639,35 +731,18 @@ class PhysicsWorld
     // Lookup
     // ========================================================================
 
-    /// Find the first published Collider member, or nullptr for an empty body.
-    Collider *FindColliderByBodyId(uint32_t bodyId) const;
     Rigidbody *FindRigidbodyByBodyId(uint32_t bodyId) const;
 
-    /// A Jolt Ragdoll view over the existing component-owned bodies and joints.
-    /// Returns zero while cooking/body/constraint publication is incomplete.
-    uint64_t CreateRagdollAssembly(const std::vector<Rigidbody *> &bodies, const std::vector<Joint *> &parentJoints,
-                                   const std::vector<int> &parents);
+    /// Identity view of ordinary component-owned GPU bodies and parent joints.
     void DestroyRagdollAssembly(uint64_t id);
-    [[nodiscard]] bool HasRagdollAssembly(uint64_t id) const
-    {
-        return m_ragdolls.count(id) != 0;
-    }
+    [[nodiscard]] bool HasRagdollAssembly(uint64_t id) const;
     void DriveRagdollPose(uint64_t id, const std::vector<glm::quat> &worldRotations, bool enableMotors = true);
     [[nodiscard]] std::vector<PhysicsBoxShapeState> GetBodyBoxShapeStates(uint32_t bodyId, bool queryTriggers) const;
     [[nodiscard]] std::vector<PhysicsShapeState> GetBodyShapeStates(uint32_t bodyId, bool queryTriggers = true) const;
-    [[nodiscard]] bool HasRetiredShapeMembers() const
-    {
-        return m_retiredShapeBodyCount != 0;
-    }
-    [[nodiscard]] bool AcceptsSubShapeQuery(const JPH::Body &body, uint32_t subShapeId, uint32_t layerMask) const;
-    [[nodiscard]] bool AcceptsCCDCandidate(const JPH::Body &source, const JPH::Body &target, uint32_t sourceSubShape,
-                                           uint32_t targetSubShape) const;
-
-    /// Resolve a specific subshape hit/contact back to the owning Collider.
-    Collider *ResolveColliderForSubShape(uint32_t bodyId, uint32_t subShapeIdValue) const;
-    Collider *ResolveColliderForSubShape(const JPH::Body &body, uint32_t bodyId, uint32_t subShapeIdValue) const;
-
-    /// Rebind a body lookup entry to another collider on the same body.
+    [[nodiscard]] std::shared_ptr<particle::GpuParticleCollisionDevicePayload>
+    PrepareParticleCollisionScene(class Scene &scene,
+                                  const std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> &previous,
+                                  uint64_t revision, const std::shared_ptr<const void> &consumer) const;
 
     /// Runtime-only collision policy for one exact Collider pair. This is
     /// separate from joint-owned whole-body suppression.
@@ -679,184 +754,340 @@ class PhysicsWorld
     /// and their transforms are up to date. Call before editor-mode raycasts.
     void EnsureSceneBodiesRegistered(class Scene *scene);
 
-    /// Rebuild the broad-phase tree so raycasts find newly added static bodies.
-    void OptimizeBroadPhase();
+    [[nodiscard]] std::pair<uint64_t, uint64_t>
+    GetArticulationGeneralizedCounts(const std::vector<ArticulationBody *> &links);
+    [[nodiscard]] std::pair<std::vector<float>, std::vector<float>>
+    ReadArticulationGeneralizedStates(const std::vector<ArticulationBody *> &links);
+    void WriteArticulationGeneralizedStateBuffers(const std::vector<ArticulationBody *> &links,
+                                                  const std::shared_ptr<rhi::ComputeBuffer> &qposOut,
+                                                  size_t qposByteOffset,
+                                                  const std::shared_ptr<rhi::ComputeBuffer> &qvelOut,
+                                                  size_t qvelByteOffset);
+    void ApplyArticulationGeneralizedForceBuffer(const std::vector<ArticulationBody *> &links,
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &qfrcIn, size_t byteOffset);
+    void ApplyArticulationGeneralizedForcesHost(const std::vector<ArticulationBody *> &links, const float *forces,
+                                                size_t count);
 
     /// @brief Dispatch buffered contact events to Component callbacks.
     ///        Call once per fixed step, immediately after Step().
     [[nodiscard]] size_t DispatchContactEvents();
 
-    /// Get the Jolt PhysicsSystem (for advanced usage). May be nullptr.
-    JPH::PhysicsSystem *GetJoltSystem() const
-    {
-        return m_physicsSystem.get();
-    }
-
   private:
+    struct ArticulationSpanInfo
+    {
+        physics::inxphygpu::InxPhyGpuSceneRuntime *runtime = nullptr;
+        uint32_t worldRow = 0;
+        uint32_t nqWorld = 0;
+        uint32_t nvWorld = 0;
+        uint32_t qposOffset = 0;
+        uint32_t qposCount = 0;
+        uint32_t qvelOffset = 0;
+        uint32_t qvelCount = 0;
+    };
+    [[nodiscard]] std::vector<ArticulationSpanInfo>
+    ResolveArticulationSpans(const std::vector<ArticulationBody *> &links);
+
+    friend class Infernux;
+    friend class SceneManager;
+    friend class Scene;
+    friend class SceneCommitToken;
+    friend class Ragdoll;
+    friend class Joint;
+    friend class PhysicsECSStore;
+    friend PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &,
+                                                                   const std::vector<GameObject *> &,
+                                                                   const std::vector<GameObject *> &);
+    friend class Rigidbody;
+    friend class ArticulationBody;
+    friend class Transform;
+    friend class PhysicsGpuRenderBindings;
+    friend class HingeJoint;
+    friend class SwingTwistJoint;
+    friend class SixDOFJoint;
+    using RagdollToken = std::array<uint64_t, 2>;
+    struct RagdollMember
+    {
+        PhysicsTargetReference body, joint;
+        RagdollToken bodyIdentity{};
+        uint32_t bodyId = UINT32_MAX;
+        uint64_t jointId = 0;
+        physics::inxphygpu::InxPhyGpuSceneJointKind kind{};
+        int parent = -1;
+        bool animationTarget = false;
+        bool gpuJoint = false;
+    };
+    struct RagdollAssembly
+    {
+        PhysicsDomain *domain = nullptr;
+        PhysicsTargetReference owner;
+        RagdollToken ownerIdentity{};
+        uint64_t epoch = 0;
+        std::vector<RagdollMember> members;
+        std::vector<PhysicsColliderPair> pairs;
+        bool ready = false;
+    };
+    void QueueRagdollRebuild(Ragdoll &owner) noexcept;
+    void CancelRagdollRebuild(Ragdoll &owner) noexcept;
+    void ReconcileRagdolls(PhysicsDomain &domain);
+    void SuspendRagdolls(PhysicsDomain &domain) noexcept;
+    void RetireRagdolls(PhysicsDomain &domain) noexcept;
+    void ClearRagdollDrive(uint64_t id);
+    struct RagdollPoseDrive
+    {
+        uint64_t jointId;
+        bool gpu;
+        std::optional<glm::quat> relative;
+    };
+    void QueueRagdollPoseDrives(PhysicsDomain &domain, const std::vector<RagdollPoseDrive> &drives);
+    void DriveRagdollPoseImpl(uint64_t id, const std::vector<glm::quat> &worldRotations, bool enableMotors,
+                              bool animationController, bool deferred);
+    void ClaimRagdollTarget(const Joint &joint) noexcept;
+    void PrepareRagdollControl(const Joint &joint);
+    bool ShouldResetRagdollTarget(uint32_t bodyId) const;
+    mutable std::recursive_mutex m_ragdollMutex;
+    std::atomic<size_t> m_activeRagdollCount{0};
+    uint64_t m_nextRagdollId = 1;
+    std::unordered_map<uint64_t, RagdollAssembly> m_ragdolls;
+    std::map<RagdollToken, uint64_t> m_ragdollBodyOwners;
+    [[nodiscard]] std::shared_ptr<const PhysicsColliderPairs> CaptureColliderPairs(PhysicsDomain &domain,
+                                                                                   bool userOnly = false) const;
+    void InvalidateColliderPairSnapshot(PhysicsDomain &domain) const;
+    void RestoreColliderPairs(RuntimeWorld &world, const PhysicsColliderPairs &source,
+                              const std::unordered_map<uint64_t, uint64_t> &remap);
+    void AcquireColliderPairOwner(Collider *a, Collider *b, const Component &owner);
+    void ReleaseColliderPairOwner(PhysicsDomain &domain, const std::array<uint64_t, 2> &ownerIdentity);
+    friend class SkeletonPhysicsPoseRead;
+    friend class SceneRenderExtractor;
+    void PrepareCpuPoseReads(const std::vector<Transform *> &transforms, bool worldSpace);
+    [[nodiscard]] const PhysicsBodyMotionState *FindCachedMotionState(PhysicsDomain &domain, uint32_t bodyId,
+                                                                      PhysicsStateFields fields) const;
     friend class HingeJointBatch;
+    friend struct PhysicsDomain;
+    friend struct JointRouteLock;
     void ReadHingeMotion(const std::vector<HingeJoint *> &joints, float *output) const;
     void SetHingeMotorTargets(const std::vector<HingeJoint *> &joints, const float *targets);
 
-    // Callers must hold m_querySnapshotMutex exclusively. Keeping the lock at
-    // the public-operation boundary lets compound mutations publish as one
-    // query epoch without recursively locking std::shared_mutex.
-    void SetBodyPositionUnlocked(uint32_t bodyId, const glm::vec3 &pos, const glm::quat &rot,
-                                 bool cancelKinematicMove = false);
-    void MoveBodyKinematicUnlocked(uint32_t bodyId, const glm::vec3 &targetPos, const glm::quat &targetRot,
-                                   float deltaTime, float maxSpeed);
-
-    struct QueryTargetIdentity
-    {
-        Collider *collider = nullptr;
-        GameObject *gameObject = nullptr;
-        uint64_t colliderId = 0;
-        uint64_t gameObjectId = 0;
-        uint32_t memberIndex = UINT32_MAX;
-        PhysicsTargetReference target;
-        bool isTrigger = false;
-        uint32_t layerBit = 0;
-    };
-
-    /// Rebuild immutable application identity/trigger data while holding the
-    /// query epoch write lock. Query workers never dereference mutable
-    /// Collider or GameObject state.
-    void PublishBodyQueryIdentitiesUnlocked(uint32_t bodyId);
-    [[nodiscard]] const QueryTargetIdentity *ResolvePublishedQueryIdentity(const JPH::Body &body, uint32_t bodyId,
-                                                                           uint32_t subShapeIdValue) const;
-
-    bool RaycastCurrent(const glm::vec3 &origin, const glm::vec3 &direction, float maxDistance, RaycastHit &outHit,
-                        uint32_t layerMask, bool queryTriggers, bool queryEpochHeld = false,
-                        RaycastBatchProfile *profile = nullptr, bool directionNormalized = false,
-                        uint64_t queryGeneration = 0) const;
-
-    PhysicsWorld() = default;
+    PhysicsWorld();
     ~PhysicsWorld();
     PhysicsWorld(const PhysicsWorld &) = delete;
     PhysicsWorld &operator=(const PhysicsWorld &) = delete;
 
-    /// @brief Shared overlap implementation for OverlapSphere/OverlapBox.
-    std::vector<Collider *> OverlapShapeImpl(const JPH::Shape &shape, const glm::vec3 &center,
-                                             const glm::quat &orientation, uint32_t layerMask,
-                                             bool queryTriggers) const;
+    struct CpuServices;
+    struct GpuPublicationReader;
+    enum class Backend : uint8_t
+    {
+        Cpu,
+        Gpu,
+        StaticBoundary
+    };
+    struct BodyRegistration
+    {
+        PhysicsActorHandle actor;
+        Backend backend;
+        PhysicsECSStore::RigidbodyHandle rigidbody{};
+        std::optional<Backend> stagedOn;
+        bool staticResident = false;
+        uint64_t stagedShapeRevision = 0;
+        std::shared_ptr<PhysicsStaticBoundaryModel> staticModel;
+        std::shared_ptr<PhysicsActorAuthoring> nativeAuthor;
+        mutable size_t cpuPoseIndex = SIZE_MAX;
+        [[nodiscard]] bool HasCpuBody() const noexcept
+        {
+            return stagedOn == Backend::Cpu;
+        }
+        [[nodiscard]] bool HasGpuBody() const noexcept
+        {
+            return stagedOn == Backend::Gpu;
+        }
+    };
 
-    /// @brief Shared shape cast implementation for SphereCast/BoxCast.
-    bool ShapeCastImpl(const JPH::Shape &shape, const glm::vec3 &origin, const glm::quat &orientation,
-                       const glm::vec3 &direction, float maxDistance, RaycastHit &outHit, uint32_t layerMask,
-                       bool queryTriggers, const Collider *movingCollider = nullptr) const;
-
-    [[nodiscard]] float FindEarliestDynamicCCDFraction(float deltaTime) const;
-    [[nodiscard]] float FindEarliestStaticCCDFraction(float deltaTime) const;
-    void SetConstraintPairSuppressed(uint32_t bodyIdA, uint32_t bodyIdB, bool suppressed);
-
-    /// Stop tracked kinematic-move bodies that did not receive a new target
-    /// since the previous Step(), and restore temporarily-kinematic statics.
-    /// Called at the start of every Step().
-    void SettleKinematicMoves();
+    enum class JointBackend : uint8_t
+    {
+        Cpu,
+        Gpu
+    };
+    [[nodiscard]] JointBackend PrepareJointEndpoints(PhysicsDomain &, uint32_t ownerBody, uint32_t connectedBody);
+    uint64_t StageGpuJoint(PhysicsDomain &, PhysicsConstraintOwner &, PhysicsSceneJointAuthor);
+    [[nodiscard]] PhysicsDomain &RequireJointDomain(uint64_t jointId) const;
+    [[nodiscard]] PhysicsDomain *FindCpuJointDomain(uint64_t jointId) const noexcept;
+    void RetireCpuJointRoutes(const std::vector<uint64_t> &jointIds) noexcept;
+    void RetireCpuJointRoutes(PhysicsDomain &) noexcept;
+    PhysicsDomain &CurrentDomain() const;
+    void RegisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId, PhysicsActorHandle actor, Backend backend);
+    void UnregisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId) noexcept;
+    [[nodiscard]] std::pair<PhysicsDomain *, const BodyRegistration *> FindBodyEntry(uint32_t bodyId) const noexcept;
+    [[nodiscard]] const BodyRegistration *FindBodyRegistration(uint32_t bodyId) const noexcept;
+    [[nodiscard]] PhysicsActorHandle FindBodyActor(uint32_t bodyId) const noexcept;
+    [[nodiscard]] Backend ReadBodyBackend(PhysicsDomain &domain, uint32_t bodyId) const;
+    PhysicsActorData &ActorForBody(uint32_t bodyId) const;
+    PhysicsDomain &DomainForBody(uint32_t bodyId) const;
+    PhysicsDomain &DomainForActor(const PhysicsActorData &actor) const;
+    PhysicsDomain &DomainForComponent(const Component &component) const;
+    void StageArticulationEdit(ArticulationBody &body, bool topology);
+    [[nodiscard]] bool HasCpuControl(const PhysicsDomain &domain) const noexcept;
+    [[nodiscard]] bool HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept;
+    void EnrollHotTrackedBody(PhysicsDomain &domain, uint32_t bodyId) const;
+    void EnrollHotTrackedJoint(PhysicsDomain &domain, uint64_t jointId) const;
+    bool HasDomainControl(PhysicsDomain &domain) const;
+    bool HasDomainControl(PhysicsDomain &domain, bool poseOnly) const;
+    void CompleteDomainStep(PhysicsDomain &domain);
+    void RegisterDomain(PhysicsDomain &domain);
+    void EnsureCpuReady(PhysicsDomain &domain);
+    void RefreshBodySurfaces(PhysicsDomain &domain);
+    void RequireHealthyStep(PhysicsDomain &domain) const;
+    void RunPreparedWork(PhysicsDomain &domain, PhysicsGpuWork work) const;
+    void FailStep(PhysicsDomain &domain) noexcept;
+    bool AdvanceFixedStep(PhysicsDomain &domain, bool synchronous, bool stopAfterAttempt = false);
+    bool TryBeginFixed(PhysicsDomain &domain, bool synchronous);
+    void PrepareCpuFixed(PhysicsDomain &domain);
+    void SolveCpuFixed(PhysicsDomain &domain);
+    bool PrepareInxPhyGpuTopology(PhysicsDomain &domain, uint32_t substeps, bool synchronous);
+    bool PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous);
+    bool AdvanceInxPhyGpuTopologyCandidate(PhysicsDomain &domain, bool synchronous);
+    void AcceptInxPhyGpuTopologyCandidate(PhysicsDomain &domain);
+    void PublishFixedTopologyEdits(PhysicsDomain &domain);
+    void DiscardInxPhyGpuTopologyCandidate(PhysicsDomain &domain) noexcept;
+    bool PrepareRetainedSceneTopology(PhysicsDomain &domain, bool synchronous);
+    bool StageInxPhyGpuSetup(PhysicsDomain &domain);
+    void AcceptInxPhyGpuLayout(PhysicsDomain &domain, const PhysicsGpuSceneBatch &batch);
+    void LaunchInxPhyGpuTopologies(const std::vector<PhysicsDomain *> &domains, uint32_t substeps);
+    [[nodiscard]] bool HasQueuedInxPhyGpuWork() const noexcept;
+    bool DispatchQueuedInxPhyGpuWork();
+    bool DispatchInxPhyGpuTopologies();
+    void RemoveQueuedInxPhyGpuTopology(PhysicsDomain &domain) noexcept;
+    [[nodiscard]] bool HasReadyInxPhyGpuBatch();
+    enum class GpuSceneBatchProgress
+    {
+        None,
+        Advanced,
+        Settled
+    };
+    GpuSceneBatchProgress AdvanceReadyInxPhyGpuBatch();
+    bool WaitForSubmittedFixedBatch(uint64_t timeoutNanoseconds);
+    bool DispatchInxPhyGpuFixed(bool collectPausedGroup);
+    void ServiceAdmittedGpuBatches();
+    /// Capture authored GPU topology at the pre-solver boundary.
+    [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
+    CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRestoredReactions = true) const;
+    bool AdvanceInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous);
+    bool ServiceInxPhyGpuEdits(PhysicsDomain &domain);
+    void CollectInxPhyGpuEdit(PhysicsDomain &domain, std::vector<PhysicsGpuSceneEdit> &edits);
+    bool DispatchQueuedInxPhyGpuEdits();
+    void DispatchInxPhyGpuEdits(std::vector<PhysicsGpuSceneEdit> edits);
+    void AcceptInxPhyGpuPublication(PhysicsDomain &,
+                                    std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication>,
+                                    bool numericalChange, const std::shared_ptr<PhysicsGpuRenderJob> &);
+    PhysicsGpuRenderPoses &EnsureGpuRenderPoses();
+    void AdvanceInxPhyGpuSource(physics::inxphygpu::InxPhyGpuSceneRuntime &runtime, bool synchronous) const;
+    void FinishFixed(PhysicsDomain &domain);
+    [[nodiscard]] PhysicsContactPublication::Policy CaptureContactPolicy(const PhysicsDomain &domain) const;
+    [[nodiscard]] std::shared_ptr<PhysicsGpuRenderJob> CaptureGpuRenderJob(PhysicsDomain &, bool numericalChange) const;
+    [[nodiscard]] std::shared_ptr<const PhysicsFixedMotionRows> CaptureGpuViewMotion() const;
+    void RunCpuControl(PhysicsDomain &domain) const;
+    void ApplyCpuControl(PhysicsDomain &domain) const;
+    void CaptureCpuPoses(PhysicsDomain &domain, bool fixed) const;
+    [[nodiscard]] Rigidbody *FindCpuPoseBody(const PhysicsDomain &domain, uint32_t id) const;
+    [[nodiscard]] Rigidbody *ResolveCpuPoseBody(const PhysicsDomain &domain, uint32_t id, PhysicsActorHandle actor,
+                                                PhysicsECSStore::RigidbodyHandle rigidbody) const;
+    void RebaseCpuPoseDescendants(const GameObject &parent) const;
+    void InvalidateBodyInterpolation(uint32_t bodyId) const;
+    [[nodiscard]] PhysicsPosePublication PublishCpuPoses(PhysicsDomain &domain, float alpha) const;
+    [[nodiscard]] bool ServicePresentationPoseReads(PhysicsDomain &domain, const std::vector<Rigidbody *> &bodies);
+    bool EnsureStaticBoundary(PhysicsDomain &domain, uint32_t bodyId);
+    void QueueStaticFixedMoves(PhysicsDomain &domain);
+    void SealStaticFixedMoves(PhysicsDomain &domain);
+    void AcceptStaticFixedMoves(PhysicsDomain &domain);
+    void RecordStaticPose(PhysicsDomain &domain, uint32_t bodyId, const glm::vec3 *position, const glm::quat *rotation,
+                          bool cancelMove);
+    bool EnsureStaticBoundaries(PhysicsDomain &domain);
+    bool AdvanceGpuJob(PhysicsDomain &domain, bool synchronous);
+    bool AdvanceGpuSceneBatch(PhysicsGpuSceneBatch &batch, bool synchronous);
+    void EnqueueGpuSceneBatch(const std::shared_ptr<PhysicsGpuSceneBatch> &batch);
+    void RetryCapacityBodyCreations(PhysicsDomain &domain);
+    [[nodiscard]] bool IsFixedPublicationHeld(const PhysicsDomain &domain) const noexcept;
+    void FlushAuthoring(PhysicsDomain &domain) const;
+    GpuPublicationReader &EnsureGpuPublicationReader();
+    void FreezeParticipantOutputs(PhysicsDomain &domain);
+    void SealSpatialQuery(PhysicsDomain &domain) const;
+    void PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &domains, bool poseOnly = false) const;
+    const physics::inxphygpu::InxPhyGpuFixedPublication &InxPhyGpuQueryPublication(const PhysicsDomain &domain) const;
+    [[nodiscard]] const physics::inxphygpu::InxPhyGpuFixedPublication &
+    ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const;
+    PhysicsRigidbodyBatchSource ExportRaycastBatch(const std::vector<physics::inxphygpu::InxPhyGpuRay> &,
+                                                   const physics::inxphygpu::InxPhyGpuDeviceRays *,
+                                                   const PhysicsDeviceRayOutputs &) const;
+    void ReadJointMotion(PhysicsDomain &domain, const std::vector<uint64_t> &ids, float *output,
+                         physics::inxphygpu::InxPhyGpuSceneJointKind kind) const;
+    [[nodiscard]] std::vector<Collider *> QueryColliders(PhysicsDomain &, const PhysicsQueryShape &, uint32_t layers,
+                                                         bool triggers) const;
+    [[nodiscard]] bool QueryClosestCast(PhysicsDomain &, const PhysicsQueryShape &, const glm::vec3 &direction,
+                                        float maximum, RaycastHit &, uint32_t layers, bool triggers) const;
+    [[nodiscard]] bool RunGpuShapeCast(PhysicsDomain &, const physics::inxphygpu::InxPhyGpuQueryVolume &,
+                                       const glm::vec3 &direction, float maximum, RaycastHit &,
+                                       const BoxCollider *swept = nullptr) const;
+    [[nodiscard]] PhysicsRigidbodyStateBatch
+    GatherRigidbodyStateRows(const std::vector<Rigidbody *> &, PhysicsStateFields, bool includeBoxes, bool triggers,
+                             const std::vector<PhysicsDeviceQueryOutput> &, bool sealed) const;
+    [[nodiscard]] bool CanQueueRigidbodyCommand(uint32_t bodyId, const Rigidbody &) const;
+    [[nodiscard]] Backend SelectBodyBackend(const PhysicsActorData &, const BodyRegistration *) const;
+    [[nodiscard]] bool NeedsBodyBindingChange(const PhysicsActorData &) const;
+    [[nodiscard]] bool RebindBody(PhysicsActorData &);
+    [[nodiscard]] uint32_t StageNewBody(const PhysicsActorData &, PhysicsActorHandle, Backend, bool resident);
+    void RetireStagedBody(PhysicsDomain &, uint32_t bodyId, const BodyRegistration &);
+    void StageActorModel(PhysicsActorData &actor, const PhysicsActorData &author,
+                         const std::function<void(PhysicsActorAuthoring &)> &edit = {});
+    void QueueBodyPose(uint32_t bodyId, const glm::vec3 *position, const glm::quat *rotation, bool cancelMove);
+    void QueueBodyVelocity(uint32_t bodyId, const glm::vec3 &velocity, bool angular);
+    void RequireGpuCommandOwner(PhysicsDomain &domain) const;
+    PhysicsTargetSource QueueGpuBodyCommand(PhysicsDomain &domain, const PhysicsBodyCommand &command,
+                                            const PhysicsTargetAuthor *author = nullptr);
+    PhysicsTargetSource QueueKinematicBodyCommand(uint32_t bodyId, const PhysicsBodyCommand::KinematicMove &,
+                                                  const PhysicsTargetAuthor * = nullptr);
+    [[nodiscard]] std::vector<std::pair<Transform *, Rigidbody *>>
+    CollectCpuPoseReads(const std::vector<Transform *> &transforms, bool worldSpace) const;
+    [[nodiscard]] PhysicsBodyMotionState ReadMotionState(PhysicsDomain &domain, uint32_t bodyId,
+                                                         PhysicsStateFields fields, bool *sleeping = nullptr) const;
+    void MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbodyStateBatch &batch,
+                               const PhysicsGpuBoxExport &boxes, PhysicsStateFields fields,
+                               bool storeCache = true) const;
+    [[nodiscard]] PhysicsDomain &ResolveStateSelectionWorld(const PhysicsRigidbodyStateSelection::World &world) const;
 
     bool m_initialized = false;
-
-    std::unique_ptr<JPH::TempAllocatorImpl> m_tempAllocator;
-    std::unique_ptr<InfernuxJoltJobSystemAdapter> m_jobSystem;
-    std::unique_ptr<JPH::PhysicsSystem> m_physicsSystem;
-
-    // Layer interfaces (must outlive PhysicsSystem)
-    struct LayerInterfaces;
-    std::unique_ptr<LayerInterfaces> m_layers;
-
-    // One owner and immutable shape-identity publication per native body.
-    // All Collider members share the Rigidbody actor and its query record.
-    struct BodyRecord
-    {
-        GameObject *gameObject = nullptr;
-        Rigidbody *rigidbody = nullptr;
-        bool hasRetiredShapeMembers = false;
-        std::vector<Collider *> members;
-        std::vector<QueryTargetIdentity> targets;
-        struct ShapeLeaf
-        {
-            uint32_t subShapeId = 0;
-            glm::vec3 center{0.0f};
-            glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
-            std::shared_ptr<const PhysicsShapeGeometry> geometry;
-        };
-        std::vector<ShapeLeaf> shapeLeaves;
-    };
-    void PublishBodyShapeGeometryUnlocked(uint32_t bodyId);
-    uint64_t m_nextShapeGeometryIdentity = 0;
-    void SetBodyActorOwner(uint32_t bodyId, const PhysicsActorData &actor);
-    std::unordered_map<uint32_t, BodyRecord> m_bodies;
-    struct RagdollAssembly;
-    std::unordered_map<uint64_t, std::shared_ptr<RagdollAssembly>> m_ragdolls;
-    uint64_t m_nextRagdollId = 1;
-    void InvalidateRagdollsForBody(uint32_t bodyId);
-    void InvalidateRagdollsForConstraint(const JPH::Constraint *constraint);
-    void UpdateRagdollCollision(const JPH::Constraint *constraint, bool enabled);
-    size_t m_retiredShapeBodyCount = 0;
-    // Queries acquire the read side after SceneManager has published pending
-    // transforms.  Fixed steps and every operation that changes query-visible
-    // body membership, pose, layer, sensor or shape acquire the write side.
-    // This turns query_generation into an epoch boundary rather than a
-    // best-effort before/after race detector.
-    mutable std::shared_mutex m_querySnapshotMutex;
-    std::atomic<uint64_t> m_queryGeneration{1};
+    bool m_exportGpuRenderPoses = true;
     std::thread::id m_ownerThreadId{};
-
-    struct ConstraintRecord
+    std::unique_ptr<CpuServices> m_cpuServices;
+    std::unique_ptr<rhi::ComputeHost> m_gpuHost;
+    std::shared_ptr<rhi::PreparedComputeBatch> m_startupGpuPrograms;
+    FrameWorkOwner *m_gpuWork = nullptr;
+    std::unique_ptr<GpuPublicationReader> m_gpuPublicationReader;
+    std::unique_ptr<PhysicsGpuRenderPoses> m_gpuRenderProgram;
+    // Live component ownership is independent of a backend's numerical slots
+    // and immutable publications, which may outlive a retired component.
+    static constexpr uint32_t kBodyChunkBits = 12;
+    static constexpr uint32_t kBodyChunkSize = 1u << kBodyChunkBits;
+    static constexpr uint32_t kBodyChunkCount = 256;
+    static constexpr uint32_t kFastBodyDirectoryLimit = kBodyChunkSize * kBodyChunkCount; // 1M direct O(1) body IDs
+    struct BodyDirectorySlot
     {
-        PhysicsConstraintOwner &owner;
-        JPH::Constraint *constraint = nullptr;
-        uint32_t bodyIdA = 0xFFFFFFFF;
-        uint32_t bodyIdB = 0xFFFFFFFF;
-        bool ignoresCollision = false;
-        glm::vec3 anchorA{0.0f};
-        glm::vec3 anchorB{0.0f};
-        glm::vec3 collapsedOffsetA{0.0f};
-        glm::vec3 collapsedOffsetB{0.0f};
-        glm::vec3 scaleA{1.0f};
-        glm::vec3 scaleB{1.0f};
+        std::atomic<PhysicsDomain *> domain{nullptr};
+        std::atomic<BodyRegistration *> registration{nullptr};
     };
-    void CaptureConstraintAnchors(ConstraintRecord &record, const glm::vec3 &localAnchor,
-                                  const glm::vec3 &connectedLocalAnchor);
-    uint64_t CreateTwoBodyConstraint(PhysicsConstraintOwner &owner, uint32_t bodyIdA, uint32_t bodyIdB,
-                                     const JPH::TwoBodyConstraintSettings &settings, const glm::vec3 &localAnchor,
-                                     bool enableCollision, const glm::vec3 &connectedLocalAnchor = glm::vec3(0.0f));
-    void UpdateConstraintScale(ConstraintRecord &record, uint32_t bodyId, const glm::vec3 &scale);
-    void ActivateConstraintBodies(const ConstraintRecord &record);
-    void ReplaceConstraint(ConstraintRecord &record, JPH::Constraint *replacement);
-    void UpdateConstraintCollision(ConstraintRecord &record, bool enableCollision);
-    std::unordered_map<uint64_t, ConstraintRecord> m_constraints;
-    uint64_t m_nextConstraintId = 1;
-
-    // Dense active-body union produced by the latest completed Step().
-    std::vector<uint32_t> m_poseReadbackBodyIds;
-
-    // Full Jolt IDs explicitly configured for each CCD contract. Plain
-    // Continuous uses an engine-owned static-only sweep; ContinuousDynamic
-    // keeps Jolt LinearCast and adds relative dynamic-pair subdivision.
-    std::unordered_set<uint32_t> m_staticContinuousBodyIds;
-    std::unordered_set<uint32_t> m_continuousBodyIds;
-    size_t m_lastDynamicCCDSplitCount = 0;
-    float m_previousSolverStepDuration = 0.0f;
-
-    /// Bodies whose velocity was authored by a MoveKinematic-style target
-    /// move. See MoveBodyKinematic / MoveStaticBodyWithVelocity.
-    struct KinematicMoveState
+    struct BodyDirectoryChunk
     {
-        glm::vec3 targetPosition{0.0f};
-        glm::quat targetRotation{1.0f, 0.0f, 0.0f, 0.0f};
-        bool movedThisStep = true;  ///< Received a target since the last Step().
-        bool restoreStatic = false; ///< Body is a collider-only static, temporarily kinematic.
-        int idleSteps = 0;          ///< Steps elapsed without a new target.
+        std::array<BodyDirectorySlot, kBodyChunkSize> slots{};
     };
-    std::unordered_map<uint32_t, KinematicMoveState> m_kinematicMoveStates;
-
-    // Contact listener for collision/trigger callbacks
-    std::unique_ptr<InxContactListener> m_contactListener;
-    bool m_contactEventStreamEnabled = false;
-    bool m_dispatchingContacts = false;
-    bool m_contactEventStreamIncludeTriggers = false;
-    bool m_contactImpulseStreamEnabled = false;
-    std::vector<ContactImpulse> m_contactImpulses;
+    mutable std::array<std::atomic<BodyDirectoryChunk *>, kBodyChunkCount> m_bodyChunks{};
+    mutable std::shared_mutex m_overflowBodyMutex;
+    std::unordered_map<uint32_t, std::pair<PhysicsDomain *, BodyRegistration *>> m_overflowBodies;
+    mutable std::shared_mutex m_jointDomainsMutex;
+    std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
+    mutable std::mutex m_domainsMutex;
+    std::unordered_set<PhysicsDomain *> m_domains;
+    std::vector<PhysicsDomain *> m_pendingGpuTopologies;
+    std::vector<PhysicsGpuSceneEdit> m_pendingGpuEdits;
+    std::vector<PhysicsDomain *> m_pendingGpuFixed;
+    std::vector<std::shared_ptr<PhysicsGpuSceneBatch>> m_runningGpuBatches;
+    mutable std::unique_ptr<physics::inxphygpu::InxPhyGpuPairQuery> m_gpuPairQuery;
 };
 
 } // namespace infernux

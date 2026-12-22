@@ -28,9 +28,9 @@ catalogs change only after the actual artifacts have been published.
 1. Update the source release identities, both README badges/citations and the
    bilingual changelogs before building; the README is embedded in wheel metadata.
    Build and test the versioned engine using the desktop and Player workflows.
-2. Publish each platform plugin's matching precompiled payload from its own
-   repository. A workflow-only repair can recover publication of an existing
-   tagged payload without changing that tag.
+2. Keep the platform plugin submodule revisions pinned. The engine release
+   workflow builds the platform packages from that revision. The Windows
+   package must come from the job that signs the Player runtime DLL.
 3. Run **Publish Official Plugins**. It reads the exact versions in
    `official-registry.json`, downloads their GitHub release assets, and uploads
    them through the shared R2 publisher. An optional reference publishes one
@@ -38,9 +38,9 @@ catalogs change only after the actual artifacts have been published.
    the complete registry last.
    Every advertised package, including unchanged editor tools, must be available
    before the public registry is updated.
-4. Run **Publish Infernux Release** to build, test, and publish. Enable
-   `sign_windows_release` only after the release certificate is issued and the
-   configuration below is complete.
+4. Run **Publish Infernux Release** to build, test, and publish. Windows
+   signing is enabled by default for this workflow. Before dispatch, confirm
+   the production thumbprint and token configuration below.
    Unsigned releases are explicitly disclosed. A prewritten draft requires
    `replace_existing_release=true`.
 5. The publisher uploads wheels to PyPI, Hub assets to GitHub/R2, publishes the
@@ -62,13 +62,21 @@ its exact upload destination in the R2 worker before publishing the registry.
 ### Windows signing setup
 
 SignPath project `Infernux`, organization
-`a6c4508c-c43a-4faf-a209-f8198c94a171`, uses two artifact configurations:
-`hub` and `installer`. Their exact XML definitions are in `signpath/` beside
-this document. The GitHub artifact is a ZIP even when it contains one EXE.
-Both configurations restrict the executable name, product name `Infernux`,
-and Windows product version. They do not sign third-party DLLs or engine wheels.
-`hub` is the default configuration; the obsolete unrestricted `initial`
-configuration is inactive. CI always selects its configuration explicitly.
+`a6c4508c-c43a-4faf-a209-f8198c94a171`, needs three artifact configurations.
+In the SignPath project, match each slug to its XML and enable the correct
+configuration for both the test and production signing policies.
+
+| Slug | Definition | Windows product version |
+| --- | --- | --- |
+| `hub` | [Infernux Hub.exe](signpath/hub.xml) | Hub version including revision |
+| `installer` | [Hub installer](signpath/installer.xml) | Same as Hub |
+| `player-host` | [InfernuxPlayer.dll](signpath/player-host.xml) | Engine base version followed by `.0` |
+
+The GitHub artifact is a ZIP containing one named EXE or DLL. Each rule checks
+the product name `Infernux` and version. CI specifies the slug explicitly.
+Keep the unrestricted `initial` configuration disabled. The Player DLL
+request comes from this repository's platform build and takes only the
+`version` parameter. No game files are uploaded for signing.
 
 Repository configuration:
 
@@ -85,14 +93,20 @@ Repository configuration:
   the SignPath GitHub App is needed only if audit-log evaluation is required;
   it is not a prerequisite for submitting builds with the GitHub action.
 
-First run **Test Windows Code Signing**. It builds only the Hub/installer,
+First run **Test Windows Code Signing**. It builds the Hub, installer and Windows Player,
 uses `test-signing`, and retains explicitly labelled test artifacts for seven
 days. It has no release, PyPI, R2 or catalog publishing step. On its disposable
 Windows runner only, verification temporarily trusts the exact pinned test
 certificate and removes that trust afterward. It never changes a user's trust
 store. Test signing must pass before enabling a signed public release.
 
-The shared build action uses this ordering:
+For a production check without publication, dispatch **Desktop Release And Tests**
+from `main` or `master` with `sign_windows_release=true`, `publish_release=false`
+and `hub_only=false`. This still requests real signatures. Verify the source
+commit and the three artifacts in SignPath before granting approval. The
+public release workflow signs its own fresh build.
+
+The Hub build action follows these steps.
 
 1. Build the Hub and submit it to SignPath.
 2. Verify the pinned certificate, timestamp, product metadata, and preservation
@@ -103,12 +117,26 @@ The shared build action uses this ordering:
 4. Build the installer, then submit and verify the installer signature.
 5. Upload the final distribution without further changes.
 
-The current release policy requires the maintainer to approve each of these
-two requests. Each request waits for up to one hour. A failure, denial or timeout
-stops the build; it does not silently fall back to an unsigned release. No
+The Windows platform job signs `InfernuxPlayer.dll` after building the Player.
+The `player-host` configuration must select this DLL, even if a previous
+configuration selected an EXE. The plugin verifier checks the signed DLL
+against the verified build and requires an unsigned `InfernuxPlayerHost.exe`.
+
+**Build Settings → Icon** controls the game EXE, window and taskbar. The editor
+copies the launcher template to `<Game>.exe` and embeds the project icon there.
+It checks that `<Game>_Data/Runtime/InfernuxPlayer.dll` matches the plugin byte
+for byte. Ship both the EXE and its complete data directory. The DLL contains
+the Player startup and interpreter host. Its signature covers only that DLL.
+The generated EXE is unsigned even when using the default icon. Publishers
+requiring a verified publisher on their EXE should sign the final EXE after
+export and before packaging or generating distribution checksums.
+
+The maintainer approves three release requests. Each request waits for up
+to one hour. A failure, denial or timeout stops the build. No
 automated step approves requests on behalf of the maintainer.
 
-Publication independently checks the actual installer and archived Hub on
+Publication independently checks the installer, archived Hub and the
+Player runtime DLL extracted from the assembled Windows plugin on
 Windows. It rejects test signatures even if someone selects unsigned publishing.
 Only the latest attempt of a successful official desktop build is accepted;
 the one-click release may publish its own run after its prerequisite jobs pass.
@@ -123,9 +151,13 @@ download after uploading. Publication is serialized; do not run independent
 upload clients concurrently against the same keys. No existing public release
 is re-signed in place: bump the wheel build number for its signed successor.
 
-As of 2026-10-03, the release certificate is **CSR PENDING**. The test certificate
-is available; creating the integration does not itself issue the release
-certificate. Only SignPath can finish that external step.
+SignPath Foundation has issued the Infernux release certificate. Copy its
+40-character thumbprint from the production certificate in SignPath to the
+release variable above (hex digits only). Keep the private key in SignPath.
+Confirm the linked project, build origin and file names when approving all three
+requests. Verify each returned Authenticode signature before publication.
+The DLL signature does not extend to the game EXE, scripts, mods, assets
+or other native libraries.
 
 ### Upload service
 

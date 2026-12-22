@@ -8,6 +8,7 @@ import glob
 import importlib
 import importlib.machinery
 import importlib.util
+from inspect import isabstract
 import os
 import sys
 
@@ -38,9 +39,6 @@ def _register_native_search_dir(path: str) -> None:
     if sys.platform == "win32":
         handle = os.add_dll_directory(_native_loader_path(norm))
         _dll_dir_handles.append(handle)
-        path_entries = os.environ.get("PATH", "").split(";") if os.environ.get("PATH") else []
-        if norm not in path_entries:
-            os.environ["PATH"] = norm + (";" + os.environ["PATH"] if os.environ.get("PATH") else "")
     elif sys.platform == "darwin":
         dyld_path = os.environ.get("DYLD_LIBRARY_PATH", "")
         parts = dyld_path.split(":") if dyld_path else []
@@ -128,6 +126,10 @@ def _export_native_module(module) -> None:
 
 def _iter_dev_native_search_dirs():
     repo_root = os.path.abspath(os.path.join(lib_dir, "..", "..", ".."))
+    if lib_dir != os.path.join(repo_root, "python", "infernux", "lib") or not os.path.isfile(
+        os.path.join(repo_root, "CMakeLists.txt")
+    ):
+        return
     build_root = os.path.join(repo_root, "out", "build")
     configs = ("RelWithDebInfo", "Release", "Debug")
 
@@ -166,7 +168,6 @@ _SYSTEM_DLL_CHECKS = (
 
 _ENGINE_DLLS = (
     "SDL3.dll",
-    "assimp.dll",
     "Jolt.dll",
 )
 
@@ -306,6 +307,9 @@ except (ModuleNotFoundError, ImportError, OSError) as _initial_native_error:
         _raise_native_import_error(_last_native_error)
 
 _export_native_module(_native_module)
+# Cooked programs and runtime libraries belong to the selected binary build,
+# including preset builds loaded from a source checkout.
+lib_dir = native_dir
 
 from ._Infernux import (
     AssetRegistry, CollisionInfo, GameObject, InvalidNativeObjectError,
@@ -320,6 +324,8 @@ _collect_scene_resource_dependencies = (
     _native_module._collect_scene_resource_dependencies
 )
 _schedule_scene_document_read = _native_module._schedule_scene_document_read
+_resolve_imported_scene_meshes = _native_module._resolve_imported_scene_meshes
+_cook_scene_mesh_artifacts = _native_module._cook_scene_mesh_artifacts
 _pump_inline_jobs = _native_module._pump_inline_jobs
 
 # `import *` skips underscore-prefixed names.  Re-export internal C++
@@ -327,6 +333,7 @@ _pump_inline_jobs = _native_module._pump_inline_jobs
 # works for the Python-side CDS bridge and batch API.
 for _internal_name in (
     "_cds_register_class",
+    "_cds_retire_class",
     "_cds_register_field",
     "_cds_schema_begin",
     "_cds_schema_prepare_class",
@@ -389,11 +396,14 @@ _native_game_object_get_component = GameObject.get_component
 _native_game_object_get_components = GameObject.get_components
 _native_game_object_get_component_in_children = GameObject.get_component_in_children
 _native_game_object_get_component_in_parent = GameObject.get_component_in_parent
+
+
 def _native_game_object_instantiate(
     original,
     parent=None,
     instantiate_in_world_space=False,
-    configure_created=None,
+    position=None,
+    rotation=None,
 ):
     scene = parent.scene if parent is not None else original.scene
     if scene is None:
@@ -405,12 +415,52 @@ def _native_game_object_instantiate(
         original,
         parent,
         instantiate_in_world_space=instantiate_in_world_space,
-        configure_created=configure_created,
+        position=position,
+        rotation=rotation,
     )
 
 
 def _call_native_game_object(method_name: str, native_method, game_object, *args):
     return native_method(game_object, *args)
+
+
+def _game_object_deserialize_document(self, document, *, remap_local_ids=False):
+    """Replace this subtree only after its complete candidate is admitted.
+
+    The target GameObject and Transform retain their logical identities.
+    By default, document identities are preserved and its root must match this
+    target. Use ``remap_local_ids=True`` for a newly generated graph: positive
+    source-local IDs are remapped to fresh child/component identities. Authored
+    active/enabled states are retained. No physics step is run by this call.
+    """
+    from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
+    from infernux.components.value_ownership import scene_owner, value_world
+    from infernux.engine.component_restore import deserialize_game_object_document_transactionally
+
+    assert_runtime_owner_thread()
+    if not isinstance(document, dict):
+        raise TypeError("deserialize_document requires an ObjectGraph dictionary")
+    if type(remap_local_ids) is not bool:
+        raise TypeError("remap_local_ids must be a bool")
+    scene = self.scene
+    if scene is None:
+        raise RuntimeError("deserialize_document requires a GameObject attached to a Scene")
+    if not remap_local_ids:
+        def require_published_ids(node):
+            if "local_id" in node:
+                raise ValueError("Source-local object IDs require remap_local_ids=True")
+            for child in node.get("children", ()):
+                require_published_ids(child)
+
+        require_published_ids(document)
+        transform = document.get("transform")
+        if (document.get("id") != int(self.id) or not isinstance(transform, dict) or
+                transform.get("component_id") != int(self.transform.component_id)):
+            raise ValueError("In-place document root identities must match the target; "
+                             "use remap_local_ids=True for source-local identities")
+    with value_world(scene_owner(scene)):
+        return bool(deserialize_game_object_document_transactionally(
+            self, document, preserve_document_ids=not remap_local_ids))
 
 
 def _is_vector3_like(value) -> bool:
@@ -599,11 +649,15 @@ def _game_object_instantiate(original, *args, **kwargs):
                 stack.extend(current.get_children())
             return False
 
-        # Pure-native hierarchies use one owner-thread transaction: capacity
-        # reservation and renderer publication are coalesced, while every
-        # returned item remains a normal independent GameObject.
-        if source_kind == "game_object" and not _contains_python_components(source):
+        if source_kind == "game_object":
             destination = parent.scene if parent is not None else source.scene
+            if _contains_python_components(source):
+                from infernux.engine.component_restore import clone_game_objects_transactionally
+
+                result = clone_game_objects_transactionally(
+                    destination, source, positions, rotations, scales, parent, instantiate_in_world_space,
+                )
+                return result if return_objects else len(result)
             result = destination._clone_game_objects(
                 source,
                 positions,
@@ -615,13 +669,11 @@ def _game_object_instantiate(original, *args, **kwargs):
             )
             return list(result) if return_objects else int(result)
 
-        # Python-backed components retain the existing transactional preflight
-        # and publication contract. This path is intentionally correctness
-        # first; native-only high-volume geometry takes the fast path above.
         result = []
         for index in range(positions.shape[0]):
             position = Vector3(*map(float, positions[index]))
             rotation = None if rotations is None else quatf(*map(float, rotations[index]))
+            local_scale = None if scales is None else Vector3(*map(float, scales[index]))
             scalar_kwargs = {
                 "position": position,
                 "parent": parent,
@@ -632,8 +684,8 @@ def _game_object_instantiate(original, *args, **kwargs):
             instance = _game_object_instantiate(original, **scalar_kwargs)
             if instance is None:
                 continue
-            if scales is not None:
-                instance.transform.local_scale = Vector3(*map(float, scales[index]))
+            if local_scale is not None:
+                instance.transform.local_scale = local_scale
             result.append(instance)
         return result if return_objects else len(result)
 
@@ -652,7 +704,7 @@ def _game_object_instantiate(original, *args, **kwargs):
             source,
             parent,
             instantiate_in_world_space,
-            _configure_created,
+            configure_created=_configure_created,
         )
     else:
         if source is None:
@@ -663,7 +715,8 @@ def _game_object_instantiate(original, *args, **kwargs):
             source,
             parent,
             instantiate_in_world_space,
-            _configure_created,
+            position,
+            rotation,
         )
 
     if instance is None:
@@ -736,11 +789,13 @@ def _find_python_components_by_name(game_object, type_name: str):
 def _wrap_builtin_component(game_object, wrapper_cls, cpp_component):
     if cpp_component is None:
         return None
+    if isabstract(wrapper_cls) or not wrapper_cls._cpp_type_name:
+        return _wrap_native_builtin_component(cpp_component)
     return wrapper_cls._get_or_create_wrapper(cpp_component, game_object)
 
 
 def _wrap_builtin_component_list(game_object, wrapper_cls, cpp_components):
-    return [wrapper_cls._get_or_create_wrapper(component, game_object) for component in cpp_components]
+    return [_wrap_builtin_component(game_object, wrapper_cls, component) for component in cpp_components]
 
 
 def _wrap_native_builtin_component(component):
@@ -786,7 +841,7 @@ RaycastHit.rigidbody = property(_raycast_rigidbody)
 
 
 _native_scene_main_camera = Scene.main_camera
-_native_scene_effective_game_camera = Scene.effective_game_camera
+_get_native_game_camera = Scene.effective_game_camera.fget
 _native_scene_active_game_cameras = Scene.active_game_cameras
 
 
@@ -803,7 +858,7 @@ def _scene_set_main_camera(self, camera):
 
 
 def _scene_effective_game_camera(self):
-    return _wrap_native_builtin_component(_native_scene_effective_game_camera.__get__(self))
+    return _wrap_native_builtin_component(_get_native_game_camera(self))
 
 
 def _scene_active_game_cameras(self):
@@ -825,6 +880,20 @@ Scene.active_game_cameras = property(
 )
 
 
+def _record_component_dependency(component):
+    """A script result creates the same source edge as an obtained service."""
+    provider = getattr(component, "_reload_owner", None)
+    if provider is not None:
+        from infernux.engine.reload.owners import current_owner
+
+        consumer = current_owner()
+        if (consumer is not None and consumer.coordinator is not None
+                and consumer.coordinator is provider.coordinator
+                and consumer.source_owner is not provider.source_owner):
+            consumer.coordinator.record_owner_dependency(consumer, provider)
+    return component
+
+
 def _resolve_public_component(component):
     if component is None:
         return None
@@ -832,14 +901,14 @@ def _resolve_public_component(component):
     py_component_getter = getattr(component, "get_py_component", None)
     if callable(py_component_getter):
         try:
-            return py_component_getter()
+            return _record_component_dependency(py_component_getter())
         except InvalidNativeObjectError:
             return None
 
     if _resolve_builtin_wrapper(type(component)) is not None:
         return _wrap_native_builtin_component(component)
 
-    return component
+    return _record_component_dependency(component)
 
 
 def _unwrap_component_argument(game_object, component):
@@ -863,7 +932,9 @@ def _game_object_add_component(self, component_type):
 
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is not None:
-        cpp_type_name = getattr(builtin_wrapper_cls, "_cpp_type_name", builtin_wrapper_cls.__name__)
+        cpp_type_name = builtin_wrapper_cls._cpp_type_name
+        if isabstract(builtin_wrapper_cls) or not cpp_type_name:
+            raise TypeError(f"Cannot add abstract component {builtin_wrapper_cls.__name__}")
         cpp_component = _call_native_game_object(
             "add_component", _native_game_object_add_component, self, cpp_type_name
         )
@@ -875,14 +946,14 @@ def _game_object_add_component(self, component_type):
 def _game_object_get_component(self, component_type):
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is not None:
-        cpp_type_name = getattr(builtin_wrapper_cls, "_cpp_type_name", builtin_wrapper_cls.__name__)
+        cpp_type_name = builtin_wrapper_cls._cpp_type_name or builtin_wrapper_cls.__name__
         cpp_component = self.get_cpp_component(cpp_type_name)
         return _wrap_builtin_component(self, builtin_wrapper_cls, cpp_component)
 
     if isinstance(component_type, str):
         python_component = _find_python_component_by_name(self, component_type)
         if python_component is not None:
-            return python_component
+            return _record_component_dependency(python_component)
 
     python_component_cls = _resolve_python_component_class(component_type)
     if python_component_cls is not None:
@@ -892,9 +963,11 @@ def _game_object_get_component(self, component_type):
 
     resolved_type_name = getattr(component_type, "_cpp_type_name", "") or getattr(component_type, "__name__", "")
     if resolved_type_name:
-        return _call_native_game_object("get_component", _native_game_object_get_component, self, resolved_type_name)
+        return _record_component_dependency(
+            _call_native_game_object("get_component", _native_game_object_get_component, self, resolved_type_name))
 
-    return _call_native_game_object("get_component", _native_game_object_get_component, self, component_type)
+    return _record_component_dependency(
+        _call_native_game_object("get_component", _native_game_object_get_component, self, component_type))
 
 
 def _python_component_matches_type(component, component_type) -> bool:
@@ -914,10 +987,10 @@ def _python_component_matches_type(component, component_type) -> bool:
 def _game_object_get_py_component(self, component_type):
     component = _native_game_object_get_py_component(self, component_type)
     if component is not None:
-        return component
+        return _record_component_dependency(component)
     for candidate in self.get_py_components() or ():
         if _python_component_matches_type(candidate, component_type):
-            return candidate
+            return _record_component_dependency(candidate)
     return None
 
 
@@ -933,14 +1006,14 @@ def _game_object_get_components(self, component_type=None):
 
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is not None:
-        cpp_type_name = getattr(builtin_wrapper_cls, "_cpp_type_name", builtin_wrapper_cls.__name__)
+        cpp_type_name = builtin_wrapper_cls._cpp_type_name or builtin_wrapper_cls.__name__
         cpp_components = self.get_cpp_components(cpp_type_name)
         return _wrap_builtin_component_list(self, builtin_wrapper_cls, cpp_components)
 
     if isinstance(component_type, str):
         python_components = _find_python_components_by_name(self, component_type)
         if python_components:
-            return python_components
+            return [_record_component_dependency(component) for component in python_components]
 
     python_component_cls = _resolve_python_component_class(component_type)
     if python_component_cls is not None:
@@ -950,7 +1023,7 @@ def _game_object_get_components(self, component_type=None):
             if _python_component_matches_type(component, python_component_cls)
         ]
         if python_components:
-            return python_components
+            return [_record_component_dependency(component) for component in python_components]
 
     if isinstance(component_type, str):
         return self.get_cpp_components(component_type)
@@ -971,7 +1044,7 @@ def _game_object_get_component_in_children(self, component_type, include_inactiv
     )
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is None and result is not None:
-        return result
+        return _record_component_dependency(result)
     python_component_cls = _resolve_python_component_class(component_type)
     if builtin_wrapper_cls is None and python_component_cls is not None:
         def find_python_component(current):
@@ -1002,7 +1075,7 @@ def _game_object_get_component_in_parent(self, component_type, include_inactive=
     )
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is None and result is not None:
-        return result
+        return _record_component_dependency(result)
     python_component_cls = _resolve_python_component_class(component_type)
     if builtin_wrapper_cls is None and python_component_cls is not None:
         current = self
@@ -1047,16 +1120,49 @@ def _game_object_get_remove_component_blockers(self, component):
     )
 
 
+def _game_object_try_get_component(self, component_type):
+    component = _game_object_get_component(self, component_type)
+    return (component is not None, component)
+
+
+def _game_object_get_components_in_children(self, component_type=None, include_inactive=False):
+    results = []
+
+    def _collect(current):
+        if not include_inactive and not current.is_active_in_hierarchy():
+            return
+        results.extend(_game_object_get_components(current, component_type))
+        for child in current.get_children() or ():
+            _collect(child)
+
+    _collect(self)
+    return results
+
+
+def _game_object_get_components_in_parent(self, component_type=None, include_inactive=False):
+    results = []
+    current = self
+    while current is not None:
+        if include_inactive or current.is_active_in_hierarchy():
+            results.extend(_game_object_get_components(current, component_type))
+        current = current.get_parent()
+    return results
+
+
 GameObject.add_component = _game_object_add_component
 GameObject.remove_component = _game_object_remove_component
 GameObject.can_remove_component = _game_object_can_remove_component
 GameObject.get_remove_component_blockers = _game_object_get_remove_component_blockers
 GameObject.get_py_component = _game_object_get_py_component
 GameObject.get_component = _game_object_get_component
+GameObject.try_get_component = _game_object_try_get_component
 GameObject.get_components = _game_object_get_components
 GameObject.get_component_in_children = _game_object_get_component_in_children
+GameObject.get_components_in_children = _game_object_get_components_in_children
 GameObject.get_component_in_parent = _game_object_get_component_in_parent
+GameObject.get_components_in_parent = _game_object_get_components_in_parent
 GameObject.instantiate = staticmethod(_game_object_instantiate)
+GameObject.deserialize_document = _game_object_deserialize_document
 
 
 def _game_object_self_alias(self):

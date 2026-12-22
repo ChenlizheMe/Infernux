@@ -10,7 +10,7 @@ import sys
 import uuid
 
 # ── Player mode detection ───────────────────────────────────────────
-# Set by the Nuitka boot script BEFORE any Infernux imports.
+# The Nuitka bootstrap sets this before importing Infernux.
 # Guards editor-only imports to keep standalone builds fast and lean.
 _PLAYER_MODE = os.environ.get("_INFERNUX_PLAYER_MODE")
 
@@ -106,16 +106,13 @@ def release_engine(project_path: str, engine_log_level=LogLevel.Info):
             "Complete the pending dependency installation by opening this project "
             "from Hub or running 'python -m infernux_editor <project>'."
         )
-    from .bootstrap import EditorBootstrap, _signal_progress
-
-    from .library_sync import sync_resources
-    # The launcher splash must become informative before project mirroring,
-    # which may touch many files on a cold machine.  Previously the first
-    # progress message arrived only after this work had already blocked.
-    _signal_progress(0, 13, "Synchronizing engine resources…")
     lock_path, lock_token = _acquire_project_lock(project_path, "editor")
     bootstrap = None
     try:
+        from .bootstrap import EditorBootstrap, _TOTAL_STEPS, _signal_progress
+        from .library_sync import sync_resources
+
+        _signal_progress(0, _TOTAL_STEPS, "Synchronizing engine resources…")
         sync_resources(project_path)
         _resources.activate_library(project_path)
         bootstrap = EditorBootstrap(project_path, engine_log_level)
@@ -154,8 +151,13 @@ def _load_player_build_manifest(project_path: str) -> dict[str, object]:
 
     manifest_path = os.path.join(project_path, "BuildManifest.json")
     try:
-        with open(manifest_path, "r", encoding="utf-8") as stream:
-            manifest = json.load(stream)
+        if os.environ.get("_INFERNUX_PLAYER_VFS_PROJECT_ROOT"):
+            from infernux.engine.platform_player_bootstrap import read_player_build_manifest
+
+            manifest = read_player_build_manifest(os.environ["_INFERNUX_PLAYER_DATA_ROOT"])
+        else:
+            with open(manifest_path, "r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Player package has no BuildManifest.json: {manifest_path}"
@@ -217,14 +219,13 @@ def _load_player_build_manifest(project_path: str) -> dict[str, object]:
     return manifest
 
 
-def run_player(project_path: str, engine_log_level=LogLevel.Info):
+def run_player(project_path: str, engine_log_level=LogLevel.Info, *, _prepare_runtime_modules=None):
     """Launch Infernux in standalone player mode (no editor chrome).
 
     Opens the first scene declared by BuildManifest.json, applies its display
     mode (fullscreen borderless or windowed with a custom resolution), and
-    reveals the window after runtime startup.
-    A project-configured splash remains optional and Play starts after it has
-    finished; the engine does not impose a default loading window.
+    reveals the window for the startup splash or a black background while
+    the initial scene and GPU pipelines finish preparing.
     """
     from infernux.application import Application
     from .player_bootstrap import PlayerBootstrap
@@ -285,18 +286,18 @@ def run_player(project_path: str, engine_log_level=LogLevel.Info):
             window_icon=window_icon,
             window_resizable=window_resizable,
             render_output=manifest["render_output"],
+            gpu_physics=manifest.get("gpu_physics"),
         )
-        bootstrap.run()
+        bootstrap.run(prepare_runtime_modules=_prepare_runtime_modules)
         bootstrap.engine._set_process_owned_exit()
 
-        bootstrap.engine.set_window_title(title)
-        if display_mode == "fullscreen_borderless":
-            bootstrap.engine.set_fullscreen(True)
-        bootstrap.engine.set_window_icon(window_icon)
+        if not bootstrap.engine.get_native_engine().exit_requested:
+            bootstrap.engine.set_window_title(title)
+            bootstrap.engine.set_window_icon(window_icon)
 
-        _signal_engine_loaded()
-        bootstrap.engine.show()
-        bootstrap.engine.run()
+            _signal_engine_loaded()
+            bootstrap.engine.show()
+            bootstrap.engine.run()
         exit_code = Application._requested_exit_code()
     finally:
         if lock_path and lock_token:

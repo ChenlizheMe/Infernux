@@ -21,9 +21,7 @@ const rootRouteBudgets = new Map([
   // These routes ship the fixed local GSAP + ScrollTrigger runtime so their
   // first view remains deterministic and animation-ready without a CDN.
   ["index.html", 640 * 1024],
-  ["tutorials.html", 650 * 1024],
   ["start.html", 500 * 1024],
-  ["learn.html", 500 * 1024],
   ["roadmap.html", 620 * 1024],
   ["changelog.html", 500 * 1024],
   ["community.html", 480 * 1024],

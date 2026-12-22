@@ -3,7 +3,10 @@
 #include <core/log/InxLog.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetDependencyGraph.h>
+#include <function/resources/AssetFormatRegistry.h>
+#include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <function/resources/ShaderAsset/ShaderAsset.h>
 
 #include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/InxPath.h>
@@ -34,9 +37,12 @@ ShaderAssetReference EnrichShaderReference(ShaderAssetReference reference, Asset
     // for display, but is never used to recover identity or locate an asset.
     // A GUID-less shader_id denotes a symbolic built-in shader program and
     // deliberately contributes no AssetDatabase dependency edge.
-    const std::string resolvedPath = reference.guid.empty() ? std::string{} : database->GetPathFromGuid(reference.guid);
-
-    if (!resolvedPath.empty()) {
+    if (!reference.guid.empty()) {
+        const auto resolvedPath = database->GetPathFromGuid(reference.guid);
+        if (resolvedPath.empty())
+            throw std::runtime_error("Material shader GUID is unavailable: " + reference.guid);
+        if (const auto error = database->GetImportError(reference.guid); !error.empty())
+            throw std::runtime_error("Material shader dependency failed: " + resolvedPath + ": " + error);
         reference.pathHint = resolvedPath;
 
         const auto meta = database->GetMetaByPath(resolvedPath);
@@ -57,20 +63,13 @@ ShaderAssetReference EnrichShaderReference(ShaderAssetReference reference, Asset
 
 } // namespace
 
-bool MaterialLoader::PrepareDocument(InxMaterial &staged, const std::string &filePath, AssetDatabase *adb)
+void MaterialLoader::PrepareDocument(InxMaterial &staged, const std::string &filePath, AssetDatabase *adb)
 {
-    try {
-        if (!staged.ApplyDocument(ReadAssetDocument(filePath)))
-            return false;
-        // Resolve on the unpublished candidate. Public shader setters would
-        // notify routing and reset authorship before the complete edit is valid.
-        staged.m_vertexShader = EnrichShaderReference(staged.m_vertexShader, adb, "vertex");
-        staged.m_fragmentShader = EnrichShaderReference(staged.m_fragmentShader, adb, "fragment");
-        return true;
-    } catch (const std::exception &error) {
-        INXLOG_ERROR("MaterialLoader: invalid document '", filePath, "': ", error.what());
-        return false;
-    }
+    staged.ApplyDocument(ReadAssetDocument(filePath));
+    // Resolve on the unpublished candidate. Public shader setters would
+    // notify routing and reset authorship before the complete edit is valid.
+    staged.m_vertexShader = EnrichShaderReference(staged.m_vertexShader, adb, "vertex");
+    staged.m_fragmentShader = EnrichShaderReference(staged.m_fragmentShader, adb, "fragment");
 }
 
 // =============================================================================
@@ -88,10 +87,9 @@ RuntimeAssetPayload MaterialLoader::Load(const std::string &filePath, const std:
     // Disk identity is known before publication, including on a worker. It must
     // never be enrolled in the owner-thread-only runtime material registry.
     material->SetGuid(guid);
-    if (!PrepareDocument(*material, filePath, adb))
-        return nullptr;
+    PrepareDocument(*material, filePath, adb);
 
-    // Identity — authoritative source is .meta / AssetDatabase, NOT JSON
+    // Read the asset GUID from the load context and its metadata.
     material->SetFilePath(filePath);
     material->SetName(FromFsPath(ToFsPath(filePath).stem()));
 
@@ -113,8 +111,8 @@ bool MaterialLoader::Reload(const RuntimeAssetPayload &existing, const std::stri
     }
 
     InxMaterial staged(*mat);
-    if (!PrepareDocument(staged, filePath, adb))
-        return false;
+    PrepareDocument(staged, filePath, adb);
+    staged.PrepareShaderDefaults();
     staged.m_name = mat->GetName();
     mat->PublishDocument(std::move(staged));
 
@@ -139,8 +137,7 @@ std::set<std::string> MaterialLoader::ScanDependencies(const std::string &filePa
 
     // Temporary material just for parsing — lightweight, no GPU resources
     InxMaterial tmp;
-    if (!PrepareDocument(tmp, filePath, nullptr))
-        return deps;
+    PrepareDocument(tmp, filePath, nullptr);
 
     // Texture GUIDs
     for (const auto &[propName, prop] : tmp.GetAllProperties()) {
@@ -187,6 +184,11 @@ void MaterialLoader::OnRelocated(const RuntimeAssetPayload &payload, const std::
     const auto material = payload.Get<InxMaterial>();
     material->SetFilePath(filePath);
     material->SetName(FromFsPath(ToFsPath(filePath).stem()));
+}
+
+void MaterialLoader::PreparePublication(const RuntimeAssetPayload &payload, const std::string &, AssetDatabase *adb)
+{
+    payload.Get<InxMaterial>()->PrepareShaderDefaults();
 }
 
 void MaterialLoader::OnPublished(const RuntimeAssetPayload &payload, const std::string &, AssetDatabase *adb)

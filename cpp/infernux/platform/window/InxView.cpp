@@ -25,6 +25,21 @@ namespace infernux
 {
 namespace
 {
+constexpr std::array<uint8_t, 5> kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1,
+                                                  SDL_BUTTON_X2};
+
+SDL_Event MouseButtonRelease(uint8_t button, uint32_t windowId, uint64_t timestamp, const InputManager &input)
+{
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.timestamp = timestamp;
+    event.button.windowID = windowId;
+    event.button.button = button;
+    event.button.x = input.GetMousePositionX();
+    event.button.y = input.GetMousePositionY();
+    return event;
+}
+
 SDL_Keymod SyntheticModifierForScancode(SDL_Scancode scancode)
 {
     switch (scancode) {
@@ -59,18 +74,6 @@ SDL_Keymod RemoveKeyModifiers(SDL_Keymod value, SDL_Keymod removed)
     return static_cast<SDL_Keymod>(static_cast<Uint16>(value) & ~static_cast<Uint16>(removed));
 }
 
-void MergeMouseMotion(SDL_Event &accumulated, const SDL_Event &latest)
-{
-    accumulated.motion.timestamp = latest.motion.timestamp;
-    accumulated.motion.windowID = latest.motion.windowID;
-    accumulated.motion.which = latest.motion.which;
-    accumulated.motion.state = latest.motion.state;
-    accumulated.motion.x = latest.motion.x;
-    accumulated.motion.y = latest.motion.y;
-    accumulated.motion.xrel += latest.motion.xrel;
-    accumulated.motion.yrel += latest.motion.yrel;
-}
-
 bool RequiredPlayerBooleanEnvironment(const char *name)
 {
     const char *value = std::getenv(name);
@@ -83,86 +86,6 @@ bool RequiredPlayerBooleanEnvironment(const char *name)
 
 InxView::InxView()
 {
-}
-
-const char *const *InxView::GetVkExtensions(uint32_t *count)
-{
-    const char *requestedDriver = std::getenv("SDL_VIDEODRIVER");
-    const char *selectedDriver = SDL_GetCurrentVideoDriver();
-    const std::string_view videoDriver = selectedDriver ? selectedDriver : "";
-    // The selected backend is part of the platform acceptance contract.  Keep
-    // this one line at Info so release/development Players expose the actual
-    // SDL backend even when Debug logging is disabled; the per-extension detail
-    // below remains Debug-only.
-    INXLOG_INFO("Get Vulkan Extensions: SDL_VIDEODRIVER=", requestedDriver ? requestedDriver : "<default>",
-                ", selected backend=", videoDriver.empty() ? "<none>" : videoDriver);
-
-    unsigned int extensionCount = 0;
-    const char *const *extensions = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
-    if (!extensions) {
-        INXLOG_ERROR("SDL_Vulkan_GetInstanceExtensions failed: ", SDL_GetError());
-        return nullptr;
-    }
-
-    std::vector<std::string_view> extensionViews;
-    extensionViews.reserve(extensionCount);
-    for (unsigned int index = 0; index < extensionCount; ++index) {
-        const char *extension = extensions[index];
-        if (!extension || *extension == '\0') {
-            INXLOG_ERROR("SDL returned an empty Vulkan instance extension for backend ", videoDriver);
-            return nullptr;
-        }
-        extensionViews.emplace_back(extension);
-        INXLOG_DEBUG("  Vulkan instance extension: ", extension);
-    }
-
-    std::vector<VkExtensionProperties> availableProperties;
-    if (videoDriver == "x11") {
-        const auto getInstanceProcAddr =
-            reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
-        const auto enumerateExtensions =
-            getInstanceProcAddr ? reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-                                      getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"))
-                                : nullptr;
-        uint32_t availableCount = 0;
-        if (!enumerateExtensions || enumerateExtensions(nullptr, &availableCount, nullptr) != VK_SUCCESS) {
-            INXLOG_ERROR("Cannot enumerate Vulkan instance extensions for the X11 window contract");
-            return nullptr;
-        }
-        availableProperties.resize(availableCount);
-        if (enumerateExtensions(nullptr, &availableCount, availableProperties.data()) != VK_SUCCESS) {
-            INXLOG_ERROR("Cannot read Vulkan instance extensions for the X11 window contract");
-            return nullptr;
-        }
-    }
-    std::vector<std::string_view> availableViews;
-    availableViews.reserve(availableProperties.size());
-    for (const auto &property : availableProperties)
-        availableViews.emplace_back(property.extensionName);
-    const auto resolvedExtensions = ResolveVulkanWindowExtensions(videoDriver, extensionViews, availableViews);
-
-    if (!infernux::ValidateVulkanWindowExtensions(videoDriver, resolvedExtensions)) {
-        INXLOG_ERROR("SDL/Vulkan window backend contract rejected: backend=", videoDriver,
-                     " does not provide the required native surface extensions");
-        return nullptr;
-    }
-    m_vkInstanceExtensionNames.clear();
-    m_vkInstanceExtensionNames.reserve(resolvedExtensions.size());
-    for (const auto extension : resolvedExtensions)
-        m_vkInstanceExtensionNames.emplace_back(extension);
-    m_vkInstanceExtensions.clear();
-    m_vkInstanceExtensions.reserve(m_vkInstanceExtensionNames.size());
-    for (const auto &extension : m_vkInstanceExtensionNames) {
-        m_vkInstanceExtensions.push_back(extension.c_str());
-        INXLOG_DEBUG("  Enabled Vulkan instance extension: ", extension);
-    }
-    INXLOG_INFO("SDL/Vulkan window backend contract accepted: backend=", videoDriver,
-                ", extensions=", m_vkInstanceExtensions.size());
-
-    if (count) {
-        *count = static_cast<uint32_t>(m_vkInstanceExtensions.size());
-    }
-    return m_vkInstanceExtensions.data();
 }
 
 void InxView::Init(int width, int height)
@@ -300,12 +223,36 @@ void InxView::RequestExternalWake() noexcept
     SDL_PushEvent(&event);
 }
 
-void InxView::ProcessEvent(bool pace)
+void InxView::UpdateDisplayRefreshPeriod()
 {
-    const auto inputFrameStart = std::chrono::steady_clock::now();
+    const auto display = SDL_GetDisplayForWindow(m_window);
+    const auto *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    double hz = mode ? mode->refresh_rate : 0.0;
+    if (mode && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+        hz = double(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
+    const auto period =
+        hz > 0.0
+            ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / hz))
+            : std::chrono::steady_clock::duration{};
+    if (period != m_displayRefreshPeriod) {
+        m_displayRefreshPeriod = period;
+        INXLOG_INFO("Window display refresh rate: ", hz, " Hz");
+    }
+}
+
+void InxView::ProcessEvent(bool pace, bool profileInput)
+{
+    using Clock = std::chrono::steady_clock;
+    m_profileInput = profileInput;
+    const auto stamp = [profileInput] { return profileInput ? Clock::now() : Clock::time_point{}; };
+    const auto milliseconds = [](auto begin, auto end) {
+        return std::chrono::duration<double, std::milli>(end - begin).count();
+    };
+    const auto inputFrameStart = stamp();
     // Begin a new input frame: clear transition edges and per-frame deltas.
-    InputManager::Instance().BeginFrame();
-    const auto inputFrameReady = std::chrono::steady_clock::now();
+    auto &input = InputManager::Instance();
+    input.BeginFrame();
+    const auto inputFrameReady = stamp();
     m_needsImmediateGuiRefresh = false;
     m_currentImGuiEventDispatchMs = 0.0;
     m_currentInputManagerDispatchMs = 0.0;
@@ -317,12 +264,12 @@ void InxView::ProcessEvent(bool pace)
     // Frame-rate limiter
     //
     // Three tiers:
-    //   play mode      → optional explicit cap, otherwise full speed
-    //   editor active  → hard cap to editorFpsCap via SDL_Delay
+    //   play mode      → Host services continue between paced game frames
+    //   editor active  → cap to editorFpsCap with the active timer
     //   editor idle    → sleep via SDL_WaitEventTimeout, wake on input
     //
     // We measure elapsed time since the last frame start and sleep only
-    // for the *remaining* budget.  Active mode uses SDL_Delay (hard cap);
+    // for the *remaining* budget. Active mode keeps sub-millisecond precision;
     // idle mode uses SDL_WaitEventTimeout with a real event struct so the
     // thread wakes immediately on user input and no events are lost.
     // ====================================================================
@@ -339,8 +286,8 @@ void InxView::ProcessEvent(bool pace)
     const bool isIdle = pace && !m_isPlayMode && m_idling.enableIdling && m_idling.fpsIdle > 0.0f &&
                         pacingStart >= m_activeUntil && !HasPendingSyntheticInput();
     float targetFps = 0.0f;
-    if (pace)
-        targetFps = m_isPlayMode ? m_idling.playFpsCap : (isIdle ? m_idling.fpsIdle : m_idling.editorFpsCap);
+    if (pace && (!m_isPlayMode || !m_runtimePlayActive))
+        targetFps = isIdle ? m_idling.fpsIdle : m_idling.editorFpsCap;
     pacing.playModeBypass = m_isPlayMode && targetFps <= 0.0f;
 
     pacing.idleMode = isIdle;
@@ -351,18 +298,17 @@ void InxView::ProcessEvent(bool pace)
         double elapsed = std::chrono::duration<double>(now - m_lastFrameStart).count();
         double budget = 1.0 / static_cast<double>(targetFps);
         double requestedSleepMs = (budget - elapsed) * 1000.0;
-        int sleepMs = static_cast<int>(requestedSleepMs);
 
         pacing.elapsedBeforeSleepMs = elapsed * 1000.0;
         pacing.frameBudgetMs = budget * 1000.0;
         pacing.requestedSleepMs = requestedSleepMs > 0.0 ? requestedSleepMs : 0.0;
 
-        if (sleepMs > 0) {
-            if (isIdle) {
+        if (requestedSleepMs > 0.0) {
+            if (isIdle && requestedSleepMs >= 1.0) {
                 // Idle: block until an event arrives OR the timeout expires.
                 // A real event struct is used so the event data is preserved.
                 auto sleepStart = std::chrono::steady_clock::now();
-                gotFirstEvent = SDL_WaitEventTimeout(&firstEvent, sleepMs);
+                gotFirstEvent = SDL_WaitEventTimeout(&firstEvent, static_cast<int>(requestedSleepMs));
 
                 auto sleepEnd = std::chrono::steady_clock::now();
                 double actualSleepMs = std::chrono::duration<double, std::milli>(sleepEnd - sleepStart).count();
@@ -371,12 +317,12 @@ void InxView::ProcessEvent(bool pace)
                 pacing.actualSleepMs = actualSleepMs;
 
                 m_idling.isIdling = (actualSleepMs > pacing.frameBudgetMs * 0.9);
-            } else {
-                // Active editor or capped play mode: hard sleep for the
+            } else if (!isIdle) {
+                // Active editor: sleep for the
                 // remaining frame budget without delaying event dispatch more
                 // than one frame.
                 auto sleepStart = std::chrono::steady_clock::now();
-                SDL_Delay(sleepMs);
+                SDL_DelayNS(static_cast<uint64_t>(requestedSleepMs * 1'000'000.0));
                 auto sleepEnd = std::chrono::steady_clock::now();
                 pacing.slept = true;
                 pacing.actualSleepMs = std::chrono::duration<double, std::milli>(sleepEnd - sleepStart).count();
@@ -384,26 +330,13 @@ void InxView::ProcessEvent(bool pace)
         }
     }
 
-    // Always keep m_lastFrameStart current (even in play mode) so the
-    // first editor frame after exiting play mode doesn't see a huge elapsed.
+    // Keep the editor clock current during Play so Stop does not carry
+    // the elapsed Play time into the next editor frame.
     m_lastFrameStart = std::chrono::steady_clock::now();
 
     // ---- Poll & process all pending events ----
     bool hadInputEvent = false;
 
-    // A high polling-rate mouse can enqueue dozens of consecutive motion
-    // events between frames. ImGui only consumes the final absolute position,
-    // while InputManager needs the accumulated relative delta. Coalesce only
-    // adjacent motion from the same source. A cursor warp must be observed
-    // before its successor so its synthetic delta can be removed.
-    std::optional<SDL_Event> pendingMouseMotion;
-    auto flushMouseMotion = [&]() {
-        if (!pendingMouseMotion)
-            return;
-        hadInputEvent = ProcessOneEvent(*pendingMouseMotion) || hadInputEvent;
-        ++pacing.dispatchedMouseMotionCount;
-        pendingMouseMotion.reset();
-    };
     auto processQueuedEvent = [&](SDL_Event &queuedEvent) {
         ++pacing.queuedEventCount;
         switch (queuedEvent.type) {
@@ -413,31 +346,22 @@ void InxView::ProcessEvent(bool pace)
         case SDL_EVENT_MOUSE_WHEEL:
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            InputManager::Instance().ReleaseSyntheticMousePosition();
+            input.ReleaseSyntheticMousePosition();
             break;
         default:
             break;
         }
+        // Motion is dispatched one by one: its gameplay World depends on the
+        // outside-window, focus and capture state left by the previous event.
         if (queuedEvent.type == SDL_EVENT_MOUSE_MOTION) {
             ++pacing.mouseMotionEventCount;
-            if (InputManager::Instance().HasPendingCursorWarp()) {
-                flushMouseMotion();
-                hadInputEvent = ProcessOneEvent(queuedEvent) || hadInputEvent;
-                ++pacing.dispatchedMouseMotionCount;
-            } else if (pendingMouseMotion && pendingMouseMotion->motion.windowID == queuedEvent.motion.windowID &&
-                       pendingMouseMotion->motion.which == queuedEvent.motion.which) {
-                MergeMouseMotion(*pendingMouseMotion, queuedEvent);
-            } else {
-                flushMouseMotion();
-                pendingMouseMotion = queuedEvent;
-            }
-            return;
+            ++pacing.dispatchedMouseMotionCount;
         }
-        flushMouseMotion();
         hadInputEvent = ProcessOneEvent(queuedEvent) || hadInputEvent;
     };
 
-    // Process the event captured by SDL_WaitEventTimeout (if any)
+    // Process the event captured by SDL_WaitEventTimeout (if any).
+    const auto queuedStart = stamp();
     if (gotFirstEvent) {
         switch (firstEvent.type) {
         case SDL_EVENT_MOUSE_MOTION:
@@ -469,15 +393,19 @@ void InxView::ProcessEvent(bool pace)
         processQueuedEvent(firstEvent);
     }
 
-    // Preserve SDL's complete native event semantics. Only adjacent motion
-    // events are coalesced after SDL has translated them.
-    const auto pollStart = std::chrono::steady_clock::now();
+    // Dispatch native events in order, including SDL's capture transitions.
+    const auto nextEvent = [&](SDL_Event &event) {
+        if (!profileInput)
+            return SDL_PollEvent(&event);
+        const auto before = Clock::now();
+        const bool available = SDL_PollEvent(&event);
+        pacing.inputSdlPollMs += milliseconds(before, Clock::now());
+        return available;
+    };
     SDL_Event event{};
-    while (SDL_PollEvent(&event)) {
+    while (nextEvent(event))
         processQueuedEvent(event);
-    }
-    flushMouseMotion();
-    const auto pollEnd = std::chrono::steady_clock::now();
+    const auto queuedEnd = stamp();
 
     // Automation events remain distinct from SDL's OS queue, but they are
     // translated into SDL_Event instances and sent through ProcessOneEvent.
@@ -485,9 +413,9 @@ void InxView::ProcessEvent(bool pace)
     // A close request is only an intercepted state until Python confirms or
     // cancels it. Keep draining here so an Editor-owned Save/Discard/Cancel
     // modal remains operable by remote validation input.
-    const auto syntheticStart = std::chrono::steady_clock::now();
+    const auto syntheticStart = stamp();
     DrainSyntheticInputEvents(hadInputEvent);
-    const auto syntheticEnd = std::chrono::steady_clock::now();
+    const auto syntheticEnd = stamp();
 
     // Reset idle cooldown when user interacted
     if (hadInputEvent) {
@@ -498,16 +426,12 @@ void InxView::ProcessEvent(bool pace)
     pacing.cooldownRemainingMs = static_cast<int>(std::max<int64_t>(
         0, std::chrono::duration_cast<std::chrono::milliseconds>(m_activeUntil - std::chrono::steady_clock::now())
                .count()));
-    const auto windowQueryStart = std::chrono::steady_clock::now();
+    const auto windowQueryStart = stamp();
     SDL_GetWindowSize(m_window, &m_windowWidth, &m_windowHeight);
     SDL_GetWindowSizeInPixels(m_window, &m_framebufferWidth, &m_framebufferHeight);
-    const auto windowQueryEnd = std::chrono::steady_clock::now();
-    const auto milliseconds = [](auto begin, auto end) {
-        return std::chrono::duration<double, std::milli>(end - begin).count();
-    };
+    const auto windowQueryEnd = stamp();
     pacing.inputBeginFrameMs = milliseconds(inputFrameStart, inputFrameReady);
-    pacing.inputPumpEventsMs = 0.0;
-    pacing.inputPeepEventsMs = milliseconds(pollStart, pollEnd);
+    pacing.inputQueuedDispatchMs = milliseconds(queuedStart, queuedEnd) - pacing.inputSdlPollMs;
     pacing.inputImGuiDispatchMs = m_currentImGuiEventDispatchMs;
     pacing.inputManagerDispatchMs = m_currentInputManagerDispatchMs;
     pacing.inputSyntheticDispatchMs = milliseconds(syntheticStart, syntheticEnd);
@@ -530,8 +454,8 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         if (gameInput && keyboard) {
             gameInput = InxGUISemantics::ReceivesKeyboard(input.GetEditorGameWindowId());
         } else if (gameInput && !input.IsCursorLocked()) {
-            const float x = mouseButton ? event.button.x : input.GetMousePositionX();
-            const float y = mouseButton ? event.button.y : input.GetMousePositionY();
+            const float x = mouseButton ? event.button.x : event.wheel.mouse_x;
+            const float y = mouseButton ? event.button.y : event.wheel.mouse_y;
             gameInput = input.IsInEditorGameInputRect(x, y) &&
                         InxGUISemantics::ReceivesPointerAt(input.GetEditorGameWindowId(), x, y);
         }
@@ -551,15 +475,27 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
          event.type == SDL_EVENT_MOUSE_WHEEL))
         forwardToImGui = false;
-    if (InputManager::Instance().IsEditorMouseCaptureActive() && event.type == SDL_EVENT_MOUSE_MOTION) {
+    if (input.IsEditorMouseCaptureActive() && event.type == SDL_EVENT_MOUSE_MOTION) {
         forwardToImGui = false;
     }
 
     if (forwardToImGui) {
+        // Focus loss clears ImGui's IO state but leaves the SDL backend's
+        // held-button mask intact. Clear those physical presses before it
+        // can ask SDL to capture the mouse again on the next GUI frame.
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            const auto held = input.GetPhysicalMouseButtons();
+            for (uint8_t button : kSDLMouseButtons) {
+                if (held & SDL_BUTTON_MASK(button)) {
+                    const auto release =
+                        MouseButtonRelease(button, event.window.windowID, event.window.timestamp, input);
+                    ImGui_ImplSDL3_ProcessEvent(&release);
+                }
+            }
+        }
         // A click after releasing capture may have no preceding motion event.
         // The synthetic adapter already publishes its screen position separately.
-        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-            !InputManager::Instance().IsSyntheticInputFrame()) {
+        if (mouseButton && !input.IsSyntheticInputFrame()) {
             SDL_Event position{};
             position.type = SDL_EVENT_MOUSE_MOTION;
             position.motion.windowID = event.button.windowID;
@@ -581,8 +517,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             dropPointerEvent.motion.y = event.drop.y;
             ImGui_ImplSDL3_ProcessEvent(&dropPointerEvent);
         }
-        SDL_Event imguiEvent = event;
-        if (syntheticScreenCoordinates && imguiEvent.type == SDL_EVENT_MOUSE_MOTION &&
+        const auto imguiStart =
+            m_profileInput ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (syntheticScreenCoordinates && event.type == SDL_EVENT_MOUSE_MOTION &&
             (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0 && m_window) {
             // Semantic item rectangles use Dear ImGui screen coordinates when
             // multi-viewport support is enabled. SDL mouse events are local to
@@ -592,29 +529,33 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             int windowX = 0;
             int windowY = 0;
             SDL_GetWindowPosition(m_window, &windowX, &windowY);
+            SDL_Event imguiEvent = event;
             imguiEvent.motion.x -= static_cast<float>(windowX);
             imguiEvent.motion.y -= static_cast<float>(windowY);
+            ImGui_ImplSDL3_ProcessEvent(&imguiEvent);
+        } else {
+            ImGui_ImplSDL3_ProcessEvent(&event);
         }
-        const auto imguiStart = std::chrono::steady_clock::now();
-        ImGui_ImplSDL3_ProcessEvent(&imguiEvent);
-        m_currentImGuiEventDispatchMs +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - imguiStart).count();
+        if (m_profileInput)
+            m_currentImGuiEventDispatchMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - imguiStart).count();
     }
 
-    const auto inputManagerStart = std::chrono::steady_clock::now();
+    const auto inputManagerStart =
+        m_profileInput ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     input.ProcessSDLEvent(event, gameInput);
-    m_currentInputManagerDispatchMs +=
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inputManagerStart).count();
+    if (m_profileInput)
+        m_currentInputManagerDispatchMs +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inputManagerStart).count();
 
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:
         hadInputEvent = true;
         // Pointer motion is sampled by InputManager every engine frame, while
         // editor hover visuals already have a dedicated 60 Hz GUI cadence.
-        // Forcing an ImGui/Python rebuild for every high-polling or remote
-        // desktop motion packet made editor rendering scale with mouse event
-        // rate. Buttons, wheels, keys and drops still request an immediate
-        // GUI frame below because those transitions must never wait.
+        // Forcing an ImGui/Python rebuild for every motion packet makes editor
+        // rendering scale with the engine frame rate. Buttons, wheels, keys
+        // and drops still request an immediate GUI frame below.
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -641,7 +582,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         break;
     }
 
-    if (event.type == SDL_EVENT_QUIT) {
+    if (event.type == SDL_EVENT_QUIT && !m_closeRequested) {
+        INXLOG_FILE_ONLY(LOG_INFO, syntheticScreenCoordinates ? "Editor received a synthetic quit event"
+                                                              : "Window received SDL_EVENT_QUIT");
         m_closeRequested = true;
     }
 
@@ -652,6 +595,8 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             hadInputEvent = true;
         }
     }
+    if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
+        UpdateDisplayRefreshPeriod();
     if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
         event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
         m_needsImmediateGuiRefresh = true;
@@ -904,6 +849,7 @@ void InxView::Quit()
     }
     if (m_window) {
         auto &input = InputManager::Instance();
+        input.SetEditorMouseCapture(false);
         input.SetCursorLocked(false);
         input.SetCursorConfined(false);
         input.SetCursorVisible(true);
@@ -1003,12 +949,19 @@ bool InxView::PumpStartupEvents()
 
     SDL_PumpEvents();
 
-    SDL_Event event{};
-    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0)
-        m_closeRequested = true;
-    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_CLOSE_REQUESTED) >
-           0)
-        m_closeRequested = true;
+    if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
+        SDL_FilterEvents(
+            [](void *data, SDL_Event *event) {
+                auto &view = *static_cast<InxView *>(data);
+                if (event->type != SDL_EVENT_QUIT && !(event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                                                       event->window.windowID == SDL_GetWindowID(view.m_window)))
+                    return true;
+                INXLOG_FILE_ONLY(LOG_INFO, "Startup received window close event ", event->type);
+                view.m_closeRequested = true;
+                return false;
+            },
+            this);
+    }
     return !m_closeRequested;
 }
 
@@ -1062,6 +1015,15 @@ void InxView::SetWindowFullscreen(bool fullscreen)
     }
     if (!SDL_SetWindowFullscreen(m_window, fullscreen)) {
         INXLOG_ERROR("SDL_SetWindowFullscreen failed: ", SDL_GetError());
+        return;
+    }
+    if (!fullscreen && m_initialWindowedSize) {
+        const auto size = *m_initialWindowedSize;
+        if (!SDL_SyncWindow(m_window) || !SDL_SetWindowSize(m_window, size.x, size.y)) {
+            INXLOG_ERROR("Could not restore the initial windowed size: ", SDL_GetError());
+            return;
+        }
+        m_initialWindowedSize.reset();
     }
 }
 
@@ -1113,9 +1075,9 @@ void InxView::SDLInit()
     // process contract explicit before SDL initializes video; silently using
     // system DPI awareness would make monitor transitions geometrically wrong.
     ConfigureRequiredWindowsDpiPolicy();
-    // Touch is a first-class input stream. Compatibility mouse synthesis would
-    // otherwise deliver one physical contact through both APIs and cause
-    // duplicate gameplay/UI actions on Android and mobile Web.
+    // Touch events have their own input path.
+    // Suppress synthesized mouse events to avoid handling the same
+    // contact twice on Android or mobile Web.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_SENSOR)) {
@@ -1164,6 +1126,9 @@ void InxView::SDLInit()
 
     INXLOG_DEBUG("Window engine: SDL Vulkan");
     SDL_WindowFlags windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    const bool fullscreen = playerMode && RequiredPlayerBooleanEnvironment("_INFERNUX_PLAYER_FULLSCREEN");
+    if (fullscreen)
+        windowFlags |= SDL_WINDOW_FULLSCREEN;
     if (!playerMode || playerResizable)
         windowFlags |= SDL_WINDOW_RESIZABLE;
     if (!playerMode && presentation.createMaximized)
@@ -1177,6 +1142,20 @@ void InxView::SDLInit()
         throw std::runtime_error("SDL window creation failed: " + error);
     }
     VerifyRequiredWindowsDpiPolicy(m_window);
+    m_initialWindowedSize.reset();
+    if (fullscreen && presentation.revealAfterFirstPresentation) {
+        // SDL defers fullscreen until ShowWindow. Vulkan still uses the hidden
+        // HWND's current client size when creating the first swapchain.
+        SDL_Rect desktop{};
+        if (!SDL_GetDisplayBounds(SDL_GetDisplayForWindow(m_window), &desktop))
+            throw std::runtime_error(std::string("Cannot resolve fullscreen display bounds: ") + SDL_GetError());
+        if (desktop.w != m_windowWidth || desktop.h != m_windowHeight) {
+            m_initialWindowedSize = SDL_Point{m_windowWidth, m_windowHeight};
+            if (!SDL_SetWindowSize(m_window, desktop.w, desktop.h) || !SDL_SyncWindow(m_window))
+                throw std::runtime_error(std::string("Cannot size hidden fullscreen window: ") + SDL_GetError());
+        }
+    }
+    UpdateDisplayRefreshPeriod();
     INXLOG_DEBUG("Window created successfully.");
 
     // X11 must commit the initial map before maximizing a hidden editor or
@@ -1206,34 +1185,16 @@ void InxView::SDLInit()
                       " pixelDensity=", SDL_GetWindowPixelDensity(m_window), " ", DescribeWindowsDpiPolicy(m_window));
 }
 
-void InxView::CreateSurface(VkInstance *vkInstance, VkSurfaceKHR *vkSurface)
+void InxView::RefreshSurfaceExtent()
 {
-    if (!m_window || !vkInstance || *vkInstance == VK_NULL_HANDLE || !vkSurface) {
-        throw std::runtime_error("Cannot create Vulkan surface before the window and instance are initialized");
-    }
-    if (!TryCreateSurface(*vkInstance, vkSurface)) {
-        const std::string error = SDL_GetError();
-        INXLOG_ERROR("Could not create Vulkan surface: ", error);
-        throw std::runtime_error("Vulkan surface creation failed: " + error);
-    }
-    INXLOG_DEBUG("Vulkan surface created successfully.");
-}
-
-bool InxView::TryCreateSurface(VkInstance vkInstance, VkSurfaceKHR *vkSurface) noexcept
-{
-    if (!m_window || vkInstance == VK_NULL_HANDLE || !vkSurface)
-        return false;
-    *vkSurface = VK_NULL_HANDLE;
-    const bool created = SDL_Vulkan_CreateSurface(m_window, vkInstance, nullptr, vkSurface);
-    if (created) {
-        int pixelWidth = 0;
-        int pixelHeight = 0;
-        SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
-        m_surfaceFramebufferWidth.store(pixelWidth, std::memory_order_relaxed);
-        m_surfaceFramebufferHeight.store(pixelHeight, std::memory_order_relaxed);
-        m_hasCreatedSurface.store(true, std::memory_order_release);
-    }
-    return created;
+    if (!m_window)
+        return;
+    int pixelWidth = 0;
+    int pixelHeight = 0;
+    SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+    m_surfaceFramebufferWidth.store(pixelWidth, std::memory_order_relaxed);
+    m_surfaceFramebufferHeight.store(pixelHeight, std::memory_order_relaxed);
+    m_hasCreatedSurface.store(true, std::memory_order_release);
 }
 
 bool SDLCALL InxView::WatchApplicationEvents(void *userdata, SDL_Event *event)

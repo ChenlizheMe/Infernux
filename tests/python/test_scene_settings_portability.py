@@ -47,7 +47,7 @@ def test_last_scene_resolves_by_guid(tmp_path, monkeypatch):
     monkeypatch.setattr(
         manager,
         "_do_open_scene",
-        lambda path, record_navigation: opened.append(path) or True,
+        lambda path: opened.append(path) or True,
     )
 
     manager.load_last_scene_or_default()

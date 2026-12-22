@@ -1,4 +1,7 @@
 #include "RhiRenderTexture.h"
+#include "RhiCommand.h"
+#include <algorithm>
+#include <array>
 #include <cassert>
 
 #include <cmath>
@@ -8,6 +11,75 @@
 
 namespace infernux::rhi
 {
+
+void CollectRenderTextureInitialization(RenderTextureInitializations &pending,
+                                        const std::shared_ptr<const RenderTextureGeneration> &generation)
+{
+    if (generation && !generation->graphLayoutsInitialized &&
+        std::find(pending.begin(), pending.end(), generation) == pending.end())
+        pending.push_back(generation);
+}
+
+void RecordRenderTextureInitialization(const CommandEncoder &commands, const RenderTextureGeneration &generation)
+{
+    const auto &color = *generation.color;
+    const auto *multisampleColor = generation.multisampleColor.get();
+    const auto *depth = generation.depth.get();
+    const auto samples = generation.description.samples;
+    std::array<TextureBarrier, 3> initial{};
+    uint32_t count = 0;
+    initial[count++] = {color.GetTexture(), TextureAspect::Color, TextureLayout::Undefined,
+                        TextureLayout::ColorAttachment};
+    if (multisampleColor)
+        initial[count++] = {multisampleColor->GetTexture(), TextureAspect::Color, TextureLayout::Undefined,
+                            TextureLayout::ColorAttachment};
+    if (depth)
+        initial[count++] = {depth->GetTexture(), TextureAspect::Depth, TextureLayout::Undefined,
+                            TextureLayout::DepthStencilAttachment};
+    commands.TransitionTextures(initial.data(), count);
+
+    const auto clearAttachments = [&](const TextureResource &target, const TextureResource *depthTarget) {
+        RasterPassDescription clear;
+        clear.width = generation.width;
+        clear.height = generation.height;
+        clear.colorCount = 1;
+        clear.colors[0].view = target.GetView();
+        clear.colors[0].format = target.GetFormat();
+        clear.colors[0].load = AttachmentLoad::Clear;
+        clear.colors[0].clear = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (depthTarget) {
+            clear.depth.view = depthTarget->GetView();
+            clear.depth.format = depthTarget->GetFormat();
+            clear.depth.load = AttachmentLoad::Clear;
+        }
+        commands.RasterPass(clear, "InitializeRenderTexture", [](const GraphicsCommandEncoder &) {});
+    };
+    clearAttachments(color, multisampleColor ? nullptr : depth);
+    if (multisampleColor)
+        clearAttachments(*multisampleColor, depth);
+
+    std::array<TextureBarrier, 2> ready{};
+    count = 0;
+    ready[count++] = {color.GetTexture(), TextureAspect::Color, TextureLayout::ColorAttachment,
+                      RenderTextureHandoffLayout(color.GetFormat(), SampleCount::One, false)};
+    if (depth && samples == SampleCount::One && generation.description.sampledDepth)
+        ready[count++] = {depth->GetTexture(), TextureAspect::Depth, TextureLayout::DepthStencilAttachment,
+                          RenderTextureHandoffLayout(depth->GetFormat(), samples, true)};
+    commands.TransitionTextures(ready.data(), count);
+}
+
+void RecordRenderTextureInitializations(const CommandEncoder &commands, const RenderTextureInitializations &pending)
+{
+    for (const auto &generation : pending)
+        RecordRenderTextureInitialization(commands, *generation);
+}
+
+void AcceptRenderTextureInitializations(const RenderTextureInitializations &pending) noexcept
+{
+    for (const auto &generation : pending)
+        generation->graphLayoutsInitialized = true;
+}
+
 namespace
 {
 uint32_t RelativeExtent(uint32_t reference, float scale)
@@ -194,7 +266,7 @@ std::shared_ptr<const RenderTextureGeneration> RenderTexture::PrepareGeneration(
     if (description.depthFormat != PixelFormat::Undefined) {
         auto depthFeatures =
             FormatFeature::DepthStencilAttachment | FormatFeature::TransferSource | FormatFeature::TransferDestination;
-        if (description.sampledDepth)
+        if (description.sampledDepth || !caps.features.partialDepthTextureCopies)
             depthFeatures |= FormatFeature::Sampled;
         RequireFormat(caps, description.depthFormat, depthFeatures, description.samples);
     }
@@ -225,7 +297,9 @@ std::shared_ptr<const RenderTextureGeneration> RenderTexture::PrepareGeneration(
         image.samples = description.samples;
         image.usage = TextureUsageFlags::DepthStencilAttachment | TextureUsageFlags::TransferSource |
                       TextureUsageFlags::TransferDestination;
-        if (description.sampledDepth)
+        // A backend without depth-region transfer records the same operation
+        // through a depth-writing shader. Public sampled-depth remains opt-in.
+        if (description.sampledDepth || !caps.features.partialDepthTextureCopies)
             image.usage = image.usage | TextureUsageFlags::Sampled;
         next->depth = CreateAttachment(*m_device, image, description.filter);
     }

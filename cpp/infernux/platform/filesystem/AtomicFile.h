@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FileRevision.h"
 #include "core/FoundationApi.h"
 
 #include <cstdint>
@@ -60,11 +61,15 @@ struct AtomicFileState
     uint64_t size = 0;
     int64_t modifiedNs = 0;
     uint64_t contentHash = 0;
+    // Identity belongs to the open object supplying these bytes, not a later
+    // pathname lookup. Change time also detects same-byte in-place rewrites.
+    std::optional<FileRevision> revision;
 
     [[nodiscard]] bool operator==(const AtomicFileState &other) const noexcept
     {
-        return exists == other.exists && size == other.size && modifiedNs == other.modifiedNs &&
-               contentHash == other.contentHash;
+        return exists == other.exists && size == other.size && contentHash == other.contentHash &&
+               (revision && other.revision ? *revision == *other.revision
+                                           : modifiedNs == other.modifiedNs && revision == other.revision);
     }
 };
 

@@ -70,6 +70,12 @@ def check(case, drive, root):
         native = SceneManager.instance()
         core = EditorInteractionCore.instance()
         if case == 'steps':
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "isolated"))
+            from runtime_play import _pump_until
+            from infernux.lib import _Infernux
+            mode = engine.get_play_mode_manager()
+            assert mode.enter_play_mode()
+            _pump_until(engine, lambda: mode.is_playing, "Play")
             steps, updates, late, complete = [], [], [], []
 
             class FrameObserver(InxComponent):
@@ -81,7 +87,9 @@ def check(case, drive, root):
                     if len(late) == 4:
                         engine.request_exit()
 
-            native.get_active_scene().create_game_object('FrameObserver').add_component(FrameObserver)
+            world_id, = native._runtime_world_ids
+            with _Infernux._RuntimeWorldScope(world_id):
+                native.get_active_scene().create_game_object('FrameObserver').add_component(FrameObserver)
             assert runner.submit('Four steps', [
                 (str(i), i / 4.0, lambda i=i: steps.append(i)) for i in range(1, 5)
             ], on_done=lambda ok: complete.append(ok))
@@ -93,7 +101,6 @@ def check(case, drive, root):
                 else:
                     raise AssertionError('invalid frame delta was accepted')
             assert not steps and runner.is_busy
-            native.play()
             if drive == 'tick':
                 for _ in range(4):
                     engine.tick(1.0 / 60.0)

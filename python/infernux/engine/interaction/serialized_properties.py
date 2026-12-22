@@ -167,21 +167,22 @@ class _PropertyTransactionCommand(UndoCommand):
         if self._publish is not None:
             self._publish()
 
-    def execute(self) -> None:
-        self._inner.execute()
+    def _apply(self, change: Callable[[], None], restore: Callable[[], None]) -> None:
+        change()
         try:
             self._notify()
         except Exception:
-            self._inner.undo()
+            restore()
             raise
 
+    def execute(self) -> None:
+        self._apply(self._inner.execute, self._inner.undo)
+
     def undo(self) -> None:
-        self._inner.undo()
-        self._notify()
+        self._apply(self._inner.undo, self._inner.redo)
 
     def redo(self) -> None:
-        self._inner.redo()
-        self._notify()
+        self._apply(self._inner.redo, self._inner.undo)
 
     def dispose(self) -> None:
         self._inner.dispose()
@@ -191,6 +192,9 @@ class _PropertyTransactionCommand(UndoCommand):
 
     def scene_world_ids(self) -> tuple[int, ...]:
         return self._inner.scene_world_ids()
+
+    def _replay_runtime_world_ids(self) -> tuple[int, ...]:
+        return self._inner._replay_runtime_world_ids()
 
     def bind_operation_id(self, operation_id: str) -> None:
         super().bind_operation_id(operation_id)
@@ -655,7 +659,7 @@ def make_python_component_property_transaction(
         get_serialized_fields,
         normalize_runtime_field_value,
     )
-    from infernux.engine.undo import PythonComponentDocumentCommand
+    from infernux.engine.undo import ComponentFieldDeltaCommand
 
     metadata = tuple(
         get_serialized_fields(type(component))[field]
@@ -701,17 +705,13 @@ def make_python_component_property_transaction(
             return value
 
         def _command_factory(old, new, text, component=component):
-            old_document = component._serialize_fields_document()
-            new_document = copy.deepcopy(old_document)
-            new_document[field] = VALUE_CODECS.encode(
-                new, f"{type(component).__name__}.{field}"
-            )
-            return PythonComponentDocumentCommand(
+            return ComponentFieldDeltaCommand(
                 component,
-                old_document,
-                new_document,
+                field,
+                old,
+                new,
                 text,
-                edit_key=field,
+                field_kind="python_field",
             )
 
         bindings.append(
@@ -762,7 +762,7 @@ def make_native_document_property_transaction(
     if not edited_components or not field:
         raise ValueError("native document property transaction requires targets and field")
 
-    from infernux.engine.undo import GenericComponentCommand
+    from infernux.engine.undo import ComponentFieldDeltaCommand
 
     ids = tuple(_serialized_target_id(comp) for comp in edited_components)
     bindings = []
@@ -778,10 +778,15 @@ def make_native_document_property_transaction(
 
         def _command_factory(old, new, text, component=component):
             old_document = component.serialize_document()
-            new_document = copy.deepcopy(old_document)
-            new_document[field] = copy.deepcopy(new)
-            return GenericComponentCommand(
-                component, old_document, new_document, text
+            return ComponentFieldDeltaCommand(
+                component,
+                field,
+                old,
+                new,
+                text,
+                field_kind="native_document",
+                before_present=(field in old_document),
+                after_present=True,
             )
 
         bindings.append(
@@ -815,6 +820,7 @@ class PropertyDrawerRegistry:
 
     def __init__(self) -> None:
         self._factories: dict[str, Callable[..., Any]] = {}
+        self._owners: dict[str, str] = {}
 
     def register(
         self,
@@ -822,15 +828,46 @@ class PropertyDrawerRegistry:
         factory: Callable[..., Any],
         *,
         replace: bool = False,
+        owner: str = "",
     ) -> None:
         key = str(drawer_id or "").strip().casefold()
         if not key:
             raise ValueError("property drawer id must not be empty")
         if not callable(factory):
             raise TypeError("property drawer factory must be callable")
-        if key in self._factories and not replace:
+        owner_id = str(owner or "").strip()
+        if not owner_id:
+            try:
+                from infernux.engine.reload.contributions import current_owner
+
+                owner_id = str(current_owner.get() or "").strip()
+            except ImportError:
+                owner_id = ""
+        same_owner = bool(owner_id and self._owners.get(key) == owner_id)
+        if key in self._factories and not (replace or same_owner):
             raise ValueError(f"property drawer is already registered: {drawer_id}")
         self._factories[key] = factory
+        if owner_id:
+            self._owners[key] = owner_id
+        else:
+            self._owners.pop(key, None)
+
+    def unregister(self, drawer_id: str) -> bool:
+        key = str(drawer_id or "").strip().casefold()
+        self._owners.pop(key, None)
+        return self._factories.pop(key, None) is not None
+
+    def unregister_owner(self, owner_id: str) -> int:
+        target = str(owner_id or "").strip()
+        if not target:
+            return 0
+        removed = 0
+        for key, registered_owner in list(self._owners.items()):
+            if registered_owner == target:
+                self._owners.pop(key, None)
+                if self._factories.pop(key, None) is not None:
+                    removed += 1
+        return removed
 
     def require(self, drawer_id: str) -> Callable[..., Any]:
         key = str(drawer_id or "").strip().casefold()

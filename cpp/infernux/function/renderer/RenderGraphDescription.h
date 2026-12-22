@@ -4,7 +4,7 @@
  *
  * These POD structures capture the render graph topology defined in Python,
  * allowing C++ to receive, compile, and execute the graph with automatic
- * Vulkan barrier insertion and transient resource management.
+ * backend resource transitions and transient resource management.
  *
  * Architecture:
  *   Python has "definition authority" — defines pass topology, resource
@@ -16,14 +16,18 @@
 #pragma once
 
 #include "GraphEvents.h"
+#include "RenderGraphIdentity.h"
 #include "rhi/RhiDescriptors.h"
+#include "shader/ShaderParameterValue.h"
 #include <core/math/Intervals.h>
 #include <core/types/ShaderTypes.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,11 +43,16 @@ class TextureResource;
 class ComputeBuffer;
 class ComputeWorkRecipe;
 struct ComputeBufferDesc;
+struct DeviceCaps;
 struct RenderTextureGeneration;
 struct RenderViewContext;
 } // namespace rhi
 class RendererSelection;
+class InxMaterial;
+struct FullscreenProgram;
+struct ShaderTargetCode;
 struct MaterialPassPipelineDescriptor;
+enum class CameraClearFlags;
 
 /**
  * @brief Backend-neutral command recorded by a graph pass.
@@ -83,7 +92,11 @@ enum class GraphMaterialFilter : uint8_t
     All,
     DeferredCompatible,
     DeferredUnsupported,
+    DynamicMotion,
 };
+
+/// A single camera-local witness separates ordinary transparent fragments
+/// around the selected optical layer. Both partitions share this resource.
 
 using GraphBufferUsage = rhi::BufferUsageFlags;
 
@@ -94,7 +107,9 @@ enum class GraphBufferAccessType
     StorageWrite,
     IndirectRead,
     TransferRead,
-    TransferWrite
+    TransferWrite,
+    VertexRead,
+    IndexRead
 };
 
 enum class GraphTextureRole : uint8_t
@@ -105,13 +120,8 @@ enum class GraphTextureRole : uint8_t
     Persistent,
     Asset,
     Camera,
-};
-
-enum class GraphTextureAttachment : uint8_t
-{
-    Color,
-    Depth,
-    Resolve
+    WorldRayColorPages,
+    WorldRayDataPages,
 };
 
 struct GraphCommandDesc
@@ -125,8 +135,10 @@ struct GraphCommandDesc
     std::string sortMode;
     std::string passTag;
     std::string overrideMaterial;
+    std::shared_ptr<InxMaterial> overrideMaterialValue;
     /// Stable owner; entry/parameter edits do not change graph topology.
     std::shared_ptr<RendererSelection> rendererSelection;
+    std::shared_ptr<RendererSelection> selectionAuthor; ///< Logical identity; never read during execution.
 
     int32_t lightIndex = 0;
     int screenUIList = 0;
@@ -134,18 +146,21 @@ struct GraphCommandDesc
     uint32_t worldUILayerMask = 0xffffffffu;
 
     std::string shaderName;
+    std::shared_ptr<const FullscreenProgram> fullscreenProgram;
     /// Fullscreen raster state. Renderer draws retain their material state.
     bool depthTest = false;
     bool depthWrite = false;
     rhi::CompareFunction depthCompare = rhi::CompareFunction::Always;
     bool alphaBlend = false;
     /// Stable pass-local runtime parameter block. When non-empty,
-    /// pushConstants define the block layout and initial values rather than
+    /// parameters define the block layout and initial values rather than
     /// immutable topology. This payload does not override Material/Renderer,
     /// View or World values by name.
     std::string parameterBlock;
-    std::vector<std::pair<std::string, float>> pushConstants;
+    std::vector<std::pair<std::string, ShaderParameterValue>> parameters;
     std::vector<std::pair<std::string, std::string>> inputBindings;
+    /// Storage texture bindings initialized throughout the dispatch extent.
+    std::vector<std::string> completeTextureWrites;
 
     std::string sourceResource;
     std::string destinationResource;
@@ -173,7 +188,7 @@ struct GraphParameterBlockUpdate
 {
     std::string id;
     uint64_t revision = 0;
-    std::vector<std::pair<std::string, float>> values;
+    std::vector<std::pair<std::string, ShaderParameterValue>> values;
 };
 
 // ============================================================================
@@ -197,11 +212,15 @@ struct GraphTextureDesc
     GraphTextureRole role = GraphTextureRole::Transient;    ///< Frame-local or one side of a temporal history pair
     std::string temporalKey;                                ///< Stable per-view history identity for temporal resources
     std::shared_ptr<rhi::RenderTexture> renderTexture;      ///< Persistent owner; never a disk GUID
+    std::shared_ptr<const rhi::RenderTextureGeneration> renderTextureGeneration;
+    [[nodiscard]] std::shared_ptr<const rhi::RenderTextureGeneration> AcquireRenderTextureGeneration() const;
     GraphTextureAttachment attachment = GraphTextureAttachment::Color;
     bool requireCurrentWrite = false; ///< Input-only import requires a producer in the same render opportunity.
     std::string assetGuid;            ///< GUID of a read-only imported Texture asset
     uint32_t depth = 1;               ///< Imported Texture3D depth; 1 for ordinary textures
     bool isVolume = false;            ///< True when the imported asset is a Texture3D
+    bool dependsOnRayWorld = false;   ///< History contains lighting computed from the published ray world.
+    bool respondsToLighting = false;  ///< Reweights old evidence against freshly measured illumination.
     std::optional<RenderTextureLayout> renderTextureLayout;
 
     [[nodiscard]] bool operator==(const GraphTextureDesc &other) const;
@@ -218,6 +237,18 @@ struct GraphTextureDesc
     {
         return role == GraphTextureRole::Camera;
     }
+    [[nodiscard]] bool IsWorldRayPage() const noexcept
+    {
+        return role == GraphTextureRole::WorldRayColorPages || role == GraphTextureRole::WorldRayDataPages;
+    }
+    [[nodiscard]] bool IsSampledImport() const noexcept
+    {
+        return role == GraphTextureRole::Asset || IsWorldRayPage();
+    }
+    [[nodiscard]] bool IsTemporalHistory() const noexcept
+    {
+        return role == GraphTextureRole::TemporalRead || role == GraphTextureRole::TemporalWrite;
+    }
     [[nodiscard]] bool IsViewColor() const noexcept
     {
         return IsViewAttachment() && !IsDepth();
@@ -228,6 +259,11 @@ struct GraphTextureDesc
     }
     [[nodiscard]] rhi::PixelFormat EffectiveFormat(const rhi::RenderViewContext &view) const noexcept;
     [[nodiscard]] uint32_t EffectiveSamples(uint32_t frameSamples) const noexcept;
+    [[nodiscard]] rhi::TextureViewDimension SampledViewDimension() const noexcept;
+    void ValidateSampledInput(const rhi::BindingLayoutEntry &binding, rhi::PixelFormat effectiveFormat,
+                              std::string_view shaderInput) const;
+    [[nodiscard]] bool NeedsSampleResolve(uint32_t frameSamples, bool readsIndividualSamples,
+                                          rhi::PixelFormat effectiveFormat) const;
     [[nodiscard]] std::pair<uint32_t, uint32_t> ResolveExtent(uint32_t viewWidth, uint32_t viewHeight) const noexcept;
 };
 
@@ -235,6 +271,8 @@ struct GraphWorkBindingDesc
 {
     std::string name;
     std::shared_ptr<rhi::ComputeWorkRecipe> recipe;
+    /// Slot-indexed World input leases. Private Work storage stays renderer-owned.
+    std::vector<std::shared_ptr<rhi::ComputeBuffer>> externalInputs;
     /// Input port name -> earlier graph buffer with a matching true owner.
     std::vector<std::pair<std::string, std::string>> inputBindings;
 };
@@ -280,6 +318,17 @@ class GraphBufferInput final
     bool m_cycle = false;
 };
 
+enum class GraphFrameBuffer : uint8_t
+{
+    None,
+    ViewLights,
+    WorldSurfaces,
+    WorldRayGeometry,
+    WorldRayMeshes,
+    WorldRayLitMaterials,
+    Count,
+};
+
 struct GraphBufferDesc
 {
     std::string name;
@@ -287,10 +336,14 @@ struct GraphBufferDesc
     uint32_t usage = static_cast<uint32_t>(GraphBufferUsage::None);
     std::shared_ptr<rhi::ComputeBuffer> computeBuffer; ///< Imported owner captured for this execution.
     std::shared_ptr<GraphBufferInput> input;           ///< Optional slot supplying the imported value.
-    /// Bind the camera-local canonical light buffer for the active frame slot.
-    /// This resource is read-only and owned by SceneRenderGraph; it is not a
-    /// transient allocation or an imported author buffer.
-    bool viewLightList = false;
+    std::shared_ptr<rhi::ComputeBuffer> bufferAuthor;
+    std::shared_ptr<GraphBufferInput> inputAuthor;
+    /// Read-only data owned by the renderer and bound for this View's execution.
+    GraphFrameBuffer frameBuffer = GraphFrameBuffer::None;
+    [[nodiscard]] bool HasFrameBuffer() const noexcept
+    {
+        return frameBuffer != GraphFrameBuffer::None;
+    }
     uint64_t byteOffset = 0; ///< Logical imported view; physical hazards cover the complete allocation.
     std::string workBinding;
     uint32_t workSlot = 0;
@@ -319,6 +372,9 @@ struct GraphPassDesc
 
     // === Resource connections ===
     std::vector<std::string> readTextures; ///< Names of textures this pass reads
+    /// Aggregate Work texture accesses captured from active Slang bindings.
+    std::vector<std::string> workTextureReads;
+    std::vector<std::string> workTextureWrites;
     /// MRT color outputs: list of (slot, texture_name) pairs.
     /// Slot 0 is the primary color output; higher slots enable deferred / GBuffer.
     std::vector<std::pair<int, std::string>> writeColors;
@@ -326,6 +382,8 @@ struct GraphPassDesc
     std::string resolveColor; ///< Optional 1x resolve target for color slot 0
     std::vector<GraphBufferAccessDesc> bufferAccesses;
     bool sideEffect = false;
+    bool asyncCompute = true; ///< Schedule compute passes onto the async Compute queue when eligible
+    /// Private directional-cache batch: 0 ordinary, 1 any slice, 2 estimate slice only.
     std::vector<GraphEventDesc> events;
 
     // === Clear settings ===
@@ -358,7 +416,7 @@ struct GraphPassDesc
  *
  * This structure is built by the Python RenderGraph API and sent to C++
  * via SceneRenderGraph::ApplyPythonGraph(). C++ uses it to configure
- * the SceneRenderGraph passes and underlying vk::RenderGraph.
+ * the SceneRenderGraph passes and underlying vk::VulkanGraphBindings.
  */
 struct RenderGraphDescription
 {
@@ -373,6 +431,7 @@ struct RenderGraphDescription
     std::vector<GraphWorkBindingDesc> workBindings;
     std::vector<GraphPassDesc> passes; ///< All passes in declaration order
     std::string outputTexture;         ///< Name of the final output texture
+    bool outputDisplayEncoded = false; ///< Sampled output already contains display-encoded RGB.
     /// Terminal linear image before display encoding/overlay. Offscreen
     /// cameras consume this prefix, not a display-encoded screen image.
     std::string linearOutputTexture;
@@ -383,26 +442,119 @@ struct RenderGraphDescription
     /// Explicit camera sampling policy, independent of double-buffered resources.
     bool temporalJitter = false;
 
+    /// Weak cache of a sealed graph. Command resource publications are checked
+    /// before reuse; World/UI/culling/parameters belong to each RenderViewPlan.
+    mutable std::weak_ptr<const RenderGraphDescription> captureCache;
+
+    // A completed screen can retain the shader identities without retaining graph resources.
+    std::shared_ptr<const std::vector<std::string>> fullscreenShaderGuids;
+
     [[nodiscard]] bool RenderTextureLayoutsCurrent() const;
 };
 
+struct FullscreenParameters;
+struct ShaderResourceLayout;
+/// Bind fullscreen sources in the shader's declared input order on every backend.
+std::vector<std::string> ResolveGraphFullscreenSources(const RenderGraphDescription &graph, const GraphPassDesc &pass,
+                                                       const GraphCommandDesc &command,
+                                                       const std::vector<std::string> &inputNames,
+                                                       const FullscreenParameters &parameters);
+
+struct FullscreenBufferRange
+{
+    uint64_t offset;
+    uint64_t size;
+    uint32_t dataOffset;
+};
+
+struct FullscreenBufferLayout
+{
+    uint64_t stride;
+    bool hasLogicalSpan;
+
+    [[nodiscard]] FullscreenBufferRange BindRange(const GraphBufferDesc &buffer, uint64_t byteSize,
+                                                  const rhi::DeviceCaps &capabilities) const;
+};
+
+[[nodiscard]] FullscreenBufferLayout PrepareGraphFullscreenBuffer(const RenderGraphDescription &graph,
+                                                                  const GraphBufferDesc &buffer,
+                                                                  const ShaderResourceLayout &resource,
+                                                                  const FullscreenParameters &parameters,
+                                                                  uint32_t inputIndex);
+
+/// Capture author values at the view publication boundary.
+[[nodiscard]] bool IsLightingGraphTransition(const RenderGraphDescription &previous,
+                                             const RenderGraphDescription &next);
+
+std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
+    const RenderGraphDescription &source,
+    const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram);
+[[nodiscard]] bool IsRenderGraphPublicationCurrent(
+    const RenderGraphDescription &published, uint64_t sourceRevision,
+    const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram);
+
 /// Topology excludes source revisions and independently updated parameter values.
 bool RenderGraphTopologyEquals(const RenderGraphDescription &a, const RenderGraphDescription &b);
-RenderGraphDescription NormalizeRenderGraphForOutput(RenderGraphDescription desc, bool hasOutputTexture,
-                                                     rhi::SampleCount actualSamples);
+RenderGraphDescription NormalizeRenderGraphForOutput(
+    RenderGraphDescription desc, bool hasOutputTexture, rhi::SampleCount actualSamples, rhi::PixelFormat colorFormat,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram,
+    bool forwardTemporalColor = false);
 /// Final description and current imported-resource checks before publication.
 using GraphBufferContents = std::unordered_map<std::string, intervals::Set>;
 bool RequiresGraphBufferOwners(const RenderGraphDescription &desc);
 bool RequiresGraphBufferProof(const RenderGraphDescription &desc);
 bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rhi::RenderViewContext &view,
                                     GraphBufferContents *contents = nullptr);
+[[nodiscard]] bool PreservesCameraScreenColor(const glm::vec4 &rect, CameraClearFlags flags) noexcept;
+std::optional<GraphPassDesc> ResolveGraphCameraClear(const RenderGraphDescription &graph, CameraClearFlags flags,
+                                                     const glm::vec4 &linearBackground, bool preview = false);
+/// The first shadow caster supplies the camera atlas used by the view lighting set.
+const GraphTextureDesc *FindViewShadowAtlas(const RenderGraphDescription &graph) noexcept;
+bool ReadsViewShadow(const GraphCommandDesc &command) noexcept;
+bool GraphFullscreenReplacesColor(const GraphCommandDesc *command) noexcept;
+/// One optional set-1 sun visibility input per authored pass, in declaration order.
+std::vector<std::string> ResolveGraphSunShadowMasks(const RenderGraphDescription &graph);
+struct GraphSunShadowElision
+{
+    size_t momentsPass;
+    size_t temporalPass;
+    std::string_view mask;
+    std::string_view historyKey;
+};
+/// Find the private Sun mask chain when no consumer observes its textures as data.
+std::optional<GraphSunShadowElision> ResolveNeutralSunShadowElision(const RenderGraphDescription &graph,
+                                                                    const std::vector<std::string> &sunMasks);
+[[nodiscard]] bool UsesImplicitCameraColor(const GraphPassDesc &pass) noexcept;
+[[nodiscard]] bool WritesCameraColor(const RenderGraphDescription &graph, const GraphPassDesc &pass);
+[[nodiscard]] bool GraphPassUsesForwardPlus(const GraphPassDesc &pass);
+bool GraphUsesForwardPlus(const RenderGraphDescription &graph);
+/// The reflected physical table layout is shared by every ray Lit consumer of a World.
+std::shared_ptr<const ShaderTargetCode> ResolveGraphRayLitProgram(const RenderGraphDescription &graph);
 std::pair<uint32_t, uint32_t> ResolveGraphPassExtent(const RenderGraphDescription &graph, const GraphPassDesc &pass,
                                                      uint32_t viewWidth, uint32_t viewHeight);
+const GraphTextureDesc *ResolveGraphReadOnlyDepth(const RenderGraphDescription &graph, const GraphPassDesc &pass);
 const rhi::TextureResource *ResolveGraphTextureAttachment(const rhi::RenderTextureGeneration &generation,
                                                           GraphTextureAttachment attachment) noexcept;
 rhi::TextureHandle ResolveGraphTextureImport(const GraphTextureDesc &texture);
 const GraphTextureDesc *FindGraphOutputTextureAlias(const RenderGraphDescription &graph,
                                                     const rhi::RenderTextureGeneration &output);
+struct MaterialTextureRead
+{
+    std::string passName;
+    std::shared_ptr<rhi::RenderTexture> texture;
+    std::shared_ptr<const rhi::RenderTextureGeneration> generation;
+
+    bool operator==(const MaterialTextureRead &other) const
+    {
+        return passName == other.passName && texture == other.texture && generation == other.generation;
+    }
+};
+void CanonicalizeMaterialTextureReads(std::vector<MaterialTextureRead> &reads);
+/// A material can sample a persistent texture written by an earlier graph pass.
+/// Feedback or a local writer declared after its reader is an invalid graph.
+bool HasLocalGraphTextureProducer(const RenderGraphDescription &graph, const MaterialTextureRead &read);
 const GraphWorkBindingDesc *FindGraphWorkBinding(const RenderGraphDescription &graph, const std::string &name);
 /// Actual command writes plus explicit access declarations, including every Work alias.
 std::unordered_set<std::string> FindGraphBufferWrites(const RenderGraphDescription &graph);

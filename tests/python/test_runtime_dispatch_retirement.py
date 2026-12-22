@@ -29,7 +29,7 @@ def _publish_initial(component_type):
     return publication
 
 
-def test_retirement_is_staged_until_commit_and_old_epoch_remains_usable():
+def test_retirement_is_staged_until_commit_and_old_epoch_remains_usable(callback_scope):
     owner = _RetirementProbe()
     owner.calls = []
     initial = _publish_initial(_RetirementProbe)
@@ -81,8 +81,9 @@ def test_failed_or_cancelled_retirement_restores_current_descriptor():
 def test_deferred_retirement_does_not_notify_scheduler_before_commit():
     from infernux.components._component_lifecycle import RuntimeExecutionScheduler
 
-    class _SchedulerSpy:
+    class _SchedulerSpy(RuntimeExecutionScheduler):
         def __init__(self):
+            super().__init__()
             self.calls = []
 
         def mark_type_body_reload(self, component_type, *, phase_presence_changed):
@@ -123,7 +124,7 @@ def test_retirement_cannot_cross_an_active_frame_safe_point():
     owner = _RetirementProbe()
     owner.calls = []
     initial = _publish_initial(_RetirementProbe)
-    scheduler = RuntimeExecutionScheduler()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     scheduler.register_component(owner)
     frame = scheduler.begin_frame()
     before = current_runtime_epoch()
@@ -141,7 +142,7 @@ def test_retirement_cannot_cross_an_active_frame_safe_point():
         initial.rollback()
 
 
-def test_retired_callback_reports_missing_without_executing_old_body():
+def test_retired_callback_reports_missing_without_executing_old_body(callback_scope):
     owner = _RetirementProbe()
     owner.calls = []
     initial = _publish_initial(_RetirementProbe)
@@ -255,7 +256,7 @@ def test_retired_type_phase_fallback_cannot_reenter_scheduler_plan():
 
     owner = _ScheduledRetirementProbe()
     initial = _publish_initial(_ScheduledRetirementProbe)
-    scheduler = RuntimeExecutionScheduler()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     scheduler.register_component(owner)
     try:
         assert has_runtime_phase(_ScheduledRetirementProbe, "update") is True

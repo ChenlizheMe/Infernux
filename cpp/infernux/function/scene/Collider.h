@@ -157,6 +157,12 @@ class Collider : public Component
         return m_ecsHandle;
     }
 
+    [[nodiscard]] PhysicsECSStore &Store() const noexcept
+    {
+        return *m_store;
+    }
+    void MigrateToStore(PhysicsECSStore &targetStore);
+
   protected:
     /// @brief Copy base Collider ECS properties to a clone.
     /// Called by derived Clone() implementations.
@@ -169,12 +175,12 @@ class Collider : public Component
     /// Pool-backed data — read access
     [[nodiscard]] const ColliderECSData &Data() const
     {
-        return PhysicsECSStore::Instance().GetCollider(m_ecsHandle);
+        return m_store->GetCollider(m_ecsHandle);
     }
     /// Pool-backed data — write access
     [[nodiscard]] ColliderECSData &DataMut() const
     {
-        return PhysicsECSStore::Instance().GetCollider(m_ecsHandle);
+        return m_store->GetCollider(m_ecsHandle);
     }
 
     [[nodiscard]] PhysicsActorData &ActorMut();
@@ -182,6 +188,7 @@ class Collider : public Component
     void EnsureActor();
     void DetachActor();
 
+    PhysicsECSStore *m_store = nullptr;
     ECSHandle m_ecsHandle;
     AssetRef<PhysicMaterial> m_physicMaterial;
     bool m_materialIsInstance = false;

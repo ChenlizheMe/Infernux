@@ -1,6 +1,8 @@
 #include "MenuBarPanel.h"
+#include <function/editor/EditorThemeRegistry.h>
 #include <function/renderer/gui/EditorMenuItem.h>
 #include <function/renderer/gui/InxGUISemantics.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cctype>
@@ -14,10 +16,7 @@ namespace
 
 bool BeginSemanticMenu(InxGUIContext *ctx, const std::string &label, const std::string &semanticId, bool enabled = true)
 {
-    const bool open = ImGui::BeginMenu(label.c_str(), enabled);
-    if (ctx && InxGUISemantics::IsCaptureEnabled())
-        ctx->RecordSemanticItem("menu", label, enabled, semanticId, open);
-    return open;
+    return ctx->BeginMenu(label, enabled, semanticId);
 }
 
 bool SemanticMenuItem(InxGUIContext *ctx, const std::string &label, const std::string &shortcut, bool selected,
@@ -88,26 +87,100 @@ void MenuBarPanel::OnRender(InxGUIContext *ctx)
             onRequestClose();
     }
 
-    // These authored overrides replace the already-scaled global style.
+    // Unity-like top bar zones on one Mission Control strip:
+    //   LEFT  = brand + menus
+    //   CENTER = play transport (ToolbarPanel, same ###toolbar identity)
+    //   RIGHT = command palette + layout
+    // Menu hover stays neutral (ROLE_BG_HOVER); accent is reserved for
+    // selection / play — never for browsing File/Edit.
     const float dpi = ctx->GetDpiScale();
     const auto scaled = [dpi](ImVec2 size) { return ImVec2(size.x * dpi, size.y * dpi); };
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, scaled(EditorTheme::TOOLBAR_FRAME_PAD));
+    const float barHeight = EditorThemeRegistry::Float("TOP_BAR_HEIGHT") * dpi;
+    const float zoneGap = EditorThemeRegistry::Float("TOPBAR_ZONE_GAP") * dpi;
+    const float utilH = EditorThemeRegistry::Float("TOPBAR_UTIL_BTN_H") * dpi;
+    const float utilW = EditorThemeRegistry::Float("TOPBAR_UTIL_BTN_W") * dpi;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(EditorTheme::TOOLBAR_FRAME_PAD.x * dpi, (barHeight - ImGui::GetFontSize()) * 0.5f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, scaled(EditorTheme::TOOLBAR_ITEM_SPC));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, scaled(EditorTheme::TOOLBAR_WIN_PAD));
-    ImGui::PushStyleColor(ImGuiCol_MenuBarBg, EditorTheme::MENU_BAR_BG);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, EditorTheme::POPUP_BG);
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, EditorTheme::HEADER_HOVERED);
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, EditorTheme::HEADER_ACTIVE);
+    ImGui::PushStyleColor(ImGuiCol_MenuBarBg, EditorThemeRegistry::Color("MENU_BAR_BG"));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, EditorThemeRegistry::Color("POPUP_BG"));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, EditorThemeRegistry::Color("ROLE_BG_HOVER"));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, EditorThemeRegistry::Color("ROW_SELECTED"));
 
-    if (ImGui::BeginMainMenuBar()) {
+    const bool visible = ImGui::BeginViewportSideBar(
+        "Toolbar###toolbar", ImGui::GetMainViewport(), ImGuiDir_Up, barHeight,
+        ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);
+    if (visible && ImGui::BeginMenuBar()) {
         if (InxGUISemantics::IsCaptureEnabled())
             ctx->RecordSemanticWindow("menu_bar", "Main Menu", "menu_bar");
+
+        // ── LEFT: brand ──────────────────────────────────────────
+        const auto logo = ctx->EditorIcon("icon");
+        const float logoSize = 18.0f * dpi;
+        ImGui::Dummy(ImVec2(logoSize, logoSize));
+        if (logo) {
+            const ImVec2 minimum(ImGui::GetItemRectMin().x, ImGui::GetWindowPos().y + (barHeight - logoSize) * 0.5f);
+            ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)logo, minimum,
+                                                 ImVec2(minimum.x + logoSize, minimum.y + logoSize));
+        }
+        ImGui::SameLine();
+        if (ImGui::GetWindowWidth() >= 1000.0f * dpi) {
+            ctx->PushMonoFont();
+            ImGui::TextUnformatted("INFERNUX");
+            ctx->PopFont();
+            ImGui::SameLine(0.0f, zoneGap);
+        }
+
+        // ── LEFT: menus ──────────────────────────────────────────
         RenderProjectMenu(ctx);
         RenderEditMenu(ctx);
         RenderSceneMenu(ctx);
         RenderDynamicMenus(ctx);
         RenderWindowMenu(ctx);
+
+        // ── RIGHT utilities (center reserved for Toolbar transport) ─
+        const std::string layoutLabel = T("menu.layout");
+        const float padX = 8.0f * dpi;
+        const float gap = zoneGap * 0.5f;
+        const float layoutW = ImGui::CalcTextSize(layoutLabel.c_str()).x + 2.0f * padX + utilH;
+        const float rightInset = EditorThemeRegistry::Vec2("BLEED_PADDING").x * dpi;
+        const float utilityY = (barHeight - utilH) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - rightInset - utilW - gap - layoutW, utilityY));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, (utilH - ImGui::GetFontSize()) * 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, EditorThemeRegistry::Float("TOOLBAR_FRAME_RND") * dpi);
+        EditorTheme::PushGhostButtonStyle();
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, EditorThemeRegistry::Color("BTN_GHOST"));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, EditorThemeRegistry::Color("BTN_GHOST_HOVERED"));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, EditorThemeRegistry::Color("BTN_GHOST_ACTIVE"));
+        const bool canOpenPalette = CanExecuteCommand("command_palette.open");
+        ImGui::BeginDisabled(!canOpenPalette);
+        if (ctx->IconButton("topbar_palette", "glyphs/search", "", utilW, utilH))
+            ExecuteCommand("command_palette.open", "menu");
+        ImGui::EndDisabled();
+        if (InxGUISemantics::IsCaptureEnabled())
+            ctx->RecordSemanticItem("button", T("command_palette.title"), canOpenPalette, "menu.command_palette");
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ctx->SetTooltip(T("command_palette.title") + "  ·  Ctrl+Shift+P");
+
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetCursorPosY(utilityY);
+        ImGui::SetNextItemWidth(layoutW);
+        const bool layoutOpen = ctx->BeginCombo("##main_layout", layoutLabel);
+        if (InxGUISemantics::IsCaptureEnabled())
+            ctx->RecordSemanticItem("combo", layoutLabel, true, "menu.layout");
+        if (layoutOpen) {
+            const bool canReset = CanExecuteCommand("window.reset_layout");
+            if (SemanticMenuItem(ctx, T("menu.reset_layout"), "", false, canReset, "menu.layout.reset"))
+                ExecuteCommand("window.reset_layout", "menu");
+            ctx->EndCombo();
+        }
+        ImGui::PopStyleColor(6);
+        ImGui::PopStyleVar(3);
         ImGui::EndMainMenuBar();
+    } else {
+        ImGui::End();
     }
 
     ImGui::PopStyleColor(4);
@@ -126,7 +199,7 @@ void MenuBarPanel::OnRender(InxGUIContext *ctx)
 
 void MenuBarPanel::RenderProjectMenu(InxGUIContext *ctx)
 {
-    if (!BeginSemanticMenu(ctx, T("menu.project"), "menu.project"))
+    if (!BeginSemanticMenu(ctx, T("menu.file"), "menu.project"))
         return;
 
     const bool canNew = CanExecuteCommand("file.new_scene");
@@ -141,29 +214,11 @@ void MenuBarPanel::RenderProjectMenu(InxGUIContext *ctx)
 
     ImGui::Separator();
 
-    // Build Settings toggle
-    const bool canBuildSettings = CanExecuteCommand("window.toggle.build_settings");
-    const bool buildSettingsOpen = IsCommandChecked("window.toggle.build_settings");
-    if (SemanticMenuItem(ctx, T("menu.build_settings"), "", buildSettingsOpen, canBuildSettings,
-                         "menu.project.build_settings"))
-        ExecuteCommand("window.toggle.build_settings", "menu");
+    const bool canBuildSettings = CanExecuteCommand("window.open.build_settings");
+    if (SemanticMenuItem(ctx, T("menu.build_settings"), "", false, canBuildSettings, "menu.project.build_settings"))
+        ExecuteCommand("window.open.build_settings", "menu");
 
-    // Physics Layer Matrix toggle
-    const bool canPhysicsLayers = CanExecuteCommand("window.toggle.physics_layers");
-    const bool physicsLayersOpen = IsCommandChecked("window.toggle.physics_layers");
-    if (SemanticMenuItem(ctx, T("menu.physics_layer_matrix"), "", physicsLayersOpen, canPhysicsLayers,
-                         "menu.project.physics_layer_matrix"))
-        ExecuteCommand("window.toggle.physics_layers", "menu");
-
-    ImGui::Separator();
-
-    // Preferences toggle
-    const bool canPreferences = CanExecuteCommand("window.toggle.preferences");
-    const bool preferencesOpen = IsCommandChecked("window.toggle.preferences");
-    if (SemanticMenuItem(ctx, T("menu.preferences"), "", preferencesOpen, canPreferences, "menu.project.preferences"))
-        ExecuteCommand("window.toggle.preferences", "menu");
-
-    ImGui::EndMenu();
+    ctx->EndMenu();
 }
 
 void MenuBarPanel::RenderEditMenu(InxGUIContext *ctx)
@@ -197,7 +252,18 @@ void MenuBarPanel::RenderEditMenu(InxGUIContext *ctx)
                          "menu.edit.command_palette"))
         ExecuteCommand("command_palette.open", "menu");
 
-    ImGui::EndMenu();
+    ImGui::Separator();
+    if (SemanticMenuItem(ctx, T("project_settings.title"), "", false, CanExecuteCommand("window.open.project_settings"),
+                         "menu.edit.project_settings"))
+        ExecuteCommand("window.open.project_settings", "menu");
+    if (SemanticMenuItem(ctx, T("menu.preferences"), "", false, CanExecuteCommand("window.open.preferences"),
+                         "menu.edit.preferences"))
+        ExecuteCommand("window.open.preferences", "menu");
+    if (SemanticMenuItem(ctx, T("themes.title"), "", IsCommandChecked("window.open.themes"),
+                         CanExecuteCommand("window.open.themes"), "menu.edit.themes"))
+        ExecuteCommand("window.open.themes", "menu");
+
+    ctx->EndMenu();
 }
 
 bool MenuBarPanel::ExecuteCommand(const std::string &commandId, const std::string &source,
@@ -231,7 +297,7 @@ void MenuBarPanel::RenderSceneMenu(InxGUIContext *ctx)
                          "menu.scene.environment_settings"))
         ExecuteCommand("window.toggle.environment", "menu");
 
-    ImGui::EndMenu();
+    ctx->EndMenu();
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -260,12 +326,14 @@ void MenuBarPanel::RenderWindowMenu(InxGUIContext *ctx)
     }
 
     ImGui::Separator();
+    RenderMenuContents(ctx, "Extensions", m_cachedWindowTypes);
+    ImGui::Separator();
 
     const bool canResetLayout = CanExecuteCommand("window.reset_layout");
     if (SemanticMenuItem(ctx, T("menu.reset_layout"), "", false, canResetLayout, "menu.window.reset_layout"))
         ExecuteCommand("window.reset_layout", "menu");
 
-    ImGui::EndMenu();
+    ctx->EndMenu();
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -280,6 +348,8 @@ void MenuBarPanel::RenderDynamicMenus(InxGUIContext *ctx)
 
     // Render each top-level menu.
     for (const auto &top : m_cachedTopMenus) {
+        if (top == "Extensions")
+            continue;
         std::string key;
         for (const auto &info : m_cachedWindowTypes) {
             const auto segments = SplitMenuPath(info.menuPath);
@@ -324,7 +394,7 @@ void MenuBarPanel::RenderMenuGroup(InxGUIContext *ctx, const std::string &topMen
         return;
 
     RenderMenuContents(ctx, topMenu, types);
-    ImGui::EndMenu();
+    ctx->EndMenu();
 }
 
 void MenuBarPanel::RenderMenuContents(InxGUIContext *ctx, const std::string &topMenu,
@@ -387,7 +457,7 @@ void MenuBarPanel::RenderMenuContents(InxGUIContext *ctx, const std::string &top
             const std::string label = ResolveMenuLabel(child.translationKey, child.label);
             if (BeginSemanticMenu(ctx, label, childSemantic)) {
                 renderChildren(child, childSemantic);
-                ImGui::EndMenu();
+                ctx->EndMenu();
             }
         }
     };

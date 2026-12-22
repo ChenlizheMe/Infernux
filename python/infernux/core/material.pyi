@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
+from infernux.compute import Buffer
 from infernux.lib import InxMaterial
 
 _VK_BLEND_SRC_ALPHA: int
@@ -28,6 +29,10 @@ class Material:
         ...
 
     # Factory methods
+    @staticmethod
+    def from_shader(asset: str, name: str = ...) -> Material:
+        """Create a material instance from an imported mesh Shader GUID or path."""
+        ...
     @staticmethod
     def create_lit(name: str = ...) -> Material:
         """Create a new material with the default lit (PBR) shader."""
@@ -207,10 +212,10 @@ class Material:
         ...
 
     # Shader property getters
-    def get_float(self, name: str | int, default: float = ...) -> float:
+    def get_float(self, name: str | int) -> float:
         """Get a float uniform property value."""
         ...
-    def get_int(self, name: str | int, default: int = ...) -> int:
+    def get_int(self, name: str | int) -> int:
         """Get an integer uniform property value."""
         ...
     def get_color(self, name: str | int) -> Tuple[float, float, float, float]:
@@ -243,20 +248,26 @@ class Material:
         ...
 
     # Serialization
-    def to_dict(self) -> dict:
-        """Serialize the material to a dictionary."""
-        ...
     def save(self, file_path: str) -> bool:
         """Save the material to a file."""
         ...
 
     # High-level property setters
     def set_matrix(self, name: str | int, value: Any) -> None:
-        """Set a NumPy (4,4) matrix indexed as [row, column]."""
+        """Set a (3,3) or (4,4) matrix indexed as [row, column]."""
+        ...
+    def set_bool(self, name: str | int, value: bool) -> None: ...
+    def set_uint(self, name: str | int, value: int) -> None: ...
+    def get_bool(self, name: str | int) -> bool: ...
+    def get_uint(self, name: str | int) -> int: ...
+    def get_matrix(self, name: str | int) -> Any:
+        """Read a mat3 or mat4 array indexed [row, column]."""
         ...
     def set_param(self, name: str | int, value: Any) -> None:
         """Set a non-texture material property using type/shape dispatch."""
         ...
+    def set_buffer(self, name: str, buffer: Buffer | None) -> None: ...
+
     def set_texture(self, name: str | int, value: Any) -> None:
         """Bind a texture asset or builtin. Imported RenderTextures save their GUID;
         anonymous RenderTextures only override the runtime binding. None clears it.

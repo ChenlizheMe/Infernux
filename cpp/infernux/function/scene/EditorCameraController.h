@@ -17,7 +17,7 @@ namespace infernux
  * - Right-click + QE: Up/Down in fly mode
  * - Shift: Speed boost in fly mode
  *
- * This is NOT a Component - it's a controller that manipulates a Camera.
+ * The controller updates the editor Camera directly.
  */
 class EditorCameraController
 {

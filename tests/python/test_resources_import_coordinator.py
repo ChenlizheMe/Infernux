@@ -19,7 +19,7 @@ from infernux.engine.resources_manager import (
     ResourcesManager,
     _is_plugin_editor_translation_catalog,
 )
-from infernux.engine.path_utils import path_key
+from infernux.engine.path_utils import path_key, resolved_path
 from infernux.debug import Debug
 from infernux.lib import AssetMutationResult, RuntimeMode
 
@@ -67,7 +67,7 @@ class _AssetDatabaseProbe:
     def get_meta_by_guid(self, guid):
         return None
 
-    def _begin_watcher_import(self, path, on_ready, on_finished, *, metadata_only=False):
+    def _begin_watcher_import(self, path, on_ready, on_finished, *, metadata_only=False, retry_source_failure=False):
         assert self._watcher_import is None
         self._watcher_import = path, on_ready, on_finished, metadata_only
         return True
@@ -278,6 +278,25 @@ def test_move_query_may_run_on_watcher_but_mutation_waits_for_owner(monkeypatch,
     assert all(entry[-1] == threading.get_ident() for entry in asset_calls)
 
 
+def test_explicit_move_echo_at_destination_does_not_reimport_unchanged_asset(monkeypatch, tmp_path):
+    database = _AssetDatabaseProbe()
+    handler = ResourceChangeHandler(_EngineProbe(database))
+    _patch_asset_manager(monkeypatch, [])
+    source, destination = tmp_path / "Before.txt", tmp_path / "After.txt"
+    destination.write_text("just moved", encoding="utf-8")
+    database.guid_by_path[str(source)] = "stable-guid"
+    assert AssetManager.move_asset(str(source), str(destination), database=database)
+
+    handler.on_moved(_event(source, destination=destination))
+    assert handler.process_pending_reloads(force=True) == 1
+    assert [mutation[0] for mutation in database.mutations] == ["moved"]
+
+    destination.write_text("modified after move", encoding="utf-8")
+    handler.on_modified(_event(destination))
+    assert handler.process_pending_reloads(force=True) == 1
+    assert [mutation[0] for mutation in database.mutations] == ["moved", "modified"]
+
+
 def test_invalid_native_asset_waits_for_source_change_instead_of_retrying(monkeypatch, tmp_path):
     from infernux.lib import AssetMutationErrorCode
 
@@ -311,7 +330,7 @@ def test_invalid_native_asset_waits_for_source_change_instead_of_retrying(monkey
 @pytest.mark.parametrize(
     "extension",
     [
-        ".glsl",
+        ".shaderlib.py",
     ],
 )
 def test_rejected_dependency_move_is_terminal_and_exact_revert_can_recover(monkeypatch, tmp_path, extension):
@@ -325,12 +344,15 @@ def test_rejected_dependency_move_is_terminal_and_exact_revert_can_recover(monke
     new.write_text("invalid source", encoding="utf-8")
     database.guid_by_path[str(old)] = "stable-guid"
     publications, notifications, errors = [], [], []
+    ticket = SimpleNamespace(superseded=False)
+    monkeypatch.setattr(handler._engine, "has_renderer", True, raising=False)
+    monkeypatch.setattr(handler._engine, "_begin_shader_author_reload", lambda _path: ticket, raising=False)
+    monkeypatch.setattr(handler._engine, "_try_commit_shader_author_reload",
+                        lambda _ticket, *, wait: "dependency rejected", raising=False)
     monkeypatch.setattr(
         AssetManager,
-        "_compile_shader_dependency_runtime",
-        classmethod(
-            lambda _cls, path, previous_path="": publications.append((path, previous_path)) or "dependency rejected"
-        ),
+        "_publish_shader_compile_result",
+        classmethod(lambda _cls, path, error, _engine: publications.append((path, error))),
     )
     monkeypatch.setattr(AssetManager, "_publish_compile_diagnostic", staticmethod(lambda *_args: None))
     monkeypatch.setattr(handler, "_notify_shader_reloaded", notifications.append)
@@ -340,7 +362,7 @@ def test_rejected_dependency_move_is_terminal_and_exact_revert_can_recover(monke
     assert handler.process_pending_reloads(force=True) == 1
     assert handler.pending_count == 0
     assert handler.process_pending_reloads(force=True) == 0
-    assert publications == [(str(new), str(old))]
+    assert publications == [(str(new), "dependency rejected")]
     assert database.guid_by_path[str(new)] == "stable-guid"
     assert handler._rejected_compiled_assets == {path_key(str(new))}
     assert not notifications and not errors
@@ -774,6 +796,53 @@ def test_restarted_initial_scan_removes_deleted_members_and_ignores_late_old_res
     assert [path_key(path) for path in published] == [path_key(str(first))]
 
 
+def test_frontend_worker_drains_startup_backlog_without_idle_wait(monkeypatch, tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    manager = ResourcesManager(str(tmp_path), _EngineProbe(_AssetDatabaseProbe()))
+    handler = manager._ensure_event_handler()
+    paths = tuple(str(assets / f"script_{index}.py") for index in range(65))
+    transaction = handler.begin_script_transaction(paths, initial_scan=True)
+    for path in paths:
+        handler._check_script(
+            path, source=b"value = 1\n", origin="initial_scan",
+            change_kind="initial_scan", transaction_id=transaction, force=True,
+        )
+
+    waits = []
+
+    class WakeEvent(threading.Event):
+        def wait(self, timeout=None):
+            pending = handler._script_change_collector.pending_count
+            waits.append(pending)
+            assert not pending or self.is_set(), "queued scripts would incur an idle timeout"
+            if not pending:
+                manager._stop_event.set()
+            return super().wait(timeout=0)
+
+    class Observer:
+        def schedule(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    manager._frontend_wake_event = WakeEvent()
+    manager._frontend_wake_event.set()
+    manager._skip_initial_scan = True
+    monkeypatch.setattr("infernux.engine.resources_manager.Observer", Observer)
+    monkeypatch.setattr(manager, "_shutdown_observer", lambda **kwargs: True)
+    manager._scan_resources()
+
+    assert waits == [65, 33, 1, 0]
+    assert handler._script_change_collector.completed_count == 65
+    # The worker finishes only frontend artifacts; the owner still owns the
+    # complete initial-scan publication barrier and dependency graph.
+    assert handler._initial_scan_transaction_id == transaction
+    assert handler.dependency_graph_snapshot().modules == ()
+    assert all(handler._script_change_collector.last_known_good(path) is None for path in paths)
+
+
 def test_frontend_worker_does_not_publish_or_update_graph(monkeypatch, tmp_path):
     assets = tmp_path / "Assets"
     assets.mkdir()
@@ -831,7 +900,7 @@ def test_frontend_worker_does_not_publish_or_update_graph(monkeypatch, tmp_path)
     assert handler._script_change_collector.last_known_good(str(path)) is not None
 
 
-def test_reload_rejection_keeps_lkg_and_live_body_at_resources_safe_point(monkeypatch, tmp_path):
+def test_reload_rejection_retires_live_body_at_resources_safe_point(monkeypatch, tmp_path):
     from infernux.engine.play_mode import PlayModeManager, ScriptReloadOutcome
 
     database = _AssetDatabaseProbe()
@@ -841,6 +910,7 @@ def test_reload_rejection_keeps_lkg_and_live_body_at_resources_safe_point(monkey
     manager._event_handler = handler
     path = tmp_path / "controller.py"
     path.write_text("value = 'A'\n", encoding="utf-8")
+    database.guid_by_path[resolved_path(path)] = "controller"
     monkeypatch.setattr(
         "infernux.components.registry.register_component_script",
         lambda _path, **_kwargs: None,
@@ -859,6 +929,12 @@ def test_reload_rejection_keeps_lkg_and_live_body_at_resources_safe_point(monkey
     )
 
     class _PlayModeProbe:
+        def mark_components_missing_for_script(self, guid, filename, *, error):
+            assert guid == "controller"
+            assert path_key(filename) == path_key(path)
+            assert error == "schema rejected"
+            live_body.clear()
+
         def prepare_script_reload_batch(self, revisions):
             return SimpleNamespace(revisions=tuple(revisions))
 
@@ -893,7 +969,8 @@ def test_reload_rejection_keeps_lkg_and_live_body_at_resources_safe_point(monkey
 
     current_lkg = handler._script_change_collector.journal.last_known_good(str(path))
     assert current_lkg == first_lkg
-    assert live_body["value"] == "A"
+    assert live_body == {}
+    assert path.read_text(encoding="utf-8") == "value = 'B'\n"
 
 
 def test_real_observer_is_owned_joinable_and_commits_on_main(monkeypatch, tmp_path):
@@ -951,8 +1028,10 @@ def test_engine_exit_drains_resources_before_plugin_and_native_cleanup(monkeypat
     engine._before_exit_callback = None
     engine._play_mode_manager = None
     engine._player_runtime = None
+    engine._initial_game_warmup = None
+    engine._screen_ui_submission = None
     engine._runtime_scene_manager = None
-    engine._runtime_scheduler = SimpleNamespace(clear=lambda: None)
+    engine._authoring_scheduler = SimpleNamespace(clear=lambda: None)
     engine._resources_manager = SimpleNamespace(cleanup=lambda: order.append("resources"))
     engine._engine = SimpleNamespace(_require_cleanup_boundary=lambda: None,
                                      cleanup=lambda: order.append("native"))
@@ -997,6 +1076,66 @@ def test_dependency_transaction_publishes_helper_and_dependent_only_after_both_r
     assert published == [str(helper.resolve()), str(dependent.resolve())]
     assert handler._script_change_collector.last_known_good(str(helper)) is not None
     assert handler._script_change_collector.last_known_good(str(dependent)) is not None
+
+
+def test_saved_play_reuses_startup_bytes_and_detects_unobserved_same_stat_edit(monkeypatch, tmp_path):
+    import builtins
+
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    path = assets / "play_preflight.py"
+    path.write_bytes(b"value = 1\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.dependency_graph.index_assets()
+    handler._check_script(str(path), origin="initial_scan")
+
+    read_paths = []
+    original_open = builtins.open
+
+    def observe_open(file, *args, **kwargs):
+        if os.fspath(file) == str(path):
+            read_paths.append(str(path))
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", observe_open)
+    assert handler._capture_play_snapshot((str(path),)) == {}
+    assert read_paths == []
+
+    # No watchdog notification, and the Python bytecode fingerprint is unchanged.
+    previous = path.stat()
+    path.write_bytes(b"value = 2\n")
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert handler._capture_play_snapshot((str(path),)) == {str(path): b"value = 2\n"}
+    assert read_paths == [str(path)]
+
+
+def test_saved_play_reconciles_unobserved_addition_and_deletion(tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    first = assets / "first.py"
+    first.write_bytes(b"value = 1\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.dependency_graph.index_assets()
+    assert handler._capture_play_snapshot((str(first),)) == {}
+    second = assets / "second.py"
+    second.write_bytes(b"value = 2\n")
+    assert handler._capture_play_snapshot((str(first), str(second))) == {str(second): b"value = 2\n"}
+    first.unlink()
+    handler._capture_play_snapshot((str(second),))
+    assert handler.dependency_graph.module_for_path(str(first)) is None
+
+
+def test_startup_warmup_index_follows_durable_publication(monkeypatch, tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    path = assets / "indexed.py"
+    path.write_bytes(b"def _infernux_startup_warmup(): pass\n")
+    handler = ResourceChangeHandler(_EngineProbe(_AssetDatabaseProbe()), project_path=str(tmp_path))
+    handler.publish_script_sources((str(path),))
+    assert tuple(handler._startup_warmup_paths.values()) == (str(path.resolve()),)
+    path.write_bytes(b"value = 2\n")
+    handler.publish_script_sources((str(path),))
+    assert handler._startup_warmup_paths == {}
 
 
 def test_dependency_failure_aborts_root_without_live_graph_or_lkg_change(monkeypatch, tmp_path):
@@ -1109,6 +1248,7 @@ def test_edit_dependency_batch_failure_rolls_back_once_and_keeps_lkg_empty(
         def __init__(self):
             self.batch = _Batch()
             self.rollback_count = 0
+            self.retired = []
 
         def prepare_script_reload_batch(self, _revisions):
             return self.batch
@@ -1121,6 +1261,11 @@ def test_edit_dependency_batch_failure_rolls_back_once_and_keeps_lkg_empty(
         def rollback_script_reload_batch(self, batch):
             assert batch is self.batch
             self.rollback_count += 1
+
+        def mark_components_missing_for_script(self, guid, path, *, error):
+            assert self.rollback_count == 1
+            assert "second Edit member rejected" in error
+            self.retired.append(guid)
 
     owner = _FailingEditOwner()
     monkeypatch.setattr(
@@ -1135,6 +1280,7 @@ def test_edit_dependency_batch_failure_rolls_back_once_and_keeps_lkg_empty(
     handler._drain_script_results()
 
     assert owner.rollback_count == 1
+    assert owner.retired == ["first-edit-failure-guid", "second-edit-failure-guid"]
     assert handler._script_change_collector.last_known_good(str(first)) is None
     assert handler._script_change_collector.last_known_good(str(second)) is None
 
@@ -1216,6 +1362,7 @@ def test_lkg_commit_failure_rolls_back_live_and_committed_dependency_graph(
             self.commit_count = 0
             self.rollback_count = 0
             self.finalize_count = 0
+            self.retired = []
 
         def prepare_script_reload_batch(self, _revisions):
             return self.batch
@@ -1233,6 +1380,10 @@ def test_lkg_commit_failure_rolls_back_live_and_committed_dependency_graph(
 
         def finalize_script_reload_batch(self, _batch):
             self.finalize_count += 1
+
+        def mark_components_missing_for_script(self, guid, path, *, error):
+            assert not self.batch.committed
+            self.retired.append(guid)
 
     owner = _Owner()
     monkeypatch.setattr(
@@ -1253,6 +1404,7 @@ def test_lkg_commit_failure_rolls_back_live_and_committed_dependency_graph(
     assert owner.commit_count == 1
     assert owner.rollback_count == 1
     assert owner.finalize_count == 0
+    assert owner.retired == ["lkg-rollback-guid"]
     assert handler._script_change_collector.last_known_good(str(script)) is None
     after_record = handler.dependency_graph.module_for_path(str(script))
     assert after_record is not None

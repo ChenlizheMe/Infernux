@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -181,6 +182,20 @@ class Skeleton
     [[nodiscard]] bool IsAnimationCompatible(const Skeleton &source, const SkinnedRuntimeAnimation &animation,
                                              std::string *reason = nullptr) const;
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
+    [[nodiscard]] const std::vector<SkinnedNodePose> &GetBindLocalPoses() const;
+    void InvalidateBindPoses() const noexcept
+    {
+        m_bindPoseNodesData = nullptr;
+        m_bindPoseNodesCount = 0;
+        m_bindLocalPoses.clear();
+    }
+
+  private:
+    mutable const SkinnedRuntimeNode *m_bindPoseNodesData = nullptr;
+    mutable size_t m_bindPoseNodesCount = 0;
+    mutable glm::mat4 m_firstBindLocal{1.0f};
+    mutable glm::mat4 m_lastBindLocal{1.0f};
+    mutable std::vector<SkinnedNodePose> m_bindLocalPoses;
 };
 
 struct SkinnedSampleRequest
@@ -191,6 +206,7 @@ struct SkinnedSampleRequest
     std::string blendTakeName;
     float blendTimeSeconds = 0.0f;
     float blendWeight = 0.0f;
+    bool blendLoop = true;
 };
 
 /// One weighted contribution to a multi-layer pose blend (AnimationTree output).
@@ -305,28 +321,51 @@ class InxSkinnedMesh
     [[nodiscard]] EvaluatedSkinPose
     EvaluatePoseStack(const std::vector<PoseStackLayer> &layers,
                       const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources = {}) const;
+    void EvaluatePoseStackLocalPoses(const std::vector<PoseStackLayer> &layers,
+                                     const std::vector<std::shared_ptr<const InxSkinnedMesh>> &animationSources,
+                                     std::vector<SkinnedNodePose> &outLocalPoses) const;
 
     void NormalizeInfluences();
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
 
   private:
+    struct BoundsBone
+    {
+        uint32_t index = 0;
+        glm::dvec4 minimum{0.0};
+        glm::dvec4 maximum{0.0};
+    };
+    struct BoundsSlice
+    {
+        int32_t nodeGroup = -1, submeshIndex = -1;
+        size_t paletteSize = 0;
+        std::vector<BoundsBone> bones;
+        std::vector<size_t> exceptionalVertices;
+    };
+
     struct PaletteCacheKey
     {
         std::string takeName;
         int64_t timeMicros = 0;
         bool loop = true;
         std::string blendTakeName;
-        std::string animationSourceKey;
-        std::string blendAnimationSourceKey;
+        uintptr_t animationSourcePtr = 0;
+        std::string animationSourceIdentity;
+        uintptr_t blendAnimationSourcePtr = 0;
+        std::string blendAnimationSourceIdentity;
         int64_t blendTimeMicros = 0;
         int32_t blendWeightMicros = 0;
+        bool blendLoop = true;
 
         bool operator==(const PaletteCacheKey &rhs) const
         {
             return takeName == rhs.takeName && timeMicros == rhs.timeMicros && loop == rhs.loop &&
-                   blendTakeName == rhs.blendTakeName && animationSourceKey == rhs.animationSourceKey &&
-                   blendAnimationSourceKey == rhs.blendAnimationSourceKey && blendTimeMicros == rhs.blendTimeMicros &&
-                   blendWeightMicros == rhs.blendWeightMicros;
+                   blendTakeName == rhs.blendTakeName && animationSourcePtr == rhs.animationSourcePtr &&
+                   animationSourceIdentity == rhs.animationSourceIdentity &&
+                   blendAnimationSourcePtr == rhs.blendAnimationSourcePtr &&
+                   blendAnimationSourceIdentity == rhs.blendAnimationSourceIdentity &&
+                   blendTimeMicros == rhs.blendTimeMicros && blendWeightMicros == rhs.blendWeightMicros &&
+                   blendLoop == rhs.blendLoop;
         }
     };
 
@@ -342,6 +381,9 @@ class InxSkinnedMesh
                                                                          const SkinnedRuntimeAnimation *animation,
                                                                          const SkeletonRetargetMap &mapping,
                                                                          double timeTicks) const;
+    void BuildRetargetedLocalPosesInto(const Skeleton &sourceSkeleton, const SkinnedRuntimeAnimation *animation,
+                                       const SkeletonRetargetMap &mapping, double timeTicks,
+                                       std::vector<SkinnedNodePose> &targetPoses) const;
     [[nodiscard]] std::vector<glm::mat4> BuildBoneMatrices(const SkinnedSampleRequest &request,
                                                            const InxSkinnedMesh *animationSource,
                                                            const InxSkinnedMesh *blendAnimationSource) const;
@@ -362,7 +404,14 @@ class InxSkinnedMesh
 
     mutable std::unordered_map<PaletteCacheKey, std::shared_ptr<const EvaluatedSkinPose>, PaletteCacheKeyHash>
         m_gpuPaletteCache;
-    mutable std::vector<PaletteCacheKey> m_gpuPaletteCacheOrder;
+    mutable std::deque<PaletteCacheKey> m_gpuPaletteCacheOrder;
+    // Imported geometry is immutable between publication/invalidation boundaries.
+    // A copy or replacement of its storage also invalidates these derived slices.
+    mutable const Vertex *m_boundsVertices = nullptr;
+    mutable size_t m_boundsVertexCount = 0;
+    mutable const SubMesh *m_boundsSubmeshes = nullptr;
+    mutable size_t m_boundsSubmeshCount = 0;
+    mutable std::vector<BoundsSlice> m_boundsSlices;
 };
 
 } // namespace infernux

@@ -23,6 +23,8 @@ from infernux.renderstack.render_stack import RenderStack
 from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 from infernux.renderstack.effect_slot import EffectSlot
 from infernux.core.asset_ref import RenderEffectRef
+from tests.python.test_play_enter_recovery import authoring_project, playing_clone
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play, simulation
 
 from infernux.lib import (
     SceneManager,
@@ -304,14 +306,17 @@ def test_texture_cpu_artifact_prepares_on_worker_and_validates_cache(engine):
         assert texture.pixel_format == "bc1_rgba_srgb"
 
         registry.invalidate_asset(guid)
-        source.write_bytes(source_bytes)
+        # A valid source repairs a damaged Library product automatically.
+        # Leave the source invalid so the repair must reject this ticket.
         artifact.write_bytes(b"corrupt texture artifact")
         rejected = registry.begin_load_texture_by_guid(guid)
         deadline = time.monotonic() + 10.0
-        with pytest.raises((RuntimeError, ValueError), match="texture artifact"):
+        with pytest.raises((RuntimeError, ValueError), match="raster texture dimensions"):
             while time.monotonic() < deadline and not registry.try_commit_asset_load(rejected):
                 engine.tick(.016)
                 time.sleep(0.001)
+        assert not rejected.committed and not registry.is_loaded(guid)
+        assert asset_database.get_import_error(guid)
     finally:
         registry.invalidate_asset(guid)
         if asset_database.contains_path(str(source)):
@@ -344,10 +349,11 @@ def test_asset_registry_cpu_residency_budget_respects_live_and_explicit_pins(eng
     larger_payload = b"P6\n4 2\n255\n" + bytes(range(24))
     sources[0].write_bytes(larger_payload)
     assert asset_database.reimport_asset(str(sources[0]))
+    assert registry.get_asset_residency(guids[0]).runtime_version == first_record.runtime_version + 1
     assert registry.reload_asset(guids[0]) is True
     updated_first_record = registry.get_asset_residency(guids[0])
     assert first.pixel_format == "bc1_rgba_srgb"
-    assert updated_first_record.runtime_version == first_record.runtime_version + 1
+    assert updated_first_record.runtime_version == first_record.runtime_version + 2
     assert updated_first_record.cpu_bytes == first_record.cpu_bytes
     first_record = updated_first_record
     assert registry.total_cpu_bytes == baseline_cpu_bytes + first_record.cpu_bytes + second_record.cpu_bytes
@@ -634,36 +640,28 @@ class TestComponentLifecycle:
         finally:
             UndoManager._instance = previous_manager
 
-    def test_dynamic_mesh_collider_survives_play_mode_document_rebuild(self, scene):
-        from infernux.engine.play_mode import PlayModeManager
-
+    def test_dynamic_mesh_collider_survives_play_and_stop(self, authoring_project):
+        scene = authoring_project.scene
         owner = scene.create_primitive(PrimitiveType.Cube, "PlayModeDynamicMesh")
         mesh = owner.add_component("MeshCollider")
         owner.add_component("Rigidbody")
         snapshot = scene.serialize_document()
         mesh_document = next(
             component
-            for component in snapshot["objects"][0]["components"]
+            for obj in snapshot["objects"] if obj["name"] == owner.name
+            for component in obj["components"]
             if component["type_id"] == "native:infernux.MeshCollider"
         )
         assert mesh_document["data"]["convex"] is True
 
-        previous_manager = PlayModeManager.instance()
-        manager = PlayModeManager()
-        manager.set_asset_database(AssetRegistry.instance().get_asset_database())
-        try:
-            assert manager._rebuild_active_scene(snapshot, for_play=True)
-            runtime_owner = SceneManager.instance().get_active_scene().find("PlayModeDynamicMesh")
+        with playing_clone(authoring_project) as runtime_scene:
+            runtime_owner = runtime_scene.find("PlayModeDynamicMesh")
             assert runtime_owner.get_component("MeshCollider").convex is True
+        assert scene.find("PlayModeDynamicMesh") is owner
+        assert mesh.convex is True
 
-            assert manager._rebuild_active_scene(snapshot, for_play=False)
-            restored_owner = SceneManager.instance().get_active_scene().find("PlayModeDynamicMesh")
-            assert restored_owner.get_component("MeshCollider").convex is True
-        finally:
-            PlayModeManager._instance = previous_manager
-
-    def test_inactive_component_awakens_once_and_orders_enable_disable_and_destruction(self, scene):
-        SceneManager.instance().play()
+    def test_inactive_component_awakens_once_and_orders_enable_disable_and_destruction(self, simulation):
+        scene = simulation.scene
         events = []
 
         class Probe(InxComponent):
@@ -693,8 +691,8 @@ class TestComponentLifecycle:
         scene.process_pending_destroys()
         assert events == ["disable", "destroy"]
 
-    def test_component_added_during_update_joins_next_frame_snapshot(self, scene):
-        sm = SceneManager.instance()
+    def test_component_added_during_update_joins_next_frame_snapshot(self, simulation):
+        scene = simulation.scene
         events = []
 
         class SpawnedComponent(InxComponent):
@@ -727,11 +725,9 @@ class TestComponentLifecycle:
         go = scene.create_game_object("StartTimingGO")
         go.add_component(SpawnerComponent)
 
-        sm.play()
-        sm.pause()
         events.clear()
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         assert events == [
             "spawner_update",
@@ -741,12 +737,15 @@ class TestComponentLifecycle:
             "spawner_late_update",
         ]
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         assert events[-2:] == ["spawner_late_update", "spawned_late_update"]
 
-    def test_shared_scheduler_owns_python_update_dispatch(self, scene, runtime_scheduler):
-        sm = SceneManager.instance()
+    def test_shared_scheduler_owns_python_update_dispatch(self, simulation):
+        from infernux.engine.runtime_worlds import current_world_runtime
+
+        scene = simulation.scene
+        runtime_scheduler = current_world_runtime().scheduler
 
         class ProbeComponent(InxComponent):
             def update(self, delta_time: float):
@@ -754,20 +753,24 @@ class TestComponentLifecycle:
 
         component = scene.create_game_object("DispatchProbe").add_component(ProbeComponent)
 
-        sm.play()
-        sm.pause()
         runtime_scheduler.reset_profiler()
 
-        sm.step(1.0 / 60.0)
+        simulation.frames(1)
 
         counters = runtime_scheduler.profiler_snapshot()
-        # Update and the physics-pre/post and animation boundaries enter the
-        # shared frame. Only Update has an authored invoker in this probe.
-        assert counters["native_phase_dispatches"] == 4
+        # The first 60 Hz frame has not reached the 50 Hz physics boundary.
+        assert counters["native_phase_dispatches"] == 2
         assert counters["phase_dispatches"] == 1
         assert component.last_delta_time == pytest.approx(1.0 / 60.0)
 
-    def test_disabled_component_coroutine_continues_until_its_game_object_deactivates(self, scene):
+        runtime_scheduler.reset_profiler()
+        simulation.frames(1)
+        counters = runtime_scheduler.profiler_snapshot()
+        assert counters["native_phase_dispatches"] == 4
+        assert counters["phase_dispatches"] == 1
+
+    def test_disabled_component_coroutine_continues_until_its_game_object_deactivates(self, simulation):
+        scene = simulation.scene
         events = []
 
         class Probe(InxComponent):
@@ -784,22 +787,19 @@ class TestComponentLifecycle:
             def update(self, delta_time):
                 events.append("update")
 
-        manager = SceneManager.instance()
-        manager.play()
-        manager.pause()
         owner = scene.create_game_object("CoroutineOwner")
         component = owner.add_component(Probe)
         component.enabled = False
         events.clear()
-        manager.step(1.0 / 60.0)
+        simulation.frames(1)
         assert events == ["continued"]
         owner.active = False
         owner.active = True
-        manager.step(1.0 / 60.0)
+        simulation.frames(1)
         assert events == ["continued"]
 
-    def test_awake_exception_disables_component(self, scene):
-        SceneManager.instance().play()
+    def test_awake_exception_disables_component(self, simulation):
+        scene = simulation.scene
         events = []
 
         class ProbeComponent(InxComponent):
@@ -899,9 +899,8 @@ class TestComponentLifecycle:
         finally:
             manager.unload_scene(second_scene)
 
-    def test_renderstack_effect_authoring_survives_component_restore_and_play_rebuild(self, scene):
-        from infernux.engine.play_mode import PlayModeManager
-
+    def test_renderstack_effect_authoring_survives_component_restore_and_play(self, authoring_project):
+        scene = authoring_project.scene
         owner = scene.create_game_object("PlayModeRenderStack")
         stack = owner.add_component(RenderStack)
         slots = (
@@ -920,20 +919,14 @@ class TestComponentLifecycle:
         assert [slot.slot_id for slot in restored_slots] == ["empty-slot", "effect-slot"]
         assert restored_slots[1].effect_ref.guid == "missing-effect-guid"
         assert not hasattr(stack, "effect_stage_bindings_json")
-        snapshot = scene.serialize_document()
-        previous = PlayModeManager.instance()
-        manager = PlayModeManager()
-        manager.set_asset_database(AssetRegistry.instance().get_asset_database())
-        try:
-            assert RenderStack.instance() is stack
-            assert manager._rebuild_active_scene(snapshot, for_play=True)
-            rebuilt = SceneManager.instance().get_active_scene().find("PlayModeRenderStack").get_component(RenderStack)
+        assert RenderStack.instance() is stack
+        with playing_clone(authoring_project) as runtime_scene:
+            rebuilt = runtime_scene.find("PlayModeRenderStack").get_component(RenderStack)
             assert rebuilt is not stack and RenderStack.instance() is rebuilt
             slots = rebuilt.get_effect_stage_slots("final")
             assert [slot.slot_id for slot in slots] == ["empty-slot", "effect-slot"]
             assert slots[1].effect_ref.guid == "missing-effect-guid"
-        finally:
-            PlayModeManager._instance = previous
+        assert scene.find("PlayModeRenderStack").get_component(RenderStack) is stack
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1174,19 +1167,19 @@ class TestMaterial:
         assert json.loads(wrapper_path.read_text(encoding="utf-8"))["name"] == "WrapperSave"
         material = InxMaterial.create_default_unlit()
         material.name = "InlineRuntimeMaterial"
-        material.set_texture("texSampler", "white")
-        assert material.get_texture("texSampler") == "white"
+        material.set_texture("albedo_map", "white")
+        assert material.get_texture("albedo_map") == "white"
         with pytest.raises(ValueError, match="texture GUID does not exist"):
-            material.set_texture("texSampler", "Assets/Textures/legacy-path.png")
+            material.set_texture("albedo_map", "Assets/Textures/legacy-path.png")
         with pytest.raises(ValueError, match="texture GUID does not exist"):
-            material.set_texture("texSampler", "missing-texture-guid")
-        assert material.get_texture("texSampler") == "white"
+            material.set_texture("albedo_map", "missing-texture-guid")
+        assert material.get_texture("albedo_map") == "white"
         document = json.loads(material.serialize())
         missing_guid = "52f6a608180f248634255ab26ccbd0a3"
-        document["properties"]["texSampler"]["guid"] = missing_guid
+        document["properties"]["albedo_map"]["guid"] = missing_guid
         assert material.deserialize(json.dumps(document))
-        assert material.get_texture("texSampler") == missing_guid
-        assert json.loads(material.serialize())["properties"]["texSampler"]["guid"] == missing_guid
+        assert material.get_texture("albedo_map") == missing_guid
+        assert json.loads(material.serialize())["properties"]["albedo_map"]["guid"] == missing_guid
         path = tmp_path / "atomic.mat"
         assert material.save_to(str(path))
         assert "material_version" not in json.loads(path.read_text(encoding="utf-8"))
@@ -1201,7 +1194,7 @@ class TestMaterial:
         restored = scene.find("InlineMaterialCube").get_component("MeshRenderer")
         restored_slot = json.loads(restored.serialize())["materials"][0]
         assert restored_slot["material"]["name"] == "InlineRuntimeMaterial"
-        assert restored_slot["material"]["properties"]["texSampler"]["guid"] == missing_guid
+        assert restored_slot["material"]["properties"]["albedo_map"]["guid"] == missing_guid
 
 
 # ═══════════════════════════════════════════════════════════════════════════

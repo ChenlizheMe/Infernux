@@ -212,6 +212,12 @@ def hierarchy_context_menu(
                 separator_before=True,
                 semantic_id="hierarchy.context.prefab.save_as",
             ),
+            ContextMenuCommand(
+                "scene.export_fbx",
+                label=translate("hierarchy.export_fbx"),
+                payload=target,
+                semantic_id="hierarchy.context.export_fbx",
+            ),
         ]
         if target_is_prefab:
             entries.append(
@@ -364,7 +370,6 @@ def project_context_menu(
             ("project.effect_chromatic_aberration", "NewChromaticAberration", "infernux.post.chromatic_aberration"),
             ("project.effect_film_grain", "NewFilmGrain", "infernux.post.film_grain"),
             ("project.effect_motion_blur", "NewMotionBlur", "infernux.post.motion_blur"),
-            ("project.effect_temporal_aa", "NewTemporalAA", "infernux.post.temporal_aa"),
             ("project.effect_sharpen", "NewSharpen", "infernux.post.sharpen"),
             ("project.effect_vignette", "NewVignette", "infernux.post.vignette"),
             ("project.effect_white_balance", "NewWhiteBalance", "infernux.post.white_balance"),
@@ -382,11 +387,11 @@ def project_context_menu(
             separator_before=True,
         ),
         _asset_create(
-            translate, "project.create_vert_shader", "shader", "NewShader", ".vert", "vert",
+            translate, "project.create_vert_shader", "shader", "new_vertex_shader", ".vert.py", "vert",
             separator_before=True,
         ),
         _asset_create(
-            translate, "project.create_frag_shader", "shader", "NewShader", ".frag", "frag",
+            translate, "project.create_frag_shader", "shader", "new_fragment_shader", ".frag.py", "frag",
         ),
         _asset_create(
             translate, "project.create_material", "material", "NewMaterial", ".mat",

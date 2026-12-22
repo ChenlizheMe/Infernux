@@ -11,8 +11,7 @@ namespace infernux::transform_math
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline std::array<float, 3>
-RotateLocal(const std::array<float, 4> &q, const std::array<float, 3> &v)
+inline std::array<float, 3> RotateLocal(const std::array<float, 4> &q, const std::array<float, 3> &v)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)

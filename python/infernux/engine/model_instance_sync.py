@@ -82,9 +82,9 @@ def _document_has_authored_content(node: dict[str, Any], source_guid: str) -> bo
     for child in node.get("children") or ():
         if not isinstance(child, dict):
             return True
-        source = child.get("model_source")
-        child_guid = str(source.get("guid") or "") if isinstance(source, dict) else ""
-        if child_guid != source_guid or _document_has_authored_content(child, source_guid):
+        child_guid, child_path = _source_binding(child)
+        if (child_guid != source_guid or not child_path
+                or _document_has_authored_content(child, source_guid)):
             return True
     return False
 
@@ -92,11 +92,10 @@ def _document_has_authored_content(node: dict[str, Any], source_guid: str) -> bo
 def reconcile_scene_document_model_instances(document: Any, asset_database: Any) -> int:
     """Reconcile imported model identities after resource preflight.
 
-    The native component loader remains strict: a stable identity that no
-    longer exists is still invalid.  This document-wide step can, however,
-    retire the complete generated scene node atomically before component
-    deserialization.  A same-name node recreated in Blender is therefore a
-    new object; the source-graph phase materializes it with a new object ID.
+    Only the nearest model instance root owns structural reconciliation.
+    A node moved out of its instance retains its authored placement and mesh
+    reference even when the source mesh is unavailable. A same-name source
+    node recreated in Blender is a new identity.
 
     Returns the number of document mutations.  Native Play snapshots and
     documents without an AssetDatabase are intentionally untouched.
@@ -115,7 +114,7 @@ def reconcile_scene_document_model_instances(document: Any, asset_database: Any)
             manifests[guid] = _model_mesh_identity_map(_model_metadata(asset_database, guid), guid)
         return manifests[guid]
 
-    def visit(nodes: list[Any]) -> None:
+    def visit(nodes: list[Any], owner_guid: str = "") -> None:
         nonlocal changed
         index = 0
         while index < len(nodes):
@@ -123,16 +122,18 @@ def reconcile_scene_document_model_instances(document: Any, asset_database: Any)
             if not isinstance(node, dict):
                 index += 1
                 continue
+            source_guid, source_path = _source_binding(node)
             children = node.get("children")
             if isinstance(children, list):
-                visit(children)
+                child_owner_guid = source_guid if source_guid and not source_path else owner_guid
+                visit(children, child_owner_guid)
 
             components = node.get("components")
             if not isinstance(components, list):
                 index += 1
                 continue
 
-            stale_guids: set[str] = set()
+            stale_components: set[int] = set()
             for component in components:
                 if not isinstance(component, dict):
                     continue
@@ -150,21 +151,19 @@ def reconcile_scene_document_model_instances(document: Any, asset_database: Any)
                     continue
                 current_path = identity_map.get(identifier)
                 if current_path is None:
-                    stale_guids.add(guid)
+                    if source_path and guid == source_guid == owner_guid:
+                        stale_components.add(id(component))
                     continue
                 serialized_path = tuple(str(part) for part in (data.get("modelNodePath") or ()))
                 if serialized_path != current_path:
                     data["modelNodePath"] = list(current_path)
                     changed += 1
 
-            if not stale_guids:
+            if not stale_components:
                 index += 1
                 continue
 
-            source = node.get("model_source")
-            source_guid = str(source.get("guid") or "") if isinstance(source, dict) else ""
-            stale_source_guid = source_guid if source_guid in stale_guids else sorted(stale_guids)[0]
-            if not _document_has_authored_content(node, stale_source_guid):
+            if not _document_has_authored_content(node, source_guid):
                 # A source mesh can be removed while one of its children is
                 # moved elsewhere in the DCC hierarchy.  Children were
                 # reconciled first; splice the surviving identities into the
@@ -181,18 +180,14 @@ def reconcile_scene_document_model_instances(document: Any, asset_database: Any)
             # source node (including a same-name recreation) is materialized
             # independently by the source-graph phase before native commit.
             retained = [
-                component
-                for component in components
-                if not (
-                    isinstance(component, dict)
-                    and str(component.get("type_id") or "") in _MODEL_GEOMETRY_TYPE_IDS
-                )
+                component for component in components
+                if id(component) not in stale_components
+                and _component_type(component) != "native:infernux.MeshCollider"
             ]
             changed += len(components) - len(retained)
             node["components"] = retained
-            if "model_source" in node:
-                node.pop("model_source", None)
-                changed += 1
+            node.pop("model_source", None)
+            changed += 1
             index += 1
 
     visit(roots)
@@ -253,14 +248,28 @@ def _source_binding(node: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
     return str(source.get("guid") or ""), tuple(str(part) for part in source.get("path") or ())
 
 
-def _iter_document_nodes(nodes: list[Any]):
+def _iter_document_nodes(nodes: list[Any], *, stop_at_model_roots: bool = False):
     for node in tuple(nodes):
         if not isinstance(node, dict):
             continue
+        if stop_at_model_roots:
+            guid, path = _source_binding(node)
+            if guid and not path:
+                continue
         yield node
         children = node.get("children")
         if isinstance(children, list):
-            yield from _iter_document_nodes(children)
+            yield from _iter_document_nodes(children, stop_at_model_roots=stop_at_model_roots)
+
+
+def retire_copied_model_source_links(document: dict[str, Any]) -> int:
+    """Make a partial model copy independent while keeping its geometry asset references."""
+    changed = 0
+    for node in _iter_document_nodes([document], stop_at_model_roots=True):
+        if _source_binding(node)[0]:
+            del node["model_source"]
+            changed += 1
+    return changed
 
 
 class _DocumentIdAllocator:
@@ -461,25 +470,33 @@ def _reconcile_document_instance_graph(
     parent_before = _parent_map(root)
     source_nodes = [
         node
-        for node in _iter_document_nodes([root])
-        if node is not root and _source_binding(node)[0] == guid
+        for node in _iter_document_nodes(root.get("children") or [], stop_at_model_roots=True)
+        if _source_binding(node)[0] == guid
     ]
     old_path_by_node = {id(node): _source_binding(node)[1] for node in source_nodes}
-    by_identity: dict[str, dict[str, Any]] = {}
+    seen_identities: set[str] = set()
+    seen_pivots: set[tuple[str, ...]] = set()
     path_migrations: dict[tuple[str, ...], tuple[str, ...]] = {}
     for node in source_nodes:
+        if _source_binding(node)[0] != guid:
+            continue
         renderer = _renderer_record(node)
         data = renderer.get("data") if isinstance(renderer, dict) else None
         identifier = str(data.get("modelSubresourceId") or "") if isinstance(data, dict) else ""
-        if not identifier:
+        old_path = old_path_by_node[id(node)]
+        duplicate = identifier in seen_identities if identifier else old_path in seen_pivots
+        if duplicate:
+            # Older clipboard copies could retain the same source ownership.
+            # Keep their transforms, components and IDs as authored copies.
+            changed += retire_copied_model_source_links(node)
             continue
-        if identifier in by_identity:
-            raise ValueError(f"scene model instance duplicates stable identity: {identifier}")
-        by_identity[identifier] = node
+        if not identifier:
+            seen_pivots.add(old_path)
+            continue
+        seen_identities.add(identifier)
         new_path = identity_map.get(identifier)
         if new_path is None:
             continue
-        old_path = old_path_by_node[id(node)]
         if old_path != new_path:
             path_migrations[old_path] = new_path
             node["model_source"] = {"guid": guid, "path": list(new_path)}
@@ -490,6 +507,8 @@ def _reconcile_document_instance_graph(
             data["modelNodePath"] = list(new_path)
             changed += 1
 
+    source_nodes = [node for node in source_nodes if _source_binding(node)[0] == guid]
+    old_path_by_node = {id(node): old_path_by_node[id(node)] for node in source_nodes}
     # Geometry identity changes provide unambiguous pivot rename mappings.
     prefix_map: dict[tuple[str, ...], tuple[str, ...]] = {}
     ambiguous: set[tuple[str, ...]] = set()
@@ -684,11 +703,14 @@ def _object_path_map(root: Any) -> dict[tuple[str, ...], Any]:
     return result
 
 
-def _descendants(root: Any) -> tuple[Any, ...]:
+def _descendants(root: Any, *, stop_at_model_roots: bool = False) -> tuple[Any, ...]:
     result: list[Any] = []
 
     def visit(parent: Any) -> None:
         for child in tuple(parent.get_children() or ()):
+            if (stop_at_model_roots and getattr(child, "_model_source_guid", "")
+                    and not getattr(child, "_model_source_path", ())):
+                continue
             result.append(child)
             visit(child)
 
@@ -745,6 +767,9 @@ def _retire_source_geometry(obj: Any) -> None:
 
 def _model_instance_roots(scene: Any, guid: str) -> tuple[Any, ...]:
     """Find current model containers from persisted GUID source identities."""
+    fast_roots = getattr(scene, "_get_model_instance_roots", None)
+    if callable(fast_roots):
+        return tuple(fast_roots(guid) or ())
     return tuple(
         obj
         for obj in tuple(scene.get_all_objects() or ())
@@ -777,7 +802,7 @@ def _migrate_source_paths_by_identity(scene: Any, root: Any, guid: str, source_i
     """
     if not source_ids:
         return False
-    candidates = (root, *_descendants(root))
+    candidates = (root, *_descendants(root, stop_at_model_roots=True))
     by_id: dict[str, Any] = {}
     for obj in candidates:
         if str(getattr(obj, "_model_source_guid", "") or "") != guid:
@@ -903,7 +928,7 @@ def _destroy_stale_geometry(
     # paths. There is no name-based deletion route for unbound scene objects.
     stale: dict[int, Any] = {}
     current_ids = frozenset(source_ids.values())
-    for obj in _descendants(root):
+    for obj in _descendants(root, stop_at_model_roots=True):
         if str(getattr(obj, "_model_source_guid", "") or "") != guid:
             continue
         path = tuple(str(part) for part in (obj._model_source_path or ()))
@@ -953,7 +978,7 @@ def _sync_instance(scene: Any, root: Any, guid: str, mesh: Any, scale_ratio: flo
     changed = _destroy_stale_geometry(scene, root, guid, source, source_ids) or changed
     source_bound = {
         tuple(str(part) for part in (getattr(obj, "_model_source_path", ()) or ())): obj
-        for obj in (root, *_descendants(root))
+        for obj in (root, *_descendants(root, stop_at_model_roots=True))
         if str(getattr(obj, "_model_source_guid", "") or "") == guid
     }
     existing = source_bound or _object_path_map(root)
@@ -1070,18 +1095,23 @@ def synchronize_scene_model_instances(scene: Any, *, mark_dirty: bool = True) ->
     editor_manager = SceneFileManager.instance()
     if editor_manager is not None and editor_manager._is_play_mode():
         return 0
-    guids: set[str] = set()
-    for obj in tuple(scene.get_all_objects() or ()):
-        source_guid = str(getattr(obj, "_model_source_guid", "") or "")
-        source_path = tuple(getattr(obj, "_model_source_path", ()) or ())
-        if source_guid and not source_path:
-            guids.add(source_guid)
-        for renderer_type in ("MeshRenderer", "SkinnedMeshRenderer"):
-            renderer = obj.get_component(renderer_type)
-            if renderer is not None and renderer.model_node_path and renderer.mesh_asset_guid:
-                guids.add(str(renderer.mesh_asset_guid))
+    fast_guids = getattr(scene, "_get_model_instance_guids", None)
+    if callable(fast_guids):
+        ordered_guids = tuple(fast_guids())
+    else:
+        guids: set[str] = set()
+        for obj in tuple(scene.get_all_objects() or ()):
+            source_guid = str(getattr(obj, "_model_source_guid", "") or "")
+            source_path = tuple(getattr(obj, "_model_source_path", ()) or ())
+            if source_guid and not source_path:
+                guids.add(source_guid)
+            for renderer_type in ("MeshRenderer", "SkinnedMeshRenderer"):
+                renderer = obj.get_component(renderer_type)
+                if renderer is not None and renderer.model_node_path and renderer.mesh_asset_guid:
+                    guids.add(str(renderer.mesh_asset_guid))
+        ordered_guids = tuple(sorted(guids))
     total = 0
-    for guid in sorted(guids):
+    for guid in ordered_guids:
         changed = synchronize_model_instances(scene, guid)
         if changed and mark_dirty:
             _mark_scene_dirty(scene)

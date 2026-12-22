@@ -13,7 +13,7 @@
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/CurveJson.h>
 #include <function/resources/InxMaterial/MaterialDocumentValidation.h>
-#include <function/resources/InxMesh/ModelMeshIdentity.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/scene/PrimitiveMeshes.h>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -30,116 +30,18 @@ namespace
 
 bool RendererParameterValueIsFinite(const MaterialPropertyValue &value)
 {
-    const auto finiteVector = [](const auto &vector) {
-        for (glm::length_t component = 0; component < vector.length(); ++component) {
-            if (!std::isfinite(vector[component]))
-                return false;
-        }
-        return true;
-    };
-    if (const auto *number = std::get_if<float>(&value))
-        return std::isfinite(*number);
-    if (const auto *vector = std::get_if<glm::vec2>(&value))
-        return finiteVector(*vector);
-    if (const auto *vector = std::get_if<glm::vec3>(&value))
-        return finiteVector(*vector);
-    if (const auto *vector = std::get_if<glm::vec4>(&value))
-        return finiteVector(*vector);
-    if (const auto *matrix = std::get_if<glm::mat4>(&value)) {
-        for (glm::length_t column = 0; column < matrix->length(); ++column) {
-            if (!finiteVector((*matrix)[column]))
-                return false;
-        }
-    }
-    if (const auto *values = std::get_if<std::vector<float>>(&value))
-        return std::all_of(values->begin(), values->end(), [](float number) { return std::isfinite(number); });
-    if (const auto *values = std::get_if<std::vector<glm::vec4>>(&value))
-        return std::all_of(values->begin(), values->end(), finiteVector);
-    return true;
+    return MaterialPropertyValueIsFinite(value);
 }
 
 bool RendererParameterValueEquals(const MaterialPropertyValue &left, const MaterialPropertyValue &right)
 {
-    if (left.index() != right.index())
-        return false;
-    if (const auto *value = std::get_if<float>(&left))
-        return *value == std::get<float>(right);
-    if (const auto *value = std::get_if<glm::vec2>(&left))
-        return glm::all(glm::equal(*value, std::get<glm::vec2>(right)));
-    if (const auto *value = std::get_if<glm::vec3>(&left))
-        return glm::all(glm::equal(*value, std::get<glm::vec3>(right)));
-    if (const auto *value = std::get_if<glm::vec4>(&left))
-        return glm::all(glm::equal(*value, std::get<glm::vec4>(right)));
-    if (const auto *value = std::get_if<int>(&left))
-        return *value == std::get<int>(right);
-    if (const auto *value = std::get_if<glm::mat4>(&left)) {
-        const auto &other = std::get<glm::mat4>(right);
-        for (glm::length_t column = 0; column < value->length(); ++column) {
-            if (!glm::all(glm::equal((*value)[column], other[column])))
-                return false;
-        }
-        return true;
-    }
-    if (const auto *value = std::get_if<std::string>(&left))
-        return *value == std::get<std::string>(right);
-    if (const auto *value = std::get_if<std::vector<float>>(&left))
-        return *value == std::get<std::vector<float>>(right);
-    if (const auto *value = std::get_if<std::vector<glm::vec4>>(&left)) {
-        const auto &other = std::get<std::vector<glm::vec4>>(right);
-        return value->size() == other.size() &&
-               std::equal(value->begin(), value->end(), other.begin(),
-                          [](const glm::vec4 &a, const glm::vec4 &b) { return glm::all(glm::equal(a, b)); });
-    }
-    return false;
+    return left == right;
 }
 
 bool RendererParameterEquals(const MaterialProperty &left, const MaterialProperty &right)
 {
     return left.name == right.name && left.type == right.type && left.hdr == right.hdr && left.range == right.range &&
            RendererParameterValueEquals(left.value, right.value);
-}
-
-std::vector<std::string> ResolveModelNodePathBySubresourceId(const InxMesh *mesh, const std::string &subresourceId,
-                                                             std::vector<std::string> serializedPath)
-{
-    if (subresourceId.empty() || !mesh)
-        return serializedPath;
-
-    const auto &meta = mesh->GetImportMetadata();
-    if (!meta || !meta->HasKey("model_meshes"))
-        throw std::invalid_argument("Model mesh identity manifest is unavailable");
-
-    const auto manifest = nlohmann::json::parse(meta->GetDataAs<std::string>("model_meshes"));
-    return ResolveModelMeshIdentityPath(manifest, subresourceId);
-}
-
-bool GetBuiltinPrimitiveMeshData(const std::string &name, const std::vector<Vertex> *&vertices,
-                                 const std::vector<uint32_t> *&indices)
-{
-    vertices = nullptr;
-    indices = nullptr;
-
-    if (name == "Cube") {
-        vertices = &PrimitiveMeshes::GetCubeVertices();
-        indices = &PrimitiveMeshes::GetCubeIndices();
-    } else if (name == "Sphere") {
-        vertices = &PrimitiveMeshes::GetSphereVertices();
-        indices = &PrimitiveMeshes::GetSphereIndices();
-    } else if (name == "Capsule") {
-        vertices = &PrimitiveMeshes::GetCapsuleVertices();
-        indices = &PrimitiveMeshes::GetCapsuleIndices();
-    } else if (name == "Cylinder") {
-        vertices = &PrimitiveMeshes::GetCylinderVertices();
-        indices = &PrimitiveMeshes::GetCylinderIndices();
-    } else if (name == "Plane") {
-        vertices = &PrimitiveMeshes::GetPlaneVertices();
-        indices = &PrimitiveMeshes::GetPlaneIndices();
-    } else if (name == "Quad") {
-        vertices = &PrimitiveMeshes::GetQuadVertices();
-        indices = &PrimitiveMeshes::GetQuadIndices();
-    }
-
-    return vertices != nullptr && indices != nullptr;
 }
 
 bool MatchesBuiltinPrimitiveMesh(const std::string &name, const std::vector<Vertex> &vertices,
@@ -158,17 +60,6 @@ bool MatchesBuiltinPrimitiveMesh(const std::string &name, const std::vector<Vert
     const bool sameIndices = builtinIndices->empty() || std::memcmp(builtinIndices->data(), indices.data(),
                                                                     indices.size() * sizeof(uint32_t)) == 0;
     return sameVertices && sameIndices;
-}
-
-void RestoreBuiltinPrimitiveMesh(const std::string &name, std::vector<Vertex> &vertices, std::vector<uint32_t> &indices)
-{
-    const std::vector<Vertex> *builtinVertices = nullptr;
-    const std::vector<uint32_t> *builtinIndices = nullptr;
-    if (!GetBuiltinPrimitiveMeshData(name, builtinVertices, builtinIndices))
-        return;
-
-    vertices.assign(builtinVertices->begin(), builtinVertices->end());
-    indices.assign(builtinIndices->begin(), builtinIndices->end());
 }
 
 json SerializeRendererParameter(const MaterialProperty &property)
@@ -197,6 +88,20 @@ json SerializeRendererParameter(const MaterialProperty &property)
     case MaterialPropertyType::Int:
         result["value"] = std::get<int>(property.value);
         break;
+    case MaterialPropertyType::Bool:
+        result["value"] = std::get<bool>(property.value);
+        break;
+    case MaterialPropertyType::UInt:
+        result["value"] = std::get<uint32_t>(property.value);
+        break;
+    case MaterialPropertyType::Mat3: {
+        const auto &matrix = std::get<glm::mat3>(property.value);
+        result["value"] = json::array();
+        for (int column = 0; column < 3; ++column)
+            for (int row = 0; row < 3; ++row)
+                result["value"].push_back(matrix[column][row]);
+        break;
+    }
     case MaterialPropertyType::Mat4: {
         const auto value = std::get<glm::mat4>(property.value);
         result["value"] = json::array();
@@ -226,7 +131,7 @@ MaterialProperty DeserializeRendererParameter(const std::string &name, const jso
         throw std::invalid_argument("renderer parameter '" + name + "' requires an integer type");
     const int typeValue = document["type"].get<int>();
     if (typeValue < static_cast<int>(MaterialPropertyType::Float) ||
-        typeValue > static_cast<int>(MaterialPropertyType::Float4Array))
+        typeValue > static_cast<int>(MaterialPropertyType::Mat3))
         throw std::invalid_argument("renderer parameter '" + name + "' has an invalid type");
 
     MaterialProperty property{name, static_cast<MaterialPropertyType>(typeValue), 0.0f};
@@ -270,6 +175,26 @@ MaterialProperty DeserializeRendererParameter(const std::string &name, const jso
             throw std::invalid_argument("renderer int parameter '" + name + "' requires one integer");
         property.value = document["value"].get<int>();
         break;
+    case MaterialPropertyType::Bool:
+        if (document.size() != 2 || !document.contains("value") || !document["value"].is_boolean())
+            throw std::invalid_argument("renderer bool parameter '" + name + "' requires one boolean");
+        property.value = document["value"].get<bool>();
+        break;
+    case MaterialPropertyType::UInt:
+        if (document.size() != 2 || !document.contains("value") || !document["value"].is_number_integer() ||
+            document["value"] < 0 || document["value"].get<uint64_t>() > std::numeric_limits<uint32_t>::max())
+            throw std::invalid_argument("renderer uint parameter '" + name + "' requires one uint32 integer");
+        property.value = document["value"].get<uint32_t>();
+        break;
+    case MaterialPropertyType::Mat3: {
+        const auto &value = requireFiniteArray(9);
+        glm::mat3 matrix;
+        for (int column = 0; column < 3; ++column)
+            for (int row = 0; row < 3; ++row)
+                matrix[column][row] = value[column * 3 + row].get<float>();
+        property.value = matrix;
+        break;
+    }
     case MaterialPropertyType::Mat4: {
         const auto &value = requireFiniteArray(16);
         glm::mat4 matrix{};
@@ -489,6 +414,8 @@ void MeshRenderer::SetMesh(std::vector<Vertex> vertices, std::vector<uint32_t> i
         AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
     m_inlineVertices = std::move(vertices);
@@ -511,6 +438,8 @@ void MeshRenderer::SetProceduralMesh(std::vector<Vertex> vertices, std::vector<u
         AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
     m_inlineVertices = std::move(vertices);
@@ -538,6 +467,8 @@ void MeshRenderer::SetSharedPrimitiveMesh(const std::vector<Vertex> &vertices, c
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_vertexBuffer.reset();
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedVertices = &vertices;
     m_sharedIndices = &indices;
     m_useInlineMesh = true;
@@ -573,6 +504,8 @@ void MeshRenderer::RecalculateInlineNormals()
         m_inlineVertices = *m_sharedVertices;
         m_inlineIndices = *m_sharedIndices;
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
     }
     RecalculateMeshNormals(m_inlineVertices, m_inlineIndices);
@@ -590,6 +523,8 @@ void MeshRenderer::RecalculateInlineTangents()
         m_inlineVertices = *m_sharedVertices;
         m_inlineIndices = *m_sharedIndices;
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
     }
     RecalculateMeshTangents(m_inlineVertices, m_inlineIndices);
@@ -631,7 +566,7 @@ void MeshRenderer::SetVertexBuffer(std::shared_ptr<rhi::ComputeBuffer> buffer, c
                                                  ? glm::inverse(m_gameObject->GetTransform()->GetWorldMatrix())
                                                  : glm::mat4(1.0f);
     SetLocalBounds(boundsMin, boundsMax);
-    m_meshBufferDirty = true;
+    MarkMeshSourceDirty();
     SceneManager::Instance().NotifyMeshRendererGeometryChanged(this);
 }
 
@@ -648,89 +583,77 @@ void MeshRenderer::ClearVertexBuffer()
     m_vertexBufferWorldSpace = false;
     m_vertexBufferWorldBoundsAnchorInverse = glm::mat4(1.0f);
     ComputeLocalBoundsFromInlineVertices();
-    m_meshBufferDirty = true;
+    MarkMeshSourceDirty();
     SceneManager::Instance().NotifyMeshRendererGeometryChanged(this);
 }
 
 void MeshRenderer::SetMeshAsset(const std::string &guid, std::shared_ptr<InxMesh> mesh)
 {
-    if (m_meshAsset.GetGuid() != guid) {
-        m_modelNodePath.clear();
-        m_modelSubresourceId.clear();
-    }
-    auto &graph = AssetDependencyGraph::Instance();
-    if (m_meshAsset.HasGuid() && m_meshAsset.GetGuid() != guid)
-        graph.RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
-
     const uint64_t runtimeVersion = guid.empty() ? 0 : AssetRegistry::Instance().GetAssetVersion(guid);
-    m_meshAsset = AssetRef<InxMesh>(guid, std::move(mesh), runtimeVersion);
-    m_useInlineMesh = false;
-    MarkMeshSourceDirty();
-    m_inlineVertices.clear();
-    m_inlineIndices.clear();
-    m_sharedVertices = nullptr;
-    m_sharedIndices = nullptr;
-    m_vertexBuffer.reset();
-
-    if (!guid.empty())
-        graph.AddRuntimeDependency(GetInstanceGuid(), guid);
-
-    auto m = m_meshAsset.Get();
-    ResolveModelNodeBinding();
-    if (m)
-        UpdateBoundsForMeshSelection(m);
-
-    SyncMaterialSlotsToMesh();
-    OnMeshSourceChanged();
-    NotifyCollisionGeometryChanged(this);
+    AssetRef<InxMesh> asset(guid, std::move(mesh), runtimeVersion);
+    if (m_meshAsset.GetGuid() == guid)
+        ApplyMeshAsset(std::move(asset), m_modelNodePath, m_modelSubresourceId, m_nodeGroup);
+    else
+        ApplyMeshAsset(std::move(asset), {}, {}, IsModelNodeLocal() ? -1 : m_nodeGroup);
 }
 
 void MeshRenderer::SetMeshAssetGuid(const std::string &guid)
 {
-    if (m_meshAsset.GetGuid() != guid) {
-        m_modelNodePath.clear();
-        m_modelSubresourceId.clear();
-    }
+    AssetRef<InxMesh> asset(guid);
+    if (m_meshAsset.GetGuid() == guid)
+        ApplyMeshAsset(std::move(asset), m_modelNodePath, m_modelSubresourceId, m_nodeGroup);
+    else
+        ApplyMeshAsset(std::move(asset), {}, {}, IsModelNodeLocal() ? -1 : m_nodeGroup);
+}
+
+void MeshRenderer::SetModelMeshAsset(const std::string &guid, std::shared_ptr<InxMesh> mesh,
+                                     std::vector<std::string> path)
+{
+    (void)mesh->RequireModelNode(path);
+    auto identity = mesh->FindModelMeshIdentity(path);
+    const auto runtimeVersion = AssetRegistry::Instance().GetAssetVersion(guid);
+    ApplyMeshAsset(AssetRef<InxMesh>(guid, std::move(mesh), runtimeVersion), std::move(path), std::move(identity), -1);
+}
+
+void MeshRenderer::ApplyMeshAsset(AssetRef<InxMesh> asset, std::vector<std::string> path, std::string identity,
+                                  int32_t group)
+{
     auto &graph = AssetDependencyGraph::Instance();
-    if (m_meshAsset.HasGuid() && m_meshAsset.GetGuid() != guid)
+    if (m_meshAsset.HasGuid() && m_meshAsset.GetGuid() != asset.GetGuid())
         graph.RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
-    m_meshAsset.SetGuid(guid);
+    m_meshAsset = std::move(asset);
+    m_modelNodePath = std::move(path);
+    m_modelSubresourceId = std::move(identity);
+    m_nodeGroup = group;
     m_useInlineMesh = false;
     MarkMeshSourceDirty();
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
 
-    if (!guid.empty())
-        graph.AddRuntimeDependency(GetInstanceGuid(), guid);
+    if (m_meshAsset.HasGuid())
+        graph.AddRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
+    ResolveModelNodeBinding();
+    if (const auto mesh = m_meshAsset.Get()) {
+        UpdateBoundsForMeshSelection(mesh);
+        SyncMaterialSlotsToMesh();
+    }
     OnMeshSourceChanged();
     NotifyCollisionGeometryChanged(this);
 }
 
 void MeshRenderer::ClearMeshAsset()
 {
-    m_modelNodePath.clear();
-    m_modelSubresourceId.clear();
-    if (m_meshAsset.HasGuid())
-        AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
-
-    m_meshAsset.Clear();
     m_embeddedMaterialVersions.clear();
-    MarkMeshSourceDirty();
-    m_useInlineMesh = false;
-    m_inlineVertices.clear();
-    m_inlineIndices.clear();
-    m_sharedVertices = nullptr;
-    m_sharedIndices = nullptr;
-    m_vertexBuffer.reset();
     m_localBoundsMin = glm::vec3(-0.5f);
     m_localBoundsMax = glm::vec3(0.5f);
-    OnMeshSourceChanged();
-    NotifyCollisionGeometryChanged(this);
+    ApplyMeshAsset({}, {}, {}, IsModelNodeLocal() ? -1 : m_nodeGroup);
 }
 
 void MeshRenderer::OnMeshAssetEvent(const std::string &meshGuid, AssetEvent event)
@@ -740,11 +663,15 @@ void MeshRenderer::OnMeshAssetEvent(const std::string &meshGuid, AssetEvent even
 
     if (event == AssetEvent::Deleted) {
         m_meshAsset.Invalidate();
+        if (IsModelNodeLocal())
+            m_nodeGroup = -1;
         MarkMeshSourceDirty();
         m_useInlineMesh = false;
         m_inlineVertices.clear();
         m_inlineIndices.clear();
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
         m_vertexBuffer.reset();
         m_localBoundsMin = glm::vec3(-0.5f);
@@ -757,11 +684,11 @@ void MeshRenderer::OnMeshAssetEvent(const std::string &meshGuid, AssetEvent even
     AssetRegistry::Instance().Resolve(m_meshAsset, ResourceType::Mesh);
     if (m_meshAsset.GetCachedVersion() != previousVersion)
         ++m_geometryVersion;
+    ResolveModelNodeBinding();
     auto mesh = m_meshAsset.Get();
     if (!mesh)
         return;
 
-    ResolveModelNodeBinding();
     UpdateBoundsForMeshSelection(mesh);
     SyncMaterialSlotsToMesh();
     MarkMeshBufferDirty();
@@ -806,6 +733,24 @@ void MeshRenderer::SetMaterial(uint32_t slot, std::shared_ptr<InxMaterial> mater
     if (!guid.empty())
         graph.AddRuntimeDependency(GetInstanceGuid(), guid);
 
+    NotifyRenderableStateChanged(this);
+}
+
+void MeshRenderer::SetPoseBuffer(std::shared_ptr<RenderPoseBuffer> source, uint32_t element, uint64_t continuity)
+{
+    if (!source || element >= source->GetCount())
+        throw std::out_of_range("Renderer pose element must belong to its source range");
+    m_poseBuffer = std::move(source);
+    m_poseElement = element;
+    m_poseContinuity = continuity;
+    NotifyRenderableStateChanged(this);
+}
+
+void MeshRenderer::ClearPoseBuffer()
+{
+    m_poseBuffer.reset();
+    m_poseElement = 0;
+    m_poseContinuity = 0;
     NotifyRenderableStateChanged(this);
 }
 
@@ -937,7 +882,7 @@ void MeshRenderer::EnsureParameterSlot(uint32_t slot)
         m_parameterBlocks.resize(required);
 }
 
-void MeshRenderer::PublishParameterSlot(uint32_t slot)
+void MeshRenderer::PublishParameterSlot(uint32_t slot, bool refreshTextures)
 {
     EnsureParameterSlot(slot);
     auto values = m_persistentParameters[slot];
@@ -954,6 +899,11 @@ void MeshRenderer::PublishParameterSlot(uint32_t slot)
         values[name] = entry->property;
 
     if (values.empty()) {
+        if (m_parameterBlocks[slot]) {
+            ++m_parameterRevision;
+            if (m_parameterRevision == 0)
+                ++m_parameterRevision;
+        }
         m_parameterBlocks[slot].reset();
     } else {
         ++m_parameterRevision;
@@ -964,8 +914,9 @@ void MeshRenderer::PublishParameterSlot(uint32_t slot)
         publication->revision = m_parameterRevision;
         m_parameterBlocks[slot] = std::move(publication);
     }
-    RefreshParameterTextureDependencies();
-    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+    if (refreshTextures)
+        RefreshParameterTextureDependencies();
+    SceneManager::Instance().NotifyMeshRendererParameterChanged(this);
 }
 
 void MeshRenderer::RefreshParameterTextureDependencies()
@@ -1018,18 +969,7 @@ void MeshRenderer::SetParameter(uint32_t slot, const std::string &name, Material
     if (!declaration)
         throw std::invalid_argument("material shader has no parameter named '" + name + "'");
 
-    const bool typeMatches =
-        (declaration->type == MaterialPropertyType::Float && std::holds_alternative<float>(value)) ||
-        (declaration->type == MaterialPropertyType::Float2 && std::holds_alternative<glm::vec2>(value)) ||
-        (declaration->type == MaterialPropertyType::Float3 && std::holds_alternative<glm::vec3>(value)) ||
-        ((declaration->type == MaterialPropertyType::Float4 || declaration->type == MaterialPropertyType::Color) &&
-         std::holds_alternative<glm::vec4>(value)) ||
-        (declaration->type == MaterialPropertyType::Int && std::holds_alternative<int>(value)) ||
-        (declaration->type == MaterialPropertyType::Mat4 && std::holds_alternative<glm::mat4>(value)) ||
-        (declaration->type == MaterialPropertyType::Texture2D && std::holds_alternative<std::string>(value)) ||
-        (declaration->type == MaterialPropertyType::FloatArray && std::holds_alternative<std::vector<float>>(value)) ||
-        (declaration->type == MaterialPropertyType::Float4Array &&
-         std::holds_alternative<std::vector<glm::vec4>>(value));
+    const bool typeMatches = MaterialPropertyValueMatchesType(declaration->type, value);
     if (!typeMatches)
         throw std::invalid_argument("renderer parameter '" + name + "' does not match the reflected shader type");
     if (!RendererParameterValueIsFinite(value))
@@ -1045,6 +985,7 @@ void MeshRenderer::SetParameter(uint32_t slot, const std::string &name, Material
     if (declaration->type == MaterialPropertyType::Texture2D)
         value = InxMaterial::RequireTextureGuid(std::get<std::string>(value));
 
+    const bool isTexture = declaration->type == MaterialPropertyType::Texture2D;
     MaterialProperty property{name, declaration->type, std::move(value), declaration->hdr, declaration->range};
     if (persistent) {
         EnsureParameterSlot(slot);
@@ -1056,7 +997,7 @@ void MeshRenderer::SetParameter(uint32_t slot, const std::string &name, Material
         SetRuntimeParameterProperty(slot, std::move(property), owner);
         return;
     }
-    PublishParameterSlot(slot);
+    PublishParameterSlot(slot, isTexture);
 }
 
 void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty property, const std::string &owner)
@@ -1065,6 +1006,7 @@ void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty p
         throw std::invalid_argument("runtime renderer parameter owner cannot be empty");
     EnsureParameterSlot(slot);
     const std::string name = property.name;
+    const bool isTexture = property.type == MaterialPropertyType::Texture2D;
     auto &owners = m_runtimeParameters[slot];
     auto ownerLayer = owners.find(owner);
     if (ownerLayer != owners.end()) {
@@ -1087,7 +1029,7 @@ void MeshRenderer::SetRuntimeParameterProperty(uint32_t slot, MaterialProperty p
     if (m_runtimeParameterWriteRevision == std::numeric_limits<uint64_t>::max())
         throw std::overflow_error("runtime renderer parameter write revision overflow");
     owners[owner][name] = RuntimeParameterEntry{std::move(property), ++m_runtimeParameterWriteRevision};
-    PublishParameterSlot(slot);
+    PublishParameterSlot(slot, isTexture);
 }
 
 const MaterialProperty *MeshRenderer::GetParameter(uint32_t slot, const std::string &name, bool persistentOnly,
@@ -1308,7 +1250,7 @@ std::vector<std::string> MeshRenderer::GetMaterialGuids() const
 
 void MeshRenderer::SyncMaterialSlotsToMesh()
 {
-    if (IsModelNodeLocal() && m_nodeGroup < 0)
+    if (IsModelNodeMissing())
         return;
     if (!HasMeshAsset())
         return;
@@ -1465,30 +1407,20 @@ std::shared_ptr<const MeshGeometry> MeshRenderer::GetAssetGeometry() const
     return mesh->GetGeometrySnapshot();
 }
 
-void MeshRenderer::SetModelNodePath(std::vector<std::string> path)
-{
-    if (m_modelNodePath == path)
-        return;
-    const auto mesh = m_meshAsset.Get();
-    if (!path.empty() && (!mesh || !mesh->GetModelSourceGeometry()))
-        throw std::invalid_argument("Node-local rendering requires imported source geometry");
-    m_modelNodePath = std::move(path);
-    ResolveModelNodeBinding();
-    if (mesh)
-        UpdateBoundsForMeshSelection(mesh);
-    SyncMaterialSlotsToMesh();
-    MarkMeshSourceDirty();
-    NotifyCollisionGeometryChanged(this);
-}
-
 void MeshRenderer::ResolveModelNodeBinding()
 {
     if (!IsModelNodeLocal())
         return;
     m_nodeGroup = -1;
     const auto mesh = m_meshAsset.Get();
-    if (!mesh)
+    if (!mesh || !mesh->GetModelSourceGeometry())
         return;
+    if (!m_modelSubresourceId.empty()) {
+        const auto *path = mesh->FindModelMeshPath(m_modelSubresourceId);
+        if (!path)
+            return;
+        m_modelNodePath = *path;
+    }
     const auto &nodes = mesh->GetModelNodes();
     bool matched = false;
     for (size_t index = 0; index < nodes.size(); ++index) {
@@ -1509,11 +1441,8 @@ void MeshRenderer::ResolveModelNodeBinding()
         matched = true;
         m_nodeGroup = nodes[index].nodeGroup;
     }
-    // A source reimport can temporarily invalidate a path while the editor's
-    // owner-thread model reconciliation removes/creates the corresponding
-    // instance node.  Keep the renderer unbound for that safe-point instead of
-    // reporting a fatal asset error; a genuinely unresolved path remains
-    // visible through the renderer's empty geometry state.
+    if (m_nodeGroup >= 0 && m_modelSubresourceId.empty())
+        m_modelSubresourceId = mesh->FindModelMeshIdentity(m_modelNodePath);
 }
 
 void MeshRenderer::SetSubmeshIndex(int32_t index)
@@ -1681,7 +1610,7 @@ nlohmann::json MeshRenderer::SerializeDocument() const
     if (m_nodeGroup >= 0) {
         j["nodeGroup"] = m_nodeGroup;
     }
-    if (IsModelNodeLocal())
+    if (!m_modelNodePath.empty())
         j["modelNodePath"] = m_modelNodePath;
     if (!m_modelSubresourceId.empty())
         j["modelSubresourceId"] = m_modelSubresourceId;
@@ -1702,7 +1631,11 @@ nlohmann::json MeshRenderer::SerializeDocument() const
         j["inlineMeshName"] = m_inlineMeshName;
     }
     if (serializeInlineMesh) {
-        if (builtinPrimitive) {
+        if (SceneMeshArtifacts::IsSnapshot() && m_cachedInlineMesh) {
+            j["inlineMeshArtifact"] = m_inlineArtifactKey;
+            if (builtinPrimitive)
+                j["inlineMeshBuiltin"] = true;
+        } else if (builtinPrimitive) {
             j["inlineMeshBuiltin"] = true;
         } else {
             json verticesJson = json::array();
@@ -1738,10 +1671,10 @@ void MeshRenderer::ValidateSerializedDocumentForType(const nlohmann::json &j, st
     using namespace component_document_validation;
     std::vector<std::string_view> required = {"meshId",    "materials", "castShadows",  "receivesShadows",
                                               "boundsMin", "boundsMax", "useInlineMesh"};
-    std::vector<std::string_view> optional = {"meshAssetGuid",   "submeshIndex",      "nodeGroup",
-                                              "meshPivotOffset", "inlineMeshName",    "inlineMeshBuiltin",
-                                              "inlineVertices",  "inlineIndices",     "parameterOverrides",
-                                              "modelNodePath",   "modelSubresourceId"};
+    std::vector<std::string_view> optional = {"meshAssetGuid",   "submeshIndex",       "nodeGroup",
+                                              "meshPivotOffset", "inlineMeshName",     "inlineMeshBuiltin",
+                                              "inlineVertices",  "inlineIndices",      "parameterOverrides",
+                                              "modelNodePath",   "modelSubresourceId", "inlineMeshArtifact"};
     if (expectedType == "SpriteRenderer") {
         required.insert(required.end(), {"frameId", "spriteColor", "flipX", "flipY"});
         optional.push_back("spriteGuid");
@@ -1822,8 +1755,12 @@ void MeshRenderer::ValidateSerializedDocumentForType(const nlohmann::json &j, st
             j["meshAssetGuid"].get<std::string>().empty())
             throw std::invalid_argument("Node-local geometry requires a static model node binding");
     }
-    if (j.contains("modelSubresourceId") && RequireString(j, "modelSubresourceId", expectedType).empty())
-        throw std::invalid_argument(std::string(expectedType) + ".modelSubresourceId must not be empty");
+    if (j.contains("modelSubresourceId")) {
+        if (RequireString(j, "modelSubresourceId", expectedType).empty())
+            throw std::invalid_argument(std::string(expectedType) + ".modelSubresourceId must not be empty");
+        if (expectedType != "MeshRenderer" || j.value("meshAssetGuid", std::string{}).empty())
+            throw std::invalid_argument("Model mesh identity requires a static model node binding");
+    }
     if (j.contains("inlineMeshName"))
         RequireString(j, "inlineMeshName", expectedType);
     if (j.contains("inlineMeshBuiltin"))
@@ -1831,14 +1768,18 @@ void MeshRenderer::ValidateSerializedDocumentForType(const nlohmann::json &j, st
 
     const bool useInlineMesh = j["useInlineMesh"].get<bool>();
     const bool inlineBuiltin = j.value("inlineMeshBuiltin", false);
+    const bool inlineArtifact = j.contains("inlineMeshArtifact");
+    if (inlineArtifact)
+        RequireString(j, "inlineMeshArtifact", expectedType);
     if (useInlineMesh && j.contains("meshAssetGuid"))
         throw std::invalid_argument(std::string(expectedType) + " cannot combine inline mesh and meshAssetGuid");
-    if (!useInlineMesh &&
-        (j.contains("inlineMeshBuiltin") || j.contains("inlineVertices") || j.contains("inlineIndices")))
+    if (!useInlineMesh && (j.contains("inlineMeshBuiltin") || j.contains("inlineVertices") ||
+                           j.contains("inlineIndices") || inlineArtifact))
         throw std::invalid_argument(std::string(expectedType) + " has inline data while useInlineMesh is false");
     if (useInlineMesh && inlineBuiltin && (j.contains("inlineVertices") || j.contains("inlineIndices")))
         throw std::invalid_argument(std::string(expectedType) + " builtin inline mesh cannot contain raw data");
-    if (useInlineMesh && !inlineBuiltin && (!j.contains("inlineVertices") || !j.contains("inlineIndices")))
+    if (useInlineMesh && !inlineBuiltin && !inlineArtifact &&
+        (!j.contains("inlineVertices") || !j.contains("inlineIndices")))
         throw std::invalid_argument(std::string(expectedType) + " raw inline mesh requires vertices and indices");
 
     if (j.contains("inlineVertices")) {
@@ -2028,16 +1969,13 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         if (!meshGuid.empty()) {
             stagedMesh = registry.LoadAsset<InxMesh>(meshGuid, ResourceType::Mesh);
         }
-        const std::string stagedSubresourceId = j.value("modelSubresourceId", std::string{});
-        const auto stagedPath = ResolveModelNodePathBySubresourceId(
-            stagedMesh.get(), stagedSubresourceId, j.value("modelNodePath", std::vector<std::string>{}));
-        const bool meshAssetResolved = static_cast<bool>(stagedMesh);
-        if (!stagedPath.empty() && stagedMesh && !stagedMesh->GetModelSourceGeometry())
-            throw std::invalid_argument("Model node binding requires node-local source geometry");
-        if (stagedMesh) {
-            if (!stagedPath.empty())
-                static_cast<void>(stagedMesh->RequireModelNode(stagedPath));
-        }
+        auto stagedSubresourceId = j.value("modelSubresourceId", std::string{});
+        auto stagedPath = j.value("modelNodePath", std::vector<std::string>{});
+        if (stagedMesh && stagedSubresourceId.empty() && !stagedPath.empty())
+            static_cast<void>(stagedMesh->RequireModelNode(stagedPath));
+        AssetRef<InxMesh> stagedAsset(meshGuid);
+        if (stagedMesh)
+            stagedAsset.SetCached(std::move(stagedMesh), registry.GetAssetVersion(meshGuid));
 
         const auto &materialsDocument = j["materials"];
         std::vector<AssetRef<InxMaterial>> stagedMaterials(materialsDocument.size());
@@ -2077,13 +2015,6 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         // Mesh reference
         m_mesh.meshId = j["meshId"].get<uint64_t>();
 
-        if (j.contains("nodeGroup"))
-            m_nodeGroup = j["nodeGroup"].get<int32_t>();
-        else
-            m_nodeGroup = -1;
-
-        m_modelNodePath.clear();
-        m_modelSubresourceId.clear();
         m_submeshIndex = j.contains("submeshIndex") ? j["submeshIndex"].get<int32_t>() : -1;
         if (j.contains("meshPivotOffset")) {
             m_meshPivotOffset.x = j["meshPivotOffset"][0].get<float>();
@@ -2093,22 +2024,9 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
             m_meshPivotOffset = glm::vec3(0.0f);
         }
 
-        // Mesh asset GUID (model-file meshes managed by AssetRegistry)
         ApplyRendererDocumentFields(j);
-        if (stagedMesh)
-            SetMeshAsset(meshGuid, std::move(stagedMesh));
-        else if (!meshGuid.empty())
-            SetMeshAssetGuid(meshGuid);
-        else
-            ClearMeshAsset();
-
-        // Restore the view after assigning the source. Ordinary mesh changes
-        // clear the previous model binding, while a scene document owns both.
-        m_modelNodePath = stagedPath;
-        m_modelSubresourceId = stagedSubresourceId;
-        ResolveModelNodeBinding();
-        if (const auto mesh = m_meshAsset.Get())
-            UpdateBoundsForMeshSelection(mesh);
+        ApplyMeshAsset(std::move(stagedAsset), std::move(stagedPath), std::move(stagedSubresourceId),
+                       j.value("nodeGroup", -1));
 
         // Materials are GUID strings, null slots, or typed runtime documents.
         auto &graph = AssetDependencyGraph::Instance();
@@ -2127,19 +2045,23 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         // Sync slot count to mesh submesh count
         SyncMaterialSlotsToMesh();
 
-        for (size_t slot = 0; slot < stagedParameters.size(); ++slot) {
-            auto material = GetEffectiveMaterial(static_cast<uint32_t>(slot));
-            if (!material)
-                throw std::invalid_argument("renderer parameter slot has no effective material");
-            for (auto &[name, property] : stagedParameters[slot]) {
-                const MaterialProperty *declaration = material->GetProperty(name);
-                if (!declaration)
-                    throw std::invalid_argument("material shader has no parameter named '" + name + "'");
-                if (declaration->type != property.type)
-                    throw std::invalid_argument("renderer parameter '" + name +
-                                                "' does not match the reflected shader type");
-                if (property.type == MaterialPropertyType::Texture2D)
-                    property.value = InxMaterial::RequireTextureGuid(std::get<std::string>(property.value));
+        // A missing model node has no imported material slots to reflect.
+        // Retain its typed overrides so an explicit rebind can restore them.
+        if (!IsModelNodeMissing()) {
+            for (size_t slot = 0; slot < stagedParameters.size(); ++slot) {
+                auto material = GetEffectiveMaterial(static_cast<uint32_t>(slot));
+                if (!material)
+                    throw std::invalid_argument("renderer parameter slot has no effective material");
+                for (auto &[name, property] : stagedParameters[slot]) {
+                    const MaterialProperty *declaration = material->GetProperty(name);
+                    if (!declaration)
+                        throw std::invalid_argument("material shader has no parameter named '" + name + "'");
+                    if (declaration->type != property.type)
+                        throw std::invalid_argument("renderer parameter '" + name +
+                                                    "' does not match the reflected shader type");
+                    if (property.type == MaterialPropertyType::Texture2D)
+                        property.value = InxMaterial::RequireTextureGuid(std::get<std::string>(property.value));
+                }
             }
         }
 
@@ -2160,7 +2082,7 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         m_receiveShadows = j["receivesShadows"].get<bool>();
         // A resident external mesh owns its imported bounds. Documents without
         // one (including inline geometry) use their required serialized bounds.
-        if (!meshAssetResolved) {
+        if (!m_meshAsset.Get() || IsModelNodeMissing()) {
             m_localBoundsMin = glm::vec3(j["boundsMin"][0].get<float>(), j["boundsMin"][1].get<float>(),
                                          j["boundsMin"][2].get<float>());
             m_localBoundsMax = glm::vec3(j["boundsMax"][0].get<float>(), j["boundsMax"][1].get<float>(),
@@ -2173,13 +2095,21 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         m_inlineVertices.clear();
         m_inlineIndices.clear();
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
         m_vertexBuffer.reset();
 
         if (m_useInlineMesh) {
             const bool isBuiltinPrimitive = j.value("inlineMeshBuiltin", false);
-            if (isBuiltinPrimitive) {
-                RestoreBuiltinPrimitiveMesh(m_inlineMeshName, m_inlineVertices, m_inlineIndices);
+            if (j.contains("inlineMeshArtifact")) {
+                m_inlineArtifactKey = j.at("inlineMeshArtifact").get<std::string>();
+                m_cachedInlineMesh = SceneMeshArtifacts::Load(m_inlineArtifactKey);
+                m_sharedVertices = &m_cachedInlineMesh->GetVertices();
+                m_sharedIndices = &m_cachedInlineMesh->GetIndices();
+            } else if (isBuiltinPrimitive) {
+                // A saved primitive and its Play clone use the same immutable stream.
+                GetBuiltinPrimitiveMeshData(m_inlineMeshName, m_sharedVertices, m_sharedIndices);
             } else if (j.contains("inlineVertices") && j["inlineVertices"].is_array()) {
                 for (const auto &vj : j["inlineVertices"]) {
                     Vertex v;
@@ -2217,7 +2147,7 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
                 }
             }
 
-            if (!m_inlineVertices.empty()) {
+            if (m_sharedVertices || !m_inlineVertices.empty()) {
                 ComputeLocalBoundsFromInlineVertices();
             }
         }
@@ -2256,6 +2186,8 @@ std::unique_ptr<Component> MeshRenderer::Clone() const
     clone->m_geometryVersion = m_geometryVersion;
     clone->m_sharedVertices = m_sharedVertices;
     clone->m_sharedIndices = m_sharedIndices;
+    clone->m_cachedInlineMesh = m_cachedInlineMesh;
+    clone->m_inlineArtifactKey = m_inlineArtifactKey;
     if (!m_sharedVertices) {
         clone->m_inlineVertices = m_inlineVertices;
         clone->m_inlineIndices = m_inlineIndices;

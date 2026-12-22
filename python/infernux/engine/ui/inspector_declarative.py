@@ -16,6 +16,7 @@ from .inspector_utils import (
     record_inspector_component_item,
     render_compact_section_header,
     render_serialized_field,
+    render_section_kicker,
     serialized_field_label,
 )
 from .theme import ImGuiCol, ImGuiStyleVar, ImGuiTreeNodeFlags, Theme
@@ -58,6 +59,9 @@ class InspectorList:
     drop_factory: Callable[[Any], Any] | None = None
     item_label: Callable[[Any, int], str] | None = None
     item_renderer: Callable[[InxGUIContext, Any, int, str], None] | None = None
+    item_icon: str = ""
+    item_domain: str = ""
+    item_toggle: str = ""
     on_change: Callable[[Any, str, list, list], None] | None = None
 
 
@@ -103,22 +107,80 @@ class InspectorModel:
 
 _INLINE_ASSET_RENDERERS: dict[str, Callable[[InxGUIContext, Iterable[Any], str], None]] = {}
 _MODEL_PROVIDERS: dict[str, Callable[[Any], InspectorModel]] = {}
+_MODEL_PRESENTERS: dict[str, Callable] = {}
+_DECLARATIVE_OWNERS: dict[tuple[str, str], str] = {}
+
+
+def _resolve_contribution_owner(explicit_owner: str = "") -> str:
+    owner_id = str(explicit_owner or "").strip()
+    if owner_id:
+        return owner_id
+    try:
+        from infernux.engine.reload.contributions import current_owner
+
+        return str(current_owner.get() or "").strip()
+    except ImportError:
+        return ""
 
 
 def register_inline_asset_renderer(
     asset_type: str,
     renderer: Callable[[InxGUIContext, Iterable[Any], str], None],
+    *,
+    owner: str = "",
 ) -> None:
     """Register a resource editor used by any declarative component model."""
-    _INLINE_ASSET_RENDERERS[str(asset_type)] = renderer
+    key = str(asset_type)
+    _INLINE_ASSET_RENDERERS[key] = renderer
+    owner_id = _resolve_contribution_owner(owner)
+    if owner_id:
+        _DECLARATIVE_OWNERS[("inline_asset", key)] = owner_id
+    else:
+        _DECLARATIVE_OWNERS.pop(("inline_asset", key), None)
 
 
 def register_inspector_model_provider(
     component_type: str,
     provider: Callable[[Any], InspectorModel],
+    *,
+    presenter: Callable | None = None,
+    owner: str = "",
 ) -> None:
     """Register a data-model provider without giving the component draw code."""
-    _MODEL_PROVIDERS[str(component_type)] = provider
+    key = str(component_type)
+    _MODEL_PROVIDERS[key] = provider
+    owner_id = _resolve_contribution_owner(owner)
+    if owner_id:
+        _DECLARATIVE_OWNERS[("provider", key)] = owner_id
+    else:
+        _DECLARATIVE_OWNERS.pop(("provider", key), None)
+    if presenter is not None:
+        _MODEL_PRESENTERS[key] = presenter
+        if owner_id:
+            _DECLARATIVE_OWNERS[("presenter", key)] = owner_id
+        else:
+            _DECLARATIVE_OWNERS.pop(("presenter", key), None)
+
+
+def unregister_declarative_inspector_owner(owner_id: str) -> int:
+    """Remove declarative Inspector providers/presenters/asset renderers owned by *owner_id*."""
+    target = str(owner_id or "").strip()
+    if not target:
+        return 0
+    tables = {
+        "inline_asset": _INLINE_ASSET_RENDERERS,
+        "provider": _MODEL_PROVIDERS,
+        "presenter": _MODEL_PRESENTERS,
+    }
+    removed = 0
+    for (kind, key), registered_owner in list(_DECLARATIVE_OWNERS.items()):
+        if registered_owner != target:
+            continue
+        _DECLARATIVE_OWNERS.pop((kind, key), None)
+        table = tables.get(kind)
+        if table is not None and table.pop(key, None) is not None:
+            removed += 1
+    return removed
 
 
 def get_inspector_model(component) -> InspectorModel | None:
@@ -132,6 +194,9 @@ def render_inspector_model(ctx: InxGUIContext, component, model: InspectorModel)
     ctx.push_style_var_vec2(ImGuiStyleVar.FramePadding, *Theme.INSPECTOR_FRAME_PAD)
     ctx.push_style_var_vec2(ImGuiStyleVar.ItemSpacing, *Theme.INSPECTOR_ITEM_SPC)
     try:
+        presenter = _MODEL_PRESENTERS.get(str(component.type_name))
+        if presenter is not None:
+            return bool(presenter(ctx, component, model))
         for section in model.sections:
             if section.separator_before:
                 ctx.separator()
@@ -178,6 +243,9 @@ def render_inspector_model(ctx: InxGUIContext, component, model: InspectorModel)
                             header_drop_factory=control.drop_factory,
                             item_label=control.item_label,
                             item_renderer=control.item_renderer,
+                            item_icon=control.item_icon,
+                            item_domain=control.item_domain,
+                            item_toggle=control.item_toggle,
                             on_change=control.on_change,
                         )
                     finally:
@@ -193,7 +261,9 @@ def render_inspector_model(ctx: InxGUIContext, component, model: InspectorModel)
     return structure_changed
 
 
-def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTarget) -> None:
+def _render_serialized_target(
+    ctx: InxGUIContext, control: InspectorSerializedTarget, *, present_field=None,
+) -> None:
     from infernux.components.fields import get_serialized_fields
 
     target = control.target()
@@ -203,10 +273,11 @@ def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTa
     if not fields:
         return
     if control.title:
-        ctx.label(control.title)
+        render_section_kicker(ctx, control.title)
     labels = [serialized_field_label(name, meta) for name, meta in fields.items() if not meta.hidden]
     label_width = max_label_w(ctx, labels) if labels else 0.0
     current_group = ""
+    current_header = ""
     group_visible = True
     for field_name, metadata in fields.items():
         if metadata.hidden:
@@ -222,35 +293,25 @@ def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTa
             )
         if not group_visible:
             continue
-        if metadata.header:
-            ctx.label(metadata.header)
-        if metadata.space > 0:
-            ctx.dummy(0.0, metadata.space)
+        if metadata.visible_when is not None and not metadata.visible_when(target):
+            continue
         current = getattr(target, field_name, metadata.default)
         display_name = serialized_field_label(field_name, metadata)
-        updated = render_serialized_field(
-            ctx,
-            f"##{control.key}_{field_name}",
-            display_name,
-            metadata,
-            current,
-            label_width,
-        )
-        # The nested target (e.g. a pipeline) is replaceable. Its owning
-        # component and the declared control/field names are the stable identity.
+        value, enabled = (current, True) if present_field is None else present_field(target, field_name, current)
+
+        def commit(updated, *, _name=field_name, _current=current):
+            control.on_change(target, _name, _current, updated)
+
+        from .field_draw import draw_field
+        draw_field(ctx, metadata, value, label_width=label_width, enabled=enabled,
+                   widget_id=f"##{control.key}_{field_name}", on_change=commit,
+                   show_header=metadata.header != current_header)
+        if metadata.header:
+            current_header = metadata.header
         record_inspector_component_item(
             ctx, control.owner, f"{control.key}.{field_name}",
-            "inspector_field", display_name, enabled=not metadata.readonly,
+            "inspector_field", display_name, enabled=enabled and not metadata.readonly,
         )
-        if has_field_changed(metadata.field_type, current, updated) and not metadata.readonly:
-            if control.on_change is not None:
-                control.on_change(target, field_name, current, updated)
-            else:
-                raise RuntimeError(
-                    f"Serialized Inspector field '{field_name}' has no transaction handler"
-                )
-        if metadata.tooltip and ctx.is_item_hovered():
-            ctx.set_tooltip(metadata.tooltip)
 
 
 def _render_read_only_row(ctx: InxGUIContext, control: InspectorReadOnlyRow, model_key: str) -> None:

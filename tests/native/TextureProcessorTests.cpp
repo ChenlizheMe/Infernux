@@ -34,6 +34,43 @@ infernux::TextureProcessOptions NoCompression(bool mips)
 
 int main()
 {
+    for (const auto format : {infernux::TextureFormat::Rgba8UNorm, infernux::TextureFormat::Rgba8Srgb}) {
+        for (const auto semantic : {infernux::TextureSemantic::Color, infernux::TextureSemantic::UserInterface,
+                                   infernux::TextureSemantic::Sprite, infernux::TextureSemantic::Data,
+                                   infernux::TextureSemantic::Normal}) {
+            std::vector<uint8_t> bytes(3U * 5U * 2U * 4U);
+            for (size_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = static_cast<uint8_t>(17U + ((i * 71U) % 186U));
+            auto texture = MakeRgba8(3, 5, semantic, format, bytes);
+            texture.dimension = infernux::TextureDimension::Texture3D;
+            texture.mipLevels[0].depth = 2;
+            texture.mipLevels[0].slicePitch = 3U * 5U * 4U;
+            std::array<float, 4> minimum{1, 1, 1, 1}, maximum{};
+            const bool srgb = format == infernux::TextureFormat::Rgba8Srgb &&
+                              (semantic == infernux::TextureSemantic::Color ||
+                               semantic == infernux::TextureSemantic::UserInterface ||
+                               semantic == infernux::TextureSemantic::Sprite);
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                float value = static_cast<float>(bytes[i]) / 255.0f;
+                if (srgb && i % 4U < 3U)
+                    value = value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+                minimum[i % 4U] = (std::min)(minimum[i % 4U], value);
+                maximum[i % 4U] = (std::max)(maximum[i % 4U], value);
+            }
+            if (srgb) {
+                const auto encode = [](float value) {
+                    return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+                };
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    minimum[channel] = encode(minimum[channel]);
+                    maximum[channel] = encode(maximum[channel]);
+                }
+            }
+            const auto processed = infernux::TextureProcessor::Process(std::move(texture), NoCompression(false));
+            assert(processed->valueMin == minimum && processed->valueMax == maximum);
+            assert(processed->bytes == bytes);
+        }
+    }
     {
         auto texture = MakeRgba8(2, 2, infernux::TextureSemantic::Color, infernux::TextureFormat::Rgba8Srgb,
                                  {0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255});

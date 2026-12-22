@@ -109,16 +109,20 @@ VmaRuntimeStatistics QueryVmaRuntimeStatistics(VmaAllocator allocator, VkPhysica
 {
     VmaRuntimeStatistics result;
 
-    VkPhysicalDeviceMemoryProperties properties{};
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties);
+    static thread_local VkPhysicalDevice cachedDevice = VK_NULL_HANDLE;
+    static thread_local VkPhysicalDeviceMemoryProperties cachedProperties{};
+    if (cachedDevice != physicalDevice) {
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice, &cachedProperties);
+        cachedDevice = physicalDevice;
+    }
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
     vmaGetHeapBudgets(allocator, budgets);
-    for (uint32_t index = 0; index < properties.memoryHeapCount; ++index) {
+    for (uint32_t index = 0; index < cachedProperties.memoryHeapCount; ++index) {
         const auto &statistics = budgets[index].statistics;
         result.allocationBytes += statistics.allocationBytes;
         result.blockBytes += statistics.blockBytes;
         result.allocationCount += statistics.allocationCount;
-        if ((properties.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0)
+        if ((cachedProperties.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0)
             continue;
         result.deviceLocalAllocationBytes += statistics.allocationBytes;
         result.deviceLocalUsageBytes += budgets[index].usage;

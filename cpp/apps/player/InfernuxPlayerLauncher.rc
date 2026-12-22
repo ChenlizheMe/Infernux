@@ -1,8 +1,8 @@
 #include <windows.h>
 
-#define IDI_INFERNUX_PLAYER 101
-
-IDI_INFERNUX_PLAYER ICON "@CMAKE_SOURCE_DIR@/python/infernux/resources/icons/icon.ico"
+#ifndef INFERNUX_PLAYER_RUNTIME_DLL
+101 ICON "@CMAKE_SOURCE_DIR@/python/infernux/resources/icons/icon.ico"
+#endif
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION @INFERNUX_PLAYER_VERSION_COMMAS@,0
@@ -10,7 +10,11 @@ VS_VERSION_INFO VERSIONINFO
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
+#ifdef INFERNUX_PLAYER_RUNTIME_DLL
+ FILETYPE VFT_DLL
+#else
  FILETYPE VFT_APP
+#endif
  FILESUBTYPE VFT2_UNKNOWN
 BEGIN
     BLOCK "StringFileInfo"
@@ -18,10 +22,16 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Infernux"
-            VALUE "FileDescription", "Infernux PlayerHost"
             VALUE "FileVersion", "@INFERNUX_PLAYER_VERSION@.0"
+#ifdef INFERNUX_PLAYER_RUNTIME_DLL
+            VALUE "FileDescription", "Infernux Player Runtime"
+            VALUE "InternalName", "InfernuxPlayer"
+            VALUE "OriginalFilename", "InfernuxPlayer.dll"
+#else
+            VALUE "FileDescription", "Infernux PlayerHost"
             VALUE "InternalName", "InfernuxPlayerHost"
             VALUE "OriginalFilename", "InfernuxPlayerHost.exe"
+#endif
             VALUE "ProductName", "Infernux"
             VALUE "ProductVersion", "@INFERNUX_PLAYER_VERSION@.0"
         END

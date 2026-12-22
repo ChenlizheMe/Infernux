@@ -87,7 +87,6 @@ def _wire_component_list(ctx):
     """Wire get_component_list and helper resolvers."""
     from infernux.components.builtin_component import BuiltinComponent
 
-    SceneManager = ctx.SceneManager
     InspectorComponentInfo = ctx.InspectorComponentInfo
     InxComponent = ctx.InxComponent
     _component_cache = ctx.component_cache
@@ -119,13 +118,10 @@ def _wire_component_list(ctx):
         return _get_component_script_error(component, ctx.engine.get_asset_database())
 
     def _native_wrapper_is_dead(component):
-        """Cheaply reject wrappers invalidated by a scene/component rebuild.
+        """Check whether a cached component wrapper was invalidated.
 
-        Calling ``is_valid`` here would resolve a native handle for every
-        component on every Inspector frame.  The invalidation path already
-        clears ``_cpp_component`` and marks the wrapper destroyed, so these
-        local fields are sufficient to decide whether the cached map must be
-        rebuilt.
+        Scene rebuilds clear ``_cpp_component`` and mark the wrapper
+        destroyed. Inspect these flags to avoid resolving the native handle.
         """
         if not bool(getattr(component, "_is_builtin_component_wrapper", False)):
             return False
@@ -182,6 +178,9 @@ def _wire_component_list(ctx):
         for comp in _get_components_safe(obj):
             tn = getattr(comp, 'type_name', type(comp).__name__)
             if tn == "Transform":
+                # The object header owns its UI, but its commands and property
+                # snapshots still resolve through the shared component map.
+                native_map[int(comp.component_id)] = comp
                 continue
 
             if _is_py_entry(comp):
@@ -261,7 +260,6 @@ def _wire_component_list(ctx):
 
 def _wire_object_info(ctx):
     """Wire the read-only object-info projection."""
-    SceneManager = ctx.SceneManager
     InspectorObjectInfo = ctx.InspectorObjectInfo
     ip = ctx.ip
     _bump = ctx._bump_inspector_values
@@ -296,7 +294,6 @@ def _wire_object_info(ctx):
 
 def _wire_transform(ctx):
     """Wire the read-only Transform projection."""
-    SceneManager = ctx.SceneManager
     ip = ctx.ip
     _bump = ctx._bump_inspector_values
 
@@ -332,85 +329,23 @@ def _wire_icons_and_body(ctx):
     _component_cache = ctx.component_cache
     _inspector_support = ctx._inspector_support
     _profile_enabled = _inspector_support.is_inspector_profile_enabled()
-    from infernux.engine.texture_task_bridge import texture_stamp, query_or_schedule_texture
+    import os
+    import infernux.resources as resources
+    from infernux.engine.ui.editor_icons import EditorIcons
 
-    _icon_cache = {}
-    _icons_loaded = [False]
-
-    def _ensure_icons():
-        if _icons_loaded[0]:
-            return
-        native_engine = engine.get_native_engine()
-        if not native_engine:
-            return
-        import os
-        import infernux.resources as _resources
-        icons_dir = _resources.component_icons_dir
-        if not os.path.isdir(icons_dir):
-            return
-        all_ready = True
-        for fname in os.listdir(icons_dir):
-            if not fname.startswith("component_") or not fname.endswith(".png"):
-                continue
-            key = fname[len("component_"):-len(".png")]
-            icon_path = os.path.join(icons_dir, fname)
-            stamp = texture_stamp(icon_path, "component_icon")
-            if stamp == 0:
-                all_ready = False
-                continue
-            tid, _, _ = query_or_schedule_texture(
-                native_engine,
-                f"compicon|{key}",
-                icon_path,
-                int(stamp),
-                # Inspector draws ~COMPONENT_ICON_SIZE logical px; linear + mips from a 256px
-                # atlas reads mushy. Point sampling + smaller CPU downscale matches Unity-like crisp UI.
-                nearest=True,
-                srgb=False,
-            )
-            # Overwrite even with 0 so a stale handle never survives eviction
-            # or replacement of the underlying texture.
-            _icon_cache[key] = tid
-            if tid == 0:
-                all_ready = False
-        _icons_loaded[0] = all_ready
-
-    def _live_component_icon_id(key):
-        """Re-resolve the currently-published descriptor for an icon.
-
-        Texture ids are raw Vulkan descriptor handles owned by the native
-        preview system, which may replace or evict textures at any time.
-        Binding a handle cached across frames can hit a freed VkDescriptorSet
-        (validation errors, icons rendering as other textures, crashes), so
-        the id is looked up fresh every call. Returns -1 when the native
-        getter is unavailable (older builds) so callers can fall back.
-        """
-        native_engine = engine.get_native_engine()
-        getter = getattr(native_engine, "get_texture_preview_texture_id", None) if native_engine else None
-        if getter is None:
-            return -1
-        try:
-            return int(getter(f"compicon|{key}") or 0)
-        except Exception:
-            return 0
+    component_icons = {
+        name[len("component_"):-4]
+        for name in os.listdir(resources.component_icons_dir)
+        if name.startswith("component_") and name.endswith(".png")
+    }
 
     def _get_component_icon_id(type_name, is_script):
-        _ensure_icons()
+        if type_name == "RenderStack":
+            return EditorIcons.get(engine.get_native_engine(), "effect_fullscreen_effect")
         key = type_name.lower()
-        if _icon_cache.get(key, 0) == 0 and is_script:
+        if is_script and key not in component_icons:
             key = "script"
-        if _icon_cache.get(key, 0) == 0:
-            return 0
-        live = _live_component_icon_id(key)
-        if live == -1:
-            return _icon_cache.get(key, 0)
-        if live == 0:
-            # Evicted or replaced mid-flight: schedule a re-upload on the next
-            # lookup and draw nothing this frame rather than a dead handle.
-            _icons_loaded[0] = False
-            _icon_cache[key] = 0
-            return 0
-        return live
+        return EditorIcons.get(engine.get_native_engine(), f"components/component_{key}")
 
     ctx.get_component_icon_id = _get_component_icon_id
     ip.get_component_icon_id = _get_component_icon_id
@@ -455,8 +390,11 @@ def _wire_icons_and_body(ctx):
             return
 
         start_y = ctx_arg.get_cursor_pos_y()
+        from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
+
         try:
-            _render_component_body_live(ctx_arg, obj_id, type_name, comp_id, is_native)
+            with PostGuiMutationQueue.instance().gui_draw_scope():
+                _render_component_body_live(ctx_arg, obj_id, type_name, comp_id, is_native)
         finally:
             measured_height = max(0.0, ctx_arg.get_cursor_pos_y() - start_y)
             if measured_height > 0.0:
@@ -474,10 +412,16 @@ def _wire_icons_and_body(ctx):
                 comps.append(comp)
         if not comps:
             return
+        from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
+
         if _profile_enabled:
             _record_count("bodyMultiDispatch_count")
         _t0 = _time.perf_counter() if _profile_enabled else 0.0
-        comp_ui.render_multi_component(ctx_arg, comps, is_native=is_native)
+        with PostGuiMutationQueue.instance().gui_draw_scope():
+            try:
+                comp_ui.render_multi_component(ctx_arg, comps, is_native=is_native)
+            except Exception as exc:
+                comp_ui.report_component_inspector_error(ctx_arg, type_name, exc)
         if _profile_enabled:
             _record_timing("bodyMultiDispatch", (_time.perf_counter() - _t0) * 1000.0)
 
@@ -699,7 +643,6 @@ def _wire_clipboard_and_context(ctx):
         _publish_component_selection(ctx.bs, object_ids, component_ids, is_native)
     )
     _t = ctx._t
-    SceneManager = ctx.SceneManager
 
     def _copy_to_clipboard(comp, type_name, is_native):
         return _publish_component_clipboard(comp, type_name, is_native)
@@ -1269,7 +1212,6 @@ def _wire_add_remove_and_drop(ctx):
     ip = ctx.ip
     engine = ctx.engine
     SelectionService = ctx.SelectionService
-    SceneManager = ctx.SceneManager
     _invalidate = ctx.invalidate_component_cache
     _bump = ctx._bump_inspector_values
 
@@ -1384,29 +1326,40 @@ def _wire_asset_preview(ctx):
     """Wire asset inspector and file preview callbacks."""
     ip = ctx.ip
     _t = ctx._t
+    mesh_selection_key = None
+    mesh_selection_paths = ()
 
     def _render_asset_inspector(ctx_arg, file_path, category):
+        nonlocal mesh_selection_key, mesh_selection_paths
+        from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
         from infernux.engine.ui.asset_details_renderer import render_asset_inspector
         from infernux.engine.interaction import SelectionDomain, SelectionService
         try:
-            snapshot = SelectionService.instance().snapshot
             selected_paths = ()
-            if snapshot.domain is SelectionDomain.ASSET:
+            if category == "mesh":
                 from infernux.core.assets import AssetManager
 
-                database = AssetManager.require_asset_database()
-                selected_paths = tuple(
-                    str(database.get_path_from_guid(target.target_id) or "")
-                    for target in snapshot.targets
-                    if target.domain is SelectionDomain.ASSET
+                selection = SelectionService.instance()
+                snapshot = selection.snapshot
+                if snapshot.domain is SelectionDomain.ASSET:
+                    database = AssetManager.require_asset_database()
+                    key = (selection.revision, database, database.query_generation)
+                    if key != mesh_selection_key:
+                        mesh_selection_paths = tuple(
+                            str(database.get_path_from_guid(target.target_id) or "")
+                            for target in snapshot.targets
+                            if target.domain is SelectionDomain.ASSET
+                        )
+                        mesh_selection_key = key
+                    selected_paths = mesh_selection_paths
+            with PostGuiMutationQueue.instance().gui_draw_scope():
+                render_asset_inspector(
+                    ctx_arg,
+                    ip,
+                    file_path,
+                    category,
+                    selected_paths=selected_paths,
                 )
-            render_asset_inspector(
-                ctx_arg,
-                ip,
-                file_path,
-                category,
-                selected_paths=selected_paths,
-            )
         except Exception as exc:
             Debug.log_error(f"Asset inspector render failed for '{file_path}': {exc}")
 
@@ -1432,9 +1385,7 @@ def _wire_prefab_and_misc(ctx):
     """Wire prefab info/actions, tags, layers, and window manager."""
     ip = ctx.ip
     engine = ctx.engine
-    bs = ctx.bs
     _t = ctx._t
-    SceneManager = ctx.SceneManager
 
     from infernux.lib import InspectorPrefabInfo, InspectorPrefabStructuralRow
 
@@ -1593,8 +1544,28 @@ def wire_inspector_callbacks(bs: EditorBootstrap) -> None:
             ),
         )
 
+    def _set_transforms_direct(object_ids, packed_transforms, gesture_id):
+        return bs.interaction_core.commands.execute(
+            "scene.set_transforms",
+            source=CommandSource.POINTER,
+            payload={
+                "object_ids": list(object_ids),
+                "transforms": [
+                    {
+                        "position": [float(t[0]), float(t[1]), float(t[2])],
+                        "rotation": [float(t[3]), float(t[4]), float(t[5])],
+                        "scale": [float(t[6]), float(t[7]), float(t[8])],
+                    }
+                    for t in packed_transforms
+                ],
+                "gesture_id": str(gesture_id or ""),
+            },
+        ).accepted
+
     ip.execute_command = _execute_inspector_command
     ip.can_execute_command = _can_execute_inspector_command
+    if hasattr(ip, "set_transforms_direct"):
+        ip.set_transforms_direct = _set_transforms_direct
 
     selection = SelectionService.instance()
     ip.is_multi_selection = lambda: len(selection.scene_object_ids()) > 1

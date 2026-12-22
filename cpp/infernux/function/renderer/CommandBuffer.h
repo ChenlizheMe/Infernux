@@ -1,19 +1,9 @@
 /**
  * @file CommandBuffer.h
- * @brief Deferred-recording command buffer for the Scriptable Render Pipeline.
+ * @brief Deferred commands for the Scriptable Render Pipeline.
  *
- * Provides the deferred command-buffer API used by ScriptableRenderContext.
- *
- * Design: Python calls (e.g. cmd.draw_renderers()) do NOT immediately operate
- * on Vulkan.  Instead, commands are recorded into a std::vector<RenderCommand>.
- * When ScriptableRenderContext::ExecuteCommandBuffer() is called, the commands
- * are translated into real Vulkan operations during the current frame's command
- * buffer recording.
- *
- * Why deferred?
- *   1. Python calls happen before a valid VkCommandBuffer is available.
- *   2. Deferred mode allows C++ to batch-optimize barriers and state changes.
- *   3. Transient render targets can be allocated lazily at execution time.
+ * Python records commands before a backend command buffer is available.
+ * ScriptableRenderContext executes the list during frame recording.
  */
 
 #pragma once
@@ -25,7 +15,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace infernux
@@ -35,80 +24,7 @@ class InxMaterial;
 class InxMesh;
 struct MeshGeometry;
 
-// ============================================================================
-// RenderTargetHandle — lightweight opaque identifier
-// ============================================================================
-
-/**
- * @brief Handle type for currently unsupported CommandBuffer target commands.
- * Declare render targets through RenderGraphDescription instead.
- */
-struct RenderTargetHandle
-{
-    uint32_t id = UINT32_MAX;
-
-    [[nodiscard]] bool IsValid() const noexcept
-    {
-        return id != UINT32_MAX;
-    }
-
-    bool operator==(const RenderTargetHandle &o) const noexcept
-    {
-        return id == o.id;
-    }
-    bool operator!=(const RenderTargetHandle &o) const noexcept
-    {
-        return id != o.id;
-    }
-};
-
-/// @brief Sentinel representing the "camera target" (the final scene render target).
-inline constexpr RenderTargetHandle CAMERA_TARGET_HANDLE{0xFFFFFFFE};
-
-// ============================================================================
-// Render Command Types
-// ============================================================================
-
-enum class RenderCommandType : uint8_t
-{
-    GetTemporaryRT,
-    ReleaseTemporaryRT,
-    SetRenderTarget,
-    ClearRenderTarget,
-    DrawMesh,
-};
-
-// ---- Per-command parameter structs ----
-
-struct GetTemporaryRTParams
-{
-    uint32_t handleId = UINT32_MAX;
-    int width = 0;
-    int height = 0;
-    rhi::PixelFormat format = rhi::PixelFormat::RGBA8UNorm;
-    rhi::SampleCount samples = rhi::SampleCount::One;
-};
-
-struct ReleaseTemporaryRTParams
-{
-    uint32_t handleId = UINT32_MAX;
-};
-
-struct SetRenderTargetParams
-{
-    uint32_t colorHandleId = UINT32_MAX;
-    uint32_t depthHandleId = UINT32_MAX;
-};
-
-struct ClearRenderTargetParams
-{
-    bool clearColor = true;
-    bool clearDepth = true;
-    float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
-    float depth = 0.0f;
-};
-
-struct DrawMeshParams
+struct DrawMeshCommand
 {
     std::shared_ptr<const MeshGeometry> geometry;
     const std::vector<Vertex> *vertices = nullptr;
@@ -122,28 +38,11 @@ struct DrawMeshParams
     uint64_t meshGeneration = 0;
     MeshIndexFormat meshIndexFormat = MeshIndexFormat::Auto;
     int submeshIndex = 0;
-    int pass = 0;
 };
-
-// ---- Variant-based command storage ----
-
-using RenderCommandData = std::variant<GetTemporaryRTParams, ReleaseTemporaryRTParams, SetRenderTargetParams,
-                                       ClearRenderTargetParams, DrawMeshParams>;
-
-struct RenderCommand
-{
-    RenderCommandType type;
-    RenderCommandData data;
-};
-
-// ============================================================================
-// CommandBuffer
-// ============================================================================
 
 /**
- * @brief Deferred explicit mesh draws and temporary resource lifetime commands.
- * Attachment selection and clears belong to RenderGraph pass declarations;
- * SetRenderTarget and ClearRenderTarget reject unsupported recording immediately.
+ * @brief Deferred explicit mesh draws.
+ * RenderGraph passes own attachments and clear values.
  *
  * Usage from Python:
  * @code
@@ -164,26 +63,6 @@ class CommandBuffer
     CommandBuffer(const CommandBuffer &) = delete;
     CommandBuffer &operator=(const CommandBuffer &) = delete;
 
-    // ====================================================================
-    // Render Target Management
-    // ====================================================================
-
-    /// @brief Unsupported: throws std::logic_error; use RenderGraph attachments.
-    RenderTargetHandle GetTemporaryRT(int width, int height, rhi::PixelFormat format = rhi::PixelFormat::RGBA8UNorm,
-                                      rhi::SampleCount samples = rhi::SampleCount::One);
-
-    /// @brief Unsupported: throws std::logic_error; use RenderGraph attachments.
-    void ReleaseTemporaryRT(RenderTargetHandle handle);
-
-    /// @brief Unsupported: throws std::logic_error; use RenderGraph attachments.
-    void SetRenderTarget(RenderTargetHandle colorTarget);
-
-    /// @brief Unsupported: throws std::logic_error; use RenderGraph attachments.
-    void SetRenderTarget(RenderTargetHandle colorTarget, RenderTargetHandle depthTarget);
-
-    /// @brief Unsupported: throws std::logic_error; use RenderGraph pass clear values.
-    void ClearRenderTarget(bool clearColor, bool clearDepth, float r, float g, float b, float a, float depth = 0.0f);
-
     /// @brief Record one explicit mesh draw and capture parameter values now.
     void DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::mat4 &worldMatrix,
                   const std::shared_ptr<InxMaterial> &material, int submeshIndex = 0, int pass = 0,
@@ -194,7 +73,7 @@ class CommandBuffer
     // ====================================================================
 
     /// @brief Get all recorded commands (for execution by SRC).
-    [[nodiscard]] const std::vector<RenderCommand> &GetCommands() const noexcept
+    [[nodiscard]] const std::vector<DrawMeshCommand> &GetCommands() const noexcept
     {
         return m_commands;
     }
@@ -216,7 +95,7 @@ class CommandBuffer
 
   private:
     std::string m_name;
-    std::vector<RenderCommand> m_commands;
+    std::vector<DrawMeshCommand> m_commands;
 };
 
 } // namespace infernux

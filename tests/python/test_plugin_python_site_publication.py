@@ -28,7 +28,7 @@ def site_install(tmp_path, monkeypatch):
     manager = PluginManager(str(tmp_path / "project"))
     monkeypatch.setattr(manager, "_project_python_executable", lambda: sys.executable)
     environment = {}
-    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_args: dict(environment))
+    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_args, **_kwargs: dict(environment))
 
     def install(_command, cwd=None):
         if "--dry-run" in _command:
@@ -147,10 +147,12 @@ editor.save_pending(project, {"before": before, "request": {"kind": "pip"}, "ins
     "download_info": {"url": "https://example.test/anyio-4.14.0.whl"},
 }]})
 calls = []
-def run(project, arguments):
+def run(project, arguments, *, stage, progress, message, active_pip):
     calls.append(arguments)
     if "--publish" in arguments:
+        assert stage == "publish_dependencies" and not active_pip
         raise RuntimeError("publication failed")
+    assert stage == "pip_install" and active_pip
     return "installed"
 editor._run = run
 try:
@@ -162,8 +164,9 @@ else:
 pending = editor.read_pending(project)
 assert pending["prepared"] and pending["before"] == before
 assert len(calls) == 2 and "--no-deps" in calls[0]
-def publish(project, arguments):
+def publish(project, arguments, *, stage, progress, message, active_pip):
     calls.append(arguments)
+    assert stage == "publish_dependencies" and not active_pip
     assert "--publish" in arguments
     return "published"
 editor._run = publish
@@ -345,7 +348,7 @@ def test_startup_direct_url_uses_source_before_registry_pin(tmp_path, monkeypatc
             python_environment={name: "1.0"},
         )
     environment = {name: "1.0"}
-    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_: dict(environment))
+    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_, **_kwargs: dict(environment))
     with pytest.raises(RuntimeError, match="prepare"):
         manager._reconcile_python_requirements_for_startup()
     operation = manager._plan_startup_python()
@@ -416,6 +419,42 @@ def test_background_dependency_install_publishes_on_editor_owner_thread(site_ins
     finally:
         queue.cancel_pending()
         worker.join(2)
+
+
+def test_package_publication_waits_for_catalog_owner(site_install, monkeypatch):
+    from infernux.engine.interaction import EditorInteractionCore
+    from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService
+
+    core = EditorInteractionCore()
+    manager, _ = site_install
+    database = SimpleNamespace(project_root=manager.project_root, _watcher_import_pending=True,
+                               model_reimport_pending=False, refresh_pending=False)
+    result = SimpleNamespace(reference="test/example", error="")
+    published, observed = [], []
+    monkeypatch.setattr(manager, "engine", SimpleNamespace(get_asset_database=lambda: database))
+    monkeypatch.setattr(manager, "install_source", lambda *args, **kwargs: result)
+
+    def finalize(reference):
+        published.append(reference)
+        return result
+
+    monkeypatch.setattr(manager, "finalize_background_install", finalize)
+    service = PluginInstallProgressService()
+    assert service.begin_package(manager=manager, label="example", action="source",
+                                 observer=lambda ref, message: observed.append(ref))
+    transaction = service._transaction
+    transaction.presented_phase = "opening"
+    service.post_present_tick()
+    assert transaction.worker_done.wait(3)
+    transaction.presented_phase = "running"
+    service.post_present_tick()
+    transaction.presented_phase = "complete"
+    service.post_present_tick()
+    assert not published and not observed and service.is_active
+    database._watcher_import_pending = False
+    service.post_present_tick()
+    assert published == observed == [result.reference]
+    assert not service.is_active and core.modals.active_modal_id != service.MODAL_ID
 
 
 def test_install_owner_shutdown_cancels_site_request_before_join_and_registry_publication(site_install, monkeypatch):

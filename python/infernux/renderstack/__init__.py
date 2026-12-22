@@ -76,6 +76,7 @@ from infernux.renderstack.pixelation_effect import PixelationEffect, PixelationS
 from infernux.renderstack.tonemapping_effect import ToneMappingEffect
 from infernux.renderstack.vignette_effect import VignetteEffect
 from infernux.renderstack.color_adjustments_effect import ColorAdjustmentsEffect
+from infernux.renderstack.channel_mixer_effect import ChannelMixerEffect
 from infernux.renderstack.chromatic_aberration_effect import ChromaticAberrationEffect
 from infernux.renderstack.film_grain_effect import FilmGrainEffect
 from infernux.renderstack.motion_blur_effect import MotionBlurEffect
@@ -100,6 +101,13 @@ _PIPELINE_EXPORTS = {
     "DefaultForwardPipeline": "default_forward_pipeline",
     "DefaultForwardPlusPipeline": "default_forward_plus_pipeline",
     "DefaultDeferredPipeline": "default_deferred_pipeline",
+    "RayTracer": "ray_tracer",
+    "DefaultRayTracer": "default_ray_tracer",
+    "RayTracingContext": "ray_tracer",
+    "RayTracingResult": "ray_tracer",
+    "RayTracingSignal": "ray_tracer",
+    "RayTracingQuality": "ray_tracer",
+    "RaySurfaceGuides": "default_ray_tracer",
 }
 
 
@@ -134,6 +142,13 @@ __all__ = [
     "DefaultForwardPipeline",
     "DefaultForwardPlusPipeline",
     "DefaultDeferredPipeline",
+    "RayTracer",
+    "DefaultRayTracer",
+    "RayTracingContext",
+    "RayTracingResult",
+    "RayTracingSignal",
+    "RaySurfaceGuides",
+    "RayTracingQuality",
     # Injection points
     "InjectionPoint",
     "EffectStage",
@@ -174,6 +189,7 @@ __all__ = [
     "ToneMappingEffect",
     "VignetteEffect",
     "ColorAdjustmentsEffect",
+    "ChannelMixerEffect",
     "ChromaticAberrationEffect",
     "FilmGrainEffect",
     "MotionBlurEffect",

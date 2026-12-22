@@ -48,7 +48,7 @@ from infernux.renderstack.render_pass import RenderPass
 from infernux.renderstack._serialized_field_mixin import SerializedFieldCollectorMixin
 
 if TYPE_CHECKING:
-    from infernux.rendergraph.graph import RenderGraph
+    from infernux.rendergraph.graph import RenderGraph, ShaderParameter
     from infernux.rendergraph.graph import Format
     from infernux.renderstack.resource_bus import ResourceBus
 
@@ -104,11 +104,11 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
     # ---- Class-level serialized field metadata ----
     _serialized_fields_: ClassVar[Dict[str, Any]] = {}
 
-    def get_pass_parameters(self) -> tuple[Mapping[str, float], ...] | None:
-        """Optionally supply push constants in the order of this effect's passes.
+    def get_pass_parameters(self) -> tuple[Mapping[str, ShaderParameter], ...] | None:
+        """Optionally supply typed parameters in the order of this effect's passes.
 
         Reuse these mappings in ``setup_passes`` and include an empty mapping
-        for each pass without constants. Declare any fields that affect pass
+        for each pass without parameters. Declare any fields that affect pass
         layout or resource bindings as ``topology_parameters`` on the feature.
         Returning ``None`` uses graph replay to resolve live parameter edits.
         """
@@ -195,7 +195,7 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
         color_out = self.get_or_create_texture(graph, output_name, format=format)
 
         with graph.add_pass(pass_name) as p:
-            p.set_texture("_SourceTex", color_in)
+            p.set_texture("source_tex", color_in)
             p.write_color(color_out)
             for param_name, param_value in (params or {}).items():
                 p.set_param(param_name, param_value)
@@ -278,7 +278,7 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
 
         Returns:
             Shader ids such as
-            ``["Bloom Prefilter", "Bloom Downsample", ...]``.
+            ``["infernux/post/bloom_prefilter", "infernux/post/bloom_downsample", ...]``.
         """
         return []
 
@@ -302,8 +302,9 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
 
     def get_params_dict(self) -> Dict[str, Any]:
         """Export the current parameters as a JSON-serializable dict."""
-        from infernux.components.fields import get_serialized_fields
         from enum import Enum
+        from infernux.components.fields import get_serialized_fields
+        from infernux.components.value_codec import VALUE_CODECS
 
         params: Dict[str, Any] = {}
         for field_name in get_serialized_fields(self.__class__):
@@ -311,7 +312,7 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
             if isinstance(value, Enum):
                 params[field_name] = {"__enum_name__": value.name}
             else:
-                params[field_name] = value
+                params[field_name] = VALUE_CODECS.encode(value, f"{type(self).__name__}.{field_name}")
         return params
 
     def set_params_dict(self, params: Dict[str, Any]) -> None:

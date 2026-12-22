@@ -1,4 +1,5 @@
 #include "ParticleGpuContinuationRuntime.h"
+#include "ReflectedParticleStage.h"
 
 #include <algorithm>
 #include <array>
@@ -10,11 +11,6 @@ namespace infernux::particle
 
 namespace
 {
-
-bool IsSpirv(const GpuParticleContinuationShader &shader) noexcept
-{
-    return shader.words && shader.wordCount >= 5 && shader.words[0] == 0x07230203u;
-}
 
 bool CheckedMultiply(uint32_t count, uint64_t stride, uint64_t &result) noexcept
 {
@@ -52,16 +48,6 @@ rhi::BufferHandle CreateGpuBuffer(rhi::Device &device, uint64_t byteSize, rhi::B
 }
 
 } // namespace
-
-bool GpuParticleContinuationShader::IsValid() const noexcept
-{
-    return IsSpirv(*this);
-}
-
-bool GpuParticleContinuationProgram::IsValid() const noexcept
-{
-    return prepare.IsValid() && classify.IsValid() && dispatch.IsValid();
-}
 
 bool GpuParticleContinuationResources::IsValid() const noexcept
 {
@@ -107,27 +93,28 @@ struct ParticleGpuContinuationRuntime::ProgramRevision
     {
         if (!device)
             return;
-        device->Release(dispatchPipeline);
-        device->Release(classifyPipeline);
-        device->Release(preparePipeline);
+        dispatch.reset();
+        classify.reset();
+        prepare.reset();
         device->Release(group);
-        device->Release(layout);
     }
 
     rhi::Device *device = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
     rhi::BindingLayoutHandle layout;
     rhi::BindGroupHandle group;
-    rhi::BindGroupHandle ownerGroup;
-    rhi::BindGroupHandle dataInterfaceGroup;
-    rhi::BindGroupHandle vectorFieldGroup;
-    rhi::BindGroupHandle emptyGroup;
-    rhi::BindGroupHandle collisionSceneGroup;
-    rhi::BindGroupHandle contactGroup;
-    rhi::ComputePipelineHandle preparePipeline;
-    rhi::ComputePipelineHandle classifyPipeline;
-    rhi::ComputePipelineHandle dispatchPipeline;
+    ParticleStageGroups publishedGroups{};
+    bool borrowsGraphSpawn = false;
+    std::unique_ptr<ReflectedParticleStage> prepare;
+    std::unique_ptr<ReflectedParticleStage> classify;
+    std::unique_ptr<ReflectedParticleStage> dispatch;
 };
 
+void ParticleGpuContinuationRuntime::SetCollisionSceneGroup(rhi::BindGroupHandle group) noexcept
+{
+    if (m_revision)
+        m_revision->publishedGroups[6] = group;
+}
 ParticleGpuContinuationRuntime::ParticleGpuContinuationRuntime() = default;
 
 ParticleGpuContinuationRuntime::~ParticleGpuContinuationRuntime()
@@ -154,17 +141,13 @@ bool ParticleGpuContinuationRuntime::CreateCompatible(rhi::Device &device, const
 bool ParticleGpuContinuationRuntime::CreateInternal(rhi::Device &device, const GpuParticleContinuationDesc &desc,
                                                     std::shared_ptr<ResidentStorage> storage,
                                                     uint32_t programGeneration)
-{
+try {
     Destroy();
     if (desc.capacity == 0 || desc.capacity > MaximumCapacity || desc.particleCapacity == 0 ||
         desc.particleCapacity > MaximumCapacity || desc.recordStride < sizeof(GpuParticleContinuationRecord) ||
         desc.recordStride > MaximumRecordStride || desc.recordStride % 16 != 0 || desc.laneCount == 0 ||
         desc.laneCount > MaximumLaneCount || desc.joinCount > MaximumJoinCount || programGeneration == 0 ||
-        !desc.program.IsValid() || !desc.ownerLayout.IsValid() || !desc.ownerGroup.IsValid() ||
-        !desc.dataInterfaceLayout.IsValid() || !desc.dataInterfaceGroup.IsValid() ||
-        !desc.vectorFieldLayout.IsValid() || !desc.vectorFieldGroup.IsValid() || !desc.graphSpawnLayout.IsValid() ||
-        !desc.emptyLayout.IsValid() || !desc.emptyGroup.IsValid() || !desc.collisionSceneLayout.IsValid() ||
-        !desc.collisionSceneGroup.IsValid() || !desc.contactLayout.IsValid() || !desc.contactGroup.IsValid())
+        !desc.program.IsValid())
         return false;
 
     m_device = &device;
@@ -236,17 +219,10 @@ bool ParticleGpuContinuationRuntime::CreateInternal(rhi::Device &device, const G
 
     auto revision = std::make_unique<ProgramRevision>();
     revision->device = &device;
-    revision->ownerGroup = desc.ownerGroup;
-    revision->dataInterfaceGroup = desc.dataInterfaceGroup;
-    revision->vectorFieldGroup = desc.vectorFieldGroup;
-    revision->emptyGroup = desc.emptyGroup;
-    revision->collisionSceneGroup = desc.collisionSceneGroup;
-    revision->contactGroup = desc.contactGroup;
-    rhi::BindingLayoutDesc layoutDesc;
-    for (uint32_t binding = 0; binding < 10; ++binding)
-        layoutDesc.entries[binding] = {binding, rhi::BindingType::StorageBuffer, rhi::ShaderStage::Compute, 1};
-    layoutDesc.entryCount = 10;
-    revision->layout = device.CreateBindingLayout(layoutDesc);
+    revision->programCache =
+        desc.programCache ? desc.programCache : std::make_shared<ParticleComputeProgramCache>(device);
+    auto &programs = *revision->programCache;
+    revision->layout = programs.AcquireStorageLayout(ParticleContinuationBindingCount);
     if (!revision->layout.IsValid()) {
         Destroy();
         return false;
@@ -275,41 +251,27 @@ bool ParticleGpuContinuationRuntime::CreateInternal(rhi::Device &device, const G
         return false;
     }
 
-    const auto createPipeline = [&](const GpuParticleContinuationShader &source, bool executionProgram) {
-        const auto shader = device.CreateShaderModule(rhi::ShaderModuleDesc::FromSpirV(source.words, source.wordCount));
-        if (!shader.IsValid())
-            return rhi::ComputePipelineHandle{};
-        rhi::ComputePipelineDesc pipelineDesc;
-        pipelineDesc.computeShader = shader;
-        if (executionProgram) {
-            pipelineDesc.bindingLayouts[0] = desc.ownerLayout;
-            pipelineDesc.bindingLayouts[1] = desc.dataInterfaceLayout;
-            pipelineDesc.bindingLayouts[2] = desc.vectorFieldLayout;
-            pipelineDesc.bindingLayouts[3] = desc.graphSpawnLayout;
-            pipelineDesc.bindingLayouts[4] = desc.emptyLayout;
-            pipelineDesc.bindingLayouts[5] = revision->layout;
-            pipelineDesc.bindingLayouts[6] = desc.collisionSceneLayout;
-            pipelineDesc.bindingLayouts[7] = desc.contactLayout;
-            pipelineDesc.bindingLayoutCount = 8;
-        } else {
-            pipelineDesc.bindingLayouts[0] = revision->layout;
-            pipelineDesc.bindingLayoutCount = 1;
-        }
-        pipelineDesc.pushConstantBytes = sizeof(GpuParticleContinuationConstants);
-        const auto pipeline = device.CreateComputePipeline(pipelineDesc);
-        device.Release(shader);
-        return pipeline;
-    };
-    revision->preparePipeline = createPipeline(desc.program.prepare, false);
-    revision->classifyPipeline = createPipeline(desc.program.classify, false);
-    revision->dispatchPipeline = createPipeline(desc.program.dispatch, true);
-    if (!revision->preparePipeline.IsValid() || !revision->classifyPipeline.IsValid() ||
-        !revision->dispatchPipeline.IsValid()) {
-        Destroy();
-        return false;
-    }
+    ParticleStageInputs schedulerInputs{};
+    schedulerInputs[0] = {groupDesc.buffers.data(), groupDesc.bufferCount};
+    const auto dispatchLayouts = ParticleSimulationLayouts(desc.graphSpawnLayout, revision->layout,
+                                                           desc.collisionSceneLayout, desc.contactLayout);
+    revision->publishedGroups[5] = revision->group;
+    revision->publishedGroups[6] = desc.collisionSceneGroup;
+    revision->publishedGroups[7] = desc.contactGroup;
+    revision->borrowsGraphSpawn = desc.graphSpawnLayout.IsValid();
+    constexpr uint32_t constantCapacity = sizeof(GpuParticleContinuationConstants);
+    const std::vector<rhi::BindingLayoutHandle> schedulerLayouts;
+    revision->prepare = std::make_unique<ReflectedParticleStage>(programs, *desc.program.prepare, schedulerInputs,
+                                                                 schedulerLayouts, constantCapacity);
+    revision->classify = std::make_unique<ReflectedParticleStage>(programs, *desc.program.classify, schedulerInputs,
+                                                                  schedulerLayouts, constantCapacity);
+    revision->dispatch = std::make_unique<ReflectedParticleStage>(programs, *desc.program.dispatch, desc.dispatchInputs,
+                                                                  dispatchLayouts, constantCapacity);
     m_revision = std::move(revision);
     return true;
+} catch (...) {
+    Destroy();
+    throw;
 }
 
 void ParticleGpuContinuationRuntime::Destroy() noexcept
@@ -330,11 +292,7 @@ void ParticleGpuContinuationRuntime::Destroy() noexcept
 
 bool ParticleGpuContinuationRuntime::IsValid() const noexcept
 {
-    return m_device && m_storage && m_revision && m_storage->capacity > 0 && m_storage->resources.IsValid() &&
-           m_revision->layout.IsValid() && m_revision->group.IsValid() && m_revision->ownerGroup.IsValid() &&
-           m_revision->collisionSceneGroup.IsValid() && m_revision->contactGroup.IsValid() &&
-           m_revision->preparePipeline.IsValid() && m_revision->classifyPipeline.IsValid() &&
-           m_revision->dispatchPipeline.IsValid() && m_programGeneration != 0 && m_resetSerial != 0;
+    return m_revision != nullptr;
 }
 
 bool ParticleGpuContinuationRuntime::SharesStorageWith(const ParticleGpuContinuationRuntime &other) const noexcept
@@ -434,9 +392,7 @@ bool ParticleGpuContinuationRuntime::RecordPrepare(const rhi::ComputeCommandEnco
     if (!IsValid() || !encoder.IsValid())
         return false;
     const auto constants = Constants(simulationStep, elapsedTimeTicks);
-    encoder.BindPipeline(m_revision->preparePipeline);
-    encoder.BindGroup(m_revision->preparePipeline, 0, m_revision->group);
-    encoder.PushConstants(m_revision->preparePipeline, sizeof(constants), &constants);
+    m_revision->prepare->Bind(encoder, &constants);
     uint64_t resetInvocationCount = 1;
     if (m_resetPending) {
         resetInvocationCount = std::max<uint64_t>(Capacity(), uint64_t(ParticleCapacity()) * LaneCount());
@@ -460,9 +416,7 @@ bool ParticleGpuContinuationRuntime::RecordClassify(const rhi::ComputeCommandEnc
     if (!IsValid() || !encoder.IsValid() || m_recordEpoch == 0 || m_classifiedEpoch == m_recordEpoch)
         return false;
     const auto constants = Constants(simulationStep, elapsedTimeTicks);
-    encoder.BindPipeline(m_revision->classifyPipeline);
-    encoder.BindGroup(m_revision->classifyPipeline, 0, m_revision->group);
-    encoder.PushConstants(m_revision->classifyPipeline, sizeof(constants), &constants);
+    m_revision->classify->Bind(encoder, &constants);
     encoder.DispatchIndirect(m_storage->resources.classifyIndirectArguments, 0);
     m_classifiedEpoch = m_recordEpoch;
     ++m_classifyRecordCalls;
@@ -473,20 +427,13 @@ bool ParticleGpuContinuationRuntime::RecordDispatch(const rhi::ComputeCommandEnc
                                                     uint64_t elapsedTimeTicks, uint32_t systemSeed, float deltaTime,
                                                     rhi::BindGroupHandle graphSpawnGroup) const
 {
-    if (!IsValid() || !encoder.IsValid() || !graphSpawnGroup.IsValid() || m_classifiedEpoch != m_recordEpoch ||
-        m_dispatchedEpoch == m_recordEpoch)
+    if (!IsValid() || !encoder.IsValid() || (m_revision->borrowsGraphSpawn && !graphSpawnGroup.IsValid()) ||
+        m_classifiedEpoch != m_recordEpoch || m_dispatchedEpoch == m_recordEpoch)
         return false;
     const auto constants = Constants(simulationStep, elapsedTimeTicks, systemSeed, deltaTime);
-    encoder.BindPipeline(m_revision->dispatchPipeline);
-    encoder.BindGroup(m_revision->dispatchPipeline, 0, m_revision->ownerGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 1, m_revision->dataInterfaceGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 2, m_revision->vectorFieldGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 3, graphSpawnGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 4, m_revision->emptyGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 5, m_revision->group);
-    encoder.BindGroup(m_revision->dispatchPipeline, 6, m_revision->collisionSceneGroup);
-    encoder.BindGroup(m_revision->dispatchPipeline, 7, m_revision->contactGroup);
-    encoder.PushConstants(m_revision->dispatchPipeline, sizeof(constants), &constants);
+    auto groups = m_revision->publishedGroups;
+    groups[3] = graphSpawnGroup;
+    m_revision->dispatch->Bind(encoder, &constants, groups);
     encoder.DispatchIndirect(m_storage->resources.dispatchIndirectArguments, 0);
     m_dispatchedEpoch = m_recordEpoch;
     ++m_dispatchRecordCalls;

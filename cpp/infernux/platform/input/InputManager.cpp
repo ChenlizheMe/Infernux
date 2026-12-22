@@ -25,9 +25,715 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace infernux
 {
+
+namespace
+{
+thread_local InputFrameLease s_readInput;
+thread_local uint64_t s_readWorldId = 0;
+thread_local std::shared_ptr<InputFrameReadState> s_readState;
+
+// Engine/ImGui order: left, right, middle, X1, X2.
+constexpr std::array kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1,
+                                      SDL_BUTTON_X2};
+} // namespace
+
+InputReadScope::InputReadScope(InputFrameLease lease, uint64_t worldId) noexcept
+    : m_previous(std::move(s_readInput)), m_previousWorld(s_readWorldId), m_previousReadState(std::move(s_readState))
+{
+    s_readInput = std::move(lease);
+    s_readWorldId = worldId;
+    s_readState = s_readInput && worldId ? InputManager::Instance().FindWorldReadState(worldId) : nullptr;
+}
+InputReadScope::InputReadScope(InputFrameLease lease, uint64_t worldId,
+                               std::shared_ptr<InputFrameReadState> readState) noexcept
+    : m_previous(std::move(s_readInput)), m_previousWorld(s_readWorldId), m_previousReadState(std::move(s_readState))
+{
+    s_readInput = std::move(lease);
+    s_readWorldId = worldId;
+    s_readState = s_readInput ? std::move(readState) : nullptr;
+}
+InputReadScope::~InputReadScope()
+{
+    s_readInput = std::move(m_previous);
+    s_readWorldId = m_previousWorld;
+    s_readState = std::move(m_previousReadState);
+}
+const InputFrameSample *InputReadScope::Current() noexcept
+{
+    if (!s_readState && s_readWorldId)
+        s_readState = InputManager::Instance().FindWorldReadState(s_readWorldId);
+    if (s_readInput && s_readState && s_readState->overrideValue &&
+        s_readState->overrideValue->sampleIdentity == s_readInput->sampleIdentity)
+        return s_readState->overrideValue.get();
+    return s_readInput.get();
+}
+uint64_t InputReadScope::WorldId() noexcept
+{
+    return s_readWorldId;
+}
+
+std::shared_ptr<InputFrameReadState> InputManager::AcquireWorldReadState(uint64_t worldId)
+{
+    auto &state = m_worldReadStates[worldId];
+    if (!state)
+        state = std::make_shared<InputFrameReadState>();
+    return state;
+}
+std::shared_ptr<InputFrameReadState> InputManager::FindWorldReadState(uint64_t worldId) noexcept
+{
+    const auto found = m_worldReadStates.find(worldId);
+    return found == m_worldReadStates.end() ? nullptr : found->second;
+}
+void InputManager::RetireWorldInput(uint64_t worldId) noexcept
+{
+    if (const auto found = m_worldReadStates.find(worldId); found != m_worldReadStates.end()) {
+        found->second->retired = true;
+        m_worldReadStates.erase(found);
+        RefreshMotionSensorDemand();
+    }
+}
+std::shared_ptr<InputFrameReadState> InputManager::RetainWorldInputReadState()
+{
+    if (!s_readInput || !s_readWorldId)
+        throw std::logic_error("World input read owner requires a logical input scope");
+    return AcquireWorldReadState(s_readWorldId);
+}
+InputFrameSample *InputManager::OverrideReadFrame()
+{
+    const auto *sample = InputReadScope::Current();
+    if (!sample)
+        return nullptr;
+    if (!s_readState && s_readWorldId)
+        s_readState = AcquireWorldReadState(s_readWorldId);
+    if (!s_readState)
+        throw std::logic_error("Mutable sampled input requires a World owner");
+    if (!s_readState->overrideValue || s_readState->overrideValue->sampleIdentity != sample->sampleIdentity)
+        s_readState->overrideValue = std::make_shared<InputFrameSample>(*sample);
+    ++s_readState->revision;
+    return s_readState->overrideValue.get();
+}
+uint64_t InputManager::GetInputReadRevision() const noexcept
+{
+    if (InputReadScope::Current())
+        return s_readState ? s_readState->revision : 0;
+    return m_hostReadRevision;
+}
+void InputManager::SetGameplayFocused(bool value)
+{
+    if (auto *sample = OverrideReadFrame())
+        sample->gameplayFocused = value;
+    else if (m_gameplayFocused != value) {
+        m_gameplayFocused = value;
+        ++m_hostReadRevision;
+        InvalidateCapture();
+    }
+}
+void InputManager::SetGameplayViewportOrigin(float x, float y)
+{
+    if (auto *sample = OverrideReadFrame())
+        sample->gameplayViewportOrigin = {x, y};
+    else if (m_gameplayViewportOrigin != std::array<float, 2>{x, y}) {
+        m_gameplayViewportOrigin = {x, y};
+        ++m_hostReadRevision;
+        InvalidateCapture();
+    }
+}
+void InputManager::SetGameplayViewportSize(float x, float y)
+{
+    if (auto *sample = OverrideReadFrame())
+        sample->gameplayViewportSize = {x, y};
+    else if (m_gameplayViewportSize != std::array<float, 2>{x, y}) {
+        m_gameplayViewportSize = {x, y};
+        ++m_hostReadRevision;
+        InvalidateCapture();
+    }
+}
+
+void InputManager::SetGameplayViewOutput(float width, float height, std::array<float, 4> touchViewport)
+{
+    if (auto *sample = OverrideReadFrame()) {
+        sample->gameplayRenderSize = {width, height};
+        sample->gameplayTouchViewport = touchViewport;
+    } else if (m_gameplayRenderSize != std::array<float, 2>{width, height} ||
+               m_gameplayTouchViewport != touchViewport) {
+        m_gameplayRenderSize = {width, height};
+        m_gameplayTouchViewport = touchViewport;
+        InvalidateCapture();
+    }
+}
+std::array<float, 2> InputManager::GetGameplayRenderSize() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return sample ? sample->gameplayRenderSize : m_gameplayRenderSize;
+}
+std::array<float, 4> InputManager::GetGameplayTouchViewport() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return sample ? sample->gameplayTouchViewport : m_gameplayTouchViewport;
+}
+
+void InputManager::AppendSampleEvent(SampleEvent event)
+{
+    m_sampleEvents.push_back(std::move(event));
+    InvalidateCapture();
+}
+void InputManager::ClearSampleTransients(InputFrameSample &sample)
+{
+    sample.keyDown.fill(0);
+    sample.keyUp.fill(0);
+    sample.keyDownConsumed.fill(0);
+    sample.mouseDown.fill(0);
+    sample.mouseUp.fill(0);
+    sample.mouseDX = sample.mouseDY = sample.scrollX = sample.scrollY = 0;
+    sample.gameScroll = {};
+    sample.inputString.clear();
+    sample.gameInputString.clear();
+    sample.accelerationEvents.clear();
+    sample.droppedFiles.clear();
+    sample.anyKeyDown = false;
+    sample.syntheticInputFrame = false;
+    sample.syntheticGameplayInput = sample.syntheticHeld;
+    sample.touches.erase(std::remove_if(sample.touches.begin(), sample.touches.end(),
+                                        [](const auto &touch) {
+                                            return touch.phase == TouchPhase::Ended ||
+                                                   touch.phase == TouchPhase::Canceled;
+                                        }),
+                         sample.touches.end());
+    for (auto &touch : sample.touches) {
+        touch.phase = TouchPhase::Stationary;
+        touch.deltaX = touch.deltaY = touch.deltaTime = 0;
+        touch.beganThisFrame = false;
+    }
+    for (auto &mouse : sample.gameMouseFrames) {
+        std::get<2>(mouse) = std::get<3>(mouse) = 0;
+        std::get<5>(mouse) = std::get<6>(mouse) = false;
+    }
+}
+void InputManager::SetWorldGameplayRouting(uint64_t selectedWorld, bool broadcast,
+                                           std::vector<std::tuple<uint64_t, uint32_t, uint32_t>> outputs,
+                                           std::vector<WorldGameplayRouting::View> views)
+{
+    if (InputReadScope::Current())
+        throw std::logic_error("World tile routing is recorded by the Host, not a gameplay callback");
+    std::sort(outputs.begin(), outputs.end());
+    std::sort(views.begin(), views.end());
+    if (!selectedWorld && outputs.empty()) {
+        if (m_worldGameplayRouting) {
+            m_worldGameplayRouting.reset();
+            InvalidateCapture();
+        }
+        return;
+    }
+    if (m_worldGameplayRouting && m_worldGameplayRouting->selectedWorld == selectedWorld &&
+        m_worldGameplayRouting->broadcast == broadcast && m_worldGameplayRouting->outputs == outputs &&
+        m_worldGameplayRouting->views == views)
+        return;
+    auto routing = std::make_shared<WorldGameplayRouting>();
+    routing->selectedWorld = selectedWorld;
+    routing->broadcast = broadcast;
+    routing->outputs = std::move(outputs);
+    routing->views = std::move(views);
+    m_worldGameplayRouting = std::move(routing);
+    if (m_cursorLocked && !m_lockedPointerWorld)
+        m_lockedPointerWorld = selectedWorld;
+    InvalidateCapture();
+}
+
+uint64_t InputManager::PointerWorldAt(float x, float y) const noexcept
+{
+    if (!m_worldGameplayRouting || m_editorMouseCaptured || (!m_screenState.focused && !m_hasSyntheticMousePosition))
+        return 0;
+    const bool locked = IsCursorLocked();
+    if (!locked && m_pointerOutsideWindow)
+        return 0;
+    const auto &views = m_worldGameplayRouting->views;
+    const auto hit = [&](const WorldGameplayRouting::View &view) {
+        const auto &clip = std::get<2>(view);
+        return locked ? std::get<0>(view) == m_lockedPointerWorld
+                      : x >= clip[0] && y >= clip[1] && x < clip[0] + clip[2] && y < clip[1] + clip[3];
+    };
+    const auto view = std::find_if(views.begin(), views.end(), hit);
+    return view == views.end() ? 0 : std::get<0>(*view);
+}
+
+InputManager::WorldPointerEvents &InputManager::PointerEventsFor(uint64_t world)
+{
+    for (auto &events : m_pointerEvents)
+        if (events.world == world)
+            return events;
+    return m_pointerEvents.emplace_back(WorldPointerEvents{world});
+}
+
+bool InputManager::HasGameplayPointer() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return !sample || sample->pointerActive;
+}
+
+InputFrameLease InputManager::CaptureWorldFrame(uint64_t worldId, uint64_t primaryWorld)
+{
+    const auto host = CaptureFrame();
+    const auto &routing = host->worldRouting;
+    const bool primaryViewport = !routing && worldId == primaryWorld;
+    if (primaryViewport && (!m_editorCursorCaptureManaged ||
+                            (!m_editorMouseCaptured && m_editorGameInputRect[2] > 0 && m_editorGameInputRect[3] > 0 &&
+                             (IsCursorLocked() || IsInEditorGameInputRect(m_mouseX, m_mouseY)))))
+        return host;
+    const bool hovered = routing && m_sealedPointerWorld == worldId;
+    const bool keyboard = !routing || routing->broadcast || routing->selectedWorld == worldId;
+    auto origin = host->gameplayViewportOrigin;
+    auto size = host->gameplayViewportSize;
+    auto renderSize = host->gameplayRenderSize;
+    if (routing) {
+        const auto output = std::lower_bound(routing->outputs.begin(), routing->outputs.end(), worldId,
+                                             [](const auto &entry, uint64_t id) { return std::get<0>(entry) < id; });
+        renderSize = output != routing->outputs.end() && std::get<0>(*output) == worldId
+                         ? std::array<float, 2>{float(std::get<1>(*output)), float(std::get<2>(*output))}
+                         : std::array<float, 2>{};
+        const auto view = std::lower_bound(routing->views.begin(), routing->views.end(), worldId,
+                                           [](const auto &entry, uint64_t id) { return std::get<0>(entry) < id; });
+        if (view != routing->views.end() && std::get<0>(*view) == worldId) {
+            const auto &[x, y, w, h] = std::get<1>(*view);
+            origin = {x, y};
+            size = {w, h};
+        } else {
+            size = {};
+        }
+    }
+    const auto events = std::find_if(m_sealedPointerEvents.begin(), m_sealedPointerEvents.end(),
+                                     [worldId](const auto &event) { return event.world == worldId; });
+    // An unpointed World reads the same immutable projection as other Worlds
+    // with this viewport and keyboard routing. Each still owns its logical input.
+    const bool shared = !primaryViewport && !hovered && events == m_sealedPointerEvents.end() &&
+                        std::find(m_buttonWorlds.begin(), m_buttonWorlds.end(), worldId) == m_buttonWorlds.end();
+    if (shared && m_unpointedInput && keyboard == m_unpointedKeyboard &&
+        origin == m_unpointedInput->gameplayViewportOrigin && size == m_unpointedInput->gameplayViewportSize &&
+        renderSize == m_unpointedInput->gameplayRenderSize)
+        return m_unpointedInput;
+    auto sample = std::make_shared<InputFrameSample>(*host);
+    auto &value = *sample;
+    value.gameplayViewportOrigin = origin;
+    value.gameplayViewportSize = size;
+    value.gameplayRenderSize = renderSize;
+    if (!keyboard) {
+        value.keys.fill(0);
+        value.keyDown.fill(0);
+        value.keyUp.fill(0);
+        value.gameKeyOwned.fill(0);
+        value.inputString.clear();
+        value.gameInputString.clear();
+        value.touches.clear();
+        value.droppedFiles.clear();
+        value.anyKeyDown = value.syntheticGameplayInput = value.syntheticHeld = false;
+    }
+    const auto e = events == m_sealedPointerEvents.end() ? WorldPointerEvents{worldId} : *events;
+    value.pointerActive = hovered || e.up || e.down;
+    value.mouseDX = e.dx;
+    value.mouseDY = e.dy;
+    value.scrollX = e.scrollX;
+    value.scrollY = e.scrollY;
+    value.gameScroll = {e.scrollX, e.scrollY};
+    if (hovered) {
+        value.mouseX = std::get<0>(host->gameMouseFrames[0]);
+        value.mouseY = std::get<1>(host->gameMouseFrames[0]);
+    } else {
+        value.mouseX = value.gameplayViewportOrigin[0] - 1;
+        value.mouseY = value.gameplayViewportOrigin[1] - 1;
+    }
+    for (size_t i = 0; i < value.mouseButtons.size(); ++i) {
+        const auto bit = 1u << i;
+        const bool held = host->mouseButtons[i] && m_buttonWorlds[i] == worldId;
+        const bool down = (e.down & bit) != 0;
+        const bool up = (e.up & bit) != 0 || (primaryViewport && host->mouseUp[i] && host->gameMouseOwned[i]);
+        value.pointerActive |= up;
+        value.mouseButtons[i] = held;
+        value.mouseDown[i] = down;
+        value.mouseUp[i] = up;
+        value.gameMouseOwned[i] = held || down || up;
+        value.gameMouseFrames[i] = {value.mouseX, value.mouseY, e.scrollX, e.scrollY, held, down, up};
+    }
+    // Keyboard focus and broadcasts are independent of mouse hit testing.
+    if (!keyboard && !value.pointerActive && events == m_sealedPointerEvents.end())
+        value.gameplayFocused = false;
+    if (shared) {
+        m_unpointedInput = sample;
+        m_unpointedKeyboard = keyboard;
+    }
+    return sample;
+}
+
+InputFrameLease InputManager::BeginWorldFrameInput(uint64_t worldId, InputFrameLease external,
+                                                   uint64_t logicalFrameIndex)
+{
+    if (!worldId || !external || external->logical)
+        throw std::invalid_argument("World input admission requires its owner and an external Host sample");
+    auto state = AcquireWorldReadState(worldId);
+    if (state->logicalValue && state->lastLogicalFrameIndex == logicalFrameIndex) {
+        if (state->lastExternalSample != external->sampleIdentity)
+            throw std::logic_error("A World input admission cannot replace its already accepted external sample");
+        return state->logicalValue;
+    }
+    auto value = std::make_shared<InputFrameSample>(*external);
+    if (state->lastExternalSample == external->sampleIdentity)
+        ClearSampleTransients(*value);
+    value->logical = true;
+    value->logicalFrameIndex = logicalFrameIndex;
+    value->sourceSampleIdentity = external->sampleIdentity;
+    value->sampleIdentity = ++m_sampleIdentity;
+    state->overrideValue.reset();
+    state->lastLogicalFrameIndex = logicalFrameIndex;
+    state->lastExternalSample = external->sampleIdentity;
+    state->externalValue = external;
+    state->logicalValue = std::move(value);
+    return state->logicalValue;
+}
+
+InputFrameLease InputManager::GetWorldExternalInput(uint64_t worldId) const noexcept
+{
+    const auto found = m_worldReadStates.find(worldId);
+    return found != m_worldReadStates.end() && !found->second->retired ? found->second->externalValue
+                                                                       : InputFrameLease{};
+}
+
+bool InputManager::CanCoalesceFrames(const InputFrameSample &left, const InputFrameSample &right) noexcept
+{
+    return CanCompareFrames(left, right, false);
+}
+
+bool InputManager::CanCompareFrames(const InputFrameSample &left, const InputFrameSample &right,
+                                    bool continuous) noexcept
+{
+    const auto allZero = [](const auto &values) {
+        return std::all_of(values.begin(), values.end(), [](const auto &value) { return value == 0; });
+    };
+    const auto stationary = [&](const InputFrameSample &value) {
+        if (value.logical || !allZero(value.keyDownConsumed) || !allZero(value.keyDown) || !allZero(value.keyUp) ||
+            !allZero(value.mouseDown) || !allZero(value.mouseUp) || value.anyKeyDown || value.syntheticInputFrame ||
+            (!continuous && (value.mouseDX != 0 || value.mouseDY != 0)) || value.scrollX != 0 || value.scrollY != 0 ||
+            value.gameScroll.first != 0 || value.gameScroll.second != 0 || !value.inputString.empty() ||
+            !value.gameInputString.empty() || (!continuous && !value.accelerationEvents.empty()) ||
+            !value.droppedFiles.empty())
+            return false;
+        for (const auto &mouse : value.gameMouseFrames)
+            if (std::get<2>(mouse) != 0 || std::get<3>(mouse) != 0 || std::get<5>(mouse) || std::get<6>(mouse))
+                return false;
+        return std::all_of(value.touches.begin(), value.touches.end(), [continuous](const auto &touch) {
+            return !touch.beganThisFrame &&
+                   (continuous ? touch.phase == TouchPhase::Stationary || touch.phase == TouchPhase::Moved
+                               : touch.phase == TouchPhase::Stationary && touch.deltaX == 0 && touch.deltaY == 0 &&
+                                     touch.deltaTime == 0);
+        });
+    };
+    if (!stationary(left) || !stationary(right))
+        return false;
+    const auto screen = [](const ScreenState &value) {
+        return std::tie(value.revision, value.logicalWidth, value.logicalHeight, value.framebufferWidth,
+                        value.framebufferHeight, value.pixelRatio, value.safeAreaX, value.safeAreaY,
+                        value.safeAreaWidth, value.safeAreaHeight, value.keyboardInset, value.keyboardInsetKnown,
+                        value.focused, value.occluded);
+    };
+    const auto touchState = [](const TouchState &value) {
+        return std::tie(value.touchId, value.fingerId, value.timestampNs, value.windowId, value.x, value.y,
+                        value.deltaX, value.deltaY, value.deltaTime, value.pressure, value.contactWidth,
+                        value.contactHeight, value.isPrimary, value.beganThisFrame, value.beginX, value.beginY,
+                        value.cancelReason, value.phase);
+    };
+    // Routing already preserves its immutable owner when its fields are
+    // unchanged. A different owner remains an ordered input boundary.
+    return left.worldRouting == right.worldRouting && left.pointerActive == right.pointerActive &&
+           left.keys == right.keys && left.gameKeyOwned == right.gameKeyOwned &&
+           left.mouseButtons == right.mouseButtons && left.gameMouseOwned == right.gameMouseOwned &&
+           std::equal(left.gameMouseFrames.begin(), left.gameMouseFrames.end(), right.gameMouseFrames.begin(),
+                      [continuous](const auto &a, const auto &b) {
+                          return continuous ? std::tie(std::get<2>(a), std::get<3>(a), std::get<4>(a), std::get<5>(a),
+                                                       std::get<6>(a)) == std::tie(std::get<2>(b), std::get<3>(b),
+                                                                                   std::get<4>(b), std::get<5>(b),
+                                                                                   std::get<6>(b))
+                                            : a == b;
+                      }) &&
+           (continuous || (left.mouseX == right.mouseX && left.mouseY == right.mouseY)) &&
+           left.syntheticGameplayInput == right.syntheticGameplayInput && left.syntheticHeld == right.syntheticHeld &&
+           left.gameplayFocused == right.gameplayFocused &&
+           left.gameplayViewportOrigin == right.gameplayViewportOrigin &&
+           left.gameplayViewportSize == right.gameplayViewportSize &&
+           left.gameplayRenderSize == right.gameplayRenderSize &&
+           left.gameplayTouchViewport == right.gameplayTouchViewport &&
+           (continuous ||
+            (left.acceleration == right.acceleration && left.gyroscopeRotationRate == right.gyroscopeRotationRate)) &&
+           left.accelerometerAvailable == right.accelerometerAvailable &&
+           left.gyroscopeAvailable == right.gyroscopeAvailable && screen(left.screen) == screen(right.screen) &&
+           left.touches.size() == right.touches.size() &&
+           std::equal(left.touches.begin(), left.touches.end(), right.touches.begin(),
+                      [&](const auto &a, const auto &b) {
+                          return continuous ? std::tie(a.touchId, a.fingerId, a.windowId, a.isPrimary, a.beganThisFrame,
+                                                       a.beginX, a.beginY, a.cancelReason) ==
+                                                  std::tie(b.touchId, b.fingerId, b.windowId, b.isPrimary,
+                                                           b.beganThisFrame, b.beginX, b.beginY, b.cancelReason)
+                                            : touchState(a) == touchState(b);
+                      });
+}
+
+bool InputManager::CanShareContinuousFrame(const InputFrameSample &left, const InputFrameSample &right) noexcept
+{
+    return CanCompareFrames(left, right, true);
+}
+
+InputFrameLease InputManager::ComposeWorldInput(uint64_t worldId, InputFrameLease held,
+                                                const std::vector<InputFrameLease> &events, uint64_t logicalFrameIndex)
+{
+    auto value = std::make_shared<InputFrameSample>(*held);
+    ClearSampleTransients(*value);
+    std::vector<TouchState> touches;
+    for (const auto &source : events) {
+        const auto &event = *source;
+        for (size_t i = 0; i < value->keys.size(); ++i) {
+            value->keyDown[i] |= event.keyDown[i];
+            value->keyUp[i] |= event.keyUp[i];
+        }
+        for (size_t i = 0; i < value->mouseButtons.size(); ++i) {
+            value->mouseDown[i] |= event.mouseDown[i];
+            value->mouseUp[i] |= event.mouseUp[i];
+            value->pointerActive |= event.mouseDown[i] || event.mouseUp[i];
+            std::get<5>(value->gameMouseFrames[i]) |= std::get<5>(event.gameMouseFrames[i]);
+            std::get<6>(value->gameMouseFrames[i]) |= std::get<6>(event.gameMouseFrames[i]);
+        }
+        value->mouseDX += event.mouseDX;
+        value->mouseDY += event.mouseDY;
+        value->scrollX += event.scrollX;
+        value->scrollY += event.scrollY;
+        value->gameScroll.first += event.gameScroll.first;
+        value->gameScroll.second += event.gameScroll.second;
+        value->inputString += event.inputString;
+        value->gameInputString += event.gameInputString;
+        value->accelerationEvents.insert(value->accelerationEvents.end(), event.accelerationEvents.begin(),
+                                         event.accelerationEvents.end());
+        value->droppedFiles.insert(value->droppedFiles.end(), event.droppedFiles.begin(), event.droppedFiles.end());
+        value->anyKeyDown |= event.anyKeyDown;
+        value->syntheticInputFrame |= event.syntheticInputFrame;
+        value->syntheticGameplayInput |= event.syntheticGameplayInput;
+        for (const auto &touch : event.touches) {
+            if (touch.phase == TouchPhase::Stationary && !touch.beganThisFrame && touch.deltaX == 0 &&
+                touch.deltaY == 0 && touch.deltaTime == 0)
+                continue;
+            auto found = std::find_if(touches.rbegin(), touches.rend(), [&](const auto &existing) {
+                return existing.touchId == touch.touchId && existing.fingerId == touch.fingerId;
+            });
+            const bool terminal =
+                found != touches.rend() && (found->phase == TouchPhase::Ended || found->phase == TouchPhase::Canceled);
+            if (found == touches.rend() || terminal || touch.phase == TouchPhase::Began || touch.beganThisFrame) {
+                touches.push_back(touch);
+                continue;
+            }
+            const auto dx = found->deltaX + touch.deltaX, dy = found->deltaY + touch.deltaY;
+            const auto dt = found->deltaTime + touch.deltaTime;
+            const auto began = found->beganThisFrame;
+            const auto beginX = found->beginX, beginY = found->beginY;
+            *found = touch; // Preserve the latest real Began/Moved/Ended/Canceled phase.
+            found->deltaX = dx;
+            found->deltaY = dy;
+            found->deltaTime = dt;
+            found->beganThisFrame |= began;
+            found->beginX = beginX;
+            found->beginY = beginY;
+        }
+    }
+    // Refresh held positions without clearing the last real event phase. A
+    // terminal lifetime and a reused platform ID remain separate occurrences.
+    for (const auto &heldTouch : value->touches) {
+        auto found = std::find_if(touches.rbegin(), touches.rend(), [&](const auto &existing) {
+            return existing.touchId == heldTouch.touchId && existing.fingerId == heldTouch.fingerId;
+        });
+        if (found == touches.rend() || found->phase == TouchPhase::Ended || found->phase == TouchPhase::Canceled) {
+            touches.push_back(heldTouch);
+        } else {
+            found->x = heldTouch.x;
+            found->y = heldTouch.y;
+            found->pressure = heldTouch.pressure;
+            found->contactWidth = heldTouch.contactWidth;
+            found->contactHeight = heldTouch.contactHeight;
+            found->timestampNs = heldTouch.timestampNs;
+        }
+    }
+    value->touches = std::move(touches);
+    for (auto &mouse : value->gameMouseFrames) {
+        std::get<2>(mouse) = value->gameScroll.first;
+        std::get<3>(mouse) = value->gameScroll.second;
+    }
+    value->logical = true;
+    value->logicalFrameIndex = logicalFrameIndex;
+    value->sourceSampleIdentity = held->sampleIdentity;
+    value->sampleIdentity = ++m_sampleIdentity;
+    return value;
+}
+
+InputFrameLease InputManager::CaptureFrame()
+{
+    // Never recapture an open World's old scope. One shared immutable value
+    // is sealed after event ingestion for this Host; callers retain its lease.
+    if (m_capturedFrame)
+        return m_capturedFrame;
+    InputReadScope live(nullptr);
+    auto sample = std::make_shared<InputFrameSample>();
+    sample->hostFrameIndex = m_frameIndex;
+    sample->sampleIdentity = ++m_sampleIdentity;
+    sample->sourceSampleIdentity = sample->sampleIdentity;
+    sample->keys = m_keys;
+    // This is the live Host state, already outside any World read scope.
+    // Copy ownership arrays in bulk instead of resolving the scope per key.
+    if (m_editorCursorCaptureManaged) {
+        for (size_t i = 0; i < sample->gameKeyOwned.size(); ++i)
+            sample->gameKeyOwned[i] = (m_gameKeyOwnership[i] | m_syntheticKeys[i] | m_syntheticKeyDown[i]) != 0;
+    } else {
+        sample->gameKeyOwned.fill(1);
+    }
+    sample->mouseButtons = m_mouseButtons;
+    sample->mouseX = m_mouseX;
+    sample->mouseY = m_mouseY;
+    sample->scrollX = m_scrollX;
+    sample->scrollY = m_scrollY;
+    sample->gameScroll = m_gameScroll;
+    sample->inputString = m_inputString;
+    sample->gameInputString = m_gameInputString;
+    sample->touches = m_touches;
+    sample->accelerationEvents = m_accelerationEvents;
+    sample->droppedFiles = m_droppedFiles;
+    sample->acceleration = m_acceleration;
+    sample->gyroscopeRotationRate = m_gyroscopeRotationRate;
+    sample->screen = m_screenState;
+    sample->accelerometerAvailable = m_accelerometerAvailable;
+    sample->gyroscopeAvailable = m_gyroscopeAvailable;
+    sample->syntheticInputFrame = m_syntheticInputThisFrame;
+    sample->syntheticGameplayInput = m_syntheticInputThisFrame || m_syntheticHeldCount != 0;
+    sample->syntheticHeld = m_syntheticHeldCount != 0;
+    sample->worldRouting = m_worldGameplayRouting;
+    sample->gameplayFocused = m_gameplayFocused;
+    sample->gameplayViewportOrigin = m_gameplayViewportOrigin;
+    sample->gameplayViewportSize = m_gameplayViewportSize;
+    sample->gameplayRenderSize = m_gameplayRenderSize;
+    sample->gameplayTouchViewport = m_gameplayTouchViewport;
+    // Raw Host queries retain their own edges/text; World delivery consumes
+    // only this sealed occurrence prefix, shared by all Host admissions.
+    auto originalTouches = std::move(sample->touches);
+    ClearSampleTransients(*sample);
+    sample->mouseDX = std::exchange(m_pendingMouseDX, 0.f);
+    sample->mouseDY = std::exchange(m_pendingMouseDY, 0.f);
+    m_sealedPointerEvents.swap(m_pointerEvents);
+    m_pointerEvents.clear();
+    m_sealedPointerWorld = PointerWorldAt(m_mouseX, m_mouseY);
+    for (auto &touch : originalTouches) {
+        const bool terminal = touch.phase == TouchPhase::Ended || touch.phase == TouchPhase::Canceled;
+        const bool changed = std::any_of(m_sampleEvents.begin(), m_sampleEvents.end(), [&](const auto &event) {
+            return event.kind == SampleEventKind::Touch && event.touch.touchId == touch.touchId &&
+                   event.touch.fingerId == touch.fingerId;
+        });
+        if (terminal && !changed)
+            continue;
+        touch.phase = TouchPhase::Stationary;
+        touch.deltaX = touch.deltaY = touch.deltaTime = 0;
+        touch.beganThisFrame = false;
+        sample->touches.push_back(std::move(touch));
+    }
+    for (const auto &event : m_sampleEvents) {
+        switch (event.kind) {
+        case SampleEventKind::KeyDown:
+            sample->keyDown[event.index] = 1;
+            sample->anyKeyDown = true;
+            break;
+        case SampleEventKind::SyntheticKeyDown:
+            sample->keyDown[event.index] = 1;
+            break;
+        case SampleEventKind::KeyUp:
+            sample->keyUp[event.index] = 1;
+            break;
+        case SampleEventKind::MouseDown:
+            sample->mouseDown[event.index] = 1;
+            break;
+        case SampleEventKind::MouseUp:
+            sample->mouseUp[event.index] = 1;
+            break;
+        case SampleEventKind::Scroll:
+            sample->scrollX += event.x;
+            sample->scrollY += event.y;
+            if (event.game) {
+                sample->gameScroll.first += event.x;
+                sample->gameScroll.second += event.y;
+            }
+            break;
+        case SampleEventKind::Text:
+            sample->inputString += event.text;
+            if (event.game)
+                sample->gameInputString += event.text;
+            break;
+        case SampleEventKind::Acceleration:
+            sample->accelerationEvents.push_back(event.acceleration);
+            break;
+        case SampleEventKind::Synthetic:
+            sample->syntheticInputFrame = true;
+            break;
+        case SampleEventKind::DroppedFile:
+            sample->droppedFiles.push_back(event.text);
+            break;
+        case SampleEventKind::Touch: {
+            auto found = std::find_if(sample->touches.begin(), sample->touches.end(), [&](const auto &touch) {
+                return touch.touchId == event.touch.touchId && touch.fingerId == event.touch.fingerId;
+            });
+            if (found == sample->touches.end()) {
+                sample->touches.push_back(event.touch);
+                break;
+            }
+            const bool began = event.touch.phase == TouchPhase::Began;
+            const float dx = began ? event.touch.deltaX : found->deltaX + event.touch.deltaX;
+            const float dy = began ? event.touch.deltaY : found->deltaY + event.touch.deltaY;
+            const bool beganInSample = began || found->beganThisFrame;
+            const float beginX = began ? event.touch.x : found->beginX;
+            const float beginY = began ? event.touch.y : found->beginY;
+            *found = event.touch;
+            found->deltaX = dx;
+            found->deltaY = dy;
+            found->beganThisFrame = beganInSample;
+            found->beginX = beginX;
+            found->beginY = beginY;
+            break;
+        }
+        }
+    }
+    sample->syntheticGameplayInput = sample->syntheticInputFrame || m_syntheticHeldCount != 0;
+    const auto [x, y] = IsCursorLocked() ? CursorLockPosition(true) : std::pair{m_mouseX, m_mouseY};
+    for (size_t i = 0; i < sample->gameMouseFrames.size(); ++i) {
+        const bool owned = !m_editorCursorCaptureManaged || (m_gameMouseButtonOwnership & (1u << i));
+        sample->gameMouseOwned[i] = owned;
+        sample->gameMouseFrames[i] = {x,
+                                      y,
+                                      sample->gameScroll.first,
+                                      sample->gameScroll.second,
+                                      owned && sample->mouseButtons[i],
+                                      owned && sample->mouseDown[i],
+                                      owned && sample->mouseUp[i]};
+    }
+    m_sampleEvents.clear();
+    m_capturedFrame = std::move(sample);
+    return m_capturedFrame;
+}
+
+bool InputManager::GetGameplayFocused() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return sample ? sample->gameplayFocused : m_gameplayFocused;
+}
+std::array<float, 2> InputManager::GetGameplayViewportOrigin() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return sample ? sample->gameplayViewportOrigin : m_gameplayViewportOrigin;
+}
+std::array<float, 2> InputManager::GetGameplayViewportSize() const noexcept
+{
+    const auto *sample = InputReadScope::Current();
+    return sample ? sample->gameplayViewportSize : m_gameplayViewportSize;
+}
 
 // ============================================================================
 // Static name table
@@ -162,6 +868,8 @@ InputManager::InputManager()
 
 void InputManager::BeginFrame()
 {
+    InvalidateCapture();
+    m_sampleEvents.clear();
     ++m_frameIndex;
     m_keyDown.fill(0);
     m_keyUp.fill(0);
@@ -171,6 +879,8 @@ void InputManager::BeginFrame()
     // Clear per-frame deltas
     m_mouseDX = 0.f;
     m_mouseDY = 0.f;
+    m_pendingMouseDX = m_pendingMouseDY = 0.f;
+    m_pointerEvents.clear();
     m_scrollX = 0.f;
     m_scrollY = 0.f;
     m_gameScroll = {};
@@ -202,24 +912,30 @@ void InputManager::BeginFrame()
 
 void InputManager::ProcessKeyEvent(int scancode, bool pressed, bool gameInput)
 {
+    InvalidateCapture();
     if (scancode < 0 || scancode >= INPUT_MAX_KEYS)
         return;
     const size_t index = static_cast<size_t>(scancode);
     if (pressed) {
         if (m_keys[index] == 0 || !gameInput || m_syntheticKeyDown[index] != 0)
             m_gameKeyOwnership[index] = gameInput;
-        if (m_keys[index] == 0)
+        if (m_keys[index] == 0) {
             m_keyDown[index] = 1;
+            AppendSampleEvent({SampleEventKind::KeyDown, scancode});
+        }
         m_keys[index] = 1;
     } else {
-        if (m_keys[index] != 0)
+        if (m_keys[index] != 0) {
             m_keyUp[index] = 1;
+            AppendSampleEvent({SampleEventKind::KeyUp, scancode});
+        }
         m_keys[index] = 0;
     }
 }
 
 void InputManager::ProcessPointerButtonEvent(int button, bool pressed, bool gameInput)
 {
+    InvalidateCapture();
     if (button < 0 || button >= INPUT_MAX_MOUSE_BUTTONS)
         return;
     const bool wasHidden = IsCursorHidden();
@@ -233,12 +949,26 @@ void InputManager::ProcessPointerButtonEvent(int button, bool pressed, bool game
             else
                 m_gameMouseButtonOwnership &= ~(1u << button);
             m_mouseButtonDown[index] = 1;
+            m_buttonWorlds[index] = gameInput ? PointerWorldAt(m_mouseX, m_mouseY) : 0;
+            if (m_buttonWorlds[index])
+                PointerEventsFor(m_buttonWorlds[index]).down |= 1u << index;
+            AppendSampleEvent({SampleEventKind::MouseDown, button});
         }
         m_mouseButtons[index] = 1;
     } else {
-        if (m_mouseButtons[index] != 0)
+        if (m_mouseButtons[index] != 0) {
             m_mouseButtonUp[index] = 1;
+            if (m_buttonWorlds[index])
+                PointerEventsFor(m_buttonWorlds[index]).up |= 1u << index;
+            m_buttonWorlds[index] = 0;
+            AppendSampleEvent({SampleEventKind::MouseUp, button});
+        }
         m_mouseButtons[index] = 0;
+        if (m_editorMouseCaptured && (button == 1 || button == 2) && !GetEditorMouseButton(1) &&
+            !GetEditorMouseButton(2)) {
+            SetEditorMouseCapture(false);
+            return;
+        }
     }
     if (wasHidden != IsCursorHidden())
         ApplyCursorState();
@@ -246,6 +976,8 @@ void InputManager::ProcessPointerButtonEvent(int button, bool pressed, bool game
 
 void InputManager::ProcessPointerMotionEvent(float x, float y, float deltaX, float deltaY)
 {
+    InvalidateCapture();
+    m_pointerOutsideWindow = false;
     if (m_warpMotionPending) {
         m_warpMotionPending = false;
         if (std::abs(x - m_warpTargetX) <= 1.0f && std::abs(y - m_warpTargetY) <= 1.0f) {
@@ -258,6 +990,15 @@ void InputManager::ProcessPointerMotionEvent(float x, float y, float deltaX, flo
     m_mouseY = y;
     m_mouseDX += deltaX;
     m_mouseDY += deltaY;
+    m_pendingMouseDX += deltaX;
+    m_pendingMouseDY += deltaY;
+    if (deltaX != 0 || deltaY != 0) {
+        if (const auto world = PointerWorldAt(x, y)) {
+            auto &events = PointerEventsFor(world);
+            events.dx += deltaX;
+            events.dy += deltaY;
+        }
+    }
     if (m_editorMouseCaptured) {
         m_editorMouseDX += deltaX;
         m_editorMouseDY += deltaY;
@@ -266,8 +1007,16 @@ void InputManager::ProcessPointerMotionEvent(float x, float y, float deltaX, flo
 
 void InputManager::ProcessScrollEvent(float deltaX, float deltaY, bool gameInput)
 {
+    if (gameInput) {
+        if (const auto world = PointerWorldAt(m_mouseX, m_mouseY)) {
+            auto &events = PointerEventsFor(world);
+            events.scrollX += deltaX;
+            events.scrollY += deltaY;
+        }
+    }
     m_scrollX += deltaX;
     m_scrollY += deltaY;
+    AppendSampleEvent({SampleEventKind::Scroll, 0, deltaX, deltaY, gameInput});
     if (gameInput) {
         m_gameScroll.first += deltaX;
         m_gameScroll.second += deltaY;
@@ -277,6 +1026,7 @@ void InputManager::ProcessScrollEvent(float deltaX, float deltaY, bool gameInput
 void InputManager::ProcessTextInputEvent(const std::string &text, bool gameInput)
 {
     m_inputString += text;
+    AppendSampleEvent({SampleEventKind::Text, 0, 0, 0, gameInput, text});
     if (gameInput)
         m_gameInputString += text;
 }
@@ -291,10 +1041,14 @@ void InputManager::ProcessMotionSensorEvent(MotionSensorType type, uint64_t time
                                     : 0.0f;
         m_lastAccelerationTimestampNs = timestampNs;
         m_accelerationEvents.push_back({m_acceleration, deltaTime});
+        SampleEvent sample{SampleEventKind::Acceleration};
+        sample.acceleration = m_accelerationEvents.back();
+        AppendSampleEvent(std::move(sample));
         m_accelerometerAvailable = true;
         return;
     }
 
+    InvalidateCapture();
     m_gyroscopeRotationRate = {x, y, z};
     m_gyroscopeAvailable = true;
 }
@@ -311,21 +1065,53 @@ void InputManager::InitializeMotionSensors()
     for (int index = 0; index < sensorCount; ++index) {
         const SDL_SensorID sensorId = sensorIds[index];
         const SDL_SensorType sensorType = SDL_GetSensorTypeForID(sensorId);
-        if (sensorType == SDL_SENSOR_ACCEL && m_accelerometer == nullptr) {
-            m_accelerometer = SDL_OpenSensor(sensorId);
-            if (m_accelerometer != nullptr) {
-                m_accelerometerId = sensorId;
-                m_accelerometerAvailable = true;
-            }
-        } else if (sensorType == SDL_SENSOR_GYRO && m_gyroscope == nullptr) {
-            m_gyroscope = SDL_OpenSensor(sensorId);
-            if (m_gyroscope != nullptr) {
-                m_gyroscopeId = sensorId;
-                m_gyroscopeAvailable = true;
-            }
+        if (sensorType == SDL_SENSOR_ACCEL && !m_accelerometerId) {
+            m_accelerometerId = sensorId;
+            m_accelerometerAvailable = true;
+        } else if (sensorType == SDL_SENSOR_GYRO && !m_gyroscopeId) {
+            m_gyroscopeId = sensorId;
+            m_gyroscopeAvailable = true;
         }
     }
     SDL_free(sensorIds);
+    RefreshMotionSensorDemand();
+#endif
+}
+
+void InputManager::RequestMotionSensor(MotionSensorType type) const noexcept
+{
+    auto &owner = *const_cast<InputManager *>(this);
+    const uint8_t bit = type == MotionSensorType::Accelerometer ? 1u : 2u;
+    if (const auto world = InputReadScope::WorldId()) {
+        const auto state = owner.FindWorldReadState(world);
+        if (!state || state->retired || (state->motionSensorDemand & bit))
+            return;
+        state->motionSensorDemand |= bit;
+    } else {
+        if (owner.m_hostMotionSensorDemand & bit)
+            return;
+        owner.m_hostMotionSensorDemand |= bit;
+    }
+    owner.RefreshMotionSensorDemand();
+}
+
+void InputManager::RefreshMotionSensorDemand() noexcept
+{
+#if !defined(INFERNUX_INPUT_SEMANTIC_HOST)
+    uint8_t demand = m_hostMotionSensorDemand;
+    for (const auto &[id, state] : m_worldReadStates)
+        if (!state->retired)
+            demand |= state->motionSensorDemand;
+    const auto update = [](SDL_Sensor *&sensor, uint32_t id, bool needed) {
+        if (needed && !sensor && id)
+            sensor = SDL_OpenSensor(id);
+        else if (!needed && sensor) {
+            SDL_CloseSensor(sensor);
+            sensor = nullptr;
+        }
+    };
+    update(m_accelerometer, m_accelerometerId, (demand & 1u) != 0);
+    update(m_gyroscope, m_gyroscopeId, (demand & 2u) != 0);
 #endif
 }
 
@@ -400,10 +1186,16 @@ void InputManager::ProcessTouchEvent(uint64_t touchId, uint64_t fingerId, uint64
     }
     touch->cancelReason = phase == TouchPhase::Canceled ? cancelReason : std::string{};
     touch->phase = phase;
+    SampleEvent sample{SampleEventKind::Touch};
+    sample.touch = *touch;
+    sample.touch.deltaX = deltaX;
+    sample.touch.deltaY = deltaY;
+    AppendSampleEvent(std::move(sample));
 }
 
 void InputManager::ProcessFocusEvent(bool focused)
 {
+    InvalidateCapture();
     // OS activation starts a new editor interaction; only a viewport click
     // may acquire capture again, even if no loss event preceded activation.
     m_editorMouseCaptured = false;
@@ -435,6 +1227,7 @@ void InputManager::ProcessScreenMetrics(int logicalWidth, int logicalHeight, int
                                         int safeAreaWidth, int safeAreaHeight, bool keyboardInsetKnown,
                                         int keyboardInset)
 {
+    InvalidateCapture();
     if (!std::isfinite(pixelRatio) || pixelRatio <= 0.0f)
         throw std::invalid_argument("screen pixel ratio must be finite and positive");
     ScreenState next = m_screenState;
@@ -571,6 +1364,8 @@ void InputManager::ProcessSDLEvent(const SDL_Event &event, bool gameInput)
 
     // ---- Mouse wheel ----
     case SDL_EVENT_MOUSE_WHEEL:
+        m_mouseX = event.wheel.mouse_x;
+        m_mouseY = event.wheel.mouse_y;
         ProcessScrollEvent(event.wheel.x, event.wheel.y, gameInput);
         break;
 
@@ -629,11 +1424,20 @@ void InputManager::ProcessSDLEvent(const SDL_Event &event, bool gameInput)
         m_mouseY = event.drop.y;
         if (event.drop.data) {
             m_droppedFiles.emplace_back(event.drop.data);
+            AppendSampleEvent({SampleEventKind::DroppedFile, 0, 0, 0, false, event.drop.data});
         }
         break;
     }
 
     // ---- Window focus lost → release editor drag capture and clear inputs ----
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        m_pointerOutsideWindow = true;
+        InvalidateCapture();
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+        m_pointerOutsideWindow = false;
+        InvalidateCapture();
+        break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         ProcessFocusEvent(false);
         break;
@@ -670,6 +1474,8 @@ void InputManager::ProcessSDLEvent(const SDL_Event &event, bool gameInput)
 
 void InputManager::SetSyntheticMousePosition(float x, float y)
 {
+    InvalidateCapture();
+    m_pointerOutsideWindow = false;
     m_mouseX = x;
     m_mouseY = y;
     m_syntheticMouseX = x;
@@ -688,16 +1494,21 @@ bool InputManager::GetSyntheticMousePosition(float &x, float &y) const
 
 void InputManager::ReleaseSyntheticMousePosition()
 {
-    m_hasSyntheticMousePosition = false;
+    if (m_hasSyntheticMousePosition) {
+        m_hasSyntheticMousePosition = false;
+        InvalidateCapture();
+    }
 }
 
 void InputManager::MarkSyntheticInputForFrame()
 {
+    AppendSampleEvent({SampleEventKind::Synthetic});
     m_syntheticInputThisFrame = true;
 }
 
 void InputManager::TrackSyntheticEvent(const SDL_Event &event)
 {
+    AppendSampleEvent({SampleEventKind::Synthetic});
     m_syntheticInputThisFrame = true;
     const auto setHeld = [this](auto &states, int index, bool held) {
         if (index < 0 || index >= static_cast<int>(states.size()))
@@ -719,8 +1530,10 @@ void InputManager::TrackSyntheticEvent(const SDL_Event &event)
                                  ? m_syntheticKeys[static_cast<size_t>(scancode)] != 0
                                  : false;
         setHeld(m_syntheticKeys, scancode, pressed);
-        if (pressed && !wasHeld && scancode >= 0 && scancode < static_cast<int>(m_syntheticKeyDown.size()))
+        if (pressed && !wasHeld && scancode >= 0 && scancode < static_cast<int>(m_syntheticKeyDown.size())) {
             m_syntheticKeyDown[static_cast<size_t>(scancode)] = 1;
+            AppendSampleEvent({SampleEventKind::SyntheticKeyDown, scancode});
+        }
         return;
     }
     if (event.type != SDL_EVENT_MOUSE_BUTTON_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_UP)
@@ -755,6 +1568,8 @@ void InputManager::TrackSyntheticEvent(const SDL_Event &event)
 
 bool InputManager::GetKey(int scancode) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return scancode >= 0 && scancode < INPUT_MAX_KEYS && sample->keys[static_cast<size_t>(scancode)] != 0;
     if (scancode < 0 || scancode >= INPUT_MAX_KEYS)
         return false;
     return m_keys[scancode] != 0;
@@ -762,6 +1577,8 @@ bool InputManager::GetKey(int scancode) const
 
 bool InputManager::GetKeyDown(int scancode) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return scancode >= 0 && scancode < INPUT_MAX_KEYS && sample->keyDown[static_cast<size_t>(scancode)] != 0;
     if (scancode < 0 || scancode >= INPUT_MAX_KEYS)
         return false;
     return m_keyDown[scancode] != 0 || m_syntheticKeyDown[scancode] != 0;
@@ -769,6 +1586,8 @@ bool InputManager::GetKeyDown(int scancode) const
 
 bool InputManager::GetKeyUp(int scancode) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return scancode >= 0 && scancode < INPUT_MAX_KEYS && sample->keyUp[static_cast<size_t>(scancode)] != 0;
     if (scancode < 0 || scancode >= INPUT_MAX_KEYS)
         return false;
     return m_keyUp[scancode] != 0;
@@ -776,6 +1595,8 @@ bool InputManager::GetKeyUp(int scancode) const
 
 bool InputManager::AnyKey() const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return std::any_of(sample->keys.begin(), sample->keys.end(), [](uint8_t value) { return value != 0; });
     for (int i = 0; i < INPUT_MAX_KEYS; ++i) {
         if (m_keys[i])
             return true;
@@ -785,6 +1606,8 @@ bool InputManager::AnyKey() const
 
 bool InputManager::AnyKeyDown() const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return sample->anyKeyDown;
     for (int i = 0; i < INPUT_MAX_KEYS; ++i) {
         if (m_keyDown[i])
             return true;
@@ -794,6 +1617,8 @@ bool InputManager::AnyKeyDown() const
 
 bool InputManager::IsGameKeyOwned(int scancode) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return scancode >= 0 && scancode < INPUT_MAX_KEYS && sample->gameKeyOwned[static_cast<size_t>(scancode)] != 0;
     return scancode >= 0 && scancode < INPUT_MAX_KEYS &&
            (!m_editorCursorCaptureManaged || m_gameKeyOwnership[scancode] != 0 || m_syntheticKeys[scancode] != 0 ||
             m_syntheticKeyDown[scancode] != 0);
@@ -811,12 +1636,20 @@ void InputManager::ConsumeKeyDown(int scancode)
 {
     if (!GetKeyDown(scancode))
         return;
+    if (InputReadScope::Current()) {
+        OverrideReadFrame()->keyDownConsumed[static_cast<size_t>(scancode)] = 1;
+        return;
+    }
     m_keyDownConsumed[static_cast<size_t>(scancode)] = 1;
 }
 
 bool InputManager::IsKeyDownConsumed(int scancode) const
 {
-    return scancode >= 0 && scancode < INPUT_MAX_KEYS && m_keyDownConsumed[static_cast<size_t>(scancode)] != 0;
+    if (scancode < 0 || scancode >= INPUT_MAX_KEYS)
+        return false;
+    if (const auto *sample = InputReadScope::Current())
+        return sample->keyDownConsumed[static_cast<size_t>(scancode)] != 0;
+    return m_keyDownConsumed[static_cast<size_t>(scancode)] != 0;
 }
 
 // ============================================================================
@@ -825,6 +1658,9 @@ bool InputManager::IsKeyDownConsumed(int scancode) const
 
 bool InputManager::GetMouseButton(int button) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS &&
+               sample->mouseButtons[static_cast<size_t>(button)] != 0;
     if (button < 0 || button >= INPUT_MAX_MOUSE_BUTTONS)
         return false;
     return m_mouseButtons[button] != 0;
@@ -832,6 +1668,8 @@ bool InputManager::GetMouseButton(int button) const
 
 bool InputManager::GetMouseButtonDown(int button) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS && sample->mouseDown[static_cast<size_t>(button)] != 0;
     if (button < 0 || button >= INPUT_MAX_MOUSE_BUTTONS)
         return false;
     return m_mouseButtonDown[button] != 0;
@@ -839,6 +1677,8 @@ bool InputManager::GetMouseButtonDown(int button) const
 
 bool InputManager::GetMouseButtonUp(int button) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS && sample->mouseUp[static_cast<size_t>(button)] != 0;
     if (button < 0 || button >= INPUT_MAX_MOUSE_BUTTONS)
         return false;
     return m_mouseButtonUp[button] != 0;
@@ -856,6 +1696,12 @@ bool InputManager::GetGameMouseButtonDown(int button) const
 
 std::tuple<float, float, float, float, bool, bool, bool> InputManager::GetGameMouseFrameState(int button) const
 {
+    if (const auto *sample = InputReadScope::Current()) {
+        if (button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS)
+            return sample->gameMouseFrames[static_cast<size_t>(button)];
+        return {sample->mouseX, sample->mouseY, sample->gameScroll.first, sample->gameScroll.second, false,
+                false,          false};
+    }
     auto state = GetMouseFrameState(button);
     if (IsCursorLocked()) {
         const auto [x, y] = CursorLockPosition(true);
@@ -871,12 +1717,17 @@ std::tuple<float, float, float, float, bool, bool, bool> InputManager::GetGameMo
 
 bool InputManager::IsGameMouseButtonOwned(int button) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS &&
+               sample->gameMouseOwned[static_cast<size_t>(button)] != 0;
     return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS &&
            (!m_editorCursorCaptureManaged || (m_gameMouseButtonOwnership & (1u << button)) != 0);
 }
 
 bool InputManager::IsInEditorGameInputRect(float x, float y) const
 {
+    if (m_worldGameplayRouting)
+        return PointerWorldAt(x, y) != 0;
     const auto &[left, top, width, height] = m_editorGameInputRect;
     return x >= left && y >= top && x < left + width && y < top + height;
 }
@@ -895,7 +1746,7 @@ bool InputManager::IsEditorGameInputEvent(const SDL_Event &event) const
                (IsCursorLocked() || IsInEditorGameInputRect(event.button.x, event.button.y));
     }
     case SDL_EVENT_MOUSE_WHEEL:
-        return IsCursorLocked() || IsInEditorGameInputRect(m_mouseX, m_mouseY);
+        return IsCursorLocked() || IsInEditorGameInputRect(event.wheel.mouse_x, event.wheel.mouse_y);
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const auto code = event.key.scancode;
@@ -927,6 +1778,10 @@ void InputManager::SetEditorGameViewport(const std::array<float, 4> &imageRect, 
 
 std::tuple<float, float, float, float, bool, bool, bool> InputManager::GetMouseFrameState(int button) const
 {
+    if (const auto *sample = InputReadScope::Current())
+        return {sample->mouseX,          sample->mouseY,         sample->scrollX,
+                sample->scrollY,         GetMouseButton(button), GetMouseButtonDown(button),
+                GetMouseButtonUp(button)};
     if (button < 0 || button >= INPUT_MAX_MOUSE_BUTTONS) {
         return {m_mouseX, m_mouseY, m_scrollX, m_scrollY, false, false, false};
     }
@@ -943,7 +1798,34 @@ std::tuple<float, float, float, float, bool, bool, bool> InputManager::GetMouseF
 
 void InputManager::ResetAll()
 {
+    if (auto *sample = OverrideReadFrame()) {
+        sample->keys.fill(0);
+        sample->keyDown.fill(0);
+        sample->keyUp.fill(0);
+        sample->keyDownConsumed.fill(0);
+        sample->gameKeyOwned.fill(0);
+        sample->mouseButtons.fill(0);
+        sample->mouseDown.fill(0);
+        sample->mouseUp.fill(0);
+        sample->gameMouseOwned.fill(0);
+        sample->mouseX = sample->mouseY = sample->mouseDX = sample->mouseDY = 0;
+        sample->scrollX = sample->scrollY = 0;
+        sample->gameScroll = {};
+        for (auto &mouse : sample->gameMouseFrames)
+            mouse = {0, 0, 0, 0, false, false, false};
+        sample->inputString.clear();
+        sample->gameInputString.clear();
+        sample->touches.clear();
+        sample->accelerationEvents.clear();
+        sample->droppedFiles.clear();
+        sample->syntheticInputFrame = sample->syntheticGameplayInput = sample->anyKeyDown = false;
+        return;
+    }
+    InvalidateCapture();
+    m_sampleEvents.clear();
+    ++m_hostReadRevision;
     const bool wasHidden = IsCursorHidden();
+    const bool wasEditorCaptured = m_editorMouseCaptured;
     m_gameMouseButtonOwnership = 0;
     m_keys.fill(0);
     m_keyDown.fill(0);
@@ -955,7 +1837,13 @@ void InputManager::ResetAll()
     m_mouseButtonUp.fill(0);
     m_mouseX = m_mouseY = 0.f;
     m_mouseDX = m_mouseDY = 0.f;
+    m_pendingMouseDX = m_pendingMouseDY = 0.f;
+    m_pointerEvents.clear();
+    m_sealedPointerEvents.clear();
+    m_buttonWorlds.fill(0);
+    m_pointerOutsideWindow = false;
     m_editorMouseDX = m_editorMouseDY = 0.f;
+    m_editorMouseCaptured = false;
     m_scrollX = m_scrollY = 0.f;
     m_gameScroll = {};
     m_syntheticMouseX = m_syntheticMouseY = 0.f;
@@ -971,7 +1859,7 @@ void InputManager::ResetAll()
     m_accelerationEvents.clear();
     m_droppedFiles.clear();
     m_warpMotionPending = false;
-    if (wasHidden != IsCursorHidden())
+    if (wasEditorCaptured || wasHidden != IsCursorHidden())
         ApplyCursorState();
 }
 
@@ -983,6 +1871,7 @@ void InputManager::ResetPhysicalInputForFocusLoss()
     // the shared query arrays from it after clearing physical input.
     const auto syntheticKeys = m_syntheticKeys;
     const auto syntheticMouseButtons = m_syntheticMouseButtons;
+    const auto buttonWorlds = m_buttonWorlds;
     const uint32_t gameMouseButtonOwnership = m_gameMouseButtonOwnership;
     const uint32_t syntheticHeldCount = m_syntheticHeldCount;
     auto interruptedTouches = std::move(m_touches);
@@ -994,6 +1883,9 @@ void InputManager::ResetPhysicalInputForFocusLoss()
             touch.deltaX = 0.0f;
             touch.deltaY = 0.0f;
             m_touches.emplace_back(std::move(touch));
+            SampleEvent sample{SampleEventKind::Touch};
+            sample.touch = m_touches.back();
+            AppendSampleEvent(std::move(sample));
         }
     }
     m_syntheticKeys = syntheticKeys;
@@ -1006,8 +1898,10 @@ void InputManager::ResetPhysicalInputForFocusLoss()
     }
     for (size_t index = 0; index < m_syntheticMouseButtons.size(); ++index) {
         m_mouseButtons[index] = m_syntheticMouseButtons[index];
-        if (m_syntheticMouseButtons[index] != 0)
+        if (m_syntheticMouseButtons[index] != 0) {
+            m_buttonWorlds[index] = buttonWorlds[index];
             m_gameMouseButtonOwnership |= gameMouseButtonOwnership & (1u << index);
+        }
     }
 }
 
@@ -1020,14 +1914,18 @@ void InputManager::CancelActiveTouches(const std::string &reason)
         touch.cancelReason = reason;
         touch.deltaX = 0.0f;
         touch.deltaY = 0.0f;
+        SampleEvent sample{SampleEventKind::Touch};
+        sample.touch = touch;
+        AppendSampleEvent(std::move(sample));
     }
 }
 
 const TouchState &InputManager::GetTouch(int index) const
 {
-    if (index < 0 || static_cast<size_t>(index) >= m_touches.size())
+    const auto &touches = GetTouches();
+    if (index < 0 || static_cast<size_t>(index) >= touches.size())
         throw std::out_of_range("Touch index is outside the current frame snapshot");
-    return m_touches[static_cast<size_t>(index)];
+    return touches[static_cast<size_t>(index)];
 }
 
 // ============================================================================
@@ -1082,6 +1980,7 @@ void InputManager::SetWindow(SDL_Window *window)
 {
     m_window = window;
     if (window == nullptr) {
+        m_editorMouseCaptured = false;
         m_editorCursorCaptureManaged = false;
         m_editorCursorCaptureAllowed = false;
         m_editorGameViewport = {};
@@ -1142,9 +2041,14 @@ void InputManager::SetCursorLocked(bool locked)
     if (locked == m_cursorLocked)
         return;
 
-    m_cursorLocked = locked;
-    if (locked)
+    if (locked) {
+        m_lockedPointerWorld = PointerWorldAt(m_mouseX, m_mouseY);
+        if (!m_lockedPointerWorld && m_worldGameplayRouting)
+            m_lockedPointerWorld = m_worldGameplayRouting->selectedWorld;
         m_warpMotionPending = false;
+    }
+    m_cursorLocked = locked;
+    InvalidateCapture();
     ApplyCursorState();
 }
 
@@ -1163,6 +2067,7 @@ void InputManager::SetEditorCursorCaptureAllowed(bool allowed)
         return;
     m_editorCursorCaptureManaged = true;
     m_editorCursorCaptureAllowed = allowed;
+    InvalidateCapture();
     m_mouseDX = m_mouseDY = m_scrollX = m_scrollY = 0.0f;
     m_gameScroll = {};
     ApplyCursorState();
@@ -1208,10 +2113,29 @@ void InputManager::SetEditorMouseCapture(bool captured)
     if (captured == m_editorMouseCaptured)
         return;
 
+    if (captured && IsCursorLocked())
+        return;
     m_editorMouseDX = 0.f;
     m_editorMouseDY = 0.f;
     m_editorMouseCaptured = captured;
+    InvalidateCapture();
     ApplyCursorState();
+}
+
+bool InputManager::GetEditorMouseButton(int button) const
+{
+    return GetMouseButton(button) && (!m_editorCursorCaptureManaged || !IsGameMouseButtonOwned(button) ||
+                                      m_syntheticMouseButtons[static_cast<size_t>(button)] != 0);
+}
+
+uint32_t InputManager::GetPhysicalMouseButtons() const
+{
+    uint32_t held = 0;
+    for (size_t index = 0; index < kSDLMouseButtons.size(); ++index) {
+        if (m_mouseButtons[index] && !m_syntheticMouseButtons[index])
+            held |= SDL_BUTTON_MASK(kSDLMouseButtons[index]);
+    }
+    return held;
 }
 
 std::pair<float, float> InputManager::ConsumeEditorMouseDelta()
@@ -1224,6 +2148,15 @@ std::pair<float, float> InputManager::ConsumeEditorMouseDelta()
 
 std::pair<float, float> InputManager::CursorLockPosition(bool gameLocked) const
 {
+    if (gameLocked && m_worldGameplayRouting && m_lockedPointerWorld) {
+        const auto &views = m_worldGameplayRouting->views;
+        const auto view = std::lower_bound(views.begin(), views.end(), m_lockedPointerWorld,
+                                           [](const auto &entry, uint64_t id) { return std::get<0>(entry) < id; });
+        if (view != views.end() && std::get<0>(*view) == m_lockedPointerWorld) {
+            const auto &[x, y, w, h] = std::get<1>(*view);
+            return {x + w * 0.5f, y + h * 0.5f};
+        }
+    }
     if (gameLocked && m_editorCursorCaptureManaged) {
         const auto &[x, y, width, height] = m_editorGameViewport;
         return {x + width * 0.5f, y + height * 0.5f};
@@ -1239,49 +2172,18 @@ void InputManager::ApplyCursorState()
     // logical state for that adapter.
     return;
 #else
-    const bool relativeMouseEnabled = IsCursorLocked() || m_editorMouseCaptured;
+    if (!m_window)
+        return;
+
+    const bool focused = (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool relativeMouseEnabled = focused && (IsCursorLocked() || m_editorMouseCaptured);
     const bool editorReleased = m_editorCursorCaptureManaged && !m_editorCursorCaptureAllowed;
-
-    if (!m_window) {
-        return;
-    }
-
-    const Uint64 windowFlags = SDL_GetWindowFlags(m_window);
-    const bool focused = (windowFlags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    if (!focused) {
-        SDL_SetWindowRelativeMouseMode(m_window, false);
-        SDL_SetWindowMouseRect(m_window, nullptr);
-        SDL_SetWindowMouseGrab(m_window, false);
-        SDL_ShowCursor();
-        return;
-    }
-
-    const bool wasRelative = SDL_GetWindowRelativeMouseMode(m_window);
-    const SDL_Rect *currentRect = SDL_GetWindowMouseRect(m_window);
-    if (relativeMouseEnabled) {
-        const auto [x, y] = CursorLockPosition(IsCursorLocked());
-        const SDL_Rect lockPoint{static_cast<int>(std::round(x)), static_cast<int>(std::round(y)), 1, 1};
-        const bool moved = !currentRect || !SDL_RectsEqual(currentRect, &lockPoint);
-        if (moved)
-            SDL_SetWindowMouseRect(m_window, &lockPoint);
-        if (moved || !wasRelative)
-            SDL_WarpMouseInWindow(m_window, x, y);
-        if (!wasRelative)
-            SDL_SetWindowRelativeMouseMode(m_window, true);
-    } else {
-        if (wasRelative) {
-            if (currentRect) {
-                m_mouseX = static_cast<float>(currentRect->x);
-                m_mouseY = static_cast<float>(currentRect->y);
-                SDL_WarpMouseInWindow(m_window, m_mouseX, m_mouseY);
-            }
-            SDL_SetWindowRelativeMouseMode(m_window, false);
-        }
-        if (currentRect)
-            SDL_SetWindowMouseRect(m_window, nullptr);
-    }
-    SDL_SetWindowMouseGrab(m_window, relativeMouseEnabled || (!editorReleased && m_cursorConfined));
-    if (IsCursorHidden())
+    // SDL owns the physical cursor for relative motion. Game code still sees
+    // the selected viewport's logical center through CursorLockPosition().
+    if (relativeMouseEnabled != SDL_GetWindowRelativeMouseMode(m_window))
+        SDL_SetWindowRelativeMouseMode(m_window, relativeMouseEnabled);
+    SDL_SetWindowMouseGrab(m_window, focused && !editorReleased && m_cursorConfined);
+    if (focused && IsCursorHidden())
         SDL_HideCursor();
     else
         SDL_ShowCursor();

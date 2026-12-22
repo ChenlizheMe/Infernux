@@ -10,7 +10,8 @@
 #include <string>
 #include <vector>
 
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS) || defined(__EMSCRIPTEN__)
 namespace infernux
 {
 /// One target-native code image. Entries retain this owner through actual work.

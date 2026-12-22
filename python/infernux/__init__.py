@@ -14,6 +14,7 @@ __version__ = ENGINE_VERSION
 # ── Runtime API (used by game scripts) ─────────────────────────────
 from infernux.engine import release_engine, run_headless, Engine, LogLevel
 from infernux.application import Application
+from infernux.quality_settings import QualitySettings
 from infernux.screen import Insets, Rect, RectOffset, Screen
 from infernux.acceptance import RuntimeAcceptance, RuntimeAcceptanceManifest, RuntimeAcceptanceTest
 from infernux.math import Vector2, Vector3, vec4f, quatf, vector2, vector3, vector4, quaternion
@@ -37,6 +38,7 @@ from infernux.lib import (
     LineTextureMode,
     LineWidthKey,
     PrimitiveType,
+    PhysicsBackend,
     Random,
     RandomState,
     Space,
@@ -45,6 +47,7 @@ from infernux.lib import (
 from infernux.debug import Debug, debug, log, log_warning, log_error, log_exception
 from infernux import scene
 from infernux.scene import GameObjectQuery, LayerMask, SceneManager
+from infernux.world import World, WorldManager, WorldSnapshot
 from infernux.timing import Time
 from infernux.mathf import Mathf
 from infernux.ui import (
@@ -67,6 +70,14 @@ from infernux.batch import (
     create_batch_handle,
     create_component_batch_handle,
 )
+from infernux.channel import Channel, load, store, load as channel_load, store as channel_store
+from infernux.core.vfs import VfsRegistry, VfsStat, prune_unreachable_assets, write_streaming_inxpack
+from infernux.components.fields import FormerlySerializedAs as formerly_serialized_as
+_DTYPE_EXPORTS = frozenset({
+    "DType", "QuantizationSpec", "float16", "float32", "float64", "tf32", "bfloat16",
+    "float8_e4m3fn", "float8_e5m2", "int8", "uint8", "int16", "uint16", "int32",
+    "uint32", "int64", "uint64", "int4", "uint4", "nf4", "bool_", "complex64",
+})
 from infernux.instantiate import Instantiate, Destroy
 from infernux.lifecycle import InxPreload, PreloadContext
 
@@ -79,6 +90,10 @@ def __getattr__(name: str):
         from infernux import compute
         from infernux import jit
     """
+    if name in _DTYPE_EXPORTS:
+        value = getattr(importlib.import_module("infernux.nn.dtypes"), name)
+        globals()[name] = value
+        return value
     if name == "RenderStack":
         from infernux.renderstack import RenderStack
         globals()[name] = RenderStack
@@ -88,6 +103,11 @@ def __getattr__(name: str):
     if name in {"buffer", "Buffer"}:
         compute_module = importlib.import_module("infernux.compute")
         value = getattr(compute_module, name)
+        globals()[name] = value
+        return value
+    if name in {"Tensor", "tensor", "as_tensor", "from_buffer", "from_dlpack"}:
+        nn_module = importlib.import_module("infernux.nn")
+        value = getattr(nn_module, name)
         globals()[name] = value
         return value
     if name in {
@@ -101,16 +121,22 @@ def __getattr__(name: str):
         "editor",
         "input",
         "lifecycle",
+        "nn",
         "physics",
         "rendergraph",
         "renderstack",
         "resources",
+        "sim",
         "ui",
     }:
         module = importlib.import_module(f"infernux.{name}")
         globals()[name] = module
         return module
     raise AttributeError(f"module 'infernux' has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | _DTYPE_EXPORTS)
 
 
 # ── Public game-scripting API surface ──────────────────────────────
@@ -120,10 +146,14 @@ def __getattr__(name: str):
 __all__ = [
     "__version__",
     "editor",
+    "sim",
     "RenderStack",
     # Engine
     "Engine",
     "Application",
+    "QualitySettings",
+    "World",
+    "WorldManager",
     "Screen",
     "Rect",
     "RectOffset",
@@ -148,6 +178,7 @@ __all__ = [
     "Transform",
     "Component",
     "Space",
+    "PhysicsBackend",
     "PrimitiveType",
     "Random",
     "RandomState",
@@ -195,6 +226,8 @@ __all__ = [
     "CapsuleCollider",
     "CylinderCollider",
     "MeshCollider",
+    "HeightfieldCollider",
+    "PhysicsBody",
     "Rigidbody",
     "RigidbodyConstraints",
     "CollisionDetectionMode",
@@ -305,10 +338,18 @@ __all__ = [
     "WaitForFixedUpdate",
     "WaitUntil",
     "WaitWhile",
-    # Batch processing
+    # Batch processing & channels
     "batch_read",
     "batch_write",
+    "create_batch_handle",
     "create_component_batch_handle",
+    "Channel",
+    "load",
+    "store",
+    "World",
+    "WorldManager",
+    "WorldSnapshot",
+    "rl",
     # Object lifecycle
     "Instantiate",
     "Destroy",

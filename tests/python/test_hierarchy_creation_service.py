@@ -272,7 +272,7 @@ def test_hierarchy_creation_rejected_by_history_rolls_back_object_and_selection(
         UndoManager._instance = previous_manager
 
 
-def test_ui_editor_creation_uses_shared_atomic_hierarchy_service(scene, monkeypatch):
+def test_ui_editor_creation_uses_shared_atomic_hierarchy_service(scene, monkeypatch, scene_locator):
     from infernux.engine.hierarchy_creation_service import HierarchyCreationService
     from infernux.engine.interaction import EditorContextSnapshot, SelectionService
     from infernux.engine.undo import UndoManager
@@ -291,7 +291,7 @@ def test_ui_editor_creation_uses_shared_atomic_hierarchy_service(scene, monkeypa
     previous_manager = UndoManager.instance()
     manager = UndoManager()
     manager.set_context_hooks(
-        lambda: EditorContextSnapshot(selection=selection.snapshot),
+        lambda: EditorContextSnapshot(selection=selection.snapshot, scene=scene_locator),
         lambda context, _phase: (
             selection.apply_snapshot(
                 context.selection,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ParticleRuntimeApi.h"
+#include "ParticleShaderCode.h"
 
 #include "ParticleGpuContactRuntime.h"
 #include "ParticleGpuContinuationRuntime.h"
@@ -17,10 +18,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernux::particle
 {
+
+class ParticleComputePipeline;
 
 enum class GpuKernelStage : uint8_t
 {
@@ -36,6 +40,31 @@ enum class GpuKernelStage : uint8_t
     Count,
 };
 
+using ParticleSimulationTargets = std::array<ShaderTargetCode, static_cast<size_t>(GpuKernelStage::Count)>;
+
+inline constexpr std::array<const char *, static_cast<size_t>(GpuKernelStage::Count)> ParticleSimulationStageNames = {
+    "bootstrap",        "init",         "update",    "update_rendering_fused", "contact_prepare", "contact_solve",
+    "contact_dispatch", "render_reset", "rendering",
+};
+
+[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API ShaderTargetCode DecodeParticleComputeStage(std::string_view archive,
+                                                                                        ShaderCodeTarget expectedTarget,
+                                                                                        const char *stage);
+
+inline bool HasParticleSimulationTargets(const ParticleSimulationTargets *targets, bool fused) noexcept
+{
+    if (!targets)
+        return false;
+    for (size_t index = 0; index < targets->size(); ++index) {
+        if (!fused && static_cast<GpuKernelStage>(index) == GpuKernelStage::UpdateRenderingFused)
+            continue;
+        const auto &entries = (*targets)[index].entries;
+        if (entries.size() != 1 || entries.front().stage != rhi::ShaderStage::Compute || entries.front().code.empty())
+            return false;
+    }
+    return true;
+}
+
 enum class GpuParticleOffscreenPolicy : uint32_t
 {
     AlwaysSimulate = 0,
@@ -48,39 +77,6 @@ struct alignas(16) GpuParticleSimulationControl
     uint32_t simulationAllowed = 1;
     GpuParticleOffscreenPolicy policy = GpuParticleOffscreenPolicy::AlwaysSimulate;
     uint32_t reserved = 0;
-};
-
-struct ShaderBytecode
-{
-    const uint32_t *words = nullptr;
-    size_t wordCount = 0;
-    const char *wgsl = nullptr;
-    size_t wgslByteSize = 0;
-
-    [[nodiscard]] static ShaderBytecode FromSpirV(const uint32_t *sourceWords, size_t sourceWordCount) noexcept
-    {
-        return {sourceWords, sourceWordCount, nullptr, 0};
-    }
-
-    [[nodiscard]] static ShaderBytecode FromWgsl(const char *source, size_t byteSize) noexcept
-    {
-        return {nullptr, 0, source, byteSize};
-    }
-
-    [[nodiscard]] bool IsSpirV() const noexcept
-    {
-        return words != nullptr && wordCount >= 5 && words[0] == 0x07230203u && wgsl == nullptr && wgslByteSize == 0;
-    }
-
-    [[nodiscard]] bool IsWgsl() const noexcept
-    {
-        return wgsl != nullptr && wgslByteSize != 0 && words == nullptr && wordCount == 0;
-    }
-
-    [[nodiscard]] bool IsValid() const noexcept
-    {
-        return IsSpirV() || IsWgsl();
-    }
 };
 
 struct GpuMeshInterfaceDesc
@@ -159,6 +155,16 @@ struct GpuVectorFieldLayoutDesc
     std::vector<GpuTexture2DParameterDesc> textureParameters;
 };
 
+struct GpuExternalTensorDesc
+{
+    std::string stableId;
+    uint32_t bindingSlot = 0;
+    rhi::BufferHandle buffer;
+    uint64_t byteOffset = 0;
+    uint64_t byteSize = 0;
+    std::shared_ptr<const void> keepAlive;
+};
+
 struct GpuEmitterDesc
 {
     uint32_t capacity = 0;
@@ -166,9 +172,12 @@ struct GpuEmitterDesc
     uint32_t eventTypeCount = 0;
     bool collisionEnabled = false;
     bool supportsFusedUpdateRendering = false;
-    std::array<ShaderBytecode, static_cast<size_t>(GpuKernelStage::Count)> kernels{};
+    bool exportReadsOnlySpawnDomain = false;
+    const ParticleSimulationTargets *shaderTargets = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
     std::vector<GpuMeshInterfaceDesc> meshInterfaces;
     GpuVectorFieldLayoutDesc vectorFields;
+    std::vector<GpuExternalTensorDesc> externalTensors;
     rhi::BufferHandle collisionSceneHeader;
     rhi::BufferHandle collisionSceneColliders;
     rhi::BufferHandle collisionSceneGridOffsets;
@@ -179,6 +188,8 @@ struct GpuEmitterDesc
     /// Zero capacity means that the compiled emitter contains no suspension
     /// points and therefore pays no continuation resource cost.
     GpuParticleContinuationDesc continuation;
+    // Native graphs bind the spawn domain when commands are recorded.
+    std::vector<rhi::BufferBinding> reflectedSpawnBindings;
 };
 
 struct alignas(16) GpuParticleTransforms
@@ -279,13 +290,18 @@ class ParticleGpuRuntime
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RecordRenderReset(const rhi::ComputeCommandEncoder &encoder,
                                                                        rhi::BindGroupHandle graphSpawnGroup,
                                                                        bool resetCollisionDiagnostics = false,
-                                                                       bool prepareAliveWrite = false) const;
+                                                                       bool prepareAliveWrite = false,
+                                                                       bool resetRenderExport = true) const;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RecordRendering(const rhi::ComputeCommandEncoder &encoder,
                                                                      uint32_t systemSeed, uint32_t simulationStep,
                                                                      rhi::BindGroupHandle graphSpawnGroup) const;
     [[nodiscard]] bool SupportsFusedUpdateRendering() const noexcept
     {
         return m_supportsFusedUpdateRendering;
+    }
+    [[nodiscard]] bool ExportReadsOnlySpawnDomain() const noexcept
+    {
+        return m_exportReadsOnlySpawnDomain;
     }
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool HasContinuations() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const GpuParticleContinuationResources &
@@ -348,6 +364,8 @@ class ParticleGpuRuntime
     /// byte ranges are shared by descriptor creation and RenderGraph imports.
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const std::vector<rhi::BufferBinding> &
     MeshBufferBindings() const noexcept;
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const std::vector<rhi::BufferBinding> &
+    ExternalTensorBindings() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle StateBuffer() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle FreeListBuffer() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle CounterBuffer() const noexcept;
@@ -370,14 +388,22 @@ class ParticleGpuRuntime
     }
 
   private:
+    friend class ParticleGpuSystemManager;
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RefreshCollisionBuffers(rhi::BufferHandle colliders,
+                                                                             rhi::BufferHandle gridReferences,
+                                                                             rhi::BufferHandle geometry,
+                                                                             rhi::BindGroupHandle &retired);
     struct ResidentState;
     struct DataInterfaceState;
     struct VectorFieldState;
+    struct ExternalTensorState;
+    struct ReflectedStages;
 
     [[nodiscard]] bool CreateInternal(rhi::Device &device, const GpuEmitterDesc &desc,
                                       std::shared_ptr<ResidentState> residentState,
                                       const ParticleGpuContinuationRuntime *previousContinuation,
                                       const ParticleGpuContactRuntime *previousContacts);
+    void PrepareReflectedStages(const GpuEmitterDesc &desc, const ParticleStageInputs &inputs);
     [[nodiscard]] bool UpdateVectorFieldMetadata(const GpuParticleTransforms &transforms);
     [[nodiscard]] bool UpdateMeshInterfaceMetadata(const GpuParticleTransforms &transforms);
     void PrepareUpload(rhi::BufferHandle buffer, const void *data, size_t byteSize);
@@ -386,7 +412,6 @@ class ParticleGpuRuntime
                 rhi::BindGroupHandle graphSpawnGroup, rhi::BufferHandle indirectArguments = {},
                 uint64_t indirectOffset = 0) const;
     [[nodiscard]] static uint32_t GroupCount(uint32_t invocationCount) noexcept;
-    [[nodiscard]] uint32_t BindingLayoutCount() const noexcept;
 
     rhi::Device *m_device = nullptr;
     uint32_t m_capacity = 0;
@@ -394,22 +419,22 @@ class ParticleGpuRuntime
     uint32_t m_eventTypeCount = 0;
     bool m_collisionEnabled = false;
     bool m_supportsFusedUpdateRendering = false;
+    bool m_exportReadsOnlySpawnDomain = false;
     mutable uint64_t m_contactPrepareRecordCalls = 0;
     mutable uint64_t m_contactSolveRecordCalls = 0;
     mutable uint64_t m_contactDispatchRecordCalls = 0;
     std::shared_ptr<ResidentState> m_residentState;
     std::unique_ptr<DataInterfaceState> m_dataInterfaces;
     std::unique_ptr<VectorFieldState> m_vectorFields;
+    std::unique_ptr<ExternalTensorState> m_externalTensors;
     std::unique_ptr<ParticleGpuContinuationRuntime> m_continuation;
     std::unique_ptr<ParticleGpuContactRuntime> m_contacts;
-    rhi::BindingLayoutHandle m_emptyDataInterfaceLayout;
-    rhi::BindGroupHandle m_emptyDataInterfaceGroup;
+    std::shared_ptr<ParticleComputeProgramCache> m_programCache;
     rhi::BindingLayoutHandle m_graphSpawnLayout;
-    rhi::BindingLayoutHandle m_layout;
-    rhi::BindGroupHandle m_group;
     rhi::BindingLayoutHandle m_collisionSceneLayout;
     rhi::BindGroupHandle m_collisionSceneGroup;
-    std::array<rhi::ComputePipelineHandle, static_cast<size_t>(GpuKernelStage::Count)> m_pipelines{};
+    std::array<rhi::BufferHandle, 7> m_collisionSceneBuffers{};
+    std::unique_ptr<ReflectedStages> m_reflectedStages;
     GpuParticleTransforms m_cachedTransforms{};
     bool m_hasCachedTransforms = false;
     struct PendingUpload

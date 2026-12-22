@@ -31,6 +31,8 @@
 #include <pybind11/stl.h>
 
 #include "BindingRegistration.h"
+#include "PythonCallback.h"
+#include <core/log/InxLog.h>
 #include <function/scene/PythonNativeLifetime.h>
 
 namespace py = pybind11;
@@ -49,26 +51,50 @@ class PyGUIRenderable : public InxGUIRenderable
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Dedicated UI helper — render Position/Rotation/Scale in one bridge call
+//  Property descriptors shared by native Inspector batches
 // ═══════════════════════════════════════════════════════════════════════════
 
 namespace
 {
 
-// Render 3 Vector3 controls (Position, Rotation, Scale) and return all 9
-// floats in a single flat tuple.  This avoids the per-call pybind11
-// dispatch overhead that a generic batch would incur.
-py::tuple RenderTransformFields(InxGUIContext &ctx, float px, float py, float pz, float rx, float ry, float rz,
-                                float sx, float sy, float sz, float speedPos, float speedRot, float speedScl,
-                                float labelWidth)
+py::dict EncodeToolbarCameraSettings(const ToolbarPanel::CameraSettings &settings)
 {
-    float pos[3] = {px, py, pz};
-    float rot[3] = {rx, ry, rz};
-    float scl[3] = {sx, sy, sz};
-    ctx.Vector3Control("Position", pos, speedPos, labelWidth);
-    ctx.Vector3Control("Rotation", rot, speedRot, labelWidth);
-    ctx.Vector3Control("Scale", scl, speedScl, labelWidth);
-    return py::make_tuple(pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], scl[0], scl[1], scl[2]);
+    py::dict result;
+    result["orthographic"] = settings.orthographic;
+    result["fov"] = settings.fov;
+    result["orthographic_size"] = settings.orthographicSize;
+    result["rotation_speed"] = settings.rotationSpeed;
+    result["pan_speed"] = settings.panSpeed;
+    result["zoom_speed"] = settings.zoomSpeed;
+    result["move_speed"] = settings.moveSpeed;
+    result["move_speed_boost"] = settings.moveSpeedBoost;
+    return result;
+}
+
+ToolbarPanel::CameraSettings DecodeToolbarCameraSettings(const py::dict &value)
+{
+    ToolbarPanel::CameraSettings settings;
+    settings.orthographic = value.contains("orthographic") ? value["orthographic"].cast<bool>() : false;
+    settings.fov = value.contains("fov") ? value["fov"].cast<float>() : 60.0f;
+    settings.orthographicSize = value.contains("orthographic_size") ? value["orthographic_size"].cast<float>() : 5.0f;
+    settings.rotationSpeed = value.contains("rotation_speed") ? value["rotation_speed"].cast<float>() : 0.15f;
+    settings.panSpeed = value.contains("pan_speed") ? value["pan_speed"].cast<float>() : 1.0f;
+    settings.zoomSpeed = value.contains("zoom_speed") ? value["zoom_speed"].cast<float>() : 1.0f;
+    settings.moveSpeed = value.contains("move_speed") ? value["move_speed"].cast<float>() : 5.0f;
+    settings.moveSpeedBoost = value.contains("move_speed_boost") ? value["move_speed_boost"].cast<float>() : 3.0f;
+    return settings;
+}
+
+template <typename... Args>
+void InvokeToolbarCameraCallback(const PythonCallback &callback, const char *name,
+                                 const ToolbarPanel::CameraSettings &settings, const Args &...args)
+{
+    py::gil_scoped_acquire gil;
+    try {
+        callback.function(args..., EncodeToolbarCameraSettings(settings));
+    } catch (const py::error_already_set &error) {
+        INXLOG_ERROR("[ToolbarCameraCallback] {} failed: {}", name, error.what());
+    }
 }
 
 PropertyDesc DecodePropertyDesc(const py::dict &d)
@@ -144,6 +170,12 @@ PropertyDesc DecodePropertyDesc(const py::dict &d)
         p.space = d["spc"].cast<float>();
     if (d.contains("tt"))
         p.tooltip = d["tt"].cast<std::string>();
+    if (d.contains("ro"))
+        p.readonly = d["ro"].cast<bool>();
+    if (d.contains("rt"))
+        p.readonlyText = d["rt"].cast<std::string>();
+    if (d.contains("info"))
+        p.infoText = d["info"].cast<std::string>();
     return p;
 }
 
@@ -236,10 +268,46 @@ py::dict EncodePropertyChanges(const std::vector<PropertyChange> &changes)
     return result;
 }
 
+EditorThemeRegistry::Definition DecodeThemeDefinition(const std::string &name, const py::dict &colors,
+                                                      const py::dict &vec2s,
+                                                      const std::unordered_map<std::string, float> &floats)
+{
+    EditorThemeRegistry::Definition result;
+    result.name = name;
+    result.floats = floats;
+    for (auto item : colors) {
+        const auto value = py::cast<std::array<float, 4>>(item.second);
+        result.colors.emplace(py::cast<std::string>(item.first), ImVec4(value[0], value[1], value[2], value[3]));
+    }
+    for (auto item : vec2s) {
+        const auto value = py::cast<std::array<float, 2>>(item.second);
+        result.vec2s.emplace(py::cast<std::string>(item.first), ImVec2(value[0], value[1]));
+    }
+    return result;
+}
+
 } // anonymous namespace
 
 void RegisterGUIBindings(py::module_ &m)
 {
+    // Registry publications, including C++ callers and owner replacement,
+    // update the Python mirror through the same path. No Python object is
+    // retained across frames.
+    EditorThemeRegistry::SetChangeCallback([] {
+        if (!Py_IsInitialized())
+            return;
+        py::gil_scoped_acquire gil;
+        try {
+            py::dict modules = py::module_::import("sys").attr("modules");
+            if (modules.contains("infernux.engine.ui.theme")) {
+                py::object mirror = modules["infernux.engine.ui.theme"];
+                if (py::hasattr(mirror, "_apply_native_theme_overrides"))
+                    mirror.attr("_apply_native_theme_overrides")();
+            }
+        } catch (const py::error_already_set &error) {
+            INXLOG_ERROR("[EditorThemeRegistry] Python theme callback failed: ", error.what());
+        }
+    });
     // Use the compiled ImGui constants as the sole numeric authority. Export
     // ordinary Python integers through IntEnum so all existing style APIs work.
     constexpr std::pair<const char *, int> styleVars[] = {
@@ -382,7 +450,7 @@ void RegisterGUIBindings(py::module_ &m)
         },
         "Return targets actually rendered by the latest captured editor UI frame.");
 
-    // ── Editor theme single source of truth ─────────────────────────────
+    // Editor theme tokens
     // Python's Theme class calls these once at import and overrides its
     // class attributes by name, so styling is defined in C++
     // (EditorThemeTable.inl) and can't be drifted from Python.
@@ -430,11 +498,36 @@ void RegisterGUIBindings(py::module_ &m)
         "set_editor_theme",
         [](const std::string &name) {
             bool ok = EditorThemeRegistry::SetActiveTheme(name);
-            if (ok)
+            if (ok && ImGui::GetCurrentContext() != nullptr)
                 EditorThemeRegistry::ApplyImGuiColors(); // re-skin all built-in widgets at once
             return ok;
         },
         py::arg("name"), "Switch the active editor theme and re-apply the ImGui palette; returns False if unknown");
+    m.def(
+        "register_editor_theme",
+        [](const std::string &name, const std::string &owner, const py::dict &colors, const py::dict &vec2s,
+           const std::unordered_map<std::string, float> &floats) {
+            const auto theme = DecodeThemeDefinition(name, colors, vec2s, floats);
+            EditorThemeRegistry::Register(name, owner, theme.colors, theme.vec2s, theme.floats);
+        },
+        py::arg("name"), py::arg("owner"), py::arg("colors"), py::arg("vec2s"), py::arg("floats"));
+    m.def(
+        "remove_editor_themes", [](const std::string &owner) { EditorThemeRegistry::RemoveOwner(owner); },
+        py::arg("owner"));
+    m.def(
+        "replace_editor_themes",
+        [](const std::string &owner, const py::list &definitions, const std::string &preferred) {
+            std::vector<EditorThemeRegistry::Definition> themes;
+            for (auto value : definitions) {
+                const auto item = py::cast<py::dict>(value);
+                themes.push_back(
+                    DecodeThemeDefinition(py::cast<std::string>(item["name"]), py::cast<py::dict>(item["colors"]),
+                                          py::cast<py::dict>(item["vec2s"]),
+                                          py::cast<std::unordered_map<std::string, float>>(item["floats"])));
+            }
+            EditorThemeRegistry::ReplaceOwner(owner, themes, preferred);
+        },
+        py::arg("owner"), py::arg("definitions"), py::arg("preferred") = "");
 
     py::class_<PropertyBatchPlan, std::shared_ptr<PropertyBatchPlan>>(m, "PropertyBatchPlan")
         .def_property_readonly("size",
@@ -479,11 +572,14 @@ void RegisterGUIBindings(py::module_ &m)
                  ctx.IntSlider(label, &value, min, max);
                  return value;
              })
-        .def("float_slider",
-             [](InxGUIContext &ctx, const std::string &label, float value, float min, float max) {
-                 ctx.FloatSlider(label, &value, min, max);
-                 return value;
-             })
+        .def(
+            "float_slider",
+            [](InxGUIContext &ctx, const std::string &label, float value, float min, float max,
+               const std::string &format) {
+                ctx.FloatSlider(label, &value, min, max, format.c_str());
+                return value;
+            },
+            py::arg("label"), py::arg("value"), py::arg("min"), py::arg("max"), py::arg("format") = "%.3f")
         .def("drag_int",
              [](InxGUIContext &ctx, const std::string &label, int value, float speed, int min, int max) {
                  ctx.DragInt(label, &value, speed, min, max);
@@ -585,6 +681,8 @@ void RegisterGUIBindings(py::module_ &m)
             },
             py::arg("label"), py::arg("r"), py::arg("g"), py::arg("b"), py::arg("a") = 1.0f,
             py::arg("hdr") = false)
+        .def("color_swatch", &InxGUIContext::ColorSwatch, py::arg("id"), py::arg("color"),
+             py::arg("width") = 0.0f, py::arg("height") = 0.0f, py::arg("hdr") = false)
         .def(
             "color_picker",
             [](InxGUIContext &ctx, const std::string &label, float r, float g, float b, float a,
@@ -658,6 +756,11 @@ void RegisterGUIBindings(py::module_ &m)
             },
             py::arg("label"), py::arg("current_item"), py::arg("items"), py::arg("height_in_items") = -1)
         .def("progress_bar", &InxGUIContext::ProgressBar)
+        .def("editor_activity_progress_bar", &InxGUIContext::EditorActivityProgressBar, py::arg("fraction"),
+             py::arg("height") = 22.0f, py::arg("overlay") = "",
+             "Render the Editor candy-stripe progress bar matching InfernuxEditorProgress.")
+        .def("editor_activity_status_row", &InxGUIContext::EditorActivityStatusRow, py::arg("status"),
+             "Render the Editor pulsing accent-dot activity status row.")
         .def("begin_group", &InxGUIContext::BeginGroup, py::arg("name") = "")
         .def("end_group", &InxGUIContext::EndGroup)
         .def("begin_framed_group", &InxGUIContext::BeginFramedGroup,
@@ -710,11 +813,11 @@ void RegisterGUIBindings(py::module_ &m)
         .def("menu_item", &InxGUIContext::MenuItem,
              py::arg("label"), py::arg("shortcut") = "", py::arg("selected") = false, py::arg("enabled") = true)
         .def("begin_child", &InxGUIContext::BeginChild, py::arg("id"), py::arg("width") = 0.0f,
-             py::arg("height") = 0.0f, py::arg("border") = false, py::arg("flags") = 0,
+             py::arg("height") = 0.0f, py::arg("border") = false, py::arg("flags") = 0, py::arg("padding") = false,
              "Begin a child region. flags takes ImGuiWindowFlags (e.g. NoScrollWithMouse).")
         .def("end_child", &InxGUIContext::EndChild)
         .def("open_popup", &InxGUIContext::OpenPopup)
-        .def("begin_popup", &InxGUIContext::BeginPopup)
+        .def("begin_popup", &InxGUIContext::BeginPopup, py::arg("id"), py::arg("resizable") = false)
         .def("begin_popup_modal", &InxGUIContext::BeginPopupModal, py::arg("title"), py::arg("flags") = 0,
              "Open a modal popup. Returns true while open. Must call end_popup() when true.")
         .def("begin_popup_context_item", &InxGUIContext::BeginPopupContextItem, py::arg("id") = "",
@@ -884,6 +987,15 @@ void RegisterGUIBindings(py::module_ &m)
                 return py::make_tuple(ty, py::cast(s));
             },
             "Accept whatever drag payload is offered (type string + str or uint64). None if none.")
+        .def(
+            "get_drag_drop_payload_type",
+            [](InxGUIContext &) -> py::object {
+                const ImGuiPayload *payload = ImGui::GetDragDropPayload();
+                if (!payload)
+                    return py::none();
+                return py::str(payload->DataType);
+            },
+            "Type string of the payload currently being dragged, or None.")
         .def("end_drag_drop_target", &InxGUIContext::EndDragDropTarget, "End drag-drop target")
         // Mouse cursor
         .def("set_mouse_cursor", &InxGUIContext::SetMouseCursor, py::arg("cursor_type"),
@@ -964,6 +1076,8 @@ void RegisterGUIBindings(py::module_ &m)
         .def("draw_filled_circle", &InxGUIContext::DrawFilledCircle, py::arg("center_x"), py::arg("center_y"),
              py::arg("radius"), py::arg("r"), py::arg("g"), py::arg("b"), py::arg("a"), py::arg("segments") = 0,
              "Draw a filled circle on the current window's draw list (screen coords)")
+        .def("_draw_vertex_cursor", &InxGUIContext::DrawVertexCursor)
+        .def("_scale_draw_vertices", &InxGUIContext::ScaleDrawVertices)
         .def("draw_image_rect", &InxGUIContext::DrawImageRect, py::arg("texture_id"), py::arg("min_x"),
              py::arg("min_y"), py::arg("max_x"), py::arg("max_y"), py::arg("uv0_x") = 0.0f, py::arg("uv0_y") = 0.0f,
              py::arg("uv1_x") = 1.0f, py::arg("uv1_y") = 1.0f, py::arg("tint_r") = 1.0f, py::arg("tint_g") = 1.0f,
@@ -978,6 +1092,26 @@ void RegisterGUIBindings(py::module_ &m)
              py::arg("rotation")=0,py::arg("mirror_h")=false,py::arg("mirror_v")=false)
         .def("set_window_font_scale", &InxGUIContext::SetWindowFontScale, py::arg("scale"),
              "Set font scale for the current window (1.0 = default)")
+        .def("icon_button", &InxGUIContext::IconButton, py::arg("id"), py::arg("icon"), py::arg("tooltip"),
+             py::arg("width"), py::arg("height"))
+        .def("editor_icon", &InxGUIContext::EditorIcon, py::arg("name"))
+        .def("inspector_label_width", &InxGUIContext::InspectorLabelWidth)
+        .def("inspector_field_info", &InxGUIContext::InspectorFieldInfo, py::arg("text"), py::arg("value_column") = 0.0f)
+        .def("inspector_field_label", &InxGUIContext::InspectorFieldLabel, py::arg("text"), py::arg("value_column") = 0.0f)
+        .def("get_text_line_height_with_spacing", &InxGUIContext::TextLineHeightWithSpacing)
+        .def("readonly_field", &InxGUIContext::ReadonlyField, py::arg("id"), py::arg("text"))
+        .def("empty_state", &InxGUIContext::EmptyState, py::arg("id"), py::arg("icon"), py::arg("title"),
+             py::arg("hint"), py::arg("height") = 0.0f, py::arg("interactive") = true)
+        .def("draw_gradient_rect", &InxGUIContext::DrawGradientRect,
+             py::arg("x0"), py::arg("y0"), py::arg("x1"), py::arg("y1"), py::arg("left"), py::arg("right"))
+        .def("draw_triangle_filled", &InxGUIContext::DrawTriangleFilled,
+             py::arg("a"), py::arg("b"), py::arg("c"), py::arg("color"))
+        .def("draw_polyline", &InxGUIContext::DrawPolyline, py::arg("points"), py::arg("color"),
+             py::arg("thickness") = 1.0f, py::arg("closed") = false)
+        .def("push_ui_font", &InxGUIContext::PushUIFont, py::arg("font_size"))
+        .def("push_mono_font", &InxGUIContext::PushMonoFont,
+             "Push the monospace face (numbers, paths, code) at the current size; pair with pop_font()")
+        .def("pop_font", &InxGUIContext::PopFont, "Pop the font pushed by push_mono_font()")
         .def("get_dpi_scale", &InxGUIContext::GetDpiScale,
              "Get authored UI units to SDL window units (display scale / pixel density)")
         .def("draw_text", [](InxGUIContext &self, float x, float y, const py::str &text, float r, float g,
@@ -1070,17 +1204,6 @@ void RegisterGUIBindings(py::module_ &m)
                                                                  py::float_(h));
                                        },
             "Get primary display bounds as (x, y, width, height)")
-        // ── Dedicated Transform renderer (1 call for 3 vector3) ────
-        .def(
-            "render_transform_fields",
-            [](InxGUIContext &ctx, float px, float py, float pz, float rx, float ry, float rz, float sx, float sy,
-               float sz, float speedPos, float speedRot, float speedScl, float labelWidth) {
-                return RenderTransformFields(ctx, px, py, pz, rx, ry, rz, sx, sy, sz, speedPos, speedRot, speedScl,
-                                             labelWidth);
-            },
-            py::arg("px"), py::arg("py"), py::arg("pz"), py::arg("rx"), py::arg("ry"), py::arg("rz"), py::arg("sx"),
-            py::arg("sy"), py::arg("sz"), py::arg("speed_pos"), py::arg("speed_rot"), py::arg("speed_scl"),
-            py::arg("label_width"), "Render Position/Rotation/Scale vector3 controls in one call.")
         .def(
             "create_property_batch_plan",
             [](InxGUIContext &, py::list descriptors) {
@@ -1127,10 +1250,12 @@ void RegisterGUIBindings(py::module_ &m)
             "render_mesh_renderer_inspector_fields",
             [](InxGUIContext &ctx, const std::string &meshFieldId, const std::string &meshLabel,
                const std::string &meshDisplay, const std::vector<std::string> &slotLabels,
-               const std::vector<std::string> &slotDisplays, uint64_t pickerTextureId, float labelWidth) {
+               const std::vector<std::string> &slotDisplays, uint64_t pickerTextureId, float labelWidth,
+               const std::string &materialsLabel) {
                 py::list result;
                 for (const auto &interaction : ctx.RenderMeshRendererInspectorFields(
-                         meshFieldId, meshLabel, meshDisplay, slotLabels, slotDisplays, pickerTextureId, labelWidth)) {
+                         meshFieldId, meshLabel, meshDisplay, slotLabels, slotDisplays, pickerTextureId, labelWidth,
+                         materialsLabel)) {
                     py::dict item;
                     item["index"] = interaction.index;
                     item["flags"] = interaction.flags;
@@ -1143,6 +1268,7 @@ void RegisterGUIBindings(py::module_ &m)
             },
             py::arg("mesh_field_id"), py::arg("mesh_label"), py::arg("mesh_display"), py::arg("slot_labels"),
             py::arg("slot_displays"), py::arg("picker_texture_id"), py::arg("label_width"),
+            py::arg("materials_label") = "Materials",
             "Render MeshRenderer mesh and material reference fields in one native call.");
 
     py::class_<InxGUIRenderable, PyGUIRenderable, std::shared_ptr<InxGUIRenderable>>(m, "InxGUIRenderable",
@@ -1181,6 +1307,8 @@ void RegisterGUIBindings(py::module_ &m)
              "Check if the presented panel content owns the current pointer target")
         .def("set_open", &EditorPanel::SetOpen, py::arg("open"), "Set whether the panel is open")
         .def("get_window_id", &EditorPanel::GetWindowId, "Get the stable window ID")
+        .def("set_title", &EditorPanel::SetTitle, py::arg("title"))
+        .def("get_title", &EditorPanel::GetTitle)
         .def("republish_panel_focus", &EditorPanel::RepublishPanelFocus, "Republish the last native focus observation")
         .def("cancel_transient", &EditorPanel::CancelTransientInteraction, py::arg("token"),
              "Cancel a native temporary interaction through Editor Interaction Core")
@@ -1198,6 +1326,7 @@ void RegisterGUIBindings(py::module_ &m)
     // ConsolePanel — C++ native console that replaces the Python ConsolePanel
     py::class_<ConsolePanel, EditorPanel, std::shared_ptr<ConsolePanel>>(m, "ConsolePanel")
         .def(py::init<const std::string &>(), py::arg("project_root") = "")
+        .def_readwrite("translate", &ConsolePanel::translate)
         .def_property_readonly("project_root", &ConsolePanel::GetProjectRoot)
         .def("get_entry_context_object_id", &ConsolePanel::GetEntryContextObjectId, py::arg("uid"))
         .def(
@@ -1210,6 +1339,19 @@ void RegisterGUIBindings(py::module_ &m)
             py::arg("level"), py::arg("message"), py::arg("stack_trace") = "", py::arg("source_file") = "",
             py::arg("source_line") = 0, py::arg("context_handle") = py::none(),
             "Log a message originating from Python Debug.log()")
+        .def(
+            "set_diagnostic",
+            [](ConsolePanel &self, const std::string &owner, const std::string &key, LogLevel level,
+               const std::string &message, const std::string &stackTrace, const std::string &sourceFile, int sourceLine,
+               const std::optional<ObjectHandle> &contextHandle, int occurrences) {
+                self.SetDiagnostic(owner, key, level, message, stackTrace, sourceFile, sourceLine,
+                                   contextHandle.value_or(ObjectHandle{}), occurrences);
+            },
+            py::arg("owner"), py::arg("key"), py::arg("level"), py::arg("message"), py::arg("stack_trace") = "",
+            py::arg("source_file") = "", py::arg("source_line") = 0, py::arg("context_handle") = py::none(),
+            py::arg("occurrences") = 1, "Update one unresolved problem, preserving its Console identity")
+        .def("resolve_diagnostic", &ConsolePanel::ResolveDiagnostic, py::arg("owner"), py::arg("key"),
+             "Resolve one operation's problem without clearing other messages")
         .def("clear", &ConsolePanel::Clear, "Clear all log entries")
         .def("remove_entries_from_source", &ConsolePanel::RemoveEntriesFromSource, py::arg("source_file"),
              py::arg("message_prefix") = "", "Remove Console entries owned by one source file")
@@ -1254,6 +1396,9 @@ void RegisterGUIBindings(py::module_ &m)
                     item["uid"] = entry.uid;
                     item["latest_uid"] = entry.latestUid;
                     item["count"] = entry.count;
+                    item["diagnostic_owner"] = entry.diagnosticOwner;
+                    item["diagnostic_key"] = entry.diagnosticKey;
+                    item["occurrences"] = entry.occurrences;
                     result.append(std::move(item));
                 }
                 return result;
@@ -1267,8 +1412,7 @@ void RegisterGUIBindings(py::module_ &m)
         .def("get_search_query", &ConsolePanel::GetSearchQuery)
         .def("set_search_query", &ConsolePanel::SetSearchQuery, py::arg("query"))
         .def("request_search_focus", &ConsolePanel::RequestSearchFocus)
-        .def("get_detail_height", &ConsolePanel::GetDetailHeight)
-        .def("set_detail_height", &ConsolePanel::SetDetailHeight, py::arg("height"))
+        .def("render_selection_inspector", &ConsolePanel::RenderSelectionInspector, py::arg("ctx"))
         .def("_get_status_snapshot",
              [](ConsolePanel &self) {
                  std::string message;
@@ -1316,12 +1460,14 @@ void RegisterGUIBindings(py::module_ &m)
             py::arg("console"), py::keep_alive<1, 2>(), "Wire to ConsolePanel for click-to-select-latest")
         .def("set_engine_status", &StatusBarPanel::SetEngineStatus, py::arg("text"), py::arg("progress"),
              py::arg("kind") = "activity", "Update engine-status indicator")
+        .def("set_session_label", &StatusBarPanel::SetSessionLabel, py::arg("label"))
         .def_readwrite("sync_from_engine", &StatusBarPanel::syncFromEngine)
         .def_readwrite("execute_command", &StatusBarPanel::executeCommand);
 
     // ── ToolbarPanel ───────────────────────────────────────────────────
     py::class_<ToolbarPanel, EditorPanel, std::shared_ptr<ToolbarPanel>>(m, "ToolbarPanel")
         .def(py::init<>())
+        .def("render_viewport_controls", &ToolbarPanel::RenderViewportControls)
         .def_readwrite("get_play_state", &ToolbarPanel::getPlayState)
         .def_readwrite("get_play_time_str", &ToolbarPanel::getPlayTimeStr)
         .def_readwrite("is_show_grid", &ToolbarPanel::isShowGrid)
@@ -1329,105 +1475,63 @@ void RegisterGUIBindings(py::module_ &m)
         .def_readwrite("translate", &ToolbarPanel::translate)
         .def(
             "get_camera_settings",
-            [](const ToolbarPanel &self) -> py::dict {
-                auto s = self.GetCameraSettings();
-                py::dict d;
-                d["orthographic"] = s.orthographic;
-                d["fov"] = s.fov;
-                d["orthographic_size"] = s.orthographicSize;
-                d["rotation_speed"] = s.rotationSpeed;
-                d["pan_speed"] = s.panSpeed;
-                d["zoom_speed"] = s.zoomSpeed;
-                d["move_speed"] = s.moveSpeed;
-                d["move_speed_boost"] = s.moveSpeedBoost;
-                return d;
-            },
+            [](const ToolbarPanel &self) { return EncodeToolbarCameraSettings(self.GetCameraSettings()); },
             "Get camera settings as dict")
         .def(
             "set_camera_settings",
-            [](ToolbarPanel &self, py::dict d) {
-                ToolbarPanel::CameraSettings s;
-                s.orthographic = d.contains("orthographic") ? d["orthographic"].cast<bool>() : false;
-                s.fov = d.contains("fov") ? d["fov"].cast<float>() : 60.0f;
-                s.orthographicSize = d.contains("orthographic_size") ? d["orthographic_size"].cast<float>() : 5.0f;
-                s.rotationSpeed = d.contains("rotation_speed") ? d["rotation_speed"].cast<float>() : 0.15f;
-                s.panSpeed = d.contains("pan_speed") ? d["pan_speed"].cast<float>() : 1.0f;
-                s.zoomSpeed = d.contains("zoom_speed") ? d["zoom_speed"].cast<float>() : 1.0f;
-                s.moveSpeed = d.contains("move_speed") ? d["move_speed"].cast<float>() : 5.0f;
-                s.moveSpeedBoost = d.contains("move_speed_boost") ? d["move_speed_boost"].cast<float>() : 3.0f;
-                self.SetCameraSettings(s);
+            [](ToolbarPanel &self, const py::dict &value) {
+                self.SetCameraSettings(DecodeToolbarCameraSettings(value));
             },
             py::arg("settings"), "Set camera settings from dict")
         .def_property(
-            "sync_camera_from_engine", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "sync_camera_from_engine", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.syncCameraFromEngine = [fn]() -> ToolbarPanel::CameraSettings {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d = fn();
-                    ToolbarPanel::CameraSettings s;
-                    s.orthographic = d.contains("orthographic") ? d["orthographic"].cast<bool>() : false;
-                    s.fov = d.contains("fov") ? d["fov"].cast<float>() : 60.0f;
-                    s.orthographicSize = d.contains("orthographic_size") ? d["orthographic_size"].cast<float>() : 5.0f;
-                    s.rotationSpeed = d.contains("rotation_speed") ? d["rotation_speed"].cast<float>() : 0.15f;
-                    s.panSpeed = d.contains("pan_speed") ? d["pan_speed"].cast<float>() : 1.0f;
-                    s.zoomSpeed = d.contains("zoom_speed") ? d["zoom_speed"].cast<float>() : 1.0f;
-                    s.moveSpeed = d.contains("move_speed") ? d["move_speed"].cast<float>() : 5.0f;
-                    s.moveSpeedBoost = d.contains("move_speed_boost") ? d["move_speed_boost"].cast<float>() : 3.0f;
-                    return s;
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.syncCameraFromEngine = [&self, callback]() -> ToolbarPanel::CameraSettings {
+                    py::gil_scoped_acquire gil;
+                    const auto current = self.GetCameraSettings();
+                    const auto owner = callback;
+                    try {
+                        const py::dict value = owner->function();
+                        return DecodeToolbarCameraSettings(value);
+                    } catch (const py::error_already_set &error) {
+                        INXLOG_ERROR("[ToolbarCameraCallback] sync failed: {}", error.what());
+                        return current;
+                    } catch (const py::cast_error &error) {
+                        INXLOG_ERROR("[ToolbarCameraCallback] sync failed: {}", error.what());
+                        return current;
+                    }
                 };
             },
             "Set a Python callback that returns camera settings dict")
         .def_property(
-            "apply_camera_to_engine", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "apply_camera_to_engine", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.applyCameraToEngine = [fn](const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.applyCameraToEngine = [callback](const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "apply", settings);
                 };
             },
             "Set a Python callback that receives camera settings dict")
         .def_property(
-            "begin_camera_edit", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "begin_camera_edit", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.beginCameraEdit = [fn](const std::string &key, const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(key, d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.beginCameraEdit = [callback](const std::string &key,
+                                                  const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "begin edit", settings, key);
                 };
             },
             "Set the camera continuous-edit begin callback")
         .def_property(
-            "end_camera_edit", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "end_camera_edit", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.endCameraEdit = [fn](const std::string &key, const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(key, d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.endCameraEdit = [callback](const std::string &key, const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "end edit", settings, key);
                 };
             },
             "Set the camera continuous-edit end callback");
@@ -1472,6 +1576,7 @@ void RegisterGUIBindings(py::module_ &m)
         // Selection callbacks
         .def_readwrite("is_selected", &HierarchyPanel::isSelected)
         .def_readwrite("select_id", &HierarchyPanel::selectId)
+        .def_readwrite("select_scene", &HierarchyPanel::selectScene)
         .def_readwrite("toggle_id", &HierarchyPanel::toggleId)
         .def_readwrite("range_select_id", &HierarchyPanel::rangeSelectId)
         .def_readwrite("clear_selection", &HierarchyPanel::clearSelection)
@@ -1614,6 +1719,7 @@ void RegisterGUIBindings(py::module_ &m)
         .def("get_selected_object_id", &InspectorPanel::GetSelectedObjectId)
         .def("set_selected_file", &InspectorPanel::SetSelectedFile, py::arg("file_path"), py::arg("category"))
         .def("clear_selected_file", &InspectorPanel::ClearSelectedFile)
+        .def("show_diagnostic", &InspectorPanel::ShowDiagnostic)
         .def("get_selected_file", &InspectorPanel::GetSelectedFile)
         .def("set_detail_file", &InspectorPanel::SetDetailFile, py::arg("file_path"), py::arg("category"))
         .def("set_selected_component_ids", &InspectorPanel::SetSelectedComponentIds, py::arg("component_ids"))
@@ -1626,6 +1732,7 @@ void RegisterGUIBindings(py::module_ &m)
         .def_readwrite("get_object_info", &InspectorPanel::getObjectInfo)
         // Transform callbacks
         .def_readwrite("get_transform_data", &InspectorPanel::getTransformData)
+        .def_readwrite("set_transforms_direct", &InspectorPanel::setTransformsDirect)
         // Component enumeration
         .def_readwrite("get_component_list", &InspectorPanel::getComponentList)
         .def_readwrite("get_component_icon_id", &InspectorPanel::getComponentIconId)
@@ -1639,6 +1746,7 @@ void RegisterGUIBindings(py::module_ &m)
         .def_readwrite("get_add_component_entries", &InspectorPanel::getAddComponentEntries)
         // Asset / File preview
         .def_readwrite("render_asset_inspector", &InspectorPanel::renderAssetInspector)
+        .def_readwrite("render_diagnostic_inspector", &InspectorPanel::renderDiagnosticInspector)
         .def_readwrite("render_file_preview", &InspectorPanel::renderFilePreview)
         // Material sections
         .def_readwrite("render_material_sections", &InspectorPanel::renderMaterialSections)

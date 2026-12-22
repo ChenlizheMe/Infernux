@@ -1,3 +1,4 @@
+#include "ImGuiTestFont.h"
 // CPU ImGui frames exercise the production HierarchyPanel without a renderer.
 // Seed the panel's pending Shift release state, then execute its real
 // VisiblePreRender callback. Explicit-instantiation access avoids a product edit.
@@ -8,6 +9,7 @@
 #include <function/scene/SceneManager.h>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 
 using namespace infernux;
@@ -94,9 +96,14 @@ static int ExtendedCases(nlohmann::json &report)
         if (!value)
             throw std::runtime_error(message);
     };
-    const auto run = [&](const char *name, const auto &body) {
+    const auto run = [&](const char *name, const auto &body, bool runtimeFixture = false) {
         auto &manager = SceneManager::Instance();
         manager.Shutdown();
+        // Runtime projection must display the objects that Play will actually
+        // promote; the other projection cases retain their authored fixture.
+        std::optional<WorldExecutionScope> runtimeScope;
+        if (runtimeFixture)
+            runtimeScope.emplace(&manager.BeginRuntimeWorld());
         auto *scene = manager.CreateScene("Projection primary");
         manager.SetActiveScene(scene);
         auto *a = scene->CreateGameObject("Match first");
@@ -107,6 +114,7 @@ static int ExtendedCases(nlohmann::json &report)
         panel.SetSceneHeaderSnapshot("Projection primary", true, "Prefab");
         panel.SetSelectionSnapshot({b->GetID()}, b->GetID());
         InxGUIContext context;
+        context.resolveEditorIcon = [](const std::string &) { return uint64_t{0}; };
         const auto frame = [&] {
             ImGui::NewFrame();
             ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
@@ -144,6 +152,11 @@ static int ExtendedCases(nlohmann::json &report)
         } catch (const std::exception &error) {
             ++failures;
             report["cases"].push_back({{"case", name}, {"passed", false}, {"error", error.what()}});
+        }
+        if (runtimeFixture) {
+            manager.Stop();
+            runtimeScope.reset();
+            check(manager.CollectRetiredRuntimeWorlds(), "runtime hierarchy fixture did not retire");
         }
         manager.Shutdown();
     };
@@ -256,8 +269,11 @@ static int ExtendedCases(nlohmann::json &report)
         check(range(fresh->GetID()) == std::vector<uint64_t>{a->GetID(), b->GetID(), fresh->GetID()},
               "new root missing until render");
     });
-    run("persistent_projection_and_rename",
+    run(
+        "persistent_projection_and_rename",
         [&](auto &m, auto *, auto *a, auto *c, auto *b, auto &p, auto frame, auto range, auto) {
+            check(m.PublishRuntimeWorld(a->GetScene()->GetRuntimeWorld()->id),
+                  "runtime hierarchy graph did not publish");
             m.Play();
             m.DontDestroyOnLoad(a);
             m.Update(0.0f);
@@ -276,7 +292,8 @@ static int ExtendedCases(nlohmann::json &report)
             frame();
             check(range(a->GetID()) == std::vector<uint64_t>{b->GetID(), a->GetID()},
                   "collapsed persistent child in range");
-        });
+        },
+        true);
     run("name_revision_does_not_invalidate_runtime_structure",
         [&](auto &, auto *s, auto *a, auto *, auto *, auto &p, auto frame, auto, auto) {
             const auto structure = s->GetStructureVersion();
@@ -344,6 +361,7 @@ static int ExtendedCases(nlohmann::json &report)
             p.rangeSelectId = [&](uint64_t) { called = true; };
             p.setOrderedIds = [&](const auto &ids) { order = ids; };
             InxGUIContext context;
+            context.resolveEditorIcon = [](const std::string &) { return uint64_t{0}; };
             ImGui::NewFrame();
             p.VisiblePreRender(&context);
             ImGui::EndFrame();
@@ -356,7 +374,7 @@ static int ExtendedCases(nlohmann::json &report)
 
 int main()
 {
-    ImGui::CreateContext();
+    CreateImGuiTestContext();
     auto &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(900, 900);
@@ -365,6 +383,7 @@ int main()
     int width, height;
     io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
     InxGUIContext context;
+    context.resolveEditorIcon = [](const std::string &) { return uint64_t{0}; };
     auto &manager = SceneManager::Instance();
     auto *scene = manager.CreateScene("Audit hierarchy range");
     manager.SetActiveScene(scene);

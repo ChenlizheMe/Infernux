@@ -177,6 +177,14 @@ class SceneObjectCommandService:
             parent = parent.get_parent()
         return parent.id if parent is not None else 0
 
+    @staticmethod
+    def _enclosing_model_scope_id(parent) -> int:
+        while parent is not None:
+            if getattr(parent, "_model_source_guid", "") and not getattr(parent, "_model_source_path", ()):
+                return parent.id
+            parent = parent.get_parent()
+        return 0
+
     def copy(self, context: CommandContext, *, cut: bool) -> bool:
         from infernux.engine.component_restore import (
             serialize_game_object_document_authoritatively,
@@ -201,6 +209,7 @@ class SceneObjectCommandService:
                     "document": serialize_game_object_document_authoritatively(obj),
                     "source_parent_id": parent.id if parent else None,
                     "source_prefab_scope_id": self._enclosing_prefab_scope_id(parent) if cut else 0,
+                    "source_model_scope_id": self._enclosing_model_scope_id(parent) if cut else 0,
                     "source_sibling_index": (
                         transform.get_sibling_index() if transform else 0
                     ),
@@ -287,6 +296,7 @@ class SceneObjectCommandService:
             instantiate_prepared_game_object_documents,
             preflight_game_object_python_components,
         )
+        from infernux.engine.model_instance_sync import retire_copied_model_source_links
         from infernux.engine.scene_manager import SceneFileManager
         from infernux.engine.undo import (
             CompoundCommand,
@@ -333,6 +343,10 @@ class SceneObjectCommandService:
                 if (payload.operation is ClipboardOperation.COPY or
                         self._enclosing_prefab_scope_id(parent) != entry["source_prefab_scope_id"]):
                     _retire_copied_prefab_links(document)
+                model_scope = entry.get("source_model_scope_id", 0)
+                if (payload.operation is ClipboardOperation.COPY or not model_scope
+                        or self._enclosing_model_scope_id(parent) != model_scope):
+                    retire_copied_model_source_links(document)
                 prepared = preflight_game_object_python_components(
                     document,
                     asset_database=asset_database,

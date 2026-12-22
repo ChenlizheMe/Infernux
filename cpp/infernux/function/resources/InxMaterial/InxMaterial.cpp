@@ -10,19 +10,20 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <function/renderer/MaterialBufferBinding.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
+#include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetDependencyGraph.h>
-#include <platform/filesystem/AssetDocument.h>
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-#include <function/renderer/shader/ShaderProgram.h>
-#endif
+#include <function/resources/AssetFormatRegistry.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
-#include <function/resources/InxFileLoader/InxShaderLoader.hpp>
 #include <function/resources/InxResource/InxResourceMeta.h>
+#include <function/resources/ShaderAsset/ShaderAsset.h>
+#include <function/resources/ShaderAsset/ShaderLoader.h>
 #include <function/scene/MeshRenderer.h>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <platform/filesystem/AssetDocument.h>
 #include <platform/filesystem/DocumentStore.h>
 #include <platform/filesystem/InxPath.h>
 #include <sstream>
@@ -50,53 +51,13 @@ std::optional<MaterialPropertyType> ShaderMaterialPropertyType(const ShaderProgr
 {
     if (binding.IsTexture() || binding.type == "Texture2D")
         return MaterialPropertyType::Texture2D;
-    if (binding.type == "Float")
-        return MaterialPropertyType::Float;
-    if (binding.type == "Float2")
-        return MaterialPropertyType::Float2;
-    if (binding.type == "Float3")
-        return MaterialPropertyType::Float3;
-    if (binding.type == "Float4")
-        return MaterialPropertyType::Float4;
-    if (binding.type == "Color")
-        return MaterialPropertyType::Color;
-    if (binding.type == "Int")
-        return MaterialPropertyType::Int;
-    if (binding.type == "Mat4")
-        return MaterialPropertyType::Mat4;
-    if (binding.type == "FloatArray")
-        return MaterialPropertyType::FloatArray;
-    if (binding.type == "Float4Array")
-        return MaterialPropertyType::Float4Array;
-    return std::nullopt;
+    return MaterialPropertyTypeFromName(binding.type);
 }
 
 bool MaterialValueMatchesType(const MaterialProperty &property, MaterialPropertyType type)
 {
-    if (!MaterialPropertyTypesCompatible(type, property.type))
-        return false;
-    switch (type) {
-    case MaterialPropertyType::Float:
-        return std::holds_alternative<float>(property.value);
-    case MaterialPropertyType::Float2:
-        return std::holds_alternative<glm::vec2>(property.value);
-    case MaterialPropertyType::Float3:
-        return std::holds_alternative<glm::vec3>(property.value);
-    case MaterialPropertyType::Float4:
-    case MaterialPropertyType::Color:
-        return std::holds_alternative<glm::vec4>(property.value);
-    case MaterialPropertyType::Int:
-        return std::holds_alternative<int>(property.value);
-    case MaterialPropertyType::Mat4:
-        return std::holds_alternative<glm::mat4>(property.value);
-    case MaterialPropertyType::Texture2D:
-        return std::holds_alternative<std::string>(property.value);
-    case MaterialPropertyType::FloatArray:
-        return std::holds_alternative<std::vector<float>>(property.value);
-    case MaterialPropertyType::Float4Array:
-        return std::holds_alternative<std::vector<glm::vec4>>(property.value);
-    }
-    return false;
+    return MaterialPropertyTypesCompatible(type, property.type) &&
+           MaterialPropertyValueMatchesType(type, property.value);
 }
 
 MaterialPropertyValue ShaderPropertyFallback(MaterialPropertyType type)
@@ -114,6 +75,12 @@ MaterialPropertyValue ShaderPropertyFallback(MaterialPropertyType type)
         return glm::vec4(1.0f);
     case MaterialPropertyType::Int:
         return 0;
+    case MaterialPropertyType::Bool:
+        return false;
+    case MaterialPropertyType::UInt:
+        return uint32_t{0};
+    case MaterialPropertyType::Mat3:
+        return glm::mat3(1.0f);
     case MaterialPropertyType::Mat4:
         return glm::mat4(1.0f);
     case MaterialPropertyType::Texture2D:
@@ -140,6 +107,10 @@ MaterialPropertyValue ParseShaderPropertyDefault(const ShaderProgramPropertyBind
             return value.get<float>();
         if (type == MaterialPropertyType::Int && value.is_number_integer())
             return value.get<int>();
+        if (type == MaterialPropertyType::Bool && value.is_boolean())
+            return value.get<bool>();
+        if (type == MaterialPropertyType::UInt && value.is_number_integer())
+            return value.get<uint32_t>();
 
         const auto readVector = [&value](float *destination, size_t count) {
             if (!value.is_array() || value.size() != count)
@@ -163,6 +134,15 @@ MaterialPropertyValue ParseShaderPropertyDefault(const ShaderProgramPropertyBind
             glm::vec4 result{};
             if (readVector(&result[0], 4))
                 return result;
+        } else if (type == MaterialPropertyType::Mat3) {
+            std::array<float, 9> values;
+            if (readVector(values.data(), values.size())) {
+                glm::mat3 result;
+                for (glm::length_t column = 0; column < 3; ++column)
+                    for (glm::length_t row = 0; row < 3; ++row)
+                        result[column][row] = values[column * 3 + row];
+                return result;
+            }
         } else if (type == MaterialPropertyType::Mat4) {
             glm::mat4 result{0.0f};
             if (readVector(&result[0][0], 16))
@@ -240,24 +220,9 @@ std::string ResolveEngineTextureGuid(const std::string &textureRef)
     if (database == nullptr)
         throw std::logic_error("engine texture bootstrap requires an initialized AssetDatabase");
 
-    namespace fs = std::filesystem;
-    std::error_code error;
-    const fs::path relative = ToFsPath(textureRef);
-    for (const auto &searchPath : InxShaderLoader::GetShaderSearchPaths()) {
-        fs::path current = ToFsPath(searchPath);
-        for (int depth = 0; depth < 8 && !current.empty(); ++depth) {
-            const fs::path candidate = current / relative;
-            if (fs::exists(candidate, error) && !error) {
-                const std::string resolved = ResolveFilesystemPath(FromFsPath(candidate));
-                std::string guid = database->GetGuidFromPath(resolved);
-                if (guid.empty())
-                    guid = database->ImportAsset(resolved).guid;
-                if (!guid.empty())
-                    return guid;
-            }
-            current = current.parent_path();
-        }
-    }
+    const auto guid = database->GetPackagedResourceGuid(textureRef);
+    if (!guid.empty())
+        return guid;
     throw std::invalid_argument("engine texture cannot be resolved: " + textureRef);
 }
 
@@ -265,7 +230,8 @@ std::shared_ptr<InxMaterial> CreateTexturedComponentGizmoIconMaterial(const std:
                                                                       const std::string &textureRef)
 {
     auto material = std::make_shared<InxMaterial>(name);
-    material->SetShader("Gizmo Icon");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/editor/gizmo_icon");
 
     RenderState state;
     state.cullMode = MaterialCullMode::None;
@@ -287,10 +253,11 @@ std::shared_ptr<InxMaterial> CreateTexturedComponentGizmoIconMaterial(const std:
     state.alphaClipThreshold = 0.0f;
     state.renderQueue = 24950;
     material->SetRenderState(state);
+    material->PrepareShaderDefaults();
     material->SyncAlphaClipProperty();
 
-    material->SetColor("baseColor", glm::vec4(1.0f));
-    material->SetTextureGuid("texSampler", ResolveEngineTextureGuid(textureRef));
+    material->SetColor("base_color", glm::vec4(1.0f));
+    material->SetTextureGuid("albedo_map", ResolveEngineTextureGuid(textureRef));
     MaterialTextureSampler iconSampler;
     iconSampler.minFilter = MaterialSamplerFilter::Linear;
     iconSampler.magFilter = MaterialSamplerFilter::Linear;
@@ -301,7 +268,7 @@ std::shared_ptr<InxMaterial> CreateTexturedComponentGizmoIconMaterial(const std:
     iconSampler.mipFilter = MaterialSamplerFilter::Nearest;
     iconSampler.addressU = MaterialSamplerAddress::Clamp;
     iconSampler.addressV = MaterialSamplerAddress::Clamp;
-    material->SetTextureSampler("texSampler", iconSampler);
+    material->SetTextureSampler("albedo_map", iconSampler);
     material->SetBuiltin(true);
 
     return material;
@@ -594,26 +561,79 @@ size_t InxMaterial::GetRuntimeMemoryBytes() const noexcept
     return bytes;
 }
 
+namespace
+{
+struct RuntimeMaterialTable
+{
+    std::mutex mutex;
+    std::unordered_map<std::string, std::weak_ptr<InxMaterial>> entries;
+};
+
+RuntimeMaterialTable &GetRuntimeMaterialTable()
+{
+    static RuntimeMaterialTable *table = new RuntimeMaterialTable();
+    return *table;
+}
+} // namespace
+
+void InxMaterial::RegisterRuntimeMaterial(const std::shared_ptr<InxMaterial> &material)
+{
+    if (!material || !material->m_guid.empty())
+        return;
+    if (material->m_version == 0)
+        ++material->m_version;
+    auto &table = GetRuntimeMaterialTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    table.entries[material->m_runtimeKey] = material;
+}
+
+std::shared_ptr<InxMaterial> InxMaterial::FindRuntimeMaterial(const std::string &runtimeKey)
+{
+    if (runtimeKey.empty())
+        return nullptr;
+    auto &table = GetRuntimeMaterialTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto it = table.entries.find(runtimeKey);
+    if (it == table.entries.end())
+        return nullptr;
+    auto locked = it->second.lock();
+    if (!locked)
+        table.entries.erase(it);
+    return locked;
+}
+
 InxMaterial::InxMaterial(const std::string &name) : m_name(name)
 {
 }
 
 InxMaterial::~InxMaterial()
 {
-    if (m_dependencyGraph)
+    if (m_guid.empty()) {
+        auto &table = GetRuntimeMaterialTable();
+        std::lock_guard<std::mutex> lock(table.mutex);
+        table.entries.erase(m_runtimeKey);
+    }
+    if (m_dependencyGraph) {
         m_dependencyGraph->ClearRuntimeDependenciesOf(GetTextureDependencyOwner());
+        if (m_guid.empty())
+            m_dependencyGraph->ClearRuntimeDependenciesOf(GetMaterialKey());
+    }
 }
 
 void InxMaterial::BindDependencyGraph(std::shared_ptr<AssetDependencyGraph> graph)
 {
+    if (m_dependencyGraph == graph)
+        return;
     if (m_dependencyGraph && m_dependencyGraph != graph)
         throw std::logic_error("A published material belongs to a different asset database");
     m_dependencyGraph = std::move(graph);
+    PublishDependencies();
 }
 
 void InxMaterial::PublishDependencies()
 {
-    if (!m_dependencyGraph || m_guid.empty())
+    const auto graph = m_dependencyGraph ? m_dependencyGraph : AssetDependencyGraph::Current();
+    if (!graph)
         return;
     std::unordered_set<std::string> dependencies;
     for (const auto &[name, property] : m_properties) {
@@ -626,12 +646,19 @@ void InxMaterial::PublishDependencies()
     for (const auto *reference : {&m_vertexShader, &m_fragmentShader})
         if (!reference->guid.empty())
             dependencies.insert(reference->guid);
-    m_dependencyGraph->SetAssetDependencies(m_guid, dependencies);
+    if (!m_guid.empty())
+        graph->SetAssetDependencies(m_guid, dependencies);
+    else {
+        graph->ClearRuntimeDependenciesOf(GetMaterialKey());
+        for (const auto &guid : dependencies)
+            graph->AddRuntimeDependency(GetMaterialKey(), guid);
+    }
 }
 
 InxMaterial::InxMaterial(const std::string &name, const std::string &shaderName)
-    : m_name(name), m_vertexShader{"", shaderName, ""}, m_fragmentShader{"", shaderName, ""}
+    : m_name(name), m_fragmentShader(ResolveShaderReference({"", shaderName, ""}, "fragment"))
 {
+    m_vertexShader = {"", m_fragmentShader.guid.empty() ? shaderName : infernux::kStandardVertexShaderId, ""};
 }
 
 InxMaterial::InxMaterial(const InxMaterial &other)
@@ -642,6 +669,7 @@ InxMaterial::InxMaterial(const InxMaterial &other)
       m_shaderPropertyOrder(other.m_shaderPropertyOrder), m_pipelineDirty(true), m_propertiesDirty(true), m_version(0),
       m_isDeleted(other.m_isDeleted)
 {
+    m_selectedShaderArtifact = other.m_selectedShaderArtifact;
     // GPU-transient state must never be copied across logical material instances.
 }
 
@@ -649,6 +677,7 @@ void InxMaterial::ResetRenderStateAuthorship()
 {
     if (m_renderStateOverrides == 0)
         return;
+    InvalidateShaderSelection();
     m_renderStateOverrides = 0;
     m_pipelineDirty = true;
     ++m_version;
@@ -661,6 +690,8 @@ InxMaterial &InxMaterial::operator=(const InxMaterial &other)
         return *this;
     }
 
+    InvalidateShaderSelection();
+    m_cachedRenderPublication.reset();
     m_name = other.m_name;
     m_guid = other.m_guid;
     m_filePath = other.m_filePath;
@@ -678,14 +709,6 @@ InxMaterial &InxMaterial::operator=(const InxMaterial &other)
     m_textureAssetsPending = true;
     m_shaderPropertyOrder = other.m_shaderPropertyOrder;
 
-    // Reset runtime-only Vulkan state so this instance cannot retain stale handles.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    ClearAllPassPipelines();
-    m_uboBuffer = VK_NULL_HANDLE;
-    m_uboAllocator = VK_NULL_HANDLE;
-    m_uboAllocation = VK_NULL_HANDLE;
-#endif
-    m_uboMappedData = nullptr;
     m_pipelineDirty = true;
     m_propertiesDirty = true;
     m_version = 0;
@@ -696,20 +719,49 @@ InxMaterial &InxMaterial::operator=(const InxMaterial &other)
     return *this;
 }
 
+void InxMaterial::AdvanceAuthorVersion()
+{
+    ++m_version;
+    NotifyPresentationContentChanged();
+}
+
+void InxMaterial::NotifyPresentationContentChanged()
+{
+    if (m_isRenderPublication)
+        return;
+    if (!m_dependencyGraph) {
+        if (const auto graph = AssetDependencyGraph::Current())
+            BindDependencyGraph(graph);
+    } else {
+        PublishDependencies();
+    }
+    if (m_dependencyGraph)
+        m_dependencyGraph->PublishContentChange(GetMaterialKey());
+}
+
 void InxMaterial::SetPropertyValue(const std::string &name, MaterialPropertyType type, MaterialPropertyValue value)
 {
     const auto existing = m_properties.find(name);
     const bool replacesTexture =
         existing != m_properties.end() && existing->second.type == MaterialPropertyType::Texture2D;
     if (existing != m_properties.end()) {
+        if (!MaterialPropertyTypesCompatible(existing->second.type, type))
+            throw std::invalid_argument("material property '" + name + "' has a different declared type");
         if (existing->second.type == MaterialPropertyType::FloatArray && type == MaterialPropertyType::FloatArray &&
             std::get<std::vector<float>>(existing->second.value).size() != std::get<std::vector<float>>(value).size())
             throw std::invalid_argument("material property '" + name + "' does not match the reflected array length");
+        // Color and Float4 share a value shape; the declaration owns color
+        // conversion and Inspector semantics, never the setter used today.
+        type = existing->second.type;
         if (existing->second.type == MaterialPropertyType::Float4Array && type == MaterialPropertyType::Float4Array &&
             std::get<std::vector<glm::vec4>>(existing->second.value).size() !=
                 std::get<std::vector<glm::vec4>>(value).size())
             throw std::invalid_argument("material property '" + name + "' does not match the reflected array length");
     }
+    if (existing != m_properties.end() && type != MaterialPropertyType::Texture2D && existing->second.value == value &&
+        !existing->second.inheritsShaderDefault &&
+        (!m_rendererMaterialOverrides || m_rendererMaterialOverrides->properties.count(name)))
+        return;
     if (m_renderTextures.erase(name) || replacesTexture)
         m_textureAssetsPending = true;
     if (m_rendererMaterialOverrides)
@@ -722,9 +774,75 @@ void InxMaterial::SetPropertyValue(const std::string &name, MaterialPropertyType
                                            : std::string{};
     m_properties[name] = MaterialProperty{name, type, std::move(value), hdr, range, textureDefault};
     m_propertiesDirty = true;
-    ++m_version;
     if (replacesTexture)
         PublishDependencies();
+    AdvanceAuthorVersion();
+}
+
+const MaterialProperty &InxMaterial::RequireProperty(const std::string &name, MaterialPropertyType type) const
+{
+    const auto found = m_properties.find(name);
+    if (found == m_properties.end())
+        throw std::out_of_range("material has no property '" + name + "'");
+    const auto &property = found->second;
+    if (!MaterialPropertyTypesCompatible(property.type, type))
+        throw std::invalid_argument("material property '" + name + "' has a different declared type");
+    return property;
+}
+
+float InxMaterial::GetFloat(const std::string &name) const
+{
+    return std::get<float>(RequireProperty(name, MaterialPropertyType::Float).value);
+}
+
+int InxMaterial::GetInt(const std::string &name) const
+{
+    return std::get<int>(RequireProperty(name, MaterialPropertyType::Int).value);
+}
+
+bool InxMaterial::GetBool(const std::string &name) const
+{
+    return std::get<bool>(RequireProperty(name, MaterialPropertyType::Bool).value);
+}
+
+uint32_t InxMaterial::GetUInt(const std::string &name) const
+{
+    return std::get<uint32_t>(RequireProperty(name, MaterialPropertyType::UInt).value);
+}
+
+glm::vec2 InxMaterial::GetVector2(const std::string &name) const
+{
+    return std::get<glm::vec2>(RequireProperty(name, MaterialPropertyType::Float2).value);
+}
+
+glm::vec3 InxMaterial::GetVector3(const std::string &name) const
+{
+    return std::get<glm::vec3>(RequireProperty(name, MaterialPropertyType::Float3).value);
+}
+
+glm::vec4 InxMaterial::GetVector4(const std::string &name) const
+{
+    return std::get<glm::vec4>(RequireProperty(name, MaterialPropertyType::Float4).value);
+}
+
+glm::vec4 InxMaterial::GetColor(const std::string &name) const
+{
+    return std::get<glm::vec4>(RequireProperty(name, MaterialPropertyType::Color).value);
+}
+
+glm::mat4 InxMaterial::GetMatrix(const std::string &name) const
+{
+    return std::get<glm::mat4>(RequireProperty(name, MaterialPropertyType::Mat4).value);
+}
+
+glm::mat3 InxMaterial::GetMatrix3(const std::string &name) const
+{
+    return std::get<glm::mat3>(RequireProperty(name, MaterialPropertyType::Mat3).value);
+}
+
+const std::string &InxMaterial::GetTextureGuid(const std::string &name) const
+{
+    return std::get<std::string>(RequireProperty(name, MaterialPropertyType::Texture2D).value);
 }
 
 void InxMaterial::SetFloat(const std::string &name, float value)
@@ -752,14 +870,39 @@ void InxMaterial::SetColor(const std::string &name, const glm::vec4 &color)
     SetPropertyValue(name, MaterialPropertyType::Color, color);
 }
 
+void InxMaterial::SetParameter(const std::string &name, MaterialPropertyValue value)
+{
+    const auto *property = GetProperty(name);
+    if (!property)
+        throw std::out_of_range("material has no property '" + name + "'");
+    if (!MaterialPropertyValueMatchesType(property->type, value))
+        throw std::invalid_argument("material property '" + name + "' has a different declared type");
+    SetPropertyValue(name, property->type, std::move(value));
+}
+
 void InxMaterial::SetInt(const std::string &name, int value)
 {
     SetPropertyValue(name, MaterialPropertyType::Int, value);
 }
 
+void InxMaterial::SetBool(const std::string &name, bool value)
+{
+    SetPropertyValue(name, MaterialPropertyType::Bool, value);
+}
+
+void InxMaterial::SetUInt(const std::string &name, uint32_t value)
+{
+    SetPropertyValue(name, MaterialPropertyType::UInt, value);
+}
+
 void InxMaterial::SetMatrix(const std::string &name, const glm::mat4 &matrix)
 {
     SetPropertyValue(name, MaterialPropertyType::Mat4, matrix);
+}
+
+void InxMaterial::SetMatrix(const std::string &name, const glm::mat3 &matrix)
+{
+    SetPropertyValue(name, MaterialPropertyType::Mat3, matrix);
 }
 
 std::string InxMaterial::RequireTextureGuid(const std::string &textureGuid, bool allowRenderTexture)
@@ -799,7 +942,7 @@ void InxMaterial::SetRenderTexture(const std::string &name, std::shared_ptr<rhi:
     m_runtimeTextureOverrides.insert(name);
     m_textureAssetsPending = true;
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
 }
 
 std::shared_ptr<rhi::RenderTexture> InxMaterial::GetRenderTexture(const std::string &name) const
@@ -815,28 +958,14 @@ void InxMaterial::SetBuffer(const std::string &name, std::shared_ptr<rhi::Comput
     if (!buffer) {
         if (m_buffers.erase(name) != 0) {
             m_propertiesDirty = true;
-            ++m_version;
+            AdvanceAuthorVersion();
         }
         return;
     }
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    const ShaderProgram *program = GetPassShaderProgram(ShaderCompileTarget::Forward);
-    if (program) {
-        const auto binding =
-            std::find_if(program->GetDescriptorBindings().begin(), program->GetDescriptorBindings().end(),
-                         [&](const MergedDescriptorBinding &candidate) {
-                             return candidate.set == 0 && candidate.name == name &&
-                                    candidate.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                         });
-        if (binding == program->GetDescriptorBindings().end())
-            throw std::invalid_argument("material shader has no storage buffer named '" + name + "'");
-    }
-#else
-    throw std::logic_error("material storage buffers require a renderer with material buffer support");
-#endif
+    ValidateMaterialBufferBinding(*this, name, *buffer);
     m_buffers[name] = std::move(buffer);
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
 }
 
 std::shared_ptr<rhi::ComputeBuffer> InxMaterial::GetBuffer(const std::string &name) const
@@ -849,17 +978,43 @@ void InxMaterial::PublishTextureAssets(std::unordered_map<std::string, std::shar
 {
     for (const auto &name : m_runtimeTextureOverrides)
         textures[name] = m_renderTextures.at(name);
-    if (textures != m_renderTextures) {
+    const bool changed = (textures != m_renderTextures);
+    if (changed) {
         m_renderTextures = std::move(textures);
         MarkPropertiesDirty();
         ++m_version;
         ++m_derivedVersion;
     }
     m_textureAssetsPending = false;
+    if (changed)
+        NotifyPresentationContentChanged();
+}
+
+std::unordered_set<std::string> InxMaterial::ResolveRenderTextureAssets(
+    const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load)
+{
+    auto *database = AssetRegistry::Instance().GetAssetDatabase();
+    std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures;
+    std::unordered_set<std::string> dependencies;
+    for (const auto &[name, property] : GetAllProperties()) {
+        if (property.type != MaterialPropertyType::Texture2D || HasRuntimeTextureOverride(name))
+            continue;
+        const auto &guid = std::get<std::string>(property.value);
+        if (guid.empty() || IsBuiltinTextureToken(guid))
+            continue;
+        dependencies.insert(guid);
+        const auto metadata = database ? database->GetMetaByGuid(guid) : nullptr;
+        if (metadata && metadata->GetResourceType() == ResourceType::RenderTexture)
+            textures.emplace(name, load(guid));
+    }
+    PublishTextureAssets(std::move(textures));
+    return dependencies;
 }
 
 void InxMaterial::InvalidateTextureAssets(const std::string &guid, bool deleted)
 {
+    if (m_isRenderPublication)
+        return;
     ++m_textureAssetRevision;
     // Modified assets publish into their existing graphics owner. Keep that
     // lease until resolution publishes the complete new binding set.
@@ -906,7 +1061,7 @@ void InxMaterial::SetTextureGuid(const std::string &name, const std::string &tex
     m_properties[name] =
         MaterialProperty{name, MaterialPropertyType::Texture2D, validatedGuid, hdr, range, textureDefault};
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
 
     PublishDependencies();
 }
@@ -917,7 +1072,7 @@ void InxMaterial::ClearTexture(const std::string &name)
     m_textureAssetsPending = true;
     if (m_renderTextures.erase(name)) {
         m_propertiesDirty = true;
-        ++m_version;
+        AdvanceAuthorVersion();
     }
     auto it = m_properties.find(name);
     if (it != m_properties.end() && it->second.type == MaterialPropertyType::Texture2D) {
@@ -929,7 +1084,7 @@ void InxMaterial::ClearTexture(const std::string &name)
             return;
         it->second.value = std::string{};
         m_propertiesDirty = true;
-        ++m_version;
+        AdvanceAuthorVersion();
         PublishDependencies();
     }
 }
@@ -948,9 +1103,10 @@ bool InxMaterial::RemoveProperty(const std::string &name)
         m_rendererMaterialOverrides->properties.insert(name);
         m_rendererMaterialOverrides->samplers.insert(name);
     }
+    InvalidateShaderSelection();
     m_properties.erase(it);
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
     PublishDependencies();
     return true;
 }
@@ -985,6 +1141,10 @@ std::string_view InxMaterial::GetTextureDefault(const std::string &name) const
 
 bool InxMaterial::SynchronizeShaderPropertyDefaults(const ShaderProgramArtifact &artifact)
 {
+    if (m_isRenderPublication)
+        return false;
+    if (m_selectedShaderArtifact && m_selectedShaderArtifact->key != artifact.key)
+        InvalidateShaderSelection();
     bool changed = false;
     std::vector<std::string> propertyOrder;
     propertyOrder.reserve(artifact.properties.size());
@@ -1061,8 +1221,11 @@ size_t InxMaterial::GetPipelineHash() const
     auto hashCombine = [&hash](size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
 
     // Path hints are recovery metadata and do not create distinct pipelines.
-    hashCombine(std::hash<std::string>{}(m_vertexShader.StableKey()));
-    hashCombine(std::hash<std::string>{}(m_fragmentShader.StableKey()));
+    const auto hashShader = [](const ShaderAssetReference &shader) {
+        return std::hash<std::string>{}(shader.guid.empty() ? shader.shaderId : shader.guid);
+    };
+    hashCombine(hashShader(m_vertexShader));
+    hashCombine(hashShader(m_fragmentShader));
 
     // Hash render state
     hashCombine(m_renderState.Hash());
@@ -1075,6 +1238,8 @@ void InxMaterial::ApplyShaderRenderMeta(const std::string &cullMode, const std::
                                         const std::string &passTag, const std::string &stencil,
                                         const std::string &alphaClip)
 {
+    if (m_isRenderPublication)
+        return;
     float threshold = 0.0f;
     const bool alphaEnabled = !alphaClip.empty() && alphaClip != "off" && !HasOverride(RenderStateOverride::AlphaClip);
     if (alphaEnabled) {
@@ -1215,6 +1380,7 @@ void InxMaterial::ApplyShaderRenderMeta(const std::string &cullMode, const std::
     // stable, even when normalized defaults differ from RenderState{}.
     changed = !(previousState == m_renderState) || previousPassTag != m_passTag;
     if (changed) {
+        InvalidateShaderSelection();
         m_pipelineDirty = true;
         ++m_version;
         NotifyRoutingChanged();
@@ -1225,7 +1391,7 @@ void InxMaterial::ApplyShaderRenderMeta(const std::string &cullMode, const std::
 void InxMaterial::SyncAlphaClipProperty()
 {
     float value = m_renderState.alphaClipEnabled ? m_renderState.alphaClipThreshold : 0.0f;
-    SetFloat("_AlphaClipThreshold", value);
+    SetFloat("_alpha_clip_threshold", value);
 }
 
 nlohmann::json InxMaterial::SerializeDocument() const
@@ -1295,14 +1461,18 @@ nlohmann::json InxMaterial::SerializeDocument() const
     json props = json::object();
     for (const auto &[propName, prop] : m_properties) {
         // Preserve sparse authored documents so defaults continue to follow the shader.
-        if (propName == "_AlphaClipThreshold" || prop.inheritsShaderDefault)
+        if (propName == "_alpha_clip_threshold" || prop.inheritsShaderDefault)
             continue;
         json propJson;
         propJson["type"] = static_cast<int>(prop.type);
         if (prop.hdr)
             propJson["hdr"] = true;
-        if (prop.range)
-            propJson["range"] = {(*prop.range)[0], (*prop.range)[1]};
+        if (prop.range) {
+            if (prop.type == MaterialPropertyType::Int)
+                propJson["range"] = {static_cast<int64_t>((*prop.range)[0]), static_cast<int64_t>((*prop.range)[1])};
+            else
+                propJson["range"] = {(*prop.range)[0], (*prop.range)[1]};
+        }
 
         switch (prop.type) {
         case MaterialPropertyType::Float:
@@ -1327,6 +1497,20 @@ nlohmann::json InxMaterial::SerializeDocument() const
         case MaterialPropertyType::Int:
             propJson["value"] = std::get<int>(prop.value);
             break;
+        case MaterialPropertyType::Bool:
+            propJson["value"] = std::get<bool>(prop.value);
+            break;
+        case MaterialPropertyType::UInt:
+            propJson["value"] = std::get<uint32_t>(prop.value);
+            break;
+        case MaterialPropertyType::Mat3: {
+            const auto &matrix = std::get<glm::mat3>(prop.value);
+            propJson["value"] = json::array();
+            for (glm::length_t column = 0; column < 3; ++column)
+                for (glm::length_t row = 0; row < 3; ++row)
+                    propJson["value"].push_back(matrix[column][row]);
+            break;
+        }
         case MaterialPropertyType::Mat4: {
             auto m = std::get<glm::mat4>(prop.value);
             json matArr = json::array();
@@ -1370,10 +1554,101 @@ nlohmann::json InxMaterial::SerializeDocument() const
         j["textureSamplers"] = std::move(samplers);
     }
 
-    if (!m_shaderPropertyOrder.empty())
-        j["_shader_property_order"] = m_shaderPropertyOrder;
+    // Derived shader defaults are absent from a sparse authored document.
+    // Its order describes only the properties actually written with it.
+    auto authoredOrder = json::array();
+    for (const auto &name : m_shaderPropertyOrder)
+        if (props.contains(name))
+            authoredOrder.push_back(name);
+    if (!authoredOrder.empty())
+        j["_shader_property_order"] = std::move(authoredOrder);
 
     return j;
+}
+
+nlohmann::json InxMaterial::SerializeAuthoringDocument() const
+{
+    if (m_previewOverlays.empty())
+        return SerializeDocument();
+    InxMaterial baseSnapshot;
+    const auto &base = m_previewOverlays.front();
+    baseSnapshot.m_name = base.name;
+    baseSnapshot.m_builtin = m_builtin;
+    baseSnapshot.m_vertexShader = base.vertexShader;
+    baseSnapshot.m_fragmentShader = base.fragmentShader;
+    baseSnapshot.m_passTag = base.passTag;
+    baseSnapshot.m_renderState = base.renderState;
+    baseSnapshot.m_renderStateOverrides = base.renderStateOverrides;
+    baseSnapshot.m_properties = base.properties;
+    baseSnapshot.m_textureSamplers = base.textureSamplers;
+    baseSnapshot.m_shaderPropertyOrder = base.shaderPropertyOrder;
+    return baseSnapshot.SerializeDocument();
+}
+
+void InxMaterial::BeginPreviewOverlay()
+{
+    if (m_isRenderPublication)
+        return;
+    PreviewOverlayFrame frame;
+    frame.name = m_name;
+    frame.vertexShader = m_vertexShader;
+    frame.fragmentShader = m_fragmentShader;
+    frame.passTag = m_passTag;
+    frame.renderState = m_renderState;
+    frame.renderStateOverrides = m_renderStateOverrides;
+    frame.properties = m_properties;
+    frame.textureSamplers = m_textureSamplers;
+    frame.shaderPropertyOrder = m_shaderPropertyOrder;
+    frame.version = m_version;
+    frame.derivedVersion = m_derivedVersion;
+    m_previewOverlays.push_back(std::move(frame));
+}
+
+void InxMaterial::EndPreviewOverlay(bool commit)
+{
+    if (m_previewOverlays.empty())
+        return;
+    PreviewOverlayFrame frame = std::move(m_previewOverlays.back());
+    m_previewOverlays.pop_back();
+    if (commit)
+        return;
+
+    const bool shaderSwitched = !ReferencesSameShader(m_vertexShader, frame.vertexShader) ||
+                                !ReferencesSameShader(m_fragmentShader, frame.fragmentShader);
+    if (shaderSwitched)
+        InvalidateShaderSelection();
+    m_name = std::move(frame.name);
+    m_vertexShader = std::move(frame.vertexShader);
+    m_fragmentShader = std::move(frame.fragmentShader);
+    m_passTag = std::move(frame.passTag);
+    m_renderState = frame.renderState;
+    m_renderStateOverrides = frame.renderStateOverrides;
+    m_properties = std::move(frame.properties);
+    m_textureSamplers = std::move(frame.textureSamplers);
+    m_shaderPropertyOrder = std::move(frame.shaderPropertyOrder);
+    m_textureAssetsPending = true;
+    for (auto it = m_renderTextures.begin(); it != m_renderTextures.end();) {
+        const auto property = m_properties.find(it->first);
+        if (!HasRuntimeTextureOverride(it->first) || property == m_properties.end() ||
+            property->second.type != MaterialPropertyType::Texture2D) {
+            m_runtimeTextureOverrides.erase(it->first);
+            it = m_renderTextures.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    m_pipelineDirty = true;
+    m_propertiesDirty = true;
+    AdvanceAuthorVersion();
+    NotifyRoutingChanged();
+    TrackRuntimeShaderReferences();
+    PublishDependencies();
+}
+
+void InxMaterial::ClearPreviewOverlays(bool commit)
+{
+    while (!m_previewOverlays.empty())
+        EndPreviewOverlay(commit);
 }
 
 std::string InxMaterial::Serialize() const
@@ -1394,7 +1669,7 @@ bool InxMaterial::SaveToFile() const
         return false;
     }
     try {
-        const std::string jsonStr = Serialize() + '\n';
+        const std::string jsonStr = SerializeAuthoringDocument().dump(2) + '\n';
         DocumentStore::Instance().WriteAndWait(m_filePath, jsonStr);
         INXLOG_DEBUG("InxMaterial::SaveToFile: Saved material '", m_name, "' to '", m_filePath, "'");
         return true;
@@ -1413,7 +1688,7 @@ bool InxMaterial::SaveToFile(const std::string &path)
         return false;
     }
     try {
-        const std::string jsonStr = Serialize() + '\n';
+        const std::string jsonStr = SerializeAuthoringDocument().dump(2) + '\n';
         DocumentStore::Instance().WriteAndWait(path, jsonStr);
 
         // Update stored file path
@@ -1437,9 +1712,89 @@ bool InxMaterial::Deserialize(const std::string &jsonStr)
     }
 }
 
+ShaderAssetReference InxMaterial::ResolveShaderReference(ShaderAssetReference reference, const char *stage)
+{
+    if (!reference.guid.empty() || !reference.pathHint.empty())
+        return reference;
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    if (auto *database = AssetRegistry::Instance().GetAssetDatabase()) {
+        const auto path = database->FindShaderPathById(reference.shaderId, stage);
+        if (asset_formats::FindShaderSourceKind(path))
+            reference = {database->GetGuidFromPath(path), reference.shaderId, path};
+    }
+#endif
+    return reference;
+}
+
+void InxMaterial::SetShader(const std::string &name)
+{
+    auto fragment = ResolveShaderReference({"", name, ""}, "fragment");
+    ShaderAssetReference vertex{"", fragment.guid.empty() ? name : infernux::kStandardVertexShaderId, ""};
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    if (!fragment.guid.empty()) {
+        const auto metadata = AssetRegistry::Instance().GetAssetDatabase()->GetMetaByGuid(fragment.guid);
+        if (metadata->GetDataAs<std::string>("shader_domain") != "mesh")
+            vertex = {};
+    }
+#endif
+    if (m_vertexShader == vertex && m_fragmentShader == fragment)
+        return;
+    const bool switched =
+        !ReferencesSameShader(m_vertexShader, vertex) || !ReferencesSameShader(m_fragmentShader, fragment);
+    InvalidateShaderSelection();
+    m_vertexShader = vertex;
+    m_fragmentShader = std::move(fragment);
+    TrackRuntimeShaderReferences();
+    if (switched)
+        ResetRenderStateAuthorship();
+    m_pipelineDirty = true;
+    AdvanceAuthorVersion();
+    NotifyRoutingChanged();
+    PublishDependencies();
+}
+
+void InxMaterial::SetFragShader(const std::string &name)
+{
+    SetFragShaderReference({"", name, ""});
+}
+
+void InxMaterial::ReportShaderProgramError(const std::string &message)
+{
+    if (!m_shaderProgramDiagnostic)
+        m_shaderProgramDiagnostic = std::make_shared<OwnedDiagnostic>(
+            InxLog::GetInstance().CreateOwnedDiagnostic("material.shader-program", m_runtimeKey));
+    const auto &source = m_fragmentShader.pathHint.empty() ? m_filePath : m_fragmentShader.pathHint;
+    m_shaderProgramDiagnostic->Set(LOG_ERROR, "Material '" + m_name + "': " + message, source);
+}
+
+void InxMaterial::PrepareShaderDefaults()
+{
+    if (m_isRenderPublication)
+        return;
+    auto &registry = AssetRegistry::Instance();
+    const auto &fragment = GetFragShaderReference();
+    if (!fragment.guid.empty() &&
+        asset_formats::FindShaderSourceKind(registry.GetAssetDatabase()->GetPathFromGuid(fragment.guid))) {
+        const auto shader = registry.LoadAsset<ShaderAsset>(fragment.guid, ResourceType::Shader);
+        if (!shader)
+            return;
+        const auto vertex = m_vertexShader.guid.empty()
+                                ? nullptr
+                                : registry.LoadAsset<ShaderAsset>(m_vertexShader.guid, ResourceType::Shader);
+        const auto prepared =
+            ShaderLoader::PrepareMaterialProgram(shader, vertex, GetShaderStages(), registry.GetAssetDatabase());
+        if (prepared->program) {
+            SynchronizeShaderPropertyDefaults(*prepared->program);
+            const auto &meta = shader->renderMeta;
+            ApplyShaderRenderMeta(meta.cullMode, meta.depthWrite, meta.depthTest, meta.blend, meta.queue, meta.passTag,
+                                  meta.stencil, meta.alphaClip);
+        }
+    }
+}
+
 void InxMaterial::TrackRuntimeShaderReferences()
 {
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     // Asset materials are already owned by the asset registry. This weak
     // enrollment covers runtime instances without extending their lifetime.
     if (m_guid.empty() && (!m_vertexShader.guid.empty() || !m_fragmentShader.guid.empty())) {
@@ -1456,7 +1811,10 @@ void InxMaterial::TrackRuntimeShaderReferences()
 bool InxMaterial::DeserializeDocument(const nlohmann::json &document)
 {
     InxMaterial staged(*this);
-    if (!staged.ApplyDocument(document)) {
+    try {
+        staged.ApplyDocument(document);
+    } catch (const std::exception &error) {
+        INXLOG_ERROR_INTERNAL("Invalid material document: ", error.what());
         return false;
     }
     if (m_rendererMaterialOverrides) {
@@ -1499,6 +1857,7 @@ void InxMaterial::PublishDocument(InxMaterial &&staged, bool keepRuntimeBuffers)
     if (!keepRuntimeBuffers || !ReferencesSameShader(m_vertexShader, staged.m_vertexShader) ||
         !ReferencesSameShader(m_fragmentShader, staged.m_fragmentShader))
         m_buffers.clear();
+    InvalidateShaderSelection();
     m_name = std::move(staged.m_name);
     m_builtin = staged.m_builtin;
     m_vertexShader = std::move(staged.m_vertexShader);
@@ -1523,160 +1882,169 @@ void InxMaterial::PublishDocument(InxMaterial &&staged, bool keepRuntimeBuffers)
     }
     m_pipelineDirty = true;
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
     NotifyRoutingChanged();
     TrackRuntimeShaderReferences();
     PublishDependencies();
 }
 
-bool InxMaterial::ApplyDocument(const nlohmann::json &document)
+void InxMaterial::ApplyDocument(const nlohmann::json &document)
 {
-    try {
-        material_document_validation::ValidateMaterialDocument(document);
-        const json &j = document;
-        m_name = j["name"].get<std::string>();
-        m_builtin = j["builtin"].get<bool>();
+    InvalidateShaderSelection();
+    material_document_validation::ValidateMaterialDocument(document);
+    const json &j = document;
+    m_name = j["name"].get<std::string>();
+    m_builtin = j["builtin"].get<bool>();
 
-        const auto &shaders = j["shaders"];
-        m_vertexShader = DeserializeShaderReference(shaders["vertex"]);
-        m_fragmentShader = DeserializeShaderReference(shaders["fragment"]);
+    const auto &shaders = j["shaders"];
+    m_vertexShader = ResolveShaderReference(DeserializeShaderReference(shaders["vertex"]), "vertex");
+    m_fragmentShader = ResolveShaderReference(DeserializeShaderReference(shaders["fragment"]), "fragment");
 
-        const auto &rs = j["renderState"];
-        m_renderState.cullMode = static_cast<MaterialCullMode>(rs["cullMode"].get<int>());
-        m_renderState.frontFace = static_cast<MaterialFrontFace>(rs["frontFace"].get<int>());
-        m_renderState.polygonMode = static_cast<MaterialPolygonMode>(rs["polygonMode"].get<int>());
-        m_renderState.lineWidth = rs["lineWidth"].get<float>();
-        m_renderState.depthBiasEnable = rs["depthBiasEnable"].get<bool>();
-        m_renderState.depthBiasConstantFactor = rs["depthBiasConstantFactor"].get<float>();
-        m_renderState.depthBiasSlopeFactor = rs["depthBiasSlopeFactor"].get<float>();
-        m_renderState.depthBiasClamp = rs["depthBiasClamp"].get<float>();
-        m_renderState.topology = static_cast<MaterialPrimitiveTopology>(rs["topology"].get<int>());
-        m_renderState.depthTestEnable = rs["depthTestEnable"].get<bool>();
-        m_renderState.depthWriteEnable = rs["depthWriteEnable"].get<bool>();
-        m_renderState.depthCompareOp = static_cast<MaterialCompareOp>(rs["depthCompareOp"].get<int>());
-        m_renderState.blendEnable = rs["blendEnable"].get<bool>();
-        m_renderState.srcColorBlendFactor = static_cast<MaterialBlendFactor>(rs["srcColorBlendFactor"].get<int>());
-        m_renderState.dstColorBlendFactor = static_cast<MaterialBlendFactor>(rs["dstColorBlendFactor"].get<int>());
-        m_renderState.colorBlendOp = static_cast<MaterialBlendOp>(rs["colorBlendOp"].get<int>());
-        m_renderState.srcAlphaBlendFactor = static_cast<MaterialBlendFactor>(rs["srcAlphaBlendFactor"].get<int>());
-        m_renderState.dstAlphaBlendFactor = static_cast<MaterialBlendFactor>(rs["dstAlphaBlendFactor"].get<int>());
-        m_renderState.alphaBlendOp = static_cast<MaterialBlendOp>(rs["alphaBlendOp"].get<int>());
-        m_renderState.alphaClipEnabled = rs["alphaClipEnabled"].get<bool>();
-        m_renderState.alphaClipThreshold = rs["alphaClipThreshold"].get<float>();
-        m_renderState.renderQueue = rs["renderQueue"].get<int32_t>();
-        m_renderState.stencilTestEnable = rs["stencilTestEnable"].get<bool>();
-        m_renderState.stencilFront = {};
-        m_renderState.stencilBack = {};
-        if (m_renderState.stencilTestEnable) {
-            const auto jsonToStencilOp = [](const json &state) {
-                MaterialStencilOpState result{};
-                result.failOp = static_cast<MaterialStencilOp>(state["failOp"].get<int>());
-                result.passOp = static_cast<MaterialStencilOp>(state["passOp"].get<int>());
-                result.depthFailOp = static_cast<MaterialStencilOp>(state["depthFailOp"].get<int>());
-                result.compareOp = static_cast<MaterialCompareOp>(state["compareOp"].get<int>());
-                result.compareMask = state["compareMask"].get<uint32_t>();
-                result.writeMask = state["writeMask"].get<uint32_t>();
-                result.reference = state["reference"].get<uint32_t>();
-                return result;
-            };
-            m_renderState.stencilFront = jsonToStencilOp(rs["stencilFront"]);
-            m_renderState.stencilBack = jsonToStencilOp(rs["stencilBack"]);
-        }
-
-        m_passTag = j.value("passTag", std::string());
-        m_renderStateOverrides = j.value("renderStateOverrides", uint32_t{0});
-        m_shaderPropertyOrder = j.value("_shader_property_order", std::vector<std::string>{});
-
-        m_properties.clear();
-        for (const auto &[propName, propJson] : j["properties"].items()) {
-            const int typeValue = propJson["type"].get<int>();
-            MaterialProperty prop;
-            prop.name = propName;
-            prop.type = static_cast<MaterialPropertyType>(typeValue);
-            prop.hdr = propJson.value("hdr", false);
-            if (propJson.contains("range")) {
-                const auto &range = propJson["range"];
-                prop.range = std::array<double, 2>{range[0].get<double>(), range[1].get<double>()};
-            }
-
-            switch (prop.type) {
-            case MaterialPropertyType::Float:
-                prop.value = propJson["value"].get<float>();
-                break;
-            case MaterialPropertyType::Float2: {
-                const auto &value = propJson["value"];
-                prop.value = glm::vec2(value[0].get<float>(), value[1].get<float>());
-                break;
-            }
-            case MaterialPropertyType::Float3: {
-                const auto &value = propJson["value"];
-                prop.value = glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
-                break;
-            }
-            case MaterialPropertyType::Float4:
-            case MaterialPropertyType::Color: {
-                const auto &value = propJson["value"];
-                prop.value = glm::vec4(value[0].get<float>(), value[1].get<float>(), value[2].get<float>(),
-                                       value[3].get<float>());
-                break;
-            }
-            case MaterialPropertyType::Int:
-                prop.value = propJson["value"].get<int>();
-                break;
-            case MaterialPropertyType::Mat4: {
-                glm::mat4 m;
-                const auto &value = propJson["value"];
-                for (int i = 0; i < 4; i++) {
-                    for (int k = 0; k < 4; k++) {
-                        m[i][k] = value[i * 4 + k].get<float>();
-                    }
-                }
-                prop.value = m;
-                break;
-            }
-            case MaterialPropertyType::Texture2D:
-                // A durable material reference survives deletion of its target.
-                // Keep the GUID so Undo/reimport can reconnect it and the
-                // Inspector can present a recoverable Missing Texture field.
-                // Interactive assignment remains strict in SetTextureGuid().
-                prop.value = RestoreTextureGuidReference(propJson["guid"].get<std::string>());
-                break;
-            case MaterialPropertyType::FloatArray:
-                prop.value = propJson["value"].get<std::vector<float>>();
-                break;
-            case MaterialPropertyType::Float4Array: {
-                std::vector<glm::vec4> values;
-                for (const auto &value : propJson["value"])
-                    values.emplace_back(value[0].get<float>(), value[1].get<float>(), value[2].get<float>(),
-                                        value[3].get<float>());
-                prop.value = std::move(values);
-                break;
-            }
-            }
-            m_properties[propName] = std::move(prop);
-        }
-
-        m_textureSamplers.clear();
-        if (j.contains("textureSamplers")) {
-            for (const auto &[name, value] : j["textureSamplers"].items()) {
-                MaterialTextureSampler sampler;
-                sampler.minFilter = static_cast<MaterialSamplerFilter>(value.at("minFilter").get<uint32_t>());
-                sampler.magFilter = static_cast<MaterialSamplerFilter>(value.at("magFilter").get<uint32_t>());
-                sampler.mipFilter = static_cast<MaterialSamplerFilter>(value.at("mipFilter").get<uint32_t>());
-                sampler.addressU = static_cast<MaterialSamplerAddress>(value.at("addressU").get<uint32_t>());
-                sampler.addressV = static_cast<MaterialSamplerAddress>(value.at("addressV").get<uint32_t>());
-                sampler.addressW = static_cast<MaterialSamplerAddress>(value.at("addressW").get<uint32_t>());
-                m_textureSamplers.emplace(name, sampler);
-            }
-        }
-
-        SyncAlphaClipProperty();
-
-        return true;
-    } catch (const std::exception &e) {
-        INXLOG_ERROR("Failed to deserialize material: ", e.what());
-        return false;
+    const auto &rs = j["renderState"];
+    m_renderState.cullMode = static_cast<MaterialCullMode>(rs["cullMode"].get<int>());
+    m_renderState.frontFace = static_cast<MaterialFrontFace>(rs["frontFace"].get<int>());
+    m_renderState.polygonMode = static_cast<MaterialPolygonMode>(rs["polygonMode"].get<int>());
+    m_renderState.lineWidth = rs["lineWidth"].get<float>();
+    m_renderState.depthBiasEnable = rs["depthBiasEnable"].get<bool>();
+    m_renderState.depthBiasConstantFactor = rs["depthBiasConstantFactor"].get<float>();
+    m_renderState.depthBiasSlopeFactor = rs["depthBiasSlopeFactor"].get<float>();
+    m_renderState.depthBiasClamp = rs["depthBiasClamp"].get<float>();
+    m_renderState.topology = static_cast<MaterialPrimitiveTopology>(rs["topology"].get<int>());
+    m_renderState.depthTestEnable = rs["depthTestEnable"].get<bool>();
+    m_renderState.depthWriteEnable = rs["depthWriteEnable"].get<bool>();
+    m_renderState.depthCompareOp = static_cast<MaterialCompareOp>(rs["depthCompareOp"].get<int>());
+    m_renderState.blendEnable = rs["blendEnable"].get<bool>();
+    m_renderState.srcColorBlendFactor = static_cast<MaterialBlendFactor>(rs["srcColorBlendFactor"].get<int>());
+    m_renderState.dstColorBlendFactor = static_cast<MaterialBlendFactor>(rs["dstColorBlendFactor"].get<int>());
+    m_renderState.colorBlendOp = static_cast<MaterialBlendOp>(rs["colorBlendOp"].get<int>());
+    m_renderState.srcAlphaBlendFactor = static_cast<MaterialBlendFactor>(rs["srcAlphaBlendFactor"].get<int>());
+    m_renderState.dstAlphaBlendFactor = static_cast<MaterialBlendFactor>(rs["dstAlphaBlendFactor"].get<int>());
+    m_renderState.alphaBlendOp = static_cast<MaterialBlendOp>(rs["alphaBlendOp"].get<int>());
+    m_renderState.alphaClipEnabled = rs["alphaClipEnabled"].get<bool>();
+    m_renderState.alphaClipThreshold = rs["alphaClipThreshold"].get<float>();
+    m_renderState.renderQueue = rs["renderQueue"].get<int32_t>();
+    m_renderState.stencilTestEnable = rs["stencilTestEnable"].get<bool>();
+    m_renderState.stencilFront = {};
+    m_renderState.stencilBack = {};
+    if (m_renderState.stencilTestEnable) {
+        const auto jsonToStencilOp = [](const json &state) {
+            MaterialStencilOpState result{};
+            result.failOp = static_cast<MaterialStencilOp>(state["failOp"].get<int>());
+            result.passOp = static_cast<MaterialStencilOp>(state["passOp"].get<int>());
+            result.depthFailOp = static_cast<MaterialStencilOp>(state["depthFailOp"].get<int>());
+            result.compareOp = static_cast<MaterialCompareOp>(state["compareOp"].get<int>());
+            result.compareMask = state["compareMask"].get<uint32_t>();
+            result.writeMask = state["writeMask"].get<uint32_t>();
+            result.reference = state["reference"].get<uint32_t>();
+            return result;
+        };
+        m_renderState.stencilFront = jsonToStencilOp(rs["stencilFront"]);
+        m_renderState.stencilBack = jsonToStencilOp(rs["stencilBack"]);
     }
+
+    m_passTag = j.value("passTag", std::string());
+    m_renderStateOverrides = j.value("renderStateOverrides", uint32_t{0});
+    m_shaderPropertyOrder = j.value("_shader_property_order", std::vector<std::string>{});
+
+    m_properties.clear();
+    for (const auto &[propName, propJson] : j["properties"].items()) {
+        const int typeValue = propJson["type"].get<int>();
+        MaterialProperty prop;
+        prop.name = propName;
+        prop.type = static_cast<MaterialPropertyType>(typeValue);
+        prop.hdr = propJson.value("hdr", false);
+        if (propJson.contains("range")) {
+            const auto &range = propJson["range"];
+            prop.range = std::array<double, 2>{range[0].get<double>(), range[1].get<double>()};
+        }
+
+        switch (prop.type) {
+        case MaterialPropertyType::Float:
+            prop.value = propJson["value"].get<float>();
+            break;
+        case MaterialPropertyType::Float2: {
+            const auto &value = propJson["value"];
+            prop.value = glm::vec2(value[0].get<float>(), value[1].get<float>());
+            break;
+        }
+        case MaterialPropertyType::Float3: {
+            const auto &value = propJson["value"];
+            prop.value = glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
+            break;
+        }
+        case MaterialPropertyType::Float4:
+        case MaterialPropertyType::Color: {
+            const auto &value = propJson["value"];
+            prop.value =
+                glm::vec4(value[0].get<float>(), value[1].get<float>(), value[2].get<float>(), value[3].get<float>());
+            break;
+        }
+        case MaterialPropertyType::Int:
+            prop.value = propJson["value"].get<int>();
+            break;
+        case MaterialPropertyType::Bool:
+            prop.value = propJson["value"].get<bool>();
+            break;
+        case MaterialPropertyType::UInt:
+            prop.value = propJson["value"].get<uint32_t>();
+            break;
+        case MaterialPropertyType::Mat3: {
+            glm::mat3 matrix;
+            const auto &value = propJson["value"];
+            for (glm::length_t column = 0; column < 3; ++column)
+                for (glm::length_t row = 0; row < 3; ++row)
+                    matrix[column][row] = value[column * 3 + row].get<float>();
+            prop.value = matrix;
+            break;
+        }
+        case MaterialPropertyType::Mat4: {
+            glm::mat4 m;
+            const auto &value = propJson["value"];
+            for (int i = 0; i < 4; i++) {
+                for (int k = 0; k < 4; k++) {
+                    m[i][k] = value[i * 4 + k].get<float>();
+                }
+            }
+            prop.value = m;
+            break;
+        }
+        case MaterialPropertyType::Texture2D:
+            // A durable material reference survives deletion of its target.
+            // Keep the GUID so Undo/reimport can reconnect it and the
+            // Inspector can present a recoverable Missing Texture field.
+            // Interactive assignment remains strict in SetTextureGuid().
+            prop.value = RestoreTextureGuidReference(propJson["guid"].get<std::string>());
+            break;
+        case MaterialPropertyType::FloatArray:
+            prop.value = propJson["value"].get<std::vector<float>>();
+            break;
+        case MaterialPropertyType::Float4Array: {
+            std::vector<glm::vec4> values;
+            for (const auto &value : propJson["value"])
+                values.emplace_back(value[0].get<float>(), value[1].get<float>(), value[2].get<float>(),
+                                    value[3].get<float>());
+            prop.value = std::move(values);
+            break;
+        }
+        }
+        m_properties[propName] = std::move(prop);
+    }
+
+    m_textureSamplers.clear();
+    if (j.contains("textureSamplers")) {
+        for (const auto &[name, value] : j["textureSamplers"].items()) {
+            MaterialTextureSampler sampler;
+            sampler.minFilter = static_cast<MaterialSamplerFilter>(value.at("minFilter").get<uint32_t>());
+            sampler.magFilter = static_cast<MaterialSamplerFilter>(value.at("magFilter").get<uint32_t>());
+            sampler.mipFilter = static_cast<MaterialSamplerFilter>(value.at("mipFilter").get<uint32_t>());
+            sampler.addressU = static_cast<MaterialSamplerAddress>(value.at("addressU").get<uint32_t>());
+            sampler.addressV = static_cast<MaterialSamplerAddress>(value.at("addressV").get<uint32_t>());
+            sampler.addressW = static_cast<MaterialSamplerAddress>(value.at("addressW").get<uint32_t>());
+            m_textureSamplers.emplace(name, sampler);
+        }
+    }
+
+    SyncAlphaClipProperty();
 }
 
 std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLit()
@@ -1684,8 +2052,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLit()
     auto material = std::make_shared<InxMaterial>("DefaultLit");
 
     // Use the shared standard vertex shader with the lit fragment shader.
-    material->SetVertShader("Standard");
-    material->SetFragShader("Lit");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/lit");
 
     // Default lit opaque render state
     RenderState state;
@@ -1697,18 +2065,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLit()
     state.renderQueue = 2000; // Opaque queue
     material->SetRenderState(state);
 
-    // Default properties from lit shader annotations
-    material->SetColor("baseColor", glm::vec4(1.0f, 1.0f, 1.0f, 1.0f));
-    material->SetFloat("metallic", 0.0f);
-    material->SetFloat("smoothness", 0.5f);
-    material->SetFloat("ambientOcclusion", 1.0f);
-    material->SetColor("emissionColor", glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));
-    material->SetFloat("normalScale", 1.0f);
-    material->SetFloat("specularHighlights", 1.0f);
-    material->SetVector4("metallicChannels", glm::vec4(1, 0, 0, 0));
-    material->SetVector4("smoothnessChannels", glm::vec4(1, 0, 0, 0));
-    material->SetFloat("smoothnessFromRoughness", 0.0f);
-    material->SetFloat("occlusionStrength", 1.0f);
+    material->PrepareShaderDefaults();
 
     // Mark as built-in (shader cannot be changed by user)
     material->SetBuiltin(true);
@@ -1721,8 +2078,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultUnlit()
     auto material = std::make_shared<InxMaterial>("DefaultUnlit");
 
     // Use the shared standard vertex shader with the unlit fragment shader.
-    material->SetVertShader("Standard");
-    material->SetFragShader("Unlit");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/unlit");
 
     // Default unlit opaque render state
     RenderState state;
@@ -1734,8 +2091,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultUnlit()
     state.renderQueue = 2000; // Opaque queue
     material->SetRenderState(state);
 
-    // Default property from shader annotation: baseColor
-    material->SetColor("baseColor", glm::vec4(1.0f, 1.0f, 1.0f, 1.0f));
+    material->PrepareShaderDefaults();
 
     return material;
 }
@@ -1743,8 +2099,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultUnlit()
 std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLineMaterial()
 {
     auto material = std::make_shared<InxMaterial>("DefaultLineMaterial");
-    material->SetVertShader("Standard");
-    material->SetFragShader("Unlit");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/unlit");
 
     // A camera-facing ribbon is not a closed surface: both windings must be
     // visible. Line colour alpha is carried per vertex, so the default also
@@ -1769,7 +2125,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLineMaterial()
     // of a trail that folds back on itself (reversed winding) and flicker the
     // live tip as its winding flips frame to frame.
     material->SetRenderState(state);
-    material->SetColor("baseColor", glm::vec4(1.0f));
+    material->PrepareShaderDefaults();
     material->SetBuiltin(true);
     return material;
 }
@@ -1777,26 +2133,9 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateDefaultLineMaterial()
 std::shared_ptr<InxMaterial> InxMaterial::CreateParticleSpriteMaterial()
 {
     auto material = std::make_shared<InxMaterial>("ParticleSpriteMaterial");
-    material->SetVertShader("Particle Sprite");
-    material->SetFragShader("Particle Unlit");
-
-    RenderState state;
-    state.cullMode = MaterialCullMode::None;
-    state.frontFace = MaterialFrontFace::Clockwise;
-    state.depthTestEnable = true;
-    state.depthWriteEnable = false;
-    state.blendEnable = true;
-    state.srcColorBlendFactor = MaterialBlendFactor::SourceAlpha;
-    state.dstColorBlendFactor = MaterialBlendFactor::OneMinusSourceAlpha;
-    state.colorBlendOp = MaterialBlendOp::Add;
-    state.srcAlphaBlendFactor = MaterialBlendFactor::One;
-    state.dstAlphaBlendFactor = MaterialBlendFactor::OneMinusSourceAlpha;
-    state.alphaBlendOp = MaterialBlendOp::Add;
-    state.renderQueue = 3000;
-    material->SetRenderState(state);
-    material->SetColor("baseColor", glm::vec4(1.0f));
-    material->SetTextureGuid("texSampler", "white");
-    material->SetFloat("softness", 0.18f);
+    material->SetVertShaderReference({});
+    material->SetFragShader("infernux/particle/unlit");
+    material->PrepareShaderDefaults();
     material->SetBuiltin(true);
     return material;
 }
@@ -1804,41 +2143,9 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateParticleSpriteMaterial()
 std::shared_ptr<InxMaterial> InxMaterial::CreateParticleSixWaySmokeMaterial()
 {
     auto material = std::make_shared<InxMaterial>("ParticleSixWaySmokeMaterial");
-    material->SetVertShader("Particle Sprite");
-    material->SetFragShader("Particle Six-Way Smoke");
-
-    RenderState state;
-    state.cullMode = MaterialCullMode::None;
-    state.frontFace = MaterialFrontFace::Clockwise;
-    state.depthTestEnable = true;
-    state.depthWriteEnable = false;
-    state.blendEnable = true;
-    state.srcColorBlendFactor = MaterialBlendFactor::One;
-    state.dstColorBlendFactor = MaterialBlendFactor::OneMinusSourceAlpha;
-    state.colorBlendOp = MaterialBlendOp::Add;
-    state.srcAlphaBlendFactor = MaterialBlendFactor::One;
-    state.dstAlphaBlendFactor = MaterialBlendFactor::OneMinusSourceAlpha;
-    state.alphaBlendOp = MaterialBlendOp::Add;
-    state.renderQueue = 3000;
-    material->SetRenderState(state);
-
-    material->SetColor("baseColor", glm::vec4(0.66f, 0.66f, 0.66f, 1.0f));
-    material->SetColor("emissionColor", glm::vec4(1.0f, 0.28f, 0.04f, 1.0f));
-    material->SetFloat("lightingIntensity", 1.0f);
-    material->SetFloat("ambientIntensity", 0.0f);
-    material->SetFloat("ambientSaturation", 0.0f);
-    material->SetFloat("emissionIntensity", 0.0f);
-    material->SetFloat("absorption", 0.5f);
-    material->SetFloat("alphaScale", 1.0f);
-    material->SetFloat("flipbookColumns", 1.0f);
-    material->SetFloat("flipbookRows", 1.0f);
-    material->SetFloat("flipbookFrameJitter", 0.0f);
-    material->SetFloat("flipbookFrameOffset", 0.0f);
-    material->SetFloat("fadeInFraction", 0.08f);
-    material->SetFloat("fadeOutStart", 0.68f);
-    material->SetFloat("densityClipThreshold", 0.025f);
-    material->SetTextureGuid("positiveAxesMap", "white");
-    material->SetTextureGuid("negativeAxesMap", "black");
+    material->SetVertShaderReference({});
+    material->SetFragShader("infernux/particle/six_way_smoke");
+    material->PrepareShaderDefaults();
     material->SetBuiltin(true);
     return material;
 }
@@ -1848,7 +2155,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateGizmoMaterial()
     auto material = std::make_shared<InxMaterial>("GizmoMaterial");
 
     // Use gizmo shader (simple unlit with vertex color)
-    material->SetShader("Gizmo");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/editor/gizmo");
 
     // Gizmo render state: no culling (double-sided), depth test, depth write
     RenderState state;
@@ -1859,6 +2167,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateGizmoMaterial()
     state.blendEnable = false;
     state.renderQueue = 20100; // Editor gizmo layer (20001-25000)
     material->SetRenderState(state);
+    material->PrepareShaderDefaults();
 
     return material;
 }
@@ -1867,7 +2176,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateGridMaterial()
 {
     auto material = std::make_shared<InxMaterial>("GridMaterial");
 
-    material->SetShader("Grid");
+    material->SetVertShader("infernux/editor/grid_vertex");
+    material->SetFragShader("infernux/editor/grid");
 
     // Grid render state: double-sided, alpha-blended, depth test but no depth write
     RenderState state;
@@ -1895,9 +2205,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateGridMaterial()
     state.renderQueue = 20001; // Editor gizmo layer (20001-25000), renders after all user passes
     material->SetRenderState(state);
 
-    // Default fade distances
-    material->SetFloat("fadeStart", 15.0f);
-    material->SetFloat("fadeEnd", 80.0f);
+    material->PrepareShaderDefaults();
 
     material->SetBuiltin(true);
 
@@ -1909,7 +2217,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateEditorToolsMaterial()
     auto material = std::make_shared<InxMaterial>("EditorToolsMaterial");
 
     // Same gizmo shader: simple unlit with vertex color
-    material->SetShader("Gizmo");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/editor/gizmo");
 
     // Editor tools render state: always on top (no depth test), double-sided
     RenderState state;
@@ -1920,6 +2229,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateEditorToolsMaterial()
     state.blendEnable = false;
     state.renderQueue = 25001; // Editor tools layer (25001-30000)
     material->SetRenderState(state);
+    material->PrepareShaderDefaults();
 
     material->SetBuiltin(true);
 
@@ -1931,7 +2241,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateComponentGizmosMaterial()
     auto material = std::make_shared<InxMaterial>("ComponentGizmosMaterial");
 
     // Same gizmo shader: simple unlit with vertex color
-    material->SetShader("Gizmo");
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/editor/gizmo");
 
     // Component gizmos: depth-tested (occluded by scene geometry), double-sided, LINE topology
     RenderState state;
@@ -1943,6 +2254,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateComponentGizmosMaterial()
     state.blendEnable = false;
     state.renderQueue = 10000; // Component gizmos layer (10000-20000)
     material->SetRenderState(state);
+    material->PrepareShaderDefaults();
 
     material->SetBuiltin(true);
 
@@ -1983,7 +2295,7 @@ void InxMaterial::SetTextureSampler(const std::string &name, const MaterialTextu
         return;
     m_textureSamplers[name] = sampler;
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
 }
 
 const MaterialTextureSampler *InxMaterial::GetTextureSampler(const std::string &name) const noexcept
@@ -1999,7 +2311,7 @@ void InxMaterial::ClearTextureSampler(const std::string &name)
     if (m_textureSamplers.erase(name) == 0)
         return;
     m_propertiesDirty = true;
-    ++m_version;
+    AdvanceAuthorVersion();
 }
 
 void InxMaterial::SetFloatArray(const std::string &name, const std::vector<float> &values)
@@ -2021,8 +2333,8 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateSkyboxProceduralMaterial()
 {
     auto material = std::make_shared<InxMaterial>("SkyboxProcedural");
 
-    // Use the procedural skybox shader registered by ShaderInfo Name.
-    material->SetShader("Skybox Procedural");
+    material->SetVertShader("infernux/skybox/vertex");
+    material->SetFragShader("infernux/skybox/procedural");
 
     // Skybox render state:
     // - Cull back faces (the outside of the cube). In the LH coordinate system,
@@ -2042,12 +2354,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateSkyboxProceduralMaterial()
     state.renderQueue = EngineConfig::Get().skyboxQueue; // After all opaque/transparent, outside shadow caster range
     material->SetRenderState(state);
 
-    // Default sky properties matching the ShaderInfo property declaration.
-    // sRGB: zenith #6E7E9C, horizon #A6B9D0, ground #585858
-    material->SetColor("skyTopColor", glm::vec4(0.431f, 0.494f, 0.612f, 1.0f));
-    material->SetColor("skyHorizonColor", glm::vec4(0.651f, 0.725f, 0.816f, 1.0f));
-    material->SetColor("groundColor", glm::vec4(0.345f, 0.345f, 0.345f, 1.0f));
-    material->SetFloat("exposure", 1.0f);
+    material->PrepareShaderDefaults();
 
     material->SetBuiltin(true);
 
@@ -2058,10 +2365,10 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateErrorMaterial()
 {
     auto material = std::make_shared<InxMaterial>("ErrorMaterial");
 
-    // Use dedicated error shaders: unlit magenta-black checkerboard pattern.
-    // These shaders are self-contained (no material UBO, no textures) and
-    // output a procedural checkerboard using world-position + UV.
-    material->SetShader("Error");
+    // The normal surface program supplies the same checker in visible,
+    // picking, depth, shadow and deferred passes.
+    material->SetVertShader(infernux::kStandardVertexShaderId);
+    material->SetFragShader("infernux/internal/error");
 
     // Double-sided so the error pattern is visible from all angles
     RenderState state;
@@ -2073,6 +2380,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CreateErrorMaterial()
     state.renderQueue = 2000; // Opaque queue
     material->SetRenderState(state);
 
+    material->PrepareShaderDefaults();
     material->SetBuiltin(true);
 
     return material;
@@ -2098,6 +2406,7 @@ std::shared_ptr<InxMaterial> InxMaterial::Clone() const
     // Deep copy shader identity
     clone->m_vertexShader = m_vertexShader;
     clone->m_fragmentShader = m_fragmentShader;
+    clone->m_selectedShaderArtifact = m_selectedShaderArtifact;
     clone->m_passTag = m_passTag;
 
     // Deep copy render state & overrides
@@ -2107,12 +2416,15 @@ std::shared_ptr<InxMaterial> InxMaterial::Clone() const
     // Deep copy all properties (floats, vecs, colors, texture GUIDs, etc.)
     // Texture references are GUIDs (strings) — shared by value, same as Unity.
     clone->m_properties = m_properties;
+    clone->m_shaderPropertyOrder = m_shaderPropertyOrder;
     clone->m_textureSamplers = m_textureSamplers;
     clone->m_renderTextures = m_renderTextures;
     clone->m_buffers = m_buffers;
     clone->m_runtimeTextureOverrides = m_runtimeTextureOverrides;
+    clone->m_textureAssetsPending = m_textureAssetsPending;
+    clone->m_textureAssetRevision = m_textureAssetRevision;
 
-    // GPU-transient state is NOT copied — lazily recreated by the renderer.
+    // The renderer recreates GPU resources on demand for the copy.
     // m_passPipelines[] are already default-initialized (VK_NULL_HANDLE).
     // m_uboBuffer etc. are already default-initialized (VK_NULL_HANDLE).
     clone->m_pipelineDirty = true;
@@ -2124,6 +2436,77 @@ std::shared_ptr<InxMaterial> InxMaterial::Clone() const
     return clone;
 }
 
+std::shared_ptr<InxMaterial> InxMaterial::CaptureRenderPublication() const
+{
+    if (m_isRenderPublication)
+        return std::const_pointer_cast<InxMaterial>(shared_from_this());
+    if (m_rejectedRenderPublication)
+        return m_rejectedRenderPublication;
+    auto cached = m_cachedRenderPublication.lock();
+    bool unchanged = cached && m_cachedRenderPublicationVersion == m_version &&
+                     cached->m_selectedShaderArtifact == m_selectedShaderArtifact &&
+                     cached->m_isDeleted == m_isDeleted && cached->m_buffers.size() == m_buffers.size() &&
+                     cached->m_renderTextureGenerations.size() == m_renderTextures.size();
+    for (const auto &[name, buffer] : m_buffers) {
+        if (!unchanged)
+            break;
+        const auto found = cached->m_buffers.find(name);
+        unchanged = found != cached->m_buffers.end() && bool(found->second) == bool(buffer) &&
+                    (!buffer || found->second->GetAllocation() == buffer->GetAllocation());
+    }
+    for (const auto &[name, texture] : m_renderTextures) {
+        if (!unchanged)
+            break;
+        const auto found = cached->m_renderTextureGenerations.find(name);
+        unchanged = found != cached->m_renderTextureGenerations.end() &&
+                    found->second == (texture ? texture->Acquire() : nullptr);
+    }
+    if (unchanged)
+        return cached;
+
+    // Do not use Clone(): runtime authoring clones enroll in asset-authoring
+    // rebases. A render publication must never be re-enrolled as an author.
+    auto next = std::make_shared<InxMaterial>();
+    next->m_name = m_name;
+    next->m_builtin = m_builtin;
+    next->m_vertexShader = m_vertexShader;
+    next->m_fragmentShader = m_fragmentShader;
+    next->m_selectedShaderArtifact = m_selectedShaderArtifact;
+    next->m_passTag = m_passTag;
+    next->m_renderState = m_renderState;
+    next->m_renderStateOverrides = kAllRenderStateOverrides;
+    next->m_properties = m_properties;
+    next->m_textureSamplers = m_textureSamplers;
+    next->m_shaderPropertyOrder = m_shaderPropertyOrder;
+    next->m_renderTextures = m_renderTextures;
+    next->m_runtimeTextureOverrides = m_runtimeTextureOverrides;
+    next->m_textureAssetsPending = false;
+    next->m_textureAssetRevision = m_textureAssetRevision;
+    next->m_isDeleted = m_isDeleted;
+    next->m_isRenderPublication = true;
+    // Existing ComputeBuffer reader protection gives World buffers actual
+    // COW content retention. Render-owned graph buffers are intentionally
+    // live endpoints: their producer executes on the renderer's clock.
+    for (const auto &[name, buffer] : m_buffers)
+        next->m_buffers.emplace(name,
+                                !buffer || buffer->GetAllocation()->IsGraphWritable() ? buffer : buffer->Freeze());
+    for (const auto &[name, texture] : m_renderTextures)
+        next->m_renderTextureGenerations.emplace(name, texture ? texture->Acquire() : nullptr);
+    m_cachedRenderPublicationVersion = m_version;
+    m_cachedRenderPublication = next;
+    return next;
+}
+
+std::shared_ptr<const rhi::RenderTextureGeneration>
+InxMaterial::GetRenderTextureGeneration(const std::string &name) const
+{
+    if (m_isRenderPublication) {
+        const auto found = m_renderTextureGenerations.find(name);
+        return found == m_renderTextureGenerations.end() ? nullptr : found->second;
+    }
+    const auto texture = GetRenderTexture(name);
+    return texture ? texture->Acquire() : nullptr;
+}
 std::shared_ptr<InxMaterial> InxMaterial::CloneRendererInstance() const
 {
     auto instance = Clone();

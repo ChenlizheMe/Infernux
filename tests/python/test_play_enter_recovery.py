@@ -1,5 +1,7 @@
 """Failed Play preparation restores authored Scenes before reopening authoring."""
+from contextlib import contextmanager
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,12 +14,12 @@ from infernux.engine.interaction import EditorInteractionCore
 from infernux.engine.play_mode import PlayModeManager, PlayModeState
 from infernux.engine.scene_manager import SceneFileManager
 from infernux.engine.undo import UndoManager
-from infernux.lib import SceneManager
+from infernux.lib import SceneManager, _Infernux
 from infernux.renderstack.render_effect import RenderEffect
 
 
 @pytest.fixture
-def authoring_project(engine, scene, tmp_path, monkeypatch):
+def authoring_project(engine, scene, tmp_path, monkeypatch, play_host):
     from infernux.components import script_loader
 
     monkeypatch.setattr(script_loader, "_script_errors", {})
@@ -37,7 +39,7 @@ def authoring_project(engine, scene, tmp_path, monkeypatch):
     core.project_assets.configure(database.project_root, database)
     obj = scene.create_game_object("AuthorEnterWitness")
     object_id = obj.id
-    folder = Path(database.assets_root) / tmp_path.name
+    folder = Path(database.assets_root) / (tmp_path.name + "_authoring")
     folder.mkdir()
     path = folder / "Enter.scene"
     path.write_text(scene.serialize_asset(), encoding="utf-8")
@@ -47,15 +49,19 @@ def authoring_project(engine, scene, tmp_path, monkeypatch):
     manager = PlayModeManager()
     manager.set_asset_database(database)
     manager._native_engine = engine
+    play_host._play_mode_manager = manager
     native = SceneManager.instance()
     try:
         yield SimpleNamespace(manager=manager, runner=runner, files=files, scene=scene,
-                              native=native, object_id=object_id, path=path,
+                              native=native, host=play_host, obj=obj, object_id=object_id, path=path,
+                              runtime_domains=[],
                               original_bytes=path.read_bytes())
     finally:
         runner.cancel()
         native.stop()
-        AssetManager._end_play_data_asset_isolation()
+        if manager._runtime_world_session is not None:
+            manager._runtime_world_session.close()
+            manager._runtime_world_session = None
         Material._suppress_auto_save = False
         RenderEffect._suppress_auto_save = False
         engine.set_play_mode_rendering(False)
@@ -67,9 +73,100 @@ def assert_authoring_restored(state):
     assert state.manager.is_edit_mode and not state.native.is_playing()
     assert not state.runner.is_busy
     assert not Material._suppress_auto_save and not RenderEffect._suppress_auto_save
-    assert AssetManager._play_data_asset_cache is None
-    assert state.scene.find_by_id(state.object_id).name == "AuthorEnterWitness"
+    assert AssetManager._runtime_data_asset_cache() is None
+    assert state.host._runtime_world_session is None
+    assert not state.native._runtime_world_ids
+    # Stop must unpublish every World immediately. Graphical disposal is
+    # budgeted and can finish different Worlds on separate owner turns.
+    deadline = time.monotonic() + 10.0
+    while state.host._world_runtimes:
+        assert time.monotonic() < deadline, tuple(state.host._world_runtimes)
+        state.host.tick(0.0)
+    assert not state.native._runtime_world_ids
+    assert all(not domain.data_assets for domain in state.runtime_domains)
+    assert state.native.get_scene_by_world_id(state.scene.world_id) is state.scene
+    assert state.scene.find_by_id(state.object_id) is state.obj
+    assert state.obj.name == "AuthorEnterWitness"
     assert state.path.read_bytes() == state.original_bytes
+
+
+def complete_transition(state):
+    deadline = time.monotonic() + 30
+    while state.runner.is_busy:
+        assert time.monotonic() < deadline, "Play transition did not complete"
+        state.runner.tick()
+        # A graphical Stop restores Edit before its budgeted retirement service
+        # turn. Follow the normal frame even when the deferred task just ended.
+        state.host.tick(0.0)
+
+
+def remember_runtime_domains(state):
+    for domain in state.host._world_runtimes.values():
+        if all(domain is not known for known in state.runtime_domains):
+            state.runtime_domains.append(domain)
+
+
+@contextmanager
+def playing_clone(state):
+    assert state.manager.enter_play_mode()
+    try:
+        complete_transition(state)
+        assert state.manager.is_playing
+        identity, = state.native._runtime_world_ids
+        with _Infernux._RuntimeWorldScope(identity):
+            scene = state.native.get_scene(state.scene.name)
+            assert scene is not None and scene is not state.scene
+            yield scene
+    finally:
+        if state.manager.is_playing:
+            assert state.manager.exit_play_mode()
+            complete_transition(state)
+            assert_authoring_restored(state)
+
+
+def test_graphical_play_prepares_clone_on_first_deferred_turn(authoring_project):
+    state = authoring_project
+    assert state.manager.enter_play_mode()
+    state.runner.tick()
+    assert state.manager._runtime_world_session is not None
+    assert state.manager.is_entering or state.manager.is_playing
+    complete_transition(state)
+    assert state.manager.is_playing
+
+
+def test_play_prepares_render_assets_once_per_world(authoring_project, monkeypatch):
+    state = authoring_project
+    prepared = []
+    monkeypatch.setattr(state.host, "_prepare_world_render_assets", prepared.append)
+    state.manager.initial_world_count = 2
+    assert state.manager.enter_play_mode()
+    state.runner.tick()
+
+    # Advance the world scheduler while the editor transition is suspended.
+    deadline = time.monotonic() + 10
+    while len(state.native._runtime_world_ids) < 2:
+        assert time.monotonic() < deadline
+        state.host.tick(0.0)
+    complete_transition(state)
+    assert state.manager.is_playing
+    assert sorted(prepared) == sorted(state.native._runtime_world_ids)
+    assert state.manager.exit_play_mode()
+    complete_transition(state)
+    assert_authoring_restored(state)
+
+
+def mutate_runtime_clone(state):
+    """Failure may leave runtime changes, while the retained author graph stays intact."""
+    remember_runtime_domains(state)
+    identities = state.native._runtime_world_ids
+    assert identities
+    identity = int(identities[0])
+    with _Infernux._RuntimeWorldScope(identity):
+        runtime_scene = state.native.get_scene(state.scene.name)
+        assert runtime_scene is not None and runtime_scene is not state.scene
+        runtime_obj = runtime_scene.find("AuthorEnterWitness")
+        assert runtime_obj is not None and runtime_obj is not state.obj
+        runtime_obj.name = "PartialRuntimeMutation"
 
 
 @pytest.mark.parametrize("phase", [
@@ -84,13 +181,17 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
     Debug.clear_console()
 
     def fail(*args, **kwargs):
-        # Snapshot capture fails before runtime ownership and must not mutate.
-        if phase != "snapshot":
-            state.scene.find_by_id(state.object_id).name = "PartialRuntimeMutation"
+        if phase in ("snapshot", "sprite", "enter_notification", "isolation", "domain"):
+            # These boundaries precede graph materialization; never mutate authoring.
+            remember_runtime_domains(state)
+            assert not state.native._runtime_world_ids
+        else:
+            mutate_runtime_clone(state)
         raise RuntimeError(f"injected {phase} failure")
 
     with monkeypatch.context() as fault:
         if phase == "snapshot":
+            state.manager.register_runtime_hidden_object(state.obj)
             fault.setattr(state.manager, "_save_scene_state", fail)
         elif phase == "sprite":
             initialize = SpriteRenderer.init_all_in_scene
@@ -101,13 +202,20 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
 
             fault.setattr(SpriteRenderer, "init_all_in_scene", initialize_once)
         elif phase == "isolation":
-            begin = AssetManager._begin_play_data_asset_isolation
+            from infernux.engine import component_restore
 
-            def begin_then_fail():
-                begin()
+            def isolated_domain_then_fail(*args, **kwargs):
+                from infernux.engine.runtime_worlds import current_world_runtime
+
+                domain = current_world_runtime()
+                assert domain is not None
+                assert state.host._world_runtimes[domain.identity] is domain
+                assert AssetManager._runtime_data_asset_cache() is domain.data_assets
+                domain.data_assets["recovery-witness"] = object()
                 fail()
 
-            fault.setattr(AssetManager, "_begin_play_data_asset_isolation", begin_then_fail)
+            # The real realm exists before the runtime component graph is prepared.
+            fault.setattr(component_restore, "_prepare_python_component_records", isolated_domain_then_fail)
         elif phase in ("enter_notification", "play_notification"):
             notify = state.manager._notify_state_change
 
@@ -123,6 +231,7 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
             def prepare_then_fail():
                 prepare()
                 if phase == "domain_rejected":
+                    assert not state.native._runtime_world_ids
                     return False
                 fail()
 
@@ -143,19 +252,21 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
 
             fault.setattr(state.manager, "_get_scene_manager", lambda: NativeStartFault())
         assert state.manager.enter_play_mode()
-        state.runner.tick()
+        complete_transition(state)
         errors = DebugConsole.instance().get_filtered_entries(show_logs=False, show_warnings=False)
         expected = ("Play scripting-domain preparation was rejected" if phase == "domain_rejected"
                     else f"injected {phase} failure")
         assert any(expected in entry.message for entry in errors), "The failed preparation must be reported"
         assert state.manager.is_edit_mode, errors
         assert_authoring_restored(state)
+        if phase == "snapshot":
+            assert state.manager.is_runtime_hidden_object_id(state.obj.id)
 
     assert state.manager.enter_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert state.manager.is_playing and state.native.is_playing()
     assert state.manager.exit_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert_authoring_restored(state)
 
 
@@ -171,29 +282,26 @@ def test_enter_publishes_playing_only_after_native_start(authoring_project):
 
     state.manager.add_state_change_listener(observe)
     assert state.manager.enter_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert observed == [("ENTERING", False), ("PLAYING", True)]
 
 
 @pytest.mark.parametrize("role", ["editor", "player", "headless"])
-def test_play_progress_window_is_editor_only(authoring_project, monkeypatch, role):
+def test_play_progress_uses_the_editor_status_bar(authoring_project, monkeypatch, role):
     from infernux import application
     from infernux.engine.ui import busy_progress
+    from infernux.engine.ui.engine_status import EngineStatus
 
     events = []
+    set_status = EngineStatus.set
 
-    class Progress:
-        def __init__(self):
-            events.append("open")
-
-        def update(self, value, message):
+    def track_status(message, value=-1.0, *args, **kwargs):
+        if kwargs.get("source") == "play_transition":
             events.append((value, message))
+        return set_status(message, value, *args, **kwargs)
 
-        def close(self):
-            events.append("close")
-
-    monkeypatch.setattr(application, "_runtime_kind", role)
-    monkeypatch.setattr(busy_progress, "BusyProgress", Progress)
+    monkeypatch.setattr(EngineStatus, "set", staticmethod(track_status))
+    monkeypatch.setattr(busy_progress, "BusyProgress", lambda: pytest.fail("Play spawned a progress process"))
     state = authoring_project
 
     def capture_preparation():
@@ -201,12 +309,15 @@ def test_play_progress_window_is_editor_only(authoring_project, monkeypatch, rol
         raise RuntimeError("Stop at the progress presentation boundary")
 
     monkeypatch.setattr(state.manager, "_save_scene_state", capture_preparation)
-    assert state.manager.enter_play_mode()
-    state.runner.tick()
+    # Restore the role before play_host unbinds the editor. Restoring it
+    # afterwards would leave the next test in an editor without an asset database.
+    with monkeypatch.context() as runtime:
+        runtime.setattr(application, "_runtime_kind", role)
+        assert state.manager.enter_play_mode()
+        complete_transition(state)
     assert state.manager.is_edit_mode and not state.native.is_playing()
     if role == "editor":
-        assert events[0] == "open" and events[-1] == "close"
-        assert any(isinstance(event, tuple) for event in events)
+        assert isinstance(events[0], tuple) and events[-1] == "prepare"
     else:
         assert events == ["prepare"]
 
@@ -237,7 +348,7 @@ def test_failed_enter_with_failed_rollback_retains_snapshot(authoring_project, m
         else:
             fault.setattr(state.manager, "_restore_loaded_scenes_after_play", reject_restore)
         assert state.manager.enter_play_mode()
-        state.runner.tick()
+        complete_transition(state)
         assert state.manager.state is PlayModeState.RECOVERY_REQUIRED
         assert not state.native.is_playing() and not state.runner.is_busy
         assert state.manager._scene_backups
@@ -245,7 +356,7 @@ def test_failed_enter_with_failed_rollback_retains_snapshot(authoring_project, m
         assert not state.files.save_current_scene()
         assert state.path.read_bytes() == state.original_bytes
     assert state.manager.exit_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert_authoring_restored(state)
 
 
@@ -265,10 +376,10 @@ def test_not_ready_warmup_is_not_a_failed_play(authoring_project, monkeypatch):
 
     monkeypatch.setattr(startup_warmup, "run_component_warmups", invoke_actual_hook)
     assert state.manager.enter_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert calls and state.manager.is_playing and state.native.is_playing()
     assert state.manager.exit_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert_authoring_restored(state)
 
 
@@ -277,9 +388,10 @@ def test_failed_second_scene_preparation_restores_every_resident(authoring_proje
     from infernux.engine.interaction import DocumentRegistry
 
     secondary = state.native.create_scene("SecondEnterScene")
-    secondary.create_game_object("SecondAuthorWitness")
+    secondary_obj = secondary.create_game_object("SecondAuthorWitness")
     path = state.path.parent / "Second.scene"
     path.write_text(secondary.serialize_asset(), encoding="utf-8")
+    original_bytes = path.read_bytes()
     database = AssetManager._asset_database
     assert database.import_asset(str(path)).succeeded
     state.files.register_loaded_scene(secondary, str(path))
@@ -290,23 +402,36 @@ def test_failed_second_scene_preparation_restores_every_resident(authoring_proje
     revision = (document.revision, document.saved_revision)
     authored = secondary.serialize_asset()
     assert state.files.activate_loaded_scene(state.scene)
-    prepare = state.manager._prepare_scene_for_play
-    created = []
+    from infernux.engine import component_restore
 
-    def prepare_then_fail(scene, snapshot):
-        result = prepare(scene, snapshot)
-        if scene is secondary:
-            state.scene.find_by_id(state.object_id).name = "PartialPrimary"
-            secondary.find("SecondAuthorWitness").name = "PartialSecondary"
+    prepare = component_restore.publish_prepared_scene_python_components
+    created = []
+    runtime_worlds = []
+
+    def prepare_then_fail(runtime_scene, *args, **kwargs):
+        result = prepare(runtime_scene, *args, **kwargs)
+        if runtime_scene.name == secondary.name:
+            assert runtime_scene is not secondary
+            assert int(state.native._current_runtime_world_id) != int(state.native._authoring_runtime_world_id)
+            primary = state.native.get_scene(state.scene.name)
+            assert primary is not state.scene
+            primary.find("AuthorEnterWitness").name = "PartialPrimary"
+            runtime_scene.find("SecondAuthorWitness").name = "PartialSecondary"
             created.append(state.native.create_scene("RuntimeSceneDuringEnter").world_id)
+            runtime_worlds.append(int(state.native._current_runtime_world_id))
+            remember_runtime_domains(state)
             raise RuntimeError("second resident preparation failed after mutation")
         return result
 
-    monkeypatch.setattr(state.manager, "_prepare_scene_for_play", prepare_then_fail)
+    monkeypatch.setattr(component_restore, "publish_prepared_scene_python_components", prepare_then_fail)
     assert state.manager.enter_play_mode()
-    state.runner.tick()
+    complete_transition(state)
     assert_authoring_restored(state)
+    assert created and runtime_worlds
+    assert state.native.get_scene_by_world_id(secondary.world_id) is secondary
+    assert secondary.find("SecondAuthorWitness") is secondary_obj
     assert secondary.serialize_asset() == authored
+    assert path.read_bytes() == original_bytes
     assert (document.revision, document.saved_revision) == revision
     assert all(state.native.get_scene_by_world_id(world_id) is None for world_id in created)
     assert state.native.get_active_scene() is state.scene

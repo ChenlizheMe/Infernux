@@ -27,8 +27,10 @@ from contextlib import contextmanager
 from functools import partial
 from itertools import count
 from operator import index
-from typing import Mapping, Optional, Tuple, List, Dict
+from typing import Mapping, Optional, Tuple, List, Dict, Sequence
 from .renderer_selection import RendererSelection
+
+ShaderParameter = bool | int | float | Sequence[float] | Sequence[Sequence[float]]
 
 # Graph descriptions use the same native schema in tests, Editor and Player.
 from infernux.lib import (
@@ -53,6 +55,7 @@ from infernux.lib import (
     _Infernux,
 )
 _SOURCE_REVISION_COUNTER = count(1)
+_GraphFrameBuffer = _Infernux._GraphFrameBuffer
 
 _PASS_TYPES = {
     "raster": (GraphPassType.RASTER, {
@@ -71,7 +74,9 @@ _PASS_TYPES = {
         "copy_texture_to_buffer": GraphCommandType.COPY_TEXTURE_TO_BUFFER,
         "copy_buffer_to_texture": GraphCommandType.COPY_BUFFER_TO_TEXTURE,
     }),
-    "compute": (GraphPassType.COMPUTE, {"compute_work": GraphCommandType.COMPUTE_WORK}),
+    "compute": (GraphPassType.COMPUTE, {
+        "compute_work": GraphCommandType.COMPUTE_WORK,
+    }),
     "present": (GraphPassType.PRESENT, {"present": GraphCommandType.PRESENT}),
 }
 _BUFFER_ACCESSES = {
@@ -161,15 +166,60 @@ class TextureHandle(GraphTextureDesc):
         return hash(self.name)
 
 
+def _unwrap_gpu_buffer_candidate(value):
+    """Accept a GPU compute.Buffer, contiguous GPU nn.Tensor, or GPU _TensorBuffer."""
+    from infernux.nn._tensor import Tensor
+
+    if isinstance(value, Tensor):
+        if value.device != "gpu" or not value.is_contiguous():
+            raise ValueError("RenderGraph buffer import requires a contiguous GPU Tensor or compute.Buffer")
+        return value.as_buffer(shape=value.shape or (1,))
+    tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+    if tb_cls is not None and isinstance(value, tb_cls):
+        backing = value.gpu_buffer
+        if backing is None or not value.is_contiguous:
+            raise ValueError("RenderGraph buffer import requires a contiguous GPU _TensorBuffer")
+        import numpy as np
+        from infernux.compute import Buffer
+
+        dt_map = {
+            "float32": np.float32,
+            "tf32": np.float32,
+            "int32": np.int32,
+            "uint32": np.uint32,
+            "int64": np.int64,
+        }
+        dt_name = str(value.dtype)
+        if dt_name in dt_map:
+            np_dt = dt_map[dt_name]
+            shp = tuple(value.shape) or (1,)
+        else:
+            nbytes = int(value.nbytes)
+            if nbytes % 4 != 0:
+                raise ValueError("RenderGraph sub-32-bit _TensorBuffer import requires a 4-byte-multiple byte length")
+            np_dt = np.uint32
+            shp = (max(1, nbytes // 4),)
+        return Buffer._wrap_native(
+            backing,
+            shape=shp,
+            dtype=np_dt,
+            device="gpu",
+            byte_offset=int(value.effective_byte_offset),
+            readonly=bool(value.is_readonly),
+        )
+    return value
+
+
 def _describe_imported_buffer(buffer):
+    buffer = _unwrap_gpu_buffer_candidate(buffer)
     description = getattr(buffer, "description", None)
     if (getattr(buffer, "device", None) != "gpu"
             or description is None
-            or description.scalar_dtype not in {"float32", "uint32"}
-            or description.lanes != 1
+            or description.scalar_dtype not in {"float32", "int32", "uint32"}
+            or description.lanes not in (1, 2, 3, 4)
             or getattr(buffer, "closed", True)
             or getattr(buffer, "_native", None) is None):
-        raise ValueError("import_buffer requires an open scalar float32 or uint32 GPU compute.Buffer")
+        raise ValueError("import_buffer requires an open 32-bit scalar or vector GPU compute.Buffer or Tensor")
     return description
 
 
@@ -184,6 +234,7 @@ class BufferInput:
     __slots__ = ("_layout", "_native", "_requirement")
 
     def __init__(self, initial):
+        initial = _unwrap_gpu_buffer_candidate(initial)
         self._layout = self._describe_value(initial)
         self._native = _Infernux._GraphBufferInput(initial._native, self._layout.byte_offset, self._layout.byte_length)
         self._requirement = None
@@ -233,12 +284,16 @@ class BufferInput:
             raise ValueError("an output index requires a tuple result")
         slot, = targets
         if isinstance(result, Tensor):
-            with result.as_buffer() as buffer:
+            buffer = result.as_buffer(shape=slot._layout.shape)
+            try:
                 slot._publish(buffer)
+            finally:
+                buffer._close(flush=False)
         else:
             slot._publish(result)
 
     def _publish(self, value):
+        value = _unwrap_gpu_buffer_candidate(value)
         layout = self._describe_value(value)
         if (layout.shape, layout.byte_offset) != (self._layout.shape, self._layout.byte_offset):
             raise ValueError("Render buffer input publication must preserve its shape and byte offset")
@@ -246,10 +301,11 @@ class BufferInput:
 
     @staticmethod
     def _describe_value(value):
-        from infernux.compute import _accepted_buffer_version
+        from infernux.compute import _accepted_buffer_version, _flush_coalesced
 
         layout = _describe_imported_buffer(value)
         value._require_open()
+        _flush_coalesced(getattr(value, "_host", None))
         _accepted_buffer_version(value)
         return layout
 
@@ -257,21 +313,25 @@ class BufferInput:
 class BufferHandle:
     """Opaque handle to a graph buffer."""
 
-    def __init__(self, name: str, byte_size: int, usage: int, *, view_light_list: bool = False):
+    def __init__(self, name: str, byte_size: int, usage: int):
         self.name = name
         self.byte_size = byte_size
         self.byte_offset = 0
         self.usage = usage
         self._imported_buffer = None
-        self.view_light_list = bool(view_light_list)
+        self._frame_buffer = _GraphFrameBuffer.NONE
         self._work_binding = None
         self._work_slot = 0
         self._export_layout = None
         self._export_shape = ()
 
     @property
+    def view_light_list(self) -> bool:
+        return self._frame_buffer == _GraphFrameBuffer.VIEW_LIGHTS
+
+    @property
     def _read_only(self) -> bool:
-        if self._imported_buffer is not None or self.view_light_list:
+        if self._imported_buffer is not None or self._frame_buffer != _GraphFrameBuffer.NONE:
             return True
         binding = self._work_binding
         if binding is None:
@@ -316,7 +376,7 @@ def _validate_texture_buffer_copy(texture, buffer, to_buffer, size, buffer_offse
     texel_bytes = None if texture.is_camera_target else texture.format.buffer_copy_texel_bytes
     if (texel_bytes == 0 or texture.is_volume or texture.samples not in (0, 1)
             or (texture.is_camera_target and not texture.is_depth)
-            or texture.temporal_role == GraphTextureRole.ASSET):
+            or texture._is_sampled_import):
         raise ValueError("texture-buffer copy requires a single-sample 2D texture with a packed color or depth layout")
     if to_buffer and buffer._read_only:
         raise ValueError(f"Buffer '{buffer.name}' is read-only")
@@ -398,6 +458,7 @@ class RenderPassBuilder:
         self._override_material = ""
         self._renderer_selection = None
         self._input_bindings: Dict[str, str] = {}  # shader resource -> graph resource
+        self._complete_texture_writes: tuple[str, ...] = ()
         self._light_index = 0
         self._screen_ui_list = 0
         self._world_ui_layer_mask = 0xffffffff
@@ -406,7 +467,7 @@ class RenderPassBuilder:
         self._depth_write = False
         self._alpha_blend = False
         self._parameter_block: str = ""
-        self._push_constants: Dict[str, float] = {}
+        self._parameters: Dict[str, ShaderParameter] = {}
         self._source_resource = ""
         self._destination_resource = ""
         self._copy_bytes = 0
@@ -414,6 +475,7 @@ class RenderPassBuilder:
         self._copy_buffer_offset = 0
         self._work_binding = ""
         self._side_effect = False
+        self._async_compute = True
         self._events: list[GraphEventDesc] = []
 
     @property
@@ -567,15 +629,18 @@ class RenderPassBuilder:
         sampler_name: str,
         texture,
     ) -> "RenderPassBuilder":
-        """Bind a graph texture to a shader sampler.
+        """Bind a graph texture or its sampler to a shader resource.
 
-        Fullscreen shaders declare ``Texture2DMS`` (or ``Texture2DMSUInt``)
-        in ShaderInfo Resources to read individual MSAA samples with
-        ``texelFetch``. These inputs retain the multisampled color/depth image;
-        ordinary ``Texture2D`` inputs receive resolved data. A multisampled
-        input cannot bind a single-sample texture. Use the effective count
-        returned by ``set_msaa_samples`` when selecting a shader for a Camera
-        with a fixed RenderTexture target. Categorical IDs must not be averaged.
+        Compute Work takes sampled and storage texture access from Slang
+        reflection. Give each reflected image or sampler its own binding name.
+
+        Declare a ``shader.Color2DMS``, ``shader.Depth2DMS``, or
+        ``shader.UInt2DMS`` input to access an individual sample with
+        ``shader.load(image, pixel, sample_index)``. Single-sample color
+        and depth inputs receive resolved data. Use the effective sample count
+        from ``set_msaa_samples`` to select the matching shader for each camera.
+        Bind unsigned integer textures to ``shader.UInt2D`` at one sample
+        and ``shader.UInt2DMS`` at multiple samples to read the stored IDs.
 
         Args:
             sampler_name: Sampler name in the shader
@@ -584,7 +649,7 @@ class RenderPassBuilder:
         """
         handle = self._resolve(texture)
         self._input_bindings[sampler_name] = handle.name
-        if handle.name not in self._reads:
+        if self._pass_type != "compute" and handle.name not in self._reads:
             self._reads.append(handle.name)
         return self
 
@@ -606,9 +671,9 @@ class RenderPassBuilder:
         return self
 
     def set_buffer(self, resource_name: str, buffer) -> "RenderPassBuilder":
-        """Bind a read-only graph buffer to a fullscreen ``BufferFloat`` or ``BufferUInt`` resource.
+        """Bind a read-only graph buffer to a reflected graphics or compute input.
 
-        Shader Resources and the pass's input calls use the same binding order.
+        Logical input names select resources; the compiler owns their layout.
         """
         handle = self._resolve_buffer(buffer)
         if resource_name in self._input_bindings:
@@ -659,7 +724,7 @@ class RenderPassBuilder:
                                (empty = per-object material).
             material_pass: Linked material program used by this pass. Supported
             values are ``forward``, ``forward_plus``, ``gbuffer``, ``depth``,
-                           ``picking``, ``motion``, ``normal``, and ``base_color``.
+                           ``picking``, ``motion``, ``normal``, ``base_color``, and ``ray_surface``.
             material_filter: Select all materials, only Deferred-compatible
                              materials, or only models that declare
                              ``Unsupported [Deferred]``.
@@ -683,12 +748,15 @@ class RenderPassBuilder:
             "motion",
             "normal",
             "base_color",
+            "ray_surface",
         }:
             raise ValueError(f"Unknown material pass '{material_pass}'")
         self._action = "draw_renderers"
         self._material_pass = normalized_pass
         normalized_filter = str(material_filter).strip().lower()
-        if normalized_filter not in {"all", "deferred_compatible", "deferred_unsupported"}:
+        if normalized_filter not in {
+            "all", "deferred_compatible", "deferred_unsupported", "dynamic_motion",
+        }:
             raise ValueError(f"Unknown material filter '{material_filter}'")
         self._material_filter = normalized_filter
         self._queue_min, self._queue_max = queue_range
@@ -714,9 +782,10 @@ class RenderPassBuilder:
         fragment variant (auto-generated).  Front-face culling and depth bias
         are applied for shadow acne prevention.
 
-        Hard vs. soft shadows are NOT configured here: the shadow map only
-        stores depth. Filtering (16-tap Vogel-disk PCF) is selected per light
-        via ``light.shadows = LightShadows.Soft``.
+        The pass stores light-space depth. Lighting selects the depth
+        comparison filter from each light's ``shadows`` mode. Soft directional
+        shadows estimate their penumbra from the blocker distance scaled by the
+        light's ``shadow_softness``; local lights use it in shadow-map texels.
 
         Args:
             queue_range: (min, max) inclusive render queue range for shadow casters.
@@ -773,28 +842,27 @@ class RenderPassBuilder:
     def set_param(
         self,
         name: str,
-        value: float,
+        value: ShaderParameter,
     ) -> "RenderPassBuilder":
-        """Set a named push-constant parameter for this pass.
+        """Set a named shader parameter for this pass.
 
-        Parameters are passed to the fragment shader as push constants
-        in the order they are declared.  Call once per parameter::
+        Values follow the shader's declared type. Vectors use sequences;
+        matrices use rows of sequences. Call once per parameter::
 
             p.set_param("intensity", 0.8)
             p.set_param("threshold", 1.0)
 
         Args:
-            name: Parameter name (must match the shader push-constant
-                  struct field name).
-            value: Float value.
+            name: Declared shader parameter name.
+            value: Scalar, vector, color or square matrix.
         """
-        self._push_constants[name] = float(value)
+        self._parameters[name] = value
         return self
 
     def bind_parameter_block(
         self,
         block_id: str,
-        parameters: Mapping[str, float],
+        parameters: Mapping[str, ShaderParameter],
     ) -> "RenderPassBuilder":
         """Bind revisioned runtime values without making them graph topology.
 
@@ -810,14 +878,12 @@ class RenderPassBuilder:
         if not isinstance(parameters, Mapping):
             raise TypeError("parameter block values must be a mapping")
         self._parameter_block = normalized_id
-        self._push_constants.clear()
+        self._parameters.clear()
         for name, value in parameters.items():
             parameter_name = str(name or "").strip()
             if not parameter_name:
                 raise ValueError("parameter block names cannot be empty")
-            self._push_constants[parameter_name] = float(value)
-        if len(self._push_constants) > 32:
-            raise ValueError("fullscreen parameter blocks support at most 32 floats")
+            self._parameters[parameter_name] = value
         return self
 
     def fullscreen_quad(
@@ -830,14 +896,14 @@ class RenderPassBuilder:
     ) -> "RenderPassBuilder":
         """Configure this pass to draw a fullscreen triangle with a named shader.
 
-        The vertex shader is always ``fullscreen_triangle``; the fragment
-        shader is looked up by its matching ``ShaderInfo Name``.
+        The author program supplies its fullscreen stages. ``shader`` accepts
+        the asset's source path, GUID or registered shader id.
 
-        Use ``set_param()`` to pass push constants and ``set_texture()``
+        Use ``set_param()`` to pass typed values and ``set_texture()``
         to bind input textures before calling this method.
 
         Args:
-            shader: Fragment shader id (e.g. ``"Bloom Prefilter"``).
+            shader: Fragment shader id (e.g. ``"infernux/post/bloom_prefilter"``).
             depth_test: Comparison against ``write_depth()``; None disables it.
             depth_write: Write shader/fixed fragment depth. Requires depth_test;
                 use DepthCompare.ALWAYS for unconditional writes.
@@ -924,13 +990,31 @@ class RenderPassBuilder:
         self._copy_buffer_offset = offset
         return self
 
-    def compute_work(self, binding: WorkBinding) -> "RenderPassBuilder":
-        """Record the common prepared work in this frame's graphics submission."""
+    def compute_work(self, binding: WorkBinding, *, writes_all: Sequence[str] = ()) -> "RenderPassBuilder":
+        """Record the common prepared work in this frame's graphics submission.
+
+        ``writes_all`` names write-only 2D storage texture bindings. Each
+        dispatch with a matching graph-defined 2D extent must write every texel
+        of the bound output. The graph can then drop unused earlier writes.
+        """
         if self._pass_type != "compute":
             raise ValueError("compute_work() requires graph.add_compute_pass()")
         if not isinstance(binding, WorkBinding) or binding._graph is not self._graph:
             raise ValueError("WorkBinding does not belong to this RenderGraph")
+        if isinstance(writes_all, str):
+            raise ValueError("writes_all requires a sequence of nonempty shader binding names")
+        ports = tuple(writes_all)
+        if any(not isinstance(name, str) or not name for name in ports):
+            raise ValueError("writes_all requires a sequence of nonempty shader binding names")
+        self._complete_texture_writes = tuple(dict.fromkeys(ports))
         self._action, self._work_binding = "compute_work", binding.name
+        return self
+
+    def set_async_compute(self, enabled: bool = True) -> "RenderPassBuilder":
+        """Configure whether this compute pass may execute on the async compute queue."""
+        if self._pass_type != "compute":
+            raise ValueError("set_async_compute() requires graph.add_compute_pass()")
+        self._async_compute = bool(enabled)
         return self
 
     def present(self, source) -> "RenderPassBuilder":
@@ -997,10 +1081,20 @@ class RenderGraph:
         self._passes: List[RenderPassBuilder] = []
         self._output: Optional[str] = None
         self._linear_output: Optional[str] = None
+        self._display_encoded_outputs: set[str] = set()
+        self._standard_display_tail = None
         self._msaa_samples: int = output_samples  # 0 = pipeline-owned screen MSAA
         self._temporal_jitter = False
+        self._scene_radiance = None
+        # Diffuse GI may record a corrected image: (shader id, textures, parameters).
+        # Built-in TAA writes the scene radiance history itself.
+        # Built-in pipelines own anti-aliasing; the legacy TAA effect passes through.
+        self._builtin_anti_aliasing = False
+        self._shadow_lights_present = True
         # Topology auto-recording
-        self._topology: List[Tuple[str, str]] = []
+        self._topology: list[tuple[tuple[int, ...], str, str]] = []
+        self._topology_serial = 0
+        self._order_prefix: tuple[int, ...] = ()
         self._injection_points_list: List = []  # List[InjectionPoint]
         self._effect_stages_list: List = []  # List[EffectStage]
         # Optional callback invoked at each injection_point() (set by RenderStack)
@@ -1052,7 +1146,27 @@ class RenderGraph:
     @property
     def topology_sequence(self) -> List[Tuple[str, str]]:
         """Auto-recorded topology using stable IDs for user effect stages."""
-        return list(self._topology)
+        return [(kind, label) for _, kind, label in sorted(self._topology)]
+
+    def _next_order(self) -> tuple[int, ...]:
+        self._topology_serial += 1
+        return (*self._order_prefix, self._topology_serial)
+
+    def _record_topology(self, kind: str, label: str) -> tuple[int, ...]:
+        order = self._next_order()
+        self._topology.append((order, kind, label))
+        return order
+
+    @contextmanager
+    def _materialize_at(self, result):
+        # A deferred producer belongs to the stage which published the result.
+        # It can itself request earlier outputs while recording its own passes.
+        prefix, scopes = self._order_prefix, self._name_scopes
+        self._order_prefix, self._name_scopes = result._order, list(result._name_scopes)
+        try:
+            yield
+        finally:
+            self._order_prefix, self._name_scopes = prefix, scopes
 
     @property
     def injection_points(self) -> list:
@@ -1082,7 +1196,7 @@ class RenderGraph:
     def needs_geometry_buffer(self, semantic: str) -> bool:
         return str(semantic or "").strip().lower() in self._geometry_buffer_requirements
 
-    def publish_pass_result(self, source: str, buffers, *, materialize=None):
+    def publish_pass_result(self, source: str, buffers, *, materialize=None, providers=None):
         """Publish the named buffers available after one stage or pass."""
         from infernux.renderstack.pass_result import PassResult
 
@@ -1112,6 +1226,9 @@ class RenderGraph:
             buffers=buffers,
             _materialize=materialize,
             _owner_graph=self,
+            _providers=providers or {},
+            _order=self._next_order(),
+            _name_scopes=tuple(self._name_scopes),
         )
         self._pass_results[source_name] = result
         return result
@@ -1130,6 +1247,7 @@ class RenderGraph:
             source,
             merged,
             materialize=parent._materialize,
+            providers={name: (lambda name=name: parent.sample(name)) for name in parent._providers},
         )
 
     def write_buffer(self, source: str, parent, name: str, texture):
@@ -1375,8 +1493,9 @@ class RenderGraph:
         """Import a persistent RenderTexture attachment or a sampled Texture asset.
 
         A Texture asset is imported by GUID and is sample-only. Its sampler and
-        immutable GPU publication come from the asset import pipeline, including
-        Texture3D assets. ``attachment`` only applies to RenderTexture.
+        immutable GPU publication come from the asset import pipeline.
+        Bind a Texture3D asset to a ``shader.Color3D`` input.
+        ``attachment`` only applies to RenderTexture.
 
         For RenderTexture, ``color`` is the raster attachment; with MSAA, write it together with
         ``resolve`` using ``write_resolve`` and sample the resolve handle.
@@ -1464,7 +1583,7 @@ class RenderGraph:
         The native renderer owns and ping-pongs both images. They survive
         ordinary graph execution but are invalidated by view/target changes.
         The first read after invalidation is zero. Write the output every
-        execution; raster and copy writes are supported. Camera jitter is a
+        execution with a raster, copy or storage-image Work pass. Camera jitter is a
         separate explicit request via set_temporal_jitter().
         """
         if format.is_depth:
@@ -1486,6 +1605,35 @@ class RenderGraph:
         write.role = GraphTextureRole.TEMPORAL_WRITE
         read.temporal_key = write.temporal_key = base
         return read, write
+
+    def _scene_radiance_history(self):
+        if self._scene_radiance is None:
+            self._scene_radiance = self.create_temporal_history("_scene_radiance")
+            # Screen rays reuse this estimate through continuous lighting changes.
+            # A ray-world reset also invalidates the light carried by the prior image.
+            for texture in self._scene_radiance:
+                texture._depends_on_ray_world = True
+                texture._responds_to_ray_lighting = True
+        return self._scene_radiance
+
+    def _unwritten_scene_radiance_history(self):
+        if self._scene_radiance is not None:
+            write = self._scene_radiance[1].name
+            if not any(write in p._write_colors.values() for p in self._passes):
+                return self._scene_radiance
+        return None
+
+    def _record_scene_radiance(self, color: TextureHandle | None = None) -> None:
+        history = self._unwritten_scene_radiance_history()
+        if history is None:
+            return
+        if color is None:
+            scene = self.current_pass_result
+            color = scene.sample("color") if scene is not None and scene.has("color") else self.get_texture("color")
+        with self.add_pass("Record Scene Radiance") as record:
+            record.set_texture("source_tex", color)
+            record.write_color(history[1])
+            record.fullscreen_quad("infernux/internal/fullscreen_copy")
 
     def get_texture(self, name: str) -> Optional[TextureHandle]:
         """Look up a texture by its string alias.
@@ -1537,11 +1685,51 @@ class RenderGraph:
         owner and byte range are resolved natively for the active camera frame;
         no transient or CPU mirror is allocated by the Python graph.
         """
-        resource_name = self._scoped_name(name)
-        if self._find_texture_exact(resource_name) is not None or self._find_buffer_exact(resource_name) is not None:
-            raise ValueError(f"Resource '{resource_name}' already exists in graph '{self._name}'")
-        handle = BufferHandle(resource_name, 16, int(GraphBufferUsage.STORAGE), view_light_list=True)
-        self._buffers.append(handle)
+        return self._create_frame_buffer(name, _GraphFrameBuffer.VIEW_LIGHTS)
+
+    def _create_world_surface_records(self) -> BufferHandle:
+        return self._create_world_buffer("surface_records", _GraphFrameBuffer.WORLD_SURFACES)
+
+    def _create_world_ray_geometry(self) -> BufferHandle:
+        """Request read-only uvec4 words for the native view's frozen World.
+
+        A pending build holds that view's admission. A terminal unavailable
+        page has its own status and must not be traced as an empty World.
+        """
+        return self._create_world_buffer("world_ray_geometry", _GraphFrameBuffer.WORLD_RAY_GEOMETRY)
+
+    def _create_world_ray_meshes(self) -> BufferHandle:
+        return self._create_world_buffer("world_ray_meshes", _GraphFrameBuffer.WORLD_RAY_MESHES)
+
+    def _create_world_ray_lit(self) -> dict[str, BufferHandle | TextureHandle]:
+        inputs = {
+            "world_ray_geometry": self._create_world_ray_geometry(),
+            "world_ray_meshes": self._create_world_ray_meshes(),
+            "ray_lit_materials": self._create_world_buffer("ray_lit_materials", _GraphFrameBuffer.WORLD_RAY_LIT_MATERIALS),
+        }
+        for name, role, format in (
+            ("ray_color_pages", GraphTextureRole.WORLD_RAY_COLOR_PAGES, Format.RGBA8_SRGB),
+            ("ray_data_pages", GraphTextureRole.WORLD_RAY_DATA_PAGES, Format.RGBA8_UNORM),
+        ):
+            page = next((texture for texture in self._textures if texture.role == role), None)
+            if page is None:
+                resource_name = self._scoped_name(name)
+                if self._find_texture_exact(resource_name) is not None or self._find_buffer_exact(resource_name) is not None:
+                    raise ValueError(f"Resource '{resource_name}' already exists in graph '{self._name}'")
+                page = TextureHandle(resource_name, format, temporal_role=role)
+                self._textures.append(page)
+            inputs[name] = page
+        return inputs
+
+    def _create_world_buffer(self, name, source) -> BufferHandle:
+        for buffer in self._buffers:
+            if buffer._frame_buffer == source:
+                return buffer
+        return self._create_frame_buffer(name, source)
+
+    def _create_frame_buffer(self, name: str, source) -> BufferHandle:
+        handle = self.create_buffer(name, 16)
+        handle._frame_buffer = source
         return handle
 
     def export_buffer(self, buffer, *, shape=None, dtype=None) -> BufferHandle:
@@ -1556,13 +1744,14 @@ class RenderGraph:
         from infernux.lib import ComputeBufferDesc, ComputeScalarType
 
         handle = self.get_buffer(buffer.name if isinstance(buffer, BufferHandle) else str(buffer))
-        if handle is None or isinstance(buffer, BufferHandle) and handle is not buffer or handle.view_light_list:
+        if (handle is None or isinstance(buffer, BufferHandle) and handle is not buffer
+                or handle._frame_buffer != _GraphFrameBuffer.NONE):
             raise ValueError("export_buffer requires this graph's owned/imported numerical buffer")
         native = handle.compute_buffer
         if native is not None:
             count, scalar, lanes = native.element_count, native.scalar_type, native.lanes
         elif handle._work_binding is not None:
-            count, scalar, lanes, _ = handle._work_binding._native.slots[handle._work_slot]
+            count, scalar, lanes, _, _usage = handle._work_binding._native.slots[handle._work_slot]
         else:
             scalar = "float32" if dtype is None else np.dtype(dtype).name
             lanes = 1
@@ -1591,6 +1780,8 @@ class RenderGraph:
 
         if not isinstance(work, Work):
             raise TypeError("bind_work requires compute.Work")
+        if work.device != "gpu":
+            raise ValueError("render graph Work requires GPU buffers")
         native = work._require_open()
         binding_name = self._scoped_name(str(name).strip())
         if not str(name).strip() or any(binding.name == binding_name for binding in self._work_bindings):
@@ -1609,13 +1800,15 @@ class RenderGraph:
         usage = int(GraphBufferUsage.STORAGE) | int(GraphBufferUsage.UNIFORM)
         usage |= int(GraphBufferUsage.TRANSFER_SOURCE) | int(GraphBufferUsage.TRANSFER_DESTINATION)
         resources = []
-        for slot, (count, _scalar, lanes, _external) in enumerate(native.slots):
-            handle = BufferHandle(f"{binding_name}/__slot{slot}", count * lanes * np.dtype(_scalar).itemsize, usage)
+        for slot, (count, _scalar, lanes, _external, extra_usage) in enumerate(native.slots):
+            slot_usage = usage | (extra_usage & int(GraphBufferUsage.INDIRECT))
+            handle = BufferHandle(f"{binding_name}/__slot{slot}", count * lanes * np.dtype(_scalar).itemsize, slot_usage)
             handle._work_binding, handle._work_slot = binding, slot
             binding._slots.append(handle)
             resources.append(handle)
         for port_name, slot, offset, length, is_input in ports:
-            handle = BufferHandle(f"{binding_name}/{'input' if is_input else 'output'}/{port_name}", length, usage)
+            handle = BufferHandle(f"{binding_name}/{'input' if is_input else 'output'}/{port_name}", length,
+                                  binding._slots[slot].usage)
             handle.byte_offset = offset
             handle._work_binding, handle._work_slot = binding, slot
             binding._ports[(port_name, is_input)] = handle
@@ -1635,11 +1828,12 @@ class RenderGraph:
         return binding
 
     def import_buffer(self, name: str, buffer) -> BufferHandle:
-        """Import a scalar f32/u32 GPU Buffer, view or BufferInput.
+        """Import a 32-bit scalar/vector GPU Buffer, view or BufferInput.
 
         The entire logical range must have accepted initialization. This does not flush pending
-        compute work or wait for GPU completion. Descriptor offsets must meet
-        the actual device's storage-buffer alignment; no hidden copy is made.
+        compute work or wait for GPU completion. Shader Buffer inputs carry
+        the logical offset and length alongside an aligned device binding;
+        tightly packed views, including vec3, require no hidden copy.
         Ordinary buffers share live storage. BufferInput captures a published
         immutable value for each execution.
         """
@@ -1651,7 +1845,11 @@ class RenderGraph:
             description = buffer._layout
             byte_size = description.byte_length
         else:
+            from infernux.compute import _flush_coalesced
+
+            buffer = _unwrap_gpu_buffer_candidate(buffer)
             description = _describe_imported_buffer(buffer)
+            _flush_coalesced(getattr(buffer, "_host", None))
             byte_size = buffer.nbytes
             if int(buffer._native.last_write_serial) == 0:
                 raise ValueError("import_buffer requires an accepted producer; pending compute work is not ready")
@@ -1713,7 +1911,7 @@ class RenderGraph:
             resource_state=resources if resources is not None else {"color", "depth"},
         )
         self._injection_points_list.append(ip)
-        self._topology.append(("ip", ip.display_name))
+        self._record_topology("ip", ip.display_name)
 
         if self._injection_callback is not None:
             self._injection_callback(name)
@@ -1757,7 +1955,7 @@ class RenderGraph:
             )
 
         self._effect_stages_list.append(stage)
-        self._topology.append(("effect_stage", stage.stable_id))
+        self._record_topology("effect_stage", stage.stable_id)
         if self._effect_stage_callback is not None:
             self._effect_stage_callback(stage)
         return stage
@@ -1772,6 +1970,7 @@ class RenderGraph:
                           world_ui_layer_mask: int = 0xffffffff) -> None:
         """Draw Camera UI and expose the composite immediately afterwards."""
         res = resources or {"color"}
+        self._record_scene_radiance()
         if not self.has_pass("_WorldUI"):
             depth = next((tex for tex in self._textures if tex.is_camera_target and tex.is_depth), None)
             if depth is None:
@@ -1847,7 +2046,6 @@ class RenderGraph:
                                  passes retain their own masks.
         """
         res = resources or {"color"}
-
         self.camera_ui_section(resources=res, world_ui_layer_mask=world_ui_layer_mask)
 
         if not self.has_injection_point("before_post_process"):
@@ -1869,10 +2067,12 @@ class RenderGraph:
     def display_encode_section(self) -> None:
         """Insert the built-in linear → sRGB display-encode passes.
 
-        The swapchain and the editor viewport are UNORM surfaces without
-        hardware sRGB encoding, so every pipeline must end with an explicit
-        display encode. Scene rendering and all post-process effects operate
-        in linear HDR; this is the single place where gamma is applied.
+        Standard pipelines use this tail for UNORM display surfaces. It also
+        declares these output textures as display-encoded. Standalone custom
+        graphs may keep linear output; the display consumer then encodes it.
+
+        Its underscore-prefixed passes and temporary texture are private; custom
+        post processing should use the public color resource/effect stages.
 
         Idempotent: calling it twice (e.g. from ``screen_ui_section`` and the
         RenderStack build safety net) inserts the passes only once.
@@ -1880,20 +2080,24 @@ class RenderGraph:
         if self.has_pass("_DisplayEncode"):
             return
 
-        self._linear_output = self.get_texture("color").name
-        self.create_texture("_display_encode", format=Format.RGBA16_SFLOAT)
-        with self.add_pass("_DisplayEncode") as p:
-            p.set_texture("_SourceTex", "color")
-            p.write_color("_display_encode")
-            # The native per-camera render context overwrites these values at
-            # draw time without rebuilding the graph.
-            p.set_param("dithering", 0.0)
-            p.set_param("stopNaNs", 0.0)
-            p.fullscreen_quad("Display Encode")
-        with self.add_pass("_DisplayEncode_Commit") as p:
-            p.set_texture("_SourceTex", "_display_encode")
-            p.write_color("color")
-            p.fullscreen_quad("Fullscreen Copy")
+        color = self.get_texture("color")
+        self._linear_output = color.name
+        encoded = self.create_texture("_display_encode", format=Format.RGBA16_SFLOAT)
+        with self.add_pass("_DisplayEncode") as encode:
+            encode.set_texture("source_tex", color)
+            encode.write_color(encoded)
+            encode.fullscreen_quad("infernux/internal/display_encode")
+        with self.add_pass("_DisplayEncode_Commit") as commit:
+            commit.set_texture("source_tex", encoded)
+            commit.write_color(color)
+            commit.fullscreen_quad("infernux/internal/fullscreen_copy")
+        # Remember our builders, so compilation never guesses whether a user's
+        # similarly named or subsequently edited pass is a standard copy.
+        self._standard_display_tail = (color, encoded, tuple(
+            (p, {key: value.copy() if isinstance(value, (dict, list)) else value
+                 for key, value in vars(p).items()}) for p in (encode, commit)
+        ))
+        self._display_encoded_outputs.update((encoded.name, color.name))
 
     # ---- Pass management ----
 
@@ -1912,20 +2116,23 @@ class RenderGraph:
         """
         return self._add_typed_pass(name, "raster")
 
-    def _add_typed_pass(self, name: str, pass_type: str) -> RenderPassBuilder:
+    def _add_typed_pass(self, name: str, pass_type: str, *, order=None) -> RenderPassBuilder:
         pass_name = self._scoped_name(name)
         builder = RenderPassBuilder(pass_name, graph=self, pass_type=pass_type)
         self._passes.append(builder)
-        self._topology.append(("pass", pass_name))
+        builder._order = order if order is not None else self._next_order()
+        self._topology.append((builder._order, "pass", pass_name))
         return builder
 
     def add_copy_pass(self, name: str) -> RenderPassBuilder:
         """Add a transfer-domain texture or buffer copy pass."""
         return self._add_typed_pass(name, "copy")
 
-    def add_compute_pass(self, name: str) -> RenderPassBuilder:
+    def add_compute_pass(self, name: str, *, async_compute: bool = True) -> RenderPassBuilder:
         """Add common GPU work to the current graphics graph."""
-        return self._add_typed_pass(name, "compute")
+        builder = self._add_typed_pass(name, "compute")
+        builder._async_compute = bool(async_compute)
+        return builder
 
     def add_present_pass(self, name: str) -> RenderPassBuilder:
         """Add the final graph export pass."""
@@ -1942,7 +2149,7 @@ class RenderGraph:
                 removed = self._passes.pop(i)
                 break
         if removed is not None:
-            for i, (kind, label) in enumerate(self._topology):
+            for i, (_, kind, label) in enumerate(self._topology):
                 if kind == "pass" and label == name:
                     self._topology.pop(i)
                     break
@@ -1953,15 +2160,18 @@ class RenderGraph:
         if not isinstance(builder, RenderPassBuilder) or builder._graph is not self:
             raise ValueError("RenderPassBuilder does not belong to this RenderGraph")
         self._passes.append(builder)
-        self._topology.append(("pass", builder._name))
+        builder._order = self._record_topology("pass", builder._name)
 
     # ---- Output ----
 
-    def set_output(self, texture) -> None:
+    def set_output(self, texture, *, display_encoded: bool | None = None) -> None:
         """Mark a texture as the final graph output.
 
         Args:
             texture: Texture alias (``str``) or ``TextureHandle``.
+            display_encoded: Declare display-encoded sampled color. Standard
+                display encoding declares this automatically; custom outputs
+                remain linear unless explicitly declared.
         """
         if isinstance(texture, str):
             handle = self.get_texture(texture)
@@ -1975,6 +2185,11 @@ class RenderGraph:
             if not isinstance(texture, TextureHandle) or not self._owns_texture(texture):
                 raise ValueError("set_output: TextureHandle does not belong to this RenderGraph")
             self._output = texture.name
+        if display_encoded is not None:
+            if display_encoded:
+                self._display_encoded_outputs.add(self._output)
+            else:
+                self._display_encoded_outputs.discard(self._output)
 
     # ---- Validation & finalization ----
 
@@ -1984,7 +2199,7 @@ class RenderGraph:
         The new API forbids IPs before the very first pass (use
         ``after_opaque`` etc. instead).
         """
-        for kind, _label in self._topology:
+        for kind, _label in self.topology_sequence:
             if kind == "pass":
                 return  # first entry is a pass — OK
             if kind in {"ip", "effect_stage"}:
@@ -1993,7 +2208,7 @@ class RenderGraph:
                     "pass. This user extension point requires an upstream result."
                 )
 
-    def _validate_graph(self) -> None:
+    def _validate_graph(self, passes) -> None:
         self.validate_no_ip_before_first_pass()
 
         texture_map = {tex.name: tex for tex in self._textures}
@@ -2011,7 +2226,7 @@ class RenderGraph:
                 )
 
         produced = set()
-        for p in self._passes:
+        for p in passes:
             if p._name in pass_names:
                 raise ValueError(
                     f"Graph '{self._name}' contains duplicate pass name '{p._name}'"
@@ -2039,8 +2254,8 @@ class RenderGraph:
             raise ValueError(
                 f"Graph '{self._name}' output '{self._output}' does not exist"
             )
-        if self._output is not None and texture_map[self._output].temporal_role == GraphTextureRole.ASSET:
-            raise ValueError("A sampled Texture asset cannot be the graph output")
+        if self._output is not None and texture_map[self._output]._is_sampled_import:
+            raise ValueError("A sampled texture import cannot be the graph output")
 
     def _validate_pass(
         self,
@@ -2057,7 +2272,7 @@ class RenderGraph:
             p._write_colors or p._write_depth is not None
             or p._resolve_color is not None
             or p._clear_color is not None or p._clear_depth is not None
-            or p._reads
+            or (p._reads and p._pass_type != "compute")
         ):
             raise ValueError(
                 f"Pass '{p._name}' uses raster texture attachments in a {p._pass_type} pass"
@@ -2073,8 +2288,9 @@ class RenderGraph:
             )
 
         if p._action == "fullscreen_quad":
-            if sorted(p._write_colors) != [0]:
-                raise ValueError(f"Fullscreen pass '{p._name}' requires one color output at slot 0")
+            slots = sorted(p._write_colors)
+            if not slots or slots != list(range(len(slots))):
+                raise ValueError(f"Fullscreen pass '{p._name}' requires contiguous color outputs starting at slot 0")
             if p._depth_test is not None and p._write_depth is None:
                 raise ValueError(f"Fullscreen pass '{p._name}' requires a depth output for depth_test")
             if p._write_depth is not None and (p._write_depth in p._reads or p._write_depth in p._input_bindings.values()):
@@ -2095,14 +2311,26 @@ class RenderGraph:
                     )
             elif p._material_pass == "picking":
                 colors = [texture_map[name] for _, name in sorted(p._write_colors.items())]
-                if (
-                    len(colors) != 1
-                    or colors[0].format != Format.RG32_UINT
-                    or p._write_depth is None
-                ):
+                if len(colors) != 1 or colors[0].format != Format.RG32_UINT or p._write_depth is None:
                     raise ValueError(
                         f"Picking pass '{p._name}' requires RG32_UINT color[0] and a depth output"
                     )
+            elif p._material_pass == "ray_surface":
+                colors = [texture_map[name] for _, name in sorted(p._write_colors.items())]
+                if (
+                    len(colors) != 2
+                    or colors[0].format != Format.RGBA32_UINT
+                    or colors[1].format != Format.RG16_SFLOAT
+                    or p._write_depth is None
+                ):
+                    raise ValueError(
+                        f"Ray surface pass '{p._name}' requires RGBA32_UINT color[0], RG16_SFLOAT color[1], and a depth output"
+                    )
+                if (
+                    any((c.samples or self._msaa_samples) != 1 for c in colors)
+                    or texture_map[p._write_depth].format != Format.D32_SFLOAT
+                ):
+                    raise ValueError(f"Ray surface pass '{p._name}' requires 1× attachments and D32_SFLOAT depth")
             elif p._material_pass in ("motion", "normal"):
                 expected = Format.RG16_SFLOAT if p._material_pass == "motion" else Format.RGBA16_SFLOAT
                 color = texture_map[p._write_colors[0]] if len(p._write_colors) == 1 else None
@@ -2142,8 +2370,7 @@ class RenderGraph:
                 raise ValueError(f"Copy pass '{p._name}' requires distinct textures")
             source = texture_map[p._source_resource]
             destination = texture_map[p._destination_resource]
-            if (source.temporal_role == GraphTextureRole.ASSET
-                    or destination.temporal_role == GraphTextureRole.ASSET):
+            if source._is_sampled_import or destination._is_sampled_import:
                 raise ValueError(f"Copy pass '{p._name}' cannot use a sample-only Texture asset")
             if ((source.is_camera_target and not source.is_depth)
                     or (destination.is_camera_target and not destination.is_depth)):
@@ -2201,7 +2428,7 @@ class RenderGraph:
                 raise ValueError(
                     f"Pass '{p._name}' writes depth texture '{tex_name}' as color[{slot}]"
                 )
-            if tex.temporal_role == GraphTextureRole.ASSET:
+            if tex._is_sampled_import:
                 raise ValueError(f"Pass '{p._name}' cannot write sample-only Texture asset '{tex_name}'")
 
         if p._write_depth is not None:
@@ -2214,7 +2441,7 @@ class RenderGraph:
                 raise ValueError(
                     f"Pass '{p._name}' writes color texture '{p._write_depth}' as depth"
                 )
-            if tex.temporal_role == GraphTextureRole.ASSET:
+            if tex._is_sampled_import:
                 raise ValueError(f"Pass '{p._name}' cannot write sample-only Texture asset '{p._write_depth}'")
 
         attachment_names = list(p._write_colors.values())
@@ -2245,7 +2472,7 @@ class RenderGraph:
                 raise ValueError(
                     f"Pass '{p._name}' resolve target must be a non-camera color texture"
                 )
-            if resolve.temporal_role == GraphTextureRole.ASSET:
+            if resolve._is_sampled_import:
                 raise ValueError(f"Pass '{p._name}' cannot resolve into a sample-only Texture asset")
             if sorted(p._write_colors) != [0]:
                 raise ValueError(
@@ -2276,8 +2503,8 @@ class RenderGraph:
                 raise ValueError(
                     f"Pass '{p._name}' input '{sampler_name}' references unknown resource '{tex_name}'"
                 )
-            if tex_name in buffer_map and p._action != "fullscreen_quad":
-                raise ValueError(f"Pass '{p._name}' binds a buffer outside a fullscreen pass")
+            if tex_name in buffer_map and p._action not in {"fullscreen_quad", "compute_work"}:
+                raise ValueError(f"Pass '{p._name}' binds a buffer outside a graphics or compute program")
 
         if p._action == "draw_shadow_casters" and p._write_depth is None:
             raise ValueError(
@@ -2306,8 +2533,6 @@ class RenderGraph:
         if not self._passes:
             raise ValueError(f"Graph '{self._name}' has no passes")
 
-        self._validate_graph()
-
         # Auto-inject before/after_post_process injection points when the
         # pipeline didn't declare them.  Uses has_injection_point() so
         # pipelines that already define these (e.g. via screen_ui_section)
@@ -2317,6 +2542,9 @@ class RenderGraph:
             self.injection_point("before_post_process", resources=_auto_res)
         if not self.has_injection_point("after_post_process"):
             self.injection_point("after_post_process", resources=_auto_res)
+
+        passes = sorted(self._passes, key=lambda p: p._order)
+        self._validate_graph(passes)
 
         if self._output is None:
             # Auto-set output to camera_target if exists
@@ -2331,15 +2559,35 @@ class RenderGraph:
                 "Call graph.set_output(texture)."
             )
 
-        return self._build_native()
+        textures = self._textures
+        if self._standard_display_tail is not None and self._msaa_samples > 1:
+            color, encoded, nodes = self._standard_display_tail
+            encode, commit = (p for p, _ in nodes)
+            # Native resolves a sampled MSAA camera to a separate 1x input.
+            # Lower only our untouched, adjacent pair with an unused private
+            # intermediate. The final sample count may be configured late.
+            if (color.is_camera_target and self._output != encoded.name
+                    and all(vars(p) == state and p in passes for p, state in nodes)
+                    and passes[passes.index(encode) + 1:passes.index(encode) + 2] == [commit]
+                    and not any(encoded.name in (
+                        *p._reads, *p._input_bindings.values(), *p._write_colors.values(),
+                        p._write_depth, p._resolve_color, p._source_resource, p._destination_resource,
+                    ) for p in passes if p is not encode and p is not commit)):
+                from copy import copy
 
-    def _build_native(self):
+                direct_encode = copy(encode)
+                direct_encode._write_colors = {0: color.name}
+                passes = [direct_encode if p is encode else p for p in passes if p is not commit]
+                textures = [texture for texture in textures if texture is not encoded]
+        return self._build_native(passes, textures=textures)
+
+    def _build_native(self, passes, *, textures=None):
         """Build using native C++ types."""
         desc = RenderGraphDescription()
         desc.name = self._name
         desc.source_revision = next(_SOURCE_REVISION_COUNTER)
 
-        desc.textures = self._textures
+        desc.textures = self._textures if textures is None else textures
 
         buffer_list = []
         for buffer in self._buffers:
@@ -2352,7 +2600,7 @@ class RenderGraph:
                 bd.input = buffer._imported_buffer._native
             else:
                 bd.compute_buffer = buffer.compute_buffer
-            bd.view_light_list = buffer.view_light_list
+            bd.frame_buffer = buffer._frame_buffer
             bd.export_layout, bd.export_shape = buffer._export_layout, list(buffer._export_shape)
             if buffer._work_binding is not None:
                 bd.work_binding = buffer._work_binding.name
@@ -2368,25 +2616,15 @@ class RenderGraph:
         desc.work_bindings = work_list
 
         # Build pass list
-        _material_pass_map = {
-            "forward": MaterialPassType.FORWARD,
-            "forward_plus": MaterialPassType.FORWARD_PLUS,
-            "gbuffer": MaterialPassType.GBUFFER,
-            "depth": MaterialPassType.DEPTH,
-            "shadow": MaterialPassType.SHADOW,
-            "picking": MaterialPassType.PICKING,
-            "motion": MaterialPassType.MOTION,
-            "normal": MaterialPassType.NORMAL,
-            "base_color": MaterialPassType.BASE_COLOR,
-        }
         _material_filter_map = {
             "all": GraphMaterialFilter.ALL,
             "deferred_compatible": GraphMaterialFilter.DEFERRED_COMPATIBLE,
             "deferred_unsupported": GraphMaterialFilter.DEFERRED_UNSUPPORTED,
+            "dynamic_motion": GraphMaterialFilter.DYNAMIC_MOTION,
         }
 
         pass_list = []
-        for p in self._passes:
+        for p in passes:
             pd = GraphPassDesc()
             pd.name = p._name
             pd.type, commands = _PASS_TYPES[p._pass_type]
@@ -2403,6 +2641,7 @@ class RenderGraph:
                 accesses.append(access)
             pd.buffer_accesses = accesses
             pd.side_effect = p._side_effect
+            pd.async_compute = bool(p._async_compute)
             pd.events = p._events
 
             if p._clear_color is not None:
@@ -2424,7 +2663,7 @@ class RenderGraph:
             if command_type is not None:
                 command = GraphCommandDesc()
                 command.type = command_type
-                command.material_pass = _material_pass_map[p._material_pass]
+                command.material_pass = getattr(MaterialPassType, p._material_pass.upper())
                 command.material_filter = _material_filter_map[p._material_filter]
                 command.queue_min = p._queue_min
                 command.queue_max = p._queue_max
@@ -2434,6 +2673,8 @@ class RenderGraph:
                 if p._renderer_selection is not None:
                     command.renderer_selection = p._renderer_selection._native
                 command.input_bindings = list(p._input_bindings.items())
+                if p._complete_texture_writes:
+                    command.complete_texture_writes = list(p._complete_texture_writes)
                 command.light_index = p._light_index
                 command.screen_ui_list = p._screen_ui_list
                 if p._action == "draw_world_ui":
@@ -2444,7 +2685,7 @@ class RenderGraph:
                 command.depth_compare = p._depth_test if p._depth_test is not None else DepthCompare.ALWAYS
                 command.alpha_blend = p._alpha_blend
                 command.parameter_block = p._parameter_block
-                command.push_constants = list(p._push_constants.items())
+                command.parameters = list(p._parameters.items())
                 command.source_resource = p._source_resource
                 command.destination_resource = p._destination_resource
                 command.copy_bytes = p._copy_bytes
@@ -2457,9 +2698,10 @@ class RenderGraph:
         desc.passes = pass_list
 
         desc.output_texture = self._output
+        desc.output_display_encoded = self._output in self._display_encoded_outputs
         # RenderStack can remove/re-append passes while composing effects.
         # Resolve the boundary from the finished topology, not an earlier size.
-        boundary = next((i for i, p in enumerate(self._passes)
+        boundary = next((i for i, p in enumerate(passes)
                          if p._name == "_DisplayEncode"), None)
         desc.linear_output_texture = (self._linear_output or "") if boundary is not None else ""
         desc.linear_output_pass_count = boundary if boundary is not None else 0
@@ -2483,7 +2725,7 @@ class RenderGraph:
             lines.append(f"    - {buffer.name} ({buffer.byte_size} bytes, usage={buffer.usage})")
 
         lines.append(f"  Passes ({len(self._passes)}):")
-        for i, p in enumerate(self._passes):
+        for i, p in enumerate(sorted(self._passes, key=lambda p: p._order)):
             lines.append(f"    [{i}] {p._name} [{p._pass_type}] -> {p._action}")
             if p._reads:
                 lines.append(f"          reads: {', '.join(p._reads)}")

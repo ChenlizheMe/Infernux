@@ -1,4 +1,5 @@
 #include "ShaderProgramArtifact.h"
+#include <function/renderer/shader/ShaderProgramCode.h>
 
 #include <algorithm>
 #include <array>
@@ -33,8 +34,8 @@ uint64_t AppendString(uint64_t hash, std::string_view value) noexcept
 
 size_t ShaderStagePairHash::operator()(const ShaderStagePair &pair) const noexcept
 {
-    uint64_t hash = AppendString(FnvOffset, pair.vertexShaderId);
-    hash = AppendString(hash, pair.fragmentShaderId);
+    uint64_t hash = AppendString(FnvOffset, pair.vertexKey);
+    hash = AppendString(hash, pair.fragmentKey);
     return static_cast<size_t>(hash);
 }
 
@@ -44,6 +45,8 @@ std::string ShaderProgramKey::ToString() const
     stream << stages.ToString();
     if (revision != 0)
         stream << "@" << std::hex << std::setw(16) << std::setfill('0') << revision;
+    if (authoredClip)
+        stream << ":clip";
     return stream.str();
 }
 
@@ -51,12 +54,14 @@ size_t ShaderProgramKeyHash::operator()(const ShaderProgramKey &key) const noexc
 {
     uint64_t hash = static_cast<uint64_t>(ShaderStagePairHash{}(key.stages));
     hash = AppendBytes(hash, &key.revision, sizeof(key.revision));
+    hash = AppendBytes(hash, &key.authoredClip, sizeof(key.authoredClip));
     return static_cast<size_t>(hash);
 }
 
 std::string ShaderProgramVariantKey::ToString() const
 {
-    return program.ToString() + ":" + ShaderCompileTargetName(target) + ":abi" + std::to_string(deviceContract);
+    return program.ToString() + ":" + ShaderCompileTargetName(target) + ":abi" + std::to_string(deviceContract) +
+           (visibleInstances ? ":visible" : "") + (alphaClipEnabled ? "" : ":opaque") + (rigidGeometry ? ":rigid" : "");
 }
 
 size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &key) const noexcept
@@ -65,6 +70,9 @@ size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &ke
     const auto target = static_cast<int32_t>(key.target);
     hash = AppendBytes(hash, &target, sizeof(target));
     hash = AppendBytes(hash, &key.deviceContract, sizeof(key.deviceContract));
+    hash = AppendBytes(hash, &key.visibleInstances, sizeof(key.visibleInstances));
+    hash = AppendBytes(hash, &key.alphaClipEnabled, sizeof(key.alphaClipEnabled));
+    hash = AppendBytes(hash, &key.rigidGeometry, sizeof(key.rigidGeometry));
     return static_cast<size_t>(hash);
 }
 
@@ -86,6 +94,18 @@ const ShaderProgramArtifact::PassVariant *ShaderProgramArtifact::FindVariant(Sha
     for (const auto &variant : variants) {
         if (variant.target == target)
             return &variant;
+    }
+    return nullptr;
+}
+
+const ShaderProgramArtifact::PassCode *ShaderProgramArtifact::FindPassCode(ShaderCompileTarget pass,
+                                                                           ShaderCodeTarget target) const noexcept
+{
+    if (const auto *variant = FindVariant(pass)) {
+        for (const auto &output : variant->outputs) {
+            if (output.module && output.module->target == target)
+                return &output;
+        }
     }
     return nullptr;
 }
@@ -116,9 +136,20 @@ bool ShaderProgramArtifact::IsValid() const noexcept
     uint64_t targets = 0;
     for (const auto &variant : variants) {
         const int targetIndex = static_cast<int>(variant.target);
-        if (targetIndex < 0 || targetIndex >= static_cast<int>(ShaderCompileTarget::Count) || !variant.IsValid() ||
+        if (targetIndex < 0 || targetIndex >= static_cast<int>(ShaderCompileTarget::Count) || variant.outputs.empty() ||
             variant.compatibilitySignature != compatibilitySignature) {
             return false;
+        }
+        for (const auto &output : variant.outputs) {
+            if (!output.module || !output.fragment || (!output.vertex && domain != ShaderProgramDomain::ParticleSprite))
+                return false;
+            const auto valid = [&](const ShaderEntryPointCode &entry, rhi::ShaderStage stage) {
+                return entry.stage == stage && !entry.code.empty() &&
+                       (output.module->target != ShaderCodeTarget::SpirV || entry.code.size() % sizeof(uint32_t) == 0);
+            };
+            if (!valid(*output.fragment, rhi::ShaderStage::Fragment) ||
+                (output.vertex && !valid(*output.vertex, rhi::ShaderStage::Vertex)))
+                return false;
         }
         const uint64_t targetBit = 1ull << static_cast<uint32_t>(targetIndex);
         if ((targets & targetBit) != 0)
@@ -141,11 +172,13 @@ uint64_t ComputeShaderProgramRevision(std::string_view generatedVertexSource, st
 
 uint64_t ComputeShaderProgramArtifactRevision(const ShaderProgramArtifact &artifact) noexcept
 {
-    uint64_t hash = AppendString(FnvOffset, artifact.key.stages.vertexShaderId);
-    hash = AppendString(hash, artifact.key.stages.fragmentShaderId);
+    uint64_t hash = AppendString(FnvOffset, artifact.key.stages.vertexKey);
+    hash = AppendString(hash, artifact.key.stages.fragmentKey);
     const auto domain = static_cast<uint8_t>(artifact.domain);
     hash = AppendBytes(hash, &domain, sizeof(domain));
     hash = AppendString(hash, artifact.shadingModel);
+    hash = AppendBytes(hash, &artifact.deferredModel, sizeof(artifact.deferredModel));
+    hash = AppendBytes(hash, &artifact.receivesShadows, sizeof(artifact.receivesShadows));
     hash = AppendBytes(hash, &artifact.materialBufferSize, sizeof(artifact.materialBufferSize));
     const bool hasAlphaClipThreshold = artifact.alphaClipThresholdOffset.has_value();
     hash = AppendBytes(hash, &hasAlphaClipThreshold, sizeof(hasAlphaClipThreshold));
@@ -192,6 +225,18 @@ uint64_t ComputeShaderProgramArtifactRevision(const ShaderProgramArtifact &artif
         return static_cast<int>(lhs->target) < static_cast<int>(rhs->target);
     });
 
+    if (artifact.compilation) {
+        for (const auto &target : artifact.compilation->targets) {
+            const auto format = static_cast<uint8_t>(target.target);
+            hash = AppendBytes(hash, &format, sizeof(format));
+            for (const auto &entry : target.entries) {
+                hash = AppendString(hash, entry.name);
+                const uint64_t codeBytes = entry.code.size();
+                hash = AppendBytes(hash, &codeBytes, sizeof(codeBytes));
+                hash = AppendBytes(hash, entry.code.data(), entry.code.size());
+            }
+        }
+    }
     const uint64_t serializedVariantCount = variantCount;
     hash = AppendBytes(hash, &serializedVariantCount, sizeof(serializedVariantCount));
     for (size_t index = 0; index < variantCount; ++index) {
@@ -199,12 +244,14 @@ uint64_t ComputeShaderProgramArtifactRevision(const ShaderProgramArtifact &artif
         const auto target = static_cast<int32_t>(variant->target);
         hash = AppendBytes(hash, &target, sizeof(target));
         hash = AppendBytes(hash, &variant->compatibilitySignature, sizeof(variant->compatibilitySignature));
-        const uint64_t vertexSize = variant->vertexSpirv.size();
-        hash = AppendBytes(hash, &vertexSize, sizeof(vertexSize));
-        hash = AppendBytes(hash, variant->vertexSpirv.data(), variant->vertexSpirv.size());
-        const uint64_t fragmentSize = variant->fragmentSpirv.size();
-        hash = AppendBytes(hash, &fragmentSize, sizeof(fragmentSize));
-        hash = AppendBytes(hash, variant->fragmentSpirv.data(), variant->fragmentSpirv.size());
+        // The compilation above already includes every entry's bytecode once.
+        // Variants only contribute their link to those entries.
+        for (const auto &output : variant->outputs) {
+            const auto format = static_cast<uint8_t>(output.module->target);
+            hash = AppendBytes(hash, &format, sizeof(format));
+            hash = AppendString(hash, output.vertex ? std::string_view(output.vertex->name) : std::string_view{});
+            hash = AppendString(hash, output.fragment->name);
+        }
     }
     return hash == 0 ? 1 : hash;
 }

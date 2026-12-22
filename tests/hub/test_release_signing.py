@@ -125,18 +125,89 @@ def test_hub_installer_payload_and_update_are_identical(tmp_path):
         module.verify(tmp_path, *archives)
 
 
-@pytest.mark.parametrize('kind,name', [('hub', 'Infernux Hub.exe'), ('installer', 'InfernuxHubInstaller-${hubVersion}-windows-x64.exe')])
+@pytest.mark.parametrize('kind,name', [
+    ('hub', 'Infernux Hub.exe'),
+    ('installer', 'InfernuxHubInstaller-${hubVersion}-windows-x64.exe'),
+    ('player-host', 'InfernuxPlayer.dll'),
+])
 def test_signpath_rules_only_sign_the_named_infernux_binary(kind, name):
     ns = {'s': 'http://signpath.io/artifact-configuration/v1'}
     root = ET.parse(ROOT / 'scripts/release/signpath' / f'{kind}.xml').getroot()
     binary = root.find('s:zip-file/s:pe-file', ns)
     assert binary.attrib == {'path': name, 'product-name': 'Infernux', 'product-version': '${version}'}
     assert len(root.findall('.//s:authenticode-sign', ns)) == 1
-    assert {p.attrib['name'] for p in root.findall('s:parameters/s:parameter', ns)} == {'version', 'hubVersion'}
+    keys = {'version'} if kind == 'player-host' else {'version', 'hubVersion'}
+    assert {p.attrib['name'] for p in root.findall('s:parameters/s:parameter', ns)} == keys
 
 
 def workflow(path):
     return yaml.safe_load((ROOT / path).read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('kind,name,branch,error', [
+    ('hub', 'Infernux Hub.exe', 'master', None),
+    ('installer', 'InfernuxHubInstaller-0.4.8-3-windows-x64.exe', 'main', None),
+    ('player-host', 'InfernuxPlayer.dll', 'master', None),
+    ('player-host', 'InfernuxPlayerHost.exe', 'master', 'Unexpected signing input'),
+    ('player-host', 'InfernuxPlayer.dll', 'feature', 'Production signing requires'),
+])
+def test_signpath_request_validates_file_and_emits_exact_parameters(tmp_path, kind, name, branch, error):
+    shell = find_executable('pwsh')
+    if shell is None:
+        pytest.skip('PowerShell 7 is required for signing preflight')
+    step = workflow('.github/actions/sign-windows-file/action.yml')['runs']['steps'][0]
+    probe = tmp_path / 'request.ps1'
+    probe.write_text(r'''
+$ErrorActionPreference = 'Stop'
+function Get-Item {
+    param([string]$LiteralPath)
+    [pscustomobject]@{
+        FullName = $LiteralPath
+        Name = [IO.Path]::GetFileName($LiteralPath)
+        VersionInfo = [pscustomobject]@{ProductName = 'Infernux'; ProductVersion = $env:PRODUCT_VERSION}
+    }
+}
+function Get-AuthenticodeSignature { [pscustomobject]@{Status = 'NotSigned'} }
+''' + step['run'], encoding='utf-8')
+    output = tmp_path / 'output'
+    version = '0.4.8.0' if kind == 'player-host' else '0.4.8.3'
+    result = subprocess.run(
+        [shell, '-NoProfile', '-NonInteractive', '-File', str(probe)],
+        env={
+            **os.environ,
+            'GITHUB_WORKSPACE': str(tmp_path), 'GITHUB_OUTPUT': str(output),
+            'GITHUB_REPOSITORY': 'ChenlizheMe/Infernux', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_REF': f'refs/heads/{branch}', 'KIND': kind, 'POLICY': 'release-signing',
+            'TOKEN': 'fixture', 'CERTIFICATE': 'a' * 40, 'PRODUCT_VERSION': version,
+            'HUB_VERSION': '' if kind == 'player-host' else '0.4.8-3', 'UNSIGNED_FILE': f'engine/{name}',
+        },
+        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
+    )
+    if error:
+        assert result.returncode != 0 and error in result.stderr
+        assert not output.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    expected = ['parameters<<END_PARAMETERS', f'version: "{version}"']
+    if kind != 'player-host':
+        expected.append('hubVersion: "0.4.8-3"')
+    assert output.read_text(encoding='utf-8').splitlines() == [*expected, 'END_PARAMETERS']
+
+
+def test_production_signing_is_requested_only_by_the_release_entrypoint_by_default():
+    release = workflow('.github/workflows/release.yml')
+    ci = workflow('.github/workflows/ci.yml')
+    # PyYAML's YAML 1.1 reader interprets the unquoted Actions key "on" as True.
+    assert release[True]['workflow_dispatch']['inputs']['sign_windows_release']['default'] is True
+    for trigger in ('workflow_call', 'workflow_dispatch'):
+        assert ci[True][trigger]['inputs']['sign_windows_release']['default'] is False
+    check = next(step for step in release['jobs']['release-identity']['steps']
+                 if step.get('name') == 'Check production signing configuration')
+    assert check['if'] == 'inputs.sign_windows_release'
+    assert check['env']['TOKEN_CONFIGURED'] == "${{ secrets.SIGNPATH_API_TOKEN != '' }}"
+    assert 'SIGNPATH_RELEASE_CERTIFICATE_THUMBPRINT' in check['env']['RELEASE_CERT']
+    assert 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT' in check['env']['TEST_CERT']
+    assert release['jobs']['build-test-publish']['with']['sign_windows_release'] == '${{ inputs.sign_windows_release }}'
 
 
 def test_sign_inside_out_and_never_rebuild_the_signed_hub():
@@ -151,6 +222,69 @@ def test_sign_inside_out_and_never_rebuild_the_signed_hub():
     verify = sign[-1]['run']
     assert verify.index('verify_signed_payload.py') < verify.index('Copy-Item')
     assert verify.index('verify_windows_signature.ps1') < verify.index('Copy-Item')
+
+
+def test_sign_player_after_build_and_before_plugin_packaging():
+    ci = workflow('.github/workflows/ci.yml')['jobs']['engine-platform-plugins']
+    assert 'inputs.sign_windows_release' in ci['with']['windows_signing']
+    assert ci['permissions']['actions'] == 'read'
+    assert list(ci['secrets']) == ['SIGNPATH_API_TOKEN']
+    plugin = workflow('.github/workflows/engine-platform-plugins.yml')
+    assert plugin['on']['workflow_call']['inputs']['windows_signing']['default'] == 'none'
+    steps = plugin['jobs']['windows']['steps']
+    sign = next(s for s in steps if s.get('uses', '').endswith('/sign-windows-file'))
+    assert sign['with']['kind'] == 'player-host'
+    assert sign['with']['file'].endswith('/player/InfernuxPlayer.dll')
+    assert 'SIGNPATH_RELEASE_CERTIFICATE_THUMBPRINT' in sign['with']['certificate-thumbprint']
+    assert 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT' in sign['with']['certificate-thumbprint']
+    before, after = steps[:steps.index(sign)], steps[steps.index(sign) + 1:]
+    assert 'cmake --build --preset windows-msvc-player' in str(before)
+    assert 'InfernuxPlayerHost.exe' in before[-1]['run'] and 'NotSigned' in before[-1]['run']
+    assert before[-1]['if'] == sign['if']
+    assert 'cmake --build' not in str(after)
+    assert 'verify_player_host.py' in after[0]['run']
+    assert "!= 'test-signing'" in after[1]['if']
+    test = workflow('.github/workflows/test-windows-signing.yml')['jobs']['player']
+    assert test['with'] == {'windows_signing': 'test-signing', 'windows_only': True}
+    publication = workflow('.github/workflows/publish-desktop-release.yml')['jobs']['verify']
+    assert 'engine-platform-plugins-' in str(publication)
+    assert '-PlatformDirectory out/platform-plugins' in str(publication)
+
+
+def test_packaged_host_requires_the_exact_entry_and_archive_integrity(tmp_path):
+    import runpy
+    pack = runpy.run_path(str(ROOT / 'scripts/plugins/package.py'))['_write_pack']
+    verifier = load('verify_player_host')
+    path = tmp_path / verifier.PACKAGE
+    original, host, _ = pe_pair()
+    decoy = ('package/runtime/InfernuxPlayer.dll', b'MZ')
+    pack(path, [decoy])
+    with pytest.raises(ValueError, match='missing'):
+        verifier.packaged_host(tmp_path)
+    pack(path, [decoy, (verifier.HOST_ENTRY, host), (verifier.LAUNCHER_ENTRY, original)])
+    assert verifier.packaged_host(tmp_path) == host
+    path.write_bytes(path.read_bytes() + b'changed')
+    with pytest.raises(ValueError, match='identity'):
+        verifier.packaged_host(tmp_path)
+    pack(path, [(verifier.HOST_ENTRY, host)] * 2)
+    with pytest.raises(ValueError, match='duplicate'):
+        verifier.packaged_host(tmp_path)
+
+
+def test_windows_plugin_requires_a_separate_unsigned_game_launcher(tmp_path):
+    import runpy
+    pack = runpy.run_path(str(ROOT / 'scripts/plugins/package.py'))['_write_pack']
+    verifier = load('verify_player_host')
+    original, signed, _ = pe_pair()
+    path = tmp_path / verifier.PACKAGE
+    pack(path, [(verifier.HOST_ENTRY, signed)])
+    with pytest.raises(ValueError, match='missing.*InfernuxPlayerHost.exe'):
+        verifier.packaged_host(tmp_path)
+    pack(path, [(verifier.HOST_ENTRY, signed), (verifier.LAUNCHER_ENTRY, original)])
+    assert verifier.packaged_host(tmp_path) == signed
+    pack(path, [(verifier.HOST_ENTRY, signed), (verifier.LAUNCHER_ENTRY, signed)])
+    with pytest.raises(ValueError, match='must be unsigned'):
+        verifier.packaged_host(tmp_path)
 
 
 def test_test_signatures_cannot_enter_release_publication():

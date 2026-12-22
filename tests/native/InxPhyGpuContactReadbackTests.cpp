@@ -1,0 +1,74 @@
+#include <function/scene/physics/inxphygpu/InxPhyGpuContactReadback.h>
+
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+
+#ifdef NDEBUG
+#error Test assertions must remain enabled
+#endif
+
+using namespace infernux::physics::inxphygpu;
+
+int main()
+{
+    constexpr uint64_t recordBytes = 96;
+    constexpr uint64_t available = uint64_t{InlineContactReportCapacity} * recordBytes;
+    ContactReportReadbackPrefix prefix;
+    assert(prefix.ByteSize(available, recordBytes) == 64 * recordBytes);
+    assert(prefix.ByteSize(3 * recordBytes, recordBytes) == 3 * recordBytes);
+    assert(prefix.ByteSize(0, recordBytes) == 0);
+    assert(prefix.Fits(0, 0, recordBytes));
+    assert(prefix.Fits(64, 64 * recordBytes, recordBytes));
+    assert(!prefix.Fits(65, 64 * recordBytes, recordBytes));
+
+    // The first larger step uses the full device report on that same step.
+    // Its true count then fits all following receipts without a second copy.
+    prefix.Observe(65, InlineContactReportCapacity);
+    assert(prefix.ByteSize(available, recordBytes) == 128 * recordBytes);
+    assert(prefix.Fits(65, prefix.ByteSize(available, recordBytes), recordBytes));
+    prefix.Observe(1, InlineContactReportCapacity);
+    assert(prefix.ByteSize(available, recordBytes) == 128 * recordBytes);
+
+    // The compact counter spans every world/substep, including a world that
+    // failed on a later substep. Accepted count alone cannot bound the prefix.
+    constexpr uint32_t accepted = 4, rawAcrossSlices = 300;
+    assert(prefix.Fits(accepted, prefix.ByteSize(available, recordBytes), recordBytes));
+    assert(!prefix.Fits(rawAcrossSlices, prefix.ByteSize(available, recordBytes), recordBytes));
+    prefix.Observe(rawAcrossSlices, InlineContactReportCapacity);
+    assert(prefix.ByteSize(available, recordBytes) == 512 * recordBytes);
+
+    // Dense reports exceed the compact device cache and still require the
+    // existing exact full-report path. Learning never expands GPU storage.
+    prefix.Observe(UINT32_MAX, InlineContactReportCapacity);
+    assert(prefix.ByteSize(available, recordBytes) == available);
+    assert(!prefix.Fits(InlineContactReportCapacity + 1, available, recordBytes));
+    // A single slice reads its own prefix, including swept records. Growth is
+    // bounded by the authoritative slice, independent of the compact buffer.
+    constexpr uint32_t capacity = 5500;
+    constexpr uint64_t sliceBytes = uint64_t{capacity} * recordBytes;
+    ContactReportReadbackPrefix single;
+    auto receipt = single.ByteSize(sliceBytes, recordBytes);
+    assert(single.AcceptSingleSlice(0, capacity, receipt, recordBytes) == 0);
+    assert(single.AcceptSingleSlice(64, capacity, receipt, recordBytes) == 64);
+    const uint32_t denseCount = 4600;
+    const auto received = single.AcceptSingleSlice(denseCount, capacity, receipt, recordBytes);
+    assert(received == 64);
+    assert(denseCount - received == 4536);
+    receipt = single.ByteSize(sliceBytes, recordBytes);
+    assert(receipt == sliceBytes);
+    assert(single.AcceptSingleSlice(denseCount, capacity, receipt, recordBytes) == denseCount);
+    assert(single.AcceptSingleSlice(capacity, capacity, receipt, recordBytes) == capacity);
+    assert(single.AcceptSingleSlice(1, capacity, receipt, recordBytes) == 1);
+    try {
+        (void)single.AcceptSingleSlice(capacity + 1, capacity, receipt, recordBytes);
+        assert(false);
+    } catch (const std::logic_error &) {
+    }
+
+    ContactReportReadbackPrefix large;
+    assert(large.AcceptSingleSlice(UINT32_MAX, UINT32_MAX, 64 * recordBytes, recordBytes) == 64);
+    const auto maxBytes = uint64_t{UINT32_MAX} * recordBytes;
+    assert(large.ByteSize(maxBytes, recordBytes) == maxBytes);
+    std::cout << "Adaptive contact readback prefix tests passed\n";
+}

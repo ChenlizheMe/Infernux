@@ -12,6 +12,27 @@ import pytest
 import infernux as inx
 
 
+def test_numeric_material_fields_use_the_common_packed_buffer():
+    from infernux import compute
+
+    with inx.Material.create_lit() as first, inx.Material.create_lit() as second:
+        materials = (first, second)
+        names = ("metallic", "sample")
+        for row, material in enumerate(materials):
+            material.set_float("metallic", 0.25 * row)
+            material.set_float("sample", 0.5 * row)
+        with compute.buffer(shape=(3, 2), dtype="float32", device="cpu",
+                            data=[[9.0, 9.0], [9.0, 9.0], [9.0, 9.0]]) as values:
+            assert inx.batch_read(materials, fields=names, out=values) is values
+            assert values.numpy().tolist() == [[0.0, 0.0], [0.25, 0.5], [9.0, 9.0]]
+            values.set_data([[0.125, 0.75], [0.5, 0.25]], offset=0)
+            inx.batch_write(materials, values, fields=names)
+        assert first.get_float("metallic") == 0.125
+        assert first.get_float("sample") == 0.75
+        assert second.get_float("metallic") == 0.5
+        assert second.get_float("sample") == 0.25
+
+
 def test_disposed_material_is_not_returned_by_native_conversion():
     material = inx.Material.create_unlit()
     native = material.native

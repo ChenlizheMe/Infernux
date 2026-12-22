@@ -100,6 +100,8 @@ class JobHandle
     }
 
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsComplete() const noexcept;
+    /// Passive owner-thread wait on this ticket only, bounded by a deadline.
+    [[nodiscard]] INFERNUX_FOUNDATION_API bool WaitUntil(std::chrono::steady_clock::time_point deadline) const;
 
     /** Request cooperative cancellation. Queued callbacks are skipped; a
      * callback that has already begun is not
@@ -250,6 +252,7 @@ class JobSystem
 
     INFERNUX_FOUNDATION_API JobHandle Schedule(TaskGroup &group, JobFn job);
     INFERNUX_FOUNDATION_API JobHandle Schedule(TaskGroup &group, JobFn job, JobPriority priority);
+    INFERNUX_FOUNDATION_API void ScheduleDetached(TaskGroup &group, JobFn job);
 
     INFERNUX_FOUNDATION_API JobHandle ScheduleBatch(uint32_t count, std::function<JobFn(uint32_t index)> factory,
                                                     JobDomain domain = JobDomain::Default,
@@ -258,6 +261,8 @@ class JobSystem
                                                     std::function<JobFn(uint32_t index)> factory);
     INFERNUX_FOUNDATION_API JobHandle ScheduleBatch(TaskGroup &group, uint32_t count,
                                                     std::function<JobFn(uint32_t index)> factory, JobPriority priority);
+    INFERNUX_FOUNDATION_API void ScheduleBatchDetached(TaskGroup &group, uint32_t count,
+                                                       std::function<JobFn(uint32_t index)> factory);
 
     INFERNUX_FOUNDATION_API void ParallelFor(uint32_t count, std::function<void(uint32_t index)> body,
                                              JobDomain domain = JobDomain::Default,
@@ -331,6 +336,8 @@ class JobSystem
     }
 
   private:
+    static constexpr size_t kFastDomainCount = 64;
+
     JobSystem() = default;
     enum class WaitPolicy : uint8_t
     {
@@ -359,12 +366,14 @@ class JobSystem
         JobFn fn;
         std::shared_ptr<JobHandle::State> state;
         std::shared_ptr<JobHandle::State> groupState;
-        std::shared_ptr<ProfilerState> profiler;
+        ProfilerState *profiler = nullptr;
         JobDomain domain = JobDomain::Default;
         JobPriority priority = JobPriority::Normal;
         uint64_t sequence = 0;
         JobAffinity affinity = JobAffinity::AnyThread;
     };
+
+    struct WorkerShard;
 
     struct ExecutionContext
     {
@@ -378,8 +387,9 @@ class JobSystem
     static thread_local ExecutionContext *s_currentContext;
     // Unlike ExecutionContext, only WorkerLoop establishes this identity.
     static thread_local JobSystem *s_workerSystem;
+    static thread_local int32_t s_workerIndex;
 
-    void WorkerLoop();
+    void WorkerLoop(uint32_t workerIndex);
     bool TryRunOne();
     bool TryRunOneForWait(const JobHandle &handle, WaitPolicy policy);
     void Execute(Task task, bool helped) noexcept;
@@ -392,38 +402,55 @@ class JobSystem
                                     JobPriority priority, std::shared_ptr<JobHandle::State> groupState,
                                     std::mutex *groupMutex);
 
-    bool DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed);
-    bool CanRunDomainLocked(JobDomain domain) const;
-    void AcquirePermitLocked(JobDomain domain);
-    void ReleasePermit(JobDomain domain) noexcept;
+    bool DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed,
+                     const JobHandle::State *onlyState = nullptr);
+    bool TryPopFromShard(WorkerShard &shard, bool worker, const std::function<bool(const Task &)> &allowed,
+                         const JobHandle::State *onlyState, bool &hasDomainBlocked, ProfilerState *&blockedProfiler,
+                         Task &outTask);
+    bool CanRunDomain(JobDomain domain) const noexcept;
+    bool TryAcquirePermit(JobDomain domain) noexcept;
+    void AcquirePermitBlocking(JobDomain domain);
+    void ReleasePermit(JobDomain domain, uint32_t count = 1) noexcept;
+    void NotifyWake(uint32_t wakeCount) noexcept;
     bool SuspendCurrentPermit();
     void ResumeCurrentPermit();
     [[nodiscard]] bool WaitSatisfied(const JobHandle &handle) const;
     void PropagateFailureAndCancellation(const JobHandle &handle);
 
-    std::shared_ptr<ProfilerState> ProfilerForDomain(JobDomain domain);
-    static JobProfilerCounters Snapshot(const std::shared_ptr<ProfilerState> &state);
+    ProfilerState *ProfilerForDomain(JobDomain domain);
+    static JobProfilerCounters Snapshot(const ProfilerState *state);
     static void RecordFailure(const std::shared_ptr<JobHandle::State> &state, std::exception_ptr failure) noexcept;
     static void CompleteState(const std::shared_ptr<JobHandle::State> &state) noexcept;
 
     std::vector<std::thread> m_workers;
-    std::array<std::deque<Task>, 4> m_queues;
-    mutable std::mutex m_queueMutex;
-    std::condition_variable m_queueCv;
+    std::vector<std::unique_ptr<WorkerShard>> m_shards;
+    std::atomic<uint32_t> m_nextSubmitShard{0};
+    std::atomic<uint64_t> m_scheduleClock{0};
+    std::atomic<size_t> m_totalQueued{0};
     std::atomic<State> m_state{State::Stopped};
     std::atomic<uint32_t> m_activeTasks{0};
-    uint32_t m_externalWork = 0;
-    bool m_accepting = true;
-    bool m_stopRequested = false;
+    std::atomic<bool> m_accepting{true};
+    std::atomic<bool> m_stopRequested{false};
     bool m_inline = false;
-    uint64_t m_nextSequence = 0;
-    std::unordered_map<uint16_t, uint32_t> m_domainLimits;
-    std::unordered_map<uint16_t, uint32_t> m_domainActive;
 
-    std::shared_ptr<ProfilerState> m_globalProfiler = std::make_shared<ProfilerState>();
-    mutable std::mutex m_profilerMutex;
-    std::unordered_map<uint16_t, std::shared_ptr<ProfilerState>> m_domainProfilers;
+    mutable std::mutex m_wakeMutex;
+    std::condition_variable m_wakeCv;
+    std::atomic<uint64_t> m_wakeEpoch{0};
+    std::atomic<uint32_t> m_sleepingWorkers{0};
+    uint32_t m_externalWork = 0;
+
+    std::array<std::atomic<uint32_t>, kFastDomainCount> m_fastDomainLimits{};
+    std::array<std::atomic<uint32_t>, kFastDomainCount> m_fastDomainActive{};
+    std::atomic<uint32_t> m_limitedDomainCount{0};
+    mutable std::mutex m_domainMutex;
+    std::unordered_map<uint16_t, uint32_t> m_customDomainLimits;
+    std::unordered_map<uint16_t, uint32_t> m_customDomainActive;
     std::condition_variable m_permitCv;
+
+    ProfilerState m_globalProfiler;
+    std::array<ProfilerState, kFastDomainCount> m_fastDomainProfilers{};
+    mutable std::mutex m_profilerMutex;
+    std::unordered_map<uint16_t, std::unique_ptr<ProfilerState>> m_domainProfilers;
 };
 
 } // namespace infernux

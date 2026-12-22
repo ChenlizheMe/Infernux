@@ -43,14 +43,42 @@ def is_recognized_install_dir(path: str) -> bool:
     return is_marked_install_dir(path)
 
 
-def write_install_marker(install_dir: str) -> None:
+def read_install_marker(path: str) -> dict | None:
+    marker_path = install_marker_path(path)
+    if not os.path.isfile(marker_path):
+        return None
+    try:
+        with open(marker_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("tool") != "Infernux Hub" or payload.get("kind") != "install-directory":
+        return None
+    return payload
+
+
+def write_install_marker(
+    install_dir: str,
+    *,
+    scope: str | None = None,
+    data_root: str | None = None,
+) -> None:
     os.makedirs(install_dir, exist_ok=True)
-    payload = {
+    existing = read_install_marker(install_dir) or {}
+    payload: dict[str, object] = {
         "tool": "Infernux Hub",
         "kind": "install-directory",
         "access_layout": WINDOWS_ACCESS_LAYOUT,
         "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    resolved_scope = scope if scope is not None else existing.get("scope")
+    resolved_data_root = data_root if data_root is not None else existing.get("data_root")
+    if isinstance(resolved_scope, str) and resolved_scope in {"user", "machine"}:
+        payload["scope"] = resolved_scope
+    if isinstance(resolved_data_root, str) and resolved_data_root.strip():
+        payload["data_root"] = os.path.abspath(resolved_data_root)
     marker_path = install_marker_path(install_dir)
     tmp_path = marker_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
@@ -60,15 +88,7 @@ def write_install_marker(install_dir: str) -> None:
 
 
 def is_marked_install_dir(path: str) -> bool:
-    marker_path = install_marker_path(path)
-    if not os.path.isfile(marker_path):
-        return False
-    try:
-        with open(marker_path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return False
-    return payload.get("tool") == "Infernux Hub" and payload.get("kind") == "install-directory"
+    return read_install_marker(path) is not None
 
 
 def can_remove_install_dir(path: str) -> bool:

@@ -1,15 +1,14 @@
-"""Build-time source metadata for source-less GPU kernel modules."""
+"""Authored GPU source records for accepted scripts and cooked Player modules."""
 
 from __future__ import annotations
 
 import ast
-import textwrap
+from functools import lru_cache
 
-from .kernel_contract import attribute_name as _attribute_name
+from .kernel_contract import attribute_name as _attribute_name, index_declaration
 
 
-_MARKER = "# <infernux-compute-source-metadata>"
-_GLOBAL_NAME = "__infernux_compute_sources__"
+_RECORDS_PREFIX = "\n# <infernux-compute-source-metadata>\n__infernux_compute_sources__ = "
 
 
 def compute_decorator_names(
@@ -44,18 +43,25 @@ def compute_decorator_names(
     return names
 
 
-def embed_compute_sources(source: str) -> str:
-    """Embed only decorated GPU functions for a source-less Player module."""
-
-    had_marker = _MARKER in source
-    base = source.split(_MARKER, 1)[0].rstrip() + "\n"
-    tree = ast.parse(base)
+@lru_cache(maxsize=32)
+def function_source_spans(source: str, *, include_work_items: bool = False):
+    """Return qualified name, code start, source range, and whether to retain the declaration."""
+    tree = ast.parse(source)
     decorator_names = compute_decorator_names(tree, include_local=True)
-    records: dict[str, str] = {}
+    spans = []
+    lines = source.splitlines(keepends=True)
 
     class Collector(ast.NodeVisitor):
         def __init__(self) -> None:
             self.scope: list[str] = []
+
+        def generic_visit(self, node: ast.AST) -> None:
+            # Declarations can nest in statement suites, including handlers
+            # and match cases. Expressions, annotations and decorator calls
+            # cannot contain def/class statements and need no source indexing.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                    self.visit(child)
 
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             self.scope.append(node.name)
@@ -63,15 +69,21 @@ def embed_compute_sources(source: str) -> str:
             self.scope.pop()
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            if any(
+            gpu = any(
                 _attribute_name(item.func if isinstance(item, ast.Call) else item)
                 in decorator_names
                 for item in node.decorator_list
-            ):
-                segment = ast.get_source_segment(base, node)
-                if segment is None:
-                    raise ValueError(f"Cannot preserve GPU source for {node.name}")
-                records[".".join((*self.scope, node.name))] = textwrap.dedent(segment)
+            )
+            code_line = first = node.lineno
+            if node.decorator_list:
+                code_line = first = min(decorator.lineno for decorator in node.decorator_list)
+                # A parenthesized decorator may start before its expression.
+                while not lines[first - 1].lstrip().startswith('@'):
+                    first -= 1
+            work_item = include_work_items and any(
+                index_declaration(statement) is not None for statement in node.body
+            )
+            spans.append((".".join((*self.scope, node.name)), code_line, first, node.end_lineno, gpu or work_item))
             self.scope.extend((node.name, "<locals>"))
             self.generic_visit(node)
             del self.scope[-2:]
@@ -79,10 +91,29 @@ def embed_compute_sources(source: str) -> str:
         visit_AsyncFunctionDef = visit_FunctionDef
 
     Collector().visit(tree)
+    return tuple(spans)
+
+
+def compute_source_records(source: str, *, include_work_items: bool = False) -> dict[tuple[str, int], tuple[str, int]]:
+    """Index GPU declarations by qualified name and Python's code start line."""
+    source = source.partition(_RECORDS_PREFIX)[0]
+    if "kernel" not in source and "function" not in source and not include_work_items:
+        return {}
+    lines = source.splitlines(keepends=True)
+    return {(name, code_line): (''.join(lines[first - 1:last]), first)
+            for name, code_line, first, last, retain in function_source_spans(
+                source, include_work_items=include_work_items) if retain}
+
+
+def embed_compute_sources(source: str, *, include_work_items: bool = False) -> str:
+    """Embed compute definitions consumed by the resident compiler in a source-less Player."""
+    base, marker, _ = source.partition(_RECORDS_PREFIX)
+    base = base.rstrip() + "\n"
+    records = compute_source_records(base, include_work_items=include_work_items)
     if not records:
-        return base if had_marker else source
+        return base if marker else source
     ordered = {name: records[name] for name in sorted(records)}
-    return f"{base}\n{_MARKER}\n{_GLOBAL_NAME} = {ordered!r}\n"
+    return f"{base}{_RECORDS_PREFIX}{ordered!r}\n"
 
 
 __all__ = ["embed_compute_sources"]

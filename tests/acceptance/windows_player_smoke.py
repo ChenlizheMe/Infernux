@@ -23,15 +23,13 @@ if str(_SCRIPT_ROOT) not in sys.path:
 if "--installed" not in sys.argv and str(_PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(_PYTHON_ROOT))
 
-from infernux.engine.platform_player_bootstrap import (  # noqa: E402
-    read_player_build_manifest,
-)
-
 from linux_player_smoke import (  # noqa: E402
+    read_player_build_manifest,
     _installed_origins,
     _assert_component_probes,
     ControlClient,
     _axis_delta,
+    _collect_debug_log,
     _fatal_lines,
     _gameplay_control_ready,
     _new_log_text,
@@ -39,7 +37,7 @@ from linux_player_smoke import (  # noqa: E402
     _player_component_probes,
     _position,
     _probe_object_names,
-    _require_minimum_final_y,
+    _published_press_motion,
     _state_log,
 )
 
@@ -194,6 +192,8 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
     outer_log = artifact_root / "player-outer.log"
     state_log = _state_log(game)
     state_start = state_log.stat().st_size if state_log.is_file() else 0
+    launch_time = time.time()
+    debug_text = None
     token = secrets.token_hex(24)
     probes = list(args.component_probe)
     player_probes = _player_component_probes(probes)
@@ -312,20 +312,13 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
                 timeout=args.startup_timeout + args.press_duration,
                 process=process,
             )
-            initial = _position(press.get("initial_observation", {}), args.object)
-            final = _position(press.get("final_observation", {}), args.object)
-            delta = _axis_delta(initial, final, args.axis)
-            if abs(delta) < args.minimum_axis_delta:
-                raise RuntimeError(
-                    f"Player input produced only {delta:.6f} movement on {args.axis}; "
-                    f"minimum is {args.minimum_axis_delta:.6f}"
-                )
-            _require_minimum_final_y(final, args.minimum_final_y)
+
+            _write_json_atomic(artifact_root / "key-press.json", press)
 
         feature_deadline = time.monotonic() + args.startup_timeout
         assertion_results: list[dict[str, Any]] = []
         component_fields: dict[str, Any] = {}
-        last_feature_error = "renderer submission is not ready"
+        last_feature_error = "the active scene has no completed Game frame"
         while time.monotonic() < feature_deadline:
             feature_observation = control.call(
                 "observe",
@@ -336,10 +329,12 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
                 timeout=max(0.1, feature_deadline - time.monotonic()),
                 process=process,
             )
-            if not bool(feature_observation.get("submission_ready")):
+            if not feature_observation["scene_frame_completed"]:
                 time.sleep(0.05)
                 continue
             try:
+                if not args.capture_only:
+                    initial, final, delta = _published_press_motion(press, feature_observation, args)
                 assertion_results, component_fields = _assert_component_probes(
                     feature_observation, probes
                 )
@@ -389,7 +384,8 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
             state_text, encoding="utf-8", newline="\n"
         )
         combined = outer_log.read_text(encoding="utf-8", errors="replace") + state_text
-        fatals = _fatal_lines(combined)
+        debug_text = _collect_debug_log(state_log, artifact_root, launch_time)
+        fatals = _fatal_lines(combined + "\n" + debug_text)
         if fatals:
             raise RuntimeError("Windows Player emitted fatal or Vulkan diagnostics")
         return SmokeResult(
@@ -415,6 +411,8 @@ def _run(args: argparse.Namespace, artifact_root: Path) -> SmokeResult:
         )
     finally:
         _terminate(process)
+        if debug_text is None:
+            _collect_debug_log(state_log, artifact_root, launch_time)
         state_artifact = artifact_root / "player-state.log"
         if not state_artifact.is_file():
             state_artifact.write_text(

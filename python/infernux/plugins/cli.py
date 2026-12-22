@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -34,6 +35,11 @@ def _validated_metadata(package: Path) -> dict[str, object]:
     except InvalidSpecifier as exc:
         raise RuntimeError(f"Invalid InxPackage engine range: {engine}") from exc
     return metadata
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def package_build(args: argparse.Namespace) -> int:
@@ -104,6 +110,7 @@ def package_release_manifest(args: argparse.Namespace) -> int:
         "engine": str(metadata.get("engine", "")),
         "artifact": {
             "name": package.name,
+            "sha256": _file_sha256(package),
         },
         "generator": {
             "name": "Infernux",

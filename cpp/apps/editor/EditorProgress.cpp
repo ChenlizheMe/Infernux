@@ -2,6 +2,7 @@
 #include <SDL3/SDL_main.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
+#include <function/editor/EditorThemeDrawing.h>
 #include <function/editor/EditorThemeRegistry.h>
 #include <imgui.h>
 #include <platform/window/EditorDisplayScale.h>
@@ -10,25 +11,44 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 // A separate event loop keeps progress repainting while the Editor thread or
 // Python GIL is occupied. EOF also closes the window if the Editor exits.
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        std::fprintf(stderr, "Usage: InfernuxEditorProgress <editor-font> <editor-theme>\n");
+    if (argc < 5 || argc > 9) {
+        std::fprintf(stderr, "Usage: InfernuxEditorProgress <editor-font> <editor-theme> <locale> <editor-pid> "
+                             "[title] [initial-message] [resume-hint] [footer-status]\n");
         return 1;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "%s\n", SDL_GetError());
         return 1;
     }
-    constexpr char title[] = "Entering Play Mode";
+    const bool chinese = std::string(argv[3]) == "zh";
+    const char *title = (argc >= 6 && argv[5][0] != '\0')
+                            ? argv[5]
+                            : (chinese ? "INFERNUX · 正在准备场景" : "INFERNUX · Preparing scene");
+    const char *initialMessage =
+        (argc >= 7 && argv[6][0] != '\0') ? argv[6] : (chinese ? "正在准备运行模式…" : "Preparing Play mode…");
+    const char *resumeHint = (argc >= 8 && argv[7][0] != '\0')
+                                 ? argv[7]
+                                 : (chinese ? "正在准备场景，编辑器稍后即可继续操作。"
+                                            : "The editor will resume when scene preparation finishes.");
+    const char *footerStatus =
+        (argc >= 9 && argv[8][0] != '\0') ? argv[8] : (chinese ? "正在准备场景资源…" : "Preparing scene resources…");
     SDL_Window *window = SDL_CreateWindow(title, 560, 205,
-                                          SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALWAYS_ON_TOP |
+                                          SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY |
                                               SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, "software") : nullptr;
     if (!renderer) {
@@ -37,6 +57,11 @@ int main(int argc, char **argv)
         SDL_Quit();
         return 1;
     }
+#ifdef _WIN32
+    const DWORD editorPid = std::strtoul(argv[4], nullptr, 10);
+    const auto progressWindow = static_cast<HWND>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+#endif
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     const float dpi =
         infernux::ResolveEditorDisplayScale(SDL_GetWindowDisplayScale(window), SDL_GetWindowPixelDensity(window));
@@ -55,7 +80,7 @@ int main(int argc, char **argv)
     ImGuiStyle &style = ImGui::GetStyle();
     infernux::EditorThemeRegistry::ConfigureImGuiDimensions(style);
     style.ScaleAllSizes(dpi);
-    style.FontSizeBase = 18.0f * dpi;
+    style.FontSizeBase = infernux::EditorThemeRegistry::Float("EDITOR_FONT_SIZE") * dpi;
     io.FontDefault = io.Fonts->AddFontFromFileTTF(argv[1], style.FontSizeBase);
     if (io.FontDefault == nullptr) {
         std::fprintf(stderr, "Could not load the editor font: %s\n", argv[1]);
@@ -71,7 +96,7 @@ int main(int argc, char **argv)
     std::atomic<bool> done{false};
     std::mutex mutex;
     float progress = 0.0f;
-    std::string message = "Preparing Play mode...";
+    std::string message = initialMessage;
     std::thread input([&] {
         char line[512];
         while (std::fgets(line, sizeof(line), stdin)) {
@@ -94,9 +119,23 @@ int main(int argc, char **argv)
             ImGui_ImplSDL3_ProcessEvent(&event);
         }
         const Uint64 elapsed = SDL_GetTicks() - started;
-        if (!shown && elapsed >= 400) {
-            SDL_ShowWindow(window);
-            shown = true;
+        bool showProgress = elapsed >= 400;
+#ifdef _WIN32
+        const HWND foreground = showProgress ? GetForegroundWindow() : nullptr;
+        DWORD foregroundPid = 0;
+        if (foreground)
+            GetWindowThreadProcessId(foreground, &foregroundPid);
+        showProgress = foreground && foregroundPid == editorPid;
+#endif
+        if (showProgress && !shown) {
+#ifdef _WIN32
+            // The helper runs in a separate process. Keep its window in the editor's window group.
+            SetWindowLongPtrW(progressWindow, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(foreground));
+#endif
+            shown = SDL_ShowWindow(window);
+        } else if (!showProgress && shown) {
+            SDL_HideWindow(window);
+            shown = false;
         }
         if (shown) {
             float value;
@@ -117,19 +156,14 @@ int main(int argc, char **argv)
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings |
                              ImGuiWindowFlags_NoInputs);
-            ImGui::TextWrapped("%s", label.c_str());
+            infernux::theme_drawing::ActivityStatus(label.c_str(), dpi);
             ImGui::Spacing();
-            ImGui::ProgressBar(value, ImVec2(-1.0f, 22.0f * dpi), "");
+            infernux::theme_drawing::ActivityProgress(value, 22.0f, dpi, "");
             ImGui::Spacing();
-            ImGui::TextWrapped("The editor is temporarily locked while the scene is prepared.");
+            ImGui::TextWrapped("%s", resumeHint);
 
-            const float activityY = io.DisplaySize.y - 18.0f * dpi;
-            ImVec4 accent = infernux::EditorThemeRegistry::Color("ROLE_ACCENT");
-            accent.w = 0.45f + 0.55f * std::pow(std::sin(static_cast<float>(elapsed) * 0.003f), 2.0f);
-            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(14.0f * dpi, activityY), 3.0f * dpi,
-                                                        ImGui::ColorConvertFloat4ToU32(accent));
-            ImGui::SetCursorPos(ImVec2(26.0f * dpi, activityY - ImGui::GetFontSize() * 0.5f));
-            ImGui::TextDisabled("Preparing scene resources...");
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", footerStatus);
             ImGui::End();
             ImGui::PopStyleColor();
             ImGui::Render();

@@ -143,7 +143,7 @@ class ScenePrefabMixin:
                 record_history=False,
             )
         if not preserve_undo_history:
-            self._reset_undo_history()
+            self._retire_scene_history(self._scene_history_owners((self._previous_scene_document_id,)))
 
         if self._on_scene_changed:
             self._on_scene_changed()
@@ -354,10 +354,10 @@ class ScenePrefabMixin:
         self._previous_scene_document_id = ""
         self._previous_scene_path = None
         prefab_document = registry.get(prefab_document_id)
+        if not preserve_undo_history and prefab_document is not None:
+            self._retire_scene_history((prefab_document.stable_id,))
         if prefab_document is not None and not prefab_document.view_ids:
             registry.unregister(prefab_document_id)
-        if not preserve_undo_history:
-            self._reset_undo_history()
 
         if self._on_scene_changed:
             self._on_scene_changed()
@@ -465,7 +465,19 @@ class ScenePrefabMixin:
                 affected_guids=affected_guids,
             )
 
-        self._sync_prefab_roots(((scene, _get_scene_root_objects(scene)) for scene in scenes), resolve)
+        def _prefab_candidate_roots(scene):
+            get_prefab_roots = getattr(scene, "_get_roots_containing_prefab_instances", None)
+            if callable(get_prefab_roots):
+                return get_prefab_roots()
+            return _get_scene_root_objects(scene)
+
+        batches = [
+            (scene, roots)
+            for scene in scenes
+            if (roots := tuple(_prefab_candidate_roots(scene)))
+        ]
+        if batches:
+            self._sync_prefab_roots(batches, resolve)
         return sources
 
     def _sync_prefab_roots(self, root_batches, resolve):

@@ -255,7 +255,9 @@ class AnimationClip:
 
     @classmethod
     def load(cls, path: str) -> Optional[AnimationClip]:
-        if not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if not project_file_exists(path):
             return None
         try:
             from infernux.core.asset_document import read_asset_document

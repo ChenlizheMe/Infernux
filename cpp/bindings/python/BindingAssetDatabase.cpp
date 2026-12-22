@@ -2,6 +2,7 @@
 #include "JsonPyBridge.h"
 #include "PythonCallback.h"
 #include "ResourceMetaPyView.h"
+#include "ShaderDiagnosticPyBridge.h"
 #include "function/resources/AssetDatabase/AssetDatabase.h"
 #include "function/resources/AssetDependencyGraph.h"
 #include "function/resources/InxResource/InxResourceMeta.h"
@@ -45,6 +46,9 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def_readwrite("resource_type", &AssetMutationResult::resourceType)
         .def_readwrite("error_code", &AssetMutationResult::errorCode)
         .def_readwrite("error", &AssetMutationResult::error)
+        .def_property_readonly(
+            "shader_diagnostics",
+            [](const AssetMutationResult &result) { return ShaderDiagnosticsToPython(result.shaderDiagnostics); })
         .def_readwrite("query_generation", &AssetMutationResult::queryGeneration)
         .def_readonly("_authored_metadata_guid", &AssetMutationResult::authoredMetadataGuid)
         .def_readonly("_observed_metadata", &AssetMutationResult::observedMetadata)
@@ -86,10 +90,11 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def_property_readonly("dependency_graph",
                                [](const AssetDatabase &database) { return database.GetDependencyGraph(); })
         .def("initialize", &AssetDatabase::Initialize, py::arg("project_root"),
-             "Initialize asset database with project root")
+             py::call_guard<py::gil_scoped_release>(), "Initialize asset database with project root")
         .def("is_owner_thread", &AssetDatabase::IsOwnerThread,
              "Whether the caller owns this initialized asset database")
-        .def("refresh", &AssetDatabase::Refresh, "Refresh assets by scanning Assets folder")
+        .def("refresh", &AssetDatabase::Refresh, py::call_guard<py::gil_scoped_release>(),
+             "Refresh assets by scanning Assets folder")
         .def("configure_blender_import", &AssetDatabase::ConfigureBlenderImport, py::arg("executable"),
              py::arg("export_script"))
         .def("begin_refresh", &AssetDatabase::BeginRefresh,
@@ -99,10 +104,22 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def("_complete_runtime_artifact_publication", &AssetDatabase::CompleteRuntimeArtifactPublication,
              py::call_guard<py::gil_scoped_release>())
         .def("complete_pending_refresh", &AssetDatabase::CompletePendingRefresh,
-             "Wait for and commit the currently pending asynchronous refresh")
+             py::call_guard<py::gil_scoped_release>(), "Wait for and commit the currently pending asynchronous refresh")
         .def_property_readonly("refresh_pending", &AssetDatabase::IsRefreshPending)
+        .def_property_readonly("_has_editor_refresh_work", &AssetDatabase::HasEditorRefreshWork)
+        .def("_take_refreshed_shader_sources",
+             [](AssetDatabase &database) {
+                 py::list result;
+                 for (const auto &source : database.TakeRefreshedShaderSources())
+                     result.append(py::make_tuple(source.guid, source.path, source.previousPath));
+                 return result;
+             })
+        .def("_take_editor_startup_shader_diagnostics",
+             [](AssetDatabase &database) {
+                 return ShaderDiagnosticsToPython(database.TakeEditorStartupShaderDiagnostics());
+             })
         .def("flush_derived_index", &AssetDatabase::FlushDerivedIndex, py::arg("wait_for_pending_scan") = true,
-             "Persist a dirty derived AssetIndex")
+             py::call_guard<py::gil_scoped_release>(), "Persist a dirty derived AssetIndex")
         .def("add_scan_root", &AssetDatabase::AddScanRoot, py::arg("path"),
              "Add an extra directory to scan during Refresh (e.g. Library/Resources)")
         .def("_begin_runtime_asset_catalog", &AssetDatabase::BeginRuntimeAssetCatalog, py::arg("package_root"),
@@ -130,7 +147,7 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def(
             "_begin_watcher_import",
             [](AssetDatabase &database, const std::string &path, py::function onReady, py::function onFinished,
-               bool metadataOnly) {
+               bool metadataOnly, bool retrySourceFailure) {
                 auto ready = std::make_shared<PythonCallback>(std::move(onReady));
                 auto finished = std::make_shared<PythonCallback>(std::move(onFinished));
                 return database.BeginWatcherImport(
@@ -152,10 +169,10 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
                             throw std::runtime_error(error.what());
                         }
                     },
-                    metadataOnly);
+                    metadataOnly, retrySourceFailure);
             },
             py::arg("path"), py::arg("on_ready"), py::arg("on_finished"), py::kw_only(),
-            py::arg("metadata_only") = false)
+            py::arg("metadata_only") = false, py::arg("retry_source_failure") = false)
         .def("_complete_pending_watcher_import", &AssetDatabase::CompletePendingWatcherImport,
              py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("_watcher_import_pending", &AssetDatabase::IsWatcherImportPending)
@@ -198,6 +215,32 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
              "Check if GUID exists")
         .def("contains_path", &AssetDatabase::ContainsPath, py::arg("path"), py::call_guard<py::gil_scoped_release>(),
              "Check if path exists")
+        .def("find_shader_path_by_id", &AssetDatabase::FindShaderPathById, py::arg("shader_id"),
+             py::arg("shader_type") = "")
+        .def(
+            "_get_shader_source_catalog",
+            [](const AssetDatabase &database) {
+                // Generation and compact records belong to one immutable publication.
+                const auto catalog = database.CaptureShaderCatalog();
+                std::vector<ShaderSourceMetadata> records;
+                {
+                    py::gil_scoped_release release;
+                    records = catalog.GetSourceMetadata();
+                }
+                py::list result;
+                for (const auto &record : records) {
+                    py::dict item;
+                    item["guid"] = record.guid;
+                    item["path"] = record.path;
+                    item["shader_id"] = record.shaderId;
+                    item["source_kind"] = record.stage;
+                    item["domain"] = record.domain;
+                    item["hidden"] = record.hidden;
+                    result.append(std::move(item));
+                }
+                return py::make_tuple(catalog.GetGeneration(), std::move(result));
+            },
+            "Read source shader identities and picker metadata from one published catalog, without file IO")
         .def("get_guid_from_path", &AssetDatabase::GetGuidFromPath, py::arg("path"),
              py::call_guard<py::gil_scoped_release>(), "Get GUID from asset path")
         .def("get_guid_from_catalog_path", &AssetDatabase::GetGuidFromCatalogPath, py::arg("path"),
@@ -218,9 +261,13 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
             py::arg("path"), py::call_guard<py::gil_scoped_release>(), "Get immutable meta by path")
         .def("get_all_guids", &AssetDatabase::GetAllGuids, py::call_guard<py::gil_scoped_release>(),
              "Get all GUIDs in one published generation")
+        .def("get_script_guid_paths", &AssetDatabase::GetScriptGuidPaths, py::call_guard<py::gil_scoped_release>(),
+             "Get source and compiled script identities from one published generation, without file IO")
         .def("get_all_asset_paths", &AssetDatabase::GetAllAssetPaths, py::call_guard<py::gil_scoped_release>(),
              "Get all asset paths in one published generation")
         .def("get_import_error", &AssetDatabase::GetImportError, py::arg("guid"))
+        .def("report_runtime_load_failure", &AssetDatabase::ReportRuntimeLoadFailure, py::arg("guid"), py::arg("error"))
+        .def("clear_runtime_load_failure", &AssetDatabase::ClearRuntimeLoadFailure, py::arg("guid"))
         .def("report_asset_load_failure", &AssetDatabase::ReportAssetLoadFailure, py::arg("guid"), py::arg("error"))
         .def("get_import_failures",
              [](const AssetDatabase &database) {
@@ -295,6 +342,29 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def_property_readonly("last_refresh_journal_apply_ms", &AssetDatabase::GetLastRefreshJournalApplyMilliseconds)
         .def_property_readonly("last_refresh_restore_ms", &AssetDatabase::GetLastRefreshRestoreMilliseconds)
         .def_property_readonly("last_refresh_import_ms", &AssetDatabase::GetLastRefreshImportMilliseconds)
+        .def_property_readonly("last_refresh_import_profile",
+                               [](const AssetDatabase &database) {
+                                   py::list rows;
+                                   for (const auto &item : database.GetLastRefreshImportProfile()) {
+                                       py::dict row;
+                                       row["path"] = item.path;
+                                       row["resource_type"] = py::str(py::cast(item.resourceType));
+                                       row["wave"] = item.wave;
+                                       row["source_bytes"] = item.sourceBytes;
+                                       row["storage_bytes"] = item.storageBytes;
+                                       row["admitted_ms"] = item.admittedMilliseconds;
+                                       row["worker_start_ms"] = item.workerStartMilliseconds;
+                                       row["source_ms"] = item.sourceMilliseconds;
+                                       row["importer_ms"] = item.importerMilliseconds;
+                                       row["validation_ms"] = item.validationMilliseconds;
+                                       row["stage_submit_ms"] = item.stageSubmitMilliseconds;
+                                       row["worker_end_ms"] = item.workerEndMilliseconds;
+                                       row["completion_observed_ms"] = item.completionObservedMilliseconds;
+                                       row["succeeded"] = item.succeeded;
+                                       rows.append(std::move(row));
+                                   }
+                                   return rows;
+                               })
         .def_property_readonly("last_refresh_index_build_ms", &AssetDatabase::GetLastRefreshIndexBuildMilliseconds)
         .def_property_readonly("last_refresh_index_save_ms", &AssetDatabase::GetLastRefreshIndexSaveMilliseconds)
         .def_property_readonly("last_refresh_index_build_on_worker", &AssetDatabase::WasLastRefreshIndexBuildOnWorker)

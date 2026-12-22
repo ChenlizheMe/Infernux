@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 
 import pytest
 from infernux.host.commands import CommandOwner, command_owner_scope
@@ -50,6 +51,57 @@ def test_retiring_command_owner_allows_started_authoring_to_finish():
         future = queue.submit("started transaction", transaction)
     assert future.result(0) == 42
     assert calls == ["committed"]
+
+
+def test_waiting_on_an_accepted_editor_receipt_does_not_cancel_it_on_timeout():
+    from concurrent.futures import Future
+
+    from infernux.host.commands import CommandTimeoutError
+
+    queue = MainThreadCommandQueue()
+    queue.drain(0)
+    receipt = Future()
+    with pytest.raises(CommandTimeoutError) as failure:
+        queue.run_sync("refresh reply", lambda: receipt, timeout_ms=10, await_completion=True)
+    assert failure.value.may_have_applied
+    assert not receipt.done()
+    receipt.set_result(42)
+    assert receipt.result(0) == 42
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+def test_queue_callback_derived_services_keep_source_ownership_without_completed_task_leaks(immediate):
+    from infernux.engine.reload.owners import ReloadOwner
+    from infernux.runtime_services import install_runtime_service, get_runtime_service
+
+    queue = MainThreadCommandQueue()
+    if immediate:
+        queue.drain(0)
+    owner = ReloadOwner(("queue-service-source",))
+    owner.active = True
+    service = object()
+    name = f"host-queue-derived-service-{immediate}"
+
+    def install():
+        install_runtime_service(name, service)
+        return 42
+
+    try:
+        with owner.enter():
+            future = queue.submit("install service", install)
+        queue.drain()
+        assert future.result(0) == 42
+        assert get_runtime_service(name) is service
+        cleanup_count = len(owner._cleanup)
+        for index in range(64):
+            with owner.enter():
+                done = queue.submit("completed task", lambda: index)
+            assert done.result(0) == index
+        assert not owner._children
+        assert len(owner._cleanup) == cleanup_count
+    finally:
+        owner.close()
+    assert get_runtime_service(name) is None
 
 
 def _schema(
@@ -150,6 +202,52 @@ def test_operation_batch_has_structured_stop_and_continue_semantics():
     assert stopped[1]["error"]["code"] == "operation.not_found"
     assert len(continued) == 3
     assert continued[2]["result"] == 9
+
+
+@pytest.mark.parametrize("retire_while_queued", [False, True])
+def test_owner_operation_runs_on_editor_thread_with_current_provider(monkeypatch, retire_while_queued):
+    queue = MainThreadCommandQueue()
+    queue.bind_owner_thread()
+    queued = threading.Event()
+    queue.set_wake_callback(queued.set)
+    monkeypatch.setattr(MainThreadCommandQueue, "_instance", queue)
+    editor_thread = threading.get_ident()
+    schema = replace(_schema(), thread="owner")
+    registry = OperationRegistry()
+    registry.register(Operation(schema, lambda **_: threading.get_ident(), "owner"))
+    results = []
+
+    def call():
+        try:
+            results.append(registry.execute(schema.id, {"left": 1, "right": 2}, capabilities=("*",)))
+        except OperationError as exc:
+            results.append(exc.code)
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    assert queued.wait(2)
+    assert results == []
+    if retire_while_queued:
+        registry.register(Operation(schema, lambda **_: -1, "owner"))
+    assert queue.drain() == 1
+    worker.join(2)
+    assert results == (["operation.provider_changed"] if retire_while_queued else [editor_thread])
+
+
+def test_worker_cannot_drain_editor_commands_or_enter_native_frame(engine):
+    from concurrent.futures import ThreadPoolExecutor
+
+    queue = MainThreadCommandQueue()
+    queue.bind_owner_thread()
+    caller = threading.get_ident()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for operation in (queue.drain, engine.run, lambda: engine.tick(0.0), engine.pump_events, engine.cleanup):
+            with pytest.raises(RuntimeError, match="owner thread"):
+                worker.submit(operation).result(timeout=5)
+        queued = worker.submit(queue.submit, "owner check", threading.get_ident).result(timeout=5)
+    assert queue.drain() == 1
+    assert queued.result(0) == caller
+    assert not engine.exit_requested
 
 
 def test_main_thread_queue_wakes_graphical_owner_for_background_submission():

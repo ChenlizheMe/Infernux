@@ -4,11 +4,39 @@ import pytest
 
 from infernux import Instantiate
 from infernux.components.builtin.rigidbody import RigidbodyConstraints as Constraints
-from infernux.lib import ForceMode, Physics, PrimitiveType, Vector3
+from infernux.lib import EngineConfig, ForceMode, Physics, PrimitiveType, Vector3
 from infernux.physics import Physics as PublicPhysics
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play
 
 
 MASKS = [0, int(Constraints.FreezePositionX | Constraints.FreezeRotationZ), int(Constraints.FreezePosition)]
+
+
+def test_collider_upgrade_keeps_body_slot_in_full_cpu_world(scene, monkeypatch, _physics_play):
+    monkeypatch.setattr(EngineConfig.get(), "physics_max_bodies", 2)
+    scene.create_game_object("Upgrade").add_component("BoxCollider")
+    neighbour = scene.create_game_object("Neighbour")
+    neighbour.transform.position = Vector3(5, 0, 0)
+    neighbour.add_component("BoxCollider")
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        target = runtime.find("Upgrade")
+        neighbour = runtime.find("Neighbour")
+        origin = Vector3(0, 3, 0)
+        direction = Vector3(0, -1, 0)
+        before = Physics.raycast(origin, direction, 5)
+        collider = target.get_component("BoxCollider")
+        assert before.collider.component_id == collider.component_id
+        body = target.add_component("Rigidbody")
+        body.use_gravity = False
+        Physics.sync_transforms()
+        after = Physics.raycast(origin, direction, 5)
+        assert after.body_id == before.body_id
+        assert after.collider.component_id == collider.component_id
+        assert runtime.find("Neighbour") is neighbour
+        body.velocity = Vector3(1, 0, 0)
+        _physics_play.frames(1, 0.02)
+        assert body.position.x == pytest.approx(0.02, abs=0.001)
 
 
 @pytest.mark.parametrize("constraints", MASKS[1:])

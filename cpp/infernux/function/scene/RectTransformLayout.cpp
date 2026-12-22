@@ -11,28 +11,23 @@ glm::vec2 Vector(ui::RectPoint value)
     return {value[0], value[1]};
 }
 
-uint64_t DriverToken(Transform *driver)
+Transform *DriverOwner(Transform *owner, uint64_t token)
 {
-    const auto handle = driver->GetECSHandle();
-    return uint64_t(handle.generation) << 32 | handle.index;
-}
-
-Transform *DriverOwner(uint64_t token)
-{
-    const TransformECSStore::Handle handle{uint32_t(token), uint32_t(token >> 32)};
-    auto &store = TransformECSStore::Instance();
-    return store.IsValid(handle) ? store.GetOwner(handle) : nullptr;
+    if (owner->GetLifetimeGeneration() == token)
+        return owner;
+    auto *parent = owner->GetParent();
+    return parent && parent->GetLifetimeGeneration() == token ? parent : nullptr;
 }
 
 void ParentFrame(Transform *owner, ui::RectTransformState &state)
 {
     auto *parent = owner->GetParent();
-    auto *layout = parent ? TransformECSStore::Instance().GetRectLayout(parent->GetECSHandle()) : nullptr;
+    const auto *layout = parent ? parent->Store().GetRectLayout(parent->GetECSHandle()) : nullptr;
     state.screenSpace = state.unitMode == ui::RectUnitMode::ScreenCanvas || (layout && layout->screenSpace);
     if (state.unitMode != ui::RectUnitMode::Explicit) {
         const float scale = state.screenSpace ? 1.f : .01f;
         if (state.positionScale != scale) {
-            auto &store = TransformECSStore::Instance();
+            auto &store = owner->Store();
             const auto handle = owner->GetECSHandle();
             store.SetRectLayoutZ(handle, store.GetLocalPosition(handle).z * (scale / state.positionScale));
             state.positionScale = scale;
@@ -59,8 +54,7 @@ void ParentFrame(Transform *owner, ui::RectTransformState &state)
 
 void ResolvePendingPositions(Transform *root)
 {
-    auto &store = TransformECSStore::Instance();
-    if (!store.GetRectLayout(root->GetECSHandle()))
+    if (!root->Store().GetRectLayout(root->GetECSHandle()))
         return;
     (void)root->GetLocalPosition();
     for (size_t index = 0; index < root->GetChildCount(); ++index)
@@ -68,40 +62,42 @@ void ResolvePendingPositions(Transform *root)
 }
 } // namespace
 
-RectTransformLayout::RectTransformLayout(Transform *owner) : m_owner(owner->GetECSHandle())
+RectTransformLayout::RectTransformLayout(Transform *owner)
 {
-    auto &store = TransformECSStore::Instance();
-    if (store.GetRectLayout(m_owner))
-        return;
-    const auto position = owner->GetLocalPosition();
-    auto &state = store.EnableRectLayout(m_owner);
-    ParentFrame(owner, state);
-    state.SetLocalPosition({position.x, position.y});
-    RefreshSubtree(owner);
+    auto &store = owner->Store();
+    const auto handle = owner->GetECSHandle();
+    if (!store.GetRectLayout(handle)) {
+        const auto position = owner->GetLocalPosition();
+        auto &state = store.EnableRectLayout(handle);
+        ParentFrame(owner, state);
+        state.SetLocalPosition({position.x, position.y});
+        RefreshSubtree(owner);
+    }
+    m_owner = store.BindRectLayoutOwner(handle);
 }
 
 Transform *RectTransformLayout::Owner() const
 {
-    auto &store = TransformECSStore::Instance();
-    if (!store.IsValid(m_owner))
+    const auto owner = m_owner.lock();
+    if (!owner)
         throw std::runtime_error("Rectangle layout outlived its Transform");
-    return store.GetOwner(m_owner);
+    return owner->transform;
+}
+
+ui::RectTransformState &RectTransformLayout::State(Transform &owner)
+{
+    (void)owner.GetLocalPosition();
+    return *owner.Store().GetRectLayout(owner.GetECSHandle());
 }
 
 ui::RectTransformState &RectTransformLayout::State() const
 {
-    (void)Owner()->GetLocalPosition();
-    auto *state = TransformECSStore::Instance().GetRectLayout(m_owner);
-    if (!state)
-        throw std::runtime_error("Rectangle layout was removed from its Transform");
-    return *state;
+    return State(*Owner());
 }
 
 void RectTransformLayout::Validate() const
 {
     (void)Owner();
-    if (!TransformECSStore::Instance().GetRectLayout(m_owner))
-        throw std::runtime_error("Rectangle layout was removed from its Transform");
 }
 
 ui::RectLayoutGeometry RectTransformLayout::Geometry() const
@@ -147,8 +143,9 @@ glm::vec4 RectTransformLayout::GetAuthoringRect() const
 
 Transform *RectTransformLayout::GetDriver() const
 {
-    const auto &state = State();
-    return state.drive ? DriverOwner(state.drive->owner) : nullptr;
+    auto *owner = Owner();
+    const auto &state = State(*owner);
+    return state.drive ? DriverOwner(owner, state.drive->owner) : nullptr;
 }
 glm::vec2 RectTransformLayout::GetOffsetMin() const
 {
@@ -171,15 +168,16 @@ void RectTransformLayout::SetPositionScale(float scale)
 {
     if (!std::isfinite(scale) || scale <= 0)
         throw std::invalid_argument("Rectangle position scale must be positive and finite");
-    auto &state = State();
+    auto *owner = Owner();
+    auto &state = State(*owner);
     if (state.positionScale == scale && state.unitMode == ui::RectUnitMode::Explicit)
         return;
-    const auto position = Owner()->GetLocalPosition();
+    const auto position = owner->GetLocalPosition();
     state.unitMode = ui::RectUnitMode::Explicit;
     state.positionScale = scale;
-    TransformECSStore::Instance().MarkRectLayoutInputChanged();
+    owner->Store().MarkRectLayoutInputChanged(owner->GetECSHandle());
     state.SetLocalPosition({position.x, position.y});
-    RefreshSubtree(Owner());
+    RefreshSubtree(owner);
 }
 
 int RectTransformLayout::GetUnitMode() const
@@ -191,18 +189,18 @@ void RectTransformLayout::SetUnitMode(int mode)
 {
     if (mode < 0 || mode > 2)
         throw std::invalid_argument("Unknown rectangle unit mode");
-    auto &state = State();
+    auto *owner = Owner();
+    auto &state = State(*owner);
     const auto value = static_cast<ui::RectUnitMode>(mode);
     if (state.unitMode == value)
         return;
-    auto *owner = Owner();
     const auto position = owner->GetLocalPosition();
     state.unitMode = value;
     ParentFrame(owner, state);
     state.SetLocalPosition({position.x, position.y});
-    auto &store = TransformECSStore::Instance();
-    store.SetRectLayoutZ(m_owner, position.z);
-    store.MarkRectLayoutInputChanged();
+    auto &store = owner->Store();
+    store.SetRectLayoutZ(owner->GetECSHandle(), position.z);
+    store.MarkRectLayoutInputChanged(owner->GetECSHandle());
     RefreshSubtree(owner);
 }
 
@@ -240,15 +238,12 @@ std::array<glm::vec3, 4> RectTransformLayout::GetWorldCorners() const
 
 void RectTransformLayout::RefreshSubtree(Transform *root, bool authored)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = root->Store();
     auto *state = store.GetRectLayout(root->GetECSHandle());
     if (!state)
         return;
-    if (state->drive) {
-        auto *driver = DriverOwner(state->drive->owner);
-        if (!driver || (driver != root && driver != root->GetParent()))
-            state->EndDrive();
-    }
+    if (state->drive && !DriverOwner(root, state->drive->owner))
+        state->EndDrive();
     ParentFrame(root, *state);
     state->revision = store.NextRectLayoutRevision();
     store.ApplyRectLayout(root->GetECSHandle(), authored);
@@ -261,8 +256,8 @@ bool RectTransformLayout::ApplyDrive(Transform *driver, glm::vec2 size, const gl
     auto *owner = Owner();
     if (driver != owner && driver != owner->GetParent())
         throw std::invalid_argument("Rectangle driver must own this frame or its direct parent");
-    auto &state = State();
-    const auto token = DriverToken(driver);
+    auto &state = State(*owner);
+    const auto token = driver->GetLifetimeGeneration();
     if (state.drive && state.drive->owner != token)
         throw std::runtime_error("Rectangle already belongs to another layout driver");
     const auto previous = state.spec;
@@ -295,12 +290,13 @@ bool RectTransformLayout::DriveRect(Transform *driver, glm::vec2 size, glm::vec2
 
 bool RectTransformLayout::ClearDriver(Transform *driver)
 {
-    auto &state = State();
-    if (!state.drive || state.drive->owner != DriverToken(driver))
+    auto *owner = Owner();
+    auto &state = State(*owner);
+    if (!state.drive || state.drive->owner != driver->GetLifetimeGeneration())
         return false;
-    ResolvePendingPositions(Owner());
+    ResolvePendingPositions(owner);
     state.EndDrive();
-    RefreshSubtree(Owner(), false);
+    RefreshSubtree(owner, false);
     return true;
 }
 
@@ -308,7 +304,8 @@ void RectTransformLayout::SetAuthoringSizeWithCurrentAnchors(int axis, float siz
 {
     if (axis < 0 || axis > 1)
         throw std::out_of_range("Rectangle axis must be 0 or 1");
-    auto &state = State();
+    auto *owner = Owner();
+    auto &state = State(*owner);
     if (!state.drive || !(state.drive->sizeMask & (1 << axis))) {
         SetSizeWithCurrentAnchors(axis, size);
         return;
@@ -318,13 +315,14 @@ void RectTransformLayout::SetAuthoringSizeWithCurrentAnchors(int axis, float siz
     if (state.drive->sizeDelta[axis] == delta)
         return;
     state.drive->sizeDelta[axis] = delta;
-    TransformECSStore::Instance().MarkRectLayoutInputChanged();
-    RefreshSubtree(Owner(), false);
+    owner->Store().MarkRectLayoutInputChanged(owner->GetECSHandle());
+    RefreshSubtree(owner, false);
 }
 
 void RectTransformLayout::SetAuthoringLocalPosition(glm::vec3 position)
 {
-    auto &state = State();
+    auto *owner = Owner();
+    auto &state = State(*owner);
     auto authored = state;
     authored.spec = state.AuthoringSpec();
     authored.RefreshReference();
@@ -333,22 +331,24 @@ void RectTransformLayout::SetAuthoringLocalPosition(glm::vec3 position)
         state.drive->anchoredPosition = authored.spec.anchoredPosition;
     else
         state.spec.anchoredPosition = authored.spec.anchoredPosition;
-    auto &store = TransformECSStore::Instance();
-    store.SetRectLayoutZ(m_owner, position.z);
-    store.MarkRectLayoutInputChanged();
-    store.ApplyRectLayout(m_owner, false);
+    auto &store = owner->Store();
+    const auto handle = owner->GetECSHandle();
+    store.SetRectLayoutZ(handle, position.z);
+    store.MarkRectLayoutInputChanged(handle);
+    store.ApplyRectLayout(handle, false);
 }
 
 void RectTransformLayout::SetDimension(ui::RectPoint ui::RectLayoutSpec::*field, glm::vec2 value)
 {
-    auto &spec = State().spec;
+    auto *owner = Owner();
+    auto &spec = State(*owner).spec;
     const ui::RectPoint point{value.x, value.y};
     if (spec.*field == point)
         return;
-    ResolvePendingPositions(Owner());
+    ResolvePendingPositions(owner);
     spec.*field = point;
-    TransformECSStore::Instance().MarkRectLayoutInputChanged();
-    RefreshSubtree(Owner());
+    owner->Store().MarkRectLayoutInputChanged(owner->GetECSHandle());
+    RefreshSubtree(owner);
 }
 
 void RectTransformLayout::SetAnchorMin(glm::vec2 value)
@@ -370,23 +370,34 @@ void RectTransformLayout::SetSizeDelta(glm::vec2 value)
 
 void RectTransformLayout::SetAnchoredPosition(glm::vec2 value)
 {
-    if (State().spec.anchoredPosition == ui::RectPoint{value.x, value.y})
+    auto *owner = Owner();
+    auto &state = State(*owner);
+    if (state.spec.anchoredPosition == ui::RectPoint{value.x, value.y})
         return;
-    State().spec.anchoredPosition = {value.x, value.y};
-    TransformECSStore::Instance().MarkRectLayoutInputChanged();
-    TransformECSStore::Instance().ApplyRectLayout(m_owner);
+    state.spec.anchoredPosition = {value.x, value.y};
+    auto &store = owner->Store();
+    // Match TransformECSStore::UpdateRectLocalPosition: only a position
+    // owned by a layout driver needs another layout publication. A free
+    // translation changes the native pose, never sizing or flow inputs.
+    if (state.drive && state.drive->position)
+        store.MarkRectLayoutInputChanged(owner->GetECSHandle());
+    store.ApplyRectLayout(owner->GetECSHandle());
 }
 
 void RectTransformLayout::SetAnchoredPosition3D(glm::vec3 value)
 {
     if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z))
         return;
-    State().spec.anchoredPosition = {value.x, value.y};
-    TransformECSStore::Instance().MarkRectLayoutInputChanged();
-    auto &store = TransformECSStore::Instance();
+    auto *owner = Owner();
+    auto &state = State(*owner);
+    state.spec.anchoredPosition = {value.x, value.y};
+    auto &store = owner->Store();
+    const auto handle = owner->GetECSHandle();
+    if (state.drive && state.drive->position)
+        store.MarkRectLayoutInputChanged(handle);
     // Preserve the authored XY parameterization while updating ordinary local Z.
-    store.SetRectLayoutZ(m_owner, value.z * State().positionScale);
-    store.ApplyRectLayout(m_owner);
+    store.SetRectLayoutZ(handle, value.z * state.positionScale);
+    store.ApplyRectLayout(handle);
 }
 
 void RectTransformLayout::SetOffsetMin(glm::vec2 value)

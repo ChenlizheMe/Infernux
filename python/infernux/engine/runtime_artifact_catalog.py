@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from pathlib import Path
 from typing import Any, Iterable
 
+from .._source_kinds import is_static_program_source
 from ..core.asset_types import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MESH_EXTENSIONS
 
 from .path_utils import relative_path, resolved_path
@@ -390,6 +391,8 @@ def validate_artifact(
     project_root: str | os.PathLike[str],
     entry: dict[str, Any],
     artifact_path: str | os.PathLike[str],
+    *,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Validate one Library artifact against its current AssetIndex entry."""
 
@@ -397,8 +400,9 @@ def validate_artifact(
         raise RuntimeArtifactError(
             f"AssetIndex reports an unsuccessful import for {entry.get('guid', '')}"
         )
-    source_fp = source_fingerprint(project_root, entry)
     root = resolved_path(project_root)
+    source_root = root if source_root is None else resolved_path(source_root)
+    source_fp = source_fingerprint(source_root, entry)
     artifact = resolved_path(artifact_path)
     try:
         artifact_relative = relative_path(artifact, root)
@@ -421,17 +425,17 @@ def validate_artifact(
                 f"Library particle artifact belongs to {owner}, not {guid}: "
                 f"{artifact}"
             )
-    expected_hash = expected_artifact_source_hash(project_root, entry, artifact)
+    expected_hash = expected_artifact_source_hash(source_root, entry, artifact)
     embedded_hash = artifact_source_hash(artifact)
     if embedded_hash.casefold() != expected_hash.casefold():
         raise RuntimeArtifactError(
             f"Library artifact is stale for {entry['guid']}: {artifact} "
             f"embedded={embedded_hash!r}, expected={expected_hash!r}"
         )
-    source_path = source_path_for_entry(project_root, entry)
+    source_path = source_path_for_entry(source_root, entry)
     return {
         "source_guid": str(entry["guid"]),
-        "source_path": relative_path(source_path, root),
+        "source_path": relative_path(source_path, source_root),
         "source_fingerprint": source_fp,
         "artifact_source_hash": expected_hash,
         "artifact_path": artifact_relative,
@@ -525,12 +529,10 @@ def logical_type_for_path(path: str) -> str:
         return "runtime_metadata"
     # Package runtime data is an explicit directory API (package_path), so
     # opaque files retain their relative layout. Shader sources are compiler
-    # inputs and must enter the same GUID cook path as project shaders.
-    if lower.startswith("packages/") and suffix in {
-        ".vert", ".frag", ".glsl", ".comp", ".geom", ".tesc", ".tese", ".hlsl", ".shader",
-    }:
-        return "project_runtime_blob"
-    if lower.startswith("assets/"):
+    # inputs and enter the same cooked source namespace as project shaders.
+    if lower.startswith("assets/") or (
+        lower.startswith("packages/") and is_static_program_source(normalized)
+    ):
         return "project_runtime_blob"
     return "runtime_binary"
 

@@ -16,6 +16,7 @@
 #include "function/scene/SkinnedMeshRenderer.h"
 #include "function/scene/SphereCollider.h"
 #include "function/scene/Transform.h"
+#include "function/scene/WorldStoreBundle.h"
 #include "function/scene/physics/PhysicsECSStore.h"
 #include <algorithm>
 #include <core/math/TransformPose.h>
@@ -225,7 +226,7 @@ class RendererRegistryTransaction final
 py::object InstantiateGameObjectsBatch(Scene &scene, GameObject *source, const FloatArray &positions,
                                        const std::optional<FloatArray> &rotations,
                                        const std::optional<FloatArray> &scales, GameObject *parent,
-                                       bool instantiateInWorldSpace, bool returnObjects)
+                                       bool instantiateInWorldSpace, bool returnObjects, bool returnIds)
 {
     if (!source)
         throw std::invalid_argument("Instantiate batch requires a source GameObject");
@@ -244,6 +245,7 @@ py::object InstantiateGameObjectsBatch(Scene &scene, GameObject *source, const F
     const float *rotationData = hasRotations ? rotations->data() : nullptr;
     const float *scaleData = hasScales ? scales->data() : nullptr;
 
+    const WorldExecutionScope worldScope(scene.GetRuntimeWorld());
     const size_t batchCount = static_cast<size_t>(count);
     scene.ReserveCapacity(batchCount);
     auto &transforms = TransformECSStore::Instance();
@@ -251,57 +253,38 @@ py::object InstantiateGameObjectsBatch(Scene &scene, GameObject *source, const F
     Component::ReserveRegistry(Component::GetInstanceCount() + batchCount * 3);
     SceneManager::Instance().ReserveRendererCapacity(batchCount);
 
-    RendererRegistryTransaction transaction;
-    py::list result;
-    std::vector<GameObject *> created;
-    created.reserve(batchCount);
-    try {
-        for (py::ssize_t index = 0; index < count; ++index) {
-            InstantiationIds ids;
-            auto *object = scene.InstantiateGameObject(source, ids, parent, instantiateInWorldSpace);
-            created.push_back(object);
-            auto *transform = object->GetTransform();
-            const float *position = positionData + index * 3;
-            transform->SetWorldPosition(glm::vec3(position[0], position[1], position[2]));
-            if (hasRotations) {
-                const float *rotation = rotationData + index * 4;
-                transform->SetWorldRotation(glm::quat(rotation[3], rotation[0], rotation[1], rotation[2]));
-            }
-            if (hasScales) {
-                const float *scale = scaleData + index * 3;
-                transform->SetLocalScale(glm::vec3(scale[0], scale[1], scale[2]));
-            }
-            if (returnObjects)
-                result.append(py::cast(object, py::return_value_policy::reference));
+    std::vector<Scene::ClonePlacement> placements(batchCount);
+    for (size_t index = 0; index < batchCount; ++index) {
+        auto &placement = placements[index];
+        const float *position = positionData + index * 3;
+        placement.worldPosition.emplace(position[0], position[1], position[2]);
+        if (hasRotations) {
+            const float *rotation = rotationData + index * 4;
+            placement.worldRotation.emplace(rotation[3], rotation[0], rotation[1], rotation[2]);
         }
-    } catch (...) {
-        for (auto item = created.rbegin(); item != created.rend(); ++item)
-            scene.RemoveGameObject(*item);
-        throw;
+        if (hasScales) {
+            const float *scale = scaleData + index * 3;
+            placement.localScale.emplace(scale[0], scale[1], scale[2]);
+        }
     }
-    if (returnObjects)
-        return std::move(result);
-    return py::int_(count);
-}
 
-std::string GetModelSubresourceId(const std::shared_ptr<const InxResourceMeta> &meta,
-                                  const std::vector<std::string> &path)
-{
-    if (!meta || path.empty() || !meta->HasKey("model_meshes"))
-        return {};
-    const auto manifest = nlohmann::json::parse(meta->GetDataAs<std::string>("model_meshes"));
-    if (!manifest.is_array())
-        throw std::invalid_argument("model_meshes metadata must be an array");
-    for (const auto &entry : manifest) {
-        if (!entry.is_object() || !entry.contains("path") || !entry["path"].is_array())
-            continue;
-        if (entry["path"].get<std::vector<std::string>>() != path)
-            continue;
-        const auto id = entry.value("subresource_id", std::string{});
-        if (!id.empty())
-            return id;
+    RendererRegistryTransaction transaction;
+    std::vector<InstantiationIds> ids;
+    const auto created = scene.InstantiateGameObjects(*source, parent, instantiateInWorldSpace, std::move(placements),
+                                                      returnIds ? &ids : nullptr);
+    if (returnIds) {
+        py::list result;
+        for (size_t i = 0; i < created.size(); ++i)
+            result.append(py::make_tuple(py::cast(created[i], py::return_value_policy::reference),
+                                         ToPythonInstantiationIds(ids[i])));
+        return std::move(result);
     }
-    return {};
+    if (!returnObjects)
+        return py::int_(created.size());
+    py::list result;
+    for (auto *object : created)
+        result.append(py::cast(object, py::return_value_policy::reference));
+    return std::move(result);
 }
 
 GameObject *CreateModelObject(Scene *scene, const std::string &guid, const std::string &name)
@@ -322,9 +305,7 @@ GameObject *CreateModelObject(Scene *scene, const std::string &guid, const std::
             return nullptr;
         try {
             auto *renderer = object->AddComponent<MeshRenderer>();
-            renderer->SetMeshAsset(sourceGuid, source);
-            renderer->SetModelNodePath(nodePath);
-            renderer->SetModelSubresourceId(GetModelSubresourceId(metadata, nodePath));
+            renderer->SetModelMeshAsset(sourceGuid, source, nodePath);
             renderer->SetEnabled(source->GetModelNodes().at(static_cast<size_t>(sourceNode)).visible);
             if (generateCollider)
                 object->AddComponent<MeshCollider>();
@@ -388,10 +369,7 @@ GameObject *CreateModelObject(Scene *scene, const std::string &guid, const std::
                 objects.push_back(child);
                 if (node.nodeGroup >= 0) {
                     auto *renderer = child->AddComponent<MeshRenderer>();
-                    renderer->SetNodeGroup(node.nodeGroup);
-                    renderer->SetMeshAsset(guid, mesh);
-                    renderer->SetModelNodePath(paths[index]);
-                    renderer->SetModelSubresourceId(GetModelSubresourceId(metadata, paths[index]));
+                    renderer->SetModelMeshAsset(guid, mesh, paths[index]);
                     renderer->SetEnabled(node.visible);
                     if (generateColliders)
                         child->AddComponent<MeshCollider>();

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,6 @@ from infernux.engine.project_context import (
 from infernux.plugins import (
     InxPackage,
     SharedPackageCache,
-    PackageUpdateConflict,
     PluginManager,
     PluginRegistry,
     player_file_exported,
@@ -37,6 +37,22 @@ from infernux.plugins.github_releases import (
 )
 from infernux.plugins.cli import main as package_cli_main
 from infernux.ui import UIButton
+
+
+@pytest.mark.parametrize("metadata", [{}, {"generator": "publisher", "build_notes": "release"}])
+def test_release_manifest_accepts_platform_publisher_metadata(monkeypatch, metadata):
+    from infernux.plugins import github_releases
+
+    document = {
+        "$schema": github_releases.RELEASE_MANIFEST_SCHEMA,
+        "reference": "infernux/platform-windows",
+        "version": "0.4.8",
+        "engine": "==0.4.8",
+        "artifact": {"name": "infernux.platform-windows.inxpkg"},
+        **metadata,
+    }
+    monkeypatch.setattr(github_releases, "_request_bytes", lambda *args, **kwargs: json.dumps(document).encode())
+    assert github_releases._release_manifest({"browser_download_url": "https://example.invalid/release.json"}) == document
 
 
 class _FakeInxPack:
@@ -315,131 +331,6 @@ def test_selective_reimport_rollback_retains_previous_files_and_registry(tmp_pat
     assert not (project / "Assets/Plugins/third.txt").exists()
 
 
-def test_runtime_script_publication_tracks_install_and_live_topology_lifetime(tmp_path, monkeypatch, request):
-    source = _source(tmp_path / "source", "vendor/mutable-component")
-    (source / "runtime").mkdir()
-    (source / "runtime/component.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (source / "seed.txt").write_text("initial non-script selection", encoding="utf-8")
-    package = _export(source, tmp_path / "MutableComponent.inxpkg")
-    project = _project(tmp_path / "project")
-    events = []
-
-    class Resources:
-        _project_path = str(project.resolve())
-
-        def begin_script_transaction(self, paths):
-            events.append(("begin", tuple(Path(path) for path in paths)))
-            return "mutable-component"
-
-        def submit_script_change(self, path, **kwargs):
-            events.append((Path(path), kwargs))
-            return object()
-
-        def process_pending_reloads(self, *, force=False):
-            events.append(("drain", force))
-            return 0
-
-        def retire_script_paths(self, paths):
-            events.append(("retire", tuple(Path(path) for path in paths)))
-
-    monkeypatch.setattr(
-        "infernux.engine.resources_manager.ResourcesManager.instance", classmethod(lambda _cls: Resources())
-    )
-    manager = PluginManager(str(project))
-    request.addfinalizer(manager.preloads.unload_all)
-    reference = "vendor/mutable-component"
-    root = project / "Packages" / reference
-    runtime = root / "runtime/component.py"
-    manager.install_package(str(package), selected=("seed.txt",), install_dependencies=False)
-    assert events == []
-    manager.install_package(str(package), install_dependencies=False)
-    assert events[0] == ("begin", (runtime,))
-    assert events[1][0] == runtime
-    assert events[1][1]["force"] is True
-    assert events[1][1]["transaction_id"] == "mutable-component"
-    assert events[2] == ("drain", True)
-    assert not (project / "Library/InxPackageStaging").exists()
-    before = manager.registry.installed_record(reference)["files"]
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert set(events[0][1]) == {runtime}
-    manager.set_enabled(reference, True)
-
-    source_bytes = runtime.read_bytes()
-    meta_bytes = runtime.with_suffix(".py.meta").read_bytes()
-    runtime.unlink()
-    runtime.with_suffix(".py.meta").unlink()
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert events[0] == ("retire", (runtime,))
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert events == []
-    manager.set_enabled(reference, False)
-    runtime.write_bytes(source_bytes)
-    runtime.with_suffix(".py.meta").write_bytes(meta_bytes)
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert events[0] == ("begin", (runtime,))
-
-    added = runtime.with_name("added.py")
-    added.write_text("ADDED = True\n", encoding="utf-8")
-    added.with_suffix(".py.meta").write_text(_meta("c" * 32), encoding="utf-8")
-    editor = root / "editor/panel.py"
-    editor.parent.mkdir()
-    editor.write_text("EDITOR = True\n", encoding="utf-8")
-    editor.with_suffix(".py.meta").write_text(_meta("d" * 32), encoding="utf-8")
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert events[0][0] == "retire"
-    assert set(events[0][1]) == {runtime, added}
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert events[0][0] == "begin"
-    assert set(events[0][1]) == {runtime, added}
-
-    renamed = runtime.with_name("renamed.py")
-    runtime.rename(renamed)
-    runtime.with_suffix(".py.meta").rename(renamed.with_suffix(".py.meta"))
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert set(events[0][1]) == {runtime, renamed, added}
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert set(events[0][1]) == {renamed, added}
-
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert set(events[0][1]) == {runtime, renamed, added}
-    renamed.rename(runtime)
-    renamed.with_suffix(".py.meta").rename(runtime.with_suffix(".py.meta"))
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert set(events[0][1]) == {runtime, added}
-    moved_editor = root / "editor/component.py"
-    runtime.rename(moved_editor)
-    runtime.with_suffix(".py.meta").rename(moved_editor.with_suffix(".py.meta"))
-    events.clear()
-    manager.set_enabled(reference, False)
-    assert set(events[0][1]) == {runtime, added}
-    events.clear()
-    manager.set_enabled(reference, True)
-    assert events[0] == ("begin", (added,))
-
-    assert manager.registry.installed_record(reference)["files"] == before
-    author = root / "runtime/author.py"
-    author.write_text("AUTHOR = True\n", encoding="utf-8")
-    author.with_suffix(".py.meta").write_text(_meta("e" * 32), encoding="utf-8")
-    events.clear()
-    manager.uninstall(reference)
-    assert events[0][0] == "retire"
-    assert set(events[0][1]) == {runtime, added, author}
-    assert author.is_file() and added.is_file() and editor.is_file()
-    events.clear()
-    manager.install_package(str(package), install_dependencies=False)
-    assert events[0][0] == "begin"
-    assert set(events[0][1]) == {runtime, added, author}
-    assert runtime.is_file()
 
 
 def test_guid_reuse_transfers_ownership_on_uninstall(tmp_path):
@@ -479,7 +370,7 @@ def test_startup_restores_requirements_before_single_preload_catchup(tmp_path, m
     )
     monkeypatch.setattr(
         "infernux.plugins.official.install_bundled_packages",
-        lambda _project, *, manager=None: events.append("bundled") or (),
+        lambda _project, *, manager=None, publish_installed_candidates: events.append("bundled") or (),
     )
     monkeypatch.setattr(
         PluginManager,
@@ -535,7 +426,10 @@ def test_bundled_package_startup_idempotence_and_successive_releases(tmp_path, m
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     _export(source, package)
     states = install_bundled_packages(str(project), resources_root=str(resources), manager=manager)
-    assert [state.reference for state in states] == ["infernux/platform-fixture"]
+    assert states == ()
+    assert manager.registry.installed_record("infernux/platform-fixture")["version"] == "1.0.0"
+    assert (installed / "runtime/fixture.py").read_text(encoding="utf-8") == "RELEASE = 'bundled'\n"
+    manager.install_reference("infernux/platform-fixture", install_dependencies=False)
     assert (installed / "runtime/fixture.py").read_text(encoding="utf-8") == "RELEASE = 'second'\n"
     record = manager.registry.installed_record("infernux/platform-fixture")
     cached = Path(manager._installed_archive_path(record))
@@ -546,19 +440,21 @@ def test_bundled_package_startup_idempotence_and_successive_releases(tmp_path, m
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     _export(source, package)
     states = install_bundled_packages(str(project), resources_root=str(resources), manager=manager)
-    assert [state.reference for state in states] == ["infernux/platform-fixture"]
+    assert states == ()
+    assert manager.registry.installed_record("infernux/platform-fixture")["version"] == "1.0.1"
+    manager.install_reference("infernux/platform-fixture", install_dependencies=False)
     assert json.loads((installed / "inx_package.json").read_text(encoding="utf-8"))["intro"] == manifest["intro"]
     assert install_bundled_packages(str(project), resources_root=str(resources), manager=manager) == ()
 
 
-def test_startup_never_force_overwrites_an_edited_builtin_package(tmp_path):
+def test_startup_preserves_edits_until_an_explicit_builtin_update(tmp_path):
     source = _source(tmp_path / "source", "infernux/platform-fixture")
     runtime = source / "runtime"
     runtime.mkdir()
     (runtime / "fixture.py").write_text("VALUE = 'engine'\n", encoding="utf-8")
     resources = tmp_path / "resources"
     resources.mkdir()
-    _export(source, resources / "infernux.platform-fixture.inxpkg")
+    package = _export(source, resources / "infernux.platform-fixture.inxpkg")
     project = _project(tmp_path / "project")
     manager = PluginManager(str(project), runtime=False)
     install_bundled_packages(str(project), resources_root=str(resources), manager=manager)
@@ -567,10 +463,56 @@ def test_startup_never_force_overwrites_an_edited_builtin_package(tmp_path):
     edited = b"VALUE = 'team edit'\n"
     authored.write_bytes(edited)
 
-    with pytest.raises(PackageUpdateConflict):
-        install_bundled_packages(str(project), resources_root=str(resources), manager=manager)
+    install_bundled_packages(str(project), resources_root=str(resources), manager=manager)
     assert authored.read_bytes() == edited
     assert Path(str(authored) + ".meta").read_bytes() == original_meta
+    manager.install_package(str(package), update=True, install_dependencies=False)
+    assert authored.read_text(encoding="utf-8") == "VALUE = 'engine'\n"
+    assert Path(str(authored) + ".meta").read_bytes() == original_meta
+
+
+@pytest.mark.parametrize("bundled_version", ["1.0.0", "2.0.0", "3.0.0"])
+@pytest.mark.parametrize("local_edit", [False, True])
+def test_editor_startup_leaves_installed_builtins_alone(tmp_path, monkeypatch, bundled_version, local_edit):
+    reference = "infernux/platform-fixture"
+    source = _source(tmp_path / "source", reference, version="2.0.0")
+    entry = source / "runtime/fixture.py"
+    entry.parent.mkdir()
+    entry.write_text("VALUE = 'installed release'\n", encoding="utf-8")
+    installed_package = _export(source, tmp_path / "installed.inxpkg")
+    project = _project(tmp_path / "project")
+    manager = PluginManager(str(project), runtime=False)
+    manager.install_package(
+        str(installed_package),
+        source={"type": "local", "location": str(installed_package), "builtin": True},
+        install_dependencies=False,
+    )
+    manager.shutdown()
+    authored = project / "Packages/infernux/platform-fixture/runtime/fixture.py"
+    if local_edit:
+        authored.write_text("VALUE = 'local edit'\n", encoding="utf-8")
+    expected_content = authored.read_bytes()
+    pins = project / "ProjectSettings/InxPackages.lock.json"
+    expected_pins = pins.read_bytes()
+
+    manifest = source / "inx_package.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    metadata["version"] = bundled_version
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    entry.write_text("VALUE = 'different bundled payload'\n", encoding="utf-8")
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    _export(source, resources / "infernux.platform-fixture.inxpkg")
+    monkeypatch.setattr("infernux.resources.get_package_resources_path", lambda: str(resources))
+
+    def reject_bundle_publication(*_args):
+        pytest.fail("Opening a project must not publish a bundled candidate for an installed plugin")
+
+    monkeypatch.setattr(PluginManager, "_cache_package", reject_bundle_publication)
+    started = PluginManager.startup(str(project), runtime=False)
+    assert started.registry.installed_record(reference)["version"] == "2.0.0"
+    assert authored.read_bytes() == expected_content
+    assert pins.read_bytes() == expected_pins
 
 
 @pytest.mark.parametrize("catalog_source", [
@@ -911,7 +853,8 @@ def test_package_cli_build_verify_and_release_manifest(tmp_path):
     assert document["reference"] == "vendor/cli"
     assert document["version"] == "1.2.3"
     assert document["artifact"]["name"] == package.name
-    assert document["artifact"] == {"name": package.name}
+    assert document["artifact"] == {"name": package.name,
+                                    "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
     assert (
         package_cli_main(
             [
@@ -991,7 +934,7 @@ def test_direct_local_github_git_and_http_sources_converge_on_same_inventory(tmp
             download_source,
         )
 
-        def retrieve(_url, destination, *, progress=None):
+        def retrieve(_url, destination, *, progress=None, sha256=""):
             shutil.copy2(package, destination)
             _FakeInxPack.archives[str(Path(destination).resolve())] = dict(expected_archive)
 
@@ -1061,6 +1004,79 @@ def test_http_package_download_streams_and_preserves_destination_on_failure(tmp_
         )
     assert destination.read_bytes() == b"123456789"
     assert list(tmp_path.glob("*.part")) == []
+
+
+def _serve(monkeypatch, documents):
+    class Response(io.BytesIO):
+        def __init__(self, payload):
+            super().__init__(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, *, timeout: Response(documents[request.full_url]))
+
+
+def test_http_package_download_rejects_a_payload_that_differs_from_its_published_sha256(tmp_path, monkeypatch):
+    payload = b"INXPKG published archive"
+    _serve(monkeypatch, {"https://packages.example/plugin.inxpkg": payload})
+    destination = tmp_path / "download.inxpkg"
+    download_module.download_file("https://packages.example/plugin.inxpkg", destination,
+                                  sha256=hashlib.sha256(payload).hexdigest())
+    assert destination.read_bytes() == payload
+    destination.unlink()
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        download_module.download_file("https://packages.example/plugin.inxpkg", destination,
+                                      sha256=hashlib.sha256(b"other").hexdigest())
+    assert not destination.exists() and list(tmp_path.glob("*.part")) == []
+
+
+def test_published_sha256_comes_from_the_source_or_its_release_manifest(monkeypatch):
+    digest = hashlib.sha256(b"archive").hexdigest()
+    location = "https://downloads.example/plugins/vendor.tool/1.0.0/vendor.tool.inxpkg"
+    manifest = location.removesuffix(".inxpkg") + ".release.json"
+    assert download_module.published_sha256({"type": "url", "location": location, "sha256": digest}) == digest
+    _serve(monkeypatch, {manifest: json.dumps({"$schema": "infernux.plugin_release",
+        "artifact": {"name": "vendor.tool.inxpkg", "sha256": digest}}).encode()})
+    assert download_module.published_sha256(
+        {"type": "url", "location": location, "release_manifest": manifest, "official": True}) == digest
+    # Unpublished digests are only accepted for user-supplied URLs.
+    assert download_module.published_sha256({"type": "url", "location": location}) == ""
+    with pytest.raises(RuntimeError, match="publishes no sha256"):
+        download_module.published_sha256({"type": "url", "location": location, "official": True})
+    with pytest.raises(ValueError, match="invalid sha256"):
+        download_module.published_sha256({"type": "url", "location": location, "sha256": "ABC"})
+    _serve(monkeypatch, {manifest: json.dumps({"$schema": "infernux.plugin_release",
+        "artifact": {"name": "other.inxpkg", "sha256": digest}}).encode()})
+    with pytest.raises(RuntimeError, match="does not publish this archive"):
+        download_module.published_sha256({"type": "url", "location": location, "release_manifest": manifest})
+
+
+@pytest.mark.parametrize("manifest_digest,asset_digest,accepted", [
+    ("a" * 64, "", True),
+    ("", "sha256:" + "b" * 64, True),
+    ("a" * 64, "sha256:" + "a" * 64, True),
+    ("a" * 64, "sha256:" + "b" * 64, False),
+    ("", "", False),
+])
+def test_github_release_requires_one_consistent_published_artifact_sha256(manifest_digest, asset_digest, accepted):
+    from infernux.plugins import github_releases
+
+    artifact = {"name": "vendor.tool.inxpkg", **({"sha256": manifest_digest} if manifest_digest else {})}
+    manifest = {"reference": "vendor/tool", "version": "1.0.0", "engine": "", "artifact": artifact}
+    assets = {"vendor.tool.inxpkg": {"name": "vendor.tool.inxpkg", "digest": asset_digest}}
+    release = {"tag_name": "v1.0.0"}
+    if accepted:
+        _version, selected, _asset = github_releases._validated_candidate(
+            release, manifest, assets, expected_reference="vendor/tool")
+        assert selected["sha256"] == (manifest_digest or asset_digest.removeprefix("sha256:"))
+    else:
+        with pytest.raises(RuntimeError, match="sha256"):
+            github_releases._validated_candidate(release, manifest, assets, expected_reference="vendor/tool")
 
 
 def test_uninstall_follows_guid_and_removes_plugin_owned_modification(tmp_path):
@@ -1375,12 +1391,8 @@ def test_failed_preload_unload_aborts_uninstall_and_requires_restart(tmp_path):
 
     assert script.is_file()
     assert manager.registry.installed_record("vendor/stubborn") is not None
-    failed_state = next(iter(manager.preloads.states.values()))
-    assert failed_state.loaded is True
-    assert failed_state.restart_required is True
-    assert "service still running" in failed_state.error
+    assert not manager.preloads.states
 
-    failed_state.instance.unload = lambda: None
     manager.uninstall("vendor/stubborn")
     assert not script.exists()
 

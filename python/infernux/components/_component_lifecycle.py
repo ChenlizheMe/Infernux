@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import weakref
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cache
 from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple, Optional
 import sys
@@ -21,9 +22,37 @@ from infernux.engine.runtime_dispatch import (
     RUNTIME_SCHEDULER_PHASES as _RUNTIME_SCHEDULER_PHASES,
 )
 _MISSING = object()
+_PHASE_INDEX = {phase: index for index, phase in enumerate(_RUNTIME_PHASE_NAMES)}
 _runtime_phase_presence_fn = None
 _structure_change_domains = None
 _runtime_change_types = None
+_runtime_phase_barriers = None
+_record_commands_fn = None
+_scene_manager_cls = None
+
+
+def _get_scene_manager(cached_manager=None):
+    if cached_manager is not None:
+        return cached_manager
+    global _scene_manager_cls
+    cls = _scene_manager_cls
+    if cls is None:
+        from infernux.lib import SceneManager
+        cls = _scene_manager_cls = SceneManager
+    return cls.instance()
+_NATIVE_RESULT_PHASES = {
+    'FIXED_SCRIPT': 'fixed_update',
+    'PHYSICS_SIMULATION': 'physics_pre_step',
+    'PHYSICS_POST_SCRIPT': 'physics_post_step',
+    'UPDATE_SCRIPT': 'update',
+    'ANIMATION_EVALUATION': 'animation_update',
+    'LATE_SCRIPT': 'late_update',
+}
+
+
+@cache
+def _native_result_phase(barrier):
+    return _NATIVE_RESULT_PHASES.get(barrier.name)
 
 
 def _runtime_phase_presence(component_type: type) -> tuple[bool, ...]:
@@ -50,6 +79,32 @@ def _missing_runtime_phase(*_args):
     return None
 
 
+class _NativePhaseDispatch(NamedTuple):
+    frame: RuntimeExecutionFrame
+    cursor: list
+    delta: float
+
+    def complete(self, phase: str) -> bool:
+        return (self.cursor[0] == len(self.frame.dispatch_plan[phase])
+                and self.cursor[2] == len(self.frame.update_callbacks.get(phase, ())))
+
+
+@dataclass(slots=True)
+class _NativePhaseClock:
+    fixed: bool
+    key: tuple[int, int] | None = None
+    phases: dict[str, _NativePhaseDispatch] = field(default_factory=dict)
+
+    def current_key(self):
+        manager = _get_scene_manager()
+        index = manager.fixed_step_index if self.fixed else manager._frame_time.frame_count
+        return int(manager.simulation_epoch), int(index)
+
+    def reset(self, key=None):
+        self.key = key
+        self.phases.clear()
+
+
 class RuntimeExecutionScheduler:
     """Shared on-demand runtime plan/cache used by Editor and Player.
 
@@ -61,8 +116,7 @@ class RuntimeExecutionScheduler:
     """
 
     _live_schedulers = weakref.WeakSet()
-    _primary_scheduler: Any = None
-    _runtime_service_phases: dict[str, set[str]] = {}
+    _schedulers_by_world = weakref.WeakValueDictionary()
 
     def __init__(
         self,
@@ -70,15 +124,28 @@ class RuntimeExecutionScheduler:
         name: str = "runtime",
         change_journal: Any = None,
         native_bridge: bool = False,
+        world_id: int | None = None,
+        runtime_updates: Mapping[str, tuple[Any, ...]] | None = None,
     ) -> None:
-        if change_journal is None:
-            from infernux.engine.runtime_change_journal import runtime_change_journal
-
-            change_journal = runtime_change_journal()
         self.name = str(name)
+        self._runtime_updates = runtime_updates
+        if world_id is None:
+            from infernux.lib import SceneManager
+            world_id = int(SceneManager.instance()._current_runtime_world_id)
+        self.world_id = int(world_id)
+        if change_journal is None:
+            from infernux.engine.runtime_change_journal import RuntimeChangeJournal, runtime_change_journal
+            if self.world_id == 0:
+                change_journal = RuntimeChangeJournal()
+            else:
+                from infernux.lib import _Infernux
+                with _Infernux._RuntimeWorldScope(self.world_id):
+                    change_journal = runtime_change_journal()
+        self._runtime_service_phases = {}
         self._native_bridge = bool(native_bridge)
         self._native_scene_manager = None
         self._change_journal = change_journal
+        self._request_world_preparation = None
         self._change_cursor = change_journal.create_cursor(
             f"runtime-execution:{self.name}:{id(self):x}",
             domains=_SCHEDULER_CHANGE_DOMAINS,
@@ -100,7 +167,8 @@ class RuntimeExecutionScheduler:
         self._dispatch_types_dirty = True
         self._counters = defaultdict(int)
         self._native_frame: RuntimeExecutionFrame | None = None
-        self._cpu_mesh_frame_open = False
+        self._fixed_phase_clock = _NativePhaseClock(fixed=True)
+        self._frame_phase_clock = _NativePhaseClock(fixed=False)
         self._execution_snapshot: _RuntimeExecutionSnapshot | None = None
         # Native work availability is maintained incrementally: registration is
         # O(1) and only a false<->true transition crosses to the SceneManager.
@@ -111,9 +179,13 @@ class RuntimeExecutionScheduler:
         self._last_completed_frame_changes: dict[Any, Any] = {}
         self._last_completed_barrier_sequence: tuple[tuple[Any, Any], ...] = ()
         self._live_schedulers.add(self)
-        primary = RuntimeExecutionScheduler._primary_scheduler
-        if primary is None or primary() is None:
-            RuntimeExecutionScheduler._primary_scheduler = weakref.ref(self)
+        bucket = self._schedulers_by_world.get(self.world_id)
+        if bucket is None:
+            bucket = weakref.WeakSet()
+            self._schedulers_by_world[self.world_id] = bucket
+        # The index owns neither schedulers nor historical empty world buckets.
+        self._world_scheduler_bucket = bucket
+        bucket.add(self)
 
     def _component_has_runtime_work(self, component: Any) -> bool:
         if self._active_coroutine_scheduler(component) is not None:
@@ -143,7 +215,9 @@ class RuntimeExecutionScheduler:
         self._native_work_dirty = False
         if has_work != self._native_work_available:
             self._native_work_available = has_work
-            self._native_scene_manager.set_runtime_lifecycle_work_available(has_work)
+            from infernux.lib import _Infernux
+            with _Infernux._RuntimeWorldScope(self.world_id):
+                self._native_scene_manager.set_runtime_lifecycle_work_available(has_work)
 
     def _sync_native_work_availability(self, *, force: bool = False) -> None:
         """Recompute the work mirror; force rebuilds it from live membership."""
@@ -158,51 +232,46 @@ class RuntimeExecutionScheduler:
         self._recompute_work_availability()
 
     @classmethod
-    def set_runtime_service_phase_active(
-        cls,
-        service: str,
-        phase: str,
-        active: bool,
-    ) -> None:
-        """Publish phase demand from one process-wide runtime service."""
+    def set_runtime_service_phase_active(cls, service, phase, active, *, world_id=None):
         if phase not in _RUNTIME_SCHEDULER_PHASES:
             raise ValueError(f"unknown runtime phase: {phase}")
+        if world_id is None:
+            from infernux.lib import SceneManager
+            world_id = int(SceneManager.instance()._current_runtime_world_id)
         name = str(service).strip()
         if not name:
             raise ValueError("runtime service name must not be empty")
-        services = cls._runtime_service_phases.setdefault(phase, set())
-        changed = False
-        if active and name not in services:
-            services.add(name)
-            changed = True
-        elif not active and name in services:
-            services.remove(name)
-            changed = True
-        if not changed:
-            return
-        for scheduler in tuple(cls._live_schedulers):
-            scheduler._recompute_work_availability()
-            scheduler._publish_native_plan()
+        for scheduler in tuple(cls._schedulers_by_world.get(world_id, ())):
+            services = scheduler._runtime_service_phases.setdefault(phase, set())
+            before = bool(services)
+            if active:
+                services.add(name)
+            else:
+                services.discard(name)
+            if before != bool(services):
+                scheduler._recompute_work_availability()
+                scheduler._publish_native_plan()
 
-    @classmethod
-    def _runtime_service_count(cls, phase: str) -> int:
-        return len(cls._runtime_service_phases.get(phase, ()))
+    def _runtime_service_count(self, phase):
+        return len(self._runtime_service_phases.get(phase, ()))
 
     def _publish_native_plan(self) -> None:
         """Publish one structural plan summary; never crosses per component/frame."""
         if not self._native_bridge or self._native_scene_manager is None:
             return
-        self._native_scene_manager.set_runtime_lifecycle_plan(
-            max(0, int(self._plan_revision)),
-            len(self._phase_plan["fixed_update"])
-            + self._runtime_service_count("fixed_update"),
-            len(self._phase_plan["update"])
-            + self._runtime_service_count("update"),
-            len(self._phase_plan["animation_update"])
-            + self._runtime_service_count("animation_update"),
-            len(self._phase_plan["late_update"])
-            + self._runtime_service_count("late_update"),
-        )
+        from infernux.lib import _Infernux
+        with _Infernux._RuntimeWorldScope(self.world_id):
+            self._native_scene_manager.set_runtime_lifecycle_plan(
+                max(0, int(self._plan_revision)),
+                len(self._phase_plan["fixed_update"])
+                + self._runtime_service_count("fixed_update"),
+                len(self._phase_plan["update"])
+                + self._runtime_service_count("update"),
+                len(self._phase_plan["animation_update"])
+                + self._runtime_service_count("animation_update"),
+                len(self._phase_plan["late_update"])
+                + self._runtime_service_count("late_update"),
+            )
 
     def bind_native_bridge(self, scene_manager: Any) -> None:
         """Bind the one native SceneManager that owns runtime phase boundaries."""
@@ -238,22 +307,45 @@ class RuntimeExecutionScheduler:
         self.prepare_frame()
         self._sync_native_work_availability(force=True)
 
+    def _set_world_preparation_listener(self, request) -> None:
+        self._request_world_preparation = request
+        self._change_journal._set_pending_listener(request)
+        if request is not None:
+            request()
+
+    def _mark_scene_membership_dirty(self) -> None:
+        self._registry_scan_pending = True
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
+
+    @classmethod
+    def _update_component_owner(cls, component: Any) -> int:
+        from infernux.engine.runtime_worlds import component_world_id
+        owner = component_world_id(component)
+        if owner != getattr(component, "_runtime_scheduler_world_id", 0):
+            # Native rebind normally sends removed first. Direct unbound SDK
+            # registrations have no active-registry entry, so retire their
+            # actual old membership here before publishing the new owner.
+            previous = tuple(scheduler for scheduler in cls._component_schedulers(component)
+                             if id(component) in scheduler._component_tokens)
+            if previous:
+                from infernux.engine.runtime_change_journal import RuntimeChangeDomain
+                cls._publish_to_scheduler_journals(
+                    previous, RuntimeChangeDomain.COMPONENT_STRUCTURE,
+                    stable_id=cls._component_token(component))
+                for scheduler in previous:
+                    scheduler._on_component_structure(component, present=False)
+        component._runtime_scheduler_world_id = owner
+        return owner
+
     @classmethod
     def _notify_component_structure(cls, component: Any, *, present: bool) -> None:
         from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
-        primary_ref = cls._primary_scheduler
-        primary = primary_ref() if primary_ref is not None else None
-        if primary is not None and len(cls._live_schedulers) == 1:
-            # Scene load registers one component at a time; the single-scheduler
-            # case must not iterate the WeakSet or dedupe journals per call.
-            primary._change_journal.publish(
-                RuntimeChangeDomain.COMPONENT_STRUCTURE,
-                stable_id=cls._component_token(component),
-            )
-            primary._on_component_structure(component, present=present)
-            return
-        schedulers = tuple(cls._live_schedulers)
+        if present:
+            cls._update_component_owner(component)
+        # Native invalidation can clear the proxy before notifying removal.
+        # Retain its registration owner until every removal observer has run.
+        schedulers = cls._component_schedulers(component)
         cls._publish_to_scheduler_journals(
             schedulers,
             RuntimeChangeDomain.COMPONENT_STRUCTURE,
@@ -261,10 +353,12 @@ class RuntimeExecutionScheduler:
         )
         for scheduler in schedulers:
             scheduler._on_component_structure(component, present=present)
+        if not present:
+            component._runtime_scheduler_world_id = 0
 
     @classmethod
     def _notify_component_revision(cls, component: Any, domain: Any) -> None:
-        schedulers = tuple(cls._live_schedulers)
+        schedulers = cls._component_schedulers(component)
         cls._publish_to_scheduler_journals(
             schedulers,
             domain,
@@ -275,17 +369,26 @@ class RuntimeExecutionScheduler:
 
     @classmethod
     def _notify_component_runtime_work(cls, component: Any) -> None:
-        for scheduler in tuple(cls._live_schedulers):
+        for scheduler in cls._component_schedulers(component):
             scheduler._on_component_runtime_work(component)
 
     def _on_component_runtime_work(self, component: Any) -> None:
         """Invalidate phase membership when coroutine work starts or ends."""
         token = self._component_tokens.get(id(component))
-        if token is not None and self._components.get(token) is component:
-            self._structure_revision += 1
-            self._execution_snapshot = None
-            self._counters["coroutine_plan_invalidations"] += 1
+        if token is None or self._components.get(token) is not component:
+            return
+        self._structure_revision += 1
+        self._execution_snapshot = None
+        self._counters["coroutine_plan_invalidations"] += 1
         self._note_component_work(component, present=True)
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
+
+    @classmethod
+    def _component_schedulers(cls, component: Any) -> tuple[Any, ...]:
+        # Zero is an explicit unbound domain, never the current/primary World.
+        owner = getattr(component, "_runtime_scheduler_world_id", 0)
+        return tuple(cls._schedulers_by_world.get(owner, ()))
 
     @staticmethod
     def _journal_type_id(component_type: type) -> str:
@@ -304,36 +407,28 @@ class RuntimeExecutionScheduler:
         return type_id
 
     @classmethod
+    def _has_active_field_tracking(cls) -> bool:
+        for scheduler in cls._live_schedulers:
+            if scheduler._change_journal._field_tracking:
+                return True
+        return False
+
+    @classmethod
     def _notify_component_value(
         cls,
         component: Any,
         field_id: Any,
     ) -> None:
+        if not cls._has_active_field_tracking():
+            return
+        schedulers = cls._component_schedulers(component)
+        if not schedulers:
+            return
         type_id = cls._journal_type_id(type(component))
         component_id = component._component_id or id(component)
-        primary_ref = cls._primary_scheduler
-        primary = primary_ref() if primary_ref is not None else None
-        if primary is not None and len(cls._live_schedulers) == 1:
-            # Steady state: one scheduler owns one journal. Avoid iterating the
-            # WeakSet and the generic per-publish validation below. When no
-            # consumer subscribes to field domains the write is journal-free.
-            journal = primary._change_journal
+        for journal in cls._scheduler_journals(schedulers):
             if journal._field_tracking:
-                journal.publish_component_field_value(
-                    type_id, component_id, field_id
-                )
-            return
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
-        journals = cls._scheduler_journals(tuple(cls._live_schedulers))
-        for journal in journals:
-            if not journal._field_tracking:
-                continue
-            journal.publish_component_field(type_id, component_id, field_id)
-            journal.publish(
-                RuntimeChangeDomain.SCRIPT_VALUE,
-                stable_id=component_id,
-            )
+                journal.publish_component_field_value(type_id, component_id, field_id)
 
     @classmethod
     def _notify_component_values(
@@ -342,31 +437,26 @@ class RuntimeExecutionScheduler:
         field_id: Any,
     ) -> None:
         """Publish one homogeneous batch write without per-component calls."""
-        if not components:
+        if not components or not cls._has_active_field_tracking():
             return
         type_id = cls._journal_type_id(type(components[0]))
-        # Unregistered candidates are private: their values must not invalidate
-        # runtime consumers even though the native scatter already succeeded.
-        component_ids = [
-            component._component_id or id(component)
-            for component in components
-            if component._registered_go_id is not None
-        ]
-        if not component_ids:
-            return
-        primary_ref = cls._primary_scheduler
-        primary = primary_ref() if primary_ref is not None else None
-        if primary is not None and len(cls._live_schedulers) == 1:
-            journal = primary._change_journal
-            if journal._field_tracking:
-                journal.publish_component_fields(type_id, component_ids, field_id)
-            return
-        for journal in cls._scheduler_journals(tuple(cls._live_schedulers)):
-            if journal._field_tracking:
-                journal.publish_component_fields(type_id, component_ids, field_id)
+        by_owner = {}
+        for component in components:
+            # Candidates have CDS slots too, but no published registration.
+            if component._registered_go_id is None:
+                continue
+            owner = getattr(component, "_runtime_scheduler_world_id", 0)
+            by_owner.setdefault(owner, []).append(component._component_id or id(component))
+        for owner, component_ids in by_owner.items():
+            schedulers = tuple(cls._schedulers_by_world.get(owner, ()))
+            for journal in cls._scheduler_journals(schedulers):
+                if journal._field_tracking:
+                    journal.publish_component_fields(type_id, component_ids, field_id)
 
     @staticmethod
     def _scheduler_journals(schedulers: tuple[Any, ...]) -> tuple[Any, ...]:
+        if len(schedulers) == 1:
+            return (schedulers[0]._change_journal,)
         journals = []
         seen = set()
         for scheduler in schedulers:
@@ -376,10 +466,6 @@ class RuntimeExecutionScheduler:
                 continue
             seen.add(identity)
             journals.append(journal)
-        if not journals:
-            from infernux.engine.runtime_change_journal import runtime_change_journal
-
-            journals.append(runtime_change_journal())
         return tuple(journals)
 
     @classmethod
@@ -417,8 +503,12 @@ class RuntimeExecutionScheduler:
             next_revision = max(next_revision, int(revision))
         self._structure_revision = next_revision
         self._counters["plan_invalidations"] += 1
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
 
     def _on_component_structure(self, component: Any, *, present: bool) -> None:
+        if present and component._runtime_scheduler_world_id != self.world_id:
+            return
         self._registry_scan_pending = False
         self._dispatch_types_dirty = True
         if present:
@@ -446,6 +536,8 @@ class RuntimeExecutionScheduler:
     def register_component(self, component: Any) -> None:
         """Register a component for direct scheduler users and tests."""
         from infernux.engine.runtime_change_journal import RuntimeChangeDomain
+        if self._update_component_owner(component) != self.world_id:
+            return
 
         self._change_journal.publish(
             RuntimeChangeDomain.COMPONENT_STRUCTURE,
@@ -455,6 +547,9 @@ class RuntimeExecutionScheduler:
 
     def unregister_component(self, component: Any) -> None:
         from infernux.engine.runtime_change_journal import RuntimeChangeDomain
+
+        if id(component) not in self._component_tokens:
+            return
 
         self._change_journal.publish(
             RuntimeChangeDomain.COMPONENT_STRUCTURE,
@@ -502,6 +597,8 @@ class RuntimeExecutionScheduler:
         if revision > self._structure_revision:
             self._structure_revision = revision
             self._counters["plan_invalidations"] += 1
+            if self._request_world_preparation is not None:
+                self._request_world_preparation()
 
     def _sync_active_registry_once(self) -> None:
         if not self._registry_scan_pending:
@@ -513,7 +610,9 @@ class RuntimeExecutionScheduler:
             active = {}
             for values in tuple(getattr(InxComponent, "_active_instances", {}).values()):
                 for component in tuple(values):
-                    active[self._membership_token(component)] = component
+                    from infernux.engine.runtime_worlds import component_world_id
+                    if component_world_id(component) == self.world_id:
+                        active[self._membership_token(component)] = component
         except (ImportError, AttributeError, RuntimeError):
             active = {}
         if set(active) != set(self._components):
@@ -541,7 +640,7 @@ class RuntimeExecutionScheduler:
             _runtime_change_types = (RuntimeChangeDomain, RuntimeFrameBarrier)
         RuntimeChangeDomain, RuntimeFrameBarrier = _runtime_change_types
 
-        typed_barrier = RuntimeFrameBarrier(barrier)
+        typed_barrier = barrier if isinstance(barrier, RuntimeFrameBarrier) else RuntimeFrameBarrier(barrier)
         changes = self._change_journal.consume(self._change_cursor)
         global _structure_change_domains
         if _structure_change_domains is None:
@@ -639,7 +738,7 @@ class RuntimeExecutionScheduler:
     def _eligible(cls, component: Any) -> bool:
         return cls._ensure_owner_active_mirror(component) and not bool(
             getattr(component, "_is_destroyed", False)
-        ) and bool(getattr(component, "_enabled", True))
+        ) and bool(getattr(component, "_enabled", True)) and not component._physics_preparing
 
     @staticmethod
     def _active_coroutine_scheduler(component: Any) -> Any:
@@ -670,7 +769,7 @@ class RuntimeExecutionScheduler:
         entries.sort(key=lambda item: self._sort_key(item[0]))
         plan: dict[str, tuple[Any, ...]] = {}
         for phase in _RUNTIME_SCHEDULER_PHASES:
-            index = _RUNTIME_PHASE_NAMES.index(phase)
+            index = _PHASE_INDEX[phase]
             plan[phase] = tuple(
                 component
                 for component, has_coroutines in entries
@@ -702,20 +801,24 @@ class RuntimeExecutionScheduler:
             self._counters["execution_snapshot_hits"] += 1
             return snapshot
 
-        components: dict[int, tuple[Any, tuple[Any, ...]]] = {}
+        components: dict[int, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {}
         for phase_components in self._phase_plan.values():
             for component in phase_components:
                 component_key = id(component)
                 if component_key in components:
                     continue
                 descriptor = epoch.require_descriptor(type(component))
-                components[component_key] = (component, descriptor.phase_invokers)
+                components[component_key] = (component, descriptor.phase_invokers, descriptor.phase_fast_invokers)
 
         dispatch_plan: dict[str, tuple[_DispatchEntry, ...]] = {}
         for phase, phase_components in self._phase_plan.items():
-            invoker_index = _RUNTIME_PHASE_NAMES.index(phase)
+            invoker_index = _PHASE_INDEX[phase]
             dispatch_plan[phase] = tuple(
-                _DispatchEntry(component, components[id(component)][1][invoker_index])
+                _DispatchEntry(
+                    component,
+                    components[id(component)][1][invoker_index],
+                    components[id(component)][2][invoker_index],
+                )
                 for component in phase_components
             )
 
@@ -744,7 +847,7 @@ class RuntimeExecutionScheduler:
         """
         self.prepare_frame()
         frame = RuntimeExecutionFrame(self, self._execution_snapshot_for_frame())
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        _, RuntimeFrameBarrier = _runtime_change_types
 
         safe_point = self._last_barrier_changes.get(RuntimeFrameBarrier.SAFE_POINT)
         if safe_point is not None:
@@ -761,75 +864,193 @@ class RuntimeExecutionScheduler:
         *,
         editor_only: bool = False,
         cursor=None,
+        execution_epoch=None,
     ) -> None:
-        from infernux.compute import _record_commands
+        global _record_commands_fn
+        record_commands = _record_commands_fn
+        if record_commands is None:
+            from infernux._compute_recording import _record_commands
+            record_commands = _record_commands_fn = _record_commands
 
         callbacks = () if editor_only else frame.update_callbacks.get(phase, ())
-        unscaled_delta = Time.unscaled_delta_time
-        if callbacks and phase == "fixed_update":
-            scale = Time.time_scale
-            unscaled_delta = delta_time / scale if scale > 0.0 else 0.0
+        if callbacks:
+            if phase == "fixed_update":
+                scale = Time.time_scale
+                unscaled_delta = delta_time / scale if scale > 0.0 else 0.0
+            else:
+                unscaled_delta = Time.unscaled_delta_time
         counters = self._counters
+        frame_epoch = frame.epoch
+        execution_epoch = frame_epoch if execution_epoch is None else execution_epoch
+        override_epoch = execution_epoch is not frame_epoch
+        phase_index = _PHASE_INDEX[phase] if override_epoch else 0
         tick_coroutines = (
             phase == "update" or phase == "fixed_update" or phase == "late_update"
         )
-        with _record_commands(), execution_phase():
+        manager = _get_scene_manager(self._native_scene_manager)
+        fast_guard = getattr(manager, "_check_runtime_phase_guard", None)
+        make_fast_guard = getattr(manager, "_make_fast_phase_guard", None)
+        make_loop_guard = getattr(manager, "_make_loop_phase_guard", None)
+        can_continue = manager._can_continue_runtime_frame
+        from infernux.execution import _current_owner, _ensure_fast_execution_bindings
+        import infernux.execution as _exec_mod
+        if _exec_mod._decode_world_var is None:
+            _ensure_fast_execution_bindings()
+        decode_var = _exec_mod._decode_world_var
+        reload_var = _exec_mod._reload_current_var
+        world_id = self.world_id
+
+        with record_commands(), execution_phase():
             admitted_state = simulation_state()
+            ep, pl, pa, gen, wid = admitted_state
+            zero_arg_guard = (
+                make_fast_guard(ep, pl, pa, gen, wid)
+                if make_fast_guard is not None
+                else None
+            )
+            loop_guard = (
+                make_loop_guard(ep, pl, pa, gen, wid)
+                if make_loop_guard is not None
+                else None
+            )
             cursor = [0, 0, 0, None] if cursor is None else cursor
             entries = frame.dispatch_plan[phase]
-            while cursor[0] < len(entries):
-                component, invoke = entries[cursor[0]]
-                if simulation_state() != admitted_state:
-                    break
-                # The cursor names both the receiver and its coroutine tail.
-                # Pause after a callback resumes that tail, never the callback.
-                if component._is_destroyed or not component._runtime_active_in_hierarchy or (
-                        editor_only and not component._execute_in_edit_mode):
-                    counters["phase_skips"] += 1
-                    cursor[0] += 1
-                    cursor[1] = 0
-                    cursor[3] = None
-                    continue
-                if cursor[1] == 0:
-                    cursor[1] = 1
-                    if component._enabled:
-                        try:
-                            invoke(component, delta_time)
-                        except Exception as exc:
-                            self._report_phase_error(component, exc)
-                if simulation_state() != admitted_state:
+            entry_count = len(entries)
+
+            if entry_count > cursor[0]:
+                if zero_arg_guard is not None:
+                    guard = zero_arg_guard()
+                    if guard == 2:
+                        return
+                    if guard == 1:
+                        entry_count = cursor[0]
+                elif fast_guard is not None:
+                    guard = fast_guard(ep, pl, pa, gen, wid)
+                    if guard == 2:
+                        return
+                    if guard == 1:
+                        entry_count = cursor[0]
+                else:
+                    if not can_continue():
+                        return
+                    if simulation_state() != admitted_state:
+                        entry_count = cursor[0]
+
+                if entry_count > cursor[0]:
+                    base_reload = reload_var.get()
+                    active_reload = base_reload
+                    owner_token = _current_owner.set(None)
+                    reload_token = reload_var.set(base_reload)
+                    decode_token = decode_var.set(world_id) if world_id else None
+                    world_scope = None
+                    if world_id and wid != world_id:
+                        world_scope = _exec_mod._infernux_mod._RuntimeWorldScope(world_id)
+                        world_scope.__enter__()
+                    try:
+                        while cursor[0] < entry_count:
+                            entry = entries[cursor[0]]
+                            component = entry.component
+                            owner = component._reload_owner
+                            if (
+                                component._physics_preparing
+                                or component._is_destroyed
+                                or not component._runtime_active_in_hierarchy
+                                or (editor_only and not component._execute_in_edit_mode)
+                                or (owner is not None and not owner.active)
+                            ):
+                                counters["phase_skips"] += 1
+                                cursor[0] += 1
+                                cursor[1] = 0
+                                cursor[3] = None
+                                continue
+                            if cursor[1] == 0:
+                                cursor[1] = 1
+                                if component._enabled:
+                                    _current_owner.set(component)
+                                    target_reload = owner if owner is not None else base_reload
+                                    if target_reload is not active_reload:
+                                        reload_var.set(target_reload)
+                                        active_reload = target_reload
+                                    try:
+                                        if override_epoch:
+                                            descriptor = execution_epoch.require_descriptor(type(component))
+                                            fast_fn = descriptor.phase_fast_invokers[phase_index]
+                                        else:
+                                            fast_fn = entry.fast_invoke
+                                        fast_fn(component, delta_time)
+                                    except Exception as exc:
+                                        self._report_phase_error(component, exc, phase)
+                                    if loop_guard is not None:
+                                        if loop_guard() is not None:
+                                            return
+                                    elif zero_arg_guard is not None:
+                                        if zero_arg_guard() != 0:
+                                            return
+                                    elif fast_guard is not None:
+                                        if fast_guard(ep, pl, pa, gen, wid) != 0:
+                                            return
+                                    elif simulation_state() != admitted_state or not can_continue():
+                                        return
+                            if tick_coroutines and not component._is_destroyed and component._runtime_active_in_hierarchy:
+                                scheduler = component.__dict__.get("_runtime_coroutine_scheduler")
+                                if scheduler is not None and scheduler.count > 0:
+                                    _current_owner.set(component)
+                                    target_reload = owner if owner is not None else base_reload
+                                    if target_reload is not active_reload:
+                                        reload_var.set(target_reload)
+                                        active_reload = target_reload
+                                    try:
+                                        if phase == "update":
+                                            scheduler.tick_update(delta_time, epoch=execution_epoch)
+                                        elif phase == "fixed_update":
+                                            if cursor[3] is None:
+                                                cursor[3] = []
+                                            if not scheduler.tick_fixed_update(
+                                                delta_time, epoch=execution_epoch, continuation=cursor[3]
+                                            ):
+                                                return
+                                        else:
+                                            scheduler.tick_late_update(delta_time, epoch=execution_epoch)
+                                    except Exception as exc:
+                                        self._report_phase_error(component, exc, "coroutine." + phase)
+                                    if loop_guard is not None:
+                                        if loop_guard() is not None:
+                                            return
+                                    elif zero_arg_guard is not None:
+                                        if zero_arg_guard() != 0:
+                                            return
+                                    elif fast_guard is not None:
+                                        if fast_guard(ep, pl, pa, gen, wid) != 0:
+                                            return
+                                    elif simulation_state() != admitted_state or not can_continue():
+                                        return
+                            cursor[0] += 1
+                            cursor[1] = 0
+                            cursor[3] = None
+                            counters["phase_dispatches"] += 1
+                    finally:
+                        if world_scope is not None:
+                            world_scope.__exit__(None, None, None)
+                        if decode_token is not None:
+                            decode_var.reset(decode_token)
+                        reload_var.reset(reload_token)
+                        _current_owner.reset(owner_token)
+
+            callback_count = len(callbacks)
+            while cursor[2] < callback_count and simulation_state() == admitted_state:
+                if not can_continue():
                     return
-                if tick_coroutines and not component._is_destroyed and component._runtime_active_in_hierarchy:
-                    scheduler = component.__dict__.get("_runtime_coroutine_scheduler")
-                    if scheduler is not None and scheduler.count > 0:
-                        try:
-                            if phase == "update":
-                                scheduler.tick_update(delta_time, epoch=frame.epoch)
-                            elif phase == "fixed_update":
-                                if cursor[3] is None:
-                                    cursor[3] = []
-                                if not scheduler.tick_fixed_update(delta_time, epoch=frame.epoch, continuation=cursor[3]):
-                                    return
-                            else:
-                                scheduler.tick_late_update(delta_time, epoch=frame.epoch)
-                        except Exception as exc:
-                            self._report_phase_error(component, exc)
-                cursor[0] += 1
-                cursor[1] = 0
-                cursor[3] = None
-                counters["phase_dispatches"] += 1
-            while cursor[2] < len(callbacks) and simulation_state() == admitted_state:
                 registration = callbacks[cursor[2]]
                 cursor[2] += 1
                 _dispatch_updates((registration,), delta_time, unscaled_delta)
 
-    def _report_phase_error(self, component: Any, exc: Exception) -> None:
+    def _report_phase_error(self, component: Any, exc: Exception, phase: str) -> None:
         """Route one phase failure; only the error path pays for the fallback."""
         reporter = getattr(component, "_report_lifecycle_exception", None)
         if reporter is None:
             self._counters["phase_errors"] += 1
         else:
-            reporter(exc)
+            reporter(exc, phase)
 
     def execute_frame(
         self,
@@ -861,6 +1082,15 @@ class RuntimeExecutionScheduler:
             self._last_completed_frame_changes = dict(frame.barrier_changes)
             self._last_completed_barrier_sequence = tuple(frame.barrier_sequence)
             frame.close()
+
+    def _prepare_world_frame(self, world_scope) -> None:
+        """Consume a queued preparation if a phase has not consumed it already."""
+        if (not self._registry_scan_pending and not self._dispatch_types_dirty and not self._native_work_dirty
+                and self._plan_revision == self._structure_revision):
+            if self._change_journal._unchanged_at_barrier(self._change_cursor) is not None:
+                return
+        with world_scope(self.world_id):
+            self.prepare_frame()
 
     def prepare_frame(self) -> dict[str, tuple[Any, ...]]:
         """Explicitly build or return the plan for the current revision."""
@@ -914,59 +1144,50 @@ class RuntimeExecutionScheduler:
     # those steps.
 
     def begin_native_frame(self) -> None:
-        self.end_native_frame()
+        if self._native_frame is not None:
+            self.end_native_frame()
         self._native_frame = self.begin_frame()
-        from infernux.compute import _begin_cpu_mesh_frame
-
-        _begin_cpu_mesh_frame()
-        self._cpu_mesh_frame_open = True
         self._counters["native_frame_begins"] += 1
+
+    def _native_phase_clock(self, phase: str) -> _NativePhaseClock:
+        if phase in ("fixed_update", "physics_pre_step", "physics_post_step"):
+            return self._fixed_phase_clock
+        return self._frame_phase_clock
 
     def execute_native_phase(self, phase: str, delta_time: float) -> None:
         if self._native_frame is None:
             raise RuntimeError("native lifecycle phase requires SceneManager.begin_native_frame")
-        if phase in ("fixed_update", "physics_pre_step", "physics_post_step"):
-            from infernux.lib import SceneManager
-            manager = SceneManager.instance()
-            key = int(manager.simulation_epoch), int(manager.fixed_step_index)
-            if getattr(self, '_fixed_dispatch_key', None) != key:
-                self._fixed_dispatch_key = key
-                self._fixed_dispatch = {}
-            record = self._fixed_dispatch.setdefault(phase, (self._native_frame, [0, 0, 0, None], float(delta_time)))
-            source, cursor, delta = record
-            with step_execution():
-                self._native_frame.execute_phase(phase, delta, cursor=cursor, dispatch_frame=source)
-        else:
-            with step_execution():
-                self._native_frame.execute_phase(phase, float(delta_time))
-        self._last_native_phase = (phase, float(delta_time))
+        clock = self._native_phase_clock(phase)
+        key = clock.current_key()
+        if clock.key != key:
+            clock.reset(key)
+        record = clock.phases.get(phase)
+        if record is None:
+            record = _NativePhaseDispatch(self._native_frame, [0, 0, 0, None], float(delta_time))
+            clock.phases[phase] = record
+        with step_execution():
+            self._native_frame.execute_phase(phase, record.delta, cursor=record.cursor, dispatch_frame=record.frame)
         if phase == "fixed_update":
             self._counters["native_fixed_callbacks"] += 1
             self._counters["native_fixed_delta_sum"] += float(delta_time)
         self._counters["native_phase_dispatches"] += 1
 
     def resume_native_result_boundary(self, barrier):
-        phase = {
-            'FIXED_SCRIPT': 'fixed_update',
-            'PHYSICS_SIMULATION': 'physics_pre_step',
-            'PHYSICS_POST_SCRIPT': 'physics_post_step',
-        }.get(barrier.name)
-        return phase is None or self.resume_native_fixed_phase(phase)
+        phase = _native_result_phase(barrier)
+        return phase is None or self._resume_native_phase(phase)
 
-    def resume_native_fixed_phase(self, phase):
-        from infernux.lib import SceneManager
-        manager = SceneManager.instance()
-        key = int(manager.simulation_epoch), int(manager.fixed_step_index)
-        if getattr(self, '_fixed_dispatch_key', None) != key:
+    def _resume_native_phase(self, phase):
+        clock = self._native_phase_clock(phase)
+        record = clock.phases.get(phase)
+        if record is None or record.complete(phase):
             return True
-        record = getattr(self, '_fixed_dispatch', {}).get(phase)
-        if record is None:
+        # Only an unfinished cursor needs native epoch/time validation. An
+        # empty or completed phase has no continuation to resume.
+        if clock.key != clock.current_key():
             return True
-        source, cursor, delta = record
-        if cursor[0] < len(source.dispatch_plan[phase]) or cursor[2] < len(source.update_callbacks.get(phase, ())):
-            with step_execution():
-                self._native_frame.execute_phase(phase, delta, cursor=cursor, dispatch_frame=source)
-        return cursor[0] == len(source.dispatch_plan[phase]) and cursor[2] == len(source.update_callbacks.get(phase, ()))
+        with step_execution():
+            self._native_frame.execute_phase(phase, record.delta, cursor=record.cursor, dispatch_frame=record.frame)
+        return record.complete(phase)
 
     def execute_native_editor_update(self, delta_time: float) -> None:
         if self._native_frame is None:
@@ -999,32 +1220,22 @@ class RuntimeExecutionScheduler:
         return changes
 
     def end_native_frame(self) -> None:
-        if self._native_frame is None and not self._cpu_mesh_frame_open:
+        if self._native_frame is None:
             return
-        try:
-            if self._native_frame is not None:
-                from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
 
-                self.consume_runtime_changes(
-                    RuntimeFrameBarrier.RETIREMENT,
-                    frame=self._native_frame,
-                )
-                self._last_completed_frame_changes = dict(self._native_frame.barrier_changes)
-                self._last_completed_barrier_sequence = tuple(
-                    self._native_frame.barrier_sequence
-                )
-                self._native_frame.close()
-                self._native_frame = None
-        finally:
-            if self._cpu_mesh_frame_open:
-                from infernux.compute import _end_cpu_mesh_frame
-
-                self._cpu_mesh_frame_open = False
-                _end_cpu_mesh_frame()
+        self.consume_runtime_changes(
+            RuntimeFrameBarrier.RETIREMENT,
+            frame=self._native_frame,
+        )
+        self._last_completed_frame_changes = dict(self._native_frame.barrier_changes)
+        self._last_completed_barrier_sequence = tuple(self._native_frame.barrier_sequence)
+        self._native_frame.close()
+        self._native_frame = None
         self._counters["native_frame_ends"] += 1
 
     def profiler_snapshot(self) -> dict[str, int]:
-        """Return cheap integer counters; no formatting or logging occurs."""
+        """Return integer runtime counters without formatting or logging."""
         return dict(self._counters)
 
     def reset_profiler(self) -> None:
@@ -1035,8 +1246,8 @@ class RuntimeExecutionScheduler:
         self.end_native_frame()
         for frame in tuple(getattr(self, "_active_frames", ())):
             frame.close()
-        self._fixed_dispatch = {}
-        self._fixed_dispatch_key = None
+        self._fixed_phase_clock.reset()
+        self._frame_phase_clock.reset()
         self._components.clear()
         self._component_tokens.clear()
         self._sync_native_work_availability(force=True)
@@ -1066,16 +1277,11 @@ class _RuntimeExecutionSnapshot:
 
 
 class _DispatchEntry(NamedTuple):
-    """One component and the phase invoker captured for this frame epoch.
-
-    The entry removes two steady-state costs from the dispatch loop: the
-    ``id(component)`` snapshot lookup and the per-phase invoker tuple index.
-    Phase membership and the invoker are both immutable for the frame; only
-    the runtime state flags are read per phase.
-    """
+    """One component and the phase invokers captured for this frame epoch."""
 
     component: Any
     invoke: Any
+    fast_invoke: Any = _missing_runtime_phase
 
 
 class RuntimeExecutionFrame:
@@ -1096,7 +1302,8 @@ class RuntimeExecutionFrame:
         self.phase_plan = snapshot.phase_plan
         self.component_snapshots = snapshot.component_snapshots
         self.dispatch_plan = snapshot.dispatch_plan
-        self.update_callbacks = _update_snapshot()
+        updates = scheduler._runtime_updates
+        self.update_callbacks = dict(updates) if updates is not None else _update_snapshot()
         self.structure_revision = snapshot.structure_revision
         self.epoch = snapshot.epoch
         self.barrier_changes: dict[Any, Any] = {}
@@ -1113,23 +1320,43 @@ class RuntimeExecutionFrame:
             raise RuntimeError("runtime execution frame is already closed")
         if phase not in _RUNTIME_SCHEDULER_PHASES:
             raise ValueError(f"unknown runtime phase: {phase}")
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        global _runtime_phase_barriers
+        barriers = _runtime_phase_barriers
+        if barriers is None:
+            from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
 
-        barriers = {
-            "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
-            "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
-            "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
-            "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
-            "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
-            "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
-        }
+            barriers = _runtime_phase_barriers = {
+                "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
+                "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
+                "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
+                "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
+                "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
+                "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
+            }
         self._scheduler.consume_runtime_changes(barriers[phase], frame=self)
+        dispatch = dispatch_frame or self
+        if not dispatch.dispatch_plan[phase] and not dispatch.update_callbacks.get(phase):
+            return
         # A phase can author thousands of field/CDS writes. Their setters call
         # notify_runtime_component_value_changed(), which accumulates here
         # without taking the journal lock per write. The next barrier publishes
         # one coalesced revision for the whole phase.
-        with self._scheduler.change_journal.transaction():
-            self._scheduler._execute_frame_phase(dispatch_frame or self, phase, delta_time, cursor=cursor)
+        def position():
+            # The fixed coroutine tail owns a second retained cursor. Snapshot
+            # its counters, not its mutable list identity or captured receivers.
+            tail = cursor[3]
+            return (*cursor[:3], tuple(tail[1:]) if tail else None)
+
+        before = position() if cursor is not None else None
+        try:
+            with self._scheduler.change_journal.transaction():
+                self._scheduler._execute_frame_phase(
+                    dispatch, phase, delta_time, cursor=cursor, execution_epoch=self.epoch,
+                )
+        finally:
+            if cursor is not None and position() != before:
+                from infernux.lib import SceneManager
+                SceneManager.instance()._report_runtime_frame_progress()
 
     def resolve_method(self, component: Any, name: str) -> Any:
         """Resolve a helper against this frame's captured dispatch epoch."""
@@ -1144,15 +1371,6 @@ class RuntimeExecutionFrame:
         active_frames = getattr(self._scheduler, "_active_frames", None)
         if active_frames is not None:
             active_frames.discard(self)
-
-
-def _runtime_phase_invokers(component, *, epoch=None):
-    """Return phase invokers from the selected published epoch."""
-    if epoch is None:
-        from infernux.engine.runtime_dispatch import current_runtime_epoch
-
-        epoch = current_runtime_epoch()
-    return epoch.require_descriptor(type(component)).phase_invokers
 
 
 def resolve_runtime_method(component: Any, name: str, *, epoch: Any = None) -> Any:
@@ -1215,6 +1433,76 @@ def notify_runtime_component_values(components: tuple[Any, ...], field_id: Any) 
     RuntimeExecutionScheduler._notify_component_values(components, field_id)
 
 
+def dispatch_application_lifecycle(
+    method_name: str,
+    *args: Any,
+    world_ids: Any = None,
+) -> int:
+    """Dispatch Unity-aligned application lifecycle hooks (focus, pause, quit).
+
+    Only awakened, active-and-enabled components whose class actually overrides
+    *method_name* are invoked, ordered deterministically by
+    ``(execution_order, component_id)`` per RuntimeWorld.
+    """
+    from infernux.components.component import InxComponent
+    from infernux.engine.runtime_dispatch import _MISSING as _DISPATCH_MISSING, _find_raw_method
+    from infernux.engine.runtime_worlds import component_world_id
+    from infernux.lib import SceneManager, _Infernux
+
+    if world_ids is None:
+        sm = SceneManager.instance()
+        world_ids = tuple(int(w) for w in sm._runtime_world_ids) if sm is not None else ()
+    else:
+        world_ids = tuple(int(w) for w in world_ids)
+    target_worlds = set(world_ids)
+
+    override_cache: dict[type, bool] = {}
+    by_world: dict[int, list[Any]] = defaultdict(list)
+
+    for instances in tuple(InxComponent._active_instances.values()):
+        for comp in tuple(instances):
+            cls = type(comp)
+            has_override = override_cache.get(cls)
+            if has_override is None:
+                has_override = _find_raw_method(cls, method_name) is not _DISPATCH_MISSING
+                override_cache[cls] = has_override
+            if not has_override:
+                continue
+            if comp._is_destroyed or not getattr(comp, "_awake_called", False):
+                continue
+            if comp.__dict__.get("_initialization_error") is not None:
+                continue
+            if not comp.enabled:
+                continue
+            go = comp._try_get_game_object()
+            if go is None or not go.is_active_in_hierarchy():
+                continue
+            wid = int(component_world_id(comp))
+            if target_worlds and wid not in target_worlds:
+                continue
+            by_world[wid].append(comp)
+
+    dispatched = 0
+    ordered_worlds = world_ids if world_ids else tuple(sorted(by_world.keys()))
+    for wid in ordered_worlds:
+        bucket = by_world.get(wid)
+        if not bucket:
+            continue
+        bucket.sort(key=lambda c: (int(getattr(c, "execution_order", 0)), int(getattr(c, "_component_id", 0))))
+        if wid > 0:
+            with _Infernux._RuntimeWorldScope(wid):
+                for comp in bucket:
+                    if not comp._is_destroyed and comp.enabled:
+                        if comp._safe_lifecycle_call(method_name, *args):
+                            dispatched += 1
+        else:
+            for comp in bucket:
+                if not comp._is_destroyed and comp.enabled:
+                    if comp._safe_lifecycle_call(method_name, *args):
+                        dispatched += 1
+    return dispatched
+
+
 class ComponentLifecycleMixin:
     """ComponentLifecycleMixin method group for InxComponent."""
 
@@ -1223,12 +1511,16 @@ class ComponentLifecycleMixin:
     # component and test double, instead of a per-phase ``getattr(..., default)``.
     # Instances that need another value assign the instance attribute as before.
     _is_destroyed = False
+    _is_builtin_component_wrapper = False
     _enabled = True
     _runtime_active_in_hierarchy = True
+    _physics_preparing = False
     _execute_in_edit_mode = False
     _cds_key = None
     _component_id = 0
     _registered_go_id = None
+    _runtime_scheduler_world_id = 0
+    _reload_owner = None
 
     def _resolve_runtime_method(self, name: str, *, epoch: Any = None) -> Any:
         """Resolve a helper through the owner-published runtime epoch."""
@@ -1247,6 +1539,11 @@ class ComponentLifecycleMixin:
         for this call, so a body publication is visible to the next safe-point
         callback without retaining the previous Python function.
         """
+        owner = self._reload_owner
+        if owner is not None and not owner.active and method_name not in (
+            "on_disable", "on_destroy", "on_before_serialize",
+        ):
+            return False
         try:
             if epoch is None:
                 from infernux.engine.runtime_dispatch import current_runtime_epoch
@@ -1260,104 +1557,82 @@ class ComponentLifecycleMixin:
                 )
             with component_execution(self), execution_phase(), lifecycle_step_execution():
                 callback(*args)
+            if self.__dict__.get("_failed_lifecycle_callbacks"):
+                self._resolve_lifecycle_exception(method_name)
             return True
         except Exception as exc:
-            try:
-                from infernux.debug import Debug
-                Debug.report_script_error(
-                    exc,
-                    f"{type(self).__name__}.{method_name}",
-                    self,
-                )
-            except (ImportError, RuntimeError):
-                # Absolute fallback if debug itself cannot be imported.
-                import traceback
-                traceback.print_exc()
+            if method_name in ("awake", "on_enable", "start"):
+                self._initialization_error = exc
+                self._disable_after_initialization_exception(exc)
+            self._report_lifecycle_exception(exc, method_name)
             return False
 
-    def _report_lifecycle_exception(self, exc: Exception) -> None:
-        """Route a phase exception without adding work to the success path."""
-        try:
+    def _report_lifecycle_exception(self, exc: Exception, method_name: str = "lifecycle") -> None:
+        """One failed callback owns one problem, independent of other instances and phases."""
+        from infernux.debug import Debug
+        self.__dict__.setdefault("_failed_lifecycle_callbacks", set()).add(method_name)
+        Debug.report_script_error(exc, f"{type(self).__name__}.{method_name}", self)
+
+    def _resolve_lifecycle_exception(self, method_name: str, *, keep_history: bool = False) -> None:
+        failures = self.__dict__.get("_failed_lifecycle_callbacks")
+        if failures and method_name in failures:
             from infernux.debug import Debug
-            Debug.report_script_error(exc, f"{type(self).__name__}.lifecycle", self)
-        except (ImportError, RuntimeError):
-            import traceback
-            traceback.print_exc()
+            Debug.resolve_script_error(f"{type(self).__name__}.{method_name}", self, keep_history=keep_history)
+            failures.remove(method_name)
 
-    def _disable_after_awake_exception(self):
-        """Unity disables a script component if its Awake throws."""
-        self._enabled = False
-
-        cpp_component = getattr(self, '_cpp_component', None)
-        if cpp_component is None:
+    def _retire_lifecycle_diagnostics(self) -> None:
+        failures = self.__dict__.get("_failed_lifecycle_callbacks")
+        if not failures:
             return
+        # Player builds omit the editor's Play mode manager.
+        module = sys.modules.get("infernux.engine.play_mode")
+        play_mode = module.PlayModeManager.instance() if module is not None else None
+        keep_history = play_mode is not None and play_mode.is_restoring
+        for method_name in tuple(failures):
+            self._resolve_lifecycle_exception(method_name, keep_history=keep_history)
 
+    def _disable_after_initialization_exception(self, error):
+        self.__dict__.setdefault("_reload_enabled", self.enabled)
         try:
-            cpp_component.enabled = False
+            self.enabled = False
         except RuntimeError:
+            self._enabled = False
             self._invalidate_native_binding()
+        try:
+            self.stop_all_coroutines()
+        except Exception as cleanup_error:
+            from infernux.debug import Debug
+
+            Debug.log_exception(cleanup_error)
+        finally:
+            close_component_execution(self)
+        owner = self.__dict__.get("_reload_owner")
+        if owner is not None and owner.coordinator is not None and self._script_path:
+            owner.coordinator.queue_initialization_failure(self._script_path, error)
+
+    def _request_physics_activation(self):
+        from infernux.physics.participant import _request_physics_activation
+        return _request_physics_activation(self)
 
     def _call_awake(self):
         """Internal: Trigger awake lifecycle."""
+        if self.__dict__.get("_initialization_error") is not None:
+            return False
         if self._awake_called:
-            return
+            return True
         self._awake_called = True
-        if not self._safe_lifecycle_call("awake"):
-            self._disable_after_awake_exception()
+        self._awake_called = self._safe_lifecycle_call("awake")
+        return self._awake_called
 
     def _call_start(self):
         """Internal: Trigger start lifecycle if not already called."""
+        if self.__dict__.get("_initialization_error") is not None:
+            return False
         if self._has_started:
-            return
+            return True
         self._has_started = True
-        self._safe_lifecycle_call("start")
-
-    def _call_update(self, delta_time: float):
-        """Internal: Trigger update lifecycle."""
-        # The native proxy already checked its authoritative enabled bit before
-        # entering Python.  Reading ``self.enabled`` here performed another
-        # scene/handle lookup for every component and every frame.  The mirror
-        # is updated by bind/enable/disable transitions, so this is sufficient
-        # for direct Python callers as well.
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[0](self, delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc)
-        # Tick coroutines after user update (matching Unity order).  Keep the
-        # scheduler local so the phase does not perform another attribute
-        # lookup or call a second wrapper method.
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_update(delta_time)
-
-    def _call_fixed_update(self, fixed_delta_time: float):
-        """Internal: Trigger fixed_update lifecycle."""
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[1](self, fixed_delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc)
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_fixed_update(fixed_delta_time)
-
-    def _call_late_update(self, delta_time: float):
-        """Internal: Trigger late_update lifecycle."""
-        if not self._enabled:
-            return
-        try:
-            invokers = _runtime_phase_invokers(self)
-            invokers[2](self, delta_time)
-        except Exception as exc:
-            self._report_lifecycle_exception(exc)
-        scheduler = self.__dict__.get("_runtime_coroutine_scheduler")
-        if scheduler is not None:
-            scheduler.tick_late_update(delta_time)
+        self._has_started = self._safe_lifecycle_call("start")
+        return self._has_started
 
     def _call_on_destroy(self):
         """Internal: Trigger on_destroy lifecycle."""
@@ -1367,6 +1642,9 @@ class ComponentLifecycleMixin:
         # flag prevents reentrant destruction while disabled/removed membership
         # prevents any further runtime phase from scheduling this component.
         self.__dict__["_is_destroying"] = True
+        self._retire_lifecycle_diagnostics()
+        from infernux.physics.participant import _retire_component_physics
+        _retire_component_physics(self)
         close_component_execution(self)
         self._enabled = False
         try:
@@ -1404,6 +1682,8 @@ class ComponentLifecycleMixin:
         owner = self.__dict__["_play_domain_retirement_owner"]
 
         def cleanup():
+            from infernux.physics.participant import _retire_component_physics
+            _retire_component_physics(self)
             close_component_execution(self)
             try:
                 if self._coroutine_scheduler is not None:
@@ -1441,7 +1721,13 @@ class ComponentLifecycleMixin:
             self._cds_finalizer.atexit = False
 
     def _release_component_data_slot(self):
-        """Relinquish the numeric-field slot exactly once."""
+        """Relinquish the numeric-field slot and detach live AdaptiveListProxy handles."""
+        proxies = self.__dict__.pop("_adaptive_list_proxies", None)
+        if proxies:
+            for proxy in tuple(proxies.values()):
+                detach = getattr(proxy, "_detach_from_owner", None)
+                if callable(detach):
+                    detach()
         cds_slot = getattr(self, '_cds_slot', None)
         cds_class_id = getattr(self, '_cds_class_id', None)
         self._set_component_data_slot(None, None)

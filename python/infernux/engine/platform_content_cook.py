@@ -138,6 +138,7 @@ def cook_platform_content(
     output_root: str | Path,
     *,
     platform_host: Mapping[str, object],
+    player_runtime_root: str | Path | None = None,
     gpu_compute_aot: bool = False,
 ) -> PlatformContentCookResult:
     """Cook one immutable Player content closure for a native platform host."""
@@ -168,6 +169,8 @@ def cook_platform_content(
         window_height=int(settings["window_height"]),
         window_resizable=bool(settings["window_resizable"]),
         render_output=settings["render_output"],
+        frame_pacing=settings["frame_pacing"],
+        player_initial_world_count=settings["player_initial_world_count"],
         splash_items=list(settings["splash_items"]),
         debug_mode=request.profile.configuration
         is BuildConfiguration.DEVELOPMENT,
@@ -188,6 +191,7 @@ def cook_platform_content(
         builder.cook_platform_content(
             str(root),
             platform_host=dict(platform_host),
+            player_runtime_root=player_runtime_root,
             gpu_compute_aot=gpu_compute_aot,
             on_progress=report,
         )

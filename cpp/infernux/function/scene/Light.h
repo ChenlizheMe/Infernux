@@ -8,8 +8,10 @@
 #include "Component.h"
 #include <algorithm>
 #include <cmath>
+#include <core/types/ColorGradient.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <vector>
 
 namespace infernux
 {
@@ -100,7 +102,7 @@ class Light : public Component
     }
     void SetLightType(LightType type)
     {
-        m_lightType = type;
+        SetPresentationValue(m_lightType, decltype(m_lightType)(type));
     }
 
     // ========================================================================
@@ -114,12 +116,12 @@ class Light : public Component
     }
     void SetColor(const glm::vec3 &color)
     {
-        m_color = color;
+        SetPresentationValue(m_color, decltype(m_color)(color));
         UpdateEffectiveColorCache();
     }
     void SetColor(float r, float g, float b)
     {
-        m_color = glm::vec3(r, g, b);
+        SetPresentationValue(m_color, decltype(m_color)(glm::vec3(r, g, b)));
         UpdateEffectiveColorCache();
     }
 
@@ -129,7 +131,7 @@ class Light : public Component
     }
     void SetUseColorTemperature(bool enabled)
     {
-        m_useColorTemperature = enabled;
+        SetPresentationValue(m_useColorTemperature, decltype(m_useColorTemperature)(enabled));
         UpdateEffectiveColorCache();
     }
     [[nodiscard]] LightColorMode GetColorMode() const
@@ -148,7 +150,8 @@ class Light : public Component
     void SetColorTemperature(float kelvin)
     {
         if (std::isfinite(kelvin))
-            m_colorTemperature = glm::clamp(kelvin, 1000.0f, 20000.0f);
+            SetPresentationValue(m_colorTemperature,
+                                 decltype(m_colorTemperature)(glm::clamp(kelvin, 1000.0f, 20000.0f)));
         UpdateEffectiveColorCache();
     }
 
@@ -165,7 +168,7 @@ class Light : public Component
     }
     void SetIntensity(float intensity)
     {
-        m_intensity = std::max(intensity, 0.0f);
+        SetPresentationValue(m_intensity, decltype(m_intensity)(std::max(intensity, 0.0f)));
     }
 
     /// @brief Get final emitted color in linear RGB, including intensity.
@@ -185,7 +188,7 @@ class Light : public Component
     }
     void SetRange(float range)
     {
-        m_range = std::max(range, 0.001f);
+        SetPresentationValue(m_range, decltype(m_range)(std::max(range, 0.001f)));
     }
 
     // ========================================================================
@@ -199,7 +202,8 @@ class Light : public Component
     }
     void SetSpotAngle(float angle)
     {
-        m_spotAngle = glm::clamp(angle, 0.1f, std::max(m_outerSpotAngle, 0.1f));
+        SetPresentationValue(m_spotAngle,
+                             decltype(m_spotAngle)(glm::clamp(angle, 0.1f, std::max(m_outerSpotAngle, 0.1f))));
     }
 
     /// @brief Get outer spot angle in degrees
@@ -209,7 +213,8 @@ class Light : public Component
     }
     void SetOuterSpotAngle(float angle)
     {
-        m_outerSpotAngle = glm::clamp(angle, std::max(m_spotAngle, 0.1f), 179.0f);
+        SetPresentationValue(m_outerSpotAngle,
+                             decltype(m_outerSpotAngle)(glm::clamp(angle, std::max(m_spotAngle, 0.1f), 179.0f)));
     }
 
     [[nodiscard]] glm::vec2 GetAreaSize() const
@@ -218,7 +223,7 @@ class Light : public Component
     }
     void SetAreaSize(const glm::vec2 &size)
     {
-        m_areaSize = glm::max(size, glm::vec2(0.001f));
+        SetPresentationValue(m_areaSize, decltype(m_areaSize)(glm::max(size, glm::vec2(0.001f))));
     }
     [[nodiscard]] bool GetAreaTwoSided() const
     {
@@ -226,7 +231,7 @@ class Light : public Component
     }
     void SetAreaTwoSided(bool twoSided)
     {
-        m_areaTwoSided = twoSided;
+        SetPresentationValue(m_areaTwoSided, decltype(m_areaTwoSided)(twoSided));
     }
 
     // ========================================================================
@@ -239,7 +244,7 @@ class Light : public Component
     }
     void SetShadows(LightShadows shadows)
     {
-        m_shadows = shadows;
+        SetPresentationValue(m_shadows, decltype(m_shadows)(shadows));
     }
 
     [[nodiscard]] float GetShadowStrength() const
@@ -248,7 +253,7 @@ class Light : public Component
     }
     void SetShadowStrength(float strength)
     {
-        m_shadowStrength = glm::clamp(strength, 0.0f, 1.0f);
+        SetPresentationValue(m_shadowStrength, decltype(m_shadowStrength)(glm::clamp(strength, 0.0f, 1.0f)));
     }
 
     [[nodiscard]] float GetShadowBias() const
@@ -267,8 +272,37 @@ class Light : public Component
     }
     void SetShadowSoftness(float softness)
     {
-        m_shadowSoftness = glm::clamp(softness, 0.25f, 8.0f);
+        SetPresentationValue(m_shadowSoftness, decltype(m_shadowSoftness)(glm::clamp(softness, 0.25f, 8.0f)));
     }
+
+    /// @brief The scene's single Sun: directional light 0, screen-space shadows and the sky disc.
+    [[nodiscard]] bool IsSun() const
+    {
+        return m_sun;
+    }
+    /// Marking a Sun clears the flag on every other Light in the same scene.
+    void SetSun(bool sun);
+
+    /// The Sun's color over a 24 h day (linear RGB, HDR); it replaces the authored color while
+    /// this light is the Sun. The default follows Tiny Glade's day, 1 at noon's brightest channel.
+    [[nodiscard]] const std::vector<ColorGradientKey> &GetSunColorGradient() const
+    {
+        return m_sunColorGradient;
+    }
+    [[nodiscard]] ColorGradientMode GetSunColorGradientMode() const
+    {
+        return m_sunColorGradientMode;
+    }
+    [[nodiscard]] nlohmann::json GetSunColorGradientDocument() const;
+    void SetSunColorGradientDocument(const nlohmann::json &document);
+    [[nodiscard]] static const std::vector<ColorGradientKey> &DefaultSunColorGradient();
+
+    /// Hour on a 24 h clock picking the Sun's color and the sky's; the direction stays the transform's.
+    [[nodiscard]] float GetTimeOfDay() const
+    {
+        return m_timeOfDay;
+    }
+    void SetTimeOfDay(float hours);
 
     // ========================================================================
     // Rendering
@@ -280,7 +314,7 @@ class Light : public Component
     }
     void SetRenderMode(LightRenderMode mode)
     {
-        m_renderMode = mode;
+        SetPresentationValue(m_renderMode, decltype(m_renderMode)(mode));
     }
 
     /// @brief Get culling mask (which layers this light affects)
@@ -290,7 +324,7 @@ class Light : public Component
     }
     void SetCullingMask(uint32_t mask)
     {
-        m_cullingMask = mask;
+        SetPresentationValue(m_cullingMask, decltype(m_cullingMask)(mask));
     }
 
     [[nodiscard]] uint32_t GetInfluenceDomains() const
@@ -325,7 +359,7 @@ class Light : public Component
     }
     void SetBaked(bool baked)
     {
-        m_baked = baked;
+        SetPresentationValue(m_baked, decltype(m_baked)(baked));
     }
 
     // ========================================================================
@@ -359,6 +393,10 @@ class Light : public Component
     LightShadows m_shadows = LightShadows::Hard;
     float m_shadowStrength = 1.0f;
     float m_shadowSoftness = 1.5f;
+    bool m_sun = false;
+    std::vector<ColorGradientKey> m_sunColorGradient = DefaultSunColorGradient();
+    ColorGradientMode m_sunColorGradientMode = ColorGradientMode::Linear;
+    float m_timeOfDay = 12.0f;
 
     // Rendering
     LightRenderMode m_renderMode = LightRenderMode::Auto;
@@ -374,7 +412,8 @@ class Light : public Component
     void SetInfluenceDomain(LightInfluenceDomain domain, bool enabled)
     {
         const uint32_t bit = static_cast<uint32_t>(domain);
-        m_influenceDomains = enabled ? (m_influenceDomains | bit) : (m_influenceDomains & ~bit);
+        SetPresentationValue(m_influenceDomains, decltype(m_influenceDomains)(enabled ? (m_influenceDomains | bit)
+                                                                                      : (m_influenceDomains & ~bit)));
     }
 };
 

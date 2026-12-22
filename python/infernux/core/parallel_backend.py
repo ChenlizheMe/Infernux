@@ -55,7 +55,7 @@ class ParallelBufferView:
 
 @runtime_checkable
 class ParallelBackend(Protocol):
-    """Contract implementable by Taichi, Numba, or another array backend."""
+    """Contract implementable by native CPU/GPU JIT, Numba, or another array backend."""
 
     def capabilities(self) -> ParallelCapabilities: ...
 

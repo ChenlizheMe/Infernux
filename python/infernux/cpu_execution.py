@@ -45,9 +45,12 @@ class _CpuArguments:
     @staticmethod
     def _arguments(args, kwargs):
         from infernux.compute import Buffer
+        from infernux.lib import _Infernux
+        from infernux.nn._tensor import Tensor, as_tensor
         import numpy as np
 
         owners = {}
+        tb_cls = getattr(_Infernux, "_TensorBuffer", None)
 
         def unwrap(value):
             if value is None or isinstance(value, (bool, int, float, complex, np.number)):
@@ -56,6 +59,21 @@ class _CpuArguments:
                 if value.dtype.hasobject:
                     raise TypeError("CPU execution does not accept NumPy object arrays")
                 return value
+            if tb_cls is not None and isinstance(value, tb_cls):
+                value = as_tensor(value)
+            if isinstance(value, Tensor):
+                if value.device != "cpu":
+                    raise RuntimeError("CPU execution accepts CPU tensors; GPU tensors require inx.compute.launch")
+                can_write = (
+                    not value.requires_grad
+                    and getattr(value, "_grad_fn", None) is None
+                    and not value._shared_input
+                    and not value._data.readonly
+                    and value._owner is None
+                )
+                array = value._writable_cpu_numpy() if can_write else value.numpy()
+                owners[id(array)] = value
+                return array
             if isinstance(value, Buffer):
                 value._require_open()
                 if value.device != "cpu":
@@ -75,7 +93,7 @@ class _CpuArguments:
                 return record
             raise TypeError(
                 "CPU execution arguments must be numeric scalars, NumPy arrays, "
-                "CPU inx.buffer values, or Infernux vectors"
+                "CPU Tensor/Buffer values, or Infernux vectors"
             )
 
         return tuple(unwrap(value) for value in args), {
@@ -139,7 +157,7 @@ class CpuRangeProgram(_CpuArguments):
             extent.validate(count, len(arrays[extent.parameter]))
         ranges = {index:(int(array.__array_interface__["data"][0]), array.nbytes)
                   for index, array in arrays.items()}
-        for index, array in arrays.items():
+        for index in arrays:
             if self.parameter_names[index] not in self.continuation_plan.outputs:
                 continue
             start, size = ranges[index]
@@ -207,8 +225,7 @@ class _CpuRangeTask:
                 self._poll()
             # An accepted failure remains in the one registry until retirement.
             raise
-        if engine._mode != lib.RuntimeMode.Headless:
-            engine.get_native_engine().request_full_speed_frame()
+        engine._request_full_speed_frame()
         return self
 
     def _poll(self):
@@ -334,9 +351,17 @@ class _CpuRangeBinding:
             entry=compiled._native_entry()
             self.programs.append(compiled); self.entries.append(entry); self.params.append(tuple(params))
             operands=[]
+            from infernux.nn._tensor import Tensor, as_tensor
+            tb_cls = getattr(native, "_TensorBuffer", None)
             for value,(kind,writable) in zip(params,compiled._native_layout):
                 if kind<4:
-                    if isinstance(value,Buffer):
+                    if tb_cls is not None and isinstance(value, tb_cls):
+                        value = as_tensor(value)
+                    if isinstance(value, Tensor):
+                        if value.device != 'cpu':
+                            raise RuntimeError('CPU ranges require CPU tensors')
+                        value = value._writable_cpu_numpy() if writable else value.numpy()
+                    elif isinstance(value,Buffer):
                         value._require_open()
                         if value.device!='cpu':
                             raise RuntimeError('CPU ranges require CPU buffers')

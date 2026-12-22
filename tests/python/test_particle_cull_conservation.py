@@ -1,4 +1,4 @@
-"""Execute the production culler GLSL and check visible-index conservation."""
+"""Execute the production Slang culler and check visible-index conservation."""
 from pathlib import Path
 import re
 import struct
@@ -11,20 +11,19 @@ from infernux.lib import _Infernux
 
 @pytest.fixture(scope="module")
 def cull_kernels(engine):
-    path = Path(__file__).resolve().parents[2] / "cpp/infernux/function/renderer/particle/ParticleGpuCuller.cpp"
+    path = Path(__file__).resolve().parents[2] / "cpp/infernux/function/renderer/particle/shader_sources/ParticleGpuCullerSources.h"
     source = path.read_text(encoding="utf-8")
-    common = re.search(r'CommonBindings\s*=\s*R"glsl\((.*?)\)glsl";', source, re.S).group(1)
-    sources = {}
+    common = re.search(r'CommonBindings\s*=\s*R"slang\((.*?)\)slang";', source, re.S).group(1)
+    compiled = {}
     for name in ("Reset", "Cull", "Finalize"):
-        match = re.search(
-            rf'GpuParticleCullShaderSources::{name}\(\).*?BuildShader\("([^"]+)", R"glsl\((.*?)\)glsl"\)',
-            source, re.S,
-        )
+        match = re.search(rf'GpuParticleCullShaderSources::{name}\(\).*?BuildShader\(R"slang\((.*?)\)slang"', source, re.S)
         assert match is not None
-        sources[name] = "#version 450\n" + match[1].replace(r"\n", "\n") + common + match[2]
-    compiled = _Infernux._compile_compute_glsl_batch(sources, "test-particle-cull-conservation")
+        arguments = "StructuredBuffer" if name == "Cull" else "RWStructuredBuffer"
+        shader = "#define INX_ROOT_CONSTANTS [[vk::push_constant]]\n#define INX_CULL_ARGUMENTS " + arguments + "\n" + common + match[1]
+        program = _Infernux._compile_shader_program(shader, "<test-particle-cull-" + name + ">", "particle_cull_" + name, targets=["spirv"])
+        compiled[name] = bytes(program["targets"][0]["entries"][0]["code"])
     host = engine._acquire_compute_host()
-    kernels = {name: host.create_kernel(code, buffer_binding_count=9, push_constant_bytes=112)
+    kernels = {name: host.create_kernel(code, buffer_binding_count=10, push_constant_bytes=112)
                for name, code in compiled.items()}
     state = [host, kernels]
     yield state
@@ -61,7 +60,8 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
     indices = np.arange(capacity, dtype=np.uint32)[::-1].copy()
     if case == "invalid_indices":
         indices[::3] = capacity + 5
-    metadata = np.zeros((capacity if ribbon else 1, 28), np.uint32)
+    # Eight float4/uint4 fields, including the previous-position history.
+    metadata = np.zeros((capacity if ribbon else 1, 32), np.uint32)
     if case == "ribbon_breaks":
         metadata[:, 16] = np.arange(capacity, dtype=np.uint32) // 17
         metadata[::11, 18] = 1
@@ -90,7 +90,9 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
               np.array([6 * source_count if ribbon else 6, count, 7, 9], np.uint32),
               np.full(capacity, 0xFFFFFFFF, np.uint32), np.full(4, 0xBAD, np.uint32),
               np.full(5, 0xBAD, np.uint32), bounds, np.array([0, 1, 0, 0], np.uint32),
-              indices, metadata.reshape(-1)]
+              indices, metadata.reshape(-1),
+              # Binding 9 is statically present even for dispatches without Hi-Z.
+              np.zeros(1, np.uint32)]
     planes = [1, 0, 0, 1, -1, 0, 0, 1, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 1, 0, 0, -1, 1]
     constants = struct.pack("<24f4I", *planes, capacity, 6, int(ribbon), int(view_enabled))
     buffers = []
@@ -104,7 +106,7 @@ def test_cull_preserves_every_visible_source_index(cull_kernels, count, case, vi
         groups = 0 if case == "outside" or not view_enabled else (source_count + 255) // 256
         stages = [("Reset", 1), *([("Cull", groups)] if groups else []), ("Finalize", 1)]
         accesses = ["read", "read", "read_write", "read_write", "read_write",
-                    "read", "read_write", "read", "read"]
+                    "read", "read_write", "read", "read", "read"]
         dispatches = [(kernels[name], buffers, accesses, constants, groups, 1, 1, None)
                       for name, groups in stages]
         for iteration in range(4):

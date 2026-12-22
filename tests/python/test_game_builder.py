@@ -1253,7 +1253,8 @@ class TestGameBuilderAnimationClipPreflight:
 def test_requested_build_scene_guids_override_disk_and_remain_a_snapshot(tmp_path):
     project = _make_project(tmp_path)
     selected = ["requested-guid", "scene-guid"]
-    builder = GameBuilder(str(project), str(tmp_path / "output"), build_scene_guids=selected)
+    builder = GameBuilder(str(project), str(tmp_path / "output"), build_scene_guids=selected,
+                          player_initial_world_count=4)
     selected.clear()
     final = tmp_path / "dist"
     settings = final / "Data/ProjectSettings/BuildSettings.json"
@@ -1262,6 +1263,8 @@ def test_requested_build_scene_guids_override_disk_and_remain_a_snapshot(tmp_pat
     builder._relativize_scenes(str(final))
     assert json.loads(settings.read_text(encoding="utf-8")) == {
         "scene_guids": ["requested-guid", "scene-guid"],
+        "player_initial_world_count": 4,
+        "frame_pacing": {"vsync": True, "max_fps": 0},
     }
     assert json.loads((project / "ProjectSettings/BuildSettings.json").read_text(encoding="utf-8")) == {
         "scene_guids": ["scene-guid"],
@@ -1309,6 +1312,22 @@ def test_nuitka_cancellation_does_not_wait_for_the_next_stdout_line(tmp_path, mo
     assert time.perf_counter() - started < 2.5
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows compiler command")
+def test_nuitka_msvc_command_resolves_selected_compiler_under_program_files(tmp_path):
+    import shutil
+
+    tools = tmp_path / "Program Files" / "Microsoft Visual Studio" / "bin"
+    tools.mkdir(parents=True)
+    compiler = tools / "cl.exe"
+    compiler.touch()
+    env = nuitka_builder_module._force_msvc_tool_variables(
+        {"PATH": str(tools), "CC": "gcc", "CXX": "g++"}
+    )
+    for name in ("CC", "CXX"):
+        assert env[name].split() == ["cl.exe"]
+        assert Path(shutil.which(env[name], path=env["PATH"])) == compiler
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows junction contract")
 def test_nuitka_unicode_build_cache_uses_temporary_ascii_junction(tmp_path):
     cache_root = tmp_path / "项目" / "Cache" / "Build" / "Desktop"
@@ -1344,16 +1363,34 @@ def test_nuitka_failed_build_link_removes_its_temporary_parent(tmp_path, monkeyp
 
 
 def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
+    from importlib.machinery import SourcelessFileLoader
+    from types import ModuleType
+
     import infernux
+    from infernux._compiler.work_item import normalize_work_item
 
     source = tmp_path / "source" / "infernux"
     (source / "engine").mkdir(parents=True)
     (source / "lib").mkdir()
+    (source / "_compiler").mkdir()
+    (source / "nn").mkdir()
+    (source / "ui").mkdir()
+    (source / "ui" / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(Path(infernux.__file__).parent / "ui" / "ui_canvas_utils.py",
+                 source / "ui" / "ui_canvas_utils.py")
     (source / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
     (source / "engine" / "__init__.py").write_text("ENGINE = 1\n", encoding="utf-8")
     (source / "engine" / "runtime.py").write_text(
         "from __future__ import annotations\nVALUE = 2\n",
         encoding="utf-8",
+    )
+    shutil.copy2(
+        Path(infernux.__file__).parent / "_compiler" / "source_metadata.py",
+        source / "_compiler" / "source_metadata.py",
+    )
+    shutil.copy2(
+        Path(infernux.__file__).parent / "nn" / "_primitives.py",
+        source / "nn" / "_primitives.py",
     )
     (source / "engine" / "path_utils.py").write_text(
         "def resolved_path(value): return str(value)\n",
@@ -1379,10 +1416,10 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     (source / "engine" / "ui" / "theme.py").write_text("THEME = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "viewport_utils.py").write_text("VIEWPORT = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "engine_status.py").write_text("STATUS = 1\n", encoding="utf-8")
-    (source / "engine" / "ui" / "runtime_canvas_snapshot.py").write_text("SNAPSHOT = 1\n", encoding="utf-8")
     (source / "engine" / "ui" / "editor_panel.py").write_text("EDITOR = 1\n", encoding="utf-8")
     (source / "lib" / "__init__.py").write_text("NATIVE = True\n", encoding="utf-8")
     (source / "lib" / "stale.dll").write_bytes(b"stale")
+    (source / "lib" / "InxPhyGpu.bin").write_bytes(b"GPU project content")
 
     monkeypatch.setattr(infernux, "__file__", str(source / "__init__.py"))
     builder = object.__new__(NuitkaBuilder)
@@ -1395,13 +1432,16 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     runtime = dist / "infernux"
     assert (runtime / "__init__.pyc").is_file()
     assert (runtime / "engine" / "runtime.pyc").is_file()
+    assert (runtime / "_compiler" / "source_metadata.pyc").is_file()
     assert (runtime / "engine" / "path_utils.pyc").is_file()
     assert (runtime / "engine" / "runtime_artifact_catalog.pyc").is_file()
     assert (runtime / "engine" / "build_settings.pyc").is_file()
+    assert (runtime / "ui" / "ui_canvas_utils.pyc").is_file()
     assert (runtime / "engine" / "data.json").is_file()
     assert (runtime / "lib" / "__init__.pyc").is_file()
     assert (runtime / "lib" / "native.dll").read_bytes() == b"native"
     assert not (runtime / "lib" / "stale.dll").exists()
+    assert not (runtime / "lib" / "InxPhyGpu.bin").exists()
     assert not (runtime / "engine" / "game_builder.pyc").exists()
     assert not (runtime / "engine" / "nuitka_builder.pyc").exists()
     assert not (runtime / "engine" / "interaction").exists()
@@ -1410,9 +1450,16 @@ def test_player_module_stages_source_less_engine_runtime(tmp_path, monkeypatch):
     assert (runtime / "engine" / "ui" / "theme.pyc").is_file()
     assert (runtime / "engine" / "ui" / "viewport_utils.pyc").is_file()
     assert (runtime / "engine" / "ui" / "engine_status.pyc").is_file()
-    assert (runtime / "engine" / "ui" / "runtime_canvas_snapshot.pyc").is_file()
     assert not (runtime / "engine" / "ui" / "editor_panel.pyc").exists()
     assert not list(runtime.rglob("*.py"))
+    primitive_path = str(runtime / "nn" / "_primitives.pyc")
+    primitives = ModuleType("cooked_nn_primitives")
+    SourcelessFileLoader(primitives.__name__, primitive_path).exec_module(primitives)
+    linear = normalize_work_item(primitives.linear, 4, target="Numerical work")
+    assert linear.domain_parameter == 3
+    assert linear.origin.path == "<infernux-runtime>/nn/_primitives.py"
+    assert "def linear(x, weight, bias, y):" in linear.origin.source
+    assert ("prepare", primitives.prepare.__code__.co_firstlineno) not in primitives.__infernux_compute_sources__
 
     fake_stdlib = tmp_path / "stdlib-source"
     fake_stdlib.mkdir()
@@ -1467,6 +1514,9 @@ def test_pack_core_runtime_moves_full_native_closure_off_root(tmp_path):
     (final_dir / "_ctypes.pyd").write_bytes(b"ctypes ABI")
     (final_dir / "libffi-8.dll").write_bytes(b"libffi ABI")
     (final_dir / "_socket.pyd").write_bytes(b"socket")
+    fonts = final_dir / "infernux/resources/fonts"
+    fonts.mkdir(parents=True)
+    (fonts / "MapleMono-CN-Regular.ttf").write_bytes(b"default font")
 
     builder._pack_core_runtime_archive(str(final_dir))
 
@@ -1474,6 +1524,9 @@ def test_pack_core_runtime_moves_full_native_closure_off_root(tmp_path):
     assert "infernux/lib/_Infernux.pyd" in paths
     assert "infernux/lib/InfernuxFoundation.dll" in paths
     assert "infernux/lib/InfernuxRendererRuntime.dll" in paths
+    assert {name for name in paths if name.startswith("infernux/resources/fonts/")} == {
+        "infernux/resources/fonts/MapleMono-CN-Regular.ttf",
+    }
     assert "stdlib/_socket.pyd" in paths
     assert (final_dir / "_InfernuxBootstrap.pyd").is_file()
     assert (final_dir / "InfernuxFoundation.dll").is_file()
@@ -1484,6 +1537,43 @@ def test_pack_core_runtime_moves_full_native_closure_off_root(tmp_path):
     assert "stdlib/libffi-8.dll" not in paths
     assert not (final_dir / "InfernuxRendererRuntime.dll").exists()
     assert not (final_dir / "infernux").exists()
+
+
+@pytest.mark.parametrize("platform, referenced", [("windows", True), ("windows", False), ("linux", True)])
+def test_desktop_player_owns_default_gameplay_font_in_runtime(tmp_path, platform, referenced):
+    builder = _make_builder(tmp_path, tmp_path / "Output")
+    builder._runtime_platform = platform
+    project = Path(builder.project_path)
+    source = project / "Library/Resources/fonts/MapleMono-CN-Regular.ttf"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"explicit engine face")
+    guid = "3c30f442f1fc5e1c258bda7945dcd2e6"
+    font = _asset_index_entry(project, source, guid, "", "DefaultBinary")
+    font["read_only"] = True
+    scene_path = project / "Assets/Main.scene"
+    if referenced and platform == "windows":
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/multiplatform_player/Assets/Scenes/Main.scene"
+        document = json.loads(fixture.read_text(encoding="utf-8"))
+        component, = (row for obj in document["objects"] for row in obj["components"]
+                      if row["type_id"].endswith(":PlatformFixtureBootstrap"))
+        component["data"]["fixture_font"] = {"$type": "asset_ref", "asset_type": "Font", "guid": guid}
+        scene_path.write_text(json.dumps(document), encoding="utf-8")
+    scene = _asset_index_entry(project, scene_path, "scene-guid", "", "Scene")
+    if referenced and platform != "windows":
+        scene["dependencies"].append(guid)
+    _write_asset_index(project, [scene, font])
+
+    final = tmp_path / "CookedBuild"
+    data = final / "Data"
+    builder._copy_game_data(str(final))
+    builder._write_runtime_asset_records(str(final))
+    entries = json.loads((data / "Library/RuntimeAssetRecords.json").read_text(encoding="utf-8"))["entries"]
+    record = next((entry for entry in entries if entry["guid"] == guid), None)
+    payload = "infernux/resources/fonts/MapleMono-CN-Regular.ttf"
+    asset, = record["runtime_artifacts"]
+    assert asset["runtime_path"] == payload
+    assert asset["package"] == "Runtime.inxrt"
+    assert not (data / payload).is_file()
 
 
 def test_runtime_pack_cache_round_trip(tmp_path, monkeypatch):
@@ -1497,24 +1587,44 @@ def test_runtime_pack_cache_round_trip(tmp_path, monkeypatch):
     os.makedirs(builder._staging_dir)
     dist = tmp_path / "original.dist"
     dist.mkdir(parents=True)
-    (dist / "InfernuxPlayer.exe").write_bytes(b"runtime")
     (dist / "bindings.pyi.bak").write_bytes(b"editor backup")
     (dist / "InfernuxPlayer.pdb").write_bytes(b"debug symbols")
+    runtime_files = {
+        "InfernuxPlayer.exe": b"runtime",
+        "numpy/__init__.pyc": b"runtime bytecode",
+        "numpy/_core/_multiarray_umath.pyd": b"native extension",
+        "numpy/LICENSE.txt": b"notice",
+        "numpy.libs/blas.dll": b"native dependency",
+    }
+    build_only_files = {
+        "numpy/_core/include/numpy/arrayobject.h": b"header",
+        "numpy/tests/test_runtime.pyc": b"test",
+        "numpy/_core/_multiarray_tests.pyd": b"native test",
+    }
+    if sys.platform == "win32":
+        runtime_files["infernux/lib/InfernuxFoundation.dll"] = b"foundation"
+        build_only_files["InfernuxFoundation.dll"] = b"foundation"
+    runtime_files["infernux/resources/fonts/MapleMono-CN-Regular.ttf"] = b"default mono"
+    for name, data in (runtime_files | build_only_files).items():
+        path = dist / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
 
     builder._store_runtime_pack("a" * 64, str(dist))
     restored = builder._restore_runtime_pack("a" * 64)
 
     assert restored == os.path.join(builder._staging_dir, "boot.dist")
-    assert (tmp_path / "staging" / "boot.dist" / "InfernuxPlayer.exe").read_bytes() == b"runtime"
+    for name, data in runtime_files.items():
+        assert (Path(restored) / name).read_bytes() == data
     cache_manifest = json.loads((cache_root / ("a" * 64) / "Player.inxmanifest").read_text(encoding="utf-8"))
     assert cache_manifest["archive"] == "Runtime.inxrt"
     assert cache_manifest["compression"] == "store"
     assert cache_manifest["lto"] is True
-    assert cache_manifest["file_count"] == 1
+    assert cache_manifest["file_count"] == len(runtime_files)
     assert cache_manifest["archive_bytes"] > 0
     native_manifest = read_manifest(cache_root / ("a" * 64) / "Runtime.inxrt")
     assert native_manifest["compression_profile"] == "development"
-    assert {entry["path"] for entry in native_manifest["files"]} == {"InfernuxPlayer.exe"}
+    assert {entry["path"] for entry in native_manifest["files"]} == runtime_files.keys()
     assert not (tmp_path / "staging" / "boot.dist" / "_infernux_runtime_pack.json").exists()
 
 

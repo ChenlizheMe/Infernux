@@ -5,7 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, Callable
 from weakref import WeakSet
@@ -132,7 +132,7 @@ class MainThreadCommandQueue:
     _instance: "MainThreadCommandQueue | None" = None
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[str, Callable[[], Any], CommandFuture]] = (
+        self._queue: queue.Queue[tuple[str, Callable[[], Any], CommandFuture | None, Any, Any]] = (
             queue.Queue()
         )
         self._main_thread_id: int | None = None
@@ -149,27 +149,68 @@ class MainThreadCommandQueue:
         self, name: str, fn: Callable[[], Any], *, timeout_ms: int = 30000
     ) -> CommandFuture:
         future = CommandFuture(name, timeout_ms=timeout_ms)
+        from infernux.engine.reload.owners import owner_for
+
+        reload_owner = owner_for(fn)
+        lifetime = reload_owner.child() if reload_owner is not None else None
+        if lifetime is not None:
+            lifetime.add_cleanup(lambda: future.cancel("Current source was retired."))
         command_owner = _COMMAND_OWNER.get()
         if command_owner is not None and not command_owner._accept(future):
+            if lifetime is not None:
+                lifetime.close()
             return future
         with self._owner_lock:
             owner_thread_id = self._main_thread_id
             wake_callback = self._wake_callback
         if owner_thread_id == threading.get_ident():
-            if not future._begin_execute():
-                return future
-            try:
-                future.set_result(fn())
-            except BaseException as exc:
-                future.set_error(exc)
+            self._execute(fn, future, reload_owner, lifetime)
             return future
-        self._queue.put((name, fn, future))
+        self._queue.put((name, fn, future, reload_owner, lifetime))
         if wake_callback is not None:
             try:
                 wake_callback()
             except BaseException as exc:
                 future.cancel(f"Host command could not wake its owner thread: {exc}")
         return future
+
+    def post(self, name: str, fn: Callable[[], Any]) -> None:
+        """Post engine-owned work to the next drain, even from its owner thread."""
+        from infernux.engine.reload.owners import owner_for
+
+        reload_owner = owner_for(fn)
+        lifetime = reload_owner.child() if reload_owner is not None else None
+        self._queue.put((str(name), fn, None, reload_owner, lifetime))
+        with self._owner_lock:
+            wake_callback = self._wake_callback
+        if wake_callback is not None:
+            wake_callback()
+
+    @staticmethod
+    def _execute(fn, future, reload_owner, lifetime) -> None:
+        from contextlib import nullcontext
+
+        if future is None:
+            try:
+                with reload_owner.enter() if reload_owner is not None else nullcontext():
+                    fn()
+            except Exception as error:
+                from infernux.debug import Debug
+
+                Debug.log_error(f"Host command failed: {error}")
+            finally:
+                if lifetime is not None:
+                    lifetime.close()
+            return
+        try:
+            if future._begin_execute():
+                with reload_owner.enter() if reload_owner is not None else nullcontext():
+                    future.set_result(fn())
+        except BaseException as exc:
+            future.set_error(exc)
+        finally:
+            if lifetime is not None:
+                lifetime.close()
 
     def set_wake_callback(self, callback: Callable[[], None] | None) -> None:
         """Set the owner-loop wake edge used after background submissions."""
@@ -179,40 +220,64 @@ class MainThreadCommandQueue:
             self._wake_callback = callback
 
     def run_sync(
-        self, name: str, fn: Callable[[], Any], *, timeout_ms: int | None = None
+        self, name: str, fn: Callable[[], Any], *, timeout_ms: int | None = None,
+        await_completion: bool = False,
     ) -> Any:
         if timeout_ms is None:
             owner = _COMMAND_OWNER.get()
             timeout_ms = owner.timeout_ms if owner is not None else 30000
-        return self.submit(name, fn, timeout_ms=timeout_ms).result(
-            timeout=max(timeout_ms, 1) / 1000.0
-        )
+        timeout = max(timeout_ms, 1) / 1000.0
+        deadline = time.monotonic() + timeout if await_completion else None
+        value = self.submit(name, fn, timeout_ms=timeout_ms).result(timeout=timeout)
+        if deadline is not None:
+            from concurrent.futures import Future
 
-    def drain(self, max_commands: int = 16) -> int:
-        with self._owner_lock:
-            self._main_thread_id = threading.get_ident()
-        processed = 0
-        for _ in range(max(int(max_commands), 0)):
-            try:
-                _name, fn, future = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if future._begin_execute():
+            if isinstance(value, Future):
                 try:
-                    future.set_result(fn())
-                except BaseException as exc:
-                    future.set_error(exc)
-            processed += 1
+                    return value.result(timeout=max(0, deadline - time.monotonic()))
+                except TimeoutError as exc:
+                    if value.done():
+                        return value.result()
+                    raise CommandTimeoutError(name, may_have_applied=True) from exc
+        return value
+
+    def bind_owner_thread(self) -> None:
+        with self._owner_lock:
+            thread_id = threading.get_ident()
+            if self._main_thread_id is not None and self._main_thread_id != thread_id:
+                raise RuntimeError("Host commands can only be drained by the engine owner thread")
+            self._main_thread_id = thread_id
+
+    def drain(self, max_commands: int | None = 16, *, can_continue=None, batch_scope=None) -> int:
+        self.bind_owner_thread()
+        processed = 0
+        # Callback-posted commands wait for another safe point; never recurse
+        # through Awake/Start/OnDestroy in this drain.
+        queued = self._queue.qsize()
+        admitted = queued if max_commands is None else min(max(int(max_commands), 0), queued)
+        if not admitted:
+            return 0
+        with batch_scope() if batch_scope is not None else nullcontext():
+            for _ in range(admitted):
+                if can_continue is not None and not can_continue():
+                    break
+                try:
+                    _name, fn, future, reload_owner, lifetime = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._execute(fn, future, reload_owner, lifetime)
+                processed += 1
         return processed
 
     def cancel_pending(self, reason: str = "Host service stopped.") -> int:
         cancelled = 0
         while True:
             try:
-                _name, _fn, future = self._queue.get_nowait()
+                _name, _fn, future, _owner, _lifetime = self._queue.get_nowait()
             except queue.Empty:
                 break
-            cancelled += int(future.cancel(reason))
+            if future is not None:
+                cancelled += int(future.cancel(reason))
         return cancelled
 
     def wait_until_ready(self, timeout: float = 5.0) -> bool:

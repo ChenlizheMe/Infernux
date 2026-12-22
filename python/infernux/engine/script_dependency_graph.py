@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from typing import Iterable, Optional, Union
 
 from infernux.engine.path_utils import (
+    lexical_path_key,
     path_key,
     resolved_path,
 )
@@ -34,7 +35,7 @@ from infernux.engine.module_classification import is_stdlib_module
 from infernux.engine.project_context import (
     get_project_script_roots,
     get_script_module_name,
-    is_project_component_script,
+    is_reloadable_script,
 )
 
 
@@ -134,6 +135,7 @@ class _GraphStateSnapshot:
     sources: tuple[tuple[str, bytes], ...]
     raw_imports: tuple[tuple[str, tuple["_RawImport", ...]], ...]
     commit_token: Optional[object]
+    identity_revision: int
 
 
 class StagedDependencyGraphTransaction:
@@ -341,6 +343,10 @@ class ScriptDependencyGraph:
         self._module_by_name: dict[str, ModuleId] = {}
         self._sources: dict[str, bytes] = {}
         self._raw_imports: dict[str, tuple[_RawImport, ...]] = {}
+        self._module_names: dict[str, str] = {}
+        self._explicit_sources: dict[str, str] = {}
+        self._identity_revision = 0
+        self._parsed_sources = {}
 
     @property
     def project_root(self) -> str:
@@ -357,12 +363,47 @@ class ScriptDependencyGraph:
     def owns_path(self, path: PathLike) -> bool:
         """Return whether *path* has a canonical gameplay module identity."""
 
-        return is_project_component_script(os.fspath(path), self._project_root)
+        return path_key(path) in self._explicit_sources or is_reloadable_script(
+            os.fspath(path), self._project_root, _source_roots=self._source_roots,
+        )
+
+    def register_source(self, path: PathLike, module_name: str) -> None:
+        """Register one actual engine/plugin source outside project roots."""
+        if not module_name or any(not item.isidentifier() for item in module_name.split(".")):
+            raise ModuleIdentityError(f"Invalid explicit module identity: {module_name}")
+        display = resolved_path(path)
+        with self._lock:
+            self._assert_live_mutation_thread_locked()
+            existing = self._explicit_sources.get(path_key(display))
+            if existing is not None and existing != module_name:
+                raise ModuleIdentityError(f"Source already registered as {existing}: {display}")
+            key = path_key(display)
+            if self._explicit_sources.get(key) != module_name or self._module_names.get(key) != module_name:
+                self._explicit_sources[key] = module_name
+                self._module_names[key] = module_name
+                self._identity_revision += 1
+
+    def set_module_name(self, path: str, name: str) -> None:
+        """Record the normal public import name selected by a library import."""
+        key = path_key(path)
+        previous = self.module_for_path(path)
+        with self._lock:
+            if self._module_names.get(key) != name:
+                self._module_names[key] = name
+                self._identity_revision += 1
+        if previous is not None and previous.id.module_name != name:
+            source = self.published_source(path)
+            self.commit_transaction(self.stage_transaction({path: source}, removals=(path,)))
 
     @property
     def revision(self) -> int:
         with self._lock:
             return self._revision
+
+    @property
+    def analysis_revision(self) -> tuple[int, int]:
+        with self._lock:
+            return self._revision, self._identity_revision
 
     def bind_owner_thread(self) -> None:
         """Bind live graph mutations to the calling thread.
@@ -465,7 +506,22 @@ class ScriptDependencyGraph:
         new path in one transaction.
         """
 
-        return self._stage_transaction(upserts, removals, operation="transaction")
+        # Parsing a candidate must not hold the live graph lock while the owner
+        # queries its already-published state. Commit still validates the exact
+        # captured base snapshot and belongs to the original graph's owner.
+        with self._lock:
+            analysis_revision = self.analysis_revision
+            planner = object.__new__(ScriptDependencyGraph)
+            planner.__dict__ = self.__dict__.copy()
+            planner._lock = threading.RLock()
+            planner._module_names = dict(self._module_names)
+            planner._explicit_sources = dict(self._explicit_sources)
+            planner._parsed_sources = dict(self._parsed_sources)
+        result = planner._stage_transaction(upserts, removals, operation="transaction")
+        with self._lock:
+            if self.analysis_revision == analysis_revision:
+                self._parsed_sources.update(planner._parsed_sources)
+        return result
 
     def commit_transaction(self, transaction: StagedDependencyGraphTransaction) -> GraphMutation:
         """Atomically publish a transaction if it still targets this graph."""
@@ -652,6 +708,7 @@ class ScriptDependencyGraph:
                 tuple(sorted(sources.items())),
                 tuple(sorted(raw_imports.items())),
                 commit_token,
+                self._identity_revision,
             )
             return StagedDependencyGraphTransaction(
                 self._owner_token,
@@ -693,6 +750,11 @@ class ScriptDependencyGraph:
         with self._lock:
             return self._modules.get(key)
 
+    def module_name_for_path(self, path: PathLike) -> str | None:
+        """Retain the actual public import identity when its source is removed."""
+        with self._lock:
+            return self._module_names.get(path_key(path)) or get_script_module_name(os.fspath(path), self._project_root)
+
     def published_source(self, path: PathLike) -> bytes | None:
         with self._lock:
             return self._sources.get(path_key(path))
@@ -701,6 +763,30 @@ class ScriptDependencyGraph:
         with self._lock:
             module_id = self._module_by_name.get(str(module_name))
             return self._modules.get(module_id.path_key) if module_id else None
+
+    def record_runtime_imports(self, imports) -> None:
+        """Add actual import edges at import boundaries, including variable names.
+
+        They live with the source's ordinary imports and disappear when that
+        source is replaced. Removing/restoring a provider still resolves these
+        named edges through the same graph, without a second dependency ledger.
+        """
+        with self._lock:
+            self._assert_live_mutation_thread_locked()
+            changed = False
+            for source_name, target_name in imports:
+                source = self._module_by_name.get(source_name)
+                target = self._module_by_name.get(target_name)
+                if source is None or source == target:
+                    continue
+                raw = _RawImport("dynamic", target_name, (), 0, 0, 0, True)
+                previous = self._raw_imports.get(source.path_key, ())
+                if raw not in previous:
+                    self._raw_imports[source.path_key] = (*previous, raw)
+                    changed = True
+            if changed:
+                self._revision += 1
+                self._refresh_edges_locked()
 
     def resolve_module(
         self,
@@ -796,18 +882,46 @@ class ScriptDependencyGraph:
                     visit(node)
             return tuple(sorted(components, key=lambda item: self._module_sort_key(item[0])))
 
+    def ordered_batches(self, paths) -> tuple[tuple[ModuleRecord, ...], ...]:
+        """Return dependency-first SCCs for the requested current sources."""
+        with self._lock:
+            selected = {record.id for path in paths
+                        if (record := self._modules.get(path_key(path))) is not None}
+            return tuple(tuple(self._modules[item.path_key] for item in batch)
+                         for batch in self._dependency_batches_for_maps(self._modules, selected))
+
+    def dependency_paths(self, paths) -> tuple[str, ...]:
+        with self._lock:
+            pending = [path_key(path) for path in paths]
+            visited = set()
+            while pending:
+                key = pending.pop()
+                if key in visited or key not in self._modules:
+                    continue
+                visited.add(key)
+                pending.extend(edge.target.path_key for edge in self._modules[key].dependencies
+                               if edge.target is not None)
+            return tuple(self._modules[key].source_path for key in sorted(visited))
+
     def _make_record(
         self,
         display: str,
         payload: bytes,
         revision: int,
     ) -> tuple[ModuleRecord, tuple[_RawImport, ...]]:
+        # display has already crossed the resolved-path input boundary. The
+        # lexical key avoids resolving that same canonical spelling again.
+        key = lexical_path_key(display)
+        identity = self._module_names.get(key), self._explicit_sources.get(key)
+        cached = self._parsed_sources.get(display)
+        if cached is not None and cached[0] == payload and cached[1] == identity:
+            return replace(cached[2], revision=revision), cached[3]
         module_name, is_package = self._module_name_for_path(display)
-        module_id = ModuleId(self._project_id, module_name, path_key(display))
+        module_id = ModuleId(self._project_id, module_name, key)
         parse_error = ""
         raw: tuple[_RawImport, ...] = ()
         try:
-            tree = ast.parse(_decode_source(payload), filename=display)
+            tree = ast.parse(_decode_source(payload), filename=display) if display.endswith(".py") else ast.Module(body=[], type_ignores=[])
             collector = _ImportCollector()
             collector.visit(tree)
             raw = tuple(collector.items)
@@ -822,6 +936,7 @@ class ScriptDependencyGraph:
             (),
             parse_error,
         )
+        self._parsed_sources[display] = payload, identity, record, raw
         return record, raw
 
     def _state_snapshot_locked(self) -> _GraphStateSnapshot:
@@ -832,11 +947,13 @@ class ScriptDependencyGraph:
             tuple(sorted(self._sources.items())),
             tuple(sorted(self._raw_imports.items())),
             self._live_transaction_token,
+            self._identity_revision,
         )
 
     def _state_matches_snapshot_locked(self, snapshot: _GraphStateSnapshot) -> bool:
         return (
             self._revision == snapshot.revision
+            and self._identity_revision == snapshot.identity_revision
             and self._live_transaction_token is snapshot.commit_token
             and tuple(sorted(self._modules.items())) == snapshot.modules
             and tuple(sorted(self._module_by_name.items())) == snapshot.module_by_name
@@ -907,6 +1024,14 @@ class ScriptDependencyGraph:
         refreshed: dict[str, ModuleRecord] = {}
         for key, record in modules.items():
             edges: list[DependencyEdge] = []
+            # A loaded extension is an opaque dependency. Re-executing its
+            # Python package initializer does not replace the native image.
+            parent = record.id.module_name.rpartition(".")[0] if record.source_path.endswith(".py") else ""
+            while parent:
+                target = module_by_name.get(parent)
+                if target is not None:
+                    edges.append(DependencyEdge(record.id, parent, target, DependencyKind.PROJECT, "package", 0, 0))
+                parent = parent.rpartition(".")[0]
             for raw in raw_imports.get(key, ()):
                 edges.extend(
                     self._resolve_raw_import_locked(
@@ -1224,7 +1349,7 @@ class ScriptDependencyGraph:
         return tuple(sorted(result, key=self._module_sort_key))
 
     def _module_name_for_path(self, path: str) -> tuple[str, bool]:
-        module_name = get_script_module_name(path, self._project_root)
+        module_name = self._module_names.get(path_key(path)) or get_script_module_name(path, self._project_root)
         if not module_name:
             raise ModuleIdentityError(f"script has no project module identity: {path}")
         return module_name, os.path.basename(path) == "__init__.py"
@@ -1232,7 +1357,7 @@ class ScriptDependencyGraph:
     def _assert_asset_file(self, path: str) -> None:
         if not self.owns_path(path):
             raise ModuleIdentityError(f"script is outside project gameplay roots: {path}")
-        if os.path.splitext(path)[1] != ".py":
+        if os.path.splitext(path)[1] != ".py" and path_key(path) not in self._explicit_sources:
             raise ModuleIdentityError(f"not a Python module path: {path}")
 
     @staticmethod

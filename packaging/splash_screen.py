@@ -1,6 +1,7 @@
 """Unity-style splash screen shown while the engine is loading."""
 
 import contextlib
+import json
 import math
 import random
 import zlib
@@ -112,6 +113,8 @@ class EngineSplashScreen(QWidget):
     _FADE_IN_MS = 150
     _FADE_OUT_MS = 200
     _STARTUP_TIMEOUT_SECONDS = 90
+    _HEARTBEAT_STALL_TIMEOUT_SECONDS = 90
+    _PIP_STOP_GRACE_SECONDS = 8.0
     _STAGES = (
         ("PREPARE RUNTIME", 0, 10),
         ("START PROCESS", 10, 15),
@@ -135,6 +138,9 @@ class EngineSplashScreen(QWidget):
         self._closing = False
         self._terminal_handled = False
         self._launch_started_at = 0.0
+        self._last_heartbeat_at = 0.0
+        self._last_ready_signature: tuple[int, str] | None = None
+        self._active_pip = False
         self._launch_args = None
         self._project_name = project_name
         self._detail = detail
@@ -347,26 +353,25 @@ class EngineSplashScreen(QWidget):
             p.drawText(QRectF(left, 278 + index * 18, rect.width() - left - 40, 16),
                        Qt.AlignLeft | Qt.AlignVCenter, text)
 
-        # Segmented meter.
-        meter_y, meter_h = rect.height() - 58, 8
+        meter_y, meter_h = rect.height() - 58, 18
         right = rect.width() - 32
-        pitch, segment = 7, 5
-        count = int((right - left) // pitch)
-        lit = round(value / 100 * count)
-        head = (self._angle // 3) % (count + 8)
-        off = qcolor(palette.text_muted, 40)
-        for index in range(count):
-            if index < lit:
-                color = fill
-            elif head - 5 <= index < head and value < 100 and not self._failed:
-                color = qcolor(palette.accent, 110 + 25 * (index - head + 5))
-            else:
-                color = off
-            p.fillRect(QRectF(left + index * pitch, meter_y, segment, meter_h), color)
+        track = QRectF(left, meter_y, right - left, meter_h)
+        filled = QRectF(left, meter_y, track.width() * progress, meter_h)
+        p.fillRect(track, QColor(palette.bg_deep))
+        p.fillRect(filled, accent)
+        if not filled.isEmpty() and not self._failed:
+            p.save()
+            p.setClipRect(filled)
+            p.setPen(QPen(qcolor(palette.text_primary, 31), 4))
+            phase = (time.monotonic() - self._shown_at) * 25.0 % 16.0
+            for offset in range(-32, int(filled.width()) + 16, 16):
+                x = left + offset + phase
+                p.drawLine(QPointF(x, meter_y + meter_h), QPointF(x + meter_h, meter_y))
+            p.restore()
         p.setFont(self._font(10, tracking=1.0))
         p.setPen(muted)
-        p.drawText(QRectF(left, meter_y + 14, 200, 16), Qt.AlignLeft | Qt.AlignVCenter, f"{value:03d}%")
-        p.drawText(QRectF(right - 220, meter_y + 14, 220, 16), Qt.AlignRight | Qt.AlignVCenter,
+        p.drawText(QRectF(left, meter_y + 22, 200, 16), Qt.AlignLeft | Qt.AlignVCenter, f"{value}%")
+        p.drawText(QRectF(right - 220, meter_y + 22, 220, 16), Qt.AlignRight | Qt.AlignVCenter,
                    "INFERNUX  ·  " + ("ESC TO HIDE" if not self._failed else "SEE DETAILS"))
         p.setPen(QPen(QColor(palette.border_hover), 1))
         p.setBrush(Qt.NoBrush)
@@ -535,6 +540,9 @@ class EngineSplashScreen(QWidget):
             return
 
         self._launch_started_at = time.monotonic()
+        self._last_heartbeat_at = self._launch_started_at
+        self._last_ready_signature = None
+        self._active_pip = False
         self._status.setText(tr("Waiting for the editor..."))
         self._progress_bar.setValue(15)
         self._poll_timer.start(150)
@@ -553,11 +561,87 @@ class EngineSplashScreen(QWidget):
         finally:
             proc.wait()
 
+    def _apply_ready_payload(self, content: str, mtime_ns: int) -> bool:
+        """Process ready-file content. Returns True when launch reached a terminal state."""
+        signature = (mtime_ns, content)
+        if signature != self._last_ready_signature:
+            self._last_ready_signature = signature
+            self._last_heartbeat_at = time.monotonic()
+
+        if content.startswith("{"):
+            try:
+                payload = json.loads(content)
+            except json.JSONDecodeError:
+                return False
+            if not isinstance(payload, dict):
+                return False
+            kind = str(payload.get("type", "")).strip()
+            self._active_pip = bool(payload.get("active_pip", False))
+            if kind == "ready":
+                self._active_pip = False
+                self._status.setText(tr("Ready"))
+                self._progress_bar.setValue(100)
+                self._fade_out_and_close()
+                return True
+            if kind == "error":
+                self._active_pip = False
+                detail = str(payload.get("message") or "").strip() or "The editor reported a startup error."
+                self._show_failure(tr("Engine Launch Failed"), detail)
+                return True
+            if kind == "heartbeat":
+                message = str(payload.get("message") or "").strip()
+                if message:
+                    self._status.setText(tr(message))
+                if "progress" in payload:
+                    try:
+                        pct = max(0, min(99, int(payload["progress"])))
+                        if pct >= self._progress_bar.value():
+                            self._progress_bar.setValue(pct)
+                    except (TypeError, ValueError):
+                        pass
+                elif "current" in payload and "total" in payload:
+                    try:
+                        pct = max(0, min(99, int(int(payload["current"]) * 100 / int(payload["total"]))))
+                        self._progress_bar.setValue(pct)
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
+                return False
+            return False
+
+        if content.startswith("ENGINE_LOADED"):
+            self._active_pip = False
+            self._status.setText(tr("Ready"))
+            self._progress_bar.setValue(100)
+            self._fade_out_and_close()
+            return True
+
+        if content.startswith("ERROR:"):
+            self._active_pip = False
+            self._show_failure(
+                tr("Engine Launch Failed"),
+                content.partition(":")[2].strip() or "The editor reported a startup error.",
+            )
+            return True
+
+        if content.startswith("LOADING:"):
+            self._active_pip = False
+            try:
+                _, fraction, message = content.split(":", 2)
+                self._status.setText(tr(message))
+                current, total = fraction.split("/")
+                self._progress_bar.setValue(
+                    int(int(current) * 100 / int(total))
+                )
+            except (ValueError, ZeroDivisionError) as _exc:
+                logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
+        return False
+
     def _poll_launch_state(self):
         if self._terminal_handled:
             return
         if self._ready_file and os.path.isfile(self._ready_file):
             try:
+                mtime_ns = os.stat(self._ready_file).st_mtime_ns
                 with open(self._ready_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
             except OSError as _exc:
@@ -568,33 +652,12 @@ class EngineSplashScreen(QWidget):
             if not content:
                 return
 
-            if content.startswith("ENGINE_LOADED"):
-                self._status.setText(tr("Ready"))
-                self._progress_bar.setValue(100)
-                self._fade_out_and_close()
+            if self._apply_ready_payload(content, mtime_ns):
                 return
-
-            if content.startswith("ERROR:"):
-                self._show_failure(
-                    tr("Engine Launch Failed"),
-                    content.partition(":")[2].strip() or "The editor reported a startup error.",
-                )
-                return
-
-            if content.startswith("LOADING:"):
-                try:
-                    _, fraction, message = content.split(":", 2)
-                    self._status.setText(tr(message))
-                    current, total = fraction.split("/")
-                    self._progress_bar.setValue(
-                        int(int(current) * 100 / int(total))
-                    )
-                except (ValueError, ZeroDivisionError) as _exc:
-                    logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-                    pass
 
         if (self._process is not None and self._process.poll() is not None
                 and not self._stderr_thread.is_alive()):
+            self._active_pip = False
             stderr_text = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
             if stderr_text:
                 detail = (
@@ -612,8 +675,9 @@ class EngineSplashScreen(QWidget):
             self._show_failure(tr("Engine Launch Failed"), detail)
             return
 
-        elapsed = time.monotonic() - self._launch_started_at
-        if elapsed >= self._STARTUP_TIMEOUT_SECONDS:
+        last_beat = self._last_heartbeat_at or self._launch_started_at
+        stalled = time.monotonic() - last_beat
+        if stalled >= self._STARTUP_TIMEOUT_SECONDS:
             self._show_timeout()
 
     def _show_timeout(self):
@@ -644,6 +708,7 @@ class EngineSplashScreen(QWidget):
                 self._open_logs()
             self._terminal_handled = False
             self._launch_started_at = time.monotonic()
+            self._last_heartbeat_at = self._launch_started_at
             self._poll_timer.start(150)
 
     def _show_failure(self, title: str, detail: str):
@@ -677,11 +742,13 @@ class EngineSplashScreen(QWidget):
 
     def _retry_launch(self):
         args = self._launch_args
-        self._stop_process()
+        waiting_for_pip = self._active_pip
+        self._stop_process(force_after_grace=not waiting_for_pip)
         if args is None:
             self._fade_out_and_close()
             return
-        deadline = time.monotonic() + 5.0
+        timeout_window = 30.0 if waiting_for_pip else 5.0
+        deadline = time.monotonic() + timeout_window
 
         def launch_after_exit():
             if self._process is not None and self._process.poll() is None:
@@ -691,6 +758,7 @@ class EngineSplashScreen(QWidget):
                     return
                 QTimer.singleShot(50, launch_after_exit)
                 return
+            self._active_pip = False
             if self._owns_launch_reservation:
                 remove_project_lock(self._project_path, self._lock_token)
             python_exe, script, project_path, detached, extra_env, runtime = args
@@ -698,23 +766,56 @@ class EngineSplashScreen(QWidget):
 
         launch_after_exit()
 
-    def _stop_process(self):
+    def _stop_process(self, *, force_after_grace: bool = True):
         process = self._process
         if process is not None and process.poll() is None:
             if sys.platform == "win32":
-                result = subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    capture_output=True, timeout=5,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                if result.returncode and process.poll() is None:
-                    raise RuntimeError(result.stderr.decode(errors="replace"))
+                # Give pip time to flush or roll back an active transaction on cancellation.
+                if self._active_pip:
+                    try:
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (AttributeError, OSError, ValueError):
+                        pass
+                    grace_deadline = time.monotonic() + self._PIP_STOP_GRACE_SECONDS
+                    while process.poll() is None and time.monotonic() < grace_deadline:
+                        time.sleep(0.05)
+                    if process.poll() is None and force_after_grace:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(process.pid), "/T"],
+                            capture_output=True,
+                            timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+                else:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T"],
+                        capture_output=True,
+                        timeout=3,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    grace_deadline = time.monotonic() + 0.35
+                    while process.poll() is None and time.monotonic() < grace_deadline:
+                        time.sleep(0.05)
+                    if process.poll() is None and force_after_grace:
+                        result = subprocess.run(
+                            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                            capture_output=True,
+                            timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+                        if result.returncode and process.poll() is None:
+                            raise RuntimeError(result.stderr.decode(errors="replace"))
             else:
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    sig = signal.SIGINT if self._active_pip else signal.SIGTERM
+                    os.killpg(process.pid, sig)
                 except ProcessLookupError:
                     pass
-        if self._project_path and self._owns_launch_reservation:
+                if self._active_pip:
+                    grace_deadline = time.monotonic() + self._PIP_STOP_GRACE_SECONDS
+                    while process.poll() is None and time.monotonic() < grace_deadline:
+                        time.sleep(0.05)
+        if (process is None or process.poll() is not None) and self._project_path and self._owns_launch_reservation:
             remove_project_lock(self._project_path, self._lock_token)
 
     def _open_logs(self):

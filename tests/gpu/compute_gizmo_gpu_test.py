@@ -49,7 +49,7 @@ def main():
         try:
             frontend.init_renderer(64, 64, str(project))
             engine.resize_scene_render_target(64, 64)
-            engine.set_scene_view_visible(True)
+            frontend.set_scene_view_visible(True)
             engine.set_show_grid(False)
             engine.set_play_fps_cap(30.0)
             frontend.set_render_pipeline(DefaultForwardPipeline())
@@ -113,8 +113,8 @@ def main():
                 try:
                     frames += 1
                     resident_count = engine.resident_mesh_vertex_buffer_count
-                    if frames >= 64 and resident_count >= 4:
-                        assert engine.renderer_frame_snapshot['scene_render_graph_execution_count'] > 0
+                    scene_frames = engine.renderer_frame_snapshot['scene_render_graph_execution_count']
+                    if frames >= 64 and resident_count >= 4 and scene_frames > 0:
                         assert len(positions._gizmo_line_pool.states) == 2
                         assert len(positions._gizmo_wire_sphere_pool.states) == 2
                         values = positions.get_data().numpy(copy=False)
@@ -123,7 +123,6 @@ def main():
                         engine.exit()
                     elif monotonic() >= deadline:
                         owner = engine.frame_work
-                        scene_frames = engine.renderer_frame_snapshot['scene_render_graph_execution_count']
                         raise AssertionError(
                             f"Gizmo publication timed out after {frames} host frames, "
                             f"{engine.submitted_render_frames} submissions, and {scene_frames} Scene executions. "

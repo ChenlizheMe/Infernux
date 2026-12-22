@@ -25,24 +25,6 @@ _LEVEL_ALIASES = {
 }
 
 
-_MATERIAL_RENDER_STATE_OVERRIDES = {
-    "cullMode": "CULL_MODE",
-    "depthWriteEnable": "DEPTH_WRITE",
-    "depthTestEnable": "DEPTH_TEST",
-    "depthCompareOp": "DEPTH_COMPARE_OP",
-    "blendEnable": "BLEND_ENABLE",
-    "srcColorBlendFactor": "BLEND_MODE",
-    "dstColorBlendFactor": "BLEND_MODE",
-    "colorBlendOp": "BLEND_MODE",
-    "srcAlphaBlendFactor": "BLEND_MODE",
-    "dstAlphaBlendFactor": "BLEND_MODE",
-    "alphaBlendOp": "BLEND_MODE",
-    "renderQueue": "RENDER_QUEUE",
-    "alphaClipEnabled": "ALPHA_CLIP",
-    "alphaClipThreshold": "ALPHA_CLIP",
-}
-
-
 class EditorAutomationHost:
     """JSON-oriented access to editor capabilities used by automation plugins.
 
@@ -155,11 +137,20 @@ class EditorAutomationHost:
 
     def runtime_transition(self, method: str) -> dict[str, object]:
         manager = self._play_mode_manager()
+        target_step = None
+        if method == "step_frame":
+            if not manager.is_paused:
+                return {"accepted": False, "runtime": self._runtime_status_value(manager)}
+            target_step = (int(manager.step_sequence) + int(manager.pending_step_requests)
+                           + int(manager._step_completion is not None) + 1)
         result = getattr(manager, str(method))()
-        return {
+        value = {
             "accepted": True if result is None else bool(result),
             "runtime": self._runtime_status_value(manager),
         }
+        if target_step is not None:
+            value["target_step_sequence"] = target_step
+        return value
 
     def set_time_scale(self, value: float) -> dict[str, object]:
         manager = self._play_mode_manager()
@@ -328,6 +319,11 @@ class EditorAutomationHost:
             "frame", "scene_view_visible", "scene_target_width", "scene_target_height",
             "game_target_width", "game_target_height", "scene_draw_call_count", "game_draw_call_count",
         )}
+        result["shader_build_totals"] = {name: frame[name] for name in (
+            "shader_compile_attempt_count", "graphics_pipeline_create_attempt_count",
+            "compute_pipeline_create_attempt_count",
+        )}
+        result["shader_build_totals"]["time_ms"] = dict(frame["shader_build_time_ms"])
         result["resources"] = {
             "resident_mesh_vertex_buffers": int(native.resident_mesh_vertex_buffer_count),
             "pending_mesh_uploads": int(native.pending_mesh_gpu_upload_count),
@@ -504,22 +500,13 @@ class EditorAutomationHost:
         Keep native enum resolution inside the host boundary. Even assigning
         the current default authors that field; repeating it is unchanged.
         """
-        result = dict(document)
-        if property_pointer == "/renderState":
-            names = set(_MATERIAL_RENDER_STATE_OVERRIDES.values()) | {"SURFACE_TYPE"}
-        elif property_pointer.startswith("/renderState/"):
-            name = _MATERIAL_RENDER_STATE_OVERRIDES.get(property_pointer.removeprefix("/renderState/"))
-            names = {name} if name is not None else set()
-        else:
-            names = set()
-        if names:
-            from infernux.lib import RenderStateOverride
+        from infernux.core.material import with_authored_render_state
 
-            overrides = int(result.get("renderStateOverrides", 0))
-            for name in names:
-                overrides |= int(getattr(RenderStateOverride, name))
-            result["renderStateOverrides"] = overrides
-        return result
+        if property_pointer == "/renderState":
+            return with_authored_render_state(document, (), whole_state=True)
+        if property_pointer.startswith("/renderState/"):
+            return with_authored_render_state(document, (property_pointer.removeprefix("/renderState/"),))
+        return document
 
     def publish_material_document(
         self,
@@ -1047,11 +1034,11 @@ class EditorAutomationHost:
         )
         return target
 
-    def open_scene(self, path: str) -> bool:
+    def open_scene(self, path: str, *, discard_changes: bool = False) -> bool:
         from infernux.engine.scene_manager import SceneFileManager
 
         manager = SceneFileManager.instance()
-        return bool(manager is not None and manager.open_scene(path))
+        return bool(manager is not None and manager.open_scene(path, discard_changes=discard_changes))
 
     def loaded_scenes(self) -> dict[str, object]:
         from infernux.lib import SceneManager
@@ -1118,7 +1105,8 @@ class EditorAutomationHost:
                     details={"document_id": document.document_id,
                              "document_state": document.state.value},
                 )
-        if manager is None or not manager.save_current_scene():
+        # Scripts can mutate the native scene without creating an editor Undo entry.
+        if manager is None or not manager.save_current_scene(force=True):
             raise OperationError(
                 "scene.save_rejected", "The active scene could not be saved synchronously."
             )
@@ -1231,6 +1219,7 @@ class EditorAutomationHost:
         from infernux.engine.player_build_preflight import (
             publish_player_asset_catalog_for_host,
         )
+        from infernux.lib import ShaderCompilationError
 
         root = resolved_path(project_root)
         settings_path = os.path.join(root, "ProjectSettings", "BuildSettings.json")
@@ -1397,6 +1386,12 @@ class EditorAutomationHost:
                 runtime_type_records=tuple(catalog["runtime_type_records"]),
             )
             result = service.execute(request, plan)
+        except ShaderCompilationError as exc:
+            raise OperationError(
+                "player.build_failed",
+                str(exc),
+                details={"target": final_target, "diagnostics": exc.diagnostics},
+            ) from exc
         except BuildUnavailableError as exc:
             raise OperationError(
                 "player.target_unavailable",
@@ -1523,6 +1518,8 @@ class EditorAutomationHost:
             "delta_time": float(manager.delta_time),
             "total_play_time": float(manager.total_play_time),
             "step_sequence": int(manager.step_sequence),
+            "pending_step_requests": int(manager.pending_step_requests),
+            "step_in_flight": manager._step_completion is not None,
             "transition_timings_ms": dict(manager.last_transition_timings_ms),
             "transition_pending": transition_task in {
                 "Enter Play Mode",

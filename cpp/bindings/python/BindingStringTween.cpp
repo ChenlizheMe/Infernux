@@ -10,9 +10,9 @@ namespace infernux
 {
 namespace
 {
-// Text copying is much cheaper per unit than numeric transcendental work.
-// Releasing for a 512-unit label caused millisecond GIL handoff outliers under
-// contention. Keep ordinary UI strings local; release once for large text jobs.
+// Keep the GIL for short text tweens.
+// GIL handoff added millisecond stalls for 512-unit labels under contention.
+// Release it once for large text jobs.
 constexpr size_t StringReleaseThreshold = 1 << 20;
 
 // These binding-only owners retain immutable Python text while the independent

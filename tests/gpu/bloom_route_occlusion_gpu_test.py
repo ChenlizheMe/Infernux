@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
+from renderer_fixture import GameFrames
 
 from infernux import Engine
 from infernux.core.asset_ref import RenderEffectRef
@@ -26,38 +27,34 @@ class EdgeDetectionProbe(FullScreenEffect):
     intensity: float = serialized_field(default=0.0)
 
     def get_shader_list(self):
-        return ["Fullscreen Triangle", "Probe Edge Detection"]
+        return ["tests/post/edge_detection"]
 
     def setup_passes(self, graph, bus):
         from infernux.rendergraph import Format
         self.apply_single_source_effect(
             graph, bus, output_name="_edge_detection", pass_name="EdgeDetection",
-            shader_name="Probe Edge Detection", format=Format.RGBA16_SFLOAT,
+            shader_name="tests/post/edge_detection", format=Format.RGBA16_SFLOAT,
             params={"intensity": self.intensity},
         )
 
 
-EDGE_SHADER = '''#version 450
-ShaderInfo {
-    Name "Probe Edge Detection"
-    Resources { Texture2D _SourceTex }
-    Capabilities [Fullscreen]
-    PushConstants pc { Float intensity }
-    Inputs { Float2 inUV }
-    Outputs { Float4 outColor }
-}
-void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    ivec2 last = textureSize(_SourceTex, 0) - 1;
-    vec4 source = texelFetch(_SourceTex, pixel, 0);
-    vec3 dx = texelFetch(_SourceTex, min(pixel + ivec2(1, 0), last), 0).rgb
-            - texelFetch(_SourceTex, max(pixel - ivec2(1, 0), ivec2(0)), 0).rgb;
-    vec3 dy = texelFetch(_SourceTex, min(pixel + ivec2(0, 1), last), 0).rgb
-            - texelFetch(_SourceTex, max(pixel - ivec2(0, 1), ivec2(0)), 0).rgb;
-    vec3 edges = vec3(step(0.2, length(dx) + length(dy)));
-    outColor = vec4(mix(source.rgb, edges, pc.intensity), source.a);
-}
-'''
+EDGE_SHADER = """import infernux.shader as shader
+
+class EdgeDetection(shader.fullscreen):
+    shader_id = "tests/post/edge_detection"
+    hidden = True
+    source_tex = shader.input("color", shader.Color2D)
+    intensity = shader.parameter.float(default=0.0)
+
+    def main(self, ctx: shader.fragment_input) -> shader.vec4:
+        pixel = shader.ivec2(ctx.position.xy)
+        last = shader.ivec2(shader.dimensions(self.source_tex, 0)) - 1
+        source = shader.load(self.source_tex, pixel, 0)
+        dx = shader.load(self.source_tex, shader.min(pixel + shader.ivec2(1, 0), last), 0).rgb - shader.load(self.source_tex, shader.max(pixel - shader.ivec2(1, 0), shader.ivec2(0)), 0).rgb
+        dy = shader.load(self.source_tex, shader.min(pixel + shader.ivec2(0, 1), last), 0).rgb - shader.load(self.source_tex, shader.max(pixel - shader.ivec2(0, 1), shader.ivec2(0)), 0).rgb
+        edges = shader.vec3(shader.step(0.2, shader.length(dx) + shader.length(dy)))
+        return shader.vec4(shader.lerp(source.rgb, edges, self.intensity), source.a)
+"""
 
 
 class RouteProbe(RenderPipeline):
@@ -112,7 +109,7 @@ def main():
             "f 1//1 2//1 3//1\nf 1//1 3//1 4//1\n"
             "f 3//2 2//2 1//2\nf 4//2 3//2 1//2\n", encoding="ascii",
         )
-        shader = assets / "EdgeDetection.frag"
+        shader = assets / "edge_detection.frag.py"
         shader.write_text(EDGE_SHADER, encoding="ascii")
         frontend = Engine()
         engine = frontend.get_native_engine()
@@ -121,6 +118,7 @@ def main():
         try:
             frontend.init_renderer(128, 96, str(project))
             frontend.resize_game_render_target(128, 96)
+            engine.set_scene_view_visible(False)
             engine.set_editor_fps_cap(240.0)
             engine.set_editor_idle_fps(0.0)
             imported = AssetManager.import_asset(str(mesh), database=frontend.get_asset_database())
@@ -143,7 +141,7 @@ def main():
                 renderer = obj.add_component("MeshRenderer")
                 renderer.set_mesh_asset_guid(imported.guid)
                 material = InxMaterial.create_default_unlit()
-                material.set_color("baseColor", *color)
+                material.set_color("base_color", *color)
                 material.set_render_queue(queue)
                 renderer.set_material(0, material)
             pipeline = StackProbe(args.path, args.scope)
@@ -163,14 +161,18 @@ def main():
                     return False
                 return True
 
+            game_frames = GameFrames(engine, timeout=110.0)
+
             def after_draw():
                 nonlocal frame, changed_frame, stage, ticket, baseline, blue, completed, sample_index, first_order
                 try:
+                    if not game_frames.advance():
+                        return
                     frame += 1
                     if (
                         stage in ("baseline", "zero_bloom", "zero_chain", "active_bloom",
                                   "bloom_then_edge", "edge_then_bloom", "msaa_roundtrip")
-                        and frame >= changed_frame + 8
+                        and frame >= changed_frame + 2
                         and (stage != "baseline" or probe_geometry_published())
                     ):
                         ticket = frontend.request_render_target_readback(True)

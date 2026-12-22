@@ -3,7 +3,7 @@ from __future__ import annotations
 
 
 import math
-from infernux.lib import InxGUIContext, InputManager
+from infernux.lib import InxGUIContext
 from . import imgui_keys as _keys
 
 # Tool mode constants — imported from scene_view_panel
@@ -446,7 +446,7 @@ class SceneViewGizmoMixin:
             if obj is not None:
                 yield oid, obj, snapshot
 
-    def _process_gizmo_and_camera(self, ctx, vp, delta_time, is_scene_hovered, overlay_hovered):
+    def _process_gizmo_and_camera(self, ctx, vp, is_scene_hovered, overlay_hovered):
         """Handle gizmo interaction and camera drag. Returns whether gizmo consumed the input."""
         left_down = ctx.is_mouse_button_down(0)
         left_clicked = left_down and not self._was_left_down
@@ -479,22 +479,7 @@ class SceneViewGizmoMixin:
                     ctx, local_mx, local_my, vp.width, vp.height,
                     left_down, left_clicked, gizmo_hovered)
 
-        # Camera drag
-        mgr = InputManager.instance()
-        right_down = mgr.get_mouse_button(1)
-        middle_down = mgr.get_mouse_button(2)
-        if is_scene_hovered and not overlay_hovered and (right_down or middle_down) and not self._is_camera_dragging:
-            self._is_camera_dragging = True
-            self._fly_to_active = False
-            self._begin_camera_capture(ctx)
-
-        if is_scene_hovered or self._is_camera_dragging:
-            self._process_camera_input(ctx, delta_time)
-
-        if self._is_camera_dragging and not right_down and not middle_down:
-            self._is_camera_dragging = False
-            self._end_camera_capture(ctx)
-
+        self._process_camera_gesture(ctx, gizmo_hovered)
         return gizmo_consumed
 
     def _start_gizmo_drag(self, engine, handle, ctx, local_mx, local_my,

@@ -10,6 +10,7 @@ mixins; it is the single owner of revision-aware dispatch state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import nullcontext
 from functools import partial
 from types import FunctionType, MappingProxyType, MethodType
 import inspect
@@ -32,6 +33,11 @@ RUNTIME_SCHEDULER_PHASES = (
     "fixed_update", "physics_pre_step", "physics_post_step",
     "update", "animation_update", "late_update",
 )
+_MOUSE_CALLBACKS = (
+    "on_mouse_enter", "on_mouse_over", "on_mouse_exit", "on_mouse_down",
+    "on_mouse_drag", "on_mouse_up", "on_mouse_up_as_button",
+)
+_MOUSE_HOVER_CALLBACKS = frozenset(("on_mouse_enter", "on_mouse_over", "on_mouse_exit"))
 _MISSING = object()
 _PHASE_INDEX = {name: index for index, name in enumerate(RUNTIME_PHASE_NAMES)}
 
@@ -40,54 +46,37 @@ def _missing_runtime_phase(*_args: Any) -> None:
     return None
 
 
-def _method_call_signature(raw: Any, kind: str) -> str:
-    """Return the signature callers see after descriptor binding."""
+def _method_call_contract(raw: Any, kind: str) -> tuple[str, tuple[int, ...]]:
+    """Describe the bound signature and positional runtime event call forms."""
     try:
         signature = inspect.signature(raw)
-        if kind == "instance":
-            parameters = tuple(signature.parameters.values())
-            if parameters:
-                signature = signature.replace(parameters=parameters[1:])
-        return str(signature)
     except (TypeError, ValueError):
-        return "<unknown>"
-
-
-def _accepted_arg_counts(raw: Any, kind: str) -> tuple[int, ...]:
-    """Precompute positional call forms used by runtime event dispatch.
-
-    The result is bounded to the largest event payload (three values). This
-    runs while a runtime epoch is built; event dispatch never reflects a
-    signature or retries a call after a user exception.
-    """
+        return "<unknown>", ()
+    parameters = tuple(signature.parameters.values())
+    bindable = kind != "instance" or bool(parameters)
     try:
-        signature = inspect.signature(raw)
-        parameters = tuple(signature.parameters.values())
-        if kind == "instance":
-            if not parameters:
-                return ()
+        if kind == "instance" and parameters:
             parameters = parameters[1:]
-
-        positional = tuple(
-            parameter
-            for parameter in parameters
-            if parameter.kind
-            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        )
-        if any(
-            parameter.kind == inspect.Parameter.KEYWORD_ONLY
-            and parameter.default is inspect.Parameter.empty
-            for parameter in parameters
-        ):
-            return ()
-        minimum = sum(
-            parameter.default is inspect.Parameter.empty for parameter in positional
-        )
-        variadic = any(parameter.kind == inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
-        maximum = 3 if variadic else min(3, len(positional))
-        return tuple(range(minimum, maximum + 1)) if minimum <= maximum else ()
+            signature = signature.replace(parameters=parameters)
+        display = str(signature)
     except (TypeError, ValueError):
-        return ()
+        display = "<unknown>"
+
+    if not bindable:
+        return display, ()
+    minimum = maximum = 0
+    variadic = False
+    for parameter in parameters:
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            maximum += 1
+            minimum += parameter.default is inspect.Parameter.empty
+        elif parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            variadic = True
+        elif parameter.kind == inspect.Parameter.KEYWORD_ONLY and parameter.default is inspect.Parameter.empty:
+            return display, ()
+    # Runtime events carry at most three positional values.
+    maximum = 3 if variadic else min(3, maximum)
+    return display, tuple(range(minimum, maximum + 1))
 
 
 @dataclass(frozen=True)
@@ -101,8 +90,9 @@ class RuntimeMethodDescriptor:
     accepted_arg_counts: tuple[int, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "signature", _method_call_signature(self.raw, self.kind))
-        object.__setattr__(self, "accepted_arg_counts", _accepted_arg_counts(self.raw, self.kind))
+        signature, counts = _method_call_contract(self.raw, self.kind)
+        object.__setattr__(self, "signature", signature)
+        object.__setattr__(self, "accepted_arg_counts", counts)
 
     @property
     def bind_instance(self) -> bool:
@@ -141,6 +131,7 @@ class RuntimeTypeDispatchDescriptor:
     methods: Mapping[str, RuntimeMethodDescriptor]
     _phase_dispatch: tuple[tuple[Any, bool], ...] = field(init=False, repr=False, compare=False)
     _phase_invokers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
+    _phase_fast_invokers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
     _phase_presence: tuple[bool, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -152,20 +143,37 @@ class RuntimeTypeDispatchDescriptor:
         )
         dispatch = []
         invokers = []
-        for method in self.phase_methods:
+        fast_invokers = []
+        for phase, method in zip(RUNTIME_PHASE_NAMES, self.phase_methods):
             if method is None:
                 dispatch.append((_missing_runtime_phase, True))
                 invokers.append(_missing_runtime_phase)
+                fast_invokers.append(_missing_runtime_phase)
                 continue
 
             dispatch.append((method.raw, method.bind_instance))
-            def invoke(instance: Any, value: Any, _raw=method.raw, _bind=method.bind_instance) -> Any:
+            def invoke(instance: Any, value: Any, _raw=method.raw, _bind=method.bind_instance, _phase=phase) -> Any:
                 with component_execution(instance):
-                    return _raw(instance, value) if _bind else _raw(value)
+                    result = _raw(instance, value) if _bind else _raw(value)
+                if instance.__dict__.get("_failed_lifecycle_callbacks"):
+                    instance._resolve_lifecycle_exception(_phase)
+                return result
+
+            def fast_invoke(instance: Any, value: Any, _raw=method.raw, _bind=method.bind_instance, _phase=phase) -> Any:
+                result = _raw(instance, value) if _bind else _raw(value)
+                if instance.__dict__.get("_failed_lifecycle_callbacks"):
+                    instance._resolve_lifecycle_exception(_phase)
+                return result
 
             invokers.append(invoke)
+            fast_invokers.append(fast_invoke)
         object.__setattr__(self, "_phase_dispatch", tuple(dispatch))
         object.__setattr__(self, "_phase_invokers", tuple(invokers))
+        object.__setattr__(self, "_phase_fast_invokers", tuple(fast_invokers))
+
+    @property
+    def phase_fast_invokers(self) -> tuple[Any, ...]:
+        return self._phase_fast_invokers
 
     @property
     def phase_dispatch(self) -> tuple[tuple[Any, bool], ...]:
@@ -198,11 +206,23 @@ class RuntimeRevisionEpoch:
     epoch_id: int
     descriptors: Mapping[type, RuntimeTypeDispatchDescriptor]
     retired_types: frozenset[type] = frozenset()
+    has_mouse_receivers: bool = field(init=False, repr=False, compare=False)
+    has_mouse_hover_receivers: bool = field(init=False, repr=False, compare=False)
+    has_mouse_click_receivers: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "epoch_id", int(self.epoch_id))
         object.__setattr__(self, "descriptors", MappingProxyType(dict(self.descriptors)))
         object.__setattr__(self, "retired_types", frozenset(self.retired_types))
+        callbacks = frozenset(
+            name for descriptor in self.descriptors.values()
+            for name in _MOUSE_CALLBACKS
+            if (method := descriptor.methods.get(name)) is not None
+            and not getattr(method.raw, "__infernux_default_lifecycle__", False)
+        )
+        object.__setattr__(self, "has_mouse_receivers", bool(callbacks))
+        object.__setattr__(self, "has_mouse_hover_receivers", not callbacks.isdisjoint(_MOUSE_HOVER_CALLBACKS))
+        object.__setattr__(self, "has_mouse_click_receivers", "on_mouse_up_as_button" in callbacks)
 
     def descriptor_for(self, component_type: type) -> Optional[RuntimeTypeDispatchDescriptor]:
         return self.descriptors.get(component_type)
@@ -370,6 +390,7 @@ class ReloadableCallbackRef:
     python_binding: _PublishedPythonCallback | None = None
     partial_source: weakref.ReferenceType | None = None
     partial_arguments: _PartialArguments = ()
+    reload_owner: Any = None
 
     @property
     def is_direct(self) -> bool:
@@ -386,6 +407,9 @@ class ReloadableCallbackRef:
         if not callable(callback):
             raise TypeError("callback must be callable")
         original = callback
+        from infernux.engine.reload.owners import owner_for
+
+        reload_owner = owner_for(callback)
         callback, partial_arguments = _partial_callback_target(callback)
         partial_source = weakref.ref(original) if partial_arguments else None
         selected_epoch = current_runtime_epoch() if epoch is None else epoch
@@ -410,6 +434,7 @@ class ReloadableCallbackRef:
                 direct_callable=original if binding is None else None,
                 python_binding=binding,
                 execution_scope=capture_execution_scope(),
+                reload_owner=reload_owner,
                 partial_source=partial_source if binding is not None else None,
                 partial_arguments=partial_arguments if binding is not None else (),
             )
@@ -445,9 +470,12 @@ class ReloadableCallbackRef:
             execution_scope=capture_execution_scope(owner),
             partial_source=partial_source,
             partial_arguments=partial_arguments,
+            reload_owner=reload_owner,
         )
 
     def resolve(self, epoch: Optional[RuntimeRevisionEpoch] = None) -> CallbackResolution:
+        if self.reload_owner is not None and not self.reload_owner.active:
+            return CallbackResolution("owner_invalid" if self.reload_owner.closed else "owner_pending")
         if self.is_direct:
             return CallbackResolution("direct", self.direct_callable)
         if self.python_binding is not None:
@@ -506,7 +534,8 @@ class ReloadableCallbackRef:
             if state == 'paused':
                 return CallbackInvocation(self, 'owner_paused', 'callback execution scope is paused')
         try:
-            with component_execution(self.execution_scope):
+            owner = self.reload_owner
+            with (owner.enter() if owner is not None else nullcontext()), component_execution(self.execution_scope):
                 resolution.callback(*args)
         except Exception as exc:
             if propagate_exceptions:
@@ -571,6 +600,16 @@ class ReloadableCallbackRegistry:
             if existing.matches(callback):
                 return existing
         self._callbacks.append(reference)
+        owner = reference.reload_owner
+        if owner is not None:
+            registry = weakref.ref(self)
+
+            def unregister():
+                current = registry()
+                if current is not None:
+                    current.remove_listener(reference)
+
+            owner.add_cleanup(unregister)
         return reference
 
     def remove_listener(self, callback: Callable[..., Any] | ReloadableCallbackRef) -> None:
@@ -652,6 +691,7 @@ class RuntimeDispatchPublication:
 
     __slots__ = (
         "before",
+        "_world_domain",
         "after",
         "_defer_commit",
         "_published",
@@ -670,6 +710,8 @@ class RuntimeDispatchPublication:
         published: bool = True,
         scheduler_changes: tuple[object, ...] = (),
     ) -> None:
+        from .runtime_worlds import current_world_runtime
+        self._world_domain = current_world_runtime()
         self.before = before
         self.after = after
         self._defer_commit = bool(defer_commit)
@@ -678,6 +720,16 @@ class RuntimeDispatchPublication:
         self._scheduler_notified = False
         self._rolled_back = False
         self._committed = False
+
+    def _owner_epoch(self):
+        return self._world_domain.epoch if self._world_domain is not None else _current_epoch
+
+    def _publish_owner_epoch(self, epoch):
+        if self._world_domain is not None:
+            self._world_domain.epoch = epoch
+        else:
+            global _current_epoch
+            _current_epoch = epoch
 
     @property
     def committed(self) -> bool:
@@ -694,15 +746,15 @@ class RuntimeDispatchPublication:
             return
         if self._defer_commit:
             with _EPOCH_LOCK:
-                if _current_epoch is not self.before:
+                if self._owner_epoch() is not self.before:
                     raise RuntimeError(
                         "runtime dispatch publication lost its owner transaction ordering"
                     )
-                _set_current_epoch(self.after)
+                self._publish_owner_epoch(self.after)
                 self._published = True
         self._committed = True
         self._notify_scheduler_changes()
-        _notify_coroutine_epoch(self.after)
+        _notify_coroutine_epoch(self.after, self._world_domain)
 
     def _notify_scheduler_changes(self) -> None:
         if self._scheduler_notified:
@@ -720,8 +772,8 @@ class RuntimeDispatchPublication:
         with _EPOCH_LOCK:
             # Publications are owner-serialized.  Do not overwrite a later
             # publication if a caller violates that contract.
-            if self._published and _current_epoch is self.after:
-                _set_current_epoch(self.before)
+            if self._published and self._owner_epoch() is self.after:
+                self._publish_owner_epoch(self.before)
         if self._scheduler_notified:
             # The scheduler invalidation is deliberately symmetric: a
             # committed rollback is another topology/body publication from
@@ -740,7 +792,7 @@ class RuntimeDispatchPublication:
             self._scheduler_notified = False
         self._committed = False
         self._rolled_back = True
-        _notify_coroutine_epoch(self.before)
+        _notify_coroutine_epoch(self.before, self._world_domain)
 
 
 _EPOCH_LOCK = threading.RLock()
@@ -751,7 +803,9 @@ _owner_thread_id: Optional[int] = None
 def current_runtime_epoch() -> RuntimeRevisionEpoch:
     """Return the current immutable epoch reference."""
     with _EPOCH_LOCK:
-        return _current_epoch
+        from .runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        return domain.epoch if domain is not None else _current_epoch
 
 
 def bind_runtime_dispatch_owner() -> None:
@@ -783,7 +837,11 @@ def assert_runtime_dispatch_safe_point() -> None:
         from infernux.components._component_lifecycle import RuntimeExecutionScheduler
     except ImportError:
         return
-    for scheduler in tuple(RuntimeExecutionScheduler._live_schedulers):
+    _assert_dispatch_schedulers_idle(tuple(RuntimeExecutionScheduler._live_schedulers))
+
+
+def _assert_dispatch_schedulers_idle(schedulers) -> None:
+    for scheduler in schedulers:
         if getattr(scheduler, "_native_frame", None) is not None:
             raise RuntimeError(
                 "runtime dispatch publication requires an owner safe point; "
@@ -797,18 +855,59 @@ def assert_runtime_dispatch_safe_point() -> None:
             )
 
 
+def _assert_world_dispatch_safe_point(domain) -> None:
+    """Private realm creation may coexist with unrelated worlds' pinned frames."""
+    assert_runtime_owner_thread()
+    from infernux.components._component_lifecycle import RuntimeExecutionScheduler
+    _assert_dispatch_schedulers_idle(scheduler for scheduler in tuple(RuntimeExecutionScheduler._live_schedulers)
+                                    if scheduler.world_id == domain.identity)
+
+
+def initial_runtime_world_epoch(shared_types) -> RuntimeRevisionEpoch:
+    """Copy accepted engine descriptors into a fresh, world-owned epoch zero."""
+    with _EPOCH_LOCK:
+        return RuntimeRevisionEpoch(0, {component_type: descriptor
+            for component_type in shared_types
+            if (descriptor := _current_epoch.descriptor_for(component_type)) is not None})
+
+
+def _private_initial_publication_domain(types, retired, before):
+    """Recognize add-only private declarations, never a published class body edit."""
+    from .runtime_worlds import current_world_runtime
+    domain = current_world_runtime()
+    if domain is None or not domain.initializing or not types or retired:
+        return None
+    from infernux.lib import SceneManager
+    handle = SceneManager.instance()._get_runtime_world_handle(domain.identity)
+    if handle.state not in {'preparing', 'ready'} or handle.destroy_requested:
+        return None
+    prefix = domain.modules.prefix + '.'
+    existing_identities = {component_type._get_type_guid() for component_type in before.descriptors}
+    existing_identities.update(component_type._get_type_guid() for component_type in before.retired_types)
+    if any(not component_type.__module__.startswith(prefix)
+           or component_type in before.descriptors or component_type in before.retired_types
+           or component_type._get_type_guid() in existing_identities for component_type in types):
+        return None
+    return domain
+
+
 def build_type_dispatch_descriptor(
     component_type: type,
     *,
     epoch_id: int = 0,
 ) -> RuntimeTypeDispatchDescriptor:
     """Build a descriptor from the current stable class body, without publish."""
+    from infernux.engine.project_context import get_project_script_roots, is_project_component_script
+
     script_sources = {}
+    # Multiple inherited method sources share a canonical root snapshot.
+    classify_source = partial(is_project_component_script, _source_roots=get_project_script_roots())
+    pin = partial(_pin_script_method, script_sources=script_sources, classify_source=classify_source)
     phase_methods: list[Optional[RuntimeMethodDescriptor]] = []
     for phase in RUNTIME_PHASE_NAMES:
         raw = _find_raw_method(component_type, phase)
         phase_methods.append(
-            None if raw is _MISSING else _make_method_descriptor(component_type, phase, raw, script_sources)
+            None if raw is _MISSING else _make_method_descriptor(component_type, phase, raw, pin)
         )
 
     methods: dict[str, RuntimeMethodDescriptor] = {}
@@ -827,7 +926,7 @@ def build_type_dispatch_descriptor(
                 raw, (staticmethod, classmethod)
             ) and not callable(raw):
                 continue
-            methods[name] = _make_method_descriptor(component_type, name, raw, script_sources)
+            methods[name] = _make_method_descriptor(component_type, name, raw, pin)
 
     return RuntimeTypeDispatchDescriptor(
         component_type=component_type,
@@ -862,42 +961,45 @@ def _copy_function_body(function: FunctionType, code=None, namespace=None) -> Fu
     return body
 
 
-def _pin_script_method(function, script_sources):
+def _pin_script_method(function, *, script_sources, classify_source):
     if type(function) is not FunctionType:
         return function
     path = function.__globals__.get("__file__")
     if not path:
         return function
     if path not in script_sources:
-        from infernux.engine.project_context import is_project_component_script
-
-        script_sources[path] = is_project_component_script(path)
+        script_sources[path] = classify_source(path)
     # A raw method retained by user code may be forwarded on reload. The frame
     # dispatch table keeps the body selected when this epoch was published.
     return _copy_function_body(function) if script_sources[path] else function
 
 
-def _make_method_descriptor(component_type: type, name: str, raw: Any, script_sources) -> RuntimeMethodDescriptor:
+def _make_method_descriptor(component_type: type, name: str, raw: Any, pin) -> RuntimeMethodDescriptor:
     if isinstance(raw, staticmethod):
-        return RuntimeMethodDescriptor(name, _pin_script_method(raw.__func__, script_sources), "static")
+        return RuntimeMethodDescriptor(name, pin(raw.__func__), "static")
     if isinstance(raw, classmethod):
-        body = _pin_script_method(raw.__func__, script_sources)
+        body = pin(raw.__func__)
         bound = getattr(component_type, name) if body is raw.__func__ else MethodType(body, component_type)
         return RuntimeMethodDescriptor(name, bound, "class")
-    return RuntimeMethodDescriptor(name, _pin_script_method(raw, script_sources), "instance")
+    return RuntimeMethodDescriptor(name, pin(raw), "instance")
 
 
 def _set_current_epoch(epoch: RuntimeRevisionEpoch) -> None:
-    global _current_epoch
-    _current_epoch = epoch
+    from .runtime_worlds import current_world_runtime
+    domain = current_world_runtime()
+    if domain is not None:
+        domain.epoch = epoch
+    else:
+        global _current_epoch
+        _current_epoch = epoch
 
 
-def _notify_coroutine_epoch(epoch: RuntimeRevisionEpoch) -> None:
+def _notify_coroutine_epoch(epoch: RuntimeRevisionEpoch, world_domain) -> None:
     """Publish committed epoch state to coroutine diagnostics."""
     try:
         from infernux.coroutine import notify_runtime_epoch_published
 
-        notify_runtime_epoch_published(epoch)
+        notify_runtime_epoch_published(epoch, world_domain=world_domain)
     except Exception as exc:
         # Coroutine epoch observation is diagnostic/cache state, not the
         # publication authority.  It must never make commit/rollback partial.
@@ -936,16 +1038,22 @@ def publish_runtime_dispatch_epoch(
     use this so a failed transaction cannot retire a type early.
     """
     types = tuple(dict.fromkeys(component_types))
+    requested_retirements = tuple(retired_types)
     retired = tuple(
         component_type
-        for component_type in dict.fromkeys(retired_types)
+        for component_type in dict.fromkeys(requested_retirements)
         if component_type not in types
     )
     changed_types = tuple(dict.fromkeys((*types, *retired)))
-    if changed_types:
-        assert_runtime_dispatch_safe_point()
+    assert_runtime_owner_thread()
     with _EPOCH_LOCK:
-        before = _current_epoch
+        before = current_runtime_epoch()
+        private_domain = _private_initial_publication_domain(types, requested_retirements, before)
+        if changed_types:
+            if private_domain is not None:
+                _assert_world_dispatch_safe_point(private_domain)
+            else:
+                assert_runtime_dispatch_safe_point()
         if not changed_types:
             return RuntimeDispatchPublication(before, before, published=True)
         next_id = before.epoch_id + 1
@@ -968,8 +1076,14 @@ def publish_runtime_dispatch_epoch(
     scheduler_changes = []
     try:
         from infernux.components._component_lifecycle import RuntimeExecutionScheduler
-
-        for scheduler in tuple(RuntimeExecutionScheduler._live_schedulers):
+        from .runtime_worlds import current_world_runtime
+        from infernux.lib import SceneManager
+        domain = current_world_runtime()
+        owner_world_ids = ((domain.identity,) if domain is not None
+                           else (int(SceneManager.instance()._authoring_runtime_world_id), 0))
+        schedulers = tuple(scheduler for identity in owner_world_ids
+                           for scheduler in RuntimeExecutionScheduler._schedulers_by_world.get(identity, ()))
+        for scheduler in schedulers:
             for component_type in changed_types:
                 before_descriptor = before.descriptor_for(component_type)
                 after_descriptor = after.descriptor_for(component_type)
@@ -981,7 +1095,7 @@ def publish_runtime_dispatch_epoch(
                 scheduler_changes.append(
                     (scheduler, component_type, phase_changed)
                 )
-    except (ImportError, AttributeError):
+    except ImportError:
         pass
     return RuntimeDispatchPublication(
         before,
@@ -1057,7 +1171,7 @@ def runtime_phase_presence(component_type: type) -> tuple[bool, ...]:
 
 
 def runtime_descriptor_diagnostic(component_type: type) -> dict[str, Any]:
-    """Return a cheap current-epoch descriptor status for editor diagnostics."""
+    """Return descriptor status for the current runtime epoch."""
     epoch = current_runtime_epoch()
     descriptor = epoch.descriptor_for(component_type)
     if descriptor is None:

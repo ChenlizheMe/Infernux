@@ -60,6 +60,49 @@ _class_literal_defaults = WeakKeyDictionary()
 _module_literal_defaults = WeakKeyDictionary()
 _NOT_LITERAL = object()
 
+# A source has a separate lifetime in each World module namespace. A
+# successful body update keeps that lifetime for existing instances and their
+# forwarded callbacks. Rejecting the saved source closes every World owner.
+_reload_source_owners: dict[str, dict[str, object]] = {}
+
+
+def _bind_reload_source_owner(file_path: str, module_name: str, module) -> None:
+    from infernux.engine.path_utils import path_key
+    from infernux.engine.reload.owners import ReloadOwner
+
+    key = path_key(file_path)
+    owners = _reload_source_owners.setdefault(key, {})
+    owner = owners.get(module_name)
+    if owner is None:
+        owner = ReloadOwner({file_path})
+        owner.bind_modules((module_name,))
+        owner.start_admission()
+        owners[module_name] = owner
+    module.__dict__["__infernux_reload_owner__"] = owner
+
+
+def _retire_reload_source_owner(file_path: str, *, module_name: str | None = None) -> None:
+    from infernux.engine.path_utils import path_key
+
+    key = path_key(file_path)
+    owners = _reload_source_owners.get(key)
+    if not owners:
+        return
+    if module_name is None:
+        retiring = tuple(_reload_source_owners.pop(key).values())
+    else:
+        owner = owners.pop(module_name, None)
+        retiring = (owner,) if owner is not None else ()
+        if not owners:
+            del _reload_source_owners[key]
+    for owner in retiring:
+        try:
+            owner.close()
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_warning(f"script owner cleanup failed: {exc}")
+
 
 def _module_literal(value, visiting):
     kind = type(value)
@@ -110,6 +153,12 @@ def _declared_class_literals(modules, replacements=None):
 def _preserve_live_class_literal(target, name, value):
     defaults = _class_literal_defaults.get(target, {})
     return name in defaults and type(defaults[name]) is type(value) and defaults[name] == value
+
+
+def _runtime_module_name(file_path):
+    from infernux.engine.runtime_worlds import runtime_module_name
+    canonical = get_script_module_name(file_path) or _unique_module_name_for_path(file_path)
+    return runtime_module_name(file_path, canonical)
 
 
 def _new_candidate_import_transaction():
@@ -211,6 +260,7 @@ class ComponentBodyReloadTransaction:
         self._result: dict[type, tuple[str, ...]] = {}
         self._dispatch_publication = None
         self._cds_publication = None
+        self._epoch_tx = None
         self._registration_pending_snapshots = tuple(
             (
                 component_type,
@@ -250,6 +300,30 @@ class ComponentBodyReloadTransaction:
         # restore the component registry while a runtime frame is active.
         assert_runtime_dispatch_safe_point()
         try:
+            from infernux.engine.reload.epoch_transaction import EpochReloadTransaction
+
+            epoch_tx = EpochReloadTransaction()
+            for migration in self.schema_migrations:
+                renames = {
+                    field.source_name: field.target_name
+                    for field in migration.fields
+                    if field.source_name and field.source_name != field.target_name
+                }
+                epoch_tx.stage_field_renames(
+                    migration.target_type,
+                    renames,
+                    removed_fields=migration.removed_fields,
+                )
+            staged_sources = {
+                request.file_path: request.source
+                for request in self.requests
+                if request.file_path and request.source is not None
+            }
+            if staged_sources:
+                epoch_tx.stage_source_closure(staged_sources, {p: () for p in staged_sources})
+            epoch_tx.prepare()
+            self._epoch_tx = epoch_tx
+
             with self._candidate_import.serializable_type_scope():
                 _prepare_transaction_schema_state(self)
             self._result = _apply_component_body_patch_plans(self.plans)
@@ -261,6 +335,7 @@ class ComponentBodyReloadTransaction:
             if self._cds_publication is not None:
                 self._cds_publication.commit()
             _publish_transaction_instance_schemas(self)
+            self._epoch_tx.commit()
             if self.registry_entries:
                 from .registry import publish_component_script_types_batch
 
@@ -328,6 +403,16 @@ class ComponentBodyReloadTransaction:
         self._instance_defaults = ()
         self._inserted_instance_defaults.clear()
         self._finalized = True
+        # Queue only after the durable transaction. A rejected body/schema
+        # publication leaves the old GPU recipe/state untouched.
+        physics_instances = {id(image.instance): image.instance for image in self._schema_instance_images
+                             if isinstance(image.instance, InxComponent)}
+        for component_type, operations in self.plans:
+            if issubclass(component_type, InxComponent) and any(name == 'build_physics' for name, _, _ in operations):
+                physics_instances.update((id(instance), instance) for instance in _transaction_instances(self, component_type))
+        from infernux.physics.participant import _queue_component_physics
+        for instance in physics_instances.values():
+            _queue_component_physics(instance, rebuild=True)
         for migration in self.schema_migrations:
             component_type = migration.target_type
             if component_type.on_script_reload is InxComponent.on_script_reload:
@@ -379,6 +464,8 @@ class ComponentBodyReloadTransaction:
             for component_type, snapshot in self._registration_pending_snapshots:
                 _restore_object_attributes(component_type, snapshot)
             _restore_transaction_instance_schemas(self)
+            if self._epoch_tx is not None:
+                self._epoch_tx.rollback()
             if self._cds_publication is not None:
                 self._cds_publication.rollback()
         finally:
@@ -1015,7 +1102,7 @@ def stage_component_body_reload_batch(
         file_path = resolve_script_path(request.file_path)
         if not file_path or not os.path.exists(file_path):
             raise ScriptLoadError(f"Script file not found: {request.file_path}")
-        module_name = get_script_module_name(file_path) or _unique_module_name_for_path(file_path)
+        module_name = _runtime_module_name(file_path)
         if module_name in seen_module_names:
             raise ScriptReloadRejected(
                 f"script module appears more than once in reload batch: {module_name}"
@@ -1426,9 +1513,25 @@ def retire_script_module(file_path: str) -> object | None:
     remain staged in ``sys.modules`` until their transaction has committed;
     callers invoke this only after the durable asset mutation succeeds.
     """
-    module_name = get_script_module_name(file_path)
+    from infernux.lib import SceneManager, _Infernux
+    manager = SceneManager.instance()
+    authoring = int(manager._current_runtime_world_id) == int(manager._authoring_runtime_world_id)
+    if authoring:
+        from .registry import unregister_component_script
+        from infernux.engine.script_source import retire_module_code
+
+        for identity in manager._runtime_world_ids:
+            with _Infernux._RuntimeWorldScope(identity):
+                unregister_component_script(file_path)
+                retire_script_module(file_path)
+        retire_module_code(file_path)
+        _retire_reload_source_owner(file_path)
+    canonical = get_script_module_name(file_path)
+    module_name = _runtime_module_name(file_path) if canonical else None
     if not module_name:
         return None
+    if not authoring:
+        _retire_reload_source_owner(file_path, module_name=module_name)
     module = sys.modules.get(module_name)
     if module is None:
         return None
@@ -1437,7 +1540,12 @@ def retire_script_module(file_path: str) -> object | None:
         # A move can keep the same canonical module name. The candidate at
         # the destination must survive; only the old module may be retired.
         return None
-    return sys.modules.pop(module_name, None)
+    retired = sys.modules.pop(module_name, None)
+    from infernux.engine.runtime_worlds import current_world_runtime
+    domain = current_world_runtime()
+    if domain is not None:
+        domain.modules.modules.pop(domain.modules._canonical(module_name), None)
+    return retired
 
 
 _BODY_PATCH_GENERATED_KEYS = frozenset({
@@ -1738,7 +1846,7 @@ def reload_component_bodies(
 # Script error tracking — allows the editor to know which scripts are broken
 # without crashing.  Components backed by broken scripts can still be
 # *attached* to GameObjects (they keep their serialized data), but Play
-# mode is blocked until every script compiles cleanly.
+# mode is blocked until every script compiles.
 # ---------------------------------------------------------------------------
 
 # Maps normalised absolute path → error message string
@@ -1817,13 +1925,10 @@ def _record_script_error(file_path: str, exc: Exception) -> None:
     norm = _normalize_script_path(file_path)
     tb_str = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     _set_script_error_key(norm, tb_str)
-    # Also log to Console so the user sees it
-    try:
-        from infernux.debug import Debug
-        Debug.log_error(tb_str, source_file=file_path, source_line=0)
-    except ImportError:
-        import sys
-        print(tb_str, file=sys.stderr)
+    from infernux.debug import Debug, DebugConsole
+    entry = Debug._exception_entry(exc)
+    entry.source_file = file_path
+    DebugConsole.instance().set_diagnostic("script.compile", norm, entry)
 
 
 def _load_script_module(
@@ -1871,26 +1976,16 @@ def _load_script_module(
             _stage_source_effect_features(file_path),
             _candidate_serializable_scope(serializable_types, module_name),
         ):
-            if code is not None:
-                exec(code, module.__dict__)
-            elif source_only or source is not None:
-                if not file_path.endswith(".py"):
-                    raise ScriptLoadError(
-                        f"Source-only script reload requires a .py file: {file_path}"
-                    )
-                # Play-mode candidates must reflect the bytes just saved to disk.
-                # SourceFileLoader.exec_module() may reuse a timestamp-based .pyc
-                # when a same-second edit also preserves the file size.
-                if source is None:
-                    with tokenize.open(file_path) as source_file:
-                        source = source_file.read()
-                code = compile(source, file_path, "exec", dont_inherit=True)
-                exec(code, module.__dict__)
-            elif type(spec.loader) is importlib.machinery.SourceFileLoader:
-                code = spec.loader.get_code(module_name)
-                exec(code, module.__dict__)
-            else:
-                spec.loader.exec_module(module)
+            from infernux.engine.script_source import prepare_module_code
+            if code is None and source is None:
+                if file_path.endswith('.pyc'):
+                    code = importlib.machinery.SourcelessFileLoader(module_name, file_path).get_code(module_name)
+                else:
+                    with open(file_path, 'rb') as stream:
+                        source = stream.read()
+            accepted_code = prepare_module_code(module_name, file_path, source=source, code=code)
+            code = accepted_code.code
+            accepted_code.execute(module.__dict__)
             # First loads and reload candidates share the same data identity
             # ownership boundary. Failed source prefixes cannot replace the
             # published data catalog. Ordinary component declarations retain
@@ -1912,8 +2007,12 @@ def _load_script_module(
         if sys.modules.get(module_name) is module:
             sys.modules.pop(module_name, None)
         raise
+    from infernux.engine.script_source import publish_module_code
+    module.__infernux_accepted_code__ = accepted_code
+    publish_module_code(file_path, accepted_code)
     _class_literal_defaults.update(_declared_class_literals((module,)))
     _remember_module_literals(module)
+    _bind_reload_source_owner(file_path, module_name, module)
     if code is not None:
         from infernux.engine.script_closure_reload import remember_closure_code
 
@@ -1928,7 +2027,10 @@ def set_script_error(file_path: str, message: str) -> None:
 
 def _clear_script_error(file_path: str) -> None:
     """Clear any previously recorded error for *file_path*."""
-    _set_script_error_key(_normalize_script_path(file_path), None)
+    norm = _normalize_script_path(file_path)
+    _set_script_error_key(norm, None)
+    from infernux.debug import Debug
+    Debug.resolve_diagnostic("script.compile", norm)
 
 
 def clear_deleted_script_errors(path: str) -> list[str]:
@@ -2034,7 +2136,16 @@ def load_all_components_from_file(
     if not file_path.endswith(('.py', '.pyc')):
         raise ScriptLoadError(f"Not a Python file: {file_path}")
     
-    module_name = get_script_module_name(file_path) or _unique_module_name_for_path(file_path)
+    module_name = _runtime_module_name(file_path)
+    from infernux.engine.runtime_worlds import current_world_runtime
+    domain = current_world_runtime()
+    if domain is not None:
+        module = domain.modules.load_file(domain.modules._canonical(module_name), file_path)
+        components = _component_classes_from_module(module, module.__name__)
+        if register:
+            from .registry import publish_component_script_types
+            publish_component_script_types(file_path, tuple(components))
+        return components
     previous_module = sys.modules.get(module_name, _MODULE_ABSENT)
     _clear_loaded_script_modules([module_name], preserve_classes=preserve_classes)
 
@@ -2092,9 +2203,9 @@ def load_component_class_from_file(file_path: str, type_name: str = "") -> Optio
             if component_class.__name__ == type_name:
                 return component_class
 
-    # A script asset is attached by file/GUID, not by a fragile class-name
-    # convention.  When the authored name differs (or the file declares more
-    # than one component), the first declaration is the stable editor target.
+    # A script asset is attached by file or GUID. When the authored name
+    # differs or the file declares more than one component, the first
+    # declaration is the stable editor target.
     return components[0]
 
 
@@ -2113,31 +2224,13 @@ def create_component_instance(component_class: Type[InxComponent]) -> InxCompone
     return component_class()
 
 
-def load_and_create_component(
+def _load_asset_component_types(
     file_path: str,
     asset_database=None,
-    type_name: str = "",
     *,
     script_guid: str = "",
-) -> Optional[InxComponent]:
-    """
-    Convenience function: Load first component from file and create instance.
-    
-    Args:
-        file_path: Absolute path to the .py file
-        
-    Returns:
-        New instance of the first component found, or None if the script
-        has errors (the error is already logged to Console).
-        
-    Note:
-        ``script_guid`` should be supplied when the caller already resolved
-        ``file_path`` from a stable component identity. Packaged ``.pyc``
-        artifacts do not necessarily support a reverse path-to-GUID lookup.
-
-    Raises:
-        ScriptLoadError: If AssetDatabase is missing or GUID cannot be resolved.
-    """
+) -> tuple[tuple[Type[InxComponent], ...], str]:
+    """Resolve and publish one asset's complete component type catalog."""
     if asset_database is None and not script_guid:
         raise ScriptLoadError("AssetDatabase is required for script components (GUID-only mode)")
 
@@ -2153,6 +2246,8 @@ def load_and_create_component(
         guid = mutation.guid
     if not guid:
         raise ScriptLoadError(f"Failed to resolve GUID for script: {file_path}")
+    if get_script_error_by_path(file_path):
+        return (), guid
 
     # A script file is one identity/publication unit even when it declares
     # several components. Methods on one component may refer to sibling types
@@ -2168,20 +2263,44 @@ def load_and_create_component(
     already_published = bool(component_types) and all(
         candidate._asset_script_guid_ == guid for candidate in component_types
     )
-    if not already_published:
+    managed_publication = bool(component_types) and all(
+        (owner := vars(candidate).get("__infernux_reload_owner__")) is not None
+        and owner.coordinator is not None and owner.active
+        for candidate in component_types
+    )
+    if not already_published and not managed_publication:
         component_types = tuple(load_all_components_from_file(file_path, register=False))
+    if component_types and not already_published:
+        from infernux.components.component_identity import bind_asset_script_guid
+        for candidate in component_types:
+            bind_asset_script_guid(candidate, guid, register=False)
+        publish_component_script_types(file_path, component_types)
+
+    return component_types, guid
+
+
+def load_and_create_component(
+    file_path: str,
+    asset_database=None,
+    type_name: str = "",
+    *,
+    script_guid: str = "",
+) -> Optional[InxComponent]:
+    """Create a component from the asset's published type catalog.
+
+    Supply ``script_guid`` when the path was resolved from a stable identity;
+    packaged ``.pyc`` artifacts need not support a reverse path-to-GUID lookup.
+    Load errors return None; missing asset identity raises ScriptLoadError.
+    """
+    component_types, guid = _load_asset_component_types(
+        file_path, asset_database, script_guid=script_guid,
+    )
     if not component_types:
         return None
     component_class = next(
         (candidate for candidate in component_types if type_name and candidate.__name__ == type_name),
         component_types[0],
     )
-
-    if not already_published:
-        from infernux.components.component_identity import bind_asset_script_guid
-        for candidate in component_types:
-            bind_asset_script_guid(candidate, guid, register=False)
-        publish_component_script_types(file_path, component_types)
 
     instance = create_component_instance(component_class)
     instance._script_guid = guid

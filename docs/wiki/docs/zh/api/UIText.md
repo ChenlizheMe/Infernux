@@ -74,7 +74,7 @@ UI 文本组件。在屏幕上显示文字。
 
 <!-- USER CONTENT START --> example
 ```python
-from infernux.ui import TextGeometryLayer
+import infernux as inx
 
 # label 是已有的 UIText 组件。
 label.rich_text = True
@@ -82,11 +82,11 @@ label.text = "<color=#ef5858>Infernux</color> · 逐字动画"
 characters = label.create_character_buffer()
 characters.offsets[:, 1] = 6.0
 characters.rotations[:] = 8.0
-label.set_character_data(characters, TextGeometryLayer.Effects)
+label.set_character_data(characters, inx.ui.TextGeometryLayer.Effects)
 label.max_visible_characters = 8
 
 # 效果结束后恢复。
-label.reset_character_data(TextGeometryLayer.Effects)
+label.reset_character_data(inx.ui.TextGeometryLayer.Effects)
 label.max_visible_characters = -1
 ```
 

@@ -12,6 +12,9 @@ from .contracts import (
     BuildArtifact,
     BuildConfiguration,
     BuildDiagnostic,
+    BuildOption,
+    BuildOptionChoice,
+    BuildOptionKind,
     BuildPlan,
     BuildRequest,
     BuildResult,
@@ -50,6 +53,28 @@ def current_host_platform() -> str:
     if sys.platform.startswith("linux"):
         return "linux"
     return ""
+
+
+def desktop_window_options(target_id: str) -> tuple[BuildOption, ...]:
+    """Author desktop presentation while its host exporter is unavailable."""
+    if target_id not in ("windows-x64", "linux-x64"):
+        return ()
+    windowed = {"display_mode": "windowed"}
+    return (
+        BuildOption(
+            "display_mode", "build.display_mode", BuildOptionKind.ENUM, "fullscreen_borderless",
+            choices=(
+                BuildOptionChoice("fullscreen_borderless", "build.fullscreen_borderless"),
+                BuildOptionChoice("windowed", "build.windowed"),
+            ),
+        ),
+        BuildOption("window_width", "build.width", BuildOptionKind.INTEGER, 1280,
+                    minimum=320, maximum=7680, visible_when=windowed),
+        BuildOption("window_height", "build.height", BuildOptionKind.INTEGER, 720,
+                    minimum=240, maximum=4320, visible_when=windowed),
+        BuildOption("window_resizable", "build.window_resizable", BuildOptionKind.BOOLEAN, True,
+                    visible_when=windowed),
+    )
 
 
 def current_host_player_target(
@@ -178,6 +203,57 @@ def execute_host_player_build(
         catalog = publish_player_asset_catalog_for_host(request.project_root)
         catalog_entries = [dict(item) for item in catalog["entries"]]
         runtime_types = catalog["runtime_type_records"]
+
+    def _project_uses_cpu_jit_runtime(project_root: str) -> bool:
+        import ast
+        import os
+        import infernux._jit_kernels as _jit_kernels
+        from infernux.engine.project_requirements import (
+            _parse_requirements,
+            requirements_path,
+        )
+
+        req_file = requirements_path(project_root)
+        if os.path.isfile(req_file):
+            for _spec, mod in _parse_requirements(req_file):
+                if mod.casefold() in {"numba", "llvmlite"}:
+                    return True
+
+        assets_dir = Path(project_root) / "Assets"
+        if not assets_dir.is_dir():
+            return False
+        for py_path in assets_dir.rglob("*.py"):
+            if "__pycache__" in py_path.parts:
+                continue
+            try:
+                source = py_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if _jit_kernels.cpu_jit_declarations(source):
+                return True
+            try:
+                tree = ast.parse(source, filename=str(py_path))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".")[0] in {"numba", "llvmlite"}:
+                            return True
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    if node.module.split(".")[0] in {"numba", "llvmlite"}:
+                        return True
+        return False
+
+    explicit_jit_option = request.profile.options.get("include_jit_runtime")
+    if explicit_jit_option is not None:
+        include_jit_runtime = bool(explicit_jit_option) and HOST_PLAYER_CAPABILITIES.cpu_jit
+    else:
+        include_jit_runtime = (
+            HOST_PLAYER_CAPABILITIES.cpu_jit
+            and _project_uses_cpu_jit_runtime(request.project_root)
+        )
+
     builder = GameBuilder(
         request.project_root,
         request.output_dir,
@@ -188,15 +264,14 @@ def execute_host_player_build(
         window_height=int(settings["window_height"]),
         window_resizable=bool(settings["window_resizable"]),
         render_output=settings["render_output"],
+        frame_pacing=settings["frame_pacing"],
+        player_initial_world_count=settings["player_initial_world_count"],
         splash_items=list(settings["splash_items"]),
         debug_mode=(
             request.profile.configuration is BuildConfiguration.DEVELOPMENT
         ),
         lto=bool(settings["lto"]),
-        include_jit_runtime=(
-            HOST_PLAYER_CAPABILITIES.cpu_jit
-            or "gpu-jit" in HOST_PLAYER_CAPABILITIES.features
-        ),
+        include_jit_runtime=include_jit_runtime,
         player_runtime_root=player_runtime_root,
         build_scene_guids=list(settings["scene_guids"]),
     )

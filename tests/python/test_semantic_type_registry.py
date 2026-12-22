@@ -57,6 +57,10 @@ def test_compiled_fields_publish_without_live_component_or_editor(declaration):
     assert publication.publish() == candidate.revision
     active = native._semantic_catalog_snapshot()
     assert active.type_document(guid) == expected
+    field = expected["fields"][0]
+    assert active.field_document(guid, field["attributes"]["field_id"]) == field
+    with pytest.raises(KeyError, match="missing_field"):
+        active.field_document(guid, "missing_field")
     exported = active.type_document(guid)
     exported["fields"].clear()
     assert active.type_document(guid) == expected

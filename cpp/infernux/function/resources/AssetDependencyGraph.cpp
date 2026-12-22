@@ -208,7 +208,10 @@ void AssetDependencyGraph::RemoveRuntimeDependency(const std::string &objectGuid
 
 void AssetDependencyGraph::ClearRuntimeDependenciesOf(const std::string &objectGuid)
 {
+    const auto snapshot = GetAssetSnapshot();
     std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (snapshot->m_nodes.count(objectGuid) == 0)
+        m_contentRevisions.erase(objectGuid);
     const auto forward = m_runtimeDependencies.find(objectGuid);
     if (forward == m_runtimeDependencies.end())
         return;
@@ -233,21 +236,30 @@ void AssetDependencyGraph::RekeyRuntimeDependencies(const std::string &oldOwner,
         return;
     auto destination =
         m_runtimeDependencies.count(newOwner) ? m_runtimeDependencies.at(newOwner) : std::unordered_set<std::string>{};
-    std::vector<std::pair<std::unordered_set<std::string> *, std::unordered_set<std::string>>> reverseUpdates;
-    reverseUpdates.reserve(source->second.size());
-    for (const auto &asset : source->second) {
-        destination.insert(asset);
-        auto &dependents = m_runtimeDependents.at(asset);
-        auto updated = dependents;
-        updated.erase(oldOwner);
-        updated.insert(newOwner);
-        reverseUpdates.emplace_back(&dependents, std::move(updated));
+    destination.reserve(destination.size() + source->second.size());
+
+    std::vector<std::unordered_set<std::string> *> reverseSets;
+    std::vector<std::unordered_set<std::string> *> newlyInserted;
+    reverseSets.reserve(source->second.size());
+    newlyInserted.reserve(source->second.size());
+    try {
+        for (const auto &asset : source->second) {
+            destination.insert(asset);
+            auto &dependents = m_runtimeDependents.at(asset);
+            reverseSets.push_back(&dependents);
+            if (dependents.insert(newOwner).second)
+                newlyInserted.push_back(&dependents);
+        }
+        m_runtimeDependencies.insert_or_assign(newOwner, std::move(destination));
+    } catch (...) {
+        for (auto *dependents : newlyInserted)
+            dependents->erase(newOwner);
+        throw;
     }
-    // All allocation and invariant checks precede the mutation of either index.
-    m_runtimeDependencies.insert_or_assign(newOwner, std::move(destination));
-    for (auto &update : reverseUpdates)
-        update.first->swap(update.second);
-    m_runtimeDependencies.erase(oldOwner);
+
+    for (auto *dependents : reverseSets)
+        dependents->erase(oldOwner);
+    m_runtimeDependencies.erase(source);
 }
 
 void AssetDependencyGraph::RemoveAsset(const std::string &guid)
@@ -255,8 +267,11 @@ void AssetDependencyGraph::RemoveAsset(const std::string &guid)
     if (guid.empty())
         throw std::invalid_argument("Asset GUID cannot be empty");
     PublishAssetMutation([&](AssetDependencySnapshot &snapshot) { ClearEdgesOf(snapshot, guid); });
+    const auto snapshot = GetAssetSnapshot();
 
     std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (snapshot->m_nodes.count(guid) == 0)
+        m_contentRevisions.erase(guid);
     const auto outgoing = m_runtimeDependencies.find(guid);
     if (outgoing != m_runtimeDependencies.end()) {
         for (const auto &assetGuid : outgoing->second) {
@@ -384,27 +399,51 @@ void AssetDependencyGraph::NotifyEvent(const std::string &guid, ResourceType typ
         std::rethrow_exception(failure);
 }
 
+void AssetDependencyGraph::SetRuntimeContentCallback(const std::string &owner, std::function<void()> callback)
+{
+    std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (callback)
+        m_runtimeContentCallbacks[owner] = std::move(callback);
+    else
+        m_runtimeContentCallbacks.erase(owner);
+}
+
 void AssetDependencyGraph::PublishContentChange(const std::string &guid)
 {
     if (guid.empty())
         throw std::invalid_argument("Asset content publication requires a GUID");
     const auto snapshot = GetAssetSnapshot();
-    std::lock_guard<std::mutex> lock(m_runtimeMutex);
-    if (m_contentSerial == std::numeric_limits<uint64_t>::max())
-        throw std::overflow_error("Asset content revision exhausted");
-    const auto revision = ++m_contentSerial;
-    std::vector<std::string> pending{guid};
-    std::unordered_set<std::string> visited;
-    while (!pending.empty()) {
-        auto current = std::move(pending.back());
-        pending.pop_back();
-        if (!visited.insert(current).second)
-            continue;
-        m_contentRevisions[current] = revision;
-        const auto found = snapshot->m_dependents.find(current);
-        if (found != snapshot->m_dependents.end())
-            pending.insert(pending.end(), found->second.begin(), found->second.end());
+    std::vector<std::function<void()>> notifications;
+    {
+        std::lock_guard<std::mutex> lock(m_runtimeMutex);
+        if (m_contentSerial == std::numeric_limits<uint64_t>::max())
+            throw std::overflow_error("Asset content revision exhausted");
+        const auto revision = ++m_contentSerial;
+        std::vector<std::string> pending{guid};
+        std::unordered_set<std::string> visited;
+        while (!pending.empty()) {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (!visited.insert(current).second)
+                continue;
+            // Runtime consumers still receive the event. Only published content and
+            // assets in the dependency snapshot own a persistent content revision.
+            if (current == guid || snapshot->m_nodes.count(current))
+                m_contentRevisions[current] = revision;
+            const auto found = snapshot->m_dependents.find(current);
+            if (found != snapshot->m_dependents.end())
+                pending.insert(pending.end(), found->second.begin(), found->second.end());
+            const auto runtime = m_runtimeDependents.find(current);
+            if (runtime != m_runtimeDependents.end())
+                pending.insert(pending.end(), runtime->second.begin(), runtime->second.end());
+            const auto observer = m_runtimeContentCallbacks.find(current);
+            if (observer != m_runtimeContentCallbacks.end())
+                notifications.push_back(observer->second);
+        }
     }
+    // Match the existing publication callback boundary; never call scene users under the graph lock.
+    for (const auto &notify : notifications)
+        notify();
 }
 
 uint64_t AssetDependencyGraph::GetContentRevision(const std::string &guid) const
@@ -448,6 +487,7 @@ void AssetDependencyGraph::Clear()
     m_runtimeDependents.clear();
     m_callbacks.clear();
     m_contentRevisions.clear();
+    m_runtimeContentCallbacks.clear();
     m_contentSerial = 1;
 }
 

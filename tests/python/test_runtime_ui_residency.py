@@ -8,6 +8,7 @@ from infernux.ui import UICanvas, UIButton
 from infernux.ui.ui_texture_cache import UITextureCache
 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 from test_runtime_screen_ui_submission import _Engine, _Renderer
+from tests.python.test_player_resident_scene_api import player_runtime, player_worlds
 
 
 def canvas_with_button(scene, name, order=0):
@@ -52,9 +53,11 @@ def test_submission_includes_loaded_peers_and_excludes_preview(scene, submission
         manager.set_active_scene(peer)
         assert not submit.submit(), "Active selection must not rebuild unchanged runtime UI"
         assert submitted == []
+        engine.renderer.screen_calls.clear()
         manager.unload_scene(peer)
         assert submit.submit()
-        assert submitted == [first_button]
+        assert submitted == [], "The surviving button can reuse its recorded draw packet"
+        assert [call[0] for call in engine.renderer.screen_calls] == [first_button.game_object]
     finally:
         manager._close_preview_scene(preview)
 
@@ -71,21 +74,20 @@ def test_submission_reorders_cached_canvases_after_sort_order_edit(scene, submis
     assert submitted == [second_button, first_button]
 
 
-def test_persistent_canvas_remains_visible_without_an_active_scene(scene, submission):
-    manager = SceneManager.instance()
-    owner, canvas, button = canvas_with_button(scene, "Persistent HUD")
+def test_persistent_canvas_remains_visible_without_an_active_scene(player_worlds, submission):
+    manager = player_worlds.native
+    owner, _, button = canvas_with_button(player_worlds.first, "Persistent HUD")
     engine, submit, submitted = submission
     assert submit.submit()
-    manager.play()
-    try:
-        manager.dont_destroy_on_load(owner)
-        manager.prepare_active_scene_replacement()
-        manager.set_active_scene(None)
-        submitted.clear()
-        assert submit.submit()
-        assert submitted == [button]
-    finally:
-        manager.stop()
+    assert submitted == [button]
+    manager.dont_destroy_on_load(owner)
+    manager.prepare_active_scene_replacement()
+    assert owner.scene is manager.get_runtime_persistent_scene()
+    manager.set_active_scene(None)
+    assert manager.get_active_scene() is None
+    engine.renderer.screen_calls.clear()
+    assert submit.submit()
+    assert [call[0] for call in engine.renderer.screen_calls] == [button.game_object]
 
 
 def test_world_ui_and_cached_membership_follow_moves_and_unload(scene, submission, monkeypatch):
@@ -134,6 +136,8 @@ def test_world_ui_and_cached_membership_follow_moves_and_unload(scene, submissio
 
 @pytest.mark.parametrize("host", ["player", "game_view"])
 def test_host_input_hits_nonactive_canvas_and_observes_sort_order(scene, monkeypatch, host, editor_project):
+    import infernux.engine.runtime_input_state as input_state
+    import infernux.input as input_module
     from infernux.input import Input
     from infernux.ui.ui_event_data import PointerType
     from infernux.engine.runtime_event_queue import drain, clear
@@ -145,137 +149,123 @@ def test_host_input_hits_nonactive_canvas_and_observes_sort_order(scene, monkeyp
     manager.set_active_scene(scene)
     x, y, width, height = second_button.get_rect(1920, 1080)
     mouse = [x + width / 2, y + height / 2, 0, 0, False, False, False]
-    monkeypatch.setattr(Input, "get_game_mouse_frame_state", lambda _button: tuple(mouse))
+    viewport = (1000.5, 701.25)
+    mouse[:2] = [mouse[0] * viewport[0] / 1920, mouse[1] * viewport[1] / 1080]
+    monkeypatch.setattr(Input, "get_game_mouse_frame_state",
+                        lambda button: tuple(mouse) if button == 0 else (*mouse[:4], False, False, False))
+    world = manager._current_runtime_world_id
+    input_frame = SimpleNamespace(
+        frame_index=1, _read_world_id=world, _read_owner=SimpleNamespace(retired=False),
+        _sampled_pointer_active=True, _sampled_game_focused=True, _sampled_game_render_size=(1920, 1080),
+        _sampled_game_viewport_size=viewport, _sampled_touch_viewport=(0, 0, 1, 1), touch_count=0,
+        get_touches=lambda: (), set_editor_cursor_capture_allowed=lambda _: None, _set_game_focused=lambda _: None,
+    )
+    input_manager = SimpleNamespace(instance=lambda: input_frame)
+    monkeypatch.setattr(input_module, "_NativeInputManager", input_manager)
+    monkeypatch.setattr(input_state, "InputManager", input_manager)
     if host == "player":
-        from infernux.engine.player_gui import PlayerGUI
-        panel = PlayerGUI(object())
+        import infernux.engine.player_gui as player_gui
+        panel = player_gui.PlayerGUI(SimpleNamespace(_track_runtime_input_view=lambda view: None))
+        monkeypatch.setattr(player_gui, "InputManager", input_manager)
     else:
         import infernux.engine.ui.game_view_panel as game_view
-        import infernux.input as input_module
         from infernux.engine.ui.game_view_panel import GameViewPanel
-        input_frame = SimpleNamespace(frame_index=1, is_cursor_locked=False)
-        monkeypatch.setattr(input_module, "_NativeInputManager", SimpleNamespace(instance=lambda: input_frame))
+        monkeypatch.setattr(game_view, "_NativeInputManager", input_manager)
         panel = GameViewPanel(engine=None)
-        panel._display_scale = 1.0
-        viewport = (1000.5, 701.25)
-        monkeypatch.setattr(Input, "_game_viewport_size", viewport)
-        mouse[:2] = [mouse[0] * viewport[0] / 1920, mouse[1] * viewport[1] / 1080]
         panel._is_playing = lambda: False
-        panel._last_game_width, panel._last_game_height = 1920, 1080
-        native_enabled = [True]
-        panel._engine = SimpleNamespace(get_screen_ui_renderer=lambda: SimpleNamespace(
-            is_enabled=lambda: native_enabled[0],
-        ))
         from infernux.ui import UIText
 
         decoration_owner = peer.create_game_object("Noninteractive HUD text")
         decoration_owner.set_parent(second.game_object)
         decoration = UIText()
-        decoration_owner.add_py_component(decoration)
         decoration.raycast_target = False
-        visits, semantics, overlays = [], [], []
-
-        class CanvasSnapshot(tuple):
-            def __iter__(self):
-                visits.append("canvas iteration")
-                return super().__iter__()
-
-        canvases = CanvasSnapshot((first, second))
-        lookups = []
-
-        def canvas_snapshot():
-            lookups.append(scene)
-            return scene, canvases
-
-        monkeypatch.setattr(panel, "_get_scene_and_canvases", canvas_snapshot)
-        context = SimpleNamespace(
-            semantic_capture_enabled=False,
-            record_semantic_rect=lambda *args: semantics.append(args),
-        )
-        panel._render_screen_ui(context, 0, 0, 1920, 1080)
-        assert lookups == [] and visits == [] and semantics == []
-        context.semantic_capture_enabled = True
-
-        def unexpected_layout(*_args):
-            pytest.fail("Button semantics must not lay out noninteractive HUD elements")
-
+        decoration_owner.add_py_component(decoration)
+        semantics = []
+        context = SimpleNamespace(record_semantic_rect=lambda *args: semantics.append(args))
         with monkeypatch.context() as capture_patch:
-            capture_patch.setattr(decoration, "get_rect", unexpected_layout)
-            panel._render_screen_ui(context, 0, 0, 1920, 1080)
-        assert lookups == [scene] and visits == ["canvas iteration"] and len(semantics) == 2
-        context.semantic_capture_enabled = False
-        native_enabled[0] = False
-        monkeypatch.setattr(game_view, "_get_tex_cache", lambda: SimpleNamespace(get_bound=lambda _engine: None))
-        monkeypatch.setattr(game_view, "_ui_dispatch", lambda element, *_args, **_kwargs: overlays.append(element))
-        panel._render_screen_ui(context, 0, 0, 1920, 1080)
-        assert lookups == [scene, scene]
-        assert visits == ["canvas iteration"] * 2
-        assert overlays == [first_button, second_button, decoration]
+            capture_patch.setattr(decoration, "get_rect", lambda *_: pytest.fail("noninteractive layout"))
+            panel._record_game_ui_buttons(context, manager._current_runtime_world_id,
+                                          SimpleNamespace(width=1920, height=1080),
+                                          (12, 8, 960, 540), True)
+        assert [row[-1] for row in semantics] == [
+            f"game_view.ui_button.{button.game_object.id}" for button in (first_button, second_button)
+        ]
+        assert all(not row[-2] for row in semantics)
+        semantics.clear()
+        panel._is_playing = lambda: True
+        panel._record_game_ui_buttons(context, world, SimpleNamespace(width=1920, height=1080),
+                                      (12, 8, 960, 540), False)
+        assert [row[-1] for row in semantics] == [
+            f"game_view.world.{world}.ui_button.{button.game_object.id}" for button in (first_button, second_button)
+        ]
+        assert all(row[-2] for row in semantics)
     key = (PointerType.Mouse, -1)
     clear()
     try:
-        panel._process_ui_events(1920, 1080)
-        assert panel._ui_event_processor._pointers[key].hover_target is second_button
+        panel.process_runtime_input()
+        processor = panel._world_pointer_states[world].ui
+        assert processor._pointers[key].hover_target is second_button
         mouse[4:7] = [True, True, False]
-        if host == "game_view":
-            input_frame.frame_index += 1
-            panel._is_playing = lambda: True
-            panel._is_paused = lambda: False
-            panel._game_camera_was_enabled = True
-            monkeypatch.setattr(game_view.ClosablePanel, "get_active_view_id", lambda: panel.window_id)
-            panel.process_runtime_input()
-            queued = panel._ui_event_processor._queued_callback_count
-        panel._process_ui_events(1920, 1080)
-        if host == "game_view":
-            assert panel._ui_event_processor._queued_callback_count == queued
-        assert panel._ui_event_processor._pointers[key].press_target is second_button
+        input_frame.frame_index += 1
+        panel.process_runtime_input()
+        queued = processor._queued_callback_count
+        panel.process_runtime_input()
+        assert processor._queued_callback_count == queued
+        assert processor._pointers[key].press_target is second_button
         mouse[4:7] = [False, False, True]
-        if host == "game_view":
-            input_frame.frame_index += 1
-            panel.process_runtime_input()
-        panel._process_ui_events(1920, 1080)
+        input_frame.frame_index += 1
+        panel.process_runtime_input()
         drain()
         second.sort_order = -1
         mouse[4:7] = [False, False, False]
-        if host == "game_view":
-            input_frame.frame_index += 1
-        panel._process_ui_events(1920, 1080)
-        assert panel._ui_event_processor._pointers[key].hover_target is first_button
+        input_frame.frame_index += 1
+        panel.process_runtime_input()
+        assert processor._pointers[key].hover_target is first_button
     finally:
-        panel._ui_event_processor.discard()
+        for pointer in panel._world_pointer_states.values():
+            pointer.discard()
         clear()
 
 
-def test_web_submission_and_pointer_collection_use_the_same_resident_worlds(scene, submission, monkeypatch):
+def test_web_submission_and_pointer_collection_use_the_same_resident_worlds(scene, submission):
     import ast
     from pathlib import Path
-    from infernux.lib import ScreenUIList
-    import infernux.engine.runtime_screen_ui as runtime_ui
 
     path = Path(__file__).resolve().parents[2] / "external/plugins/infernux_web/native/bootstrap.py"
     parsed = ast.parse(path.read_text(encoding="utf-8"))
-    functions = [node for node in parsed.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("_submit_screen_ui", "_process_screen_ui_events")]
+    names = {"_WebUICommands", "_WebRuntimeUISubmission", "_WebScreenUIList", "_process_screen_ui_events"}
+    definitions = [node for node in parsed.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                   and node.name in names]
     namespace = {}
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
     manager = SceneManager.instance()
     peer = manager.create_scene("Web peer")
     _, first, first_button = canvas_with_button(scene, "Web A")
     _, second, second_button = canvas_with_button(peer, "Web B", 10)
     engine, _, submitted = submission
+    engine.renderer._host = SimpleNamespace(
+        screen_ui_texture_revision=lambda: 1,
+        screen_ui_capture_completed=lambda context, retained: retained or tuple(engine.renderer.screen_calls),
+    )
     namespace.update(
         _player_scene_manager=manager, _screen_ui_renderer=engine.renderer,
         _screen_ui_texture_cache=SimpleNamespace(
-            generation=0, has_pending=False, poll=lambda: None, get=lambda _path: 0,
+            begin_capture=lambda: None, has_pending=False, guids=(), get=lambda _path: 0,
         ),
         _screen_width=1920, _screen_height=1080,
-        _screen_ui_snapshot_diagnostic=None, _WebScreenUIList=ScreenUIList,
     )
-    namespace["_submit_screen_ui"]()
+    web_submission = namespace["_WebRuntimeUISubmission"]()
+    world = manager._current_runtime_world_id
+    epoch = manager.simulation_epoch
+    size = (1920, 1080)
+    context = SimpleNamespace(_has_screen_ui_snapshot=False)
+    web_submission.submit(world_id=world, target_size=size, camera_size=size, capture_key=(world, epoch, 1, 0, 0))
+    assert web_submission.capture_completed(context)
     assert submitted == [first_button, second_button]
     submitted.clear()
     manager.set_active_scene(peer)
-    namespace["_submit_screen_ui"]()
+    web_submission.submit(world_id=world, target_size=size, camera_size=size, capture_key=(world, epoch, 2, 0, 0))
+    assert web_submission.capture_completed(context)
     assert submitted == []
     manager.set_active_scene(scene)
     # Run the actual browser bridge until the pointer processor boundary.
@@ -286,7 +276,7 @@ def test_web_submission_and_pointer_collection_use_the_same_resident_worlds(scen
             discard=lambda: None, reset=lambda: None,
             process_pointers=lambda surfaces, *_: surfaces_seen.append(surfaces),
         ),
-        _mouse_event_dispatcher=SimpleNamespace(discard=lambda: None, process=lambda *_a, **_kw: None),
+        _mouse_event_dispatcher=SimpleNamespace(discard=lambda: None, needs_scene_hit=lambda: False),
     )
     namespace["_process_screen_ui_events"](0.01)
     assert surfaces_seen[-1] == (first, second)

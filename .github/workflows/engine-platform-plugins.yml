@@ -1,14 +1,27 @@
 # All native payloads use this engine commit and its pinned plugin submodules.
 name: Build Engine Versioned Platform Plugins
 'on':
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      windows_signing:
+        type: string
+        default: none
+      windows_only:
+        type: boolean
+        default: false
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
   workflow_dispatch: {}
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 190
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash -el {0}
@@ -18,54 +31,141 @@ jobs:
       with:
         ref: ${{ github.sha }}
         submodules: recursive
+        # llvmlite's wheel version is derived from its reachable release tag.
+        fetch-depth: 0
         path: engine
     - uses: conda-incubator/setup-miniconda@v3
       with:
         activate-environment: infernux
-        python-version: '3.13'
+        python-version: '3.13.15'
         auto-activate-base: false
     - name: Install Vulkan SDK
       shell: pwsh
       run: |
         conda activate infernux
-        $version = '1.3.296.0'
-        $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
-        Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanSDK-$version-Installer.exe" -OutFile $installer
-        Start-Process -Wait -WindowStyle Hidden -WorkingDirectory $env:RUNNER_TEMP -FilePath $installer -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install'
+        $version = '1.4.328.1'
+        ./scripts/setup/install_windows_vulkan.ps1 -Version $version
         "VULKAN_SDK=C:\VulkanSDK\$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     - name: Install Vulkan Runtime
       timeout-minutes: 5
       shell: pwsh
       run: |
         conda activate infernux
-        $version = '1.3.296.0'
-        $runtimeInstaller = Join-Path $env:RUNNER_TEMP 'vulkan-runtime.exe'
-        Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanRT-$version-Installer.exe" -OutFile $runtimeInstaller
-        $runtimeProcess = Start-Process -Wait -PassThru -WindowStyle Hidden -WorkingDirectory $env:RUNNER_TEMP -FilePath $runtimeInstaller -ArgumentList '/auto'
-        if ($runtimeProcess.ExitCode -ne 0) { throw "Vulkan Runtime installation failed: $($runtimeProcess.ExitCode)" }
-    - name: Install release-engineering Python dependencies
+        ./scripts/setup/install_windows_vulkan.ps1 -Version (Split-Path -Leaf $env:VULKAN_SDK) -Runtime
+    - name: Install Windows Player release dependencies
+      shell: pwsh
       run: |
+        $PSNativeCommandUseErrorActionPreference = $true
         conda activate infernux
-        python -m pip install --disable-pip-version-check -r requirements.txt
+        conda install --yes --override-channels --channel https://repo.anaconda.com/pkgs/main `
+          'python=3.13.15=h2e1fde4_102_cp313' 'zlib=1.3.2=h1c6eee0_0' `
+          'libzlib=1.3.2=h1c6eee0_0' 'zstd=1.5.7=h56299aa_0' 'vc14_runtime=14.44.35208=h4927774_12'
+        $llvmPrefix = Join-Path $env:RUNNER_TEMP 'infernux-llvm-22.1.2'
+        conda create --yes --prefix $llvmPrefix --override-channels --channel conda-forge `
+          'llvmdev=22.1.2=h830ff33_0' 'vc14_runtime=14.51.36247=habf1de7_41'
+        python -m pip install --disable-pip-version-check -r requirements.txt `
+          'numba==0.67.0' 'numpy==2.5.2' 'nuitka==4.2' 'packaging==26.3' `
+          'cmake==4.4.2' 'setuptools==84.0.0' 'wheel==0.48.0' 'delvewheel==1.13.2' 'pefile==2024.8.26'
+    - name: Build and install the native x64 CPU JIT wheel
+      shell: pwsh
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        conda activate infernux
+        $python = Join-Path $env:CONDA_PREFIX 'python.exe'
+        $cmake = Join-Path $env:CONDA_PREFIX 'Scripts/cmake.exe'
+        & $cmake --preset windows-msvc-release -G 'Visual Studio 17 2022' -T v143 `
+          "-DPython3_EXECUTABLE=$python" -DINFERNUX_PLAYER_PACKAGE_PLUGIN=OFF `
+          -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON
+
+        $llvmPrefix = Join-Path $env:RUNNER_TEMP 'infernux-llvm-22.1.2'
+        $releaseLibrary = Join-Path $env:CONDA_PREFIX 'Library'
+        # Limit the SDK's DLL search contribution to the CRT named by the wheel notice.
+        $repairPath = Join-Path $env:RUNNER_TEMP 'infernux-wheel-dlls'
+        New-Item -ItemType Directory -Path $repairPath -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $llvmPrefix 'Library/bin/msvcp140.dll') -Destination $repairPath
+        $releasePath = $env:PATH
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' `
+          -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+        if (-not (Test-Path -LiteralPath (Join-Path $env:VSINSTALLDIR 'DIA SDK/lib/amd64/diaguids.lib') -PathType Leaf)) {
+          throw 'The LLVM SDK requires the VS2022 x64 DIA library.'
+        }
+        $env:LLVM_DIR = Join-Path $llvmPrefix 'Library/lib/cmake/llvm'
+        $env:CMAKE_PREFIX_PATH = $releaseLibrary
+        $env:CMAKE_GENERATOR = 'Visual Studio 17 2022'
+        $env:CMAKE_GENERATOR_ARCH = 'x64'
+        $env:CMAKE_GENERATOR_TOOLKIT = 'v143'
+        $env:CMAKE_BUILD_PARALLEL_LEVEL = '4'
+        try {
+          $env:PATH = "$repairPath;$releaseLibrary\bin;$env:CONDA_PREFIX\Scripts;$env:PATH"
+          & $cmake --build --preset windows-msvc-release --target package_cpu_jit_dependency
+        } finally {
+          $env:PATH = $releasePath
+        }
+
+        $wheels = @(Get-ChildItem -LiteralPath 'out/stage/windows-msvc-release/cpu-jit-wheels' `
+          -File -Filter 'llvmlite-*-cp313-cp313-win_amd64.whl')
+        if ($wheels.Count -ne 1) { throw "Expected one repaired Windows x64 llvmlite wheel, got $($wheels.Count)." }
+        & $python -m pip install --no-index --no-deps --force-reinstall $wheels[0].FullName
+        @'
+        import numba
+        from llvmlite import binding as llvm
+
+        assert llvm.llvm_version_info == (22, 1, 2)
+        llvm.initialize_native_target()
+        assert llvm.Target.from_default_triple().name == "x86-64"
+        assert numba.njit(lambda value: value + 1)(41) == 42
+        '@ | & $python -
     - name: Build the complete plugin directly with CMake
       run: |
         conda activate infernux
-        cmake --preset windows-msvc-release -DINFERNUX_PLAYER_PACKAGE_PLUGIN=OFF \
-          -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON
         cmake --build --preset windows-msvc-player
+    - name: Check the unsigned game launcher and resolve the Player DLL version
+      id: host
+      if: inputs.windows_signing && inputs.windows_signing != 'none'
+      shell: pwsh
+      run: |
+        conda activate infernux
+        $player = 'external/plugins/infernux_windows/package/editor/infernux_windows/player'
+        if ((Get-AuthenticodeSignature -LiteralPath "$player/InfernuxPlayerHost.exe").Status -ne 'NotSigned') {
+          throw 'The game launcher must remain unsigned for project branding.'
+        }
+        python -c "import runpy; print('version='+runpy.run_path('python/infernux/version.py')['ENGINE_VERSION']+'.0')" >> $env:GITHUB_OUTPUT
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Sign the Windows Player runtime DLL
+      if: inputs.windows_signing && inputs.windows_signing != 'none'
+      uses: ./engine/.github/actions/sign-windows-file
+      with:
+        file: engine/external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
+        kind: player-host
+        policy: ${{ inputs.windows_signing }}
+        api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+        certificate-thumbprint: ${{ inputs.windows_signing == 'test-signing' && vars.SIGNPATH_TEST_CERTIFICATE_THUMBPRINT || inputs.windows_signing == 'release-signing' && vars.SIGNPATH_RELEASE_CERTIFICATE_THUMBPRINT || '' }}
+        product-version: ${{ steps.host.outputs.version }}
     - name: Package the exact engine release plugin
       run: |
         conda activate infernux
         python scripts/release/build_platform_plugins.py package --targets windows \
           --payload external/plugins/infernux_windows/package/editor/infernux_windows/player \
           --output out/platform-plugins
+        python scripts/release/verify_player_host.py out/platform-plugins --compare external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
     - uses: actions/upload-artifact@v4
+      if: inputs.windows_signing != 'test-signing'
       with:
         name: engine-platform-windows-${{ github.run_id }}-${{ github.run_attempt }}
         path: engine/out/platform-plugins/
         if-no-files-found: error
         compression-level: 0
+    - uses: actions/upload-artifact@v4
+      if: inputs.windows_signing == 'test-signing'
+      with:
+        name: test-signed-player-NOT-FOR-RELEASE-${{ github.run_id }}-${{ github.run_attempt }}
+        path: engine/external/plugins/infernux_windows/package/editor/infernux_windows/player/InfernuxPlayer.dll
+        if-no-files-found: error
+        retention-days: 7
   linux:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     defaults:
@@ -108,6 +208,7 @@ jobs:
         if-no-files-found: error
         compression-level: 0
   android:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -173,10 +274,9 @@ jobs:
         if-no-files-found: error
         compression-level: 0
   web-runtime:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    env:
-      INFERNUX_DAWN_OFFICIAL_SNAPSHOT_DIR: ${{ github.workspace }}/engine/out/toolchains/web-official-snapshots
     defaults:
       run:
         shell: bash -el {0}
@@ -195,20 +295,16 @@ jobs:
       with:
         path: |
           engine/out/toolchains/web
-          engine/out/toolchains/web-official-snapshots
           engine/out/build/web-precompiled-player
-        key: web-runtime-${{ runner.os }}-${{ hashFiles('engine/scripts/setup/build_web_toolchain.sh', 'engine/external/plugins/infernux_web/native/**')
+        key: web-runtime-${{ runner.os }}-${{ hashFiles('engine/scripts/setup/build_web_toolchain.sh', 'engine/external/plugins/infernux_web/native/**', 'engine/external/plugins/infernux_web/external/**')
           }}
         restore-keys: web-runtime-${{ runner.os }}-
     - name: Prepare release-engineering tools
       run: |
         conda activate infernux
         sudo apt-get update
-        sudo apt-get install --yes --no-install-recommends ninja-build pkg-config libssl-dev libffi-dev zlib1g-dev libbz2-dev libsqlite3-dev liblzma-dev glslang-tools
-        python -m pip install cmake pybind11
-        python engine/scripts/setup/prepare_dawn_official_snapshots.py \
-          --lock engine/scripts/setup/dawn_dependencies.lock.json \
-          --output "$INFERNUX_DAWN_OFFICIAL_SNAPSHOT_DIR"
+        sudo apt-get install --yes --no-install-recommends ninja-build pkg-config libssl-dev libffi-dev zlib1g-dev libbz2-dev libsqlite3-dev liblzma-dev
+        python -m pip install cmake
         engine/scripts/setup/build_web_toolchain.sh "$PWD/engine/out/toolchains/web"
         mkdir -p engine/out/build
         bash engine/external/plugins/infernux_web/native/python_runtime/build_numpy_static_runtime.sh \
@@ -231,59 +327,9 @@ jobs:
         name: engine-release-web-player-${{ github.run_id }}-${{ github.run_attempt }}
         path: engine/out/build/web-precompiled-player/publish/player/
         if-no-files-found: error
-  web-shader-tools:
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-        - windows-2022
-        - ubuntu-22.04
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        ref: ${{ github.sha }}
-        submodules: recursive
-        path: engine
-    - uses: conda-incubator/setup-miniconda@v3
-      with:
-        activate-environment: infernux
-        python-version: '3.13'
-        auto-activate-base: false
-    - uses: ilammy/msvc-dev-cmd@v1
-      if: runner.os == 'Windows'
-    - uses: actions/cache@v4
-      with:
-        path: |
-          engine/out/toolchains/dawn
-          engine/out/build/web-shader-tools
-        key: web-tools-${{ runner.os }}-${{ hashFiles('engine/external/plugins/infernux_web/native/tools/**', 'engine/external/plugins/infernux_web/native/prepare_dawn.py')
-          }}
-        restore-keys: web-tools-${{ runner.os }}-
-    - name: Build and publish native shader tools
-      run: |
-        conda activate infernux
-        python -m pip install cmake ninja
-        python engine/external/plugins/infernux_web/native/prepare_dawn.py engine/out/toolchains/dawn
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $toolsOutput = "$PWD/engine/out/build/web-shader-tools/publish/tools"
-        cmake -S engine/external/plugins/infernux_web/native/tools -B engine/out/build/web-shader-tools -G Ninja "-DINFERNUX_DAWN_SOURCE=$PWD/engine/out/toolchains/dawn" "-DINFERNUX_WEB_TOOLS_OUTPUT_DIR=$toolsOutput"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cmake --build engine/out/build/web-shader-tools --target prebuild_web_tools --parallel 2
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    - uses: actions/upload-artifact@v4
-      with:
-        name: engine-release-web-tools-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-        path: engine/out/build/web-shader-tools/publish/tools/
-        if-no-files-found: error
   web-package:
     needs:
     - web-runtime
-    - web-shader-tools
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v4
@@ -296,15 +342,10 @@ jobs:
       with:
         name: engine-release-web-player-${{ github.run_id }}-${{ github.run_attempt }}
         path: out/platform-web/player
-    - uses: actions/download-artifact@v4
-      with:
-        pattern: engine-release-web-tools-*-${{ github.run_id }}-${{ github.run_attempt }}
-        merge-multiple: true
-        path: out/platform-web/tools
     - name: Package the exact engine release plugin
       run: >-
         python scripts/release/build_platform_plugins.py package --targets web
-        --payload out/platform-web/player --tools out/platform-web/tools
+        --payload out/platform-web/player
         --output out/platform-plugins
     - uses: actions/upload-artifact@v4
       with:

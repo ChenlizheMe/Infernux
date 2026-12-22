@@ -93,10 +93,10 @@ def get_native_field_schemas(type_guid: str) -> tuple[FieldSchema, ...]:
 
 def get_native_field_schema(type_guid: str, field_id: str) -> FieldSchema:
     """Read a declared native field; absent types/fields are not inferred from values."""
-    for schema in get_native_field_schemas(type_guid):
-        if schema.attributes["field_id"] == field_id:
-            return schema
-    raise KeyError(f"{type_guid}.{field_id}")
+    from infernux.lib import _Infernux
+
+    document = _Infernux._semantic_catalog_snapshot().field_document(type_guid, field_id)
+    return FieldSchema.from_document(document)
 
 
 __all__ = ["FieldSchema", "get_native_field_schema", "get_native_field_schemas"]

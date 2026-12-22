@@ -4,6 +4,7 @@
 #include "ComponentFactory.h"
 #include "GameObject.h"
 #include "Transform.h"
+#include "TransformECSStore.h"
 #include "physics/PhysicsWorld.h"
 #include <core/log/InxLog.h>
 
@@ -63,6 +64,7 @@ SemanticTypeDescriptor DescribeHingeJoint()
     add("joint_damping", "FLOAT", 0.0);
     add("friction_torque", "FLOAT", 0.0);
     add("armature", "FLOAT", 0.0);
+    Joint::DescribeReactionFields(type);
     return type;
 }
 } // namespace
@@ -76,11 +78,10 @@ const bool registeredHingeJoint = ComponentFactory::Register(
 
 uint64_t HingeJoint::CreateConstraint(PhysicsWorld &world, uint32_t bodyId, uint32_t connectedBodyId)
 {
+    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
     const auto *transform = GetTransform();
-    const auto worldAnchor = transform->TransformPoint(m_anchor);
-    const auto worldAxis = transform->TransformDirection(m_axis);
-    return world.CreateHingeConstraint(*this, bodyId, connectedBodyId, worldAnchor, worldAxis, m_anchor, m_useLimits,
-                                       glm::radians(m_minimumAngle), glm::radians(m_maximumAngle), m_enableCollision);
+    const auto localBakedAnchor = glm::conjugate(transform->GetWorldRotation()) * transform->TransformVector(m_anchor);
+    return world.CreateHingeConstraint(*this, bodyId, connectedBodyId, localBakedAnchor, m_anchor);
 }
 
 void HingeJoint::SetAxis(const glm::vec3 &axis)
@@ -128,6 +129,7 @@ void HingeJoint::UpdateConstraintSettings()
 
 void HingeJoint::SetMotorEnabled(bool value)
 {
+    PhysicsWorld::Instance().PrepareRagdollControl(*this);
     m_motorEnabled = value;
     UpdateConstraintMotor();
 }
@@ -136,9 +138,11 @@ void HingeJoint::SetMotorTargetAngle(float degrees)
 {
     if (!std::isfinite(degrees))
         throw std::invalid_argument("hinge motor target angle must be finite");
+    PhysicsWorld::Instance().PrepareRagdollControl(*this);
     m_motorTargetAngle = degrees;
     if (m_constraintId != 0)
         PhysicsWorld::Instance().UpdateHingeConstraintTarget(m_constraintId, GetClampedMotorTargetRadians());
+    PhysicsWorld::Instance().ClaimRagdollTarget(*this);
 }
 
 void HingeJoint::SetMotorStiffness(float stiffness)
@@ -198,6 +202,7 @@ float HingeJoint::GetClampedMotorTargetRadians() const
 
 void HingeJoint::UpdateConstraintMotor()
 {
+    PhysicsWorld::Instance().PrepareRagdollControl(*this);
     if (m_constraintId != 0) {
         PhysicsWorld::Instance().UpdateHingeConstraintMotor(
             m_constraintId, m_motorEnabled, GetClampedMotorTargetRadians(), m_motorStiffness, m_motorDamping,

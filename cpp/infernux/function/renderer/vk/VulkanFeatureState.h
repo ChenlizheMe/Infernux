@@ -22,6 +22,7 @@ enum class DeviceCapability : uint8_t
     ShaderInt64,
     ShaderFloat64,
     HostQueryReset,
+    ShaderDrawParameters,
 };
 
 enum class DeviceCapabilityDiagnosticCode : uint8_t
@@ -97,9 +98,35 @@ struct VulkanFeatureState final
     constexpr void PublishShaderCapabilities(rhi::PortableCaps &caps) const noexcept
     {
         caps.bindlessSampledTextures = bindless.IsEnabled();
+        caps.shaderFloat16 = shaderFloat16.IsEnabled();
+        caps.shaderInt8 = shaderInt8.IsEnabled();
         caps.shaderInt16 = shaderInt16.IsEnabled();
         caps.shaderInt64 = shaderInt64.IsEnabled();
         caps.shaderFloat64 = shaderFloat64.IsEnabled();
+        caps.storageBuffer16BitAccess = storageBuffer16BitAccess.IsEnabled();
+        caps.uniformAndStorageBuffer16BitAccess = uniformAndStorageBuffer16BitAccess.IsEnabled();
+        caps.storageBuffer8BitAccess = storageBuffer8BitAccess.IsEnabled();
+        caps.vulkanMemoryModel = vulkanMemoryModel.IsEnabled();
+        caps.vulkanMemoryModelDeviceScope = vulkanMemoryModelDeviceScope.IsEnabled();
+        caps.shaderBufferFloat32Atomics = shaderBufferFloat32Atomics.IsEnabled();
+        caps.shaderBufferFloat32AtomicAdd = shaderBufferFloat32AtomicAdd.IsEnabled();
+        caps.shaderSharedFloat32AtomicAdd = shaderSharedFloat32AtomicAdd.IsEnabled();
+        const bool coopMatReady = cooperativeMatrix.IsEnabled() && vulkanMemoryModel.IsEnabled() &&
+                                  shaderFloat16.IsEnabled() && storageBuffer16BitAccess.IsEnabled();
+        caps.cooperativeMatrix = coopMatReady;
+        caps.cooperativeMatrixFp16AccFp32_16x16x16 = coopMatReady && coopMatFp16AccFp32_16x16x16;
+        caps.cooperativeMatrixFp16AccFp16_16x16x16 = coopMatReady && coopMatFp16AccFp16_16x16x16;
+        const bool coopVecReady =
+            cooperativeVector.IsEnabled() && shaderFloat16.IsEnabled() && storageBuffer16BitAccess.IsEnabled();
+        caps.cooperativeVector = coopVecReady;
+        caps.cooperativeVectorFp16 = coopVecReady && coopVecFp16;
+        caps.cooperativeVectorTraining = coopVecReady && cooperativeVectorTraining.IsEnabled();
+        caps.subgroupSize = subgroupSize;
+        caps.minSubgroupSize = minSubgroupSize;
+        caps.maxSubgroupSize = maxSubgroupSize;
+        caps.subgroupComputeArithmetic = subgroupComputeArithmetic;
+        caps.subgroupComputeShuffle = subgroupComputeShuffle;
+        caps.subgroupComputeBallot = subgroupComputeBallot;
     }
 
     BindlessCapabilityStatus bindless;
@@ -109,10 +136,34 @@ struct VulkanFeatureState final
     DeviceCapabilityStatus submit2;
     // Arithmetic capabilities only: neither 16-bit storage nor 64-bit atomics
     // are implied by these shader scalar types.
+    DeviceCapabilityStatus shaderFloat16;
+    DeviceCapabilityStatus shaderInt8;
     DeviceCapabilityStatus shaderInt16;
     DeviceCapabilityStatus shaderInt64;
     DeviceCapabilityStatus shaderFloat64;
+    DeviceCapabilityStatus storageBuffer16BitAccess;
+    DeviceCapabilityStatus uniformAndStorageBuffer16BitAccess;
+    DeviceCapabilityStatus storageBuffer8BitAccess;
+    DeviceCapabilityStatus vulkanMemoryModel;
+    DeviceCapabilityStatus vulkanMemoryModelDeviceScope;
+    DeviceCapabilityStatus shaderBufferFloat32Atomics;
+    DeviceCapabilityStatus shaderBufferFloat32AtomicAdd;
+    DeviceCapabilityStatus shaderSharedFloat32AtomicAdd;
+    DeviceCapabilityStatus cooperativeMatrix;
+    DeviceCapabilityStatus cooperativeVector;
+    DeviceCapabilityStatus cooperativeVectorTraining;
+    bool coopMatFp16AccFp32_16x16x16 = false;
+    bool coopMatFp16AccFp16_16x16x16 = false;
+    bool coopVecFp16 = false;
+    uint32_t subgroupSize = 0;
+    uint32_t minSubgroupSize = 0;
+    uint32_t maxSubgroupSize = 0;
+    bool subgroupComputeArithmetic = false;
+    bool subgroupComputeShuffle = false;
+    bool subgroupComputeBallot = false;
+    bool subgroupFragmentQuad = false;
     DeviceCapabilityStatus hostQueryReset;
+    DeviceCapabilityStatus shaderDrawParameters;
 
     [[nodiscard]] constexpr DeviceCapabilityStatus Get(DeviceCapability capability) const noexcept
     {
@@ -135,6 +186,8 @@ struct VulkanFeatureState final
             return shaderFloat64;
         case DeviceCapability::HostQueryReset:
             return hostQueryReset;
+        case DeviceCapability::ShaderDrawParameters:
+            return shaderDrawParameters;
         }
         return {};
     }
@@ -151,6 +204,8 @@ struct DeviceCapabilityRequest final
     bool shaderInt64 = false;
     bool shaderFloat64 = false;
     bool hostQueryReset = false;
+    bool shaderDrawParameters = false;
+    bool enableOptionalComputeAccelerators = false;
 };
 
 struct DeviceCapabilityCheck final
@@ -199,13 +254,14 @@ struct DeviceCapabilityCheck final
         if (!state.bindless.IsEnabled())
             return {DeviceCapabilityDiagnosticCode::NotEnabled, DeviceCapability::DescriptorIndexing};
     }
-    const DeviceCapability requested[] = {DeviceCapability::DynamicRendering, DeviceCapability::TimelineSemaphore,
-                                          DeviceCapability::Synchronization2, DeviceCapability::Submit2,
-                                          DeviceCapability::ShaderInt16,      DeviceCapability::ShaderInt64,
-                                          DeviceCapability::ShaderFloat64,    DeviceCapability::HostQueryReset};
+    const DeviceCapability requested[] = {DeviceCapability::DynamicRendering,    DeviceCapability::TimelineSemaphore,
+                                          DeviceCapability::Synchronization2,    DeviceCapability::Submit2,
+                                          DeviceCapability::ShaderInt16,         DeviceCapability::ShaderInt64,
+                                          DeviceCapability::ShaderFloat64,       DeviceCapability::HostQueryReset,
+                                          DeviceCapability::ShaderDrawParameters};
     const bool enabled[] = {request.dynamicRendering, request.timelineSemaphore, request.synchronization2,
                             request.submit2,          request.shaderInt16,       request.shaderInt64,
-                            request.shaderFloat64,    request.hostQueryReset};
+                            request.shaderFloat64,    request.hostQueryReset,    request.shaderDrawParameters};
     for (size_t i = 0; i < std::size(requested); ++i) {
         if (enabled[i]) {
             const auto result = CheckDeviceCapability(state, requested[i]);

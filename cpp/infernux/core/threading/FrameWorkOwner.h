@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrameWorkProfile.h"
 #include "core/FoundationApi.h"
 
 #include <array>
@@ -29,6 +30,13 @@ enum class FrameGpuAvailability : uint8_t
     ForegroundRecording,
     ForegroundBacklog,
     BackgroundPending
+};
+
+enum class FrameWorkWaitResult : uint8_t
+{
+    Progress,
+    Waiting,
+    Blocked
 };
 
 struct FrameWorkAllowance
@@ -153,6 +161,30 @@ class FrameWorkOwner
         FrameWorkOwner &m_owner;
     };
 
+    class RequiredHostAllowanceScope
+    {
+      public:
+        RequiredHostAllowanceScope(FrameWorkOwner &owner, uint64_t nanoseconds) noexcept
+            : m_owner(owner), m_previous(std::exchange(owner.m_requiredHostAllowanceNanoseconds, nanoseconds))
+        {
+        }
+        ~RequiredHostAllowanceScope()
+        {
+            m_owner.m_requiredHostAllowanceNanoseconds = m_previous;
+        }
+        RequiredHostAllowanceScope(const RequiredHostAllowanceScope &) = delete;
+        RequiredHostAllowanceScope &operator=(const RequiredHostAllowanceScope &) = delete;
+
+      private:
+        FrameWorkOwner &m_owner;
+        uint64_t m_previous;
+    };
+
+    /// Opt-in diagnostics for the renderer's existing finite performance window.
+    INFERNUX_FOUNDATION_API void BeginSourceProfile();
+    INFERNUX_FOUNDATION_API void EndSourceProfile() noexcept;
+    [[nodiscard]] INFERNUX_FOUNDATION_API std::vector<FrameWorkSourceProfile> GetSourceProfile() const;
+
     INFERNUX_FOUNDATION_API SourceId AddSource(FrameWorkSource source);
     INFERNUX_FOUNDATION_API void RemoveSource(SourceId id);
     INFERNUX_FOUNDATION_API void Wake(SourceId id);
@@ -213,7 +245,30 @@ class FrameWorkOwner
     TrackOwnedCpuStorage(uint64_t bytes) const;
     [[nodiscard]] std::shared_ptr<FrameCpuStorageClaim> SplitCpuStorage(FrameCpuStorageClaim &reserved, uint64_t bytes);
     INFERNUX_FOUNDATION_API uint64_t BeginOpportunity();
+    /// Observe receipts and service interactive or reserved prerequisites before
+    /// foreground work. One ready, explicitly reserved GPU continuation may
+    /// use the current allowance if its source can admit it without waiting.
     INFERNUX_FOUNDATION_API bool AdvanceEarly();
+    /// Advance only the source required by a pre-render consumer. Repeat calls
+    /// share this opportunity's allowances; true means work remains pending.
+    INFERNUX_FOUNDATION_API bool AdvanceRequired(SourceId id,
+                                                 const std::function<FrameGpuAvailability()> &gpuAvailability);
+    /// Advance an existing asynchronous producer dependency within this same
+    /// opportunity. Late service shares ordinary background CPU/GPU credit and
+    /// intersects foreground GPU pressure; it never drains or refills a budget.
+    INFERNUX_FOUNDATION_API bool AdvanceDependency(SourceId id,
+                                                   const std::function<FrameGpuAvailability()> &gpuAvailability);
+    /// Finish only the required source, without opening/refilling a host frame.
+    /// Soft frame allowances may overrun; storage and queue admission still
+    /// apply. Normal return means the source has no pending work. Callers must
+    /// still inspect its logical result. Stop, suspension and blocked progress
+    /// throw diagnostics instead of returning a partial synchronous result.
+    /// Waiting must mean a real bounded wait for this source's accepted ticket.
+    /// An explicitly known dependency may be drained from the wait or source
+    /// callback; requests for an already active source and cycles are rejected.
+    INFERNUX_FOUNDATION_API void
+    DrainRequired(SourceId id, const std::function<FrameGpuAvailability()> &gpuAvailability,
+                  const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress = {});
     INFERNUX_FOUNDATION_API bool AdvanceLate(const std::function<FrameGpuAvailability()> &gpuAvailability);
     INFERNUX_FOUNDATION_API void EndOpportunity() noexcept;
     void Stop() noexcept
@@ -234,6 +289,9 @@ class FrameWorkOwner
     INFERNUX_FOUNDATION_API void BeginScope();
     INFERNUX_FOUNDATION_API FrameWorkCost EndScope();
     [[nodiscard]] INFERNUX_FOUNDATION_API int64_t Remaining(bool background = false) const;
+    /// Time available to the current source callback, including its service's
+    /// foreground reservation policy. This does not start or refill a budget.
+    [[nodiscard]] INFERNUX_FOUNDATION_API int64_t ServiceRemaining() const;
     [[nodiscard]] uint64_t Opportunity() const noexcept
     {
         return m_opportunity;
@@ -270,6 +328,10 @@ class FrameWorkOwner
     {
         return m_late;
     }
+    [[nodiscard]] bool IsRequiredService() const noexcept
+    {
+        return m_serviceKind == ServiceKind::Required;
+    }
     [[nodiscard]] bool IsEarlyAdvanced() const noexcept
     {
         return m_earlyAdvanced;
@@ -282,21 +344,73 @@ class FrameWorkOwner
     [[nodiscard]] INFERNUX_FOUNDATION_API const char *GpuUnavailableReason() const noexcept;
 
   private:
+    enum class ServiceKind : uint8_t
+    {
+        Background,
+        Interactive,
+        Required,
+        SynchronousRequired
+    };
     class ServiceScope
     {
       public:
         ServiceScope(FrameWorkOwner &owner, bool interactive)
-            : m_owner(owner), m_previous(std::exchange(owner.m_interactive, interactive))
+            : ServiceScope(owner, owner.m_serviceKind == ServiceKind::Required ||
+                                          owner.m_serviceKind == ServiceKind::SynchronousRequired
+                                      ? owner.m_serviceKind
+                                  : interactive ? ServiceKind::Interactive
+                                                : ServiceKind::Background)
+        {
+        }
+        ServiceScope(FrameWorkOwner &owner, ServiceKind kind)
+            : m_owner(owner), m_previous(std::exchange(owner.m_serviceKind, kind))
         {
         }
         ~ServiceScope()
         {
-            m_owner.m_interactive = m_previous;
+            m_owner.m_serviceKind = m_previous;
         }
 
       private:
         FrameWorkOwner &m_owner;
-        bool m_previous;
+        ServiceKind m_previous;
+    };
+    class QuantumScope
+    {
+      public:
+        explicit QuantumScope(FrameWorkOwner &owner);
+        ~QuantumScope();
+
+      private:
+        FrameWorkOwner &m_owner;
+        uint64_t m_previousStart;
+        uint32_t m_previousAdmissions;
+    };
+    struct Source;
+    class CallbackScope
+    {
+      public:
+        CallbackScope(FrameWorkOwner &owner, const Source &source, FrameWorkSourcePhase phase);
+        ~CallbackScope();
+
+      private:
+        FrameWorkOwner &m_owner;
+        QuantumScope m_quantum;
+        uint64_t m_profileSequence = 0;
+        uint64_t m_profileStarted;
+        size_t m_profileIndex;
+        FrameWorkSourcePhase m_profilePhase;
+    };
+    class RequiredScope
+    {
+      public:
+        RequiredScope(FrameWorkOwner &owner, SourceId id, bool dependency);
+        ~RequiredScope();
+
+      private:
+        FrameWorkOwner &m_owner;
+        FrameGpuAvailability m_previousGpu;
+        bool m_restoreGpu;
     };
     enum class Admission : uint8_t
     {
@@ -308,9 +422,11 @@ class FrameWorkOwner
     {
         SourceId id;
         FrameWorkSource callbacks;
-        uint64_t observedOpportunity = 0;
+        uint64_t observedOpportunity = UINT64_MAX;
         bool awake = true;
         uint64_t lastIoService = 0;
+        size_t profileIndex = 0;
+        std::optional<FrameWorkFacts> lastDescription = std::nullopt;
     };
     struct Choice
     {
@@ -319,17 +435,30 @@ class FrameWorkOwner
     };
 
     void ObserveSources();
+    void ObserveSource(const std::shared_ptr<Source> &source);
     void RefreshSources();
     bool Drive(const std::function<FrameGpuAvailability()> &gpuAvailability = {});
-    std::vector<Choice> DescribeSources();
-    std::optional<FrameWorkFacts> DescribeSource(const std::shared_ptr<Source> &source);
+    bool DriveRequired(SourceId id, ServiceKind kind, const std::function<FrameGpuAvailability()> &gpuAvailability,
+                       const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress,
+                       bool dependency = false);
+    void DescribeSources(std::vector<Choice> &choices);
+    std::optional<FrameWorkFacts> DescribeSource(const std::shared_ptr<Source> &source, bool interactive,
+                                                 bool peerQuery = false);
+    bool AdvanceChoice(Choice &choice, bool gpu, bool interactive);
     bool Select(std::vector<Choice> &choices, bool gpu, bool interactive = false);
+    static bool HasPending(const FrameWorkFacts &facts);
     bool HasPending(const std::vector<Choice> &choices) const;
     bool FitCpuStorage(uint64_t bytes, bool reclaim) const;
     uint64_t RunningNanoseconds() const;
     uint64_t Now() const;
 
-    std::vector<std::shared_ptr<Source>> m_sources;
+    // Callbacks can change registrations. All readers share the table until a writer changes its membership.
+    using SourceList = std::vector<std::shared_ptr<Source>>;
+    SourceList &MutableSources();
+    std::shared_ptr<SourceList> m_sources = std::make_shared<SourceList>();
+    std::vector<FrameWorkSourceProfile> m_sourceProfile;
+    uint64_t m_sourceProfileSequence = 0;
+    bool m_sourceProfileActive = false;
     SourceId m_nextSource = 1;
     SourceId m_nextHostSource = 0;
     SourceId m_nextGpuSource = 0;
@@ -337,6 +466,7 @@ class FrameWorkOwner
     uint64_t m_opportunity = 0;
     uint64_t m_ownerNanoseconds = 1'000'000;
     uint64_t m_allowanceNanoseconds = m_ownerNanoseconds;
+    uint64_t m_requiredHostAllowanceNanoseconds = 0;
     uint64_t m_foregroundReserveNanoseconds = 0;
     uint64_t m_spentNanoseconds = 0;
     uint64_t m_totalNanoseconds = 0;
@@ -347,6 +477,7 @@ class FrameWorkOwner
     std::array<FrameWorkAllowance, static_cast<size_t>(FrameWorkResource::Count)> m_resources = {
         FrameWorkAllowance{}, FrameWorkAllowance{}, FrameWorkAllowance{},
         FrameWorkAllowance{DefaultTransferBytesPerHost}};
+    std::array<std::vector<SourceId>, static_cast<size_t>(FrameWorkResource::Count)> m_calibrationSources;
     std::shared_ptr<std::atomic<uint64_t>> m_cpuStorage = std::make_shared<std::atomic<uint64_t>>(0);
     uint64_t m_cpuStorageLimit = 512ULL * 1024 * 1024;
     std::weak_ptr<FrameCpuResidencySource> m_cpuResidency;
@@ -356,8 +487,12 @@ class FrameWorkOwner
     bool m_earlyAdvanced = false;
     bool m_serviced = false;
     bool m_preferGpu = false;
-    bool m_interactive = false;
+    ServiceKind m_serviceKind = ServiceKind::Background;
     FrameGpuAvailability m_gpuAvailability = FrameGpuAvailability::Ready;
+    std::vector<SourceId> m_callbackSources;
+    std::vector<SourceId> m_requiredSources;
+    uint64_t m_quantumStarted = 0;
+    uint32_t m_quantumAdmissions = 0;
 };
 
 } // namespace infernux

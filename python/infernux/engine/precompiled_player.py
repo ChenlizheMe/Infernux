@@ -12,6 +12,10 @@ from pathlib import Path
 from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 from .player_package_native import extract_pack
 
+DESKTOP_LAUNCH_FILES = (
+    ("InfernuxPlayerHost.exe", "InfernuxPlayer.dll") if sys.platform == "win32" else ("InfernuxPlayerHost",)
+)
+
 
 def inspect_desktop_runtime(root: str) -> dict[str, object]:
     payload = Path(root)
@@ -42,8 +46,7 @@ def inspect_desktop_runtime(root: str) -> dict[str, object]:
         if str(manifest.get("machine", "")).casefold().replace("amd64", "x86_64") != machine:
             differences.append(f"machine: {manifest.get('machine')!r} != {machine!r}")
         raise RuntimeError("The platform Player does not match the current engine (" + "; ".join(differences) + ")")
-    host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
-    for filename in ("Runtime.inxrt", host):
+    for filename in ("Runtime.inxrt", *DESKTOP_LAUNCH_FILES):
         if not (payload / filename).is_file():
             raise FileNotFoundError(f"Platform Player payload is missing: {payload / filename}")
     return manifest
@@ -60,9 +63,36 @@ def stage_desktop_runtime(root: str, staging_root: str, *, parallel: bool = Fals
     try:
         destination.mkdir()
         extract_pack(str(payload / "Runtime.inxrt"), str(destination))
+        _require_current_shader_sources(destination / "infernux" / "resources" / "shaders")
         if parallel:
             shutil.copy2(payload / "Parallel.inxmod", destination / "Parallel.inxmod")
         return str(destination)
     except BaseException:
         shutil.rmtree(workspace)
         raise
+
+
+def _require_current_shader_sources(packaged_root: Path) -> None:
+    """Check the actual sources the resident Slang compiler will open."""
+    from infernux._source_kinds import is_gpu_source
+    from infernux.resources import get_package_resources_path
+
+    def sources(root):
+        return {path.relative_to(root): path for path in root.rglob("*")
+                if path.is_file() and is_gpu_source(path)}
+
+    expected = sources(Path(get_package_resources_path()) / "shaders")
+    packaged = sources(packaged_root)
+    diagnostics = [
+        (expected.keys() - packaged.keys(), "missing"),
+        (packaged.keys() - expected.keys(), "obsolete"),
+        ({name for name in expected.keys() & packaged.keys()
+          if expected[name].read_bytes() != packaged[name].read_bytes()}, "changed"),
+    ]
+    differences = [f"{label}: {', '.join(path.as_posix() for path in sorted(paths))}"
+                   for paths, label in diagnostics if paths]
+    if differences:
+        raise RuntimeError(
+            "Platform Player built-in Slang sources differ from the current engine. "
+            "Rebuild the platform Player payload. " + "; ".join(differences)
+        )

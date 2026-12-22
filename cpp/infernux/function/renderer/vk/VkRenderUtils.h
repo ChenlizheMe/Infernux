@@ -1,5 +1,12 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <shared_mutex>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vulkan/vulkan.h>
 
 namespace infernux::vkrender
@@ -7,6 +14,7 @@ namespace infernux::vkrender
 
 inline constexpr VkPipelineStageFlags kShaderUniformReadStages =
     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+inline constexpr VkImageLayout kShaderReadOnlyLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 // ── Image / View / Sampler creation helpers ─────────────────────────────
 
@@ -284,6 +292,93 @@ inline void CmdBarrierTransferWriteToUniformRead(VkCommandBuffer cmdBuf)
     barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
     vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, kShaderUniformReadStages, 0, 1, &barrier, 0, nullptr,
                          0, nullptr);
+}
+
+struct AtlasCopyRegion
+{
+    uint64_t bufferOffset = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+template <typename RhiDeviceT, typename ResourceManagerT, typename TextureResourceT, typename LeasePtrT>
+inline void SubmitManagedAtlasUpload(RhiDeviceT &rhiDevice, ResourceManagerT &resMgr, TextureResourceT &texResource,
+                                     uint64_t descriptorId, bool create, const AtlasCopyRegion *regions,
+                                     size_t regionCount, const void *srcBytes, uint64_t totalBytes,
+                                     LeasePtrT retainLease)
+{
+    auto staging = rhiDevice.AcquireStagingBuffer(totalBytes, false);
+    if (!staging)
+        throw std::runtime_error("Failed to acquire VMA staging buffer for font atlas upload");
+    staging->CopyFrom(srcBytes, totalBytes, 0);
+
+    VkCommandBuffer cmd = resMgr.BeginSingleTimeCommands();
+    if (cmd == VK_NULL_HANDLE) {
+        rhiDevice.RecycleStagingBuffer(std::move(staging));
+        throw std::runtime_error("Failed to begin font atlas upload commands");
+    }
+
+    const VkImage image = rhiDevice.Resolve(texResource.GetTexture());
+    VkImageMemoryBarrier toTransfer{};
+    toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toTransfer.srcAccessMask = create ? 0 : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toTransfer.oldLayout = create ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.image = image;
+    toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd,
+                         create ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                : (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT),
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
+
+    VkBufferImageCopy stackCopies[8]{};
+    VkBufferImageCopy *vkCopies = stackCopies;
+    std::unique_ptr<VkBufferImageCopy[]> heapCopies;
+    if (regionCount > 8) {
+        heapCopies = std::make_unique<VkBufferImageCopy[]>(regionCount);
+        vkCopies = heapCopies.get();
+    }
+    for (size_t i = 0; i < regionCount; ++i) {
+        vkCopies[i].bufferOffset = regions[i].bufferOffset;
+        vkCopies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        vkCopies[i].imageOffset = {regions[i].x, regions[i].y, 0};
+        vkCopies[i].imageExtent = {regions[i].width, regions[i].height, 1u};
+    }
+    vkCmdCopyBufferToImage(cmd, staging->GetBuffer(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(regionCount), vkCopies);
+
+    VkImageMemoryBarrier toSampled = toTransfer;
+    toSampled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toSampled.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    toSampled.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toSampled.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toSampled);
+
+    auto lifetime = rhiDevice.GetLifetime();
+    auto submission = resMgr.EndSingleTimeCommandsAsync(cmd, [rhiPtr = &rhiDevice, lifetime = std::move(lifetime),
+                                                              staging = std::move(staging),
+                                                              lease = std::move(retainLease)]() mutable {
+        if (lifetime) {
+            std::shared_lock lock(lifetime->gate);
+            if (lifetime->alive.load(std::memory_order_relaxed))
+                rhiPtr->RecycleStagingBuffer(std::move(staging));
+        }
+    });
+    const auto ticket = submission->GetSubmissionTicket();
+    texResource.SetUploadSubmission(ticket);
+    rhiDevice.SetUploadSubmission(texResource.GetTexture(), ticket);
+#if VK_USE_64_BIT_PTR_DEFINES
+    const auto descriptor = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(descriptorId));
+#else
+    const auto descriptor = static_cast<VkDescriptorSet>(descriptorId);
+#endif
+    rhiDevice.GetDescriptorManager().SetExternalUploadSource(descriptor, ticket);
 }
 
 } // namespace infernux::vkrender

@@ -9,9 +9,10 @@ import pytest
 from database import ProjectDatabase
 import model.project_model as project_model_module
 from model.project_model import ProjectModel
-from hub_utils import HubLaunchContext
-from viewmodel.control_pane_viewmodel import ControlPaneViewModel
+from hub_utils import HubLaunchContext, remove_project_lock
+from viewmodel.control_pane_viewmodel import ControlPaneViewModel, LaunchPreparationWorker
 from project_paths import inspect_existing_project
+from project_python_runtime import project_runtime_executable, project_venv_executable, write_project_python_version
 
 
 def _make_project(path: Path, *, name: str | None = None, version: str = "") -> Path:
@@ -25,6 +26,60 @@ def _make_project(path: Path, *, name: str | None = None, version: str = "") -> 
     if version:
         (path / ".infernux-version").write_text(f"# pin\n{version}\n", encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("venv", ["existing", "missing", "incomplete", "no_environment"])
+def test_installed_hub_prefers_existing_venv_and_never_rebuilds_it(tmp_path, venv):
+    project = _make_project(tmp_path / "project")
+    write_project_python_version(project, "3.13")
+    managed = Path(project_runtime_executable(project, "3.13"))
+    if venv != "no_environment":
+        managed.parent.mkdir(parents=True)
+        managed.write_bytes(b"managed runtime")
+    project_python = Path(project_venv_executable(project))
+    if venv in {"existing", "incomplete"}:
+        project_python.parent.mkdir(parents=True)
+    if venv == "existing":
+        project_python.write_bytes(b"project venv")
+
+    class VersionManager:
+        def read_project_version(self, _project):
+            assert venv in {"missing", "no_environment"}
+            return "0.4.8"
+
+        def is_installed(self, version, python_version):
+            return venv == "no_environment" and (version, python_version) == ("0.4.8", "3.13")
+
+    class Model:
+        def _provision_project_runtime(self, root, version, *, on_status):
+            assert venv == "no_environment"
+            assert (root, version) == (str(project), "0.4.8")
+            managed.parent.mkdir(parents=True)
+            managed.write_bytes(b"managed runtime")
+
+        def _create_vscode_workspace(self, root):
+            assert venv == "no_environment" and root == str(project)
+
+    worker = LaunchPreparationWorker(
+        Model(), VersionManager(), str(project), HubLaunchContext.INSTALLED,
+    )
+    paths, failures = [], []
+    worker.finished.connect(paths.append)
+    worker.error.connect(failures.append)
+    try:
+        worker.run()
+        if venv == "incomplete":
+            assert not paths and str(project_python) in failures[0]
+            assert not project_python.exists()
+        else:
+            assert not failures
+            assert paths == [str(project_python if venv == "existing" else managed)]
+            assert worker.uses_project_runtime and worker.reuses_project_venv == (venv == "existing")
+        assert managed.read_bytes() == b"managed runtime"
+        if venv == "existing":
+            assert project_python.read_bytes() == b"project venv"
+    finally:
+        remove_project_lock(str(project), worker.lock_token)
 
 
 def test_source_project_creation_accepts_current_environment_without_version(

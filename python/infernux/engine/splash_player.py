@@ -23,6 +23,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 from infernux.engine.path_utils import resolved_path
+from infernux.engine.platform_player_bootstrap import mounted_project_vfs, project_file_exists
 from infernux.engine.texture_task_bridge import texture_stamp, query_or_schedule_texture
 
 
@@ -35,6 +36,7 @@ class SplashPlayer:
         self._idx = 0
         self._start: Optional[float] = None
         self._finished = len(self._items) == 0
+        self._holding_image = False
 
         # GPU texture currently displayed
         self._tex_id: int = 0
@@ -46,6 +48,7 @@ class SplashPlayer:
 
         # Video state
         self._vfile = None
+        self._vfile_scope = None
         self._vindex: list = []  # [(offset, size), ...]
         self._vfps: float = 30.0
         self._vdata_offset: int = 0
@@ -63,8 +66,17 @@ class SplashPlayer:
     def is_finished(self) -> bool:
         return self._finished
 
+    @property
+    def allows_activation(self) -> bool:
+        return self._finished or self._holding_image
+
+    @property
+    def at_video_start(self) -> bool:
+        return (not self._finished and self._idx == 0 and self._start is None
+                and self._items[0]["type"] == "video")
+
     def update(self, ctx, native_engine, x0: float, y0: float,
-               vp_w: float, vp_h: float):
+               vp_w: float, vp_h: float, *, game_ready: bool = True):
         """Call once per frame to advance & render the splash sequence."""
         if self._finished:
             return
@@ -91,15 +103,31 @@ class SplashPlayer:
             # Publish completed work before choosing the next frame. Cancelling
             # every older request starves playback when decode/upload takes
             # longer than one video frame; skip intermediate frames instead.
-            self._poll_video_texture(native_engine)
             target = min(int(elapsed * self._vfps), len(self._vindex) - 1)
-            if target != self._vlast_frame and not self._vpending_key:
-                self._vlast_frame = target
-                self._upload_video_frame(native_engine, target)
-            self._poll_video_texture(native_engine)
+            self._poll_video_texture(native_engine, target)
+            if not self._vpending_key:
+                # Decode into the other slot before the presentation deadline.
+                # Never present early, and skip obsolete work after a late frame.
+                ahead = min(1.0 / self._vfps, .05)
+                next_frame = min(int((elapsed + ahead) * self._vfps), len(self._vindex) - 1)
+                if self._vindex[target] != self._vindex[self._vlast_frame]:
+                    next_frame = target
+                if self._vindex[next_frame] != self._vindex[self._vlast_frame]:
+                    self._upload_video_frame(native_engine, next_frame)
+                    self._vlast_frame = next_frame
+                    self._poll_video_texture(native_engine, target)
 
         if item["type"] != "video" and not self._tex_id:
             self._poll_image_texture(native_engine)
+            self._start = now
+            elapsed = 0.0
+            alpha = 0.0 if item["fade_in"] else 1.0
+
+        last_image = item["type"] == "image" and self._idx + 1 == len(self._items)
+        if last_image and not game_ready:
+            # Keep the last image opaque through the wait for the first Game output.
+            alpha = self._alpha(elapsed, duration, item["fade_in"], 0.0) if elapsed < duration else 1.0
+            self._holding_image = elapsed >= duration
 
         # Render using the package's explicit current layout.
         if self._tex_id:
@@ -113,7 +141,7 @@ class SplashPlayer:
             )
 
         # Advance?
-        if elapsed >= duration:
+        if elapsed >= duration and not self._holding_image:
             self._unload_item(native_engine)
             self._idx += 1
             if self._idx >= len(self._items):
@@ -121,6 +149,10 @@ class SplashPlayer:
             else:
                 self._start = now
                 self._load_item(native_engine)
+
+    def release_held_image(self):
+        self._holding_image = False
+        self._finished = True
 
     def cleanup(self, native_engine):
         """Release any held resources."""
@@ -218,7 +250,7 @@ class SplashPlayer:
             self._load_image(native_engine, path)
 
     def _load_image(self, native_engine, path: str):
-        if not os.path.isfile(path):
+        if not project_file_exists(path):
             raise FileNotFoundError(f"Player splash image is missing: {path}")
         stamp = texture_stamp(path, "splash_image")
         if stamp == 0:
@@ -245,9 +277,15 @@ class SplashPlayer:
 
     def _load_video(self, native_engine, path: str):
         with ExitStack() as handles:
-            f = handles.enter_context(open(path, "rb"))
-            size = os.fstat(f.fileno()).st_size
-            header = f.read(24)
+            if mounted_project_vfs(path) is not None:
+                from infernux.lib import _Infernux
+
+                f = handles.enter_context(_Infernux._FileInput(path))
+                size = f.size
+            else:
+                f = handles.enter_context(open(path, "rb"))
+                size = os.fstat(f.fileno()).st_size
+            header = f.read(min(size, 24))
             if len(header) != 24 or header[:8] != b"INFSPLSH":
                 raise RuntimeError(f"Player video splash header is invalid: {path}")
             count, fps, width, height = struct.unpack("<IfII", header[8:])
@@ -258,7 +296,7 @@ class SplashPlayer:
             if len(index_bytes) != count * 8:
                 raise RuntimeError(f"Player video splash index is truncated: {path}")
             index = list(struct.iter_unpack("<II", index_bytes))
-            data_offset = f.tell()
+            data_offset = 24 + count * 8
             if any(length == 0 or offset + length > size - data_offset
                    for offset, length in index):
                 raise RuntimeError(f"Player video splash frame is truncated: {path}")
@@ -268,7 +306,7 @@ class SplashPlayer:
             self._vindex = index
             self._vdata_offset = data_offset
             self._vfile = f
-            handles.pop_all()
+            self._vfile_scope = handles.pop_all()
         self._vlast_frame = -1
 
         # Upload first frame immediately
@@ -295,10 +333,12 @@ class SplashPlayer:
         self._vpending_key = key
         self._tex_resource_key = key
 
-    def _poll_video_texture(self, native_engine):
+    def _poll_video_texture(self, native_engine, target: int):
         if not self._vpending_key:
             return
         native_engine.pump_preview_tasks()
+        if self._vlast_frame > target:
+            return
         tex_id = int(native_engine.get_texture_preview_texture_id(self._vpending_key))
         if tex_id != 0:
             if self._vdisplay_key:
@@ -319,8 +359,9 @@ class SplashPlayer:
         self._tex_resource_key = ""
         self._image_path = ""
         self._image_stamp = 0
-        if self._vfile:
-            self._vfile.close()
+        if self._vfile_scope is not None:
+            self._vfile_scope.close()
+            self._vfile_scope = None
             self._vfile = None
         self._vindex = []
         self._vlast_frame = -1

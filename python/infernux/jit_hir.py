@@ -692,10 +692,18 @@ class FunctionHIR:
         outputs = tuple(sorted({access.buffer for access in loop.buffer_writes}))
         if not outputs:
             reject(DiagnosticCode.INDIRECT_WRITE, "continuation requires an output row")
-        if set(inputs) & set(outputs):
-            reject(DiagnosticCode.ALIAS_RISK, "continuation inputs must be immutable and outputs write-only")
-        if gathered and (len(loop.buffer_writes) != 1 or outputs != loop.fully_written_outputs):
-            reject(DiagnosticCode.INDIRECT_WRITE, "gather/reduce requires one unconditional write-only output row")
+        row_index = AffineExpr.variable(loop.index_name)
+        read_write = set(inputs) & set(outputs)
+        if any(access.buffer in read_write and access.index != row_index for access in loop.buffer_reads):
+            reject(DiagnosticCode.ALIAS_RISK, "continuation written buffers may only read their current row")
+        # Ordered inner reductions retain their original immutable-input,
+        # one-complete-output contract. Independent readonly gathers do not
+        # make a different buffer's row-local state update cross-row work.
+        if loop.local_reductions:
+            if read_write:
+                reject(DiagnosticCode.ALIAS_RISK, "continuation inputs must be immutable and outputs write-only")
+            if len(loop.buffer_writes) != 1 or outputs != loop.fully_written_outputs:
+                reject(DiagnosticCode.INDIRECT_WRITE, "gather/reduce requires one unconditional write-only output row")
         extents = []
         for parameter, name in enumerate(arguments):
             if argument_types[name] != ValueType.ARRAY:
@@ -703,7 +711,8 @@ class FunctionHIR:
             accesses = [item for item in (*loop.buffer_reads, *loop.buffer_writes) if item.buffer == name]
             bounds = tuple(dict.fromkeys(pair for access in accesses for pair in access.bounds))
             upper = tuple(dict.fromkeys(access.bounds[-1][1] for access in accesses if access.bounds))
-            extents.append(ResourceExtent(parameter, not gathered, bounds, upper))
+            row_local = bool(accesses) and all(access.index == row_index for access in accesses)
+            extents.append(ResourceExtent(parameter, row_local, bounds, upper))
         return ContinuationPlan(not diagnostics, tuple(diagnostics), loop.index_name, inputs, outputs, arguments,
                                 loop.operation_cost, sum(access.multiplicity for access in loop.buffer_reads),
                                 len(loop.buffer_writes), resource_extents=tuple(extents), gathered=gathered,
@@ -1005,11 +1014,12 @@ def analyze_buffer_aliases(hir: FunctionHIR, groups: tuple[tuple[str, ...], ...]
 class _Analyzer:
     def __init__(self, tree: ast.Module, source: str, function: ast.FunctionDef | ast.AsyncFunctionDef,
                  call_bindings: Mapping[str, object] | None = None,
-                 argument_types: Mapping[str, TypeRef] | None = None):
+                 argument_types: Mapping[str, TypeRef] | None = None, *, value_calls=()):
         self.tree = tree
         self.source = source
         self.function = function
         self.call_bindings = call_bindings
+        self.value_calls = frozenset(value_calls)
         self.bound_arguments = argument_types is not None
         self.local_names = {node.id for node in ast.walk(function)
                             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
@@ -1138,6 +1148,10 @@ class _Analyzer:
 
     def _is_pure_call(self, node: ast.Call) -> bool:
         name, attr = _call_name(node)
+        # The compiler may prove an opaque POD-value export. It is never an
+        # affine index intrinsic and grants no fixed instruction-cost claim.
+        if attr is None and name in self.value_calls and name not in self.arg_types and name not in self.local_names:
+            return True
         if self.call_bindings is not None:
             if name in self.arg_types or name in self.local_names:
                 return False
@@ -1602,29 +1616,9 @@ class _Analyzer:
         return defined
 
     def _row_output_coverage(self, loop, writes):
-        """Must-write facts at normal row exits, using the existing path walk."""
         index = AffineExpr.variable(loop.target.id)
         direct = {access.buffer for access in writes if access.index == index and len(access.axes) == 1}
-        tag, exits = object(), []
-
-        def output_facts(defined):
-            return {value[1] for value in defined if isinstance(value, tuple)
-                    and len(value) == 2 and value[0] is tag}
-
-        def write(target, defined):
-            if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
-                    and target.value.id in direct and len(_access_axes(target, self.imports)) == 1
-                    and _affine(_index_node(target), known_calls=self.imports) == index):
-                defined.add((tag, target.value.id))
-
-        def row_exit(statement, defined):
-            exits.append(output_facts(defined) if isinstance(statement, ast.Continue) else set())
-
-        fallthrough = self._scalar_flow(loop.body, set(), lambda *_: None,
-                                        on_write=write, on_exit=row_exit)
-        if fallthrough is not None:
-            exits.append(output_facts(fallthrough))
-        return tuple(sorted(set.intersection(*exits))) if exits else ()
+        return _definite_row_writes(loop.body, loop.target.id, direct, known_calls=self.imports)
 
     def _scalar_dependencies(self, node: ast.For, loop_id: str, reductions: Sequence[Reduction]) -> None:
         assigned = {child.id for statement in node.body for child in ast.walk(statement)
@@ -1924,22 +1918,48 @@ def _find_function(tree: ast.Module, function_name: str | None) -> ast.FunctionD
     return functions[0]
 
 
+def _definite_row_writes(statements, index_name, outputs, *, known_calls=None):
+    """Find the output rows written on every exit from a logical work item."""
+    index = AffineExpr.variable(index_name)
+    tag, exits = object(), []
+
+    def output_facts(defined):
+        return {value[1] for value in defined if isinstance(value, tuple)
+                and len(value) == 2 and value[0] is tag}
+
+    def write(target, defined):
+        if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                and target.value.id in outputs and len(_access_axes(target, known_calls)) == 1
+                and _affine(_index_node(target), known_calls=known_calls) == index):
+            defined.add((tag, target.value.id))
+
+    def row_exit(statement, defined):
+        exits.append(output_facts(defined) if isinstance(statement, ast.Continue) else set())
+
+    fallthrough = _Analyzer._scalar_flow(statements, set(), lambda *_: None, on_write=write, on_exit=row_exit)
+    if fallthrough is not None:
+        exits.append(output_facts(fallthrough))
+    return tuple(sorted(set.intersection(*exits))) if exits else ()
+
+
 def build_hir(source: str, function_name: str | None = None, *,
               call_bindings: Mapping[str, object] | None = None,
-              argument_types: Mapping[str, TypeRef] | None = None) -> FunctionHIR:
+              argument_types: Mapping[str, TypeRef] | None = None, value_calls=()) -> FunctionHIR:
     """Parse source and build the minimal typed HIR for one function."""
 
     tree = _parse(source)
     function = _find_function(tree, function_name)
-    return _Analyzer(tree, textwrap.dedent(source), function, call_bindings, argument_types).build()
+    return _Analyzer(tree, textwrap.dedent(source), function, call_bindings, argument_types,
+                     value_calls=value_calls).build()
 
 
 def analyze_source(source: str, function_name: str | None = None, *,
                    call_bindings: Mapping[str, object] | None = None,
-                   argument_types: Mapping[str, TypeRef] | None = None) -> FunctionHIR:
+                   argument_types: Mapping[str, TypeRef] | None = None, value_calls=()) -> FunctionHIR:
     """Alias for :func:`build_hir`, named for analysis-oriented callers."""
 
-    return build_hir(source, function_name, call_bindings=call_bindings, argument_types=argument_types)
+    return build_hir(source, function_name, call_bindings=call_bindings, argument_types=argument_types,
+                     value_calls=value_calls)
 
 
 def analyze_function(function: Any, *, function_name: str | None = None) -> FunctionHIR:

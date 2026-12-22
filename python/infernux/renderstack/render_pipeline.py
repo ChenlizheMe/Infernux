@@ -27,7 +27,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, TYPE_CHECKING
 
-from infernux.lib import RenderPipelineCallback
 from infernux.renderstack._serialized_field_mixin import SerializedFieldCollectorMixin
 from infernux.renderstack.geometry_buffers import (
     GeometryBufferProviderContext,
@@ -67,18 +66,12 @@ class RenderPipelineAsset:
         raise NotImplementedError("Subclass must implement create_pipeline()")
 
 
-# Reserved attribute names that should never be treated as serialized fields.
-_RESERVED_ATTRS = frozenset({
-    "name",
-})
-
-
-class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
+class RenderPipeline(SerializedFieldCollectorMixin):
     """
     Base class for scriptable render pipelines.
 
     The minimal subclass only needs ``define_topology()`` and optionally
-    ``render_camera()`` for per-camera custom logic::
+    ``render_view()`` for per-view custom logic::
 
         class MyPipeline(RenderPipeline):
             name = "My Pipeline"
@@ -222,6 +215,11 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
     def _provide_builtin_motion(self, context: GeometryBufferProviderContext):
         from infernux.renderstack._pipeline_common import add_motion_vector_pass
 
+        initial_motion = (
+            context.sample("ray_surface_seeded_motion")
+            if context.has("ray_surface_seeded_motion")
+            else None
+        )
         return add_motion_vector_pass(
             context.graph,
             source=context.source,
@@ -230,7 +228,83 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
             clear=context.clear,
             sort_mode=context.sort_mode,
             msaa_samples=context.msaa_samples,
+            initial_motion=initial_motion,
         )
+
+    @geometry_buffer("ray_surface_motion")
+    def _provide_ray_surface_motion(self, context):
+        from infernux.renderstack.default_ray_tracer import draw_surface_replay
+
+        return draw_surface_replay(context)
+
+    @geometry_buffer("ray_surface_depth", dependencies={"ray_surface_motion"})
+    def _provide_ray_surface_depth(self, context):
+        # The standard motion producer also publishes its matching depth. Only
+        # a project supplying motion alone reaches this separate depth request.
+        from infernux.renderstack.default_ray_tracer import draw_surface_replay
+
+        draw_surface_replay(context)
+        return context.sample("ray_surface_depth")
+
+    @geometry_buffer("ray_primary_surface", dependencies={"depth", "surface", "surface_frame", "ray_surface_motion", "ray_surface_depth"})
+    def _provide_ray_primary_surface(self, context):
+        from infernux.rendergraph.graph import Format
+        from infernux.renderstack.default_ray_tracer import provide_ray_primary_surface
+
+        # Write the surface straight into its history; reprojection reads the previous one.
+        graph = context.graph
+        stem = f"_result/{context.source}/ray_primary"
+        previous = graph.get_texture(f"{stem}/read")
+        if previous is None:
+            previous, _ = graph.create_temporal_history(stem, format=Format.RGBA32_UINT)
+        fuse = (
+            RenderPipeline._provide_ray_surface_reprojection in context._planned
+            and (
+                RenderPipeline._provide_previous_ray_surface in context._planned
+                or (context.has("ray_previous_primary_surface")
+                    and context.sample("ray_previous_primary_surface") is previous)
+            )
+        )
+        return provide_ray_primary_surface(context, previous=previous if fuse else None)
+
+    @geometry_buffer("ray_previous_primary_surface", dependencies={"ray_primary_surface"})
+    def _provide_previous_ray_surface(self, context):
+        from infernux.rendergraph.graph import Format
+
+        graph = context.graph
+        stem = f"_result/{context.source}/ray_primary"
+        primary = context.sample("ray_primary_surface")
+        previous = graph.get_texture(f"{stem}/read")
+        if previous is None:
+            previous, target = graph.create_temporal_history(stem, format=Format.RGBA32_UINT)
+            # The author may have produced the surface before temporal history was requested.
+            graph.add_copy_pass(f"{context.source}/Record Ray Primary").copy_texture(primary, target)
+        return previous
+
+    @geometry_buffer("ray_diffuse_guide", dependencies={"depth", "surface_frame", "emission"})
+    def _provide_ray_diffuse_guide(self, context):
+        from infernux.renderstack._diffuse_irradiance import provide_diffuse_guide
+
+        return provide_diffuse_guide(context)
+
+    @geometry_buffer("ray_surface_reprojection", dependencies={
+        "ray_diffuse_guide", "ray_primary_surface", "ray_previous_primary_surface", "ray_surface_motion",
+    })
+    def _provide_ray_surface_reprojection(self, context):
+        from infernux.renderstack._diffuse_irradiance import provide_surface_reprojection
+
+        return provide_surface_reprojection(context)
+
+    @geometry_buffer("ambient_visibility", dependencies={"ray_diffuse_guide"})
+    def _provide_ambient_visibility(self, context):
+        from infernux.renderstack._diffuse_irradiance import provide_ambient_visibility
+
+        return provide_ambient_visibility(context, self._ambient_visibility_radius)
+
+    @property
+    def _ambient_visibility_radius(self) -> float:
+        """World-space reach of screen-space ambient occlusion."""
+        return 0.5
 
     def _required_geometry_buffers(
         self, graph, *, phase: GeometryStagePhase | str = GeometryStagePhase.OPAQUE,
@@ -251,8 +325,13 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
         msaa_samples: int = 1,
         sort_mode: str = "front_to_back",
         clear: bool = False,
+        materialize_requirements: bool = True,
     ) -> PassResult:
-        """Publish one geometry result and lazily materialize requested buffers."""
+        """Publish one geometry result and lazily materialize requested buffers.
+
+        Private captures can defer eager stage-effect requirements to the
+        pipeline's public geometry result.
+        """
 
         normalized_phase = GeometryStagePhase(phase)
         specs = provider_specs(type(self))
@@ -260,7 +339,7 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
         # materialize(). Only explicit demand belongs to the graph: expanding
         # it here would leak another phase's inputs and run providers whose
         # semantic is already supplied by the caller.
-        requirements = graph.geometry_buffer_requirements
+        requirements = graph.geometry_buffer_requirements if materialize_requirements else ()
         result: PassResult | None = None
 
         def materialize(_result: PassResult, semantic: str):
@@ -274,6 +353,7 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
                 msaa_samples=msaa_samples,
                 sort_mode=sort_mode,
                 clear=clear,
+                publish_resource=_result._publish_materialized,
             )
             order = topological_provider_order(
                 {semantic},
@@ -282,7 +362,10 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
                 providers=specs,
                 source=_result.source,
             )
+            context._planned = tuple(getattr(type(self), spec.method_name) for spec in order)
             for spec in order:
+                if context.has(spec.semantic):
+                    continue
                 value = getattr(self, spec.method_name)(context)
                 if value is None:
                     raise GeometryBufferTopologyError(
@@ -290,7 +373,6 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
                         f"resource for {spec.semantic!r} in source {_result.source!r}"
                     )
                 context.publish(spec.semantic, value)
-                _result._publish_materialized(spec.semantic, value)
             return _result.sample(semantic)
 
         result = graph.publish_pass_result(
@@ -306,22 +388,24 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
     # Standalone render entry point (without RenderStack)
     # ==================================================================
 
-    def render(self, context, camera):
-        """Render one camera through its dedicated context.
+    def render(self, context, view):
+        """Render one view through its dedicated context.
 
-        The base implementation builds the graph once from
-        ``define_topology()``, filters the camera via
-        ``should_render_camera()``, then calls ``render_camera()``.
+        The native view entry selects participation through
+        ``should_render_view()`` before UI capture. This method builds the
+        selected view's graph from ``define_topology()``, then calls
+        ``render_view()``.
 
-        The renderer owns multi-camera enumeration and creates a distinct
-        context and RenderView for every camera. Pipelines must never loop
-        cameras inside one context. For camera filtering, override
-        ``should_render_camera()``.
+        The renderer owns multi-view enumeration and creates a distinct
+        context and RenderView for every view. Pipelines must never loop
+        cameras inside one context. For view filtering, override
+        ``should_render_view()``.
         """
+        self._render_standalone(context, view)
+
+    def _render_standalone(self, context, view, *, prepare_screen_ui=None):
         from infernux.rendergraph.graph import RenderGraph, _rejected_render_texture_inputs
 
-        if not self.should_render_camera(camera):
-            return
         samples = context.output_samples
         rejected = self._standalone_rejected_textures.get(samples)
         if rejected:
@@ -346,38 +430,60 @@ class RenderPipeline(SerializedFieldCollectorMixin, RenderPipelineCallback):
                 return
             finally:
                 self._defining_graph = None
-        context.setup_camera_properties(camera)
-        culling = context.cull(camera)
-        self.render_camera(context, camera, culling)
+        if prepare_screen_ui is not None:
+            # The native plan can also retain a previous graph during a shader transition.
+            if self._apply_standalone_graph(context) and (
+                context._try_omit_screen_ui() or prepare_screen_ui(context, view)
+            ):
+                context._submit_prepared_graph()
+            return
+        culling = context.cull()
+        self.render_view(context, view, culling)
 
-    def should_render_camera(self, camera) -> bool:
-        """Decide whether *camera* should be rendered this frame.
+    def prepare_world_ui(self, context) -> bool:
+        return True
+
+    def prepare_view_ui(self, context, view) -> bool:
+        return True
+
+    def collect_presentation_pose_objects(self):
+        return [], []
+
+    def should_render_view(self, view) -> bool:
+        """Decide whether *view* should be rendered this frame.
 
         Override to filter project cameras by their GameObject names::
 
-            def should_render_camera(self, camera):
-                return camera.game_object.name != "Preview Camera"
+            def should_render_view(self, view):
+                return view.name != "Preview Camera"
 
         Returns ``True`` by default.
         """
         return True
 
-    def render_camera(self, context, camera, culling):
-        """Per-camera render hook.
+    def get_view_pipeline(self, view) -> "RenderPipeline | None":
+        """Return a standalone pipeline for an auxiliary view, or use the RenderStack graph."""
+        return None
+
+    def render_view(self, context, view, culling):
+        """Per-view render hook.
 
         The default implementation applies the compiled graph and submits
-        culling results.  Override to inject custom per-camera logic
-        (e.g. per-camera shadow passes, camera-specific post-process).
+        culling results.  Override to inject custom per-view logic
+        (e.g. per-view shadow passes, view-specific post-process).
 
         Args:
             context: The render context provided by the engine.
-            camera: The current camera being rendered.
-            culling: Culling results from ``context.cull(camera)``.
+            view: The current view being rendered.
+            culling: Culling results from ``context.cull()``.
         """
-        if not context.is_graph_revision_current(self._standalone_desc.source_revision):
-            if not context.apply_graph(self._standalone_desc):
-                return
-        context.submit_culling(culling)
+        if self._apply_standalone_graph(context):
+            context.submit_culling(culling)
+
+    def _apply_standalone_graph(self, context) -> bool:
+        return context.is_graph_revision_current(self._standalone_desc.source_revision) or context.apply_graph(
+            self._standalone_desc
+        )
 
     def dispose(self):
         """Override to release resources when the pipeline is replaced."""

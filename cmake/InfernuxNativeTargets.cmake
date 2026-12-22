@@ -7,7 +7,10 @@ add_library(InfernuxFoundation SHARED ${INFERNUX_FOUNDATION_SOURCES})
 add_library(InfernuxAudioRuntime SHARED ${INFERNUX_AUDIO_RUNTIME_SOURCES})
 add_library(InfernuxAssetRuntime SHARED ${INFERNUX_ASSET_RUNTIME_SOURCES})
 add_library(InfernuxParticleRuntime SHARED ${INFERNUX_PARTICLE_RUNTIME_SOURCES})
+add_library(InfernuxModelImport SHARED ${INFERNUX_MODEL_IMPORT_SOURCES})
 add_library(InfernuxShaderCompiler SHARED ${INFERNUX_SHADER_COMPILER_SOURCES})
+target_link_libraries(InfernuxShaderCompiler PRIVATE ${INFERNUX_SLANG_TARGET})
+infernux_add_rt_slang_module(InfernuxShaderCompiler)
 add_library(InfernuxRenderCore SHARED ${INFERNUX_RENDER_CORE_SOURCES})
 add_library(InfernuxRendererRuntime SHARED ${INFERNUX_RENDERER_RUNTIME_SOURCES})
 add_library(InfernuxVulkanBackend SHARED ${INFERNUX_VULKAN_BACKEND_SOURCES})
@@ -19,6 +22,15 @@ endif()
 
 # The composition layer is private to its final executable or extension.
 add_library(InfernuxRuntime STATIC ${INFERNUX_RUNTIME_SOURCES})
+include("${CMAKE_CURRENT_LIST_DIR}/InfernuxPhysicsCook.cmake")
+if(ANDROID)
+    infernux_cook_inxphygpu_programs(InfernuxRuntime spirv-mobile)
+else()
+    infernux_cook_inxphygpu_programs(InfernuxRuntime spirv)
+endif()
+infernux_cook_ui_programs(InfernuxRuntime spirv)
+infernux_cook_scene_programs(InfernuxRuntime spirv)
+infernux_cook_particle_programs(InfernuxRuntime spirv)
 set_target_properties(InfernuxRuntime PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
@@ -45,6 +57,7 @@ set(INFERNUX_RUNTIME_DLL_TARGETS
     InfernuxAudioRuntime
     InfernuxAssetRuntime
     InfernuxParticleRuntime
+    InfernuxModelImport
     InfernuxShaderCompiler
     InfernuxRenderCore
     InfernuxRendererRuntime
@@ -56,6 +69,7 @@ set(INFERNUX_NATIVE_TARGETS
     InfernuxAudioRuntime
     InfernuxAssetRuntime
     InfernuxParticleRuntime
+    InfernuxModelImport
     InfernuxShaderCompiler
     InfernuxRenderCore
     InfernuxRendererRuntime
@@ -96,13 +110,22 @@ target_compile_definitions(InfernuxFoundation
 )
 
 target_link_libraries(InfernuxAudioRuntime PUBLIC InfernuxFoundation SDL3::SDL3)
-target_link_libraries(InfernuxAudioRuntime PRIVATE dr_libs)
+target_link_libraries(InfernuxAudioRuntime PRIVATE dr_libs stb_vorbis)
 target_compile_definitions(InfernuxAudioRuntime PRIVATE INFERNUX_AUDIO_RUNTIME_EXPORTS=1)
 target_link_libraries(InfernuxAssetRuntime PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxAssetRuntime PRIVATE INFERNUX_ASSET_RUNTIME_EXPORTS=1)
-target_link_libraries(InfernuxParticleRuntime PUBLIC InfernuxFoundation)
+target_link_libraries(InfernuxParticleRuntime PUBLIC InfernuxRenderCore)
 target_compile_definitions(InfernuxParticleRuntime PRIVATE INFERNUX_PARTICLE_RUNTIME_EXPORTS=1)
-target_link_libraries(InfernuxShaderCompiler PUBLIC InfernuxFoundation Vulkan::Headers)
+target_link_libraries(InfernuxModelImport PRIVATE InfernuxFoundation assimp::assimp)
+if(WIN32)
+    add_custom_command(TARGET InfernuxModelImport POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:assimp>"
+            "$<TARGET_FILE_DIR:InfernuxModelImport>"
+        VERBATIM
+    )
+endif()
+target_link_libraries(InfernuxShaderCompiler PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxShaderCompiler PRIVATE INFERNUX_SHADER_COMPILER_EXPORTS=1)
 target_link_libraries(InfernuxRenderCore PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxRenderCore PRIVATE INFERNUX_RENDER_CORE_EXPORTS=1)
@@ -110,7 +133,7 @@ target_link_libraries(InfernuxRendererRuntime PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxRendererRuntime PRIVATE INFERNUX_RENDERER_RUNTIME_EXPORTS=1)
 set_target_properties(
     InfernuxFoundation InfernuxAssetRuntime
-    InfernuxAudioRuntime InfernuxParticleRuntime InfernuxShaderCompiler
+    InfernuxAudioRuntime InfernuxParticleRuntime InfernuxModelImport InfernuxShaderCompiler
     InfernuxRenderCore InfernuxRendererRuntime InfernuxVulkanBackend
     PROPERTIES
     WINDOWS_EXPORT_ALL_SYMBOLS OFF
@@ -120,7 +143,7 @@ set_target_properties(
 set_target_properties(InfernuxAudioRuntime PROPERTIES C_VISIBILITY_PRESET hidden)
 if(UNIX AND NOT APPLE)
     # Keep linked archives local to the module or library that owns them.
-    foreach(_infernux_target IN ITEMS InfernuxFoundation InfernuxShaderCompiler _Infernux)
+    foreach(_infernux_target IN ITEMS InfernuxFoundation InfernuxModelImport InfernuxShaderCompiler _Infernux)
         target_link_options(${_infernux_target} PRIVATE "LINKER:--exclude-libs,ALL")
     endforeach()
 endif()
@@ -136,8 +159,10 @@ target_link_libraries(InfernuxRuntime PUBLIC
     InfernuxRendererRuntime
     InfernuxVulkanBackend
 )
-target_include_directories(InfernuxRuntime PRIVATE "${CMAKE_SOURCE_DIR}/external/MikkTSpace")
-target_link_libraries(InfernuxRuntime PRIVATE lunasvg::lunasvg stb)
+target_include_directories(InfernuxRuntime SYSTEM PUBLIC
+    $<TARGET_PROPERTY:assimp::assimp,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_link_libraries(InfernuxRuntime PRIVATE lunasvg::lunasvg mikktspace stb ${CMAKE_DL_LIBS})
 if(INFERNUX_USE_TARGET_PYTHON)
     target_link_libraries(InfernuxRuntime PRIVATE pybind11::headers InfernuxTargetPython)
 else()
@@ -149,6 +174,7 @@ else()
     target_link_libraries(InfernuxRuntime PRIVATE pybind11::headers Python3::Module)
 endif()
 target_link_libraries(_Infernux PRIVATE InfernuxRuntime)
+add_dependencies(_Infernux InfernuxModelImport)
 target_link_libraries(_InfernuxBootstrap PRIVATE InfernuxFoundation)
 if(WIN32)
     target_link_libraries(_InfernuxBootstrap PRIVATE user32)
@@ -170,7 +196,14 @@ if(MSVC)
             /bigobj
             /W4
             "$<$<CONFIG:RelWithDebInfo>:/UNDEBUG>"
+            # Release keeps full optimization; symbols only enable profiling.
+            "$<$<CONFIG:Release>:/Zi>"
         )
+        get_target_property(_infernux_target_type ${_infernux_target} TYPE)
+        if(NOT _infernux_target_type STREQUAL "STATIC_LIBRARY")
+            target_link_options(${_infernux_target} PRIVATE
+                "$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF>")
+        endif()
     endforeach()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(_infernux_target ${INFERNUX_NATIVE_TARGETS})
@@ -210,54 +243,6 @@ if(INFERNUX_RELEASE_LTO)
     endif()
 endif()
 
-# SPIRV-Cross is compiled for cross targets and supplied by the desktop Vulkan
-# SDK or system packages for native builds.
-if(INFERNUX_SPIRV_CROSS_TARGETS)
-    target_link_libraries(InfernuxShaderCompiler PRIVATE
-        ${INFERNUX_SPIRV_CROSS_TARGETS}
-    )
-    target_compile_definitions(InfernuxShaderCompiler PRIVATE
-        INFERNUX_SPIRV_CROSS_FLAT_INCLUDE=1
-    )
-elseif(DEFINED ENV{VULKAN_SDK})
-    set(VULKAN_SDK_PATH $ENV{VULKAN_SDK})
-    target_include_directories(InfernuxRuntime PRIVATE ${VULKAN_SDK_PATH}/Include)
-
-    if(WIN32)
-        target_link_libraries(InfernuxShaderCompiler PRIVATE
-            ${VULKAN_SDK_PATH}/Lib/spirv-cross-core.lib
-            ${VULKAN_SDK_PATH}/Lib/spirv-cross-glsl.lib
-            ${VULKAN_SDK_PATH}/Lib/spirv-cross-cpp.lib
-            ${VULKAN_SDK_PATH}/Lib/spirv-cross-reflect.lib
-        )
-    else()
-        set(_spirv_cross_lib_dir "${VULKAN_SDK_PATH}/lib")
-        foreach(_sc_lib spirv-cross-core spirv-cross-glsl spirv-cross-cpp spirv-cross-reflect)
-            find_library(_found_${_sc_lib} NAMES ${_sc_lib} PATHS ${_spirv_cross_lib_dir} NO_DEFAULT_PATH)
-            if(_found_${_sc_lib})
-                target_link_libraries(InfernuxShaderCompiler PRIVATE ${_found_${_sc_lib}})
-            else()
-                message(WARNING "SPIRV-Cross library ${_sc_lib} not found in ${_spirv_cross_lib_dir}")
-            endif()
-        endforeach()
-    endif()
-else()
-    set(_spirv_cross_found TRUE)
-    foreach(_sc_lib spirv-cross-core spirv-cross-glsl spirv-cross-cpp spirv-cross-reflect)
-        find_library(_sys_${_sc_lib} NAMES ${_sc_lib})
-        if(_sys_${_sc_lib})
-            target_link_libraries(InfernuxShaderCompiler PRIVATE ${_sys_${_sc_lib}})
-        else()
-            set(_spirv_cross_found FALSE)
-        endif()
-    endforeach()
-    if(NOT _spirv_cross_found)
-        message(FATAL_ERROR
-            "SPIRV-Cross libraries are required by InfernuxShaderCompiler. "
-            "Install spirv-cross-dev or set VULKAN_SDK to a complete SDK.")
-    endif()
-endif()
-
 foreach(_infernux_target ${INFERNUX_NATIVE_TARGETS})
     # ProfileConfig.h is included by public renderer headers whose class
     # layouts contain profiling state in RelWithDebInfo.  Consumers must see
@@ -282,8 +267,6 @@ if(INFERNUX_FRAME_PROFILE_TERMINAL)
 endif()
 
 target_link_libraries(InfernuxRuntime PUBLIC
-    assimp::assimp
-    glslang::glslang
     SDL3::SDL3
     glm::glm
     imgui
@@ -292,14 +275,7 @@ target_link_libraries(InfernuxRuntime PUBLIC
     Jolt
     GPUOpen::VulkanMemoryAllocator
 )
-# The screenshot encoder uses the same deflate library as the mesh importer.
-if(TARGET zlibstatic)
-    target_link_libraries(InfernuxRuntime PRIVATE zlibstatic)
-    target_include_directories(InfernuxRuntime PRIVATE "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
-else()
-    find_package(ZLIB REQUIRED)
-    target_link_libraries(InfernuxRuntime PRIVATE ZLIB::ZLIB)
-endif()
+target_link_libraries(InfernuxRuntime PRIVATE ZLIB::ZLIBSTATIC)
 target_link_libraries(InfernuxFoundation PUBLIC glm::glm)
 target_link_libraries(InfernuxRenderCore PUBLIC glm::glm)
 target_link_libraries(InfernuxRendererRuntime PUBLIC glm::glm)

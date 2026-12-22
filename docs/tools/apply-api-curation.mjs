@@ -174,9 +174,8 @@ const english = {
   InxComponent: {
     description: `**Status:** Preview · **Verified with:** 0.2.1
 
-Use this base for project gameplay components. Read [Your First Component](../learn/first-component.md) before relying on the lifecycle table alone.`,
+Use this base for project gameplay components.`,
     see_also: `- [Your First Component](../learn/first-component.md)
-- [Scenes and Objects](../manual/scenes-and-objects.md)
 - [GameObject](GameObject.md)
 - [serialized_field](serialized_field.md)
 - [Time](Time.md)`,
@@ -186,7 +185,6 @@ Use this base for project gameplay components. Read [Your First Component](../le
 
 A GameObject owns a Transform and a set of components. Distinguish \`active_self\` from the derived \`active_in_hierarchy\`, and prefer component lookup by type.`,
     see_also: `- [Scenes and Objects](../manual/scenes-and-objects.md)
-- [Your First Component](../learn/first-component.md)
 - [Transform](Transform.md)
 - [InxComponent](InxComponent.md)`,
   },
@@ -244,7 +242,6 @@ Design in reference-resolution pixels, then select a scale and screen-match poli
 
 Use a perspective Camera for normal 3D depth and an orthographic Camera for scale-stable 2D framing. Keep near/far clipping proportional to scene scale.`,
     see_also: `- [2D Foundations](../learn/2d-foundations.md)
-- [3D Foundations](../learn/3d-foundations.md)
 - [CameraProjection](CameraProjection.md)
 - [Rendering and RenderStack](../manual/rendering-and-renderstack.md)`,
   },
@@ -297,9 +294,8 @@ const chinese = {
   InxComponent: {
     description: `**状态：** Preview · **验证版本：** 0.2.1
 
-项目玩法组件应继承此基类。不要只阅读生命周期表；请先完成[第一个组件](../learn/first-component.md)。`,
+项目玩法组件应继承此基类。`,
     see_also: `- [第一个组件](../learn/first-component.md)
-- [场景与对象](../manual/scenes-and-objects.md)
 - [GameObject](GameObject.md)
 - [serialized_field](serialized_field.md)
 - [Time](Time.md)`,
@@ -309,7 +305,6 @@ const chinese = {
 
 GameObject 拥有 Transform 与一组组件。注意 \`active_self\` 与派生状态 \`active_in_hierarchy\` 的区别，并优先按类型查找组件。`,
     see_also: `- [场景与对象](../manual/scenes-and-objects.md)
-- [第一个组件](../learn/first-component.md)
 - [Transform](Transform.md)
 - [InxComponent](InxComponent.md)`,
   },
@@ -367,7 +362,6 @@ GameObject 拥有 Transform 与一组组件。注意 \`active_self\` 与派生�
 
 普通 3D 深度使用透视 Camera，尺度稳定的 2D 构图使用正交 Camera。Near/Far 裁剪应与场景尺度匹配。`,
     see_also: `- [2D 基础](../learn/2d-foundations.md)
-- [3D 基础](../learn/3d-foundations.md)
 - [CameraProjection](CameraProjection.md)
 - [渲染与 RenderStack](../manual/rendering-and-renderstack.md)`,
   },
@@ -487,7 +481,6 @@ Texture format for render targets. This public alias maps to the native \`PixelF
 
 <!-- USER CONTENT START --> see_also
 - [RenderGraph](RenderGraph.md)
-- [Rendering and RenderStack](../manual/rendering-and-renderstack.md)
 <!-- USER CONTENT END -->
 `,
   zh: `# Format
@@ -546,7 +539,6 @@ Texture format for render targets. This public alias maps to the native \`PixelF
 
 <!-- USER CONTENT START --> see_also
 - [RenderGraph](RenderGraph.md)
-- [渲染与 RenderStack](../manual/rendering-and-renderstack.md)
 <!-- USER CONTENT END -->
 `,
 };

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import gc
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from infernux.lib import (
     PrimitiveType,
     SceneManager,
     Vector3,
+    _Infernux,
 )
 from _process_memory import process_memory_bytes as _process_memory_bytes
 
@@ -111,15 +113,22 @@ def main() -> int:
             texture_guid = database.get_guid_from_path(str(texture_path))
             assert mesh_guid and texture_guid
 
+            frontend._initialize_headless_authoring(str(project))
+            scene_files = frontend._headless_scene_file_manager
+            scene_path = assets / "Soak.scene"
             manager = SceneManager.instance()
+            play_mode = frontend.get_play_mode_manager()
             initial_scene = manager.get_active_scene()
             if initial_scene is not None:
+                scene_files.unregister_loaded_scene(initial_scene)
                 manager.unload_scene(initial_scene)
 
             state: dict[str, object] = {
                 "phase": "create",
                 "cycle": 0,
                 "settle_frames": 0,
+                "retirement_deadline": None,
+                "skipped_drains": 0,
                 "scene": None,
             }
             # Store counters as packed integers. Keeping each sampled Python
@@ -137,7 +146,7 @@ def main() -> int:
             material_ubo_samples = array("Q")
             material_render_data_samples = array("Q")
             material_descriptor_samples = array("Q")
-            retired_material_descriptor_samples = array("Q")
+            peak_retired_descriptors = 0
             material_descriptor_pool_samples = array("Q")
             material_pipeline_samples = array("Q")
             runtime_material_samples = array("Q")
@@ -147,7 +156,7 @@ def main() -> int:
             peak_physics_body_count = 0
 
             def run_cycle() -> None:
-                nonlocal peak_physics_body_count
+                nonlocal peak_physics_body_count, peak_retired_descriptors
                 phase = state["phase"]
                 if phase == "create":
                     cycle = int(state["cycle"])
@@ -160,7 +169,7 @@ def main() -> int:
                     renderer = model.get_component_in_children("MeshRenderer")
                     assert renderer is not None
                     material = InxMaterial.create_default_lit()
-                    material.set_texture_guid("texSampler", texture_guid)
+                    material.set_texture_guid("albedo_map", texture_guid)
                     renderer.set_material(0, material)
 
                     floor = scene.create_game_object(f"SoakFloor{cycle}")
@@ -180,36 +189,89 @@ def main() -> int:
                         primitive.add_component("BoxCollider")
                         primitive_renderer = primitive.get_component("MeshRenderer")
                         runtime_material = InxMaterial.create_default_lit()
-                        runtime_material.set_texture_guid("texSampler", texture_guid)
+                        runtime_material.set_texture_guid("albedo_map", texture_guid)
                         primitive_renderer.set_material(0, runtime_material)
 
-                    manager.play()
+                    # Reopen the same authored resource each cycle. Editor
+                    # document identity must not grow with the runtime cycle ID.
+                    scene_path.write_text(scene.serialize_asset(), encoding="utf-8")
+                    assert database.import_asset(str(scene_path)).succeeded
+                    scene_files.register_loaded_scene(scene, str(scene_path))
+                    assert scene_files.activate_loaded_scene(scene)
+                    assert play_mode.enter_play_mode()
                     state["scene"] = scene
                     state["settle_frames"] = 3
-                    state["phase"] = "settle"
+                    state["phase"] = "entering"
+                    return
+
+                if phase == "entering":
+                    if play_mode.is_playing:
+                        state["phase"] = "settle"
                     return
 
                 if phase == "settle":
-                    peak_physics_body_count = max(
-                        peak_physics_body_count, int(Physics.body_count)
-                    )
+                    with _Infernux._RuntimeWorldScope(manager._runtime_world_ids[0]):
+                        peak_physics_body_count = max(
+                            peak_physics_body_count, int(Physics.body_count)
+                        )
                     remaining = int(state["settle_frames"]) - 1
                     state["settle_frames"] = remaining
                     if remaining == 0:
-                        manager.stop()
-                        active_scene = manager.get_active_scene()
-                        if active_scene is not None:
-                            manager.unload_scene(active_scene)
-                        state["scene"] = None
-                        state["phase"] = "empty_frame"
+                        assert play_mode.exit_play_mode()
+                        state["phase"] = "exiting"
+                    return
+
+                if phase == "exiting":
+                    if play_mode.is_edit_mode:
+                        assert not manager._runtime_world_ids
+                        state["retirement_deadline"] = time.monotonic() + 5.0
+                        state["phase"] = "retiring"
+                    return
+
+                if phase == "retiring":
+                    # The Play clone can still own all five materials after
+                    # Stop. Let normal owner turns retire it before the last
+                    # authoring Scene triggers the empty-world GPU drain.
+                    if frontend._world_runtimes:
+                        if time.monotonic() >= state["retirement_deadline"]:
+                            raise AssertionError(
+                                f"cycle {state['cycle']}: Play Worlds still retiring: "
+                                f"{tuple(frontend._world_runtimes)}"
+                            )
+                        return
+                    scene_files.unregister_loaded_scene(state["scene"])
+                    manager.unload_scene(state["scene"])
+                    state["scene"] = None
+                    state["phase"] = "empty_frame"
+                    state["retirement_deadline"] = time.monotonic() + 5.0
                     return
 
                 # A single collection may leave cyclic pybind proxy batches in
-                # the generation queues after a native scene unload. Drain
-                # them before taking the Python allocation sample; the native
-                # residency counters below remain the authoritative leak gate.
+                # the generation queues after a native scene unload.
                 gc.collect()
                 gc.collect()
+                # The empty-world drain is time-bounded. Let subsequent frames
+                # retire the last draw's descriptors and UBOs before measuring
+                # steady residency, even on a busy software Vulkan device.
+                residency = engine.gpu_residency_snapshot
+                retired = residency["retired_material_descriptor_set_count"]
+                peak_retired_descriptors = max(peak_retired_descriptors, retired)
+                if retired > 32:
+                    raise AssertionError(f"material retirement queue exceeded capacity: {retired}")
+                # A busy frame slot still pumps the post-draw callback. No
+                # descriptors have entered retirement yet on that path.
+                drain_pending = residency["empty_world_drain_pending"]
+                if drain_pending:
+                    state["skipped_drains"] += 1
+                if drain_pending or retired:
+                    if time.monotonic() >= state["retirement_deadline"]:
+                        raise AssertionError(
+                            f"cycle {state['cycle']}: GPU drain pending={drain_pending}, "
+                            f"retiring descriptors={retired}, runtime materials={residency['runtime_material_count']}"
+                        )
+                    return
+                state["retirement_deadline"] = None
+
                 physics_body_count = int(Physics.body_count)
                 if physics_body_count != 0:
                     raise AssertionError(
@@ -218,7 +280,6 @@ def main() -> int:
                 scene_count = int(manager.scene_count)
                 if scene_count != 0:
                     raise AssertionError(f"scenes survived scene unload: {scene_count}")
-                residency = engine.gpu_residency_snapshot
                 runtime_records = engine.asset_runtime_records
                 stale_bytes = sum(record.stale_gpu_bytes for record in runtime_records)
                 if stale_bytes != 0:
@@ -242,9 +303,6 @@ def main() -> int:
                 )
                 material_descriptor_samples.append(
                     residency["material_descriptor_set_count"]
-                )
-                retired_material_descriptor_samples.append(
-                    residency["retired_material_descriptor_set_count"]
                 )
                 material_descriptor_pool_samples.append(
                     residency["material_descriptor_pool_count"]
@@ -290,6 +348,7 @@ def main() -> int:
             # process-memory check still has the native residency evidence.
             print(
                 "Scene residency soak samples: "
+                f"callbacks_before_drain={state['skipped_drains']}, "
                 f"cycles={CYCLES}, rss={list(rss_samples)}, "
                 f"private={list(private_samples)}, "
                 f"pyblocks_tail={list(python_block_samples[-10:])}, "
@@ -300,7 +359,7 @@ def main() -> int:
                 f"material_ubo_tail={list(material_ubo_samples[-10:])}, "
                 f"material_data_tail={list(material_render_data_samples[-10:])}, "
                 f"descriptor_tail={list(material_descriptor_samples[-10:])}, "
-                f"retired_descriptor_tail={list(retired_material_descriptor_samples[-10:])}, "
+                f"peak_retired_descriptors={peak_retired_descriptors}, "
                 f"descriptor_pool_tail={list(material_descriptor_pool_samples[-10:])}, "
                 f"pipeline_tail={list(material_pipeline_samples[-10:])}, "
                 f"runtime_material_tail={list(runtime_material_samples[-10:])}, "
@@ -328,13 +387,7 @@ def main() -> int:
             _assert_stable("material UBO bytes", material_ubo_samples, 4096)
             _assert_stable("material render data", material_render_data_samples, 2)
             _assert_stable("material descriptor sets", material_descriptor_samples, 2)
-            _assert_stable("retired material descriptor sets", retired_material_descriptor_samples, 0)
             _assert_stable("material descriptor pools", material_descriptor_pool_samples, 0)
-            if max(retired_material_descriptor_samples) > 32:
-                raise AssertionError(
-                    "material descriptor retirement queue exceeded its frame-bound capacity: "
-                    f"{retired_material_descriptor_samples}"
-                )
             # Descriptor ownership is intentionally split into six arenas
             # (persistent, update-after-bind, frame, view, ImGui and the single
             # device-global bindless table). The soak guards against page
@@ -360,7 +413,7 @@ def main() -> int:
             print(f"Scene residency soak passed: cycles={CYCLES}")
             return 0
         finally:
-            engine.cleanup()
+            frontend.exit()
 
 
 if __name__ == "__main__":

@@ -15,8 +15,11 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from infernux.core.asset_ref import TextureRef
 from infernux.core.assets import AssetManager
+from infernux.lib import _Infernux
 from infernux.engine.path_utils import resolved_path
+from infernux.engine.platform_player_bootstrap import project_file_exists
 from infernux.engine.texture_task_bridge import texture_stamp, query_or_schedule_texture
 
 
@@ -35,6 +38,7 @@ class UITextureCache:
         self._path_to_key: dict[str, str] = {}  # path → GUID
         self._stamp: dict[str, int] = {}        # GUID → latest stamp
         self._pending_keys: set[str] = set()
+        self._prefetch_failures: set[str] = set()
         self._generation: int = 0
         self._packet_bindings = None
 
@@ -48,6 +52,54 @@ class UITextureCache:
 
     def binding_state(self, guid):
         return self._cache.get(guid, 0), guid in self._pending_keys
+
+    def _get_imported(self, engine, guid, *, observe=True):
+        if not guid:
+            raise ValueError("UI TextureRef requires a non-empty GUID")
+        native = engine.get_native_engine() if engine is not None else None
+        if native is None:
+            return 0
+        query = getattr(native, "_get_imported_texture_ui_texture_id", None)
+        if not callable(query):
+            raise RuntimeError("The current engine lacks GUID-backed UI texture binding")
+        if observe and _Infernux.__runtime_profile__ == "desktop":
+            _Infernux._observe_presentation_asset(guid)
+        tid, pending = query(f"ui_img|{guid}", guid)
+        tid = int(tid)
+        if tid != self._cache.get(guid, 0):
+            self._generation += 1
+        if tid:
+            self._cache[guid] = tid
+            self._prefetch_failures.discard(guid)
+        else:
+            self._cache.pop(guid, None)
+        if pending:
+            self._pending_keys.add(guid)
+        else:
+            self._pending_keys.discard(guid)
+        if self._packet_bindings is not None:
+            self._packet_bindings[guid] = self.binding_state(guid)
+        return tid
+
+    def prepare_imported(self, engine, guids):
+        """Advance authored image imports before an element becomes visible."""
+        for guid in guids:
+            if self._cache.get(guid) or guid in self._prefetch_failures:
+                continue
+            if not self._get_imported(engine, guid, observe=False) and guid not in self._pending_keys:
+                self._prefetch_failures.add(guid)
+
+    def release_imported(self, native, guids):
+        """Release unused imported UI bindings, including the renderer's view.
+
+        GUID bindings are shared. Release them after the last UI consumer stops
+        using them. The renderer keeps views alive for frames already submitted.
+        """
+        for guid in guids:
+            name = f"ui_img|{guid}"
+            if native is not None and (guid in self._pending_keys or native.has_imgui_texture(name)):
+                native.remove_imgui_texture(name)
+            self.invalidate(guid)
 
     # ── internal ─────────────────────────────────────────────────────
 
@@ -72,39 +124,72 @@ class UITextureCache:
     # ── public API ───────────────────────────────────────────────────
 
     def get(self, engine, tex_path) -> int:
-        """Resolve a texture GUID reference or publish a live RenderTexture."""
+        """Resolve a texture GUID reference, live RenderTexture, or live TensorImageSource."""
+        if isinstance(tex_path, TextureRef):
+            return self._get_imported(engine, str(tex_path.guid or ""))
+
         from infernux.core.render_texture import RenderTexture
-        from infernux.core.asset_ref import TextureRef
-        from infernux.lib import _Infernux
+        from infernux.ui.neural_ui import TensorImageSource
+
         if isinstance(tex_path, RenderTexture):
             tex_path = tex_path._native
         if isinstance(tex_path, _Infernux._RenderTexture):
             return int(engine.get_native_engine()._get_render_texture_ui_texture_id(tex_path))
-        if not tex_path:
-            return 0
-        if isinstance(tex_path, TextureRef):
-            guid = str(tex_path.guid or "")
-            if not guid:
-                raise ValueError("UI TextureRef requires a non-empty GUID")
-            if engine is None or engine.get_native_engine() is None:
+        if isinstance(tex_path, TensorImageSource):
+            if engine is None:
                 return 0
             native = engine.get_native_engine()
-            query = getattr(native, "_get_imported_texture_ui_texture_id", None)
-            if not callable(query):
-                raise RuntimeError("The current engine lacks GUID-backed UI texture binding")
-            key = f"ui_img|{guid}"
-            tid = int(query(key, guid))
-            if tid != self._cache.get(guid, 0):
+            if native is None:
+                return 0
+            key = f"tensor_img|{tex_path.instance_id}"
+            rev = int(tex_path.revision)
+            cached_tid = self._cache.get(key, 0)
+            if cached_tid and self._stamp.get(key) == rev:
+                has_tex = getattr(native, "has_imgui_texture", None)
+                if not callable(has_tex) or has_tex(key):
+                    return cached_tid
+            if tex_path.tensor.device == "gpu":
+                publish_gpu = getattr(native, "publish_compute_buffer_imgui_texture", None)
+                if callable(publish_gpu):
+                    native_buf, byte_offset = tex_path.pack_gpu_rgba8_buffer()
+                    tid = int(
+                        publish_gpu(
+                            key,
+                            native_buf,
+                            int(byte_offset),
+                            int(tex_path.width),
+                            int(tex_path.height),
+                            False,
+                            False,
+                        )
+                    )
+                else:
+                    rgba = tex_path.to_rgba8_view_or_array()
+                    flat = memoryview(rgba).cast("B")
+                    native.submit_imgui_texture(key, flat, int(tex_path.width), int(tex_path.height), False, False)
+                    tid = int(native.get_imgui_texture_id(key))
+            else:
+                rgba = tex_path.to_rgba8_view_or_array()
+                flat = memoryview(rgba).cast("B")
+                publish_cpu = getattr(native, "publish_immediate_imgui_texture", None)
+                if callable(publish_cpu):
+                    tid = int(publish_cpu(key, flat, int(tex_path.width), int(tex_path.height), False, False))
+                else:
+                    native.submit_imgui_texture(key, flat, int(tex_path.width), int(tex_path.height), False, False)
+                    tid = int(native.get_imgui_texture_id(key))
+            if tid != cached_tid or self._stamp.get(key) != rev:
                 self._generation += 1
             if tid:
-                self._cache[guid] = tid
-                self._pending_keys.discard(guid)
+                self._cache[key] = tid
+                self._stamp[key] = rev
+                self._pending_keys.discard(key)
             else:
-                self._cache.pop(guid, None)
-                self._pending_keys.add(guid)
-            if self._packet_bindings is not None:
-                self._packet_bindings[guid] = self.binding_state(guid)
+                self._cache.pop(key, None)
+                self._stamp.pop(key, None)
+                self._pending_keys.add(key)
             return tid
+        if not tex_path:
+            return 0
         key, tex_path = self._resolve_asset(tex_path)
         cached = self._cache.get(key)
         if engine is None:
@@ -117,7 +202,7 @@ class UITextureCache:
         if not project_root and not os.path.isabs(tex_path):
             return 0
         abs_path = resolved_path(tex_path if os.path.isabs(tex_path) else os.path.join(project_root, tex_path))
-        if not os.path.isfile(abs_path):
+        if not project_file_exists(abs_path):
             if self._cache.get(key, 0) != 0:
                 self._generation += 1
             self._cache[key] = 0
@@ -203,18 +288,21 @@ class UITextureCache:
             self._path_to_key.clear()
             self._stamp.clear()
             self._pending_keys.clear()
+            self._prefetch_failures.clear()
             self._generation += 1
         else:
             # Direct removal (identifier is a GUID key)
             self._cache.pop(identifier, None)
             self._stamp.pop(identifier, None)
             self._pending_keys.discard(identifier)
+            self._prefetch_failures.discard(identifier)
             # Resolve path → key and remove that too
             resolved = self._path_to_key.pop(identifier, None)
             if resolved and resolved != identifier:
                 self._cache.pop(resolved, None)
                 self._stamp.pop(resolved, None)
                 self._pending_keys.discard(resolved)
+                self._prefetch_failures.discard(resolved)
             self._generation += 1
 
 

@@ -333,7 +333,7 @@ def test_rect_gizmo_records_world_ui_layout_instead_of_transform_scale(scene):
         UndoManager._instance = previous_manager
 
 
-def test_gizmo_transform_history_preserves_pointer_down_selection(scene):
+def test_gizmo_transform_history_preserves_pointer_down_selection(scene, scene_locator):
     from infernux.engine.interaction import ContextRestoreStatus, EditorContextSnapshot
 
     previous_manager = UndoManager.instance()
@@ -351,7 +351,7 @@ def test_gizmo_transform_history_preserves_pointer_down_selection(scene):
         return ContextRestoreStatus.READY
 
     manager.set_context_hooks(
-        lambda: EditorContextSnapshot(selection=selection.snapshot),
+        lambda: EditorContextSnapshot(selection=selection.snapshot, scene=scene_locator),
         restore_context,
     )
     try:

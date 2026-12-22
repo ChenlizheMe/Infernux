@@ -46,7 +46,10 @@ ATTRIBUTE_NODE_NAMES = MappingProxyType(
         "particle.attribute.ribbon_break": "Ribbon Break",
         "particle.attribute.rotation": "Rotation",
         "particle.attribute.orientation": "Orientation",
+        "particle.attribute.custom0": "Custom Data 0",
+        "particle.attribute.custom1": "Custom Data 1",
         "particle.attribute.cache": "Attribute Cache",
+        "particle.attribute.set_named": "Named Attribute",
     }
 )
 
@@ -64,8 +67,39 @@ ATTRIBUTE_OPERATION_SPECS = MappingProxyType(
         "attribute.modify_ribbon_break": ("builtin.ribbon_break", "value", False),
         "attribute.modify_rotation": ("builtin.rotation", "value", False),
         "attribute.modify_orientation": ("builtin.orientation", "degrees", True),
+        "attribute.modify_custom0": ("builtin.custom0", "value", False),
+        "attribute.modify_custom1": ("builtin.custom1", "value", False),
     }
 )
+
+NODE_SEARCH_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "common.math.add": ("+", "plus", "sum", "add"),
+        "common.math.subtract": ("-", "minus", "sub", "diff"),
+        "common.math.multiply": ("*", "mul", "times", "scale"),
+        "common.math.divide": ("/", "div", "over"),
+        "common.math.lerp": ("lerp", "mix", "blend"),
+        "common.math.sine": ("sin", "trig"),
+        "common.math.cosine": ("cos", "trig"),
+        "common.math.square_root": ("sqrt", "root"),
+        "common.vector.dot": ("dot", "inner"),
+        "common.vector.cross": ("cross", "outer"),
+        "common.vector.normalize": ("norm", "unit"),
+        "common.reroute": ("reroute", "knot", "pin", "dot_wire"),
+        "particle.attribute.get": ("attr", "get", "read", "blackboard"),
+        "particle.attribute.set_named": ("attr", "set", "write", "blackboard"),
+        "particle.attribute.custom0": ("custom", "custom0", "userdata"),
+        "particle.attribute.custom1": ("custom", "custom1", "userdata"),
+        "particle.control.merge": ("merge", "fanin", "union"),
+        "particle.force.stack": ("force", "gravity", "drag", "vortex", "attractor", "wind"),
+        "particle.buffer.load": ("buffer", "tensor", "storage", "load", "sample", "set4"),
+    }
+)
+
+
+def node_search_aliases(type_id: str) -> str:
+    """Return space-joined search aliases for fuzzy palette matching."""
+    return " ".join(NODE_SEARCH_ALIASES.get(str(type_id), ()))
 
 
 def particle_event_payload_port_id(field_stable_id: str) -> str:
@@ -119,26 +153,34 @@ def particle_shader_property_port_id(name: str) -> str:
     return f"shader.{str(name).strip()}"
 
 
-def _particle_fragment_shader_catalog():
-    """Return the imported fragment shader schema used by Particle Outputs."""
-    try:
-        from infernux.engine.ui.inspector_shader_utils import (
-            _get_shader_properties_cached,
-            get_shader_candidates,
-        )
+def _particle_fragment_shader_catalog(shader_ids):
+    """Prepare only the shader schemas consumed by this particle asset."""
+    from pathlib import Path
+    from infernux._compiler.shader import _prepare_source
+    from infernux._compiler.shader_parameters import material_properties
+    from infernux.core._shader_catalog import (
+        get_shader_candidates,
+        get_shader_file_path,
+    )
 
-        choices = tuple(
-            (str(label), str(shader_id))
-            for label, shader_id in get_shader_candidates(".frag")
-            if str(shader_id)
-        )
-        properties = {
-            shader_id: tuple(_get_shader_properties_cached(shader_id, ".frag"))
-            for _label, shader_id in choices
-        }
-        return choices, properties
-    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
-        return (("Particle Unlit", "Particle Unlit"),), {"Particle Unlit": ()}
+    choices = tuple(
+        (str(label), str(shader_id))
+        for label, shader_id in get_shader_candidates(".frag", domain="particle")
+        if str(shader_id)
+    )
+    properties = {}
+    for shader_id in sorted(shader_ids):
+        path = get_shader_file_path(shader_id, ".frag")
+        if path is None:
+            raise ValueError(f"Particle output shader is unavailable: {shader_id}")
+        # A graph cook consumes a frozen author declaration, independently of
+        # the Editor facade and its published-material inspection cache.
+        source = Path(path).read_text(encoding="utf-8-sig")
+        schema = json.loads(_prepare_source(source, path, "particle_material_schema", None)[2])
+        if schema["domain"] != "particle":
+            raise ValueError(f"Particle output requires a particle shader: {shader_id}")
+        properties[shader_id] = tuple(material_properties(schema["parameters"]))
+    return choices, properties
 
 
 def _shader_property_default(item: Mapping[str, Any], value_type: TypeRef):
@@ -209,9 +251,18 @@ def particle_graph_node_definitions(asset) -> ParticleGraphNodeDefinitionSet:
     for definition in COMMON_NODE_REGISTRY.definitions():
         registry.register(definition)
 
-    fragment_shader_choices, fragment_shader_properties = (
-        _particle_fragment_shader_catalog()
-    )
+    _output_node_types = {
+        "particle.output.sprite",
+        "particle.output.mesh",
+        "particle.output.ribbon",
+    }
+    shader_ids = {
+        str(node.properties.get("shader", "infernux/particle/unlit")).strip()
+        for emitter in asset.emitters
+        for node in emitter.rendering.nodes
+        if node.type_id in _output_node_types
+    }
+    fragment_shader_choices, fragment_shader_properties = _particle_fragment_shader_catalog(shader_ids)
 
     emitter_choices = tuple(
         (emitter.name, emitter.stable_id) for emitter in asset.emitters
@@ -378,17 +429,13 @@ def particle_graph_node_definitions(asset) -> ParticleGraphNodeDefinitionSet:
     ] = {}
     for emitter in asset.emitters:
         for node in emitter.rendering.nodes:
-            if node.type_id not in {
-                "particle.output.sprite",
-                "particle.output.mesh",
-                "particle.output.ribbon",
-            }:
+            if node.type_id not in _output_node_types:
                 continue
             base = registry.get(node.type_id)
             if base is None:
                 continue
             shader_id = str(
-                node.properties.get("shader", "Particle Unlit")
+                node.properties.get("shader", "infernux/particle/unlit")
             ).strip()
             digest = hashlib.sha256(
                 f"{emitter.stable_id}:{node.uid}:{shader_id}".encode("utf-8")
@@ -818,6 +865,107 @@ def specialize_particle_output_document(document, definitions, emitter_id: str):
     return replace(document, nodes=tuple(nodes)) if changed else document
 
 
+def _named_attribute_set_operation() -> NodeDef:
+    return NodeDef(
+        "particle.attribute.set_named",
+        "Set Attribute",
+        (
+            _exec("in", PortDirection.INPUT),
+            _exec("out", PortDirection.OUTPUT),
+            PortDef(
+                "value",
+                PortDirection.INPUT,
+                type_variable="AttributeType",
+                type_property="value_type",
+                required=False,
+                default=0.0,
+            ),
+        ),
+        (
+            PropertyDef("name", TypeRef(ValueType.STRING), "custom_attr"),
+            PropertyDef("value_type", TypeRef(ValueType.STRING), "f32"),
+            PropertyDef("value_space", TypeRef(ValueType.STRING), "none"),
+            PropertyDef(
+                "composition",
+                TypeRef(ValueType.STRING),
+                "set",
+                ATTRIBUTE_COMPOSITION_CHOICES,
+            ),
+        ),
+        {"particle_hir": "attribute.modify_named"},
+    )
+
+
+def _force_stack_operation() -> NodeDef:
+    properties = (
+        PropertyDef(
+            "gravity",
+            TypeRef(ValueType.VEC3, CoordinateSpace.SIMULATION),
+            [0.0, -9.81, 0.0],
+        ),
+        PropertyDef("drag", TypeRef(ValueType.F32), 0.1),
+        PropertyDef(
+            "vortex_axis",
+            TypeRef(ValueType.VEC3, CoordinateSpace.SIMULATION),
+            [0.0, 1.0, 0.0],
+        ),
+        PropertyDef("vortex_strength", TypeRef(ValueType.F32), 0.0),
+        PropertyDef(
+            "attractor_target",
+            TypeRef(ValueType.VEC3, CoordinateSpace.SIMULATION),
+            [0.0, 0.0, 0.0],
+        ),
+        PropertyDef("attractor_strength", TypeRef(ValueType.F32), 0.0),
+    )
+    return NodeDef(
+        "particle.force.stack",
+        "Force Stack",
+        (
+            _exec("in", PortDirection.INPUT),
+            _exec("out", PortDirection.OUTPUT),
+            *(
+                PortDef(
+                    item.id,
+                    PortDirection.INPUT,
+                    value_type=item.value_type,
+                    required=False,
+                    default=item.default,
+                    display_name=item.id.replace("_", " ").title(),
+                    dimension_policy=PortDimensionPolicy.FIXED,
+                )
+                for item in properties
+            ),
+        ),
+        properties,
+        {"particle_hir": "motion.force_stack"},
+    )
+
+
+def _external_buffer_load() -> NodeDef:
+    return NodeDef(
+        "particle.buffer.load",
+        "Sample External Buffer",
+        (
+            PortDef(
+                "index",
+                PortDirection.INPUT,
+                value_type=TypeRef(ValueType.I32),
+                required=False,
+                default=0,
+                display_name="Index",
+                dimension_policy=PortDimensionPolicy.FIXED,
+            ),
+            PortDef(
+                "value",
+                PortDirection.OUTPUT,
+                value_type=TypeRef(ValueType.VEC4),
+            ),
+        ),
+        (PropertyDef("interface", TypeRef(ValueType.STRING), ""),),
+        {"expression": "load_external_buffer"},
+    )
+
+
 def _attribute_cache_operation() -> NodeDef:
     return NodeDef(
         "particle.attribute.cache",
@@ -1036,6 +1184,22 @@ PARTICLE_NODE_DEFINITIONS = (
         + (_exec("out", PortDirection.OUTPUT),),
         target_opcodes={"particle_hir": "control.join_all"},
     ),
+    NodeDef(
+        "particle.control.merge",
+        "Merge",
+        tuple(
+            PortDef(
+                f"in{index}",
+                PortDirection.INPUT,
+                kind=PortKind.EXEC,
+                display_name=f"In {index + 1}",
+            )
+            for index in range(4)
+        )
+        + (_exec("out", PortDirection.OUTPUT),),
+        target_opcodes={"particle_hir": "control.merge"},
+    ),
+    _named_attribute_set_operation(),
     _attribute_cache_operation(),
     _attribute_operation(
         "particle.attribute.position",
@@ -1052,6 +1216,7 @@ PARTICLE_NODE_DEFINITIONS = (
         [0.0, 1.0, 0.0],
     ),
     _target_position_operation(),
+    _force_stack_operation(),
     _attribute_operation(
         "particle.attribute.lifetime",
         "Lifetime",
@@ -1086,6 +1251,20 @@ PARTICLE_NODE_DEFINITIONS = (
         "attribute.modify_scale",
         TypeRef(ValueType.VEC3),
         [1.0, 1.0, 1.0],
+    ),
+    _attribute_operation(
+        "particle.attribute.custom0",
+        "Custom Data 0",
+        "attribute.modify_custom0",
+        TypeRef(ValueType.VEC4),
+        [0.0, 0.0, 0.0, 0.0],
+    ),
+    _attribute_operation(
+        "particle.attribute.custom1",
+        "Custom Data 1",
+        "attribute.modify_custom1",
+        TypeRef(ValueType.VEC4),
+        [0.0, 0.0, 0.0, 0.0],
     ),
     _attribute_operation(
         "particle.attribute.strip_id",
@@ -1183,7 +1362,7 @@ PARTICLE_NODE_DEFINITIONS = (
         "Sprite Output",
         (_exec("in", PortDirection.INPUT),),
         (
-            PropertyDef("shader", TypeRef(ValueType.STRING), "Particle Unlit"),
+            PropertyDef("shader", TypeRef(ValueType.STRING), "infernux/particle/unlit"),
             PropertyDef("receive_scene_lighting", TypeRef(ValueType.BOOL), False),
             PropertyDef("receive_shadows", TypeRef(ValueType.BOOL), False),
             PropertyDef("soft_particles", TypeRef(ValueType.BOOL), False),
@@ -1211,7 +1390,7 @@ PARTICLE_NODE_DEFINITIONS = (
             ),
         ),
         (
-            PropertyDef("shader", TypeRef(ValueType.STRING), "Particle Unlit"),
+            PropertyDef("shader", TypeRef(ValueType.STRING), "infernux/particle/unlit"),
             PropertyDef("receive_scene_lighting", TypeRef(ValueType.BOOL), False),
             PropertyDef("receive_shadows", TypeRef(ValueType.BOOL), False),
             PropertyDef("cast_shadows", TypeRef(ValueType.BOOL), False),
@@ -1224,7 +1403,7 @@ PARTICLE_NODE_DEFINITIONS = (
         "Ribbon Output",
         (_exec("in", PortDirection.INPUT),),
         (
-            PropertyDef("shader", TypeRef(ValueType.STRING), "Particle Unlit"),
+            PropertyDef("shader", TypeRef(ValueType.STRING), "infernux/particle/unlit"),
             PropertyDef("receive_scene_lighting", TypeRef(ValueType.BOOL), False),
             PropertyDef("receive_shadows", TypeRef(ValueType.BOOL), False),
             PropertyDef("soft_particles", TypeRef(ValueType.BOOL), False),
@@ -1238,6 +1417,7 @@ PARTICLE_NODE_DEFINITIONS = (
     _vector_field_sample(),
     _sdf_sample_distance(),
     _sdf_sample_gradient(),
+    _external_buffer_load(),
     _mesh_sample(),
     NodeDef(
         "particle.attribute.normalized_age",
@@ -1264,10 +1444,12 @@ __all__ = [
     "ATTRIBUTE_COMPOSITION_CHOICES",
     "ATTRIBUTE_NODE_NAMES",
     "ATTRIBUTE_OPERATION_SPECS",
+    "NODE_SEARCH_ALIASES",
     "PARTICLE_NODE_DEFINITIONS",
     "PARTICLE_EVENT_ACTIVE_TYPE_ID",
     "PARTICLE_EVENT_TRIGGER_TYPE_ID",
     "ParticleGraphNodeDefinitionSet",
+    "node_search_aliases",
     "particle_event_payload_port_id",
     "particle_event_node_definition",
     "particle_graph_node_definitions",

@@ -3,8 +3,10 @@
 #include "VkDeviceContext.h"
 
 #include <core/error/InxError.h>
+#include <function/renderer/host/RendererBackendHost.h>
 
 #include <algorithm>
+#include <chrono>
 #include <new>
 #include <stdexcept>
 
@@ -97,6 +99,10 @@ void VulkanQueueManager::Destroy() noexcept
                     vkDestroyFence(m_device, fence, nullptr);
             }
         }
+        for (const auto &receipt : m_workCompletions)
+            receipt->Resolve(false);
+        m_workCompletions.clear();
+        m_workObservation = uint64_t(-1);
         m_graphicsFrameFences.clear();
         m_deviceId = rhi::InvalidDeviceId;
         m_device = VK_NULL_HANDLE;
@@ -161,6 +167,12 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
 VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const VkSubmitInfo *submits, uint32_t count,
                                             VkFence fence) noexcept
 {
+    return SubmitReserved(ticket, submits, count, fence, nullptr);
+}
+
+VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const VkSubmitInfo *submits, uint32_t count,
+                                            VkFence fence, const uint8_t *completionSignals) noexcept
+{
     std::unique_lock lock(m_mutex);
     if (!ticket.IsValid() || ticket.device != m_deviceId || ticket.queue == rhi::QueueRole::Count || !submits ||
         count == 0)
@@ -190,6 +202,8 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
             ownedSubmits.assign(submits, submits + count);
             ownedSync.resize(count);
             for (uint32_t index = 0; index < count; ++index) {
+                if (completionSignals && !completionSignals[index] && index + 1 < count)
+                    continue;
                 auto &submit = ownedSubmits[index];
                 auto &sync = ownedSync[index];
                 if (submit.pNext) {
@@ -229,8 +243,12 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
     } catch (const std::bad_alloc &) {
         result = VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS) {
+        std::unique_lock presentLock(m_presentMutex, std::defer_lock);
+        if (ticket.queue == rhi::QueueRole::Present && HasIndependentPresentationQueueLocked())
+            presentLock.lock();
         result = vkQueueSubmit(queue.queue, count, submits, fence);
+    }
     queue.nextSubmissionSerial += count;
     if (result == VK_SUCCESS) {
         queue.lastSubmitted = queue.nextSubmissionSerial - 1;
@@ -244,13 +262,55 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
     return result;
 }
 
-VkResult VulkanQueueManager::Present(const VkPresentInfoKHR &presentInfo) noexcept
+bool VulkanQueueManager::HasIndependentPresentationQueueLocked() const noexcept
+{
+    const auto lane = LaneIndex(rhi::QueueRole::Present);
+    return m_queues[lane].queue != VK_NULL_HANDLE && lane != LaneIndex(rhi::QueueRole::Graphics) &&
+           lane != LaneIndex(rhi::QueueRole::Compute) && lane != LaneIndex(rhi::QueueRole::Transfer);
+}
+
+bool VulkanQueueManager::HasIndependentPresentationQueue() const noexcept
 {
     std::lock_guard lock(m_mutex);
+    return HasIndependentPresentationQueueLocked();
+}
+
+VkResult VulkanQueueManager::Present(const VkPresentInfoKHR &presentInfo, rhi::PresentationCallTiming *timing) noexcept
+{
+    using Clock = std::chrono::steady_clock;
+    const auto lockStart = timing ? Clock::now() : Clock::time_point{};
+    std::unique_lock lock(m_mutex);
     const auto &queue = m_queues[LaneIndex(rhi::QueueRole::Present)];
     if (m_device == VK_NULL_HANDLE || queue.queue == VK_NULL_HANDLE)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return vkQueuePresentKHR(queue.queue, &presentInfo);
+    const auto handle = queue.queue;
+    const auto device = m_device;
+    const auto timeline = m_queues[LaneIndex(rhi::QueueRole::Graphics)].timeline;
+    const auto callDriver = [&] {
+        if (!timing)
+            return vkQueuePresentKHR(handle, &presentInfo);
+        const auto acquired = Clock::now();
+        const auto completedGraphics = [&] {
+            uint64_t completed = 0;
+            return timeline != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(device, timeline, &completed) == VK_SUCCESS
+                       ? completed
+                       : UINT64_MAX;
+        };
+        timing->completedGraphicsBefore = completedGraphics();
+        const auto driverStart = Clock::now();
+        const auto result = vkQueuePresentKHR(handle, &presentInfo);
+        const auto end = Clock::now();
+        timing->completedGraphicsAfter = completedGraphics();
+        timing->queueLockNs = std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - lockStart).count();
+        timing->driverNs = std::chrono::duration_cast<std::chrono::nanoseconds>(end - driverStart).count();
+        return result;
+    };
+    if (HasIndependentPresentationQueueLocked()) {
+        std::lock_guard presentLock(m_presentMutex);
+        lock.unlock();
+        return callDriver();
+    }
+    return callDriver();
 }
 
 VkResult VulkanQueueManager::WaitIdleForPresentation() noexcept
@@ -295,6 +355,11 @@ VkResult VulkanQueueManager::WaitIdleQueues(const std::array<rhi::QueueRole, 4> 
     });
     if (m_device == VK_NULL_HANDLE)
         return VK_ERROR_DEVICE_LOST;
+
+    std::unique_lock presentLock(m_presentMutex, std::defer_lock);
+    const auto rolesEnd = roles.begin() + static_cast<std::ptrdiff_t>(roleCount);
+    if (std::find(roles.begin(), rolesEnd, rhi::QueueRole::Present) != rolesEnd)
+        presentLock.lock();
 
     std::array<VkQueue, 4> drained{};
     size_t drainedCount = 0;
@@ -481,6 +546,89 @@ void VulkanQueueManager::CompleteCompletionEpochLocked(rhi::SubmissionSerial epo
     }
 }
 
+void VulkanQueueManager::ReserveWorkCompletions(size_t additional)
+{
+    std::lock_guard lock(m_mutex);
+    m_workCompletions.reserve(m_workCompletions.size() + additional);
+}
+
+void VulkanQueueManager::WatchWorkCompletion(rhi::SubmissionTicket ticket,
+                                             std::shared_ptr<rhi::WorkCompletionReceipt> receipt)
+{
+    std::lock_guard lock(m_mutex);
+    if (!receipt || !ticket.IsValid() || ticket.device != m_deviceId || ticket.queue >= rhi::QueueRole::Count)
+        throw std::invalid_argument("Work receipt requires its actual device/queue ticket");
+    const auto &queue = m_queues[LaneIndex(ticket.queue)];
+    const auto accepted = std::lower_bound(queue.accepted.begin(), queue.accepted.end(), ticket.serial,
+                                           [](const auto &range, auto serial) { return range.last < serial; });
+    if (accepted == queue.accepted.end() || ticket.serial < accepted->first)
+        throw std::invalid_argument("Unaccepted reservation cannot publish a work receipt");
+    if (m_workCompletions.size() == m_workCompletions.capacity())
+        throw std::logic_error("Work receipt metadata was not reserved before submission");
+    receipt->submission = ticket;
+    m_workCompletions.push_back(std::move(receipt));
+}
+
+void VulkanQueueManager::FailWorkCompletions() noexcept
+{
+    std::lock_guard lock(m_mutex);
+    for (const auto &receipt : m_workCompletions)
+        receipt->Resolve(false);
+    m_workCompletions.clear();
+}
+
+void VulkanQueueManager::ObserveWorkCompletions(uint64_t opportunity)
+{
+    std::lock_guard lock(m_mutex);
+    if (opportunity != 0 && m_workObservation == opportunity)
+        return;
+    if (opportunity != 0)
+        m_workObservation = opportunity;
+    std::array<bool, static_cast<size_t>(rhi::QueueRole::Count)> queried{}, failed{};
+    std::array<uint64_t, static_cast<size_t>(rhi::QueueRole::Count)> values{};
+    for (auto it = m_workCompletions.begin(); it != m_workCompletions.end();) {
+        auto &receipt = **it;
+        const auto lane = LaneIndex(receipt.submission.queue);
+        const auto &queue = m_queues[lane];
+        if (!queried[lane]) {
+            queried[lane] = true;
+            failed[lane] = queue.timeline == VK_NULL_HANDLE ||
+                           vkGetSemaphoreCounterValue(m_device, queue.timeline, &values[lane]) != VK_SUCCESS;
+        }
+        if (failed[lane] || values[lane] >= receipt.submission.serial)
+            receipt.Resolve(!failed[lane]);
+        if (receipt.IsSettled())
+            it = m_workCompletions.erase(it);
+        else
+            ++it;
+    }
+}
+
+bool VulkanQueueManager::WaitWorkCompletion(rhi::SubmissionTicket ticket, uint64_t timeoutNanoseconds)
+{
+    VkDevice device = VK_NULL_HANDLE;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_device == VK_NULL_HANDLE || !ticket.IsValid() || ticket.device != m_deviceId ||
+            ticket.queue >= rhi::QueueRole::Count)
+            return false;
+        const auto &queue = m_queues[LaneIndex(ticket.queue)];
+        if (queue.completed >= ticket.serial)
+            return true;
+        if (queue.timeline == VK_NULL_HANDLE || ticket.serial > queue.lastSubmitted)
+            return false;
+        device = m_device;
+        timeline = queue.timeline;
+    }
+    const uint64_t value = ticket.serial;
+    VkSemaphoreWaitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    waitInfo.semaphoreCount = 1;
+    waitInfo.pSemaphores = &timeline;
+    waitInfo.pValues = &value;
+    return vkWaitSemaphores(device, &waitInfo, timeoutNanoseconds) == VK_SUCCESS;
+}
+
 VulkanQueueManager::QueueSnapshot VulkanQueueManager::GetSnapshot(rhi::QueueRole role) const noexcept
 {
     std::lock_guard lock(m_mutex);
@@ -491,7 +639,7 @@ VulkanQueueManager::QueueSnapshot VulkanQueueManager::GetSnapshot(rhi::QueueRole
             queue.lastReserved, queue.lastSubmitted, queue.completed};
 }
 
-bool VulkanQueueManager::PollFrameCompletion(uint32_t frameSlot)
+bool VulkanQueueManager::PollFrameCompletion(uint32_t frameSlot, uint64_t timeoutNanoseconds)
 {
     std::lock_guard lock(m_mutex);
     if (frameSlot >= m_graphicsFrameSlots.size())
@@ -500,8 +648,10 @@ bool VulkanQueueManager::PollFrameCompletion(uint32_t frameSlot)
     if (!slot.terminalTicket.IsValid() || slot.completionEpoch <= m_completedCompletionEpoch ||
         m_completedOutOfOrderEpochs.count(slot.completionEpoch))
         return false;
-    const auto status = vkGetFenceStatus(m_device, m_graphicsFrameFences[frameSlot]);
-    if (status == VK_NOT_READY)
+    const auto status = timeoutNanoseconds ? vkWaitForFences(m_device, 1, &m_graphicsFrameFences[frameSlot], VK_TRUE,
+                                                             timeoutNanoseconds)
+                                           : vkGetFenceStatus(m_device, m_graphicsFrameFences[frameSlot]);
+    if (status == VK_NOT_READY || status == VK_TIMEOUT)
         return false;
     if (status != VK_SUCCESS)
         throw std::runtime_error("Graphics completion fence query failed");

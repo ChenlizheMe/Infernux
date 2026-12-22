@@ -3,11 +3,17 @@
 #include "ComponentFactory.h"
 #include "GameObject.h"
 #include "RectTransformLayout.h"
+#include "Rigidbody.h"
+#include "RuntimeWorld.h"
 #include "Scene.h"
 #include "SceneManager.h"
 #include "TransformECSStore.h"
 #include "core/math/TransformMatrix.h"
 #include "core/math/TransformVectorMath.h"
+#include "physics/JoltCpuScene.h"
+#include "physics/PhysicsDomain.h"
+#include "physics/PhysicsECSStore.h"
+#include "physics/PhysicsWorld.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -90,19 +96,219 @@ const bool registeredTransform = ComponentFactory::Register(
     Transform::GetTypeConstraints(), DescribeTransform);
 } // namespace
 
-Transform::Transform() : m_ecsHandle(TransformECSStore::Instance().Allocate(this))
+Transform::Transform() : m_store(&TransformECSStore::Instance()), m_ecsHandle(m_store->Allocate(this))
 {
 }
 
 Transform::~Transform()
 {
     SceneManager::Instance().ForgetSkeletonBone(this);
-    TransformECSStore::Instance().Release(m_ecsHandle);
+    m_store->Release(m_ecsHandle);
+}
+
+void Transform::MigrateToStore(TransformECSStore &targetStore)
+{
+    if (m_store == &targetStore)
+        return;
+    TransformECSStore &oldStore = *m_store;
+    const auto src = oldStore.GetSnapshot(m_ecsHandle);
+    const auto newHandle = targetStore.Allocate(this);
+
+    TransformECSData dst = src;
+    dst.owner = this;
+    dst.dirty = true;
+    dst.worldMatrixDirty = true;
+    targetStore.SetSnapshot(newHandle, dst);
+    oldStore.MoveRectLayoutTo(m_ecsHandle, targetStore, newHandle);
+    oldStore.Release(m_ecsHandle);
+    m_store = &targetStore;
+    m_ecsHandle = newHandle;
+    if (m_gameObject) {
+        if (auto *parentObj = m_gameObject->GetParent()) {
+            if (auto *parentTf = parentObj->GetTransform(); parentTf && &parentTf->Store() == &targetStore) {
+                targetStore.SetParentLink(newHandle, parentTf->GetECSHandle());
+            }
+        }
+        for (size_t i = 0; i < m_gameObject->GetChildCount(); ++i) {
+            if (auto *childObj = m_gameObject->GetChild(i)) {
+                if (auto *childTf = childObj->GetTransform(); childTf && &childTf->Store() == &targetStore) {
+                    targetStore.SetParentLink(childTf->GetECSHandle(), newHandle);
+                }
+            }
+        }
+    }
+    if (m_store->GetRectLayout(m_ecsHandle))
+        RectTransformLayout::RefreshSubtree(this);
+}
+
+void Transform::EnsureCpuPhysicsPose() const
+{
+    if (!m_store->IsPhysicsPoseReadSuppressed())
+        PhysicsWorld::Instance().EnsureCpuPhysicsPose(*const_cast<Transform *>(this));
+}
+
+bool Transform::HasSimulatedLocalPose() const
+{
+    const auto *body = m_gameObject ? m_gameObject->GetComponent<Rigidbody>() : nullptr;
+    if (!body || !body->IsEnabled() || body->GetBodyId() == UINT32_MAX)
+        return false;
+    const auto &store = body->Store();
+    const auto actor = store.GetRigidbody(body->GetECSHandle()).actorHandle;
+    return store.GetActor(actor).runtimeWorld->simulation.isPlaying;
+}
+
+void PhysicsWorld::EnsureCpuPhysicsPose(Transform &requested)
+{
+    requested.ResolveCpuPhysicsPose(*this, false);
+}
+
+void PhysicsWorld::MaterializeCpuPoseForRelease(Transform &requested)
+{
+    requested.ResolveCpuPhysicsPose(*this, true);
+}
+
+void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
+{
+    auto &transforms = *m_store;
+    if (!world.IsInitialized() || (!release && transforms.IsPhysicsPoseReadSuppressed()))
+        return;
+
+    auto *object = GetGameObject();
+    const auto *initialScene = object ? object->GetScene() : nullptr;
+    auto *ownerWorld = initialScene ? initialScene->GetRuntimeWorld() : nullptr;
+    if (!release && ownerWorld && ownerWorld->GetPhysicsBackend() == PhysicsBackend::CPU)
+        return; // CPU Fixed publishes Transform before this pose can be consumed.
+
+    auto &physics = ownerWorld ? *ownerWorld->stores.physics : PhysicsECSStore::Instance();
+    auto actorHandle = physics.FindActor(object);
+    while (object && !physics.IsValid(actorHandle)) {
+        object = object->GetParent();
+        actorHandle = physics.FindActor(object);
+    }
+    if (!object || !physics.IsValid(actorHandle))
+        return;
+    const WorldExecutionScope ownerScope(physics.GetActor(actorHandle).runtimeWorld);
+    auto *body = physics.GetActor(actorHandle).rigidbody;
+    if (!body || object->IsDestroying() || physics.GetActor(actorHandle).bodyId == UINT32_MAX ||
+        (!release && (!body->IsEnabled() || physics.GetActor(actorHandle).sceneSuspended)))
+        return;
+    // Ordinary and editor-only transforms have no simulated pose. Resolve that
+    // dependency before consulting lifecycle state: the editor camera itself is
+    // initialized while SceneManager's singleton is still being constructed.
+    if (!SceneManager::Instance().IsPlaying())
+        return;
+    const auto bodyHandle = body->GetECSHandle();
+    const auto bodyId = physics.GetActor(actorHandle).bodyId;
+    auto *target = object->GetTransform();
+    const auto *entry = world.FindBodyRegistration(bodyId);
+    const bool nativeCpu = entry && entry->backend == PhysicsWorld::Backend::Cpu;
+    auto &domain = world.CurrentDomain();
+    if (nativeCpu && !release)
+        return;
+    // Independent physical children retain their world pose. Resolve only
+    // their physical ancestors needed for world-to-local conversion.
+    if (auto *parent = target->GetParentTransformSafe()) {
+        if (release)
+            parent->ResolveCpuPhysicsPose(world, true);
+        else
+            parent->EnsureCpuPhysicsPose();
+    }
+
+    if (!entry || entry->rigidbody != bodyHandle)
+        return;
+    if (nativeCpu) {
+        // A detach can precede Transform publication. Sample the accepted
+        // pose after any sealed Fixed, without admitting the next CPU prefix.
+        if (domain.stepPending && domain.solverStarted && !domain.stepCompleted)
+            world.CompleteDomainStep(domain);
+        if (!domain.cpuScene || !domain.cpuScene->HasBody(bodyId))
+            return;
+    }
+
+    const auto generation = world.GetQueryGeneration();
+    const auto epoch = SceneManager::Instance().GetSimulationEpoch();
+    if (!release && !world.HasPendingStep() && !world.HasPendingControl() &&
+        target->m_cpuPhysicsPoseGeneration == generation && target->m_cpuPhysicsPoseBodyId == bodyId &&
+        target->m_cpuPhysicsPoseEpoch == epoch)
+        return;
+
+    const auto transformHandle = target->GetECSHandle();
+    const auto authoredBefore = transforms.GetAuthoredPoseRevision(transformHandle);
+    const auto &before = physics.GetRigidbody(bodyHandle);
+    const bool positionAuthored = authoredBefore[0] != before.lastAuthoredPoseRevision[0];
+    const bool rotationAuthored = authoredBefore[1] != before.lastAuthoredPoseRevision[1];
+    // Ancestor/scale/reparent writes need the same protection as local pose
+    // writes; their world interpretation is not encoded by two local counters.
+    const auto &currentBefore = physics.GetActor(actorHandle);
+    const bool hierarchyAuthored = (currentBefore.centerTransformDirty || currentBefore.shapeTransformDirty) &&
+                                   !positionAuthored && !rotationAuthored;
+
+    constexpr auto fields = static_cast<PhysicsStateFields>(static_cast<uint32_t>(PhysicsStateFields::Position) |
+                                                            static_cast<uint32_t>(PhysicsStateFields::Rotation));
+    const auto sample = [&] {
+        TransformECSStore::PhysicsPoseReadScope reading(transforms);
+        if (nativeCpu)
+            return domain.cpuScene->ReadMotionState(bodyId, fields);
+        return world.GetBodyMotionState(bodyId, fields);
+    }();
+    // Completing the query may also publish an authored parent boundary.
+    // Rebase against that parent before caching this independent body's local
+    // pose, otherwise the parent's subsequent lazy read would move it twice.
+    if (auto *parent = target->GetParentTransformSafe()) {
+        if (release)
+            parent->ResolveCpuPhysicsPose(world, true);
+        else
+            parent->EnsureCpuPhysicsPose();
+    }
+    if (!physics.IsValid(actorHandle) || !physics.IsValid(bodyHandle) || !transforms.IsValid(transformHandle) ||
+        physics.GetActor(actorHandle).bodyId != bodyId)
+        return;
+    TransformECSStore::PhysicsPoseReadScope applying(transforms);
+    const auto authoredAfter = transforms.GetAuthoredPoseRevision(transformHandle);
+    const auto &after = physics.GetRigidbody(bodyHandle);
+    const auto &currentActor = physics.GetActor(actorHandle);
+    // The query can complete an old target or accept a newer one. Read live
+    // guards only after the query and the second parent-pose resolution.
+    const bool pendingPosition = body->HasPendingPhysicsTarget(static_cast<uint8_t>(PhysicsTargetChannels::Position));
+    const bool pendingRotation = body->HasPendingPhysicsTarget(static_cast<uint8_t>(PhysicsTargetChannels::Rotation));
+    const bool hierarchyPending =
+        hierarchyAuthored && (currentActor.centerTransformDirty || currentActor.shapeTransformDirty);
+    const bool applyPosition = !pendingPosition && !hierarchyPending && authoredAfter[0] == authoredBefore[0] &&
+                               (!positionAuthored || after.lastAuthoredPoseRevision[0] == authoredAfter[0]);
+    const bool applyRotation = !pendingRotation && !hierarchyPending && authoredAfter[1] == authoredBefore[1] &&
+                               (!rotationAuthored || after.lastAuthoredPoseRevision[1] == authoredAfter[1]);
+    const auto position = applyPosition ? sample.position : target->GetWorldPosition();
+    const auto rotation = applyRotation ? sample.rotation : target->GetWorldRotation();
+    if (applyPosition || applyRotation) {
+        const bool ancestorMoved = (applyPosition && position != target->GetWorldPosition()) ||
+                                   (applyRotation && rotation != target->GetWorldRotation());
+        target->ApplyWorldPoseFromPhysics(position, rotation, applyRotation);
+        body->CacheCpuPhysicsPose(target->GetWorldPosition(), target->GetWorldRotation(), applyPosition, applyRotation);
+        if (ancestorMoved)
+            world.RebaseCpuPoseDescendants(*object);
+    }
+    if (release && (hierarchyPending || pendingPosition || pendingRotation || (positionAuthored && !applyPosition) ||
+                    (rotationAuthored && !applyRotation))) {
+        // A disabled body can leave a collider-only actor behind. Preserve its
+        // unconsumed CPU author channels, but compare their next static update
+        // against actual device state rather than the older CPU sample.
+        auto &handoff = physics.GetActor(actorHandle);
+        if (hierarchyPending || pendingPosition || (positionAuthored && !applyPosition))
+            handoff.lastSyncedPos = sample.position;
+        if (hierarchyPending || pendingRotation || (rotationAuthored && !applyRotation))
+            handoff.lastSyncedRot = sample.rotation;
+        physics.MarkAuthoredHierarchyDirty(object,
+                                           pendingRotation || (rotationAuthored && !applyRotation) ||
+                                               (hierarchyPending && (currentActor.ancestorPoseChannels & 2u) != 0));
+    }
+    target->m_cpuPhysicsPoseGeneration = world.GetQueryGeneration();
+    target->m_cpuPhysicsPoseBodyId = bodyId;
+    target->m_cpuPhysicsPoseEpoch = epoch;
 }
 
 void Transform::SetLocalEulerAngles(const glm::vec3 &euler)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     store.SetLocalEulerAngles(m_ecsHandle, euler);
     store.SetLocalRotation(m_ecsHandle, NormalizeStoredRotation(EulerYXZToQuat(euler)));
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
@@ -113,13 +319,14 @@ void Transform::SetLocalEulerAngles(const glm::vec3 &euler)
 
 void Transform::SetLocalRotation(const glm::quat &rotation)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     const auto normalized = NormalizeStoredRotation(rotation);
-    if (GetLocalRotation() == normalized)
+    if (!store.HasFrameCacheWorldRotationOverride(m_ecsHandle) && store.GetLocalRotation(m_ecsHandle) == normalized &&
+        !HasSimulatedLocalPose())
         return;
+    store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(normalized, store.GetLocalEulerAngles(m_ecsHandle)));
     store.SetLocalRotation(m_ecsHandle, normalized);
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-    store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(normalized, store.GetLocalEulerAngles(m_ecsHandle)));
     store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
     store.SetDirty(m_ecsHandle, true);
     InvalidateWorldMatrix(true);
@@ -155,32 +362,30 @@ void Transform::SetWorldPosition(const glm::vec3 &worldPos)
 {
     if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z))
         return;
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     if (store.GetRectLayout(m_ecsHandle)) {
         const auto *parent = GetParentTransformSafe();
         SetLocalPosition(parent ? parent->InverseTransformPoint(worldPos) : worldPos);
         return;
     }
     if (store.IsFrameCacheActiveFor(m_ecsHandle)) {
-        store.SetCachedWorldPosition(m_ecsHandle.index, worldPos);
+        // Preserve the local pose resolved against the parent at this call.
+        store.SetCachedAuthoredWorldPosition(m_ecsHandle.index, worldPos);
         return;
     }
 
-    store.RecordLocalPoseWrite(m_ecsHandle, true, false);
-
     Transform *parentTransform = GetParentTransformSafe();
-    if (!parentTransform) {
-        store.SetLocalPosition(m_ecsHandle, worldPos);
-    } else {
-        store.SetLocalPosition(m_ecsHandle, parentTransform->InverseTransformPoint(worldPos));
-    }
+    const auto local = parentTransform ? parentTransform->InverseTransformPoint(worldPos) : worldPos;
+    store.RecordLocalPoseWrite(m_ecsHandle, true, false);
+    store.SetLocalPosition(m_ecsHandle, local);
     store.SetDirty(m_ecsHandle, true);
     InvalidateWorldMatrix(false);
 }
 
 void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::quat &worldRot, bool applyRotation)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
+    TransformECSStore::PhysicsPoseReadScope applying(store);
     if (store.IsFrameCacheActiveFor(m_ecsHandle)) {
         store.SetCachedWorldPoseFromPhysics(m_ecsHandle.index, worldPos, glm::normalize(worldRot), applyRotation);
         SceneManager::Instance().NotifySkeletonBoneChanged(this);
@@ -197,16 +402,7 @@ void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::
     if (applyRotation) {
         const glm::quat safeWorldRot = glm::normalize(worldRot);
         const glm::quat localRot = WorldRotationToLocal(safeWorldRot);
-        store.SetLocalRotation(m_ecsHandle, localRot);
-        store.SetLocalEulerAngles(m_ecsHandle,
-                                  ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)));
-        if (store.GetHasCachedWorldEulerAngles(m_ecsHandle)) {
-            store.SetCachedWorldEulerAngles(
-                m_ecsHandle, ExtractEulerAnglesNear(safeWorldRot, store.GetCachedWorldEulerAngles(m_ecsHandle)));
-        } else {
-            store.SetCachedWorldEulerAngles(m_ecsHandle, ExtractEulerAngles(safeWorldRot));
-            store.SetHasCachedWorldEulerAngles(m_ecsHandle, true);
-        }
+        store.SetLocalRotationFromPhysics(m_ecsHandle, localRot);
     }
 
     store.SetDirty(m_ecsHandle, true);
@@ -220,10 +416,10 @@ void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::
 
 const glm::mat4 &Transform::GetWorldMatrix() const
 {
-    auto &store = TransformECSStore::Instance();
-    if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldPoseOverride(m_ecsHandle)) {
-        return store.ComposeFrameCacheWorldMatrix(m_ecsHandle, this);
-    }
+    EnsureCpuPhysicsPose();
+    auto &store = *m_store;
+    // Staged world writes invalidate this matrix and its descendants. The
+    // local getters retain the existing affine interpretation of those writes.
     if (!store.GetWorldMatrixDirty(m_ecsHandle)) {
         return store.GetCachedWorldMatrix(m_ecsHandle);
     }
@@ -247,7 +443,7 @@ const glm::mat4 &Transform::GetWorldMatrix() const
 
 void Transform::InvalidateWorldMatrix(bool clearWorldEulerExact) const
 {
-    TransformECSStore::Instance().InvalidateSubtree(const_cast<Transform *>(this), clearWorldEulerExact);
+    m_store->InvalidateSubtree(const_cast<Transform *>(this), clearWorldEulerExact);
 }
 
 // ============================================================================
@@ -256,7 +452,8 @@ void Transform::InvalidateWorldMatrix(bool clearWorldEulerExact) const
 
 glm::quat Transform::GetWorldRotation() const
 {
-    auto &store = TransformECSStore::Instance();
+    EnsureCpuPhysicsPose();
+    auto &store = *m_store;
     if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldRotationOverride(m_ecsHandle)) {
         return store.GetCachedWorldRotation(m_ecsHandle.index);
     }
@@ -266,9 +463,10 @@ glm::quat Transform::GetWorldRotation() const
 
 glm::quat Transform::GetLocalRotation() const
 {
-    auto &store = TransformECSStore::Instance();
+    EnsureCpuPhysicsPose();
+    auto &store = *m_store;
     if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldRotationOverride(m_ecsHandle))
-        return WorldRotationToLocal(store.GetCachedWorldRotation(m_ecsHandle.index));
+        return store.GetFrameDerivedLocalRotation(m_ecsHandle.index);
     return store.GetLocalRotation(m_ecsHandle);
 }
 
@@ -292,15 +490,16 @@ glm::quat Transform::WorldRotationToLocal(const glm::quat &world) const
 
 void Transform::SetWorldRotation(const glm::quat &worldRot)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     const glm::quat newLocalRot = NormalizeStoredRotation(WorldRotationToLocal(worldRot));
-
-    if (GetLocalRotation() == newLocalRot)
+    if (!store.HasFrameCacheWorldRotationOverride(m_ecsHandle) && store.GetLocalRotation(m_ecsHandle) == newLocalRot &&
+        !HasSimulatedLocalPose())
         return;
+
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
 
-    store.SetLocalRotation(m_ecsHandle, newLocalRot);
     store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newLocalRot, store.GetLocalEulerAngles(m_ecsHandle)));
+    store.SetLocalRotation(m_ecsHandle, newLocalRot);
     if (store.GetHasCachedWorldEulerAngles(m_ecsHandle)) {
         store.SetCachedWorldEulerAngles(m_ecsHandle,
                                         ExtractEulerAnglesNear(worldRot, store.GetCachedWorldEulerAngles(m_ecsHandle)));
@@ -314,7 +513,8 @@ void Transform::SetWorldRotation(const glm::quat &worldRot)
 
 glm::vec3 Transform::GetWorldEulerAngles() const
 {
-    auto &store = TransformECSStore::Instance();
+    EnsureCpuPhysicsPose();
+    auto &store = *m_store;
 
     // If world euler was set directly (not via quaternion), return the exact value
     if (store.GetWorldEulerExact(m_ecsHandle)) {
@@ -336,27 +536,24 @@ void Transform::SetWorldEulerAngles(const glm::vec3 &euler)
 {
     const glm::quat localRot = NormalizeStoredRotation(WorldRotationToLocal(EulerYXZToQuat(euler)));
 
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
 
     Transform *parentTransform = GetParentTransformSafe();
+    const auto localEuler =
+        parentTransform ? ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)) : euler;
 
-    // Exact Euler authoring is metadata. Only a changed quaternion publishes
-    // geometry or invalidates descendants; repeated Euler writes keep their
-    // representation without manufacturing another pose commit.
-    if (GetLocalRotation() != localRot) {
+    // Stored equality is sufficient only for a CPU-authored pose. A simulated
+    // body may already have rotated away from that stored value on the device.
+    if (store.GetLocalRotation(m_ecsHandle) != localRot || store.HasFrameCacheWorldRotationOverride(m_ecsHandle) ||
+        HasSimulatedLocalPose()) {
         store.RecordLocalPoseWrite(m_ecsHandle, false, true);
         store.SetLocalRotation(m_ecsHandle, localRot);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
     }
-    if (!parentTransform) {
-        store.SetLocalEulerAngles(m_ecsHandle, euler); // root: local == world, store exact
-    } else {
-        store.SetLocalEulerAngles(m_ecsHandle,
-                                  ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)));
-    }
+    store.SetLocalEulerAngles(m_ecsHandle, localEuler);
 
-    // Set exact world euler AFTER InvalidateWorldMatrix so the cascade doesn't clear it
+    // Restore the exact world Euler angles after invalidation clears the cache.
     store.SetCachedWorldEulerAngles(m_ecsHandle, euler);
     store.SetHasCachedWorldEulerAngles(m_ecsHandle, true);
     store.SetWorldEulerExact(m_ecsHandle, true);
@@ -379,20 +576,17 @@ glm::vec3 Transform::GetWorldScale() const
 
 void Transform::SetWorldScale(const glm::vec3 &worldScale)
 {
-    auto &store = TransformECSStore::Instance();
     Transform *parentTransform = GetParentTransformSafe();
     if (!parentTransform) {
-        store.SetLocalScale(m_ecsHandle, worldScale);
+        SetLocalScale(worldScale);
     } else {
         glm::vec3 parentScale = parentTransform->GetWorldScale();
         glm::vec3 local;
         local.x = (std::abs(parentScale.x) > 1e-6f) ? worldScale.x / parentScale.x : worldScale.x;
         local.y = (std::abs(parentScale.y) > 1e-6f) ? worldScale.y / parentScale.y : worldScale.y;
         local.z = (std::abs(parentScale.z) > 1e-6f) ? worldScale.z / parentScale.z : worldScale.z;
-        store.SetLocalScale(m_ecsHandle, local);
+        SetLocalScale(local);
     }
-    store.SetDirty(m_ecsHandle, true);
-    InvalidateWorldMatrix(false);
 }
 
 // ============================================================================
@@ -593,19 +787,14 @@ glm::vec3 Transform::InverseTransformVector(const glm::vec3 &vector) const
 
 glm::mat4 Transform::GetWorldToLocalMatrix() const
 {
-    const auto &store = TransformECSStore::Instance();
-    const bool worldOverride =
-        store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldPoseOverride(m_ecsHandle);
-    // Physics world overrides are published as world TRS by GetWorldMatrix;
-    // authored poses retain the full hierarchy, including nonuniform scale.
-    const glm::vec3 position = worldOverride ? GetWorldPosition() : GetLocalPosition();
-    const glm::quat rotation = worldOverride ? glm::normalize(GetWorldRotation()) : GetLocalRotation();
-    const glm::vec3 scale = worldOverride ? GetWorldScale() : GetLocalScale();
+    const glm::vec3 position = GetLocalPosition();
+    const glm::quat rotation = GetLocalRotation();
+    const glm::vec3 scale = GetLocalScale();
     const auto inverse =
         transform_math::InverseTRS({position.x, position.y, position.z},
                                    {rotation.x, rotation.y, rotation.z, rotation.w}, {scale.x, scale.y, scale.z});
     const Transform *parent = GetParentTransformSafe();
-    if (!worldOverride && parent) {
+    if (parent) {
         const glm::mat4 parentInverse = parent->GetWorldToLocalMatrix();
         return ComposeAffineMatrices(inverse.data(), glm::value_ptr(parentInverse));
     }
@@ -675,7 +864,7 @@ nlohmann::json Transform::SerializeDocument() const
 
     // Position
     glm::vec3 pos = GetLocalPosition();
-    const auto *rectState = TransformECSStore::Instance().GetRectLayout(m_ecsHandle);
+    const auto *rectState = m_store->GetRectLayout(m_ecsHandle);
     if (rectState && (rectState->drive || rectState->drivenParent)) {
         const auto authored = rectState->AuthoringLocalPosition();
         pos.x = authored[0];
@@ -691,7 +880,7 @@ nlohmann::json Transform::SerializeDocument() const
     glm::vec3 scale = GetLocalScale();
     j["scale"] = {scale.x, scale.y, scale.z};
 
-    if (const auto *layout = TransformECSStore::Instance().GetRectLayout(m_ecsHandle)) {
+    if (const auto *layout = m_store->GetRectLayout(m_ecsHandle)) {
         const auto spec = layout->AuthoringSpec();
         j["rect_layout"] = {{"anchor_min", spec.anchorMin},
                             {"anchor_max", spec.anchorMax},
@@ -737,14 +926,14 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
             return false;
         }
 
+        auto &store = *m_store;
         if (!j.contains("rect_layout"))
-            TransformECSStore::Instance().DisableRectLayout(m_ecsHandle);
+            store.DisableRectLayout(m_ecsHandle);
         SetLocalPosition(j["position"][0].get<float>(), j["position"][1].get<float>(), j["position"][2].get<float>());
         SetLocalEulerAngles(j["rotation"][0].get<float>(), j["rotation"][1].get<float>(),
                             j["rotation"][2].get<float>());
         SetLocalScale(j["scale"][0].get<float>(), j["scale"][1].get<float>(), j["scale"][2].get<float>());
 
-        auto &store = TransformECSStore::Instance();
         if (j.contains("rect_layout")) {
             auto &state = store.EnableRectLayout(m_ecsHandle);
             state.drive.reset();
@@ -757,7 +946,7 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
             spec.pivot = layout["pivot"].get<ui::RectPoint>();
             spec.sizeDelta = layout["size_delta"].get<ui::RectPoint>();
             spec.anchoredPosition = layout["anchored_position"].get<ui::RectPoint>();
-            store.MarkRectLayoutInputChanged();
+            store.MarkRectLayoutInputChanged(m_ecsHandle);
             RectTransformLayout::RefreshSubtree(this);
         } else {
             // Removing a rectangle also removes its direct children's parent
@@ -778,8 +967,10 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
 
 void Transform::CloneDataTo(Transform &target) const
 {
-    auto &store = TransformECSStore::Instance();
-    const auto src = store.GetSnapshot(m_ecsHandle);
+    EnsureCpuPhysicsPose();
+    auto &srcStore = *m_store;
+    auto &dstStore = *target.m_store;
+    const auto src = srcStore.GetSnapshot(m_ecsHandle);
 
     TransformECSData dst{};
     dst.localPosition = src.localPosition;
@@ -790,16 +981,17 @@ void Transform::CloneDataTo(Transform &target) const
     dst.hasCachedWorldEulerAngles = false;
     dst.worldEulerExact = false;
     dst.worldMatrixDirty = true;
-    dst.owner = store.GetOwner(target.m_ecsHandle);
-    store.SetSnapshot(target.m_ecsHandle, dst);
-    if (const auto *layout = store.GetRectLayout(m_ecsHandle)) {
-        auto &copied = store.EnableRectLayout(target.m_ecsHandle);
+    dst.owner = dstStore.GetOwner(target.m_ecsHandle);
+    dstStore.SetSnapshot(target.m_ecsHandle, dst);
+    if (const auto *layout = srcStore.GetRectLayout(m_ecsHandle)) {
+        auto &copied = dstStore.EnableRectLayout(target.m_ecsHandle);
         copied = *layout;
         copied.spec = layout->AuthoringSpec();
         copied.drive.reset();
+        dstStore.MarkRectLayoutInputChanged(target.m_ecsHandle);
         RectTransformLayout::RefreshSubtree(&target);
     } else
-        store.DisableRectLayout(target.m_ecsHandle);
+        dstStore.DisableRectLayout(target.m_ecsHandle);
 
     target.SetEnabled(IsEnabled());
 }

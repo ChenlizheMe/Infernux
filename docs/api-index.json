@@ -3,7 +3,7 @@
   "generated_for_release": "0.4.8",
   "status_default": "stable",
   "symbol_count": 160,
-  "curated_example_count": 36,
+  "curated_example_count": 40,
   "symbols": [
     {
       "id": "en:Infernux:CameraClearFlags",
@@ -234,6 +234,7 @@
       "kind": "class",
       "signatures": [
         "str",
+        "PhysicsBackend",
         "bool",
         "int",
         "Optional[Camera]",
@@ -981,11 +982,14 @@
       "symbol": "Shader",
       "kind": "class",
       "signatures": [
-        "Shader.is_loaded(name: str, shader_type: str = ...) → bool",
-        "Shader.reload(shader_id: str, shader_type: str | None = ...) → bool"
+        "Shader.check(asset: str, *, source: str \\| None = None) → dict",
+        "Shader.get_schema(asset: str) → dict",
+        "Shader.property_to_id(name: str) → int",
+        "Shader.is_loaded(name: str, shader_type: str = \"vertex\") → bool",
+        "Shader.reload(shader_id: str, shader_type: str \\| None = None) → bool"
       ],
-      "example_status": "unavailable",
-      "summary": "Query published shaders and reimport edited ShaderInfo authoring assets.",
+      "example_status": "curated",
+      "summary": "Query, check, and reimport GPU shader assets.",
       "status": "preview",
       "since": null,
       "url": "/wiki/site/en/api/Shader.html",
@@ -1188,9 +1192,12 @@
         "static Debug.log_suppressed(where: str, exc: BaseException, context: Any = ...) → None",
         "static Debug.log_assert(condition: bool, message: Any = ..., context: Any = ...) → None",
         "static Debug.clear_console() → None",
-        "static Debug.log_internal(message: Any, context: Any = ...) → None"
+        "static Debug.log_internal(message: Any, context: Any = ...) → None",
+        "static Debug.set_diagnostic(owner, key, message, context=None, *, source_file=\"\", source_line=0, details=\"\", log_type=LogType.ERROR) → None",
+        "static Debug.resolve_diagnostic(owner: str, key: str) → bool",
+        "static Debug.resolve_script_error(site: str, context=None) → bool"
       ],
-      "example_status": "unavailable",
+      "example_status": "curated",
       "summary": "Utility class for logging messages to the console.",
       "status": "preview",
       "since": null,
@@ -1592,6 +1599,7 @@
         "static Physics.raycast(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → Optional[Any]",
         "static Physics.raycast_screen(camera: Any, screen_position: Tuple[float, float], viewport_size: Tuple[float, float], max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → Optional[Any]",
         "static Physics.raycast_batch(origins: npt.NDArray[np.float32], directions: npt.NDArray[np.float32], out: RaycastBatchOutput, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ..., profile: bool = ...) → RaycastBatchOutput",
+        "static Physics.raycast_into(origins, directions, out, max_distance=1000.0, layer_mask=None, query_triggers=True)",
         "static Physics.raycast_all(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",
         "static Physics.overlap_sphere(center: Any, radius: float, layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",
         "static Physics.overlap_box(center: Any, half_extents: Any, orientation: Any = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",
@@ -2594,6 +2602,7 @@
       "kind": "class",
       "signatures": [
         "str",
+        "PhysicsBackend",
         "bool",
         "int",
         "Optional[Camera]",
@@ -3341,11 +3350,14 @@
       "symbol": "Shader",
       "kind": "class",
       "signatures": [
-        "Shader.is_loaded(name: str, shader_type: str = ...) → bool",
-        "Shader.reload(shader_id: str, shader_type: str | None = ...) → bool"
+        "Shader.check(asset: str, *, source: str \\| None = None) → dict",
+        "Shader.get_schema(asset: str) → dict",
+        "Shader.property_to_id(name: str) → int",
+        "Shader.is_loaded(name: str, shader_type: str = \"vertex\") → bool",
+        "Shader.reload(shader_id: str, shader_type: str \\| None = None) → bool"
       ],
-      "example_status": "unavailable",
-      "summary": "着色器程序资源。",
+      "example_status": "curated",
+      "summary": "查询、检查和重新导入 GPU 着色器资源。",
       "status": "preview",
       "since": null,
       "url": "/wiki/site/zh/api/Shader.html",
@@ -3548,9 +3560,12 @@
         "static Debug.log_suppressed(where: str, exc: BaseException, context: Any = ...) → None",
         "static Debug.log_assert(condition: bool, message: Any = ..., context: Any = ...) → None",
         "static Debug.clear_console() → None",
-        "static Debug.log_internal(message: Any, context: Any = ...) → None"
+        "static Debug.log_internal(message: Any, context: Any = ...) → None",
+        "static Debug.set_diagnostic(owner, key, message, context=None, *, source_file=\"\", source_line=0, details=\"\", log_type=LogType.ERROR) → None",
+        "static Debug.resolve_diagnostic(owner: str, key: str) → bool",
+        "static Debug.resolve_script_error(site: str, context=None) → bool"
       ],
-      "example_status": "unavailable",
+      "example_status": "curated",
       "summary": "调试工具类。",
       "status": "preview",
       "since": null,
@@ -3952,6 +3967,7 @@
         "static Physics.raycast(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → Optional[Any]",
         "static Physics.raycast_screen(camera: Any, screen_position: Tuple[float, float], viewport_size: Tuple[float, float], max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → Optional[Any]",
         "static Physics.raycast_batch(origins: npt.NDArray[np.float32], directions: npt.NDArray[np.float32], out: RaycastBatchOutput, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ..., profile: bool = ...) → RaycastBatchOutput",
+        "static Physics.raycast_into(origins, directions, out, max_distance=1000.0, layer_mask=None, query_triggers=True)",
         "static Physics.raycast_all(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",
         "static Physics.overlap_sphere(center: Any, radius: float, layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",
         "static Physics.overlap_box(center: Any, half_extents: Any, orientation: Any = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]",

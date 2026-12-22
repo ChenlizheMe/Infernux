@@ -3,7 +3,7 @@
  * @brief CylinderCollider implementation and serialization.
  */
 
-// Jolt/Jolt.h MUST be the first include in this translation unit.
+// Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>

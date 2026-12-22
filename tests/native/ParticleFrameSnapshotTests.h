@@ -1,6 +1,6 @@
 // Production manager -> frame composer -> two graphics consumers, with CPU
 // authoring of frame N+1 while both submissions are held behind a GPU gate.
-bool VerifyParticleFrameSnapshots(TestResources &resources, infernux::InxShaderLoader &compiler,
+bool VerifyParticleFrameSnapshots(TestResources &resources,
                                   const infernux::particle::GpuParticleEmitterProgram &prototype,
                                   const infernux::particle::GpuParticleSortProgram &sortProgram,
                                   const infernux::particle::GpuParticleCullProgram &cullProgram,
@@ -69,65 +69,61 @@ bool VerifyParticleFrameSnapshots(TestResources &resources, infernux::InxShaderL
     skin->SetActiveTakeName("Move");
     scenes.SetActiveScene(activeScene);
 
-    const auto noop = SpirvWords(compiler.CompileComputeGlsl(
-        "#version 450\nlayout(local_size_x=256) in; void main() {}", "Tests/FrameSnapshotNoop.comp"));
-    const auto bootstrap = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=256) in;
-layout(std430, set=0, binding=0) buffer States { uvec4 states[]; };
-layout(std430, set=0, binding=2) buffer Counters { uint counters[]; };
-layout(std430, set=0, binding=4) buffer Indirect { uvec4 indirectArgs; };
-layout(std430, set=0, binding=9) buffer Dispatch { uvec4 dispatches[]; };
-void main() {
-    if (gl_GlobalInvocationID.x < 32u) states[gl_GlobalInvocationID.x] = uvec4(0u);
-    if (gl_GlobalInvocationID.x != 0u) return;
+    const auto noop = CompileTestComputeTarget("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
+                                         "Tests/FrameSnapshotNoop.comp.slang");
+    const auto bootstrap = CompileTestComputeTarget(R"slang(
+
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint4> states;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> counters;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint4> indirectArgs;
+[[vk::binding(9, 0)]] RWStructuredBuffer<uint4> dispatches;
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+    if (dispatch_id.x < 32u) states[dispatch_id.x] = uint4(0u);
+    if (dispatch_id.x != 0u) return;
     counters[0] = 32u;
-    indirectArgs = uvec4(0u);
-    dispatches[0] = dispatches[1] = uvec4(1u, 1u, 1u, 0u);
+    indirectArgs[0] = uint4(0u);
+    dispatches[0] = dispatches[1] = uint4(1u, 1u, 1u, 0u);
 }
-)glsl",
-                                                                  "Tests/FrameSnapshotBootstrap.comp"));
-    const auto rendering = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=256) in;
-layout(std430, set=0, binding=3) writeonly buffer Instances { vec4 snapshots[]; };
-layout(std430, set=0, binding=4) buffer Indirect { uvec4 indirectArgs; };
-layout(std140, set=0, binding=5) uniform Transforms { mat4 transforms[4]; };
-layout(std430, set=1, binding=0) readonly buffer Metadata { uint metadata[]; };
-layout(std430, set=1, binding=4) readonly buffer Palette { mat4 bones[]; };
-layout(std430, set=3, binding=2) readonly buffer Parameters { uvec4 parameters[]; };
-void main() {
-    if (gl_GlobalInvocationID.x != 0u) return;
-    snapshots[0] = vec4(bones[0][3].x, uintBitsToFloat(metadata[16]),
-                        uintBitsToFloat(parameters[0].x), transforms[0][3].x);
-    indirectArgs = uvec4(6u, 1u, 0u, 0u);
+)slang",
+                                              "Tests/FrameSnapshotBootstrap.comp.slang");
+    const auto rendering = CompileTestComputeTarget(R"slang(
+
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> snapshots;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint4> indirectArgs;
+struct Transforms {  float4x4 transforms[4];  };
+[[vk::binding(5, 0)]] ConstantBuffer<Transforms> test_transforms;
+[[vk::binding(0, 1)]] StructuredBuffer<uint> metadata;
+[[vk::binding(4, 1)]] StructuredBuffer<float4x4> bones;
+[[vk::binding(2, 3)]] StructuredBuffer<uint4> parameters;
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+    if (dispatch_id.x != 0u) return;
+    snapshots[0] = float4(bones[0][3].x, asfloat(metadata[16]),
+                        asfloat(parameters[0].x), test_transforms.transforms[0][3].x);
+    indirectArgs[0] = uint4(6u, 1u, 0u, 0u);
 }
-)glsl",
-                                                                  "Tests/FrameSnapshotRendering.comp"));
-    const auto vertex = SpirvWords(compiler.CompileVertexGlsl(R"glsl(
-#version 450
-layout(std430, set=0, binding=0) readonly buffer Instances { vec4 snapshots[]; };
-layout(push_constant) uniform View {
-    mat4 current; mat4 previous; vec4 right;
-} view;
-layout(location=0) out vec4 snapshot;
-void main() {
-    vec2 positions[3] = vec2[](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
-    gl_Position = vec4(positions[gl_VertexIndex % 3], 0, 1);
-    snapshot = snapshots[gl_InstanceIndex * 7] + vec4(view.right.x, 0, 0, 0);
+)slang",
+                                              "Tests/FrameSnapshotRendering.comp.slang");
+    const auto geometry = std::make_shared<const ShaderCompilation>(SlangCompiler::Get().Compile(
+        {"particle_snapshot_geometry", "Tests/ParticleFrameSnapshot.slang", R"slang(import inx_particle;
+[[vk::binding(1, 2)]] StructuredBuffer<float4> instances;
+[shader("vertex")]
+InxParticleInput vertex_main(uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
+{
+    float2 positions[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+    InxParticleInput result = (InxParticleInput)0;
+    result.position = float4(positions[vertex % 3], 0.5, 1.0);
+    float4 snapshot = instances[instance * 7] + float4(inx_particle_draw().camera_right.x, 0, 0, 0);
+    result.color = snapshot.rgb;
+    result.alpha = snapshot.a;
+    return result;
 }
-)glsl",
-                                                              "Tests/FrameSnapshot.vert"));
-    const auto fragment = SpirvWords(compiler.CompileFragmentGlsl(R"glsl(
-#version 450
-layout(location=0) in vec4 snapshot;
-layout(std140, set=2, binding=14) uniform Material { vec4 color; };
-layout(location=0) out vec4 outputColor;
-void main() { outputColor = snapshot + color; }
-)glsl",
-                                                                  "Tests/FrameSnapshot.frag"));
-    if (!Require(!noop.empty() && !bootstrap.empty() && !rendering.empty() && !vertex.empty() && !fragment.empty(),
-                 "Particle frame snapshot shaders failed"))
+)slang"},
+        {}, {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl}));
+    auto graphicsPrograms = particle_test::GeometryPrograms();
+    graphicsPrograms[0] = geometry;
+    if (!Require(!noop.entries.empty() && !bootstrap.entries.empty() && !rendering.entries.empty(), "Particle frame snapshot shaders failed"))
         return false;
     auto &device = resources.context.GetRhiDevice();
     struct Owner
@@ -138,7 +134,7 @@ void main() { outputColor = snapshot + color; }
         GpuRetirementQueue retirement;
         ParticleGpuDrawRegistry draws;
         ParticleGpuSystemManager manager;
-        GpuParticlePerViewBindings perView;
+        std::unique_ptr<particle_test::ViewResources> perView;
         std::array<rhi::TextureHandle, 4> targets{};
         std::array<rhi::TextureViewHandle, 4> views{};
         rhi::BufferHandle readback;
@@ -158,8 +154,7 @@ void main() { outputColor = snapshot + color; }
             retirement.FlushAll();
             queues.Destroy();
             auto &device = context.GetRhiDevice();
-            device.Release(perView.group);
-            device.Release(perView.layout);
+            perView.reset();
             for (auto view : views)
                 device.Release(view);
             for (auto target : targets)
@@ -174,16 +169,14 @@ void main() { outputColor = snapshot + color; }
     } owner{resources.context};
     if (!Require(owner.queues.Initialize(resources.context, 2) &&
                      owner.executor.Initialize(resources.context, owner.queues, 2) &&
-                     owner.manager.Initialize(resources.context, resources.pipelines, resources.resources,
-                                              owner.retirement, owner.draws, {}, {}, ResolveSceneSkinnedMeshSource,
-                                              sortProgram, cullProgram, boundsProgram, migrationProgram, spawnProgram),
+                     InitializeVulkanParticleGpuSystemManager(
+                         owner.manager, resources.context, resources.pipelines, resources.resources, owner.retirement,
+                         owner.draws, {}, {}, ResolveSceneSkinnedMeshSource, sortProgram, cullProgram, boundsProgram,
+                         migrationProgram, spawnProgram, {}, {}, graphicsPrograms),
                  "Particle frame snapshot manager initialization failed"))
         return false;
     owner.retirement.BindSerialSource([&] { return owner.queues.GetLastReservedCompletionEpoch(); });
-    owner.perView.layout = device.CreateBindingLayout({});
-    rhi::BindGroupDesc perView;
-    perView.layout = owner.perView.layout;
-    owner.perView.group = device.CreateBindGroup(perView);
+    owner.perView = std::make_unique<particle_test::ViewResources>(device);
     rhi::BufferDesc readback;
     readback.byteSize = 4 * sizeof(glm::vec4);
     readback.usage = rhi::BufferUsageFlags::TransferDestination;
@@ -205,7 +198,7 @@ void main() { outputColor = snapshot + color; }
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     semaphore.pNext = &type;
-    if (!Require(owner.readback.IsValid() && owner.perView.IsValid() &&
+    if (!Require(owner.readback.IsValid() && owner.perView->bindings.group.IsValid() &&
                      vkCreateSemaphore(resources.context.GetDevice(), &semaphore, nullptr, &owner.gate) == VK_SUCCESS,
                  "Snapshot gate/resources failed"))
         return false;
@@ -220,38 +213,21 @@ void main() { outputColor = snapshot + color; }
     materialState.cullMode = MaterialCullMode::None;
     material->SetRenderState(materialState);
     material->SetVector4("color", glm::vec4(0));
-    auto artifact = std::make_shared<ShaderProgramArtifact>();
-    artifact->key = {{"Tests/FrameSnapshot", "Tests/FrameSnapshot"}, 1};
-    artifact->domain = ShaderProgramDomain::ParticleSprite;
-    artifact->compatibilitySignature = 91;
-    artifact->materialBufferSize = 16;
-    artifact->properties = {{"color", "Float4", "[0,0,0,0]", "", ShaderProgramStageMask::Fragment, false, std::nullopt,
-                             0, std::nullopt, 16, 16}};
-    ShaderProgramArtifact::PassVariant variant;
-    variant.compatibilitySignature = 91;
-    variant.vertexSpirv = SpirvBytes(vertex);
-    variant.fragmentSpirv = SpirvBytes(fragment);
-    artifact->variants.push_back(variant);
-    variant.target = ShaderCompileTarget::Motion;
-    artifact->variants.push_back(std::move(variant));
+    const auto artifact = particle_test::Surface();
     auto program = prototype;
     program.id = 99801;
     program.graphInstanceId = 9981;
-    program.billboardVertexShader = vertex;
-    program.billboardMotionVertexShader = vertex;
-    program.billboardPickingFragmentShader = fragment;
-    program.billboardMotionFragmentShader = fragment;
     program.outputs.resize(1);
     program.outputs[0].id = 998011;
     program.outputs[0].shaderProgram = artifact;
     program.outputs[0].material = material;
     program.outputs[0].semantics.sortMode = ParticleSortMode::None;
     program.parameterWords = {0, 0, 0, 0};
-    for (auto &kernel : program.kernels)
-        kernel = noop;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
-    program.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)].clear();
+    auto targets = std::make_shared<ParticleSimulationTargets>();
+    targets->fill(noop);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
+    (*targets)[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
+    program.shaderTargets = std::move(targets);
     GpuParticleMeshInterfaceProgram meshInterface;
     meshInterface.stableId = "moving-source";
     meshInterface.mesh = mesh;
@@ -265,10 +241,6 @@ void main() { outputColor = snapshot + color; }
         std::cerr << error << '\n';
         return Require(false, "Particle frame snapshot publication failed");
     }
-    const auto entries = owner.draws.SnapshotShared(0, 5000);
-    if (!Require(entries->size() == 1, "Particle frame snapshot draw not published"))
-        return false;
-    const auto &entry = entries->front();
     MaterialPassPipelineDescriptor pass;
     pass.colorFormats = {rhi::PixelFormat::RGBA32SFloat};
     const auto dynamicRendering = rhi::ResolveDynamicRenderingCommands(resources.context.GetDevice());
@@ -306,6 +278,10 @@ void main() { outputColor = snapshot + color; }
                         (cycle == 0 || owner.manager.CanRecordPartitioned()),
                     "Snapshot frame preparation failed"))
                 return false;
+            const auto entries = owner.draws.SnapshotShared(0, 5000);
+            if (!Require(entries->size() == 1, "Particle frame snapshot draw not published"))
+                return false;
+            const auto &entry = entries->front();
             const glm::vec4 tint{pose * 0.5f, 0.25f, 0.5f, 1.0f};
             material->SetVector4("color", tint);
             const uint32_t renderedSequence = cycle == 2 ? sequence - 1 : sequence;
@@ -319,14 +295,14 @@ void main() { outputColor = snapshot + color; }
                     rhi::SubmissionDomain::Frame, rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {},
                     [&](VkCommandBuffer commands) {
                         if (cycle != 0)
-                            return owner.manager.RecordAsyncSimulation(commands);
+                            return owner.manager.RecordAsyncSimulation(rhi::CommandRecordingHandle{commands});
                         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                         barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
                         barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
                         vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
                                              nullptr);
-                        owner.manager.Execute(commands);
+                        owner.manager.Execute(rhi::CommandRecordingHandle{commands});
                         return true;
                     },
                     "Snapshot/Simulation");
@@ -334,7 +310,9 @@ void main() { outputColor = snapshot + color; }
                     simulation = submission.AddWork(
                         resources.context.GetDeviceId(), rhi::QueueRole::Compute, rhi::SubmissionDomain::Frame,
                         rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {simulation},
-                        [&](VkCommandBuffer commands) { return owner.manager.RecordAsyncExport(commands); },
+                        [&](VkCommandBuffer commands) {
+                            return owner.manager.RecordAsyncExport(rhi::CommandRecordingHandle{commands});
+                        },
                         "Snapshot/PrimeExport");
             }
             uint32_t lastView = 0;
@@ -380,10 +358,10 @@ void main() { outputColor = snapshot + color; }
                         vkCmdSetScissor(commands, 0, 1, &scissor);
                         vk::VulkanGraphicsCommandContext context;
                         const auto graphics = device.MakeGraphicsCommandEncoder(context, commands);
-                        GpuBillboardViewConstants view;
+                        GpuParticleViewConstants view;
                         view.cameraRight[0] = viewMarker;
-                        const bool drawn = entry.renderer->RecordDraw(graphics, pass, entry.indirectArguments, view, {},
-                                                                      {}, true, owner.perView);
+                        const bool drawn = entry.renderer->RecordDraw(graphics, pass, entry.indirectArguments, view,
+                                                                      owner.perView->bindings);
                         dynamicRendering.end(commands);
                         if (!drawn)
                             return false;
@@ -411,12 +389,16 @@ void main() { outputColor = snapshot + color; }
                 simulation = submission.AddWork(
                     resources.context.GetDeviceId(), rhi::QueueRole::Compute, rhi::SubmissionDomain::Frame,
                     rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {},
-                    [&](VkCommandBuffer commands) { return owner.manager.RecordAsyncSimulation(commands); },
+                    [&](VkCommandBuffer commands) {
+                        return owner.manager.RecordAsyncSimulation(rhi::CommandRecordingHandle{commands});
+                    },
                     "Snapshot/AsyncSimulation");
                 (void)submission.AddWork(
                     resources.context.GetDeviceId(), rhi::QueueRole::Compute, rhi::SubmissionDomain::Frame,
                     rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {simulation, lastView},
-                    [&](VkCommandBuffer commands) { return owner.manager.RecordAsyncExport(commands); },
+                    [&](VkCommandBuffer commands) {
+                        return owner.manager.RecordAsyncExport(rhi::CommandRecordingHandle{commands});
+                    },
                     "Snapshot/AsyncExport");
             }
             rhi::SubmissionPlan plan;

@@ -12,7 +12,8 @@ class SixDOFJoint(BuiltinComponent):
     """
     _cpp_type_name = "SixDOFJoint"
     _component_category_ = "Physics"
-    anchor, connected_body, enable_collision = joint_fields("SixDOFJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("SixDOFJoint")
     axis = CppProperty.from_native("SixDOFJoint", "axis")
     secondary_axis = CppProperty.from_native("SixDOFJoint", "secondary_axis")
     x_motion = CppProperty.from_native("SixDOFJoint", "x_motion")

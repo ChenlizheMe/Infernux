@@ -1,8 +1,6 @@
 """Deferred typed buffer values, independent of any graph or execution queue."""
 import math
 
-import numpy as np
-
 from infernux.execution import capture_execution_scope
 
 
@@ -12,8 +10,10 @@ class BufferSource:
     Requests retain the producer lease, separately from caller cancellation.
     """
     def __init__(self, lease):
+        from numpy import dtype
+
         self._lease = lease
-        self._shape, self._dtype, self._device = tuple(lease.shape), np.dtype(lease.dtype), lease.device
+        self._shape, self._dtype, self._device = tuple(lease.shape), dtype(lease.dtype), lease.device
         self._scope = capture_execution_scope()
         if self._scope is not None:
             self._scope._resources.add(self)
@@ -71,6 +71,11 @@ class BufferSource:
     def identity(self):
         return self._pin().identity
 
+    @property
+    def stamp(self):
+        """Clock stamp of the published observation, when its producer supplies one."""
+        return getattr(self._pin(), 'stamp', None)
+
     def buffer(self):
         if not self.ready:
             raise RuntimeError(self.error or 'buffer producer has not published a value')
@@ -85,3 +90,22 @@ class BufferSource:
         if cancel is not None:
             cancel()
         self.close()
+
+
+def _capture_cpu_fields(layouts, sample, *, kind, finish_within_frames=None, finish_within_ms=None, budget=None):
+    from infernux.application import Application
+
+    engine = Application._current_engine()
+    if engine is None:
+        raise RuntimeError("buffer capture requires an active Engine")
+    owner = engine._cpu_work(budget)
+    request = owner.release_buffer_capture(tuple(layouts), sample, kind=kind,
+        window_opportunities=finish_within_frames, finish_within_ms=finish_within_ms)
+    buffers = request.output_buffers()
+    try:
+        engine._wake_cpu_request(owner, request)
+    except BaseException:
+        for buffer in buffers:
+            buffer.close()
+        raise
+    return buffers

@@ -4,6 +4,7 @@
 #include "Scene.h"
 #include "WorldUIProjection.h"
 #include <array>
+#include <core/math/RectLayoutTypes.h>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <stdexcept>
@@ -62,6 +63,37 @@ class UIHierarchyDependencies
     {
         return m_topologyRevision;
     }
+
+    uint64_t RectInputRevision()
+    {
+        Poll();
+        auto &store = TransformECSStore::Instance();
+        const auto sourceRevision = store.RectLayoutInputRevision();
+        if (m_rectInputStore != &store || m_rectInputTopologyRevision != m_topologyRevision) {
+            m_rectInputs.clear();
+            for (const auto &entry : m_snapshot) {
+                if (entry.identity == entry.object) {
+                    const auto handle = entry.object->GetTransform()->GetECSHandle();
+                    m_rectInputs.push_back({handle, store.RectLayoutInputRevision(handle)});
+                }
+            }
+            m_rectInputStore = &store;
+            m_rectInputTopologyRevision = m_topologyRevision;
+            ++m_rectInputRevision;
+        } else if (m_rectInputSourceRevision != sourceRevision) {
+            bool changed = false;
+            for (auto &entry : m_rectInputs) {
+                const auto revision = store.RectLayoutInputRevision(entry.handle);
+                changed |= entry.revision != revision;
+                entry.revision = revision;
+            }
+            if (changed)
+                ++m_rectInputRevision;
+        }
+        m_rectInputSourceRevision = sourceRevision;
+        return m_rectInputRevision;
+    }
+
     const std::vector<GameObject *> &GetPolicyChanges() const noexcept
     {
         return m_policyChanges;
@@ -81,6 +113,12 @@ class UIHierarchyDependencies
             return identity == other.identity && handle == other.handle && parent == other.parent &&
                    enabled == other.enabled;
         }
+    };
+
+    struct RectInput
+    {
+        TransformECSStore::Handle handle;
+        uint64_t revision;
     };
 
     void Append(GameObject *object)
@@ -104,6 +142,11 @@ class UIHierarchyDependencies
     uint64_t m_topologyRevision = 0;
     std::vector<Entry> m_current, m_snapshot;
     std::vector<GameObject *> m_policyChanges;
+    const TransformECSStore *m_rectInputStore = nullptr;
+    uint64_t m_rectInputTopologyRevision = 0;
+    uint64_t m_rectInputSourceRevision = 0;
+    uint64_t m_rectInputRevision = 0;
+    std::vector<RectInput> m_rectInputs;
 };
 
 /// Geometry dependencies of a recorded UI command list. Retain ECS lifetime
@@ -137,9 +180,16 @@ class UITransformDependencies
             if (!store.IsValid(entry.handle))
                 throw std::runtime_error("UI dependency membership outlived its Transform; rebuild the snapshot");
             auto *transform = store.GetOwner(entry.handle);
-            const uint64_t layoutRevision = store.GetRectLayoutVersion(entry.handle);
-            entryChanged |= layoutRevision != entry.layoutRevision;
-            entry.layoutRevision = layoutRevision;
+            const auto *layout = store.GetRectLayout(entry.handle);
+            const auto layoutRevision = layout ? layout->revision : 0;
+            if (layoutRevision != entry.layoutRevision) {
+                // A viewport can restore a layout previously seen by this
+                // consumer. Its new write revision does not change that rect.
+                const auto spec = layout ? std::optional{layout->spec} : std::nullopt;
+                entryChanged |= !(spec == entry.layout);
+                entry.layout = spec;
+                entry.layoutRevision = layoutRevision;
+            }
             if (entry.world) {
                 const int layer = transform->GetGameObject()->GetLayer();
                 entryChanged |= layer != entry.layer;
@@ -154,18 +204,21 @@ class UITransformDependencies
             if (!entry.world || checkPose || store.GetWorldMatrixDirty(entry.handle) || store.IsFrameCacheActive()) {
                 glm::vec3 position;
                 glm::quat rotation;
+                glm::vec2 scale(1.0f);
                 if (entry.world) {
                     position = transform->GetPosition();
                     rotation = transform->GetRotation();
                 } else {
-                    // Screen geometry ignores Z, X/Y tilt and Scale by contract.
+                    // Screen geometry uses only its own local XY scale, XY position and Z rotation.
                     const auto local = transform->GetLocalPosition();
                     position = {local.x, local.y, transform->GetLocalEulerAngles().z};
+                    scale = glm::vec2(transform->GetLocalScale());
                     rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
                 }
-                entryChanged |= position != entry.position || rotation != entry.rotation;
+                entryChanged |= position != entry.position || rotation != entry.rotation || scale != entry.scale;
                 entry.position = position;
                 entry.rotation = rotation;
+                entry.scale = scale;
             }
             if (entryChanged) {
                 changed = true;
@@ -280,8 +333,10 @@ class UITransformDependencies
         bool world;
         int layer = -1;
         uint64_t layoutRevision = 0;
+        std::optional<ui::RectLayoutSpec> layout;
         glm::vec3 position{0.0f};
         glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        glm::vec2 scale{1.0f};
     };
 
     void Add(GameObject *object, bool world)

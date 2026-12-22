@@ -5,7 +5,7 @@ from typing import Any, Optional, Tuple, Union
 from numpy import float32
 from numpy.typing import NDArray
 
-from infernux.components.builtin_component import BuiltinComponent
+from .physics_body import PhysicsBody
 
 class RigidbodyConstraints(IntFlag):
     """Flags to constrain rigidbody motion."""
@@ -31,7 +31,7 @@ class RigidbodyInterpolation(IntEnum):
     None_ = 0
     Interpolate = 1
 
-class Rigidbody(BuiltinComponent):
+class Rigidbody(PhysicsBody):
     """Controls physics simulation for the GameObject."""
 
     _cpp_type_name: str
@@ -111,6 +111,14 @@ class Rigidbody(BuiltinComponent):
 
     @property
     def mass_properties(self) -> Optional[dict]: ...
+    @property
+    def inertia_tensor(self) -> Any:
+        """Accepted principal moments in kg m²."""
+        ...
+    @property
+    def inertia_tensor_rotation(self) -> Any:
+        """Accepted principal axes in body-local coordinates."""
+        ...
     def set_mass_properties(self, mass: float, center: Any, moments: Any, rotation: Any = ...) -> None: ...
     def reset_mass_properties(self) -> None: ...
 

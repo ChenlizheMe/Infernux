@@ -4,6 +4,7 @@ from infernux.components import add_component_menu, serialized_field
 
 from .inx_ui_component import InxUIComponent
 from .inx_ui_screen_component import _invalidate_rect_cache, _rect_cache
+from .ui_canvas_utils import _find_nearest_canvas
 from .ui_render_revision import is_unchanged_ui_value, mark_runtime_ui_dirty
 
 
@@ -35,10 +36,10 @@ class UILayoutElement(InxUIComponent):
         if changed:
             self._set_layout_dirty()
 
-    @staticmethod
-    def _set_layout_dirty():
-        _invalidate_rect_cache()
-        mark_runtime_ui_dirty()
+    def _set_layout_dirty(self):
+        canvas = _find_nearest_canvas(self._try_get_game_object())
+        _invalidate_rect_cache(canvas=canvas)
+        mark_runtime_ui_dirty(self if canvas is not None else None)
 
     def on_enable(self):
         self._set_layout_dirty()

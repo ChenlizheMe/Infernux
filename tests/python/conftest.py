@@ -44,12 +44,21 @@ from infernux.lib import (
     Vector3,
     Physics,
     InputManager,
-    lib_dir,
+    native_dir,
 )
-from infernux.resources import resources_path
+from infernux.resources import resources_path, engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path
 from infernux.input import Input
 from infernux.components._component_lifecycle import RuntimeExecutionScheduler
 from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+
+
+@pytest.fixture
+def isolated_author_data_types():
+    from unittest.mock import patch
+    from infernux.components import serializable_object
+
+    with patch.dict(serializable_object._AUTHOR_SERIALIZABLE_REGISTRY):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -62,12 +71,22 @@ def _reset_editor_interaction_state():
     )
 
     previous_core = EditorInteractionCore._instance
+    from infernux.core.asset_load_reporting import asset_load_error_presenter, set_asset_load_error_presenter
+    from infernux.engine.ui.asset_load_errors import AssetLoadErrors
     from infernux.engine.play_mode import PlayModeManager
+    from infernux.engine.resources_manager import ResourcesManager
+    from infernux.core.material import Material
+    from infernux.renderstack.render_effect import RenderEffect
+
+    previous_errors = AssetLoadErrors.instance(), asset_load_error_presenter()
+    previous_save_suppression = Material._suppress_auto_save, RenderEffect._suppress_auto_save
 
     # PlayModeManager is a process singleton, but most tests construct a
     # short-lived manager for their own scenario.  Keeping that manager alive
     # makes editor-only preview behavior depend on test order.
     PlayModeManager._instance = None
+    previous_resources = ResourcesManager._instance
+    ResourcesManager._instance = None
     registry = DocumentRegistry()
     clipboard = ClipboardService()
     try:
@@ -89,6 +108,13 @@ def _reset_editor_interaction_state():
         # session fixture does not require a Python PlayModeManager; tests that
         # need one create it explicitly and own it for that test.
         PlayModeManager._instance = None
+        ResourcesManager._instance = previous_resources
+        # An inspector's mock database must not receive later import failures.
+        AssetLoadErrors._instance = previous_errors[0]
+        set_asset_load_error_presenter(previous_errors[1])
+        # A failed transition test can deliberately leave its manager in a
+        # recovery state. Its process-wide save policy belongs to that test.
+        Material._suppress_auto_save, RenderEffect._suppress_auto_save = previous_save_suppression
         EditorInteractionCore._instance = previous_core
         registry.clear()
         clipboard.clear(reason="test_teardown")
@@ -113,9 +139,16 @@ def engine():
     project = str(Path(tempfile.mkdtemp(prefix="infernux_test_")).resolve())
     os.makedirs(os.path.join(project, "ProjectSettings"), exist_ok=True)
 
-    eng = NativeEngine(lib_dir)
+    eng = NativeEngine(native_dir)
     eng.set_log_level(LogLevel.Warn)
-    eng.init_renderer(64, 64, project, resources_path)
+    # Fit complete popup menus and multi-axis fields at the editor font size.
+    eng.init_renderer(320, 180, project, resources_path)
+    eng.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 16)
+    # The suite runs as the editor; install the editor's asset observer as
+    # Engine.__init__ does for the editor role.
+    from infernux.core.asset_editor_hooks import set_asset_editor_observer
+    from infernux.engine.ui.asset_editor_observer import EditorAssetObserver
+    set_asset_editor_observer(EditorAssetObserver())
     try:
         yield eng
     finally:
@@ -155,20 +188,23 @@ def editor_project(engine):
         yield root
 
 
-@pytest.fixture(autouse=True)
-def _install_runtime_scheduler_bridge(runtime_scheduler):
-    """Restore the authoritative bridge before every native integration test."""
+def install_runtime_scheduler_bridge(runtime_scheduler, *, reset_callbacks=True):
+    """Wire native callbacks to one actual owner, retaining peer work on a switch."""
+    from infernux.lib import _Infernux
+
     manager = SceneManager.instance()
-    manager.clear_runtime_lifecycle_callbacks()
+    if reset_callbacks:
+        manager.clear_runtime_lifecycle_callbacks()
     runtime_scheduler.end_native_frame()
-    manager.set_runtime_lifecycle_callbacks(
-        runtime_scheduler.begin_native_frame,
-        lambda delta: runtime_scheduler.execute_native_phase("fixed_update", delta),
-        lambda delta: runtime_scheduler.execute_native_phase("update", delta),
-        lambda delta: runtime_scheduler.execute_native_phase("late_update", delta),
-        runtime_scheduler.execute_native_editor_update,
-        runtime_scheduler.end_native_frame,
-    )
+    with _Infernux._RuntimeWorldScope(runtime_scheduler.world_id):
+        manager.set_runtime_lifecycle_callbacks(
+            runtime_scheduler.begin_native_frame,
+            lambda delta: runtime_scheduler.execute_native_phase("fixed_update", delta),
+            lambda delta: runtime_scheduler.execute_native_phase("update", delta),
+            lambda delta: runtime_scheduler.execute_native_phase("late_update", delta),
+            runtime_scheduler.execute_native_editor_update,
+            runtime_scheduler.end_native_frame,
+        )
     def consume_barrier(native_barrier):
         barrier = RuntimeFrameBarrier.from_native(native_barrier)
         if barrier == RuntimeFrameBarrier.RENDER_SUBMITTED:
@@ -189,6 +225,16 @@ def _install_runtime_scheduler_bridge(runtime_scheduler):
     manager.set_runtime_frame_barrier_callback(consume_barrier)
     manager.set_runtime_result_consumer_callback(runtime_scheduler.resume_native_result_boundary)
     runtime_scheduler.bind_native_bridge(manager)
+
+
+@pytest.fixture(autouse=True)
+def _restore_native_host(engine, runtime_scheduler):
+    """Return the shared host to an active frame boundary for each test."""
+    install_runtime_scheduler_bridge(runtime_scheduler)
+    # Exit leaves the driver suspended until the owner calls Run or Tick.
+    # Restore the bridge first so callbacks belong to the incoming host.
+    if engine.exit_requested:
+        engine.tick(0.0)
     yield runtime_scheduler
 
 
@@ -230,6 +276,23 @@ def scene(engine):
     assert set(remaining) <= baseline_world_ids
 
 
+@pytest.fixture
+def scene_locator(scene):
+    """Record selection history under an actual scene document owner."""
+    from infernux.engine.interaction import DocumentRegistry
+    from infernux.engine.scene_manager import SceneFileManager
+
+    previous = SceneFileManager.instance()
+    files = SceneFileManager()
+    try:
+        document_id = files.register_loaded_scene(scene, "")
+        assert files.activate_loaded_scene(scene)
+        yield DocumentRegistry.instance().locate(document_id)
+    finally:
+        files.unregister_loaded_scene(scene)
+        SceneFileManager._instance = previous
+
+
 # ── per-test C++ rigidbody via scene ─────────────────────────────────────
 
 @pytest.fixture
@@ -264,3 +327,71 @@ def _reset_physics_state(engine):
     Physics.set_gravity(earth_gravity)
     yield
     Physics.set_gravity(earth_gravity)
+
+
+# Shared real Python companion for native-host Play recovery tests.
+@pytest.fixture
+def play_host(engine, monkeypatch):
+    """Attach the production Python owner to CI's existing native Engine."""
+    import infernux.application as application_state
+    from infernux.application import Application
+    from infernux.components._component_lifecycle import RuntimeExecutionScheduler
+    from infernux.engine.engine import Engine
+    from infernux.lib import RuntimeMode
+    from infernux.renderstack.render_stack import RenderStack
+
+    host = Engine.__new__(Engine)
+    host._screen_ui_submission = None
+    host._engine = engine
+    host._mode = RuntimeMode.Graphical
+    host._application_role = "editor"
+    host._play_mode_manager = None
+    host._player_runtime = None
+    host._resources_manager = None
+    host._next_reload_poll_time = 0.0
+    host._reload_poll_interval = 1.0 / 60.0
+    host._world_runtimes = {}
+    host._runtime_world_session = None
+    host._authoring_scheduler = RuntimeExecutionScheduler(name="pytest-play-recovery", native_bridge=True)
+    host._initialize_work_runtime(engine.frame_work, accepting=True)
+    native = SceneManager.instance()
+    with monkeypatch.context() as globals_state:
+        for name in ("_engine_ref", "_runtime_kind", "_exit_code", "_player_install_root"):
+            globals_state.setattr(application_state, name, getattr(application_state, name))
+        globals_state.setattr(RenderStack, "_scene_instances", dict(RenderStack._scene_instances))
+        Application._bind_engine(host, "editor")
+        try:
+            host._install_pre_scene_time_callback()
+            yield host
+        finally:
+            try:
+                if host._runtime_world_session is not None:
+                    host._runtime_world_session.close()
+                host._shutdown_work_runtime()
+                assert native._collect_retired_runtime_worlds()
+                assert host._runtime_world_session is None
+                assert not host._world_runtimes
+            finally:
+                engine._set_runtime_frame_callbacks(None, None)
+                native._set_runtime_world_retirement_callbacks(None, None)
+                native.clear_runtime_lifecycle_callbacks()
+                host._authoring_scheduler.end_native_frame()
+                host._authoring_scheduler.unbind_native_bridge()
+                host._authoring_scheduler.clear()
+                host._runtime_scene_manager = None
+                # Match Engine.exit after world/work retirement, while this
+                # Python owner is still bound to its native compute lease.
+                from infernux.compute import _release_engine_resources
+                _release_engine_resources()
+                Application._unbind_engine(host)
+                host._engine = None
+
+
+@pytest.fixture
+def callback_scope():
+    """Own subscriptions for test components which deliberately have no Scene."""
+    from contextlib import closing
+    from infernux.execution import ExecutionScope
+
+    with closing(ExecutionScope()) as scope, scope.activate():
+        yield scope

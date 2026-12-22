@@ -1,27 +1,21 @@
 /**
  * @file InxScreenUIRenderer.h
  * @brief GPU-based 2D screen-space UI renderer for RenderGraph integration
- *
- * Renders screen-space UI elements (filled rects, text) directly into the
- * scene render target as a RenderGraph pass. Uses ImGui's ImDrawList for
- * command accumulation and font atlas for text rendering, but maintains its
- * own Vulkan pipeline and buffers to render inside scene render passes
- * (MSAA backbuffer) rather than the ImGui overlay pass.
- *
- * Two independent command lists are maintained:
- *   - Camera list: rendered before post-processing (Screen Space - Camera)
- *   - Overlay list: rendered after post-processing  (Screen Space - Overlay)
- *
- * This allows the Python-side RenderGraph to place ScreenUI passes at
- * different points in the pipeline depending on the canvas render mode.
  */
 
 #pragma once
 #include <function/scene/NativeLifetime.h>
 
-#include "../MaterialDescriptor.h"
+#include "../RenderWorld.h"
+#include "../host/RendererBackendHost.h"
 #include "../rhi/GpuRetirementQueue.h"
+#include "../rhi/RhiPipelinePreparation.h"
 #include "../rhi/RhiRenderTexture.h"
+#include "../rhi/RhiTextureResolve.h"
+#include "CompletedUISnapshot.h"
+#include "ScreenUITexturePublication.h"
+#include "UIRasterPipeline.h"
+#include "UIRenderTypes.h"
 #include "WorldUIOcclusionPlan.h"
 #include <core/types/ShaderProgramArtifact.h>
 #include <function/scene/TransformECSStore.h>
@@ -35,117 +29,46 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <utility>
-
-namespace infernux::vk
-{
-class VkDescriptorManager;
-}
 #include <unordered_set>
+#include <utility>
 #include <vector>
-#include <vk_mem_alloc.h>
-#include <vulkan/vulkan.h>
 
 namespace infernux
 {
-class UIShaderMaterialError : public std::runtime_error
-{
-  public:
-    using std::runtime_error::runtime_error;
-    UIShaderMaterialError(const std::string &message, std::string texture, uint64_t generation)
-        : std::runtime_error(message), textureGuid(std::move(texture)), textureGeneration(generation)
-    {
-    }
-    std::string textureGuid;
-    uint64_t textureGeneration = 0;
-};
-
+class DeviceShaderProgram;
 namespace textlayout
 {
 class TextGeometry;
 }
 
-/**
- * @brief Screen-space UI command list identifier
- */
-enum class ScreenUIList
-{
-    Camera,  ///< Rendered before post-processing
-    Overlay, ///< Rendered after post-processing
-    World    ///< Local UI geometry transformed into the camera's 3D world
-};
-
-/**
- * Stable material contract attached to one retained UI draw command.
- *
- * The GUID and generation select a
- * published UI shader artifact. The text
- * pipeline key is diagnostic only; it never
- * chooses Vulkan code or
- * resources.
- * Screen/world depth rules remain owned by the UI renderer.
- */
-struct UIShaderMaterialBinding
-{
-    std::string materialGuid;
-    uint64_t generation = 0;
-    std::string pipelineKey;
-    // Fixed push-constant values shared by built-in and authored UI programs.
-    std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
-    float alphaClipThreshold = 0.0f;
-    bool alphaClipEnabled = false;
-
-    [[nodiscard]] bool IsValid() const noexcept
-    {
-        return !materialGuid.empty() && generation != 0 && !pipelineKey.empty();
-    }
-
-    bool operator==(const UIShaderMaterialBinding &other) const noexcept
-    {
-        return materialGuid == other.materialGuid && generation == other.generation &&
-               pipelineKey == other.pipelineKey && baseColor == other.baseColor &&
-               alphaClipThreshold == other.alphaClipThreshold && alphaClipEnabled == other.alphaClipEnabled;
-    }
-    bool operator!=(const UIShaderMaterialBinding &other) const noexcept
-    {
-        return !(*this == other);
-    }
-};
-
-/**
- * @brief GPU-based 2D screen-space UI renderer
- *
- * Accumulates draw commands (filled rects, textured rects, text) per frame
- * and renders them into the scene MSAA render target during a RenderGraph pass.
- */
 class InxScreenUIRenderer : public NativeLifetimeOwner
 {
     friend struct ScreenUIVulkanTestAccess;
 
   public:
+    using Snapshot = CompletedUIFrame;
+
     InxScreenUIRenderer();
     ~InxScreenUIRenderer();
 
-    // Non-copyable
     InxScreenUIRenderer(const InxScreenUIRenderer &) = delete;
     InxScreenUIRenderer &operator=(const InxScreenUIRenderer &) = delete;
 
-    /**
-     * @brief Initialize the renderer
-     * @param device Vulkan device
-     * @param allocator VMA allocator for buffer management
-     * @param colorFormat Scene color attachment format (e.g. B8G8R8A8_SRGB)
-     * @param msaaSamples Scene MSAA sample count (e.g. 4x)
-     * @return true if successful
-     */
-    bool Initialize(VkDevice device, VmaAllocator allocator, vk::VkDescriptorManager &descriptorManager,
-                    VkFormat colorFormat, VkFormat depthFormat, VkSampleCountFlagBits msaaSamples, uint32_t frameCount);
+    bool Initialize(rhi::Device &device, rhi::PixelFormat colorFormat, rhi::PixelFormat depthFormat,
+                    rhi::SampleCount msaaSamples, uint32_t frameCount,
+                    const std::array<rhi::BindingLayoutHandle, 2> &viewLayouts);
 
     void SetRetirementQueue(GpuRetirementQueue *queue)
     {
         m_deletionQueue = queue;
     }
 
+    using TexturePublications = std::unordered_map<uint64_t, std::shared_ptr<const ScreenUITexturePublication>>;
+    void
+    SetTexturePublicationAcquire(std::function<std::shared_ptr<const ScreenUITexturePublication>(uint64_t)> acquire)
+    {
+        m_texturePublicationAcquire = std::move(acquire);
+    }
     void SetTextureUsageValidator(std::function<bool(uint64_t)> validator)
     {
         m_textureUsageValidator = std::move(validator);
@@ -190,7 +113,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     {
         m_materialAssetResolver = std::move(resolver);
     }
-    void SetMaterialTextureResolver(TextureResolver resolver)
+    void SetMaterialTextureResolver(rhi::MaterialTextureResolver resolver)
     {
         m_materialTextureResolver = std::move(resolver);
     }
@@ -204,37 +127,16 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     {
         return m_materialPipelineVariants.size();
     }
-    std::vector<std::shared_ptr<rhi::RenderTexture>> GetRenderTextureReads(ScreenUIList list,
-                                                                           uint32_t cullingMask = 0xffffffffu) const;
+    std::vector<std::shared_ptr<rhi::RenderTexture>>
+    GetRenderTextureReads(ScreenUIList list, uint32_t cullingMask = 0xffffffffu, const Snapshot &snapshot = {}) const;
+    [[nodiscard]] std::shared_ptr<const rhi::RenderTextureGeneration>
+    GetRenderTextureReadGeneration(const std::shared_ptr<rhi::RenderTexture> &texture, const Snapshot &snapshot) const;
 
-    /**
-     * @brief Cleanup all resources
-     */
     void Destroy();
 
-    // ========================================================================
-    // Per-Frame Command Accumulation
-    // ========================================================================
-
-    /**
-     * @brief Begin a new frame — clears all accumulated commands
-     *
-     * Must be called once per frame before any Add* calls.
-     * @param width  Scene render target width  (pixels)
-     * @param height Scene render target height (pixels)
-     */
     void BeginFrame(uint32_t width, uint32_t height);
-
-    /**
-     * @brief Reuse the previous draw lists when UI content is unchanged.
-     * @return true when cached
-     * commands were retained; false when callers
-     *         must submit the frame's Add* commands again.
-     */
     bool BeginFrameCached(uint32_t width, uint32_t height, uint64_t contentRevision);
 
-    // Immutable CPU geometry for one retained UI element. It owns no ImGui
-    // context or GPU objects and may be released after renderer shutdown.
     class CommandPacket
     {
       public:
@@ -246,37 +148,53 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         struct Data;
         std::unique_ptr<Data> m_data;
     };
+    [[nodiscard]] Snapshot CaptureCompletedWorld(std::shared_ptr<const RenderWorldFrame> world);
+    [[nodiscard]] Snapshot CaptureWorldCommands(std::shared_ptr<const RenderWorldFrame> world);
+    [[nodiscard]] Snapshot CaptureEmptyWorldCommands(std::shared_ptr<const RenderWorldFrame> world, uint32_t width,
+                                                     uint32_t height);
+    [[nodiscard]] bool PrepareSnapshot(const Snapshot &snapshot);
+    void SetAuthoringScreenMaterials(const std::vector<UIShaderMaterialBinding> &materials);
+    void WarmMaterials(const std::vector<UIShaderMaterialBinding> &screenMaterials,
+                       const std::vector<UIShaderMaterialBinding> &worldMaterials);
+    [[nodiscard]] bool HasAuthoringScreenMaterials() const noexcept
+    {
+        return !m_authoringScreenMaterials.empty();
+    }
+    [[nodiscard]] bool PrepareScreenPipelines(ScreenUIList list, const rhi::GraphicsRenderingSignature &target,
+                                              const Snapshot &snapshot, bool includeAuthoring, bool preparesDraw);
+    [[nodiscard]] bool PrepareWorldPipelines(const rhi::GraphicsRenderingSignature &target, const glm::mat4 &view,
+                                             uint32_t cullingMask, uint32_t firstOrdinal, uint32_t endOrdinal,
+                                             const Snapshot &snapshot = {});
+    bool SetPreparedPoseReads(bool enabled) noexcept
+    {
+        return std::exchange(m_preparedPoseReads, enabled);
+    }
+    void AdoptCompletedSnapshots(InxScreenUIRenderer &previous);
+
     void BeginCommandPacket();
     std::shared_ptr<CommandPacket> EndCommandPacket();
     void AbortCommandPacket();
+    [[nodiscard]] bool IsRecordingPacketIncomplete() const noexcept
+    {
+        return m_packetGlyphsIncomplete;
+    }
     void AppendCommandPackets(const std::vector<std::shared_ptr<CommandPacket>> &packets,
                               const std::vector<float> &opacities = {});
     std::array<uint64_t, 3> GetCommandPacketEpoch() const;
 
-    /// Attach a GUID-backed material contract to subsequent commands in a
-    /// packet. The binding is copied into the packet and aligned with its
-    /// ImDrawCmd entries; no path or native pointer is retained. An empty
-    /// GUID/generation/key triple restores the engine default material.
     void SetMaterialBinding(ScreenUIList list, const std::string &materialGuid, uint64_t generation,
                             const std::string &pipelineKey);
     void SetMaterialBinding(ScreenUIList list, const std::string &materialGuid, uint64_t generation,
                             const std::string &pipelineKey, const std::array<float, 4> &baseColor,
                             bool alphaClipEnabled = false, float alphaClipThreshold = 0.0f);
-    /// Inspect the command-aligned contracts published for the current frame.
     const std::vector<UIShaderMaterialBinding> &GetCommandBindings(ScreenUIList list) const;
 
-    /// Intersect subsequent commands with a screen-space clip rectangle.
     void PushClipRect(ScreenUIList list, float minX, float minY, float maxX, float maxY);
     void PopClipRect(ScreenUIList list);
 
-    /// Begin one independent world UI element. Its geometry uses an ordinary
-    /// scene Transform; the default scene depth test is bypassed only when
-    /// alwaysOnTop is explicit. World UI has no Canvas or root plane.
     void BeginWorldElement(const std::array<float, 16> &localToWorld, float pivotX, float pivotY,
                            uint32_t layerMask = 0xffffffffu, bool alwaysOnTop = false, bool billboard = false,
                            bool constantScreenSize = false);
-    /// Retain local geometry while sampling this scene object's current pose
-    /// at packet publication. UI ignores scale, but inherits parent motion.
     void BeginWorldObject(GameObject *object, float pivotX, float pivotY, bool alwaysOnTop = false,
                           bool billboard = false, bool constantScreenSize = false, uint64_t ignoredOccluderId = 0);
     void BeginScreenObject(GameObject *object, ScreenUIList list, float pivotX, float pivotY, float scaleX = 1.0f,
@@ -284,16 +202,10 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     void EndScreenObject();
     void EndWorldElement();
 
-    /**
-     * @brief Add a filled rectangle
-     */
     void AddFilledRect(ScreenUIList list, float minX, float minY, float maxX, float maxY, float r, float g, float b,
                        float a, float rounding = 0.0f, float rotation = 0.0f, bool mirrorH = false,
                        bool mirrorV = false);
 
-    /**
-     * @brief Add a textured image quad
-     */
     void AddImage(ScreenUIList list, uint64_t textureId, float minX, float minY, float maxX, float maxY,
                   float uv0X = 0.0f, float uv0Y = 0.0f, float uv1X = 1.0f, float uv1Y = 1.0f, float r = 1.0f,
                   float g = 1.0f, float b = 1.0f, float a = 1.0f, float rotation = 0.0f, bool mirrorH = false,
@@ -303,9 +215,6 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                         float a = 1, float amount = 1, int method = 4, int origin = 0, bool clockwise = true,
                         float rotation = 0, bool mirrorH = false, bool mirrorV = false);
 
-    /**
-     * @brief Add aligned text (uses ImGui font atlas)
-     */
     void AddText(ScreenUIList list, float minX, float minY, float maxX, float maxY, const std::string &text, float r,
                  float g, float b, float a, float alignX, float alignY, float fontSize, float wrapWidth = 0.0f,
                  float rotation = 0.0f, bool mirrorH = false, bool mirrorV = false, const std::string &fontPath = "",
@@ -320,20 +229,14 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                          float alignY, float scale, float rotation, bool mirrorH, bool mirrorV, bool clip,
                          float opacity = 1.0f);
 
-    /**
-     * @brief Check if a command list has any draw commands
-     */
     bool HasCommands(ScreenUIList list) const;
+    [[nodiscard]] bool HasSnapshotCommands(ScreenUIList list, const Snapshot &snapshot) const;
 
-    /**
-     * @brief Number of draw calls submitted by the most recent Render() for a list
-     */
     uint32_t GetLastSubmittedDrawCount(ScreenUIList list) const
     {
         return m_lastSubmittedDrawCounts[ListIndex(list)];
     }
 
-    /// Cumulative work since initialization, for native profiling/regressions.
     struct GeometryStats
     {
         uint64_t preparations = 0;
@@ -347,19 +250,11 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         return m_geometryStats[ListIndex(list)];
     }
 
-    /// Number of indices submitted by the most recent Render() for a list.
     uint64_t GetLastSubmittedIndexCount(ScreenUIList list) const
     {
         return m_lastSubmittedIndexCounts[ListIndex(list)];
     }
 
-    /**
-     * @brief Enable or disable rendering (commands still accumulate)
-     *
-     * When disabled, Render() becomes a no-op. Useful for suppressing
-     * screen-UI in the game texture while the UI editor draws its own
-     * elements on top of the same texture.
-     */
     void SetEnabled(bool enabled)
     {
         m_enabled = enabled;
@@ -369,110 +264,91 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         return m_enabled;
     }
 
-    // ========================================================================
-    // Rendering (called from RenderGraph pass callback)
-    // ========================================================================
+    void Render(rhi::CommandRecordingHandle command, ScreenUIList list, uint32_t width, uint32_t height,
+                uint32_t frameSlot, const std::array<rhi::BindGroupHandle, 2> &viewGroups,
+                const Snapshot &snapshot = {}, const rhi::GraphicsRenderingSignature *target = nullptr);
 
-    /**
-     * @brief Render the specified command list into the active render pass
-     *
-     * Must be called inside a Vulkan render pass that is compatible with
-     * the color format and MSAA settings passed to Initialize().
-     *
-     * @param cmdBuf Vulkan command buffer (inside active render pass)
-     * @param list   Which command list to render
-     * @param width  Render target width
-     * @param height Render target height
-     */
-    // frameSlot is owned by VkCore: its previous GPU submission must be complete.
-    // Publish UI commands before rendering; all cameras consume that snapshot.
-    void Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint32_t width, uint32_t height, uint32_t frameSlot);
-
-    /// Draw world-space UI against the current camera depth attachment.
-    void RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, uint32_t height, const glm::mat4 &viewProjection,
-                     const rhi::GraphicsRenderingSignature &target, uint32_t frameSlot, uint32_t cullingMask,
-                     const glm::mat4 &view, const glm::mat4 &projection, const glm::mat4 &billboardView,
-                     uint32_t firstOrdinal = 0, uint32_t endOrdinal = 0xffffffffu);
+    void RenderWorld(rhi::CommandRecordingHandle command, uint32_t width, uint32_t height,
+                     const glm::mat4 &viewProjection, const rhi::GraphicsRenderingSignature &target, uint32_t frameSlot,
+                     uint32_t cullingMask, const std::array<rhi::BindGroupHandle, 2> &viewGroups, const glm::mat4 &view,
+                     const glm::mat4 &projection, const glm::mat4 &billboardView, uint32_t firstOrdinal = 0,
+                     uint32_t endOrdinal = 0xffffffffu, const Snapshot &snapshot = {});
 
     using WorldDepthRun = WorldUIOcclusionRun;
-    [[nodiscard]] bool HasSelectiveWorldOcclusion(uint32_t cullingMask = 0xffffffffu) const;
-    [[nodiscard]] std::vector<WorldDepthRun> GetWorldDepthRuns(const glm::mat4 &viewProjection,
-                                                               uint32_t cullingMask = 0xffffffffu) const;
+    [[nodiscard]] bool HasSelectiveWorldOcclusion(uint32_t cullingMask = 0xffffffffu,
+                                                  const Snapshot &snapshot = {}) const;
+    [[nodiscard]] std::vector<WorldDepthRun>
+    GetWorldDepthRuns(const glm::mat4 &view, uint32_t cullingMask = 0xffffffffu, const Snapshot &snapshot = {}) const;
 
   private:
+    class CompletedSnapshot final : public CompletedUISnapshot
+    {
+      public:
+        explicit CompletedSnapshot(std::shared_ptr<const RenderWorldFrame> world);
+        ~CompletedSnapshot() override;
+        struct Data;
+        std::unique_ptr<Data> m_data;
+    };
+    class SnapshotScope;
+    class SnapshotBufferPool;
+    void RetireCompletedSnapshot(CompletedSnapshot::Data &data);
+    CompletedSnapshot::Data *m_selectedSnapshot = nullptr;
+    std::shared_ptr<SnapshotBufferPool> m_snapshotBufferPool;
+    bool m_preparedPoseReads = false;
+    std::vector<std::weak_ptr<const CompletedSnapshot>> m_completedSnapshots;
     static constexpr int ListIndex(ScreenUIList list) noexcept
     {
         return list == ScreenUIList::Camera ? 0 : (list == ScreenUIList::Overlay ? 1 : 2);
     }
 
-    /**
-     * @brief Create Vulkan pipeline objects (shader modules, layouts, pipeline)
-     */
-    bool CreatePipeline();
-    bool CreateScreenPipeline(VkShaderModule vertex, VkShaderModule fragment, VkPipeline &pipeline);
-    bool CreateWorldPipeline();
-    bool CreateWorldPipeline(const rhi::GraphicsRenderingSignature &target, VkPipeline &pipeline,
-                             bool alwaysOnTop = false, VkShaderModule vertex = VK_NULL_HANDLE,
-                             VkShaderModule fragment = VK_NULL_HANDLE);
-    VkPipeline GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop = false);
-    VkPipeline GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                   const rhi::GraphicsRenderingSignature *target = nullptr, bool alwaysOnTop = false);
-    bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain, VkPipeline &pipeline,
-                            VkDescriptorSet &descriptor, const rhi::GraphicsRenderingSignature *target = nullptr,
-                            bool alwaysOnTop = false);
-    VkDescriptorSet GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
-                                          const ShaderProgramArtifact &artifact);
+    bool CreatePipelines(const std::array<rhi::BindingLayoutHandle, 2> &viewLayouts);
+    rhi::GraphicsRenderingSignature DefaultTarget(bool world) const;
+    rhi::GraphicsPipelineDesc DescribeRasterPipeline(const DeviceShaderProgram &program,
+                                                     const rhi::GraphicsRenderingSignature &target, bool world,
+                                                     bool alwaysOnTop) const;
+    rhi::GraphicsPipelineHandle CreateRasterPipeline(const DeviceShaderProgram &program,
+                                                     const rhi::GraphicsRenderingSignature &target, bool world,
+                                                     bool alwaysOnTop = false);
+    rhi::GraphicsPipelineHandle GetScreenPipeline(const rhi::GraphicsRenderingSignature *target);
+    rhi::GraphicsPipelineHandle GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop,
+                                                 bool prepare = false);
+    [[nodiscard]] bool PrepareMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                                               const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop);
+    rhi::GraphicsPipelineHandle GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                                                    const rhi::GraphicsRenderingSignature *target = nullptr,
+                                                    bool alwaysOnTop = false, bool prepareAsync = false);
+    bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                            rhi::GraphicsPipelineHandle &pipeline, rhi::BindGroupHandle &descriptor,
+                            const rhi::GraphicsRenderingSignature *target = nullptr, bool alwaysOnTop = false);
+    rhi::BindGroupHandle GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
+                                               const ShaderProgramArtifact &artifact);
+    struct UIMaterialDescriptor;
+    void RetireMaterialResources(std::shared_ptr<UIMaterialDescriptor> resource);
     void RetireMaterialDescriptor(const std::string &guid);
     void RetireMaterialPipelineVariants(const ShaderProgramKey &key);
     void PruneUnusedMaterialPrograms();
 
-    // Independent per-list buffers in each engine frame slot. Cameras share
-    // immutable geometry within a frame; the next frame cannot overwrite it.
     struct ListBuffers
     {
-        VkBuffer vertexBuffer = VK_NULL_HANDLE;
-        VmaAllocation vertexAlloc = VK_NULL_HANDLE;
-        VkDeviceSize vertexBufferSize = 0;
+        rhi::BufferHandle vertexBuffer;
+        uint64_t vertexBufferSize = 0;
 
-        VkBuffer indexBuffer = VK_NULL_HANDLE;
-        VmaAllocation indexAlloc = VK_NULL_HANDLE;
-        VkDeviceSize indexBufferSize = 0;
+        rhi::BufferHandle indexBuffer;
+        uint64_t indexBufferSize = 0;
         uint64_t uploadedRevision = 0;
-        // Union of pose changes not yet consumed by this GPU frame slot.
-        // An empty range needs no upload; full geometry publication clears it.
         int pendingPoseStart = 0;
         int pendingPoseEnd = 0;
     };
 
-    /**
-     * @brief Ensure vertex/index buffers are large enough
-     */
-    bool EnsureBuffers(ListBuffers &buf, VkDeviceSize vertexSize, VkDeviceSize indexSize);
+    ListBuffers &GeometryBuffers(ScreenUIList list, uint32_t frameSlot);
+    bool EnsureBuffers(ListBuffers &buf, uint64_t vertexSize, uint64_t indexSize);
     bool UploadGeometry(ListBuffers &buf, ScreenUIList list, const void *vertices, size_t vertexBytes);
 
-    /**
-     * @brief Get the ImDrawList for a given list
-     */
     ImDrawList *GetDrawList(ScreenUIList list);
     const ImDrawList *GetDrawList(ScreenUIList list) const;
 
-    struct GPUVertex
-    {
-        ImVec2 pos;
-        ImVec2 uv;
-        float color[4];
-    };
-
-    struct WorldGPUVertex
-    {
-        float pos[3];
-        ImVec2 uv;
-        float color[4];
-        ImVec2 localPos;
-        float anchor[3];
-        glm::vec3 localOffset{0.0f};
-        float policy = 0.0f;
-    };
+    using GPUVertex = UIQuadVertex;
+    using WorldGPUVertex = UIWorldVertex;
 
     struct WorldElementSpan
     {
@@ -492,7 +368,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         TransformECSStore::Handle transform;
     };
 
-    static void ResolveWorldPose(WorldElementSpan &span);
+    void ResolveWorldPose(WorldElementSpan &span);
 
     struct ScreenElementSpan
     {
@@ -508,13 +384,11 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         float pivotY = 0.0f;
         float scaleX = 1.0f;
         float scaleY = 1.0f;
-        float transformScaleX = 1.0f;
-        float transformScaleY = 1.0f;
         float currentScaleX = 1.0f;
         float currentScaleY = 1.0f;
     };
-    static bool ResolveScreenPose(ScreenElementSpan &span);
-    static void ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source, ImVec2 &target);
+    bool ResolveScreenPose(ScreenElementSpan &span);
+    static void ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source, std::array<float, 2> &target);
 
     struct HDRColorRange
     {
@@ -533,35 +407,28 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     std::vector<HDRColorRange> &GetHDRRanges(ScreenUIList list);
     const std::vector<HDRColorRange> &GetHDRRanges(ScreenUIList list) const;
 
-    // Device
-    VkDevice m_device = VK_NULL_HANDLE;
-    VmaAllocator m_allocator = VK_NULL_HANDLE;
-    vk::VkDescriptorManager *m_descriptorManager = nullptr;
+    rhi::Device *m_rhiDevice = nullptr;
+    rhi::PixelFormat m_colorFormat = rhi::PixelFormat::Undefined;
+    rhi::PixelFormat m_depthFormat = rhi::PixelFormat::Undefined;
+    rhi::SampleCount m_msaaSamples = rhi::SampleCount::One;
 
-    // Formats
-    VkFormat m_colorFormat = VK_FORMAT_UNDEFINED;
-    VkFormat m_depthFormat = VK_FORMAT_UNDEFINED;
-    VkSampleCountFlagBits m_msaaSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    // Pipeline objects
-    VkShaderModule m_vertShader = VK_NULL_HANDLE;
-    VkShaderModule m_fragShader = VK_NULL_HANDLE;
-    VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout m_materialDescriptorSetLayout = VK_NULL_HANDLE;
-    VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_pipeline = VK_NULL_HANDLE;
-    VkShaderModule m_worldVertShader = VK_NULL_HANDLE;
-    VkShaderModule m_worldFragShader = VK_NULL_HANDLE;
-    VkPipelineLayout m_worldPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_worldPipeline = VK_NULL_HANDLE;
-    VkPipeline m_worldTopPipeline = VK_NULL_HANDLE;
-    struct WorldPipelineVariant
+    std::vector<rhi::BindingLayoutHandle> m_uiLayouts;
+    std::array<rhi::BindingLayoutHandle, 2> m_ownedLayouts{};
+    std::unique_ptr<DeviceShaderProgram> m_screenProgram, m_worldProgram;
+    rhi::GraphicsPipelineHandle m_pipeline, m_worldPipeline, m_worldTopPipeline;
+    struct MaterialPipeline
+    {
+        rhi::GraphicsPipelineHandle handle;
+        rhi::GraphicsPipelinePreparation preparation;
+    };
+    struct PipelineVariant
     {
         rhi::GraphicsRenderingSignature target;
         bool alwaysOnTop = false;
-        VkPipeline pipeline = VK_NULL_HANDLE;
+        MaterialPipeline pipeline;
     };
-    std::vector<WorldPipelineVariant> m_worldPipelineVariants;
+    std::vector<PipelineVariant> m_worldPipelineVariants;
+    std::vector<PipelineVariant> m_screenPipelineVariants;
     struct MaterialPipelineKey
     {
         ShaderProgramKey key;
@@ -578,7 +445,11 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     {
         size_t operator()(const MaterialPipelineKey &value) const noexcept;
     };
-    std::unordered_map<MaterialPipelineKey, VkPipeline, MaterialPipelineKeyHash> m_materialPipelineVariants;
+    void ReleaseMaterialPipeline(MaterialPipeline &pipeline) noexcept;
+    std::unordered_map<MaterialPipelineKey, MaterialPipeline, MaterialPipelineKeyHash> m_materialPipelineVariants;
+    std::unordered_map<ShaderProgramKey, std::unique_ptr<DeviceShaderProgram>, ShaderProgramKeyHash> m_devicePrograms;
+    std::vector<UIShaderMaterialBinding> m_authoringScreenMaterials;
+    std::vector<rhi::GraphicsRenderingSignature> m_preparedAuthoringScreenTargets;
     struct ResolvedMaterialProgram
     {
         uint64_t generation = 0;
@@ -593,7 +464,6 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         uint64_t textureGeneration = 0;
     };
     std::unordered_map<std::string, std::array<RejectedMaterial, 2>> m_rejectedMaterialGenerations;
-    struct UIMaterialDescriptor;
     std::unordered_map<std::string, std::shared_ptr<UIMaterialDescriptor>> m_materialDescriptors;
     std::unordered_set<ShaderProgramKey, ShaderProgramKeyHash> m_ownedMaterialPrograms;
     std::function<std::shared_ptr<const ShaderProgramArtifact>(const std::string &, uint64_t, ShaderProgramDomain)>
@@ -604,32 +474,29 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     std::function<void(const ShaderProgramKey &)> m_materialProgramAcquire;
     std::function<void()> m_materialProgramReleaseSweep;
     std::function<std::shared_ptr<const InxMaterial>(const std::string &, uint64_t)> m_materialAssetResolver;
-    TextureResolver m_materialTextureResolver;
+    rhi::MaterialTextureResolver m_materialTextureResolver;
     std::function<uint64_t(const std::string &)> m_materialTextureGenerationResolver;
     uint64_t m_materialRenderSerial = 0;
     uint64_t m_materialBindingsRevision = 0;
     uint64_t m_prunedMaterialBindingsRevision = 0;
 
-    // Font atlas descriptor (points to ImGui's font atlas)
-    VkDescriptorSet m_fontDescriptorSet = VK_NULL_HANDLE;
+    uint64_t m_fontTextureId = 0;
 
     std::vector<std::array<ListBuffers, 3>> m_frameBuffers;
     std::array<uint64_t, 3> m_geometryRevision{1, 1, 1};
     std::array<uint64_t, 3> m_preparedRevision{};
     std::array<GeometryStats, 3> m_geometryStats{};
     std::array<std::vector<GPUVertex>, 2> m_screenVertices;
-    // Immutable local positions used by the native screen-pose segment. The
-    // Prepared vertices are updated only when geometry or a bound pose changes.
     std::array<std::vector<ImVec2>, 2> m_screenLocalPositions;
     std::vector<WorldGPUVertex> m_worldVertices;
 
-    // ImDrawList instances (standalone, not attached to any ImGui window)
     ImDrawList *m_cameraDrawList = nullptr;
     ImDrawList *m_overlayDrawList = nullptr;
     ImDrawList *m_worldDrawList = nullptr;
     std::array<ImDrawList *, 3> m_packetDrawLists{};
     std::array<std::vector<UIShaderMaterialBinding>, 3> m_commandBindings;
     std::shared_ptr<CommandPacket> m_recordingPacket;
+    bool m_packetGlyphsIncomplete = false;
     std::vector<HDRColorRange> m_cameraHDRRanges;
     std::vector<HDRColorRange> m_overlayHDRRanges;
     std::vector<HDRColorRange> m_worldHDRRanges;
@@ -650,6 +517,11 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     uint64_t m_cachedContentRevision = 0;
     std::array<uint64_t, 3> m_cachedPacketEpoch{};
     GpuRetirementQueue *m_deletionQueue = nullptr;
+    TexturePublications m_texturePublications;
+    std::function<std::shared_ptr<const ScreenUITexturePublication>(uint64_t)> m_texturePublicationAcquire;
+    void RetainTexturePublication(uint64_t textureId);
+    bool ValidateTextureUsage(uint64_t textureId) const;
+    bool TextureNeedsDisplayEncoding(uint64_t textureId) const;
     std::function<bool(uint64_t)> m_textureUsageValidator;
     std::function<std::shared_ptr<rhi::RenderTexture>(uint64_t)> m_renderTextureResolver;
     std::function<bool(uint64_t)> m_textureColorSpaceQuery;

@@ -10,7 +10,6 @@
 #include "BindingRegistration.h"
 #include "VectorBindingMath.h"
 #include <cmath>
-#include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <pybind11/pybind11.h>
@@ -278,48 +277,58 @@ void RegisterVector3Bindings(py::module_ &m)
             "__rtruediv__", [](const Vec &v, float f) { return Vec(f / v.x, f / v.y, f / v.z); }, py::is_operator())
         .def(
             "__iadd__",
-            [](Vec &v, const Vec &o) {
+            [](py::object self, const Vec &o) {
+                auto &v = self.cast<Vec &>();
                 v += o;
-                return v;
+                return self;
             },
             py::is_operator())
         .def(
             "__iadd__",
-            [](Vec &v, float f) {
-                v.x += f;
-                v.y += f;
-                v.z += f;
-                return v;
+            [](py::object self, float f) {
+                const float checked = vec3_util::RequireFiniteFloat(f);
+                auto &v = self.cast<Vec &>();
+                v.x += checked;
+                v.y += checked;
+                v.z += checked;
+                return self;
             },
             py::is_operator())
         .def(
             "__isub__",
-            [](Vec &v, const Vec &o) {
+            [](py::object self, const Vec &o) {
+                auto &v = self.cast<Vec &>();
                 v -= o;
-                return v;
+                return self;
             },
             py::is_operator())
         .def(
             "__isub__",
-            [](Vec &v, float f) {
-                v.x -= f;
-                v.y -= f;
-                v.z -= f;
-                return v;
+            [](py::object self, float f) {
+                const float checked = vec3_util::RequireFiniteFloat(f);
+                auto &v = self.cast<Vec &>();
+                v.x -= checked;
+                v.y -= checked;
+                v.z -= checked;
+                return self;
             },
             py::is_operator())
         .def(
             "__imul__",
-            [](Vec &v, float f) {
-                v *= f;
-                return v;
+            [](py::object self, float f) {
+                const float checked = vec3_util::RequireFiniteFloat(f);
+                auto &v = self.cast<Vec &>();
+                v *= checked;
+                return self;
             },
             py::is_operator())
         .def(
             "__itruediv__",
-            [](Vec &v, float f) {
-                v /= f;
-                return v;
+            [](py::object self, float f) {
+                const float checked = vec3_util::RequireFiniteFloat(f);
+                auto &v = self.cast<Vec &>();
+                v /= checked;
+                return self;
             },
             py::is_operator())
         .def(

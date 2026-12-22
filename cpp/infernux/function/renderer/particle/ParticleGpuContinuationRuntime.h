@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ParticleRuntimeApi.h"
+#include "ParticleShaderCode.h"
+#include "ParticleStageResources.h"
 
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
@@ -12,32 +14,20 @@
 namespace infernux::particle
 {
 
-enum class GpuParticleContinuationKernelStage : uint8_t
-{
-    Prepare,
-    Classify,
-    Dispatch,
-    Count,
-};
-
-struct GpuParticleContinuationShader
-{
-    const uint32_t *words = nullptr;
-    size_t wordCount = 0;
-
-    [[nodiscard]] bool IsValid() const noexcept;
-};
-
 /// GPU programs used by the continuation scheduler. These kernels establish
 /// the storage and dispatch contract only; execution of a Wait opcode belongs
 /// to the generated continuation program supplied by the particle compiler.
 struct GpuParticleContinuationProgram
 {
-    GpuParticleContinuationShader prepare;
-    GpuParticleContinuationShader classify;
-    GpuParticleContinuationShader dispatch;
+    CompiledParticleShader prepare;
+    CompiledParticleShader classify;
+    CompiledParticleShader dispatch;
 
-    [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return IsCompiledParticleShaderValid(prepare) && IsCompiledParticleShaderValid(classify) &&
+               IsCompiledParticleShaderValid(dispatch);
+    }
 };
 
 /// Fixed GPU ABI for one suspended branch. The payload remains deliberately
@@ -134,15 +124,9 @@ struct GpuParticleContinuationDesc
     uint32_t joinCount = 0;
     uint32_t initialProgramGeneration = 1;
     GpuParticleContinuationProgram program;
-    rhi::BindingLayoutHandle ownerLayout;
-    rhi::BindGroupHandle ownerGroup;
-    rhi::BindingLayoutHandle dataInterfaceLayout;
-    rhi::BindGroupHandle dataInterfaceGroup;
-    rhi::BindingLayoutHandle vectorFieldLayout;
-    rhi::BindGroupHandle vectorFieldGroup;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
+    ParticleStageInputs dispatchInputs;
     rhi::BindingLayoutHandle graphSpawnLayout;
-    rhi::BindingLayoutHandle emptyLayout;
-    rhi::BindGroupHandle emptyGroup;
     rhi::BindingLayoutHandle collisionSceneLayout;
     rhi::BindGroupHandle collisionSceneGroup;
     rhi::BindingLayoutHandle contactLayout;
@@ -246,6 +230,8 @@ class ParticleGpuContinuationRuntime
                                                                     rhi::BindGroupHandle graphSpawnGroup) const;
 
   private:
+    friend class ParticleGpuRuntime;
+    void SetCollisionSceneGroup(rhi::BindGroupHandle group) noexcept;
     struct ResidentStorage;
     struct ProgramRevision;
 

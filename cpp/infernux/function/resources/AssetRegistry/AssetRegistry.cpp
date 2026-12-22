@@ -97,6 +97,9 @@ void AssetRegistry::Shutdown()
     m_loaders.clear();
     m_builtinMaterials.clear();
     m_runtimeMaterials.clear();
+    m_handleSlots.clear();
+    m_freeHandleIndices.clear();
+    m_guidToHandle.clear();
     if (graph) {
         graph->Clear();
         AssetDependencyGraph::SetCurrent(nullptr);
@@ -159,18 +162,41 @@ RuntimeAssetPayload AssetRegistry::LoadAssetInternal(const std::string &filePath
             return pending->m_payload;
         }
     }
+    // Artifact-backed resources load through admission so a damaged Library
+    // product can be rebuilt once from its current source before publishing.
+    if ((!m_frameWork || !m_frameWork->IsActive()) &&
+        (type == ResourceType::Mesh || type == ResourceType::Texture || type == ResourceType::RenderTexture)) {
+        try {
+            auto ticket = BeginLoadAsset(guid, type);
+            ticket->Wait();
+            TryCommitAssetLoad(ticket);
+            return ticket->m_payload;
+        } catch (const AssetLoadSuperseded &) {
+            return {};
+        } catch (const std::exception &error) {
+            if (m_assetDb->GetImportError(guid).empty())
+                m_assetDb->ReportRuntimeLoadFailure(guid, std::string("Runtime load failed: ") + error.what());
+            return {};
+        }
+    }
     auto loaderIt = m_loaders.find(type);
     if (loaderIt == m_loaders.end()) {
         INXLOG_WARN("AssetRegistry: no loader registered for ResourceType ", static_cast<int>(type));
         return nullptr;
     }
 
-    auto payload = loaderIt->second->Load(filePath, guid, m_assetDb.get());
-    if (!payload) {
-        INXLOG_WARN("AssetRegistry: loader returned nullptr for '", filePath, "' (GUID: ", guid, ")");
-        return nullptr;
+    RuntimeAssetPayload payload;
+    try {
+        payload = loaderIt->second->Load(filePath, guid, m_assetDb.get());
+        if (!payload)
+            throw std::runtime_error("Runtime loader returned an empty payload: " + filePath);
+    } catch (const std::exception &error) {
+        m_assetDb->ReportRuntimeLoadFailure(guid, std::string("Runtime load failed: ") + error.what());
+        return {};
     }
-
+    // Publication validation errors belong to the caller (for example a
+    // material that resolved a shader with the wrong stage) and stay visible.
+    loaderIt->second->PreparePublication(payload, guid, m_assetDb.get());
     InsertEntry(guid, payload, type);
     loaderIt->second->OnPublished(payload, guid, m_assetDb.get());
     ++m_assetMutationGenerations[guid];
@@ -316,15 +342,29 @@ void AssetRegistry::RefreshEntryBytes(AssetEntry &entry)
 bool AssetRegistry::NotifySourceImported(const std::string &guid, ResourceType type,
                                          const std::shared_ptr<AssetLoadTicket> &repairTicket)
 {
+    // Material, audio, PhysicMaterial and similar loaders reload their resident
+    // payload in place; the payload identity and version must advance without
+    // a second load, matching the imported source that was just published.
+    const auto resident = m_loadedAssets.find(guid);
+    if (type != ResourceType::Mesh && resident != m_loadedAssets.end() &&
+        m_loaders.at(resident->second.type)->GetReloadMode() == AssetReloadMode::InPlace) {
+        ReloadAsset(guid);
+        return false;
+    }
     const bool repairIsCurrent = repairTicket && IsAssetLoadContentCurrent(repairTicket);
     ++m_assetContentGenerations[guid];
     ++m_assetMutationGenerations[guid];
     const auto entry = m_loadedAssets.find(guid);
+    // A repair reimport publishes the artifact this ticket was waiting for;
+    // its expected generations must follow the publication for every imported
+    // artifact type, not only Mesh.
+    if (repairIsCurrent) {
+        repairTicket->m_expectedContentGeneration = m_assetContentGenerations[guid];
+        repairTicket->m_expectedMutationGeneration = m_assetMutationGenerations[guid];
+    }
     if (type == ResourceType::Mesh) {
         m_meshReloads.erase(guid);
         if (repairIsCurrent) {
-            repairTicket->m_expectedContentGeneration = m_assetContentGenerations[guid];
-            repairTicket->m_expectedMutationGeneration = m_assetMutationGenerations[guid];
             repairTicket->m_replaceMesh = true;
             m_meshReloads.emplace(guid, repairTicket);
             return true;
@@ -357,6 +397,8 @@ std::shared_ptr<AssetLoadTicket> AssetRegistry::GetPendingMeshReload(const std::
 
 bool AssetRegistry::ReloadAsset(const std::string &guid)
 {
+    if (m_assetDb && !m_assetDb->GetImportError(guid).empty())
+        return false;
     if (auto pending = GetPendingMeshReload(guid)) {
         if (!m_frameWork->IsActive()) {
             pending->Wait();
@@ -389,8 +431,17 @@ bool AssetRegistry::ReloadAsset(const std::string &guid)
         RemoveEntry(it);
         return true;
     }
-    if (!loaderIt->second->Reload(it->second.payload, path, guid, m_assetDb.get()))
+    try {
+        if (!loaderIt->second->Reload(it->second.payload, path, guid, m_assetDb.get()))
+            return false;
+    } catch (const std::exception &error) {
+        // RenderTexture validates and prepares its replacement before changing
+        // either live generation. Keep that owner and its camera attachments.
+        const bool keepPublished = it->second.type == ResourceType::RenderTexture;
+        m_assetDb->ReportRuntimeAssetFailure(guid, std::string("Runtime reload failed: ") + error.what(),
+                                             keepPublished);
         return false;
+    }
     RefreshEntryBytes(it->second);
     it->second.lastAccessSerial = ++m_accessSerial;
     it->second.version = NextRuntimeVersion(guid);
@@ -403,8 +454,7 @@ void AssetRegistry::PublishShader(const std::string &guid, std::shared_ptr<Shade
 {
     if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
         throw std::logic_error("Shader publication requires the initialized registry owner thread");
-    if (guid.empty() || !candidate || !candidate->HasVariant(ShaderCompileTarget::Forward) ||
-        (candidate->shaderType != "vertex" && candidate->shaderType != "fragment"))
+    if (guid.empty() || !candidate || !candidate->program)
         throw std::invalid_argument("Shader publication requires a compiled imported stage");
     const auto path = m_assetDb->GetPathFromGuid(guid);
     if (path.empty() || FoldFilesystemPathCase(ResolveFilesystemPath(path)) !=
@@ -429,6 +479,7 @@ void AssetRegistry::PublishShader(const std::string &guid, std::shared_ptr<Shade
     }
     ++m_assetMutationGenerations[guid];
     ++m_assetContentGenerations[guid];
+    m_loaders.at(ResourceType::Shader)->OnPublished(m_loadedAssets.at(guid).payload, guid, m_assetDb.get());
     (void)TrimCpuBudget();
 }
 
@@ -528,6 +579,7 @@ void AssetRegistry::PublishMesh(const std::string &guid, InxMesh replacement)
     auto mesh = entry->second.payload.Get<InxMesh>();
     replacement.SetGuid(mesh->GetGuid());
     replacement.SetFilePath(mesh->GetFilePath());
+    replacement.m_primaryArtifactRevision.reset();
     const auto bytes = TrackMeshStorage(entry->second.payload.GetStorageOwner(), replacement);
     const auto version = NextRuntimeVersion(guid);
     static_assert(std::is_nothrow_move_assignable_v<InxMesh>);
@@ -560,6 +612,79 @@ void AssetRegistry::RemoveAsset(const std::string &guid)
     const auto entry = m_loadedAssets.find(guid);
     if (entry != m_loadedAssets.end())
         RemoveEntry(entry);
+    ReleaseAssetHandleForGuid(guid);
+}
+
+AssetHandle32 AssetRegistry::ResolveAssetHandle(const std::string &guid)
+{
+    if (guid.empty())
+        return {};
+    const auto found = m_guidToHandle.find(guid);
+    if (found != m_guidToHandle.end())
+        return found->second;
+
+    uint32_t index = 0;
+    uint8_t generation = 1;
+    if (!m_freeHandleIndices.empty()) {
+        index = m_freeHandleIndices.back();
+        m_freeHandleIndices.pop_back();
+        auto &slot = m_handleSlots[index];
+        slot.guid = guid;
+        slot.alive = true;
+        generation = slot.generation;
+    } else {
+        if (m_handleSlots.size() >= static_cast<size_t>(AssetHandle32::kIndexMask))
+            throw std::overflow_error("AssetRegistry: AssetHandle32 slot table exhausted");
+        index = static_cast<uint32_t>(m_handleSlots.size());
+        HandleSlot slot;
+        slot.guid = guid;
+        slot.generation = 1;
+        slot.alive = true;
+        if (guid.size() >= 32) {
+            try {
+                slot.guid128 = AssetGuid128::FromHex(guid);
+            } catch (const std::invalid_argument &) {
+                slot.guid128 = {};
+            }
+        }
+        m_handleSlots.push_back(std::move(slot));
+        generation = 1;
+    }
+    const AssetHandle32 handle = AssetHandle32::Pack(index, generation);
+    m_guidToHandle.emplace(guid, handle);
+    return handle;
+}
+
+std::string AssetRegistry::GetGuidByHandle(AssetHandle32 handle) const
+{
+    if (!handle.IsValid())
+        return {};
+    const uint32_t idx = handle.Index();
+    if (idx >= m_handleSlots.size())
+        return {};
+    const auto &slot = m_handleSlots[idx];
+    if (!slot.alive || slot.generation != handle.Generation())
+        return {};
+    return slot.guid;
+}
+
+void AssetRegistry::ReleaseAssetHandleForGuid(const std::string &guid) noexcept
+{
+    const auto it = m_guidToHandle.find(guid);
+    if (it == m_guidToHandle.end())
+        return;
+    const AssetHandle32 handle = it->second;
+    m_guidToHandle.erase(it);
+    const uint32_t idx = handle.Index();
+    if (idx < m_handleSlots.size()) {
+        auto &slot = m_handleSlots[idx];
+        slot.alive = false;
+        slot.guid.clear();
+        slot.guid128 = {};
+        if (++slot.generation == 0)
+            slot.generation = 1;
+        m_freeHandleIndices.push_back(idx);
+    }
 }
 
 std::shared_ptr<AssetLoadTicket> AssetRegistry::BeginLoadAsset(const std::string &guid, ResourceType type,
@@ -590,6 +715,13 @@ std::shared_ptr<AssetLoadTicket> AssetRegistry::BeginAssetLoad(const std::string
     ticket->m_ownerThread = m_ownerThread;
     ticket->m_expectedMutationGeneration = m_assetMutationGenerations[guid];
     ticket->m_expectedContentGeneration = m_assetContentGenerations[guid];
+
+    if (const auto error = m_assetDb->GetImportError(guid); !error.empty()) {
+        ticket->m_sourcePath = m_assetDb->GetPathFromGuid(guid);
+        ticket->m_failure = std::make_exception_ptr(std::runtime_error(error));
+        ticket->m_rejected = true;
+        return ticket;
+    }
 
     const auto cached = m_loadedAssets.find(guid);
     if (!replaceMesh && cached != m_loadedAssets.end()) {
@@ -643,9 +775,10 @@ void AssetRegistry::WaitAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket
 {
     do {
         bool progressed = false;
-        if (!SubmitAssetLoad(ticket, true, progressed))
-            JobSystem::Get().WaitPassive(m_activeLoad->m_job);
-        else if (ticket->m_job.IsValid())
+        if (!SubmitAssetLoad(ticket, true, progressed)) {
+            const auto &active = m_activeLoad ? m_activeLoad : m_activeCpuLoads.front().ticket;
+            JobSystem::Get().WaitPassive(active->m_job);
+        } else if (ticket->m_job.IsValid())
             JobSystem::Get().WaitPassive(ticket->m_job);
         ObserveAssetLoad();
     } while (!ticket->IsComplete());
@@ -668,6 +801,22 @@ void AssetRegistry::RejectSupersededLoad(AssetLoadTicket &ticket)
 
 void AssetRegistry::ObserveAssetLoad()
 {
+    for (auto active = m_activeCpuLoads.begin(); active != m_activeCpuLoads.end();) {
+        if (!active->ticket->m_job.IsComplete()) {
+            ++active;
+            continue;
+        }
+        auto completed = std::move(*active);
+        active = m_activeCpuLoads.erase(active);
+        if (m_frameWork) {
+            m_frameWork->ObserveResource(FrameWorkResource::Cpu, completed.ticket->m_executionNanoseconds,
+                                         completed.frame, completed.grant);
+            if (completed.grant && !completed.ticket->m_failure)
+                m_cpuPreparationNanoseconds[completed.ticket->m_resourceType] =
+                    completed.ticket->m_executionNanoseconds;
+        }
+        FinishPreparedAssetLoad(completed.ticket);
+    }
     if (!m_activeLoad || !m_activeLoad->m_job.IsComplete())
         return;
     if (m_frameWork) {
@@ -685,6 +834,19 @@ void AssetRegistry::ObserveAssetLoad()
     auto completed = std::exchange(m_activeLoad, {});
     m_loadFrame = m_loadGrant = 0;
     m_acceptedRead = {};
+    FinishPreparedAssetLoad(completed);
+}
+
+bool AssetRegistry::HasCpuPreparationSlot() const
+{
+    const auto &jobs = JobSystem::Get();
+    const auto workers = (std::max)(jobs.GetWorkerCount(), 1u);
+    const auto limit = jobs.GetDomainConcurrency(JobDomain::Asset);
+    return m_activeCpuLoads.size() < (limit ? (std::min)(workers, limit) : workers);
+}
+
+void AssetRegistry::FinishPreparedAssetLoad(const std::shared_ptr<AssetLoadTicket> &completed)
+{
     if (!completed->m_failure && !IsAssetLoadContentCurrent(completed)) {
         RejectSupersededLoad(*completed);
         return;
@@ -716,10 +878,11 @@ bool AssetRegistry::AdvanceMeshArtifactRepair(const std::shared_ptr<AssetLoadTic
             if (m_assetDb->IsModelReimportPending())
                 m_assetDb->CompletePendingModelReimport();
             if (!IsAssetLoadContentCurrent(ticket))
-                throw AssetLoadSuperseded("Mesh load was superseded before artifact repair");
+                throw AssetLoadSuperseded("Imported artifact load was superseded before repair");
         } else if (!m_assetDb->CanBeginMeshArtifactRepair()) {
             return false;
         }
+        ticket->m_artifactRepairAttempted = true;
         m_assetDb->BeginMeshArtifactRepair(ticket);
         ticket->m_repairNeeded = false;
         ticket->m_repairPending = true;
@@ -754,7 +917,8 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
         m_assetDb->CompleteRuntimeArtifactPublication();
     }
     if (!IsAssetLoadContentCurrent(ticket)) {
-        if (ticket && ticket->m_registry == this && !ticket->m_committed && ticket != m_activeLoad)
+        if (ticket && ticket->m_registry == this && !ticket->m_committed &&
+            (!ticket->m_job.IsValid() || ticket->m_job.IsComplete()))
             RejectSupersededLoad(*ticket);
         throw AssetLoadSuperseded("Asset load ticket is stale before acceptance");
     }
@@ -783,15 +947,18 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
             return true;
         }
         ObserveAssetLoad();
-        if (m_activeLoad)
+        const bool cpuPreparation = ticket->m_loader->IsWorkerCpuPreparation();
+        if (cpuPreparation ? !HasCpuPreparationSlot() : bool(m_activeLoad))
             return false;
         const bool managed = !synchronous && m_frameWork;
+        const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
         const auto read = ticket->m_workerPlan.read;
-        const auto range = managed ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(FrameWorkResource::Io),
-                                                    m_readRates[static_cast<size_t>(read.kind)],
-                                                    m_loadControlNanoseconds[ticket->m_resourceType])
-                                   : detail::FileIoWindow{read.bytes, 0};
-        if (managed && !m_frameWork->CanAdmitResource(FrameWorkResource::Io, range.prediction, true))
+        const auto range = cpuPreparation ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
+                           : managed      ? PlanWorkerRead(read, m_frameWork->ResourceRemaining(resource),
+                                                           m_readRates[static_cast<size_t>(read.kind)],
+                                                           m_loadControlNanoseconds[ticket->m_resourceType])
+                                          : detail::FileIoWindow{read.bytes, 0};
+        if (managed && !m_frameWork->CanAdmitResource(resource, range.prediction, true))
             return false;
         auto claim = ticket->m_storageClaim;
         if (!claim && managed && ticket->m_workerPlan.advance) {
@@ -802,6 +969,8 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
             if (!claim)
                 return false;
         }
+        if (cpuPreparation)
+            m_activeCpuLoads.reserve(m_activeCpuLoads.size() + 1);
         ticket->m_job = JobSystem::Get().Schedule(
             [ticket, managed, bytes = range.bytes] {
                 const auto started = std::chrono::steady_clock::now();
@@ -823,20 +992,45 @@ bool AssetRegistry::SubmitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
                     if (!ticket->m_payload && !ticket->m_workerPlan.advance && !ticket->m_repairNeeded)
                         throw std::runtime_error("AssetRegistry worker loader returned an empty payload");
                 } catch (...) {
-                    ticket->m_failure = std::current_exception();
+                    const bool importedArtifact = ticket->m_resourceType == ResourceType::Mesh ||
+                                                  ticket->m_resourceType == ResourceType::Texture ||
+                                                  ticket->m_resourceType == ResourceType::RenderTexture;
+                    const auto meta = ticket->m_database->GetMetaByGuid(ticket->m_guid);
+                    if (importedArtifact && !ticket->m_artifactRepairAttempted &&
+                        !ticket->m_database->m_cookedRuntimeCatalogInstalled &&
+                        !ticket->m_database->IsReadOnlyPath(FilesystemPathKey(ticket->m_sourcePath)) && meta &&
+                        !meta->HasKey("import_owner_guid")) {
+                        // Library products are reproducible. Rebuild once from
+                        // current source through the existing import queue.
+                        ticket->m_workerPlan = {};
+                        ticket->m_repairNeeded = true;
+                    } else {
+                        ticket->m_failure = std::current_exception();
+                    }
                 }
                 ticket->m_executionNanoseconds = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started)
                         .count());
             },
-            JobDomain::IO, JobPriority::Low, detail::IoJobAffinity);
+            cpuPreparation ? JobDomain::Asset : JobDomain::IO, JobPriority::Low,
+            cpuPreparation ? JobAffinity::WorkerOnly : detail::IoJobAffinity);
         ticket->m_storageClaim = std::move(claim);
-        m_activeLoad = ticket;
+        if (cpuPreparation)
+            m_activeCpuLoads.push_back({ticket});
+        else
+            m_activeLoad = ticket;
         progressed = true;
         if (managed) {
-            m_loadFrame = m_frameWork->Opportunity();
-            m_loadGrant = m_frameWork->RecordAcceptedResource(FrameWorkResource::Io, range.prediction);
-            m_acceptedRead = {range.bytes, read.kind};
+            const auto frame = m_frameWork->Opportunity();
+            const auto grant = m_frameWork->RecordAcceptedResource(resource, range.prediction);
+            if (cpuPreparation) {
+                m_activeCpuLoads.back().frame = frame;
+                m_activeCpuLoads.back().grant = grant;
+            } else {
+                m_loadFrame = frame;
+                m_loadGrant = grant;
+                m_acceptedRead = {range.bytes, read.kind};
+            }
         }
         return true;
     } catch (...) {
@@ -853,6 +1047,7 @@ FrameWorkSource AssetRegistry::GetAssetLoadWorkSource(FrameWorkOwner &owner)
     m_frameWork = &owner;
     m_readRates.fill(0);
     m_loadControlNanoseconds.clear();
+    m_cpuPreparationNanoseconds.clear();
     m_cpuResidency = std::make_shared<FrameCpuResidencySource>(
         FrameCpuResidencySource{[this] { return GetTotalCpuBytes(); },
                                 [this](uint64_t target, bool reclaim) { return FitCpuStorage(target, reclaim); }});
@@ -899,32 +1094,42 @@ FrameWorkSource AssetRegistry::GetAssetLoadWorkSource(FrameWorkOwner &owner)
                 continue;
             if (replacementReady && !m_frameWork->IsLate()) {
                 facts.host = {ticket->m_token, 0, true, false};
+                facts.ioReady = false;
                 continue;
             }
             if (ticket->m_job.IsValid() || ticket->m_repairPending)
                 continue;
             if (ticket->m_repairNeeded) {
-                if (m_assetDb->CanBeginMeshArtifactRepair() || !IsAssetLoadContentCurrent(ticket))
+                if (m_assetDb->CanBeginMeshArtifactRepair() || !IsAssetLoadContentCurrent(ticket)) {
                     facts.host = {ticket->m_token, 0, true, false};
+                    facts.ioReady = false;
+                }
                 continue;
             }
-            if (m_activeLoad)
+            const bool cpuPreparation = ticket->m_loader->IsWorkerCpuPreparation();
+            if (cpuPreparation ? !HasCpuPreparationSlot() : bool(m_activeLoad))
                 continue;
             const auto read = ticket->m_workerPlan.read;
-            const auto range = PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
-                                              m_loadControlNanoseconds[ticket->m_resourceType]);
-            if (!m_frameWork->CanAdmitResource(FrameWorkResource::Io, range.prediction, true))
+            const auto resource = cpuPreparation ? FrameWorkResource::Cpu : FrameWorkResource::Io;
+            const auto range = cpuPreparation
+                                   ? detail::FileIoWindow{0, m_cpuPreparationNanoseconds[ticket->m_resourceType]}
+                                   : PlanWorkerRead(read, allowance, m_readRates[static_cast<size_t>(read.kind)],
+                                                    m_loadControlNanoseconds[ticket->m_resourceType]);
+            if (!m_frameWork->CanAdmitResource(resource, range.prediction, true))
                 continue;
             const auto bytes = ticket->m_workerPlan.storageBytes;
             if (ticket->m_storageClaim || !bytes || m_frameWork->CanReserveCpuStorage(bytes) ||
                 bytes > m_frameWork->CpuStorageLimit() || !IsAssetLoadContentCurrent(ticket) ||
-                (!ticket->m_replaceMesh && m_loadedAssets.find(ticket->m_guid) != m_loadedAssets.end()))
+                (!ticket->m_replaceMesh && m_loadedAssets.find(ticket->m_guid) != m_loadedAssets.end())) {
                 facts.host = {ticket->m_token, 0, true, false};
+                facts.ioReady = !cpuPreparation;
+            }
         }
         facts.workerBusy |= m_activeLoad && !m_activeLoad->m_job.IsComplete();
         facts.pending |= bool(m_activeLoad);
-        facts.observe = !m_pendingLoads.empty() || bool(m_activeLoad);
-        facts.ioReady = facts.host.ready;
+        facts.workerBusy |= !m_activeCpuLoads.empty();
+        facts.pending |= !m_activeCpuLoads.empty();
+        facts.observe = !m_pendingLoads.empty() || bool(m_activeLoad) || !m_activeCpuLoads.empty();
         return facts;
     };
     source.advance = [this](bool, uint64_t token) {
@@ -974,6 +1179,29 @@ bool AssetRegistry::IsAssetLoadContentCurrent(const std::shared_ptr<AssetLoadTic
     return ticket->m_expectedContentGeneration == (content == m_assetContentGenerations.end() ? 0 : content->second);
 }
 
+PreparedMaterialLoad AssetRegistry::GetPreparedMaterial(const std::shared_ptr<AssetLoadTicket> &ticket) const
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Prepared materials require the initialized registry owner thread");
+    if (!ticket || ticket->m_registry != this || ticket->m_resourceType != ResourceType::Material)
+        throw std::invalid_argument("Prepared material requires a Material load ticket from this registry");
+    const auto mutation = m_assetMutationGenerations.find(ticket->m_guid);
+    if (!IsAssetLoadContentCurrent(ticket) || ticket->m_committed ||
+        ticket->m_expectedMutationGeneration != (mutation == m_assetMutationGenerations.end() ? 0 : mutation->second) ||
+        m_assetDb->IsStagingRuntimeArtifact(ticket->m_guid, ResourceType::Material))
+        throw AssetLoadSuperseded("Prepared material load is no longer current: " + ticket->m_guid);
+    if (!ticket->IsComplete())
+        throw std::logic_error("Prepared material requires a completed load ticket");
+    if (ticket->m_failure)
+        std::rethrow_exception(ticket->m_failure);
+    if (ticket->m_rejected || !ticket->m_payload)
+        throw std::logic_error("Prepared material load has no accepted payload");
+    auto material = ticket->m_payload.Get<InxMaterial>();
+    if (!material || material->GetGuid() != ticket->m_guid)
+        throw std::logic_error("Prepared material payload differs from its load identity");
+    return {std::move(material), ticket->m_expectedContentGeneration, ticket->m_expectedMutationGeneration};
+}
+
 bool AssetRegistry::TryCommitAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket, bool allowStaleIfUnloaded)
 {
     return CommitAssetLoad(ticket, allowStaleIfUnloaded, !m_frameWork || !m_frameWork->IsActive());
@@ -998,6 +1226,13 @@ bool AssetRegistry::CommitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
     const bool contentCurrent = IsAssetLoadContentCurrent(ticket);
     if (contentCurrent && ticket->m_failure) {
         ticket->m_rejected = true;
+        try {
+            std::rethrow_exception(ticket->m_failure);
+        } catch (const std::exception &error) {
+            if (m_assetDb->GetImportError(ticket->m_guid).empty())
+                m_assetDb->ReportRuntimeLoadFailure(ticket->m_guid,
+                                                    std::string("Runtime load failed: ") + error.what());
+        }
         std::rethrow_exception(ticket->m_failure);
     }
     if (contentCurrent && ticket->m_rejected)
@@ -1042,6 +1277,7 @@ bool AssetRegistry::CommitAssetLoad(const std::shared_ptr<AssetLoadTicket> &tick
         ticket->m_payload = existing->second.payload;
         existing->second.lastAccessSerial = ++m_accessSerial;
     } else {
+        ticket->m_loader->PreparePublication(ticket->m_payload, ticket->m_guid, m_assetDb.get());
         InsertEntry(ticket->m_guid, ticket->m_payload, ticket->m_resourceType);
         m_loaders.at(ticket->m_resourceType)->OnPublished(ticket->m_payload, ticket->m_guid, m_assetDb.get());
         ++m_assetMutationGenerations[ticket->m_guid];
@@ -1127,6 +1363,9 @@ void AssetRegistry::DrainPendingLoads() noexcept
         JobSystem::Get().WaitPassiveCompletion(m_activeLoad->m_job);
         ObserveAssetLoad();
     }
+    for (const auto &active : m_activeCpuLoads)
+        JobSystem::Get().WaitPassiveCompletion(active.ticket->m_job);
+    ObserveAssetLoad();
     for (const auto &task : m_textureReads) {
         task->Cancel();
         task->Wait();
@@ -1162,20 +1401,31 @@ void AssetRegistry::UpdateLoadedAssetPath(const std::string &guid, const std::st
 // Built-in materials (named, no GUID)
 // =============================================================================
 
+std::shared_ptr<InxMaterial> AssetRegistry::BindBuiltinMaterial(std::shared_ptr<InxMaterial> material) const
+{
+    material->SetBuiltin(true);
+    material->BindDependencyGraph(m_assetDb->GetDependencyGraph());
+    return material;
+}
+
 void AssetRegistry::RegisterBuiltinMaterial(const std::string &key, std::shared_ptr<InxMaterial> mat)
 {
     if (!mat) {
         INXLOG_WARN("AssetRegistry::RegisterBuiltinMaterial: null material for key '", key, "'");
         return;
     }
-    mat->BindDependencyGraph(m_assetDb->GetDependencyGraph());
-    m_builtinMaterials[key] = std::move(mat);
+    m_builtinMaterials[key] = {nullptr, BindBuiltinMaterial(std::move(mat))};
 }
 
 std::shared_ptr<InxMaterial> AssetRegistry::GetBuiltinMaterial(const std::string &key) const
 {
     auto it = m_builtinMaterials.find(key);
-    return it != m_builtinMaterials.end() ? it->second : nullptr;
+    if (it == m_builtinMaterials.end())
+        return nullptr;
+    const auto &entry = it->second;
+    if (!entry.instance)
+        entry.instance = BindBuiltinMaterial(entry.create());
+    return entry.instance;
 }
 
 bool AssetRegistry::LoadBuiltinMaterialFromFile(const std::string &key, const std::string &matFilePath)
@@ -1183,13 +1433,11 @@ bool AssetRegistry::LoadBuiltinMaterialFromFile(const std::string &key, const st
     if (matFilePath.empty())
         return false;
 
-    std::ifstream file(ToFsPath(matFilePath));
-    if (!file.is_open()) {
+    std::string jsonStr;
+    if (!ReadFileText(matFilePath, jsonStr)) {
         INXLOG_WARN("AssetRegistry::LoadBuiltinMaterialFromFile: cannot open '", matFilePath, "'");
         return false;
     }
-    std::string jsonStr((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    file.close();
 
     auto material = std::make_shared<InxMaterial>();
     if (!material->Deserialize(jsonStr)) {
@@ -1198,7 +1446,6 @@ bool AssetRegistry::LoadBuiltinMaterialFromFile(const std::string &key, const st
     }
 
     material->SetFilePath(matFilePath);
-    material->SetBuiltin(true);
     RegisterBuiltinMaterial(key, material);
     return true;
 }
@@ -1209,28 +1456,28 @@ bool AssetRegistry::LoadBuiltinMaterialFromFile(const std::string &key, const st
 
 void AssetRegistry::InitializeBuiltinMaterials()
 {
-    auto registerBuiltin = [this](const std::string &key, std::shared_ptr<InxMaterial> mat) {
-        if (mat) {
-            mat->SetBuiltin(true);
-            RegisterBuiltinMaterial(key, mat);
-        }
-    };
+    m_builtinMaterials.insert({
+        {"DefaultLit", {InxMaterial::CreateDefaultLit, {}}},
+        {"DefaultUnlit", {InxMaterial::CreateDefaultUnlit, {}}},
+        {"DefaultLineMaterial", {InxMaterial::CreateDefaultLineMaterial, {}}},
+        {"ParticleSpriteMaterial", {InxMaterial::CreateParticleSpriteMaterial, {}}},
+        {"ParticleSixWaySmokeMaterial", {InxMaterial::CreateParticleSixWaySmokeMaterial, {}}},
+        {"SkyboxProcedural", {InxMaterial::CreateSkyboxProceduralMaterial, {}}},
+        {"ErrorMaterial", {InxMaterial::CreateErrorMaterial, {}}},
+    });
+}
 
-    registerBuiltin("DefaultLit", InxMaterial::CreateDefaultLit());
-    registerBuiltin("DefaultUnlit", InxMaterial::CreateDefaultUnlit());
-    registerBuiltin("DefaultLineMaterial", InxMaterial::CreateDefaultLineMaterial());
-    registerBuiltin("ParticleSpriteMaterial", InxMaterial::CreateParticleSpriteMaterial());
-    registerBuiltin("ParticleSixWaySmokeMaterial", InxMaterial::CreateParticleSixWaySmokeMaterial());
-    registerBuiltin("GizmoMaterial", InxMaterial::CreateGizmoMaterial());
-    registerBuiltin("GridMaterial", InxMaterial::CreateGridMaterial());
-    registerBuiltin("ComponentGizmosMaterial", InxMaterial::CreateComponentGizmosMaterial());
-    registerBuiltin("ComponentGizmoIconMaterial", InxMaterial::CreateComponentGizmoIconMaterial());
-    registerBuiltin("ComponentGizmoCameraIconMaterial", InxMaterial::CreateComponentGizmoCameraIconMaterial());
-    registerBuiltin("ComponentGizmoLightIconMaterial", InxMaterial::CreateComponentGizmoLightIconMaterial());
-    registerBuiltin("ComponentGizmoParticleIconMaterial", InxMaterial::CreateComponentGizmoParticleIconMaterial());
-    registerBuiltin("EditorToolsMaterial", InxMaterial::CreateEditorToolsMaterial());
-    registerBuiltin("SkyboxProcedural", InxMaterial::CreateSkyboxProceduralMaterial());
-    registerBuiltin("ErrorMaterial", InxMaterial::CreateErrorMaterial());
+void AssetRegistry::InitializeEditorMaterials()
+{
+    RegisterBuiltinMaterial("GizmoMaterial", InxMaterial::CreateGizmoMaterial());
+    RegisterBuiltinMaterial("GridMaterial", InxMaterial::CreateGridMaterial());
+    RegisterBuiltinMaterial("ComponentGizmosMaterial", InxMaterial::CreateComponentGizmosMaterial());
+    RegisterBuiltinMaterial("ComponentGizmoIconMaterial", InxMaterial::CreateComponentGizmoIconMaterial());
+    RegisterBuiltinMaterial("ComponentGizmoCameraIconMaterial", InxMaterial::CreateComponentGizmoCameraIconMaterial());
+    RegisterBuiltinMaterial("ComponentGizmoLightIconMaterial", InxMaterial::CreateComponentGizmoLightIconMaterial());
+    RegisterBuiltinMaterial("ComponentGizmoParticleIconMaterial",
+                            InxMaterial::CreateComponentGizmoParticleIconMaterial());
+    RegisterBuiltinMaterial("EditorToolsMaterial", InxMaterial::CreateEditorToolsMaterial());
 }
 
 // =============================================================================
@@ -1253,7 +1500,8 @@ std::vector<std::shared_ptr<InxMaterial>> AssetRegistry::GetAllMaterials() const
     std::unordered_set<InxMaterial *> seen;
 
     // 1. Built-in materials
-    for (const auto &[key, mat] : m_builtinMaterials) {
+    for (const auto &[key, entry] : m_builtinMaterials) {
+        const auto &mat = entry.instance;
         if (mat && seen.find(mat.get()) == seen.end()) {
             result.push_back(mat);
             seen.insert(mat.get());
@@ -1311,6 +1559,29 @@ uint64_t AssetRegistry::GetAssetContentGeneration(const std::string &guid) const
 {
     const auto found = m_assetContentGenerations.find(guid);
     return found != m_assetContentGenerations.end() ? found->second : 0;
+}
+
+std::optional<MeshArtifactReference> AssetRegistry::CaptureMeshArtifact(const std::string &guid,
+                                                                        uint64_t runtimeVersion) const
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Mesh artifact capture requires the initialized registry owner thread");
+    const auto found = m_loadedAssets.find(guid);
+    if (found == m_loadedAssets.end() || found->second.type != ResourceType::Mesh ||
+        found->second.version != runtimeVersion)
+        return std::nullopt;
+
+    const auto mesh = found->second.payload.Get<InxMesh>();
+    const auto &metadata = mesh->GetImportMetadata();
+    if (!mesh->m_primaryArtifactRevision || !metadata || !metadata->HasKey("content_hash"))
+        return std::nullopt;
+    auto path = m_assetDb->GetRuntimeArtifactPath(guid, ResourceType::Mesh);
+    if (path.empty())
+        return std::nullopt;
+    const auto local = mesh->GetModelSourceGeometry();
+    return MeshArtifactReference{std::move(path), metadata->GetDataAs<std::string>("content_hash"),
+                                 *mesh->m_primaryArtifactRevision, mesh->GetVertexCount(),
+                                 local ? local->vertexCount : 0u};
 }
 
 void AssetRegistry::MarkMeshGpuViewResident(const std::string &guid, uint64_t runtimeVersion, MeshGeometryView view)

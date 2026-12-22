@@ -81,3 +81,19 @@ def test_facade_single_field_edit_claims_only_its_own_override():
     # The untouched fields keep following the shader's annotation defaults.
     assert not native.has_override(RenderStateOverride.RENDER_QUEUE)
     assert not native.has_override(RenderStateOverride.BLEND_ENABLE)
+
+
+def test_document_edit_infers_only_changed_render_state_groups():
+    from infernux.core.material import Material
+
+    material = Material(native=InxMaterial("DocumentEdit", "Unlit"))
+    original = material.serialize_document()
+    edited = {**original, "renderState": {**original["renderState"], "renderQueue": 3000}}
+    assert "renderStateOverrides" not in edited
+    assert material.apply_dict(edited)
+    assert material._native.render_state_overrides == int(RenderStateOverride.RENDER_QUEUE)
+    material._native.apply_shader_render_meta("back", "", "", "", 2000)
+    assert material._native.get_render_state().render_queue == 3000
+
+    assert material.deserialize_document(original)
+    assert material._native.render_state_overrides == 0

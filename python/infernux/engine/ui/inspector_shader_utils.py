@@ -1,428 +1,70 @@
-"""
-Shader file parsing and lookup utilities for the Inspector panel.
+"""Inspector material fields and references using the shared typed source catalog."""
 
-All functions are stateless except for an optional *cache* dict parameter
-that callers can provide for per-session caching.
-"""
-
-import json
 import os
-import re
-from infernux.engine.path_utils import lexical_path_key, path_key, portable_path
+from infernux.engine.path_utils import portable_path
+from infernux.core._shader_catalog import (
+    _is_builtin_shader_path, _matches_stage, _read_compiled_shader_metadata,
+    bump_shader_property_generation, get_shader_property_generation,
+    get_shader_candidates, get_shader_file_path, is_shader_hidden,
+    parse_shader_id, shader_menu_folders, shader_picker_name,
+)
 
 
-def _normalize_imported_property(item: dict) -> dict:
-    """Normalize importer metadata before it reaches material UI code."""
-    import json
-
-    result = dict(item)
-    default = result.get("default")
-    if isinstance(default, str):
-        token = default.strip()
-        if token.startswith("[") and "]" in token:
-            bracket_end = token.find("]") + 1
-            try:
-                result["default"] = json.loads(token[:bracket_end])
-            except (json.JSONDecodeError, TypeError):
-                pass
-            flags = token[bracket_end:].lstrip(" ,")
-            if flags.upper() == "HDR":
-                result["hdr"] = True
-        elif result.get("type") == "Float":
-            try:
-                result["default"] = float(token)
-            except ValueError:
-                pass
-        elif result.get("type") == "Int":
-            try:
-                result["default"] = int(token)
-            except ValueError:
-                pass
-    return result
+# Only published material fields are cached here; discovery is core-owned.
+_shader_properties_cache_generation = -1
+_shader_properties_cache: dict[tuple[str, ...], tuple[str, int, list | None]] = {}
 
 
-def _read_compiled_shader_metadata(filepath: str) -> dict | None:
-    """Read the schema emitted by the native shader importer."""
-    try:
-        from infernux.core.asset_types import read_meta_file
-        metadata = read_meta_file(filepath)
-    except (ImportError, OSError, TypeError, ValueError):
-        return None
-    if not metadata or not isinstance(metadata.get("shader_id"), str):
-        return None
-    return metadata
-
-
-def _strip_glsl_comments(source: str) -> str:
-    """Remove GLSL comments while preserving quoted ShaderInfo values."""
-    output: list[str] = []
-    index = 0
-    in_string = False
-    escaped = False
-    while index < len(source):
-        char = source[index]
-        following = source[index + 1] if index + 1 < len(source) else ""
-        if in_string:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-        if char == '"':
-            in_string = True
-            output.append(char)
-            index += 1
-            continue
-        if char == "/" and following == "/":
-            index += 2
-            while index < len(source) and source[index] not in "\r\n":
-                index += 1
-            continue
-        if char == "/" and following == "*":
-            index += 2
-            while index + 1 < len(source) and source[index:index + 2] != "*/":
-                index += 1
-            index = min(len(source), index + 2)
-            continue
-        output.append(char)
-        index += 1
-    return "".join(output)
-
-
-def _read_source_shader_metadata(filepath: str) -> dict[str, object]:
-    """Read catalog fields from a source-level ``ShaderInfo`` declaration."""
-    try:
-        with open(filepath, "r", encoding="utf-8") as handle:
-            source = _strip_glsl_comments(handle.read())
-    except OSError:
-        return {}
-
-    declaration = re.search(r"\b(?:ShaderInfo|ShadingModelInfo)\s*\{", source)
-    if declaration is None:
-        return {}
-    body_start = declaration.end()
-    depth = 1
-    cursor = body_start
-    in_string = False
-    escaped = False
-    while cursor < len(source) and depth:
-        char = source[cursor]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-        cursor += 1
-    if depth:
-        return {}
-    body = source[body_start:cursor - 1]
-    name_match = re.search(r'\bName\s+("(?:\\.|[^"\\])*")', body)
-    if name_match is None:
-        return {}
-    try:
-        shader_id = json.loads(name_match.group(1))
-    except (json.JSONDecodeError, TypeError):
-        return {}
-    if not isinstance(shader_id, str) or not shader_id.strip():
-        return {}
-
-    result: dict[str, object] = {"shader_id": shader_id.strip()}
-    hidden_match = re.search(r"\bHidden\s+(On|Off|True|False)\b", body, re.IGNORECASE)
-    if hidden_match is not None:
-        result["shader_hidden"] = hidden_match.group(1).casefold() in {"on", "true"}
-    shading_model_match = re.search(r'\bShadingModel\s+("(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z0-9_]*)', body)
-    if shading_model_match is not None:
-        encoded = shading_model_match.group(1)
-        result["shading_model"] = json.loads(encoded) if encoded.startswith('"') else encoded
-    queue_match = re.search(r"\bQueue\s+(-?\d+)\b", body)
-    if queue_match is not None:
-        result["queue"] = int(queue_match.group(1))
-    for field in ("Imports", "Requires", "Capabilities", "Unsupported"):
-        list_match = re.search(rf"\b{field}\s*\[([^\]]*)\]", body)
-        if list_match is None:
-            continue
-        values = re.findall(r'"((?:\\.|[^"\\])*)"|([A-Za-z_][A-Za-z0-9_]*)', list_match.group(1))
-        result[field.casefold()] = [json.loads(f'"{quoted}"') if quoted else bare for quoted, bare in values]
-    entries = {
-        role: function
-        for role, function in re.findall(
-            r"\bEntry\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)",
-            body,
-        )
-    }
-    if entries:
-        result["entries"] = entries
-
-    properties_match = re.search(r"\bProperties\s*\{", body)
-    if properties_match is not None:
-        property_start = properties_match.end()
-        property_end = body.find("}", property_start)
-        if property_end >= 0:
-            properties: list[dict[str, object]] = []
-            declaration_pattern = re.compile(
-                r"^\s*(Float|Float2|Float3|Float4|Color|Int|Mat4|Texture2D)\s+"
-                r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
-                r"(\[[^\]]*\]|\"(?:\\.|[^\"\\])*\"|[^\s]+)"
-                r"(.*?)\s*$",
-                re.IGNORECASE,
-            )
-            for line in body[property_start:property_end].splitlines():
-                match = declaration_pattern.match(line)
-                if match is None:
-                    continue
-                prop_type, name, encoded_default, attributes = match.groups()
-                range_match = re.search(
-                    r"\bRange\(\s*([^,]+)\s*,\s*([^\)]+)\s*\)",
-                    attributes,
-                    re.IGNORECASE,
-                )
-                minimum, maximum = (
-                    range_match.groups() if range_match is not None else (None, None)
-                )
-                hdr = re.search(r"\bHDR\b", attributes, re.IGNORECASE)
-                internal = re.search(r"\bInternal\b", attributes, re.IGNORECASE)
-                if prop_type == "Texture2D":
-                    default: object = encoded_default.strip('"')
-                else:
-                    try:
-                        default = json.loads(encoded_default)
-                    except (json.JSONDecodeError, TypeError):
-                        default = encoded_default
-                item: dict[str, object] = {
-                    "name": name,
-                    "type": prop_type,
-                    "default": default,
-                    "hdr": bool(hdr),
-                }
-                if internal:
-                    item["internal"] = True
-                if minimum is not None and maximum is not None:
-                    try:
-                        item["range"] = [float(minimum), float(maximum)]
-                    except ValueError:
-                        pass
-                properties.append(item)
-            result["properties"] = properties
-    return result
-
-# Global generation counter, bumped on every successful shader hot-reload.
-# Inspector sync keys include this so that property lists refresh automatically.
-_shader_property_generation: int = 0
-_shader_catalog_cache: dict[tuple[str, tuple[str, ...]], dict[str, object]] = {}
-_shader_properties_cache: dict[tuple[str, ...], list | None] = {}
-_shader_visibility_cache: dict[str, tuple[int, int, bool]] = {}
-
-
-def bump_shader_property_generation():
-    """Increment the property generation counter (called after shader hot-reload)."""
-    global _shader_property_generation
-    _shader_property_generation += 1
-    _shader_catalog_cache.clear()
-    _shader_properties_cache.clear()
-    _shader_visibility_cache.clear()
-
-
-def get_shader_property_generation() -> int:
-    """Return the current property generation counter."""
-    return _shader_property_generation
-
-
-def _get_shader_search_roots() -> list[str]:
-    """Return the project and built-in shader roots."""
-    from infernux.engine.project_context import get_project_root
-
-    project_root = get_project_root()
-    search_roots = []
-    if project_root:
-        search_roots.append(os.path.join(project_root, "Assets"))
-        search_roots.append(os.path.join(project_root, "Packages"))
-
-    from infernux.resources import resources_path
-    builtin_root = os.path.join(resources_path, "shaders")
-    search_roots.append(builtin_root)
-    return search_roots
-
-
-def _is_builtin_shader_path(filepath: str) -> bool:
-    """Return whether a shader path is generated/package-owned engine data."""
-    if not filepath:
-        return False
-    from infernux.engine.project_context import get_project_root
-    from infernux.resources import resources_path
-
-    candidate = lexical_path_key(filepath)
-    portable_candidate = portable_path(candidate).casefold()
-    if "/library/resources/shaders/" in portable_candidate:
-        # Library is generated project data.  This remains identifiable while
-        # opening/materializing a document before ProjectContext is published.
-        return True
-    project_root = get_project_root()
-    roots = [os.path.join(resources_path, "shaders")]
-    if project_root:
-        roots.append(os.path.join(project_root, "Library", "Resources", "shaders"))
-    for root in roots:
-        root_key = lexical_path_key(root)
-        prefix = root_key.rstrip("\\/") + os.sep
-        if candidate == root_key or candidate.startswith(prefix):
-            return True
-    return False
-
-
-def _scan_shader_catalog(ext: str, search_roots: list[str] | None = None) -> dict[str, object]:
-    """Scan shader roots once and cache both candidates and id->path mapping."""
-    items = []
-    seen_shader_ids = set()
-    shader_paths = {}
-
-    for root in search_roots if search_roots is not None else _get_shader_search_roots():
-        if not root or not os.path.isdir(root):
-            continue
-        for dirpath, _, filenames in os.walk(root):
-            for fname in filenames:
-                if not fname.lower().endswith(ext):
-                    continue
-                full_path = os.path.join(dirpath, fname)
-
-                shader_id = parse_shader_id(full_path)
-                if not shader_id:
-                    continue
-
-                shader_paths.setdefault(shader_id, full_path)
-                if shader_id in seen_shader_ids:
-                    continue
-                seen_shader_ids.add(shader_id)
-
-                if is_shader_hidden(full_path):
-                    continue
-
-                items.append((shader_id, shader_id))
-
-    if not items:
-        items = [("(No shaders found)", "")]
-
-    return {
-        "items": items,
-        "paths": shader_paths,
-    }
-
-
-def _get_shader_catalog(ext: str) -> dict[str, object]:
-    """Return cached shader catalog for the requested extension."""
-    search_roots = _get_shader_search_roots()
-    root_signature = tuple(path_key(root) for root in search_roots if root)
-    cache_key = (ext, root_signature)
-    catalog = _shader_catalog_cache.get(cache_key)
-    if catalog is None:
-        catalog = _scan_shader_catalog(ext, search_roots)
-        _shader_catalog_cache[cache_key] = catalog
-    return catalog
-
-
-def _get_shader_properties_cached(reference, ext: str) -> list | None:
+def _get_shader_property_record(reference, ext: str):
     """Resolve the imported GUID; only name-only references use the catalog.
 
     None means an unavailable stage, distinct from a valid empty schema.
-    Both are cached until the shader publication generation changes.
+    Native publication versions also invalidate fields when a scene worker
+    accepts a program without passing through the Python asset facade.
     """
     from infernux.engine.project_context import get_project_root
+    from infernux.lib import AssetRegistry
+    registry = AssetRegistry.instance()
     guid = str(reference.get("guid", "") or "").strip() if isinstance(reference, dict) else ""
     shader_id = shader_ref_id(reference)
     if not shader_id and isinstance(reference, dict):
         shader_id = str(reference.get("builtin", "") or "").strip()
+    global _shader_properties_cache_generation
+    generation = get_shader_property_generation()
+    if generation != _shader_properties_cache_generation:
+        _shader_properties_cache.clear()
+        _shader_properties_cache_generation = generation
     cache_key = (get_project_root() or "", "guid" if guid else "name", guid or shader_id, ext)
-    if cache_key in _shader_properties_cache:
-        return _shader_properties_cache[cache_key]
+    cached = _shader_properties_cache.get(cache_key)
+    if cached is not None and registry.get_asset_version(cached[0]) == cached[1]:
+        return cached
+    database = registry.get_asset_database()
     if guid:
-        from infernux.lib import AssetRegistry
-        database = AssetRegistry.instance().get_asset_database()
         shader_path = database.get_path_from_guid(guid) if database else None
     else:
         shader_path = get_shader_file_path(shader_id, ext)
+    source_guid = guid or (database.get_guid_from_path(shader_path) if database and shader_path else "")
     props = (parse_shader_properties(shader_path)
-             if shader_path and shader_path.lower().endswith(ext) else None)
-    _shader_properties_cache[cache_key] = props
-    return props
+             if shader_path and _matches_stage(shader_path, ext) else None)
+    record = (source_guid, registry.get_asset_version(source_guid), props)
+    _shader_properties_cache[cache_key] = record
+    return record
 
 
-def parse_shader_id(filepath: str) -> str:
-    """Return the canonical imported ShaderInfo name."""
-    metadata = _read_compiled_shader_metadata(filepath)
-    if metadata is not None:
-        shader_id = metadata.get("shader_id", "").strip()
-        if shader_id:
-            return shader_id
-    source_metadata = _read_source_shader_metadata(filepath)
-    shader_id = source_metadata.get("shader_id", "")
-    if isinstance(shader_id, str) and shader_id:
-        return shader_id
-    return None
+def _get_shader_properties_cached(reference, ext: str) -> list | None:
+    return _get_shader_property_record(reference, ext)[2]
+
+
+def get_shader_property_revision(reference, ext: str):
+    return _get_shader_property_record(reference, ext)[:2] if reference else ("", 0)
 
 
 def parse_shader_properties(filepath: str) -> list:
-    """Read the native importer schema, with a structured source fallback.
-
-    Returns list of dicts: [{'name': str, 'type': str, 'default': any, 'hdr': bool}, ...]
-
-    """
-    import json
-    metadata = _read_compiled_shader_metadata(filepath)
-    if metadata is not None:
-        encoded = metadata.get("properties")
-        if isinstance(encoded, str):
-            try:
-                properties = json.loads(encoded)
-                if isinstance(properties, list):
-                    return [
-                        _normalize_imported_property(item)
-                        for item in properties
-                        if isinstance(item, dict)
-                    ]
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-    source_properties = _read_source_shader_metadata(filepath).get("properties", [])
-    return source_properties if isinstance(source_properties, list) else []
-
-
-def is_shader_hidden(filepath: str) -> bool:
-    """Check imported visibility, with a ShaderInfo source fallback."""
-    cache_key = path_key(filepath)
-    try:
-        stat = os.stat(filepath)
-        signature = (int(stat.st_mtime_ns), int(stat.st_size))
-    except OSError:
-        signature = (-1, -1)
-    cached = _shader_visibility_cache.get(cache_key)
-    if cached is not None and cached[:2] == signature:
-        return cached[2]
-
-    metadata = _read_compiled_shader_metadata(filepath)
-    if metadata is not None and isinstance(metadata.get("shader_hidden"), bool):
-        hidden = metadata["shader_hidden"]
-    else:
-        source_metadata = _read_source_shader_metadata(filepath)
-        hidden = bool(source_metadata.get("shader_hidden", False))
-    _shader_visibility_cache[cache_key] = (*signature, hidden)
-    return hidden
-
-
-def get_shader_file_path(shader_id: str, ext: str) -> str:
-    """Find the file path for a given shader_id by scanning project and built-in dirs."""
-    if not shader_id:
-        return None
-    return _get_shader_catalog(ext).get("paths", {}).get(shader_id)
+    """Read the accepted native schema, never an uncompiled source draft."""
+    from infernux.core.shader import Shader
+    from infernux._compiler.shader_parameters import material_properties
+    schema = Shader.get_schema(filepath)
+    return material_properties(schema["parameters"]) if schema["domain"] in {"mesh", "vertex", "particle", "screen_ui", "world_ui"} else []
 
 
 def shader_ref_id(value) -> str:
@@ -452,7 +94,7 @@ def make_shader_reference(value, ext: str) -> dict[str, str]:
 
     if isinstance(value, str):
         candidate = value.strip()
-        if candidate.lower().endswith(ext) or os.path.isfile(candidate):
+        if _matches_stage(candidate, ext) or os.path.isfile(candidate):
             path_hint = candidate
             # A picker/drop payload is a source location, never a shader ID.
             # Resolve ShaderInfo.Name below so material pipeline keys remain
@@ -516,24 +158,6 @@ def shader_display_from_value(value, items):
     return shader_id
 
 
-def get_shader_candidates(ext: str, cache: dict = None):
-    """Collect shader files from project and built-in shader folders.
-    Only shaders with valid ShaderInfo names are listed.
-    Each unique shader_id appears only once in the list.
-    
-    If *cache* is provided and already contains entries for *ext*, the
-    cached result is returned immediately.
-    """
-    if cache is not None and cache.get(ext) is not None:
-        return cache[ext]
-
-    items = _get_shader_catalog(ext).get("items", [("(No shaders found)", "")])
-
-    if cache is not None:
-        cache[ext] = items
-    return items
-
-
 _SHADER_TYPE_MAP = {
     'Float': 0,
     'Float2': 1,
@@ -543,6 +167,9 @@ _SHADER_TYPE_MAP = {
     'Int': 4,
     'Mat4': 5,
     'Texture2D': 6,
+    'Bool': 10,
+    'UInt': 11,
+    'Mat3': 12,
 }
 
 
@@ -553,6 +180,9 @@ _PROPERTY_VALUE_DEFAULTS = {
     "Float4": [0.0, 0.0, 0.0, 0.0],
     "Color": [1.0, 1.0, 1.0, 1.0],
     "Int": 0,
+    "UInt": 0,
+    "Bool": False,
+    "Mat3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     "Mat4": [
         1.0, 0.0, 0.0, 0.0,
         0.0, 1.0, 0.0, 0.0,
@@ -569,6 +199,10 @@ def _coerce_property_value(property_type: str, value):
             if isinstance(value, (list, tuple, dict, bool)):
                 return None
             return float(value)
+        if property_type == "Bool":
+            return value if isinstance(value, bool) else None
+        if property_type == "UInt":
+            return value if type(value) is int and 0 <= value <= 0xFFFFFFFF else None
         if property_type == "Int":
             if isinstance(value, (list, tuple, dict, bool)):
                 return None
@@ -580,6 +214,7 @@ def _coerce_property_value(property_type: str, value):
             "Float4": 4,
             "Color": 4,
             "Mat4": 16,
+            "Mat3": 9,
         }
         expected = lengths.get(property_type)
         if expected is None or not isinstance(value, (list, tuple)) or len(value) != expected:
@@ -587,6 +222,33 @@ def _coerce_property_value(property_type: str, value):
         return [float(component) for component in value]
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+_UI_SCHEMA_DEFAULTS = {
+    "section": None,
+    "tooltip": None,
+    "slider": True,
+    "step": None,
+    "choices": None,
+    "inline": None,
+    "st": False,
+    "indent": 0,
+    "visible_if": None,
+    "enabled_if": None,
+    "hidden": False,
+}
+
+
+def _extract_ui_metadata(sp: dict) -> dict:
+    """Return only non-default Inspector UI directives from a schema entry."""
+    ui = {}
+    for key, default in _UI_SCHEMA_DEFAULTS.items():
+        if key not in sp:
+            continue
+        value = sp[key]
+        if value != default and value is not None:
+            ui[key] = list(value) if isinstance(value, tuple) else value
+    return ui
 
 
 def _apply_shader_props_to_mat(mat_data: dict, all_props: list[dict],
@@ -600,16 +262,23 @@ def _apply_shader_props_to_mat(mat_data: dict, all_props: list[dict],
 
     seen_names: set[str] = set()
     ordered_names: list[str] = []
+    ui_meta: dict[str, dict] = {}
     for sp in all_props:
         name = sp.get('name', '')
         if name and name not in seen_names:
             ordered_names.append(name)
             seen_names.add(name)
+            entry_ui = _extract_ui_metadata(sp)
+            if entry_ui:
+                ui_meta[name] = entry_ui
     mat_data["_shader_property_order"] = ordered_names
+    if ui_meta:
+        mat_data["_shader_property_ui"] = ui_meta
+    else:
+        mat_data.pop("_shader_property_ui", None)
 
     shader_prop_names: set[str] = set()
-    for raw_sp in all_props:
-        sp = _normalize_imported_property(raw_sp)
+    for sp in all_props:
         name = sp.get('name', '')
         ptype_str = sp.get('type', 'Float')
         default = sp.get('default')
@@ -630,6 +299,10 @@ def _apply_shader_props_to_mat(mat_data: dict, all_props: list[dict],
 
         existing['type'] = ptype
         existing['hdr'] = hdr
+        if sp.get('label'):
+            existing['label'] = sp['label']
+        else:
+            existing.pop('label', None)
         if internal:
             existing['internal'] = True
         else:
@@ -682,7 +355,8 @@ def _merged_shader_properties(vertex, fragment) -> list[dict] | None:
     all_props = []
     has_stage = False
     for reference, ext in ((vertex, ".vert"), (fragment, ".frag")):
-        if not reference:
+        if not reference or (isinstance(reference, dict) and not any(
+                reference.get(key) for key in ("guid", "shader_id", "builtin"))):
             continue
         has_stage = True
         properties = _get_shader_properties_cached(reference, ext)
@@ -717,6 +391,27 @@ def get_all_shader_property_names(vert_shader_id, frag_shader_id) -> list[str]:
             seen_names.add(name)
 
     return ordered_names
+
+
+def get_material_property_ui_map(mat_data: dict) -> dict[str, dict]:
+    """Return UI presentation directives per property from the active shader schema."""
+    cached_ui = mat_data.get("_shader_property_ui")
+    if isinstance(cached_ui, dict):
+        return cached_ui
+    shaders = mat_data.get("shaders")
+    if not isinstance(shaders, dict):
+        return {}
+    merged = _merged_shader_properties(shaders.get("vertex", ""), shaders.get("fragment", ""))
+    if not merged:
+        return {}
+    ui_meta: dict[str, dict] = {}
+    for sp in merged:
+        name = sp.get("name", "")
+        if name and name not in ui_meta:
+            entry_ui = _extract_ui_metadata(sp)
+            if entry_ui:
+                ui_meta[name] = entry_ui
+    return ui_meta
 
 
 def get_material_property_display_order(mat_data: dict) -> list[str]:

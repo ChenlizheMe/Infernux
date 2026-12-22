@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from infernux.engine.build import shader_programs
+
 from test_game_builder import (
     NuitkaBuilder,
     ParticleGraphAsset,
@@ -24,6 +26,244 @@ from test_game_builder import (
     sys,
     _native_package_backend as _native_package_backend,
 )
+
+
+def test_cook_prepares_referenced_fullscreen_programs(tmp_path, monkeypatch):
+    files = {
+        "scene": tmp_path / "Title.scene",
+        "next_scene": tmp_path / "Garden.scene",
+        "linked_scene": tmp_path / "Linked.scene",
+        "effect_pass": tmp_path / "garden_lighting.frag.py",
+        "script_pass": tmp_path / "sun_mask.frag.py",
+        "bloom": tmp_path / "Bloom.effect",
+        "bloom_prefilter": tmp_path / "bloom_prefilter.frag.py",
+        "group": tmp_path / "Mixed.effectgroup",
+        "fullscreen": tmp_path / "grading.frag.py",
+        "unreferenced": tmp_path / "unused.frag.py",
+        "surface": tmp_path / "surface.frag.py",
+        "waving": tmp_path / "waving.vert.py",
+        "taa": tmp_path / "temporal_aa.frag.py",
+        "sky": tmp_path / "sky.frag.py",
+        "sky_vertex": tmp_path / "sky.vert.py",
+    }
+    files["fullscreen"].write_text("class Grade(shader.fullscreen):\n    pass\n", encoding="utf-8")
+    files["surface"].write_text("class Surface(shader.surface):\n    pass\n", encoding="utf-8")
+    from infernux.renderstack.render_effect_asset import (
+        EffectAssetReference, RenderEffectAsset, RenderEffectGroupAsset, RenderEffectGroupEntry,
+    )
+
+    files["bloom"].write_text(json.dumps(RenderEffectAsset("infernux.post.bloom").to_dict()), encoding="utf-8")
+    files["group"].write_text(json.dumps(RenderEffectGroupAsset((
+        RenderEffectGroupEntry("bloom", EffectAssetReference("bloom")),
+    )).to_dict()), encoding="utf-8")
+    records = {guid: {"runtime_path": path.name} for guid, path in files.items()}
+    ids = {
+        ("garden/lighting", ".frag.py"): "effect_pass",
+        ("garden/leaves", ".frag.py"): "surface",
+        ("garden/wind", ".vert.py"): "waving",
+        ("garden/sun_mask", ".frag.py"): "script_pass",
+        ("infernux/post/bloom_prefilter", ".frag.py"): "bloom_prefilter",
+        ("infernux/post/temporal_aa", ".frag.py"): "taa",
+        ("infernux/skybox/procedural", ".frag.py"): "sky",
+        ("infernux/skybox/vertex", ".vert.py"): "sky_vertex",
+    }
+    monkeypatch.setattr(shader_programs, "_cooked_shader_sources", lambda *_: (records, files, {}, ids))
+    monkeypatch.setattr(shader_programs, "read_asset_document", lambda path: {
+        "name": Path(path).stem,
+        "objects": [{"components": [{
+            "type_id": "TestRenderStack",
+            "data": [{"guid": "group", "asset_type": "RenderEffect"},
+                     {"guid": "fullscreen", "asset_type": "Shader"},
+                     {"guid": "surface", "asset_type": "Shader"}],
+        }, {"type_id": f"python:script-id:{Path(path).stem}:Scripts.fixture:Fixture", "data": {}}]}],
+    })
+    compiled = []
+    command = SimpleNamespace(type=shader_programs._Infernux.GraphCommandType.FULLSCREEN_QUAD,
+                              shader_name="garden/lighting")
+    graph = SimpleNamespace(passes=[SimpleNamespace(commands=[command])])
+    monkeypatch.setattr(shader_programs, "_startup_graph",
+                        lambda document, paths: graph if document["name"] == "Garden" else None)
+    monkeypatch.setattr(shader_programs._Infernux, "_cook_shader_author_programs",
+                        lambda *args: compiled.append((args[-2], args[-1])))
+    vulkan_graphs = []
+
+    def cook_vulkan(graphs, *_):
+        vulkan_graphs.extend(graphs)
+        return '[{"shader":"garden/lighting"}]'
+
+    monkeypatch.setattr(shader_programs._Infernux, "_cook_vulkan_startup_graphics", cook_vulkan)
+    (tmp_path / "Library").mkdir()
+    entries = {guid: {} for guid in files}
+    entries["scene"]["dependencies"] = ["linked_scene"]
+    for web in (False, True):
+        shader_programs.stage_scene_shader_programs(
+            tmp_path, tmp_path / "RuntimeAssetCatalog.json", entries, ("scene", "next_scene"), tmp_path, tmp_path, web,
+            script_sources={"effects.py": 'def draw(p):\n    p.fullscreen_quad(shader="garden/sun_mask")\n'},
+        )
+        plans = json.loads((tmp_path / "Library" / shader_programs.SCENE_COMPILATION_FILENAME).read_bytes())
+        assert [plan["scene"] for plan in plans] == ["scene", "next_scene"]
+        assert plans[0]["graphics"] == []
+        assert plans[1]["graphics"] == ([] if web else [{"shader": "garden/lighting"}])
+        assert [plan["component_types"] for plan in plans] == [["Title"], ["Garden"]]
+    selected = [("bloom_prefilter", ""), ("effect_pass", ""), ("fullscreen", ""), ("script_pass", ""),
+                ("sky", ""), ("sky", "sky_vertex"), ("sky_vertex", ""), ("taa", "")]
+    assert compiled == [(False, selected), (True, selected)]
+    assert vulkan_graphs == [graph]
+
+    manifest = tmp_path / "PlayerShaders.json"
+    manifest.write_text(json.dumps([{"fragment": "garden/leaves", "vertex": "garden/wind"},
+                                    {"fragment": "garden/leaves"}]), encoding="utf8")
+    shader_programs.stage_scene_shader_programs(
+        tmp_path, tmp_path / "RuntimeAssetCatalog.json", entries, (), tmp_path, tmp_path, False,
+        script_programs=manifest,
+    )
+    assert compiled[-1][1] == [("surface", ""), ("surface", "waving"), ("taa", ""), ("waving", "")]
+    manifest.write_text('[{"fragment":"garden/leaves","vertex":"garden/unknown"}]', encoding="utf8")
+    with pytest.raises(ValueError, match="garden/unknown"):
+        shader_programs.stage_scene_shader_programs(
+            tmp_path, tmp_path / "RuntimeAssetCatalog.json", entries, (), tmp_path, tmp_path, False,
+            script_programs=manifest,
+        )
+
+
+@pytest.mark.parametrize(("selected", "required", "payload_available"), [
+    (["cpu"], False, True),
+    (["cpu"], False, False),
+    (["empty_gpu"], True, False),
+    (["empty_gpu"], True, True),
+    (["cpu", "convex_gpu"], True, True),
+    (["cpu", "prefab_gpu"], True, True),
+    (["heightfield_gpu"], True, True),
+])
+def test_build_manifest_records_selected_gpu_physics(
+    tmp_path, monkeypatch, selected, required, payload_available,
+):
+    def collider(kind, **data):
+        return {"type_id": "native:infernux." + kind, "enabled": False, "data": data}
+
+    def scene(backend, *components):
+        return {"physics_backend": backend, "objects": [{"components": list(components)}]}
+
+    documents = {
+        "cpu.scene": scene("cpu", collider("MeshCollider")),
+        "empty_gpu.scene": scene("gpu"),
+        "convex_gpu.scene": scene("gpu", collider("MeshCollider", convex=True)),
+        "prefab_gpu.scene": scene("gpu", {"type_id": "python:script-id:type-id:Scripts.spawner:Spawner", "data": {
+            "prefab": {"$type": "asset_ref", "guid": "parent"}}}),
+        "heightfield_gpu.scene": scene("gpu", collider("HeightfieldCollider")),
+        "parent.prefab": {"root_object": {"children": []}},
+        "child.prefab": {"root_object": {"active": False, "children": [
+            {"components": [collider("MeshCollider")]}]}},
+    }
+    paths = {Path(name).stem: tmp_path / name for name in documents}
+    records = {guid: {"runtime_path": path.name} for guid, path in paths.items()}
+    ids = {(name, extension): guid for name, extension, guid in [
+        ("infernux/skybox/procedural", ".frag.py", "sky"), ("infernux/skybox/vertex", ".vert.py", "vertex"),
+        ("infernux/post/temporal_aa", ".frag.py", "taa"),
+    ]}
+    paths.update({guid: tmp_path / (guid + extension) for (_, extension), guid in ids.items()})
+    monkeypatch.setattr(shader_programs, "_cooked_shader_sources", lambda *_: (records, paths, {}, ids))
+    monkeypatch.setattr(shader_programs, "read_asset_document", lambda path: documents[Path(path).name])
+    monkeypatch.setattr(shader_programs._Infernux, "_cook_shader_author_programs", lambda *_: None)
+    builder = _make_builder(tmp_path, tmp_path / "output")
+    builder._build_scene_guids_snapshot = selected
+    builder._player_python_source_texts = {}
+    builder._cooked_asset_entries = {guid: {} for guid in records}
+    builder._cooked_asset_entries["cpu"]["dependencies"] = ["prefab_gpu"]
+    builder._cooked_asset_entries["parent"]["dependencies"] = ["child"]
+    builder._cooked_asset_entries["child"]["dependencies"] = ["parent"]
+    final_dir = tmp_path / "Player"
+    settings = final_dir / "Data" / "ProjectSettings"
+    settings.mkdir(parents=True)
+    (final_dir / "Data" / "Library").mkdir()
+    (settings / "BuildSettings.json").write_text(json.dumps({"scene_guids": selected}), encoding="utf-8")
+    payload = tmp_path / "selected-player"
+    payload.mkdir()
+    archive = payload / "InxPhyGpu.bin"
+    if payload_available:
+        archive.write_bytes(b"selected target physics programs")
+    elif required:
+        with pytest.raises(FileNotFoundError) as missing:
+            builder._stage_scene_shader_programs(final_dir, tmp_path, payload)
+        assert str(archive) in str(missing.value)
+        return
+    manifest_physics = builder._stage_scene_shader_programs(final_dir, tmp_path, payload)
+    builder._generate_manifest(final_dir, manifest_physics)
+    manifest = json.loads((final_dir / "Data" / "BuildManifest.json").read_bytes())
+    assert manifest["scene_guids"] == selected
+    assert manifest["gpu_physics"] == {"required": required}
+    data = final_dir / f"{builder.project_name}_Data"
+    (final_dir / "Data").rename(data)
+    builder._pack_content_archive(str(final_dir))
+    content = data / "Content.inxpkg"
+    entry = "Library/ShaderPrograms/InxPhyGpu.bin"
+    assert [item["path"] for item in read_manifest(content)["files"]].count(entry) == int(required)
+    if required:
+        assert read_entry(content, entry) == archive.read_bytes()
+    assert not (data / entry).exists()
+
+
+def test_desktop_player_publishes_physics_archive_beside_runtime(tmp_path, monkeypatch):
+    from infernux.engine import prebuilt_runtime, precompiled_player
+
+    runtime, library, published = (tmp_path / name for name in ("runtime", "wheel-lib", "published"))
+    runtime.mkdir()
+    library.mkdir()
+    host = "InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost"
+    for name in ("Runtime.inxrt", "Parallel.inxmod", host):
+        (runtime / name).write_bytes(name.encode())
+    if sys.platform == "win32":
+        (runtime / "InfernuxPlayer.dll").write_bytes(b"Player DLL")
+    manifest = dict.fromkeys(("engine_version", "engine_release", "python_abi", "platform", "machine"), "fixture")
+    (runtime / "Player.inxmanifest").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(precompiled_player, "inspect_desktop_runtime", lambda _: manifest)
+    monkeypatch.setattr(NuitkaBuilder, "_native_payload_dir", staticmethod(lambda: library))
+    (library / "InxPhyGpu.bin").write_bytes(b"wheel target")
+    prebuilt_runtime.export_platform_player({"path": runtime, "parallel_module_path": runtime}, str(published))
+    assert (published / "InxPhyGpu.bin").read_bytes() == b"wheel target"
+    if sys.platform == "win32":
+        assert (published / "InfernuxPlayer.dll").read_bytes() == b"Player DLL"
+    assert (published / "Runtime.inxrt").read_bytes() == b"Runtime.inxrt"
+
+
+def test_web_startup_cook_uses_frozen_effect_group(tmp_path, monkeypatch):
+    from infernux.core.asset_ref import RenderEffectRef
+    from infernux.core.assets import AssetManager
+    from infernux.renderstack.effect_slot import EffectSlot
+    from infernux.renderstack.render_effect_asset import (
+        EffectAssetReference, RenderEffectAsset, RenderEffectGroupAsset, RenderEffectGroupEntry,
+    )
+
+    bloom = "a" * 32
+    group = "b" * 32
+    paths = {bloom: tmp_path / "Bloom.effect", group: tmp_path / "Post.effectgroup"}
+    source = RenderEffectAsset("infernux.post.bloom", {"max_iterations": 5})
+    paths[bloom].write_text(json.dumps(source.to_dict()), encoding="utf-8")
+    entries = (RenderEffectGroupEntry("bloom", EffectAssetReference(bloom), overrides={"max_iterations": 2}),)
+    paths[group].write_text(json.dumps(RenderEffectGroupAsset(entries).to_dict()), encoding="utf-8")
+    slot = EffectSlot(slot_id="post", stage_id="final", effect=RenderEffectRef(guid=group))
+    scene = {"objects": [{"components": [
+        {"type_id": "native:infernux.Camera", "data": {}},
+        {"type_id": "python:test:infernux.renderstack.render_stack:RenderStack",
+         "data": {"effect_slots": [slot._serialize()]}},
+    ]}]}
+
+    def unexpected_lookup(*_):
+        pytest.fail("Startup effect preparation read from the live asset catalog")
+
+    monkeypatch.setattr(AssetManager, "_get_path_from_guid", unexpected_lookup)
+    graph = shader_programs._startup_graph(scene, paths)
+    shaders = [cmd.shader_name for render_pass in graph.passes for cmd in render_pass.commands]
+    assert shaders.count("infernux/post/bloom_prefilter") == 1
+    assert shaders.count("infernux/post/bloom_downsample") == 1
+    assert shaders.count("infernux/post/bloom_upsample") == 1
+    assert shaders.count("infernux/post/bloom_composite") == 1
+
+    scene["objects"][0]["components"].pop()
+    graph = shader_programs._startup_graph(scene, paths)
+    shaders = {cmd.shader_name for render_pass in graph.passes for cmd in render_pass.commands}
+    assert "infernux/internal/display_encode" in shaders
+    assert "infernux/post/bloom_prefilter" not in shaders
 
 
 def test_raw_runtime_package_sources_are_replaced_with_adjacent_bytecode(tmp_path):
@@ -394,12 +634,20 @@ def test_player_cook_uses_asset_index_snapshot_after_live_index_invalidation(tmp
     assert builder._asset_index_entries() == expected
 
 
-def test_player_stages_project_shader_as_packed_runtime_glsl(tmp_path):
+def test_player_cooks_project_shader_with_relative_source_namespace(tmp_path):
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     project = Path(builder.project_path)
-    shader = project / "Assets" / "Shaders" / "Surface.frag"
+    shader = project / "Assets" / "Shaders" / "surface.frag.py"
     shader.parent.mkdir(parents=True, exist_ok=True)
-    shader.write_text('ShaderInfo { Name "Test/Surface" Type Fragment }\n', encoding="utf-8")
+    shader.write_text("""import infernux.shader as shader
+
+
+class PackageFragment(shader.fullscreen):
+    shader_id = "tests/package/fragment"
+
+    def main(self, ctx: shader.fragment_input) -> shader.vec4:
+        return shader.vec4(1.0)
+""", encoding="utf-8")
     entry = _asset_index_entry(project, shader, "shader-guid", "", "Shader")
     entry["metadata"]["metadata"]["type"] = {"value": "fragment"}
     builder._cooked_asset_entries = {"shader-guid": entry}
@@ -410,11 +658,12 @@ def test_player_stages_project_shader_as_packed_runtime_glsl(tmp_path):
     _stage_document_inputs(builder, data_dir)
     builder._stage_library_runtime_documents(str(data_dir))
 
-    artifact = data_dir / "Library" / "Artifacts" / "Blob" / "shader-guid.frag"
+    runtime_path = "Library/Artifacts/Blob/Assets/Shaders/surface.frag.py"
+    artifact = data_dir / runtime_path
     assert artifact.read_bytes() == shader.read_bytes()
     assert (
-        builder._runtime_artifact_bindings["Library/Artifacts/Blob/shader-guid.frag"]["source_path"]
-        == "Assets/Shaders/Surface.frag"
+        builder._runtime_artifact_bindings[runtime_path]["source_path"]
+        == "Assets/Shaders/surface.frag.py"
     )
 
 
@@ -768,9 +1017,10 @@ def test_platform_cook_packages_reachable_builtin_resources_in_content(tmp_path)
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     project = Path(builder.project_path)
     scene = project / "Assets" / "Main.scene"
-    shader = project / "Library" / "Resources" / "shaders" / "standard.vert"
+    shader = project / "Library" / "Resources" / "shaders" / "standard.vert.py"
     shader.parent.mkdir(parents=True, exist_ok=True)
-    shader.write_text("void main() {}\n", encoding="utf-8")
+    program = Path(game_builder_module._resources.get_package_resources_path()) / "shaders" / shader.name
+    shader.write_bytes(program.read_bytes())
     scene.write_text(json.dumps({"shader": "builtin-shader-guid"}), encoding="utf-8")
     scene_entry = _asset_index_entry(project, scene, "scene-guid", "", "Scene")
     shader_entry = _asset_index_entry(
@@ -790,8 +1040,8 @@ def test_platform_cook_packages_reachable_builtin_resources_in_content(tmp_path)
         package_builtin_resources=True,
     )
 
-    packaged_shader = data_dir / "infernux/resources/shaders/standard.vert"
-    assert packaged_shader.read_text(encoding="utf-8") == "void main() {}\n"
+    packaged_shader = data_dir / "infernux/resources/shaders/standard.vert.py"
+    assert packaged_shader.read_bytes() == shader.read_bytes()
 
     builder._cooked_asset_entries = {"builtin-shader-guid": shader_entry}
     builder._runtime_artifact_bindings = {}
@@ -804,9 +1054,9 @@ def test_platform_cook_packages_reachable_builtin_resources_in_content(tmp_path)
     assert shader_record["runtime_artifacts"] == [
         {
             "package": "Content.inxpkg",
-            "runtime_path": "infernux/resources/shaders/standard.vert",
+            "runtime_path": "infernux/resources/shaders/standard.vert.py",
             "runtime_artifact_id": game_builder_module.runtime_artifact_id(
-                "Content.inxpkg", "infernux/resources/shaders/standard.vert"
+                "Content.inxpkg", "infernux/resources/shaders/standard.vert.py"
             ),
         }
     ]
@@ -821,7 +1071,7 @@ def test_platform_cook_packages_reachable_builtin_resources_in_content(tmp_path)
         package_builtin_resources=True,
     )
     manifest = read_manifest(data_root / "Content.inxpkg")
-    assert "infernux/resources/shaders/standard.vert" in {entry["path"] for entry in manifest["files"]}
+    assert "infernux/resources/shaders/standard.vert.py" in {entry["path"] for entry in manifest["files"]}
 
 
 def test_package_resource_shader_keeps_guid_identity_in_headless_build(tmp_path, monkeypatch):
@@ -829,9 +1079,10 @@ def test_package_resource_shader_keeps_guid_identity_in_headless_build(tmp_path,
     project = Path(builder.project_path)
     scene = project / "Assets" / "Main.scene"
     package_resources = tmp_path / "installed-engine" / "infernux" / "resources"
-    shader = package_resources / "shaders" / "particle_sprite.vert"
+    shader = package_resources / "shaders" / "skybox.vert.py"
     shader.parent.mkdir(parents=True, exist_ok=True)
-    shader.write_text("void main() {}\n", encoding="utf-8")
+    program = Path(game_builder_module._resources.get_package_resources_path()) / "shaders" / shader.name
+    shader.write_bytes(program.read_bytes())
     scene.write_text(json.dumps({"shader": "particle-shader-guid"}), encoding="utf-8")
     scene_entry = _asset_index_entry(project, scene, "scene-guid", "", "Scene")
     shader_entry = _asset_index_entry(
@@ -844,7 +1095,7 @@ def test_package_resource_shader_keeps_guid_identity_in_headless_build(tmp_path,
     shader_entry["read_only"] = True
     shader_entry["metadata"]["metadata"]["shader_id"] = {
         "type": "string",
-        "value": "Particle Sprite",
+        "value": "infernux/skybox",
     }
     monkeypatch.setattr(
         game_builder_module._resources,
@@ -868,13 +1119,13 @@ def test_package_resource_shader_keeps_guid_identity_in_headless_build(tmp_path,
     assert set(selected) == {"scene-guid", "particle-shader-guid"}
     builder._copy_cooked_assets(str(tmp_path / "copy" / "Data"))
     assert (tmp_path / "copy" / "Data" / "Assets" / "Main.scene").is_file()
-    assert not (tmp_path / "copy" / "Data" / "Library" / "Resources" / "shaders" / "particle_sprite.vert").exists()
+    assert not (tmp_path / "copy" / "Data" / "Library" / "Resources" / "shaders" / "skybox.vert.py").exists()
     builder._cooked_asset_entries = {"particle-shader-guid": selected["particle-shader-guid"]}
     builder._runtime_artifact_bindings = {}
     final_dir = tmp_path / "dist"
     builder._write_runtime_asset_records(str(final_dir))
     records = json.loads((final_dir / "Data" / "Library" / "RuntimeAssetRecords.json").read_text(encoding="utf-8"))
     shader_record = next(item for item in records["entries"] if item["guid"] == "particle-shader-guid")
-    assert shader_record["runtime_path"] == ("Library/Resources/shaders/particle_sprite.vert")
-    assert shader_record["runtime_artifacts"][0]["runtime_path"] == ("infernux/resources/shaders/particle_sprite.vert")
-    assert shader_record["metadata"]["metadata"]["shader_id"]["value"] == ("Particle Sprite")
+    assert shader_record["runtime_path"] == ("Library/Resources/shaders/skybox.vert.py")
+    assert shader_record["runtime_artifacts"][0]["runtime_path"] == ("infernux/resources/shaders/skybox.vert.py")
+    assert shader_record["metadata"]["metadata"]["shader_id"]["value"] == ("infernux/skybox")

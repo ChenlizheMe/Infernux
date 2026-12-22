@@ -11,7 +11,7 @@
 #include "InxMesh.h"
 #include "MeshArtifact.h"
 #include "MeshImportSettings.h"
-#include "ModelSourceIO.h"
+#include "ModelImportBridge.h"
 #include "ModelVertexBasis.h"
 
 #include <core/config/MathConstants.h>
@@ -21,7 +21,6 @@
 #include <function/resources/InxSkinnedMesh/SkinnedModelImporter.h>
 
 #include <assimp/GltfMaterial.h>
-#include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 
@@ -274,18 +273,31 @@ static bool ReadNodeVisibility(const aiNode &node)
     return true;
 }
 
+static const aiNode *FindAiNodeByName(const aiNode *node, std::string_view name)
+{
+    if (!node)
+        return nullptr;
+    if (std::string_view(node->mName.C_Str()) == name)
+        return node;
+    for (unsigned int i = 0; i < node->mNumChildren; ++i) {
+        if (const aiNode *found = FindAiNodeByName(node->mChildren[i], name))
+            return found;
+    }
+    return nullptr;
+}
+
 static std::unordered_set<const aiNode *> NonModelNodes(const aiScene &scene)
 {
     std::unordered_set<const aiNode *> nodes;
     nodes.reserve(scene.mNumCameras + scene.mNumLights);
     for (unsigned int index = 0; index < scene.mNumCameras; ++index)
         if (scene.mCameras[index]) {
-            if (const auto *node = scene.mRootNode->FindNode(scene.mCameras[index]->mName))
+            if (const auto *node = FindAiNodeByName(scene.mRootNode, scene.mCameras[index]->mName.C_Str()))
                 nodes.insert(node);
         }
     for (unsigned int index = 0; index < scene.mNumLights; ++index)
         if (scene.mLights[index]) {
-            if (const auto *node = scene.mRootNode->FindNode(scene.mLights[index]->mName))
+            if (const auto *node = FindAiNodeByName(scene.mRootNode, scene.mLights[index]->mName.C_Str()))
                 nodes.insert(node);
         }
     return nodes;
@@ -351,8 +363,8 @@ static void CollectMeshes(const aiNode *node, std::vector<CollectedMesh> &outMes
 // ============================================================================
 
 static std::shared_ptr<InxMesh>
-ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std::string &name,
-             std::vector<MeshSourceImportResult::TextureSource> &textureSources,
+ConvertScene(const InxModelImportApi &api, const aiScene *scene, const MeshImportSettings &settings,
+             const std::string &name, std::vector<MeshSourceImportResult::TextureSource> &textureSources,
              std::vector<MeshSourceImportResult::MaterialDiagnostic> &materialDiagnostics)
 {
     auto mesh = std::make_shared<InxMesh>(name);
@@ -401,9 +413,9 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
     std::vector<MaterialSlotData> materialSlotDataVec;
     std::unordered_map<std::string, unsigned> materialNameCounts;
     for (unsigned mi = 0; mi < scene->mNumMaterials; ++mi) {
-        aiString name;
-        scene->mMaterials[mi]->Get(AI_MATKEY_NAME, name);
-        ++materialNameCounts[name.C_Str()];
+        aiString matSlotName;
+        api.getMaterialString(scene->mMaterials[mi], AI_MATKEY_NAME, &matSlotName);
+        ++materialNameCounts[matSlotName.C_Str()];
     }
 
     uint32_t currentVertexOffset = 0;
@@ -599,7 +611,7 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
             if (aiM->mMaterialIndex < scene->mNumMaterials) {
                 const aiMaterial *aiMat = scene->mMaterials[aiM->mMaterialIndex];
                 aiString aiName;
-                aiMat->Get(AI_MATKEY_NAME, aiName);
+                api.getMaterialString(aiMat, AI_MATKEY_NAME, &aiName);
                 matName = aiName.C_Str();
                 if (!matName.empty() && materialNameCounts.at(matName) == 1)
                     slotData.sourceId = "material/" + matName;
@@ -612,7 +624,7 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                                                        std::move(property), std::move(detail)});
                     };
                     const auto readTexture = [&](aiTextureType semantic, ModelTexture channel) {
-                        if (!aiMat->GetTextureCount(semantic))
+                        if (!api.getMaterialTextureCount(aiMat, semantic))
                             return;
                         aiString texturePath;
                         aiTextureMapping mapping = aiTextureMapping_UV;
@@ -621,10 +633,10 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                         aiTextureOp operation = aiTextureOp_Multiply;
                         aiTextureMapMode addressModes[3] = {aiTextureMapMode_Wrap, aiTextureMapMode_Wrap,
                                                             aiTextureMapMode_Wrap};
-                        if (aiMat->GetTexture(semantic, 0, &texturePath, &mapping, &uvChannel, &blend, &operation,
-                                              addressModes) != AI_SUCCESS)
+                        if (api.getMaterialTexture(aiMat, semantic, 0, &texturePath, &mapping, &uvChannel, &blend,
+                                                   &operation, addressModes) != AI_SUCCESS)
                             throw std::runtime_error("model material texture could not be read");
-                        const std::string property = std::string("texture/") + aiTextureTypeToString(semantic);
+                        const std::string property = std::string("texture/") + api.textureTypeToString(semantic);
                         if (mapping != aiTextureMapping_UV) {
                             reportMaterialProperty("unsupported_texture_mapping", property,
                                                    std::to_string(static_cast<int>(mapping)));
@@ -646,13 +658,14 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                                                        std::to_string(static_cast<int>(addressModes[1])) + "," +
                                                        std::to_string(static_cast<int>(addressModes[2])));
                         aiUVTransform transform;
-                        if (aiMat->Get(AI_MATKEY_UVTRANSFORM(semantic, 0), transform) == AI_SUCCESS &&
+                        if (api.getMaterialUVTransform(aiMat, AI_MATKEY_UVTRANSFORM(semantic, 0), &transform) ==
+                                AI_SUCCESS &&
                             (glm::length(glm::vec2(transform.mTranslation.x, transform.mTranslation.y)) > kEpsilon ||
                              glm::length(glm::vec2(transform.mScaling.x - 1.0f, transform.mScaling.y - 1.0f)) >
                                  kEpsilon ||
                              std::abs(transform.mRotation) > kEpsilon))
                             reportMaterialProperty("unsupported_uv_transform", property, "source transform");
-                        for (unsigned int layer = 1; layer < aiMat->GetTextureCount(semantic); ++layer)
+                        for (unsigned int layer = 1; layer < api.getMaterialTextureCount(aiMat, semantic); ++layer)
                             reportMaterialProperty("unsupported_texture_layer", property, std::to_string(layer));
                         if (texturePath.length) {
                             MaterialTextureSampler sampler;
@@ -660,12 +673,14 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                             sampler.addressV = ConvertAddressMode(addressModes[1]);
                             sampler.addressW = ConvertAddressMode(addressModes[2]);
                             int filter = 0;
-                            if (aiMat->Get(AI_MATKEY_GLTF_MAPPINGFILTER_MAG(semantic, 0), filter) == AI_SUCCESS)
+                            if (api.getMaterialInt(aiMat, AI_MATKEY_GLTF_MAPPINGFILTER_MAG(semantic, 0), &filter) ==
+                                AI_SUCCESS)
                                 ApplyGltfFilter(filter, sampler, true);
-                            if (aiMat->Get(AI_MATKEY_GLTF_MAPPINGFILTER_MIN(semantic, 0), filter) == AI_SUCCESS)
+                            if (api.getMaterialInt(aiMat, AI_MATKEY_GLTF_MAPPINGFILTER_MIN(semantic, 0), &filter) ==
+                                AI_SUCCESS)
                                 ApplyGltfFilter(filter, sampler, false);
                             int32_t embeddedIndex = -1;
-                            if (const auto *image = scene->GetEmbeddedTexture(texturePath.C_Str())) {
+                            if (const auto *image = api.getEmbeddedTexture(scene, texturePath.C_Str())) {
                                 for (unsigned int index = 0; index < scene->mNumTextures; ++index)
                                     if (scene->mTextures[index] == image) {
                                         embeddedIndex = static_cast<int32_t>(index);
@@ -676,25 +691,27 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                                                       embeddedIndex, static_cast<uint8_t>(uvChannel), sampler});
                         }
                     };
-                    readTexture(aiMat->GetTextureCount(aiTextureType_BASE_COLOR) ? aiTextureType_BASE_COLOR
-                                                                                 : aiTextureType_DIFFUSE,
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_BASE_COLOR) ? aiTextureType_BASE_COLOR
+                                                                                             : aiTextureType_DIFFUSE,
                                 ModelTexture::BaseColor);
-                    readTexture(aiMat->GetTextureCount(aiTextureType_NORMALS) ? aiTextureType_NORMALS
-                                                                              : aiTextureType_NORMAL_CAMERA,
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_NORMALS) ? aiTextureType_NORMALS
+                                                                                          : aiTextureType_NORMAL_CAMERA,
                                 ModelTexture::Normal);
-                    readTexture(aiMat->GetTextureCount(aiTextureType_METALNESS) ? aiTextureType_METALNESS
-                                                                                : aiTextureType_GLTF_METALLIC_ROUGHNESS,
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_METALNESS)
+                                    ? aiTextureType_METALNESS
+                                    : aiTextureType_GLTF_METALLIC_ROUGHNESS,
                                 ModelTexture::Metallic);
-                    readTexture(aiMat->GetTextureCount(aiTextureType_DIFFUSE_ROUGHNESS)
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_DIFFUSE_ROUGHNESS)
                                     ? aiTextureType_DIFFUSE_ROUGHNESS
                                     : aiTextureType_GLTF_METALLIC_ROUGHNESS,
                                 ModelTexture::Roughness);
-                    readTexture(aiMat->GetTextureCount(aiTextureType_AMBIENT_OCCLUSION)
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_AMBIENT_OCCLUSION)
                                     ? aiTextureType_AMBIENT_OCCLUSION
                                     : aiTextureType_LIGHTMAP,
                                 ModelTexture::Occlusion);
-                    readTexture(aiMat->GetTextureCount(aiTextureType_EMISSION_COLOR) ? aiTextureType_EMISSION_COLOR
-                                                                                     : aiTextureType_EMISSIVE,
+                    readTexture(api.getMaterialTextureCount(aiMat, aiTextureType_EMISSION_COLOR)
+                                    ? aiTextureType_EMISSION_COLOR
+                                    : aiTextureType_EMISSIVE,
                                 ModelTexture::Emission);
                     const std::unordered_set<unsigned int> mappedTextureTypes = {aiTextureType_DIFFUSE,
                                                                                  aiTextureType_EMISSIVE,
@@ -711,50 +728,54 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                         if (mappedTextureTypes.find(textureType) != mappedTextureTypes.end())
                             continue;
                         const auto semantic = static_cast<aiTextureType>(textureType);
-                        for (unsigned int layer = 0; layer < aiMat->GetTextureCount(semantic); ++layer)
+                        for (unsigned int layer = 0; layer < api.getMaterialTextureCount(aiMat, semantic); ++layer)
                             reportMaterialProperty("unsupported_texture_semantic",
-                                                   std::string("texture/") + aiTextureTypeToString(semantic),
+                                                   std::string("texture/") + api.textureTypeToString(semantic),
                                                    std::to_string(layer));
                     }
                     aiString packedTexture;
                     slotData.packedMetallicRoughness =
-                        aiMat->GetTexture(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLICROUGHNESS_TEXTURE,
-                                          &packedTexture) == AI_SUCCESS;
-                    aiMat->Get(AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_NORMALS, 0), slotData.normalScale);
-                    aiMat->Get(AI_MATKEY_GLTF_TEXTURE_STRENGTH(aiTextureType_LIGHTMAP, 0), slotData.occlusionStrength);
+                        api.getMaterialTexture(aiMat, AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLICROUGHNESS_TEXTURE,
+                                               &packedTexture, nullptr, nullptr, nullptr, nullptr,
+                                               nullptr) == AI_SUCCESS;
+                    api.getMaterialFloat(aiMat, AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_NORMALS, 0),
+                                         &slotData.normalScale);
+                    api.getMaterialFloat(aiMat, AI_MATKEY_GLTF_TEXTURE_STRENGTH(aiTextureType_LIGHTMAP, 0),
+                                         &slotData.occlusionStrength);
                 }
 
                 // Diffuse / base colour
                 aiColor4D diffuse;
-                if (aiMat->Get(AI_MATKEY_COLOR_DIFFUSE, diffuse) == AI_SUCCESS) {
+                if (api.getMaterialColor(aiMat, AI_MATKEY_COLOR_DIFFUSE, &diffuse) == AI_SUCCESS) {
                     slotData.baseColor = glm::vec4(diffuse.r, diffuse.g, diffuse.b, diffuse.a);
                 }
                 // Try PBR base color as override (glTF workflow)
                 aiColor4D pbrBase;
-                if (aiMat->Get(AI_MATKEY_BASE_COLOR, pbrBase) == AI_SUCCESS) {
+                if (api.getMaterialColor(aiMat, AI_MATKEY_BASE_COLOR, &pbrBase) == AI_SUCCESS) {
                     slotData.baseColor = glm::vec4(pbrBase.r, pbrBase.g, pbrBase.b, pbrBase.a);
                 }
                 // Emission colour
                 aiColor4D emission;
-                if (aiMat->Get(AI_MATKEY_COLOR_EMISSIVE, emission) == AI_SUCCESS) {
+                if (api.getMaterialColor(aiMat, AI_MATKEY_COLOR_EMISSIVE, &emission) == AI_SUCCESS) {
                     slotData.emissionColor = glm::vec4(emission.r, emission.g, emission.b, emission.a);
                 }
                 // Metallic factor
                 float metallic = 0.0f;
-                if (aiMat->Get(AI_MATKEY_METALLIC_FACTOR, metallic) == AI_SUCCESS) {
+                if (api.getMaterialFloat(aiMat, AI_MATKEY_METALLIC_FACTOR, &metallic) == AI_SUCCESS) {
                     slotData.metallic = metallic;
                 }
                 // Roughness → smoothness
                 float roughness = 0.5f;
-                if (aiMat->Get(AI_MATKEY_ROUGHNESS_FACTOR, roughness) == AI_SUCCESS) {
+                if (api.getMaterialFloat(aiMat, AI_MATKEY_ROUGHNESS_FACTOR, &roughness) == AI_SUCCESS) {
                     slotData.smoothness = 1.0f - roughness;
                 }
                 // glTF exposes the SAME factor as baseColor.a and OPACITY.
                 // Do not multiply that factor twice.
                 aiString alphaMode;
-                const bool explicitAlpha = aiMat->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode) == AI_SUCCESS;
+                const bool explicitAlpha =
+                    api.getMaterialString(aiMat, AI_MATKEY_GLTF_ALPHAMODE, &alphaMode) == AI_SUCCESS;
                 float opacity = 1.0f;
-                if (aiMat->Get(AI_MATKEY_OPACITY, opacity) == AI_SUCCESS) {
+                if (api.getMaterialFloat(aiMat, AI_MATKEY_OPACITY, &opacity) == AI_SUCCESS) {
                     slotData.opacity = opacity;
                     if (!explicitAlpha)
                         slotData.baseColor.a *= opacity;
@@ -767,12 +788,12 @@ ConvertScene(const aiScene *scene, const MeshImportSettings &settings, const std
                         slotData.alphaMode = ModelAlphaMode::Blend;
                     else if (mode != "OPAQUE")
                         throw std::invalid_argument("unsupported source material alpha mode: " + mode);
-                    aiMat->Get(AI_MATKEY_GLTF_ALPHACUTOFF, slotData.alphaCutoff);
+                    api.getMaterialFloat(aiMat, AI_MATKEY_GLTF_ALPHACUTOFF, &slotData.alphaCutoff);
                 } else if (slotData.baseColor.a < 1.0f) {
                     slotData.alphaMode = ModelAlphaMode::Blend;
                 }
                 int doubleSided = 0;
-                aiMat->Get(AI_MATKEY_TWOSIDED, doubleSided);
+                api.getMaterialInt(aiMat, AI_MATKEY_TWOSIDED, &doubleSided);
                 slotData.doubleSided = doubleSided != 0;
             }
             if (matName.empty())
@@ -874,16 +895,11 @@ MeshSourceImportResult MeshLoader::ImportSourceDetailed(const std::string &fileP
             throw std::invalid_argument("material import mode requires a source model, not an authored .inxmesh");
         if (!settings.materialRemaps.empty())
             throw std::invalid_argument("material import remaps require a source model, not an authored .inxmesh");
-        std::ifstream file(fsPath, std::ios::binary | std::ios::ate);
-        if (!file.is_open())
+        std::string fileData;
+        if (!ReadFileText(fsPath, fileData))
             throw std::runtime_error("MeshLoader cannot open source file: " + filePath);
-        const auto fileSize = file.tellg();
-        if (fileSize <= 0)
+        if (fileData.empty())
             throw std::runtime_error("MeshLoader source file is empty or unreadable: " + filePath);
-        std::string fileData(static_cast<size_t>(fileSize), '\0');
-        file.seekg(0);
-        if (!file.read(fileData.data(), fileSize))
-            throw std::runtime_error("MeshLoader failed to read source file: " + filePath);
         MeshSourceImportResult result;
         result.mesh = MeshArtifact::DeserializeSource(fileData);
         (void)ResolveMeshIndexFormat(indexFormat, result.mesh->GetVertexCount(), result.mesh->GetIndices());
@@ -899,9 +915,9 @@ MeshSourceImportResult MeshLoader::ImportSourceDetailed(const std::string &fileP
         return result;
     }
 
-    Assimp::Importer importer;
+    ScopedModelImporter importer;
     // Validate external input once, before touching its channel pointers.
-    const aiScene *scene = ReadModelSource(importer, filePath, aiProcess_ValidateDataStructure);
+    const aiScene *scene = importer.ReadFile(filePath, aiProcess_ValidateDataStructure);
 
     if (scene) {
         PrepareVertexBasis(*scene, settings);
@@ -927,7 +943,8 @@ MeshSourceImportResult MeshLoader::ImportSourceDetailed(const std::string &fileP
     MeshSourceImportResult result;
     result.sourceUnitScale = sourceUnitScale;
     result.effectiveScale = conversionSettings.scaleFactor;
-    auto mesh = ConvertScene(scene, conversionSettings, name, result.textureSources, result.materialDiagnostics);
+    auto mesh = ConvertScene(importer.Api(), scene, conversionSettings, name, result.textureSources,
+                             result.materialDiagnostics);
     mesh->SetCompression(compression);
     mesh->SetCpuReadable(settings.isReadable);
     // Validate explicit UInt16 atomically at import publication. Auto remains
@@ -1007,8 +1024,7 @@ MeshSourceImportResult MeshLoader::ImportSourceDetailed(const std::string &fileP
              {"sample_rate", rate}});
         result.animationNames.push_back(std::move(animationName));
     }
-    // Animation-only FBX files are first-class sources: their skeleton and
-    // tracks can drive a compatible render model even when they have no mesh.
+    // Animation-only FBX files supply skeletons and tracks for compatible models.
     if (settings.rigType != "none" && SkinnedModelImporter::HasSkinningData(*scene, settings.importAnimations))
         result.skinnedMesh = SkinnedModelImporter::ConvertScene(
             *scene, guid, filePath, conversionSettings.scaleFactor, settings.importAnimations,

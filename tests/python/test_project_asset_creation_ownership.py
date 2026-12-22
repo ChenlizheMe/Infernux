@@ -221,3 +221,54 @@ def test_folder_creation_rejects_reserved_sidecar_names_without_mutation(tmp_pat
     result = project_file_ops.create_folder(str(tmp_path), name)
     assert not result.success and not result.created_path
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["create", "copy"])
+def test_asset_creation_undo_rejects_a_different_registered_identity(engine, tmp_path, operation):
+    from infernux.engine.undo import ProjectAssetCopyCommand
+
+    database = engine.get_asset_database()
+    directory = Path(database.assets_root) / ("undo_identity_" + tmp_path.name)
+    directory.mkdir()
+    source = directory / "Source.txt"
+    target = directory / "Created.txt"
+    source.write_text("source", encoding="utf-8")
+    assert database.import_asset(str(source))
+
+    def creator():
+        target.write_text("created", encoding="utf-8")
+        assert database.import_asset(str(target))
+        return AssetCreationResult(True, "", str(target))
+
+    command = (
+        ProjectAssetCreateCommand(str(directory), creator, project_root=database.project_root, asset_database=database)
+        if operation == "create" else
+        ProjectAssetCopyCommand(str(source), str(target), project_root=database.project_root, asset_database=database)
+    )
+    try:
+        command.execute()
+        original_guid = database.get_guid_from_path(str(target))
+        assert original_guid
+        # Normal durable saves atomically replace the source inode while
+        # preserving the asset GUID. Undo/Redo must continue to own that asset.
+        from infernux.core.document_store import write_document_text
+
+        write_document_text(str(target), "saved same identity")
+        command.undo()
+        assert not target.exists()
+        command.redo()
+        assert database.get_guid_from_path(str(target)) == original_guid
+        assert target.read_text(encoding="utf-8") == "saved same identity"
+        assert database.delete_asset(str(target))
+        if target.exists():
+            target.unlink()
+        target.write_text("collaborator replacement", encoding="utf-8")
+        replacement = database.import_asset(str(target))
+        assert replacement and replacement.guid != original_guid
+        with pytest.raises(RuntimeError, match="ownership changed"):
+            command.undo()
+        assert target.read_text(encoding="utf-8") == "collaborator replacement"
+        assert database.get_guid_from_path(str(target)) == replacement.guid
+        assert Path(str(target) + ".meta").is_file()
+    finally:
+        command.dispose()

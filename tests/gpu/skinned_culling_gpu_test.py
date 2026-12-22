@@ -11,12 +11,16 @@ from infernux.lib import ConsolePanel, InxMaterial, SceneManager, Vector3
 from skinned_mesh_gpu_fixture import write_skinned_quad
 
 
-SURFACE = '''#version 450
-ShaderInfo { Name "Skin Culling Probe" ShadingModel Unlit Cull Off }
-void surface(out SurfaceData s) {
-    s=InitSurfaceData();
-    s.albedo=vec3(1,0,0);
-}
+SURFACE = '''import infernux.shader as shader
+
+
+class SkinCullingProbe(shader.surface):
+    shader_id = "Skin Culling Probe"
+    shading_model = shader.ref("infernux/shading/unlit")
+    cull_mode = "none"
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        return shader.SurfaceData(albedo=shader.vec3(1.0, 0.0, 0.0))
 '''
 
 
@@ -46,7 +50,7 @@ def main():
             (project / directory).mkdir()
         model = project / 'Assets/Translated.gltf'
         write_skinned_quad(model, translations=[[100,0,0],[0,0,0],[100,0,0],[0,0,0]])
-        shader = project / 'Assets/Culling.frag'
+        shader = project / 'Assets/Culling.frag.py'
         shader.write_text(SURFACE, encoding='utf-8')
         frontend = inx.Engine()
         native = frontend.get_native_engine()
@@ -81,16 +85,23 @@ def main():
             renderer.set_material(0, material)
             frontend.set_render_pipeline(pipeline)
             native.set_game_camera_enabled(True)
+            world = SceneManager.instance()._authoring_runtime_world_id
             phases = [('outside',0.,False), ('entered',1.,True), ('held_inside',None,True),
                       ('left',2.,False), ('held_outside',None,False), ('reentered',3.,True)]
-            phase = frames = changed = 0
+            phase = frames = 0
+            changed = native._game_screen_status(world)['accepted_sequence']
             ticket = None
 
             def after_draw():
                 nonlocal phase, frames, changed, ticket, completed
                 try:
+                    native.request_full_speed_frame()
+                    screen = native._game_screen_status(world)
+                    if not native.game_presentation_ready or native.pending_mesh_gpu_upload_count > 0:
+                        changed = screen['accepted_sequence']
+                        return
                     frames += 1
-                    if ticket is None and frames >= changed + 8:
+                    if ticket is None and screen['completed_sequence'] >= changed + 6:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -114,9 +125,9 @@ def main():
                         seconds = phases[phase][1]
                         if seconds is not None:
                             renderer.submit_animation_pose('Translate',seconds,seconds/3.,loop=False)
-                        changed = frames
+                        changed = screen['accepted_sequence']
                         ticket = None
-                    if frames > 220:
+                    if frames > 600:
                         raise AssertionError('Skinned visibility readback timed out')
                 except BaseException as error:
                     errors.append(error)

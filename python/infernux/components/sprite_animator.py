@@ -25,6 +25,7 @@ from infernux.core.anim_state_machine import (
     AnimStateMachine, AnimState, AnimTransition,
 )
 from infernux.core.animation_clip import AnimationClip, animation_frame_index
+from infernux.core._timeline_playback import TimelinePlayback
 from infernux.core.asset_ref import AnimStateMachineRef
 from infernux.debug import Debug
 from infernux.graph.types import ValueType
@@ -94,10 +95,8 @@ class SpriteAnimator(InxComponent):
     _elapsed: float = 0.0
     _playing: bool = False
     _playback_revision: int = 0
-    _current_timeline = None
+    _timeline_playback = None
     _timeline_cache: Dict[str, object] = per_instance(dict)
-    _timeline_base = None
-    _last_timeline_pose = None
 
     # ── Lifecycle ───────────────────────────────────────────────────
 
@@ -106,9 +105,7 @@ class SpriteAnimator(InxComponent):
         self._pending_triggers = frozenset()
         self._clip_cache = {}
         self._timeline_cache = {}
-        self._current_timeline = None
-        self._timeline_base = None
-        self._last_timeline_pose = None
+        self._timeline_playback = None
         self._current_state_name = ""
         self._current_clip = None
         self._elapsed = 0.0
@@ -130,7 +127,7 @@ class SpriteAnimator(InxComponent):
             self.play(self._fsm.default_state)
 
     def update(self, delta_time: float):
-        if self._current_timeline is not None:
+        if self._timeline_playback is not None:
             self._update_timeline(delta_time)
             return
         if not self._playing or not self._current_clip or not self._sprite_renderer:
@@ -164,8 +161,8 @@ class SpriteAnimator(InxComponent):
                 if self._playback_revision != playback_revision:
                     return
                 self._prev_event_norm = post_norm
-                # Evaluate transitions at loop boundary while progress == 1.0,
-                # BEFORE wrapping elapsed (preserves exit-time gating).
+                # Evaluate exit-time transitions at progress 1.0 before
+                # wrapping the elapsed time.
                 self._try_auto_transition()
                 if self._playback_revision != playback_revision:
                     return
@@ -228,8 +225,8 @@ class SpriteAnimator(InxComponent):
     @property
     def normalized_time(self) -> float:
         """Current playback position in [0, 1]."""
-        if self._current_timeline is not None:
-            dur = max(1e-6, float(self._current_timeline.duration))
+        if self._timeline_playback is not None:
+            dur = self._timeline_playback.span
             state = self._get_current_state()
             if state is None or state.loop:
                 return (self._elapsed % dur) / dur
@@ -296,9 +293,7 @@ class SpriteAnimator(InxComponent):
     def on_after_deserialize(self):
         self._clip_cache = {}
         self._timeline_cache = {}
-        self._current_timeline = None
-        self._timeline_base = None
-        self._last_timeline_pose = None
+        self._timeline_playback = None
         self._parameters = {}
         self._pending_triggers = frozenset()
 
@@ -333,17 +328,32 @@ class SpriteAnimator(InxComponent):
 
     def _apply_current_clip_frame(self) -> None:
         clip = self._current_clip
-        renderer = self._sprite_renderer
-        if clip is None or renderer is None:
-            return
-        frame_index = animation_frame_index(self._elapsed, clip.frame_count, clip.fps, False)
+        if clip is not None and self._sprite_renderer is not None:
+            self.sample_clip(clip, self._elapsed, loop=False)
+
+    def sample_clip(self, clip: AnimationClip, elapsed: float, *, loop: bool = False,
+                    texture_guid: str = "") -> None:
+        """Show a drawing on the existing sprite, optionally switching sheets at the same instant.
+
+        External clocks can seek in either direction. Sampling does not advance
+        the state machine or dispatch crossed events.
+        """
+        frame_index = animation_frame_index(elapsed, clip.frame_count, clip.fps, loop)
         if frame_index is None:
             return
         frame_id = clip.frames[frame_index].sprite_frame_id
-        if frame_id == getattr(self, "_last_applied_frame", None):
+        if (frame_id == getattr(self, "_last_applied_frame", None)
+                and texture_guid == getattr(self, "_last_sampled_texture", None)):
             return
-        renderer.frame_id = frame_id
-        renderer.sync_visual()
+        renderer = self._sprite_renderer
+        if renderer is None:
+            renderer = self._sprite_renderer = self.game_object.get_component(SpriteRenderer)
+        if texture_guid and renderer.sprite != texture_guid:
+            renderer.sprite = {"guid": texture_guid, "frame_id": frame_id}
+        else:
+            renderer.frame_id = frame_id
+            renderer.sync_visual()
+        self._last_sampled_texture = texture_guid
         self._last_applied_frame = frame_id
 
     def _reload_clip_asset(self, asset_guid: str, asset_path: str) -> bool:
@@ -417,18 +427,17 @@ class SpriteAnimator(InxComponent):
             state_name = replacement.default_state
             state = replacement.get_state(state_name) if state_name else None
             normalized = 0.0
+        previous_playback = self._timeline_playback if preserved_state else None
         self._current_state_name = state_name or ""
         self._current_clip = None
-        self._current_timeline = None
-        if state is not None and getattr(state, "kind", "clip") == "timeline":
-            self._current_timeline = self._resolve_timeline(state)
-            duration = (
-                float(self._current_timeline.duration)
-                if self._current_timeline is not None
-                else 0.0
-            )
-            if not preserved_state:
-                self._capture_timeline_base()
+        self._timeline_playback = None
+        if state is not None and state.kind == "timeline":
+            timeline = self._resolve_timeline(state)
+            duration = float(timeline.duration) if timeline is not None else 0.0
+            if timeline is not None:
+                self._timeline_playback = TimelinePlayback(
+                    timeline, getattr(self.game_object, "transform", None), previous=previous_playback,
+                )
         else:
             self._current_clip = self._resolve_clip(state) if state is not None else None
             duration = (
@@ -440,8 +449,8 @@ class SpriteAnimator(InxComponent):
         self._prev_event_norm = min(max(0.0, normalized), 1.0)
         self._playing = bool(playing and state is not None)
         self._last_applied_frame = None
-        if self._current_timeline is not None:
-            self._apply_timeline(self._current_timeline, self._elapsed)
+        if self._timeline_playback is not None:
+            self._apply_timeline(self._elapsed)
         else:
             self._apply_current_clip_frame()
         return True
@@ -493,7 +502,7 @@ class SpriteAnimator(InxComponent):
         self.stop()
         self._current_state_name = ""
         self._current_clip = None
-        self._current_timeline = None
+        self._timeline_playback = None
         self._elapsed = 0.0
         self._parameters = {}
         self._pending_triggers = frozenset()
@@ -577,69 +586,18 @@ class SpriteAnimator(InxComponent):
         return tl
 
     def _update_timeline(self, delta_time: float):
-        """Advance + apply a timeline state, driving the owner GameObject transform."""
-        tl = self._current_timeline
-        if tl is None or not self._playing:
-            return
-        state = self._get_current_state()
-        playback_revision = self._playback_revision
-        loop = bool(state.loop) if state is not None else True
-        if self._playing:
-            speed = self.playback_speed * (state.speed if state else 1.0)
-            self._elapsed += delta_time * speed
-            dur = max(1e-6, float(tl.duration))
-            if self._elapsed >= dur:
-                self._apply_timeline(tl, dur)
-                self._try_auto_transition()
-                if self._playback_revision == playback_revision and self._playing:
-                    if loop:
-                        self._elapsed = self._elapsed % dur
-                    else:
-                        self._elapsed = dur
-                        self._playing = False
-                    self._apply_timeline(tl, self._elapsed)
-                return
-        self._apply_timeline(tl, self._elapsed)
-        self._try_auto_transition()
-
-    def _capture_timeline_base(self):
-        tr = getattr(self.game_object, "transform", None)
-        if tr is None:
-            self._timeline_base = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+        if not self._playing:
             return
         try:
-            p, r, s = tr.local_position, tr.local_euler_angles, tr.local_scale
-            self._timeline_base = (
-                [float(p.x), float(p.y), float(p.z)],
-                [float(r.x), float(r.y), float(r.z)],
-                [float(s.x), float(s.y), float(s.z)],
-            )
-        except Exception:
-            self._timeline_base = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            self._timeline_playback.advance(self, delta_time, self._get_current_state(),
+                                            getattr(self.game_object, "transform", None), self._try_auto_transition)
+        except RuntimeError as exc:
+            Debug.log_exception(exc)
+            self.enabled = False
 
-    def _apply_timeline(self, tl, t: float):
-        """Sample *tl* at time *t* and write the local transform of the owner."""
-        sampled = tl.sample(t)
-        if sampled is None:
-            return
-        pos, rot, scl = sampled
-        if getattr(tl, "apply_mode", "additive") == "additive":
-            bp, br, bs = self._timeline_base or ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-            pos = [bp[0] + pos[0], bp[1] + pos[1], bp[2] + pos[2]]
-            rot = [br[0] + rot[0], br[1] + rot[1], br[2] + rot[2]]
-            scl = [bs[0] * scl[0], bs[1] * scl[1], bs[2] * scl[2]]
-        tr = getattr(self.game_object, "transform", None)
-        if tr is None:
-            return
-        pose = tuple(float(value) for value in (*pos, *rot, *scl))
-        if pose == self._last_timeline_pose:
-            return
+    def _apply_timeline(self, time: float):
         try:
-            from infernux.lib import Vector3
-            tr.local_position = Vector3(*pose[0:3])
-            tr.local_euler_angles = Vector3(*pose[3:6])
-            tr.local_scale = Vector3(*pose[6:9])
-            self._last_timeline_pose = pose
+            self._timeline_playback.apply(getattr(self.game_object, "transform", None), time)
         except RuntimeError as exc:
             Debug.log_exception(exc)
             self.enabled = False
@@ -661,17 +619,19 @@ class SpriteAnimator(InxComponent):
         if getattr(state, "kind", "clip") == "timeline":
             self._current_state_name = state_name
             self._current_clip = None
-            self._current_timeline = self._resolve_timeline(state)
+            timeline = self._resolve_timeline(state)
             self._elapsed = 0.0
             self._prev_event_norm = 0.0
             self._playing = True
-            self._capture_timeline_base()
-            self._last_timeline_pose = None
-            if self._current_timeline is not None:
-                self._apply_timeline(self._current_timeline, 0.0)
+            self._timeline_playback = (
+                TimelinePlayback(timeline, getattr(self.game_object, "transform", None))
+                if timeline is not None else None
+            )
+            if self._timeline_playback is not None:
+                self._apply_timeline(0.0)
             return True
 
-        self._current_timeline = None
+        self._timeline_playback = None
         clip = self._resolve_clip(state)
         self._current_state_name = state_name
         self._current_clip = clip
@@ -692,8 +652,8 @@ class SpriteAnimator(InxComponent):
 
     def _exit_time_gate_ok(self, state: AnimState) -> bool:
         """Require normalized clip progress >= state's exit_time before any outgoing transition."""
-        if self._current_timeline is not None:
-            dur = max(1e-6, float(self._current_timeline.duration))
+        if self._timeline_playback is not None:
+            dur = self._timeline_playback.span
             thr = max(0.0, min(1.0, float(getattr(state, "exit_time_normalized", 1.0))))
             progress = min(max(self._elapsed / dur, 0.0), 1.0)
             return progress + 1e-7 >= thr
@@ -726,8 +686,8 @@ class SpriteAnimator(InxComponent):
         """
         if not transition.conditions:
             state = self._get_current_state()
-            if self._current_timeline is not None:
-                return bool(state and not state.loop and self._elapsed >= self._current_timeline.duration)
+            if self._timeline_playback is not None:
+                return bool(state and not state.loop and self._elapsed >= self._timeline_playback.duration)
             should_loop = state.loop if state else (
                 self._current_clip.loop if self._current_clip else False)
             if self._current_clip and not should_loop:

@@ -45,10 +45,50 @@ struct SubmissionTicket
     }
 };
 
+/// A terminal outcome published by the owner of an accepted submission.
+struct SubmissionCompletion
+{
+    [[nodiscard]] bool Succeeded() const noexcept
+    {
+        return m_status == Status::Succeeded;
+    }
+    [[nodiscard]] bool Failed() const noexcept
+    {
+        return m_status == Status::Failed;
+    }
+    [[nodiscard]] bool IsSettled() const noexcept
+    {
+        return m_status != Status::Pending;
+    }
+
+    void Resolve(bool success) noexcept
+    {
+        if (!IsSettled())
+            m_status = success ? Status::Succeeded : Status::Failed;
+    }
+
+  private:
+    enum class Status : uint8_t
+    {
+        Pending,
+        Succeeded,
+        Failed,
+    };
+    Status m_status = Status::Pending;
+};
+
+/// Owner-thread observation of one actually accepted graphics work batch.
+/// No native timeline, device, resource or callback is owned by this value.
+struct WorkCompletionReceipt : SubmissionCompletion
+{
+    SubmissionTicket submission;
+};
+
 struct SubmissionDependency
 {
     SubmissionTicket producer;
     PipelineStage stages = PipelineStage::AllCommands;
+    QueueRole consumer = QueueRole::Graphics;
 };
 
 /// Observed work in the original frame and compute pools, not differences

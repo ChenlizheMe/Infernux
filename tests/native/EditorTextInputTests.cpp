@@ -1,5 +1,7 @@
+#include "ImGuiTestFont.h"
 #include <function/renderer/gui/InxGUIContext.h>
 #include <function/renderer/gui/InxGUISemantics.h>
+#include <function/renderer/gui/NumericExpression.h>
 #include <imgui_internal.h>
 
 #include <iostream>
@@ -20,7 +22,7 @@ struct Fixture
     infernux::InxGUIContext context;
     Fixture()
     {
-        ImGui::CreateContext();
+        CreateImGuiTestContext();
         auto &io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.LogFilename = nullptr;
@@ -132,6 +134,61 @@ void VerifyTextGrowth(int route)
     Check(changes == 1, "An idle follow-up frame repeated a text edit");
 }
 
+void VerifyNumericExpressions()
+{
+    using infernux::NumericExpression;
+    for (auto text : {"", "1+", "1 2", "4/0", "3/(2-2)", "/=0", "(1+3", "1.2.3", "1e300*1e300", "nan", "inf"})
+        Check(!NumericExpression::Parse(text), "Invalid expression accepted");
+    auto edit = NumericExpression::Parse(" += (2+3)*4/2 - 1e-1*10 ");
+    float a = 1.5f, b = -3;
+    Check(edit && edit->Apply(a) && edit->Apply(b) && a == 10.5f && b == 6, "Relative edit lost offsets");
+    int n = 10;
+    Check(NumericExpression::Parse("8/2/2 - -3")->Apply(n) && n == 5, "Incorrect associativity");
+    Check(!NumericExpression::Parse("3/2")->Apply(n) && n == 5, "Fraction silently truncated");
+    Check(!NumericExpression::Parse("1e50")->Apply(a) && a == 10.5f, "Overflow changed the field");
+}
+
+void VerifyNumericCommit(const char *input, ImGuiKey key, float expected)
+{
+    Fixture fixture;
+    auto &io = ImGui::GetIO();
+    fixture.context.s_monoFont = io.Fonts->Fonts[0];
+    float value = 10.5f;
+    ImVec2 center;
+    int writes = 0;
+    auto frame = [&] {
+        fixture.Begin();
+        writes += fixture.context.DragFloat("##scale", &value, 0.1f, -20, 20);
+        center = ImGui::GetItemRectMin();
+        fixture.End();
+    };
+    frame();
+    frame();
+    io.AddMousePosEvent(center.x + 30, center.y + 8);
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    frame();
+    io.AddMouseButtonEvent(0, true);
+    frame();
+    io.AddMouseButtonEvent(0, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    frame();
+    Check(ImGui::GetCurrentContext()->TempInputId != 0, "Numeric text input did not activate");
+    io.AddInputCharactersUTF8(input);
+    frame();
+    frame();
+    Check(writes == 0 && value == 10.5f, "Draft produced an author write");
+    if (key == ImGuiKey_None) {
+        io.AddMousePosEvent(720, 430);
+        io.AddMouseButtonEvent(0, true);
+    } else {
+        io.AddKeyEvent(key, true);
+    }
+    frame();
+    frame();
+    fixture.context.s_monoFont = nullptr;
+    Check(value == expected && writes == (expected != 10.5f), "Numeric commit was lost or repeated");
+}
+
 void VerifyViewportOwnership()
 {
     Fixture fixture;
@@ -181,6 +238,13 @@ try {
         VerifyTextGrowth(route);
         ++cases;
     }
+    VerifyNumericExpressions();
+    VerifyNumericCommit("10.500+4", ImGuiKey_Enter, 14.5f);
+    VerifyNumericCommit("+=4", ImGuiKey_None, 14.5f);
+    VerifyNumericCommit("2*(3+9)", ImGuiKey_Enter, 20.0f);
+    VerifyNumericCommit("25/0", ImGuiKey_Enter, 10.5f);
+    VerifyNumericCommit("3*4", ImGuiKey_Escape, 10.5f);
+    cases += 6;
     VerifyViewportOwnership();
     ++cases;
     std::cout << cases << " text editing cases passed\n";

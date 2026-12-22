@@ -1,11 +1,13 @@
 #pragma once
 
+#include <core/handles/InxHandles.h>
 #include <core/threading/FrameWorkOwner.h>
 #include <core/threading/JobSystem.h>
 #include <core/types/InxFwdType.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetRef.h>
 #include <function/resources/AssetRegistry/IAssetLoader.h>
+#include <function/resources/InxMesh/MeshArtifactReference.h>
 
 #include <array>
 #include <cstdint>
@@ -100,6 +102,7 @@ class AssetLoadTicket final : public std::enable_shared_from_this<AssetLoadTicke
     uint64_t m_token = 0;
     bool m_repairNeeded = false;
     bool m_repairPending = false;
+    bool m_artifactRepairAttempted = false;
     std::shared_ptr<FrameCpuStorageClaim> m_storageClaim;
     WorkerAssetLoadPlan m_workerPlan;
     JobHandle m_job;
@@ -114,26 +117,19 @@ class AssetLoadTicket final : public std::enable_shared_from_this<AssetLoadTicke
     bool m_rejected = false;
 };
 
-// =============================================================================
-// AssetRegistry — the single source of truth for loaded asset instances
-// =============================================================================
+struct PreparedMaterialLoad
+{
+    std::shared_ptr<InxMaterial> material;
+    uint64_t contentGeneration = 0;
+    uint64_t mutationGeneration = 0;
+};
 
 /**
- * @brief Unified asset registry — owns all loaded C++ asset instances.
+ * @brief Own loaded assets and their type-specific loaders.
  *
- * Design principles (Unity / UE5 alignment):
- *   1. **GUID-first** — all lookups and cache keys use GUIDs.
- *   2. **Single cache** — one map for all resource types (no per-type Manager singletons).
- *   3. **Loader plug-ins** — type-specific logic (deserialization, dependency scanning)
- *      is isolated in IAssetLoader implementations registered at startup.
- *   4. **Pointer stability** — Reload() updates the *existing* instance in-place
- *      so all shared_ptr holders (MeshRenderers, inspectors, Python wrappers)
- *      see changes without re-resolving.
- *   5. **Built-in assets** — engine-internal materials (grid, gizmo, error …)
- *      live in a separate map keyed by a stable name (no GUID required).
- *
- * Ownership: Infernux creates AssetDatabase and hands it to AssetRegistry
- * via Initialize(). AssetRegistry becomes the sole owner of the AssetDatabase.
+ * The registry uses GUIDs for project assets and names for built-in assets.
+ * Reload updates existing objects in place so their shared references stay valid.
+ * Initialize takes ownership of the AssetDatabase.
  */
 class AssetRegistry
 {
@@ -184,6 +180,12 @@ class AssetRegistry
 
     /// Load by path: path→GUID→LoadAsset.  Convenience for callers that only have a path.
     template <typename T> std::shared_ptr<T> LoadAssetByPath(const std::string &path, ResourceType type);
+
+    // ── Strong generational handle resolution (O(1) hot-loop lookup) ─────────
+
+    [[nodiscard]] AssetHandle32 ResolveAssetHandle(const std::string &guid);
+    [[nodiscard]] std::string GetGuidByHandle(AssetHandle32 handle) const;
+    template <typename T> [[nodiscard]] std::shared_ptr<T> GetAssetByHandle(AssetHandle32 handle) const;
 
     // ── Hot-reload / invalidation ────────────────────────────────────────────
 
@@ -236,6 +238,9 @@ class AssetRegistry
     /// publication. Eviction/relocation alone preserves content; invalidation,
     /// replacement and a different Registry world retire the captured inputs.
     [[nodiscard]] bool IsAssetLoadContentCurrent(const std::shared_ptr<AssetLoadTicket> &ticket) const;
+    /// Owner-only access to a completed, unpublished Material candidate. Both
+    /// content and mutation revisions must still match its load; never waits or publishes.
+    [[nodiscard]] PreparedMaterialLoad GetPreparedMaterial(const std::shared_ptr<AssetLoadTicket> &ticket) const;
     /// Commit a completed worker load on the owner thread.  The optional
     /// stale-if-unloaded mode permits cache residency changes for previews,
     /// but never a content change, invalidation, deletion or relocation.
@@ -258,9 +263,10 @@ class AssetRegistry
 
     // ── Built-in material helpers (named, no GUID) ───────────────────────────
 
-    /// Create and register all engine built-in materials (DefaultLit, Error, Gizmo, etc.).
-    /// Populates builtin material pointers from registered loaders.
+    /// Register the common materials. Their shader defaults are loaded on first use.
     void InitializeBuiltinMaterials();
+    /// Extend the authoring host with grids, tools and component icon materials.
+    void InitializeEditorMaterials();
 
     void RegisterBuiltinMaterial(const std::string &key, std::shared_ptr<InxMaterial> mat);
     /// Weakly track project-shader references on runtime-only material instances.
@@ -278,6 +284,10 @@ class AssetRegistry
     [[nodiscard]] uint64_t GetAssetVersion(const std::string &guid) const;
     /// Content invalidation is independent of CPU residency and publication.
     [[nodiscard]] uint64_t GetAssetContentGeneration(const std::string &guid) const;
+    /// Owner-thread capture for private reads of a published mesh's primary artifact.
+    /// Absence means this runtime version has no matching imported geometry source.
+    [[nodiscard]] std::optional<MeshArtifactReference> CaptureMeshArtifact(const std::string &guid,
+                                                                           uint64_t runtimeVersion) const;
     /// Publish one immutable GPU geometry view for an exact asset generation.
     /// Hierarchical models require both merged and node-local views before CPU
     /// streams may be released.
@@ -309,7 +319,7 @@ class AssetRegistry
     void PinAsset(const std::string &guid);
     void UnpinAsset(const std::string &guid);
 
-    /// Return all known materials — builtin + loaded from disk.
+    /// Return live built-ins, loaded materials and runtime instances.
     [[nodiscard]] std::vector<std::shared_ptr<InxMaterial>> GetAllMaterials() const;
 
     // ── AssetRef resolution ──────────────────────────────────────────────────
@@ -370,6 +380,14 @@ class AssetRegistry
     // Keep accepted work alive through its receipt, even if every consumer drops
     // the ticket. The worker never accesses the frame owner.
     std::shared_ptr<AssetLoadTicket> m_activeLoad;
+    struct CpuPreparation
+    {
+        std::shared_ptr<AssetLoadTicket> ticket;
+        uint64_t frame = 0;
+        uint64_t grant = 0;
+    };
+    std::vector<CpuPreparation> m_activeCpuLoads;
+    std::unordered_map<ResourceType, uint64_t> m_cpuPreparationNanoseconds;
     FrameWorkOwner *m_frameWork = nullptr;
     std::shared_ptr<FrameCpuResidencySource> m_cpuResidency;
     uint64_t m_loadFrame = 0, m_loadGrant = 0;
@@ -385,11 +403,19 @@ class AssetRegistry
                          bool publishReplacement);
     static void RejectSupersededLoad(AssetLoadTicket &ticket);
     void ObserveAssetLoad();
+    void FinishPreparedAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket);
+    [[nodiscard]] bool HasCpuPreparationSlot() const;
     uint64_t m_nextLoadToken = 1;
     std::vector<std::shared_ptr<TextureReadTask>> m_textureReads;
     std::shared_ptr<TextureReadProfile> m_textureReadProfile;
-    std::unordered_map<ResourceType, std::unique_ptr<IAssetLoader>> m_loaders;        // type → loader
-    std::unordered_map<std::string, std::shared_ptr<InxMaterial>> m_builtinMaterials; // name → builtin mat
+    std::unordered_map<ResourceType, std::unique_ptr<IAssetLoader>> m_loaders; // type → loader
+    struct BuiltinMaterial
+    {
+        std::shared_ptr<InxMaterial> (*create)();
+        mutable std::shared_ptr<InxMaterial> instance;
+    };
+    std::shared_ptr<InxMaterial> BindBuiltinMaterial(std::shared_ptr<InxMaterial> material) const;
+    std::unordered_map<std::string, BuiltinMaterial> m_builtinMaterials;
     mutable std::unordered_map<InxMaterial *, std::weak_ptr<InxMaterial>> m_runtimeMaterials;
     mutable uint64_t m_accessSerial = 0;
     mutable std::map<std::weak_ptr<const void>, size_t, std::owner_less<>> m_cpuStorage;
@@ -398,14 +424,43 @@ class AssetRegistry
     size_t m_cpuBudgetBytes = 512ULL * 1024ULL * 1024ULL;
     uint64_t m_cpuEvictionCount = 0;
     uint64_t m_runtimeMeshSerial = 0;
+
+    struct HandleSlot
+    {
+        std::string guid;
+        AssetGuid128 guid128{};
+        uint8_t generation = 1;
+        bool alive = false;
+    };
+    std::vector<HandleSlot> m_handleSlots;
+    std::vector<uint32_t> m_freeHandleIndices;
+    std::unordered_map<std::string, AssetHandle32> m_guidToHandle;
+    void ReleaseAssetHandleForGuid(const std::string &guid) noexcept;
 };
 
 // =============================================================================
 // Template implementations (must be in header)
 // =============================================================================
 
+template <typename T> std::shared_ptr<T> AssetRegistry::GetAssetByHandle(AssetHandle32 handle) const
+{
+    if (!handle.IsValid())
+        return nullptr;
+    const uint32_t idx = handle.Index();
+    if (idx >= m_handleSlots.size())
+        return nullptr;
+    const auto &slot = m_handleSlots[idx];
+    if (!slot.alive || slot.generation != handle.Generation())
+        return nullptr;
+    return GetAsset<T>(slot.guid);
+}
+
 template <typename T> std::shared_ptr<T> AssetRegistry::GetAsset(const std::string &guid) const
 {
+    // A failed current source owns no payload, even if a previous generation
+    // is still resident.
+    if (m_assetDb && !m_assetDb->GetImportError(guid).empty())
+        return nullptr;
     auto it = m_loadedAssets.find(guid);
     if (it != m_loadedAssets.end()) {
         it->second.lastAccessSerial = ++m_accessSerial;
@@ -416,6 +471,9 @@ template <typename T> std::shared_ptr<T> AssetRegistry::GetAsset(const std::stri
 
 template <typename T> std::shared_ptr<T> AssetRegistry::LoadAsset(const std::string &guid, ResourceType type)
 {
+    // A failed current source must not resolve a resident previous generation.
+    if (m_assetDb && !m_assetDb->GetImportError(guid).empty())
+        return nullptr;
     // 1. Cache hit with strict resource and C++ type validation.
     const auto cached = m_loadedAssets.find(guid);
     if (cached != m_loadedAssets.end()) {
@@ -425,8 +483,11 @@ template <typename T> std::shared_ptr<T> AssetRegistry::LoadAsset(const std::str
         return cached->second.payload.Get<T>();
     }
 
-    // 2. GUID → path via AssetDatabase
+    // 2. GUID → path via AssetDatabase. A failed current source must not
+    // resolve the retained payload or re-read the broken file.
     if (!m_assetDb)
+        return nullptr;
+    if (!m_assetDb->GetImportError(guid).empty())
         return nullptr;
     std::string path = m_assetDb->GetPathFromGuid(guid);
     if (path.empty())
@@ -440,6 +501,9 @@ template <typename T> std::shared_ptr<T> AssetRegistry::LoadAsset(const std::str
 template <typename T> std::shared_ptr<T> AssetRegistry::LoadAssetByPath(const std::string &path, ResourceType type)
 {
     if (!m_assetDb)
+        return nullptr;
+    const std::string pathGuid = m_assetDb->GetGuidFromPath(path);
+    if (!pathGuid.empty() && !m_assetDb->GetImportError(pathGuid).empty())
         return nullptr;
     std::string guid = m_assetDb->GetGuidFromPath(path);
     if (guid.empty())

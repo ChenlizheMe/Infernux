@@ -1,4 +1,5 @@
 #include "VulkanBackendContext.h"
+#include "VmaContext.h"
 #include "VulkanRhiDevice.h"
 #include <core/log/InxLog.h>
 #include <limits>
@@ -68,6 +69,41 @@ bool VulkanBackendContext::IsInitialized() const noexcept
     return m_services->alive;
 }
 
+GpuResidencySnapshot VulkanBackendContext::GetGpuResidencySnapshot() const
+{
+    GpuResidencySnapshot snapshot;
+    if (!IsInitialized())
+        return snapshot;
+
+    const auto &device = Device();
+    const auto statistics = QueryVmaRuntimeStatistics(device.GetVmaAllocator(), device.GetPhysicalDevice());
+    snapshot.allocatorAllocationBytes = statistics.allocationBytes;
+    snapshot.allocatorBlockBytes = statistics.blockBytes;
+    snapshot.allocatorAllocationCount = statistics.allocationCount;
+    snapshot.deviceLocalAllocationBytes = statistics.deviceLocalAllocationBytes;
+    snapshot.deviceLocalUsageBytes = statistics.deviceLocalUsageBytes;
+    snapshot.deviceLocalBudgetBytes = statistics.deviceLocalBudgetBytes;
+    // Match the default device-local allocation admission limit. Rendering may
+    // partition this budget or apply its explicit runtime override.
+    snapshot.runtimeBudgetBytes = (statistics.deviceLocalBudgetBytes / 10ULL) * 7ULL;
+    snapshot.budgetBytes = snapshot.runtimeBudgetBytes;
+    snapshot.stagingPoolBytes = device.GetRhiDevice().GetStagingPoolStatistics().bytes;
+    snapshot.deviceWaitIdleCount = device.GetWaitIdleCount();
+    snapshot.trackedBytes = snapshot.stagingPoolBytes;
+    snapshot.unclassifiedBytes = snapshot.allocatorAllocationBytes > snapshot.trackedBytes
+                                     ? snapshot.allocatorAllocationBytes - snapshot.trackedBytes
+                                     : 0;
+    // Compute-owned allocations have no renderer eviction projection. Keep
+    // them visible without assigning them to mesh/texture/graphics counters.
+    snapshot.effectiveAllocationBytes = snapshot.deviceLocalAllocationBytes;
+    snapshot.runtimeEffectiveAllocationBytes = snapshot.effectiveAllocationBytes;
+    snapshot.runtimeOverBudgetBytes = snapshot.runtimeEffectiveAllocationBytes > snapshot.runtimeBudgetBytes
+                                          ? snapshot.runtimeEffectiveAllocationBytes - snapshot.runtimeBudgetBytes
+                                          : 0;
+    snapshot.overBudgetBytes = snapshot.runtimeOverBudgetBytes;
+    return snapshot;
+}
+
 std::unique_ptr<rhi::ComputeHost> VulkanBackendContext::AcquireComputeHost()
 {
     if (!IsInitialized())
@@ -89,6 +125,7 @@ void VulkanBackendContext::BeginShutdown() noexcept
     m_services->alive = false;
     m_services->collect = {};
     m_services->framePressure = {};
+    m_services->readbackPool.clear();
     Device().WaitIdleForShutdown();
     Device().SetShuttingDown(true);
     m_presentation.SetSkipWaitIdle(true);
@@ -101,6 +138,21 @@ void VulkanBackendContext::ReleasePresentation() noexcept
     // slots until normal collection or final compute-queue teardown.
     m_presentation.Destroy();
     Device().DestroySurface();
+}
+
+bool VulkanBackendContext::CreateWindowSurface(SDL_Window *window)
+{
+    return m_devices.Primary().CreateWindowSurface(window);
+}
+
+bool VulkanBackendContext::RecreateWindowSurface(SDL_Window *window)
+{
+    return m_devices.Primary().RecreateWindowSurface(window);
+}
+
+void VulkanBackendContext::ReleaseWindowSurface() noexcept
+{
+    m_devices.Primary().DestroySurface();
 }
 
 void VulkanBackendContext::Destroy() noexcept

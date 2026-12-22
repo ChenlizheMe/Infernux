@@ -14,11 +14,13 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include <function/renderer/InxRenderer.h>
+#include <function/renderer/shader/ShaderDiagnostic.h>
 #include <function/scene/EditorCameraController.h>
 #include <function/scene/SceneManager.h>
 
@@ -32,6 +34,11 @@
 
 namespace infernux
 {
+
+namespace rhi
+{
+class Backend;
+}
 
 class AssetLoadTicket;
 struct MeshPreviewPreparation;
@@ -78,6 +85,18 @@ class LinkedShaderProgramLoadTicket final
     std::shared_ptr<State> m_state;
 };
 
+class ShaderAuthorReloadTicket final
+{
+  public:
+    void Cancel() noexcept;
+    [[nodiscard]] bool IsSuperseded() const noexcept;
+
+  private:
+    struct State;
+    friend class Infernux;
+    std::shared_ptr<State> m_state;
+};
+
 class Infernux
 {
   public:
@@ -94,11 +113,15 @@ class Infernux
     void Tick(float deltaTime);
     void SetPreSceneUpdateCallback(std::function<void(float)> callback);
     void SetEndFrameCallback(std::function<void(bool)> callback);
-    void SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork);
+    void SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork,
+                                  std::function<bool()> observePausedStep);
     [[nodiscard]] FrameWorkOwner &GetFrameWorkOwner() noexcept
     {
         return m_frameWork;
     }
+    /// Service a required pre-render consumer through this host's device and
+    /// opportunity. The source retains its queues, cursor and completion state.
+    [[nodiscard]] bool AdvanceRequiredWork(FrameWorkOwner::SourceId source);
     [[nodiscard]] uint64_t GetSubmittedRenderFrameCount() const noexcept
     {
         return m_submittedRenderFrames;
@@ -113,8 +136,10 @@ class Infernux
         return m_exitRequested.load(std::memory_order_acquire);
     }
     void Cleanup();
+    void RequireOwnerThread() const;
     void RequireCleanupBoundary() const;
     void RequireFrameInactive() const;
+    [[nodiscard]] bool HasActiveFrameDriver() const;
     [[nodiscard]] std::unique_ptr<rhi::ComputeHost> AcquireComputeHost();
     [[nodiscard]] bool HasGpuCompute() const noexcept;
     [[nodiscard]] std::shared_ptr<rhi::RenderTexture> CreateRenderTexture(const rhi::RenderTextureDesc &description);
@@ -157,12 +182,14 @@ class Infernux
     AssetDatabase *GetAssetDatabase() const;
     [[nodiscard]] std::vector<AssetRuntimeRecord> GetAssetRuntimeRecords() const;
 
-    /// Compile linked shader programs referenced by already-loaded materials
+    /// Compile linked shader programs referenced by loaded or ready unpublished materials
     /// on the engine JobSystem, then publish them explicitly on the owner
     /// thread before a scene becomes live.
     [[nodiscard]] std::shared_ptr<LinkedShaderProgramLoadTicket>
-    BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids);
-    bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket);
+    BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids,
+                                     const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
+    bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket,
+                                       size_t maxPrograms = 0);
 
     // ========================================================================
     // Scene Camera Control API - for Scene View with Unity-style controls
@@ -282,9 +309,20 @@ class Infernux
     /// @return Empty string on success, or error message on failure.
     std::string ReloadShaderRuntime(const std::string &shaderPath, const std::string &previousShaderId,
                                     const std::string &previousSourcePath = "");
+    [[nodiscard]] std::shared_ptr<ShaderAuthorReloadTicket>
+    BeginShaderAuthorReload(const std::string &path, const std::string &removedSurface = {},
+                            const std::vector<std::string> &refreshedSources = {});
+    [[nodiscard]] std::vector<std::vector<std::string>>
+    GroupRefreshedShaderSources(const std::vector<std::string> &guids) const;
+    [[nodiscard]] std::optional<std::string>
+    TryCommitShaderAuthorReload(const std::shared_ptr<ShaderAuthorReloadTicket> &ticket, bool wait = false);
     const std::vector<std::string> &GetShaderReloadSources() const
     {
         return m_shaderReloadSources;
+    }
+    const std::vector<ShaderDiagnostic> &GetShaderReloadDiagnostics() const
+    {
+        return m_shaderReloadDiagnostics;
     }
 
     /// @brief Invalidate and reload a texture after import settings change
@@ -309,6 +347,11 @@ class Infernux
     uint64_t QueryOrScheduleMaterialPreview(const std::string &resourceKey, const std::string &matFilePath,
                                             const std::string &materialJson = "", uint64_t fileMtimeHint = 0,
                                             bool authoring = false);
+
+    /// @brief Zero-JSON live material preview scheduling directly from an in-memory InxMaterial.
+    uint64_t QueryOrScheduleLiveMaterialPreview(const std::string &resourceKey, const std::string &matFilePath,
+                                                const std::shared_ptr<InxMaterial> &liveMaterial,
+                                                bool authoring = true);
 
     /// @brief Release Inspector ownership while preserving the shared preview texture.
     void ReleasePreviewAuthoring(const std::string &resourceKey);
@@ -457,6 +500,9 @@ class Infernux
         return m_isInitialized && !m_isCleanedUp;
     }
 
+    /// Shared device residency is available with or without window presentation.
+    [[nodiscard]] GpuResidencySnapshot GetGpuResidencySnapshot() const;
+
     /// @brief Get the renderer subsystem for direct access.
     /// @return Pointer to InxRenderer, or nullptr if not initialized / cleaned up
     [[nodiscard]] InxRenderer *GetRenderer() const
@@ -466,7 +512,7 @@ class Infernux
 
   private:
     void StartFrameDriver();
-    void TickFrame(float deltaTime);
+    void TickFrame(float deltaTime, bool explicitDelta);
     /// @brief Check if engine is valid for operations
     [[nodiscard]] bool CheckEngineValid(const char *operation) const;
     void RegisterAssetLoaders();
@@ -476,50 +522,36 @@ class Infernux
     /// @param shaderId The shader_id to check/load
     /// @param shaderType "vertex" or "fragment"
     /// @return true if shader is loaded, false otherwise
-    bool EnsureShaderLoaded(const std::string &shaderId, const std::string &shaderType);
-
-    /// @brief Load shaders from a directory via AssetRegistry and register them with the renderer.
-    /// @param dir Directory to scan for .vert/.frag files
-    /// @param recursive If true, scan subdirectories recursively
-    void LoadAndRegisterShaders(const std::string &dir, bool recursive);
 
     /// @brief Push a compiled ShaderAsset into the renderer (SPIR-V + variants + render meta).
-    void RegisterShaderToRenderer(const struct ShaderAsset &asset);
+    void RetireShaderPreparations(const std::vector<std::string> &sourcePaths);
 
-    struct LinkedShaderProgramPreparation
+    struct MaterialShaderPreparation
     {
-        bool usesLinkedArtifact = false;
         bool success = true;
         std::string error;
     };
 
-    std::string ReloadShaderDependencies(const std::string &shaderPath, const std::string &previousSourcePath);
-    std::string ReloadShaderSourceBatch(const std::vector<std::string> &roots);
+    std::string ReloadShaderAuthorSource(const std::string &shaderPath);
+    [[nodiscard]] MaterialShaderPreparation EnsureShaderAuthorMaterial(const ShaderStagePair &stages,
+                                                                       const std::string &vertexGuid,
+                                                                       const std::string &fragmentGuid);
     // Sources checked by the last synchronous candidate publication. Diagnostic
     // owners use this receipt to retire only errors resolved by that result.
     std::vector<std::string> m_shaderReloadSources;
+    std::vector<ShaderDiagnostic> m_shaderReloadDiagnostics;
 
     struct LinkedShaderProgramCacheEntry
     {
         uint64_t sourceStamp = 0;
         ShaderProgramKey programKey;
-        uint64_t failedSourceStamp = 0;
         std::string lastError;
-        bool failureReported = false;
-        // Compiled UI candidates wait for an actual draw to acquire GPU ownership.
-        std::shared_ptr<const ShaderProgramArtifact> preparedArtifact;
-        uint64_t sourceEnvironmentRevision = 0;
     };
 
-    [[nodiscard]] LinkedShaderProgramPreparation EnsureLinkedShaderProgramArtifact(const ShaderStagePair &stages);
-    [[nodiscard]] LinkedShaderProgramPreparation EnsureLinkedShaderProgramArtifact(const ShaderStagePair &stages,
-                                                                                   const std::string &vertexPath,
-                                                                                   const std::string &fragmentPath,
-                                                                                   bool requireCurrentSource = false);
-    [[nodiscard]] LinkedShaderProgramPreparation
-    EnsureLinkedShaderProgramArtifact(const std::shared_ptr<InxMaterial> &material, bool requireCurrentSource = false);
+    [[nodiscard]] MaterialShaderPreparation PrepareMaterialShader(const std::shared_ptr<InxMaterial> &material);
     [[nodiscard]] std::optional<ShaderProgramDomain>
     InspectMaterialShaderDomain(const std::shared_ptr<InxMaterial> &material) const;
+    void DrainShaderPreparations();
 
     std::unordered_map<ShaderStagePair, LinkedShaderProgramCacheEntry, ShaderStagePairHash> m_linkedShaderProgramCache;
     // Concurrent scene loads share the same immutable source identity; a
@@ -546,7 +578,8 @@ class Infernux
         std::string resourceKey;
         std::string matFilePath;
         uint64_t generation = 0;
-        std::string materialJson; ///< Live document when the asset is being edited.
+        std::string materialJson;                        ///< Live document when the asset is being edited via JSON.
+        std::shared_ptr<InxMaterial> sourceLiveMaterial; ///< Direct zero-JSON live InxMaterial snapshot.
         std::shared_ptr<AssetLoadTicket> loadTicket;
         std::shared_ptr<InxMaterial> material;
         std::shared_ptr<MaterialPreviewRaster> raster;
@@ -609,6 +642,11 @@ class Infernux
         // the newest generation instead of waiting for another UI query.
         std::string latestMatFilePath;
         std::string latestMaterialJson;
+        std::shared_ptr<InxMaterial> latestLiveMaterial;
+        // The original author identity is independent of the retained preview
+        // clone. Versions belong to individual materials and can coincide.
+        std::weak_ptr<InxMaterial> latestLiveMaterialSource;
+        uint64_t latestLiveMaterialVersion = 0;
 
         bool HasPendingWork() const noexcept
         {
@@ -701,15 +739,18 @@ class Infernux
     void StartRuntimeServices();
     void ReleaseRuntimeServices() noexcept;
     void CreateRenderer();
+    void InitializePhysics();
     void FinishFrame(const RenderFrameResult &result);
     void BeginRuntimeFrame(float deltaTime);
     [[nodiscard]] FrameGpuAvailability BackgroundGpuAvailability(bool foregroundReady);
 
     InxAppMetadata m_metadata{"Infernux", 0, 1, 0, "com.infrenderer.Infernux"};
+    const std::thread::id m_ownerThread = std::this_thread::get_id();
     RuntimeMode m_runtimeMode = RuntimeMode::Graphical;
+    std::string m_builtinPhysicsArchive;
 
     std::unique_ptr<AssetDatabase> m_assetDatabase;
-    std::unique_ptr<vk::VulkanBackendContext> m_gpuServices;
+    std::unique_ptr<rhi::Backend> m_gpuServices;
     std::unique_ptr<InxRenderer> m_renderer;
 
     LogLevel m_logLevel = LogLevel::LOG_INFO;
@@ -729,6 +770,7 @@ class Infernux
     std::function<void(bool)> m_endFrameCallback;
     std::function<void(float)> m_runtimeBeforeWork;
     std::function<void()> m_runtimeAfterWork;
+    std::function<bool()> m_observePausedStep;
     FrameWorkOwner m_frameWork;
     uint64_t m_submittedRenderFrames = 0;
     PresentationReceipt m_lastPresentation;

@@ -766,7 +766,7 @@ class ScriptChangeCollector:
         with self._lock:
             requests = tuple(self._request(value) for value in values)
             keys: set[tuple[str, int]] = set()
-            for value, request in zip(values, requests):
+            for _value, request in zip(values, requests):
                 key = (request.revision.identity_key, request.revision.generation)
                 if key in keys or self._claimed.get(key) is None:
                     return False

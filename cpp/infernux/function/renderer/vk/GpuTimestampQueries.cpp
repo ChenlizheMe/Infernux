@@ -1,16 +1,77 @@
 #include "GpuTimestampQueries.h"
 
 #include "VkDeviceContext.h"
-#include "VkHandle.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 namespace infernux::vk
 {
 
-#if INFERNUX_FRAME_PROFILE
+BudgetGpuTiming::BudgetGpuTiming(const VkDeviceContext &context)
+{
+    if (!m_queries.Initialize(context, 1, 4))
+        throw std::runtime_error("Could not create budgeted GPU timestamp queries");
+}
+
+std::shared_ptr<BudgetGpuTiming> GpuTimestampQueries::CreateBudgetTiming(const VkDeviceContext &context) noexcept
+{
+    if (!context.GetCapabilities().timestampQueries.supported)
+        return {};
+    try {
+        return std::make_shared<BudgetGpuTiming>(context);
+    } catch (const std::exception &) {
+        return {};
+    }
+}
+
+void BudgetGpuTiming::Reset() noexcept
+{
+    m_region = {};
+    m_serial = 0;
+    m_started = m_finished = m_submitted = false;
+}
+
+void BudgetGpuTiming::Destroy() noexcept
+{
+    m_queries.Destroy();
+}
+
+void BudgetGpuTiming::BeginPass(VkCommandBuffer commands, std::string_view name)
+{
+    if (!m_started) {
+        m_queries.BeginFrame(commands, 0, false);
+        m_serial = m_queries.FrameSerial(0);
+        m_started = true;
+    }
+    m_region = m_queries.BeginRegion(commands, name, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+}
+
+void BudgetGpuTiming::EndPass(VkCommandBuffer commands, bool last)
+{
+    m_queries.EndRegion(commands, m_region, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    if (last) {
+        m_queries.FinishFrame(commands, 0);
+        m_finished = true;
+    }
+}
+
+std::optional<rhi::GpuTimestampFrame> BudgetGpuTiming::Collect(const rhi::WorkCompletionReceipt &receipt)
+{
+    if (!receipt.Succeeded() || !m_finished)
+        return {};
+    if (!m_submitted) {
+        m_queries.MarkSubmitted(0);
+        m_submitted = true;
+    }
+    auto frame = m_queries.CollectCompletedFrame(0);
+    if (frame && frame->serial != m_serial)
+        throw std::logic_error("Budgeted GPU timing did not belong to its leased query frame");
+    return frame;
+}
+
 namespace
 {
 thread_local GpuTimestampQueries *s_recordingQueries = nullptr;
@@ -20,7 +81,6 @@ GpuTimestampQueries *GpuTimestampQueries::CurrentRecording() noexcept
 {
     return s_recordingQueries;
 }
-#endif
 
 GpuTimestampQueries::~GpuTimestampQueries()
 {
@@ -53,8 +113,7 @@ bool GpuTimestampQueries::Initialize(const VkDeviceContext &context, uint32_t fr
     const uint32_t regionCapacity = std::clamp(maxRegionsPerFrame, 1u, rhi::kGpuTimestampMaxRegions);
     m_maxQueriesPerFrame = regionCapacity * 2;
     m_frames.resize(framesInFlight);
-    if (m_resetOnHost)
-        m_queryScratch.resize(m_maxQueriesPerFrame);
+    m_queryScratch.resize(m_maxQueriesPerFrame);
 
     VkQueryPoolCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -67,19 +126,6 @@ bool GpuTimestampQueries::Initialize(const VkDeviceContext &context, uint32_t fr
             Destroy();
             return false;
         }
-        // The same queue capability permits query reset and result copy.
-        // Copy to mapped memory on the queue so completion collection never
-        // needs a graphics/compute driver to read an active query pool.
-        if (!m_resetOnHost) {
-            frame.readback = std::make_shared<VkBufferHandle>();
-            if (!frame.readback->Create(context.GetVmaAllocator(), m_device, sizeof(QueryValue) * m_maxQueriesPerFrame,
-                                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
-                !frame.readback->Map()) {
-                Destroy();
-                return false;
-            }
-        }
     }
 
     m_capabilities = capabilities;
@@ -89,10 +135,8 @@ bool GpuTimestampQueries::Initialize(const VkDeviceContext &context, uint32_t fr
 
 void GpuTimestampQueries::Destroy() noexcept
 {
-#if INFERNUX_FRAME_PROFILE
     if (s_recordingQueries == this)
         s_recordingQueries = nullptr;
-#endif
     if (m_device != VK_NULL_HANDLE) {
         for (auto &frame : m_frames) {
             if (frame.pool != VK_NULL_HANDLE) {
@@ -111,13 +155,10 @@ void GpuTimestampQueries::Destroy() noexcept
     m_device = VK_NULL_HANDLE;
 }
 
-void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex,
-                                     [[maybe_unused]] bool publishRecording)
+void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex, bool publishRecording)
 {
-#if INFERNUX_FRAME_PROFILE
     if (publishRecording)
         s_recordingQueries = nullptr;
-#endif
     m_recordingFrame = std::numeric_limits<uint32_t>::max();
     if (!m_capabilities.supported || commandBuffer == VK_NULL_HANDLE || frameIndex >= m_frames.size()) {
         return;
@@ -126,6 +167,8 @@ void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t fra
     auto &frame = m_frames[frameIndex];
     frame.queryCount = 0;
     frame.regionCount = 0;
+    frame.openRegions = 0;
+    frame.supplementalRegions = 0;
     frame.serial = m_nextSerial++;
     frame.recorded = false;
     frame.pending = false;
@@ -135,17 +178,17 @@ void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t fra
     else
         vkCmdResetQueryPool(commandBuffer, frame.pool, 0, m_maxQueriesPerFrame);
     m_recordingFrame = frameIndex;
-#if INFERNUX_FRAME_PROFILE
     if (publishRecording)
         s_recordingQueries = this;
-#endif
 }
 
 rhi::TimestampRegionHandle GpuTimestampQueries::BeginRegion(VkCommandBuffer commandBuffer, std::string_view name,
                                                             VkPipelineStageFlagBits stage)
 {
     auto *frame = CurrentRecordingFrame();
-    if (!frame || commandBuffer == VK_NULL_HANDLE || frame->queryCount + 2 > m_maxQueriesPerFrame ||
+    // Leave a query for each enclosing region's end.
+    if (!frame || commandBuffer == VK_NULL_HANDLE ||
+        frame->queryCount + frame->openRegions + 2 > m_maxQueriesPerFrame ||
         frame->regionCount >= frame->regions.size()) {
         return {};
     }
@@ -158,8 +201,21 @@ rhi::TimestampRegionHandle GpuTimestampQueries::BeginRegion(VkCommandBuffer comm
     region.beginQuery = frame->queryCount++;
     region.endQuery = 0;
     region.ended = false;
+    ++frame->openRegions;
     vkCmdWriteTimestamp(commandBuffer, stage, frame->pool, region.beginQuery);
     return {static_cast<uint16_t>(regionIndex)};
+}
+
+rhi::TimestampRegionHandle GpuTimestampQueries::BeginSupplementalRegion(VkCommandBuffer commandBuffer,
+                                                                        std::string_view name,
+                                                                        VkPipelineStageFlagBits stage)
+{
+    auto *frame = CurrentRecordingFrame();
+    if (!frame || frame->supplementalRegions >= frame->regions.size() / 2)
+        return {};
+    const auto region = BeginRegion(commandBuffer, name, stage);
+    frame->supplementalRegions += region.IsValid();
+    return region;
 }
 
 void GpuTimestampQueries::EndRegion(VkCommandBuffer commandBuffer, rhi::TimestampRegionHandle regionHandle,
@@ -177,35 +233,19 @@ void GpuTimestampQueries::EndRegion(VkCommandBuffer commandBuffer, rhi::Timestam
     }
     region.endQuery = frame->queryCount++;
     region.ended = true;
+    --frame->openRegions;
     vkCmdWriteTimestamp(commandBuffer, stage, frame->pool, region.endQuery);
 }
 
-void GpuTimestampQueries::FinishFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex) noexcept
+void GpuTimestampQueries::FinishFrame([[maybe_unused]] VkCommandBuffer commandBuffer, uint32_t frameIndex) noexcept
 {
     if (frameIndex < m_frames.size() && m_recordingFrame == frameIndex) {
         auto &frame = m_frames[frameIndex];
         frame.recorded = frame.queryCount > 0;
-        if (frame.recorded && frame.readback) {
-            const auto buffer = frame.readback->GetBuffer();
-            vkCmdCopyQueryPoolResults(commandBuffer, frame.pool, 0, frame.queryCount, buffer, 0, sizeof(QueryValue),
-                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
-                                          VK_QUERY_RESULT_WAIT_BIT);
-            VkBufferMemoryBarrier hostRead{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-            hostRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            hostRead.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            hostRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            hostRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            hostRead.buffer = buffer;
-            hostRead.size = sizeof(QueryValue) * frame.queryCount;
-            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0,
-                                 nullptr, 1, &hostRead, 0, nullptr);
-        }
     }
     m_recordingFrame = std::numeric_limits<uint32_t>::max();
-#if INFERNUX_FRAME_PROFILE
     if (s_recordingQueries == this)
         s_recordingQueries = nullptr;
-#endif
 }
 
 void GpuTimestampQueries::MarkSubmitted(uint32_t frameIndex) noexcept
@@ -226,19 +266,15 @@ std::optional<rhi::GpuTimestampFrame> GpuTimestampQueries::CollectCompletedFrame
         return std::nullopt;
     }
 
-    const char *values;
-    if (frame.readback) {
-        values = static_cast<const char *>(frame.readback->GetMappedPtr());
-    } else {
-        // Transfer-only command pools cannot record vkCmdCopyQueryPoolResults.
-        std::fill_n(m_queryScratch.begin(), frame.queryCount, QueryValue{});
-        const VkResult result = vkGetQueryPoolResults(
-            m_device, frame.pool, 0, frame.queryCount, sizeof(QueryValue) * frame.queryCount, m_queryScratch.data(),
-            sizeof(QueryValue), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if (result != VK_SUCCESS)
-            return std::nullopt;
-        values = reinterpret_cast<const char *>(m_queryScratch.data());
-    }
+    // Every caller has observed this slot's terminal fence/ticket. Read its
+    // query pool before reuse; no device-side result copy or extra wait is needed.
+    std::fill_n(m_queryScratch.begin(), frame.queryCount, QueryValue{});
+    const VkResult result = vkGetQueryPoolResults(
+        m_device, frame.pool, 0, frame.queryCount, sizeof(QueryValue) * frame.queryCount, m_queryScratch.data(),
+        sizeof(QueryValue), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (result != VK_SUCCESS)
+        return std::nullopt;
+    const auto *values = reinterpret_cast<const char *>(m_queryScratch.data());
     frame.pending = false;
 
     rhi::GpuTimestampFrame completed;
@@ -258,6 +294,7 @@ std::optional<rhi::GpuTimestampFrame> GpuTimestampQueries::CollectCompletedFrame
 
         auto &sample = completed.samples[completed.sampleCount++];
         sample.name = region.name;
+        sample.beginTick = begin.value;
         sample.milliseconds =
             static_cast<double>(rhi::TimestampTickDelta(begin.value, end.value, m_capabilities.validBits)) *
             m_capabilities.nanosecondsPerTick / 1.0e6;

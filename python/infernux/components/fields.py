@@ -16,6 +16,7 @@ from typing import Any, Tuple, Optional, Type, Dict, Mapping, Callable, TYPE_CHE
 from dataclasses import dataclass
 import copy
 import os
+import sys
 import weakref
 from types import MappingProxyType
 from infernux.debug import Debug
@@ -107,6 +108,35 @@ class FormerlySerializedAs:
     """
 
     name: str
+
+
+@dataclass(frozen=True)
+class FixedShape:
+    """Inline fixed-length list column hint, e.g. ``Annotated[list[float], FixedShape(16)]``."""
+
+    length: int
+
+
+@dataclass(frozen=True)
+class Precision:
+    """Explicit scalar/list storage precision override (e.g. ``float64``, ``int64``, ``float16``)."""
+
+    dtype: str
+
+
+def canonical_float32(value: float) -> float:
+    """Canonicalize a Python 64-bit float to exact IEEE-754 binary32 precision."""
+    import math as _math
+    import struct as _struct
+
+    f = float(value)
+    if _math.isnan(f) or _math.isinf(f):
+        return f
+    if f > 3.4028234663852886e38:
+        return float("inf")
+    if f < -3.4028234663852886e38:
+        return float("-inf")
+    return _struct.unpack("<f", _struct.pack("<f", f))[0]
 
 
 class _MarkerSentinel:
@@ -248,6 +278,9 @@ class FieldMetadata:
     asset_type: Optional[str] = None             # For ASSET: registered asset type name (e.g. "AudioClip", "AnimStateMachine")
     hidden: bool = False                         # Unity HideInInspector: serialized but not rendered
     former_names: tuple[str, ...] = ()            # Current-session hot-reload sources; never persisted aliases.
+    precision: Optional[str] = None              # Explicit or Unity-default numeric precision ("float32", "int32", "float64", "int64", ...)
+    fixed_shape: Optional[int] = None            # FixedShape(N) inline list hint
+    _allow_dynamic_list: bool = False            # True when unannotated or heterogeneous list allows UNKNOWN element_type
 
     # For internal use
     python_type: Optional[Type] = None
@@ -256,6 +289,14 @@ class FieldMetadata:
     field_id: Optional[str] = None  # None uses the current declaration name.
 
     def __post_init__(self) -> None:
+        if self.precision is None:
+            if self.field_type == FieldType.FLOAT:
+                self.precision = "float32"
+            elif self.field_type == FieldType.INT:
+                if type(self.default) is int and not (-2147483648 <= self.default <= 2147483647):
+                    self.precision = "int64"
+                else:
+                    self.precision = "int32"
         if self.field_id is not None and (
             not isinstance(self.field_id, str)
             or not self.field_id
@@ -284,10 +325,28 @@ class FieldMetadata:
         self.asset_type = descriptor.type_id
 
 
-def copy_serialized_field_default(metadata: FieldMetadata) -> Any:
+# An explicit formal-default operation, never ordinary copy/assignment.
+_DEFAULT_VALUE_OWNER = object()
+_DEFAULT_OWNER_UNSET = object()
+
+
+def _is_object_default(metadata):
+    return (metadata.field_type == FieldType.SERIALIZABLE_OBJECT
+            or metadata.field_type == FieldType.LIST and metadata.element_type == FieldType.SERIALIZABLE_OBJECT)
+
+
+def copy_serialized_field_default(metadata: FieldMetadata, *, _owner_world_id=_DEFAULT_OWNER_UNSET) -> Any:
     """Copy and normalize the default using the ordinary field-write contract."""
     if metadata.field_type in (FieldType.VEC2, FieldType.VEC3, FieldType.VEC4):
         return normalize_runtime_field_value(metadata.default, metadata)
+    if _is_object_default(metadata):
+        # Known SO defaults are Python data. Do not swallow their copy/binding
+        # errors and silently reuse the shared mutable declaration object.
+        if _owner_world_id is _DEFAULT_OWNER_UNSET:
+            from .value_ownership import typed_creation_owner
+            _owner_world_id = typed_creation_owner()
+        value = copy.deepcopy(metadata.default, {_DEFAULT_VALUE_OWNER: _owner_world_id})
+        return normalize_runtime_field_value(value, metadata)
     try:
         value = copy.deepcopy(metadata.default)
     except Exception:
@@ -325,6 +384,10 @@ class SerializedFieldDescriptor:
                 FieldType.ENUM,
             )
         )
+        # Only materialization/set/attach boundaries bind source values.
+        # Getters never inspect owner metadata or recursively walk values.
+        from .value_ownership import is_owned_reference_field
+        self._owner_value_boundary = is_owned_reference_field(metadata)
         # CDS backing (set by _cds_bridge when the class is published; None =
         # Python storage).  Native accessors are cached on the descriptor so the
         # hot path never resolves the extension module or imports the bridge.
@@ -347,6 +410,90 @@ class SerializedFieldDescriptor:
         descriptor = type(self)(self.metadata)
         descriptor._explicit_type_options = self._explicit_type_options
         return descriptor
+
+    @staticmethod
+    def _preferred_list_unboxed_kind(metadata: FieldMetadata) -> Optional[str]:
+        elem = metadata.element_type
+        prec = metadata.precision
+        if elem == FieldType.FLOAT:
+            return prec if prec in ("float32", "float64") else "float32"
+        if elem == FieldType.INT:
+            return prec if prec in ("int32", "int64") else "int32"
+        if elem == FieldType.BOOL:
+            return "bool"
+        if elem == FieldType.VEC2:
+            return "vec2"
+        if elem == FieldType.VEC3:
+            return "vec3"
+        if elem == FieldType.VEC4:
+            return "vec4"
+        return None
+
+    def _uses_list_proxy(self):
+        metadata = self.metadata
+        return (
+            metadata.fixed_shape is not None
+            or self._owner_value_boundary
+            or metadata.element_type in _REFERENCE_FIELD_TYPES
+            or metadata.element_type in (FieldType.VEC2, FieldType.VEC3, FieldType.VEC4)
+        )
+
+    def _get_or_create_list_proxy(self, instance):
+        from .adaptive_list import AdaptiveListProxy
+
+        proxies = instance.__dict__.get("_adaptive_list_proxies")
+        if proxies is None:
+            proxies = {}
+            instance.__dict__["_adaptive_list_proxies"] = proxies
+        existing = proxies.get(self.metadata.name)
+        if existing is not None:
+            return existing
+
+        values = instance.__dict__.get("_field_values")
+        raw_init = _MISSING
+        if values is not None:
+            raw_init = values.get(self.metadata.name, _MISSING)
+        if raw_init is _MISSING:
+            if _is_object_default(self.metadata):
+                from .value_ownership import receiver_owner
+                raw_init = copy_serialized_field_default(
+                    self.metadata, _owner_world_id=receiver_owner(instance)
+                )
+            else:
+                raw_init = copy_serialized_field_default(self.metadata)
+            if self._owner_value_boundary:
+                from .value_ownership import bind_scene_value, receiver_owner
+                raw_init = bind_scene_value(raw_init, self.metadata, receiver_owner(instance))
+
+        if isinstance(raw_init, AdaptiveListProxy):
+            raw_init = raw_init.copy()
+
+        proxy = AdaptiveListProxy(
+            raw_init if raw_init is not None else (),
+            preferred_kind=self._preferred_list_unboxed_kind(self.metadata),
+            fixed_length=self.metadata.fixed_shape,
+            owner=instance,
+            field_name=self.metadata.name,
+            metadata=self.metadata,
+        )
+        proxies[self.metadata.name] = proxy
+        if values is None:
+            values = {}
+            instance.__dict__["_field_values"] = values
+        values[self.metadata.name] = proxy
+        return proxy
+
+    def _notify_write_barrier(self, instance) -> None:
+        if getattr(instance, "_is_destroyed", False) or getattr(instance, "_inf_deserializing", False):
+            return
+        try:
+            from infernux.engine.undo import UndoManager
+
+            mgr = UndoManager.instance()
+            if mgr is not None and bool(getattr(mgr, "has_active_write_barrier", False)):
+                mgr.notify_component_field_write_barrier(instance, self.metadata.name)
+        except ImportError:
+            pass
     
     def _python_value(self, instance):
         """Read instance-owned storage, initializing an unset/deleted declaration.
@@ -355,6 +502,8 @@ class SerializedFieldDescriptor:
         A missing declaration is materialized once on first read so mutable
         defaults keep their existing semantics.
         """
+        if self.metadata.field_type == FieldType.LIST and self._uses_list_proxy():
+            return self._get_or_create_list_proxy(instance)
         values = instance.__dict__.get("_field_values")
         if values is None:
             values = {}
@@ -363,12 +512,23 @@ class SerializedFieldDescriptor:
             value = values.get(self.metadata.name, _MISSING)
             if value is not _MISSING:
                 return value
-        value = copy_serialized_field_default(self.metadata)
+        if _is_object_default(self.metadata):
+            from .value_ownership import receiver_owner
+            value = copy_serialized_field_default(
+                self.metadata, _owner_world_id=receiver_owner(instance))
+        else:
+            value = copy_serialized_field_default(self.metadata)
+        if self._owner_value_boundary:
+            from .value_ownership import bind_scene_value, receiver_owner
+            value = bind_scene_value(value, self.metadata, receiver_owner(instance))
         values[self.metadata.name] = value
         return value
     
     def get_raw(self, instance: 'InxComponent') -> Any:
         """Get the raw stored value without auto-resolution."""
+        if self.metadata.field_type == FieldType.LIST and self._uses_list_proxy():
+            proxy = self._get_or_create_list_proxy(instance)
+            return [proxy._raw_getitem_index(i) for i in range(len(proxy))]
         if self._cds_class_id is not None:
             key = instance._cds_key
             if key is not None and key[0] == self._cds_class_id:
@@ -382,6 +542,8 @@ class SerializedFieldDescriptor:
     def __get__(self, instance: Optional['InxComponent'], owner: Type) -> Any:
         if instance is None:
             return self
+        if self.metadata.field_type == FieldType.LIST and self._uses_list_proxy():
+            return self._get_or_create_list_proxy(instance)
         # CDS fast path for numeric fields.
         if self._cds_class_id is not None:
             key = instance._cds_key
@@ -394,25 +556,117 @@ class SerializedFieldDescriptor:
         value = self._python_value(instance)
         # Reference wrappers own their caches and lifetime checks. Bypassing
         # resolve() here can expose a retired native wrapper after scene reload.
-        return value if self._direct_value else resolve_runtime_field_value(value, self.metadata)
+        if self._direct_value:
+            return value
+        return resolve_runtime_field_value(value, self.metadata)
     
     def __set__(self, instance: 'InxComponent', value: Any):
         # ``readonly`` is an authoring/Inspector contract.  Runtime component
         # code must still be able to publish counters and other observed state
         # through the same serialized descriptor.
-        if not self._direct_value:
-            value = normalize_runtime_field_value(value, self.metadata)
+        if self.metadata.field_type == FieldType.LIST and self._uses_list_proxy():
+            from .adaptive_list import AdaptiveListProxy
 
-        # CDS fast path for numeric fields.
+            proxies = instance.__dict__.get("_adaptive_list_proxies")
+            existing = proxies.get(self.metadata.name) if proxies is not None else None
+            if value is existing and existing is not None:
+                self._notify_runtime_value_changed(instance)
+                return
+
+            items = list(value) if value is not None else []
+            if not self._direct_value:
+                items = normalize_runtime_field_value(items, self.metadata)
+            if self._owner_value_boundary:
+                from .value_ownership import bind_scene_value, receiver_owner
+                items = bind_scene_value(items, self.metadata, receiver_owner(instance))
+
+            self._notify_write_barrier(instance)
+            if existing is not None:
+                # Detach the old proxy so existing references keep their contents.
+                existing._detach_from_owner()
+            new_proxy = AdaptiveListProxy(
+                items,
+                preferred_kind=self._preferred_list_unboxed_kind(self.metadata),
+                fixed_length=self.metadata.fixed_shape,
+                owner=instance,
+                field_name=self.metadata.name,
+                metadata=self.metadata,
+            )
+            if proxies is None:
+                proxies = {}
+                instance.__dict__["_adaptive_list_proxies"] = proxies
+            proxies[self.metadata.name] = new_proxy
+            values = instance.__dict__.get("_field_values")
+            if values is None:
+                values = {}
+                instance.__dict__["_field_values"] = values
+            values[self.metadata.name] = new_proxy
+            self._notify_runtime_value_changed(instance)
+            return
+
+        # CDS fast path for numeric and fixed-width vector/color fields.
         if self._cds_class_id is not None:
             key = instance._cds_key
             if key is not None and key[0] == self._cds_class_id:
+                if self._cds_type_code in (1, 7, 8, 9, 12, 13, 14, 15):
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise TypeError(f"{instance.__class__.__name__}.{self.metadata.name} expects int, got {type(value).__name__}")
+                elif self._cds_type_code in (0, 6, 10, 11):
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise TypeError(f"{instance.__class__.__name__}.{self.metadata.name} expects float, got {type(value).__name__}")
+                if not self._direct_value and self._cds_type_code not in (3, 4, 5, 16):
+                    value = normalize_runtime_field_value(value, self.metadata)
+
+                import sys as _sys
+
+                undo_mod = _sys.modules.get("infernux.engine.undo._manager")
+                mgr = undo_mod.UndoManager._instance if undo_mod is not None else None
+                barrier_active = (
+                    mgr is not None
+                    and bool(getattr(mgr, "has_active_write_barrier", False))
+                    and not instance.__dict__.get("_is_destroyed", False)
+                    and not instance.__dict__.get("_inf_deserializing", False)
+                )
+                if not barrier_active:
+                    self._cds_native_set(
+                        self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code, value
+                    )
+                    self._notify_runtime_value_changed(instance)
+                    return
+
+                old_raw = self._cds_native_get(
+                    self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code
+                )
                 self._cds_native_set(
                     self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code, value
+                )
+                new_raw = self._cds_native_get(
+                    self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code
+                )
+                self._cds_native_set(
+                    self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code, old_raw
+                )
+                mgr.notify_component_field_write_barrier(instance, self.metadata.name)
+                self._cds_native_set(
+                    self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code, new_raw
                 )
                 self._notify_runtime_value_changed(instance)
                 return
 
+        if self.metadata.field_type == FieldType.LIST:
+            # Ordinary list fields keep Python identity and element types.
+            # Numeric packing is performed by batch_read at the consumer boundary.
+            if not isinstance(value, list):
+                value = list(value) if value is not None else []
+        elif not self._direct_value:
+            value = normalize_runtime_field_value(value, self.metadata)
+        if self._owner_value_boundary:
+            from .value_ownership import bind_scene_value, receiver_owner
+            value = bind_scene_value(value, self.metadata, receiver_owner(instance))
+
+        self._notify_write_barrier(instance)
+        if self.metadata.field_type == FieldType.FLOAT and self.metadata.precision == "float32" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = canonical_float32(float(value))
         values = instance.__dict__.get("_field_values")
         if values is None:
             values = {}
@@ -437,6 +691,11 @@ class SerializedFieldDescriptor:
         notifier(instance, self.metadata.name)
     
     def __delete__(self, instance: 'InxComponent'):
+        proxies = instance.__dict__.get("_adaptive_list_proxies")
+        if proxies is not None:
+            old = proxies.pop(self.metadata.name, None)
+            if old is not None:
+                old._detach_from_owner()
         values = instance.__dict__.get("_field_values")
         if values is not None:
             values.pop(self.metadata.name, None)
@@ -568,6 +827,15 @@ def _ensure_asset_ref(value, asset_type: str):
     from infernux.core.asset_reference_types import asset_type_registry
 
     descriptor = asset_type_registry.require(token)
+    if descriptor.type_id == 'DataAsset' or 'DataAsset' in descriptor.compatible_types:
+        from infernux.core.data_asset import DataAsset
+        from infernux.core.asset_ref import DataAssetRef
+        if isinstance(value, DataAsset):
+            return DataAssetRef(guid=value.guid, path_hint=value.file_path,
+                                _owner_world_id=value._value_owner_world_id)
+        if (isinstance(value, AssetRefBase) and not isinstance(value, DataAssetRef)
+                and get_asset_type_for_ref(value) == 'DataAsset'):
+            return DataAssetRef(guid=value.guid, path_hint=value._path_hint)
     if descriptor.compatible_types:
         if value is None:
             return None
@@ -627,8 +895,10 @@ def _resolve_single_reference(value: Any, field_type: FieldType) -> Any:
         return value.resolve() if isinstance(value, ShaderRef) else value
     if field_type == FieldType.ASSET:
         from infernux.core.asset_ref import AssetRefBase, get_asset_type_for_ref
-        # Text renderers consume font handles through the asset catalog.
-        if isinstance(value, AssetRefBase) and get_asset_type_for_ref(value) == "Font":
+        # These consumers use catalog identities, not their editable source
+        # definitions. Keep the handle so ordinary component-to-component
+        # assignment preserves the compiled artifact GUID without loading source.
+        if isinstance(value, AssetRefBase) and get_asset_type_for_ref(value) in ("Font", "ParticleGraph"):
             return value
         return value.resolve() if isinstance(value, AssetRefBase) else value
     return value
@@ -1049,18 +1319,31 @@ def _infer_field_type(python_type: Optional[Type], default: Any) -> FieldType:
     return FieldType.UNKNOWN
 
 
-def _infer_list_element_type(default: Any) -> Optional[FieldType]:
+def _infer_list_element_type(default: Any) -> tuple[Optional[FieldType], bool]:
+    """Return ``(inferred_element_type, is_dynamic)`` from a class-level list default."""
     if not isinstance(default, (list, tuple)):
-        return None
+        return None, False
+    if len(default) == 0:
+        return FieldType.UNKNOWN, True
 
+    seen: set[FieldType] = set()
     for item in default:
         if item is None:
             continue
         inferred = infer_field_type_from_value(item)
-        if inferred != FieldType.UNKNOWN:
-            return inferred
+        if inferred == FieldType.UNKNOWN:
+            return FieldType.UNKNOWN, True
+        seen.add(inferred)
 
-    return None
+    if not seen:
+        return FieldType.UNKNOWN, True
+    if len(seen) > 1:
+        # Allow float + int promotion to FLOAT if all numeric (excluding bool)
+        if seen == {FieldType.INT, FieldType.FLOAT}:
+            return FieldType.FLOAT, False
+        # Use a dynamic list for a heterogeneous default such as `[1, "as"]`.
+        return FieldType.UNKNOWN, True
+    return next(iter(seen)), False
 
 
 def infer_field_type_from_value(value: Any) -> FieldType:
@@ -1068,6 +1351,37 @@ def infer_field_type_from_value(value: Any) -> FieldType:
     if value is None:
         return FieldType.UNKNOWN
     return _infer_field_type(type(value), value)
+
+
+_PRECISION_ANNOTATION_NAMES: dict[str, tuple[FieldType, str]] = {
+    "float64": (FieldType.FLOAT, "float64"),
+    "float32": (FieldType.FLOAT, "float32"),
+    "float16": (FieldType.FLOAT, "float16"),
+    "bfloat16": (FieldType.FLOAT, "bfloat16"),
+    "int64": (FieldType.INT, "int64"),
+    "int32": (FieldType.INT, "int32"),
+    "uint32": (FieldType.INT, "uint32"),
+    "uint64": (FieldType.INT, "uint64"),
+    "int16": (FieldType.INT, "int16"),
+    "uint16": (FieldType.INT, "uint16"),
+    "int8": (FieldType.INT, "int8"),
+    "uint8": (FieldType.INT, "uint8"),
+}
+
+
+def _extract_precision_token(marker_or_type: Any) -> Optional[str]:
+    if isinstance(marker_or_type, Precision):
+        return marker_or_type.dtype
+    # A dtype instance already owns its defining module. Ordinary component
+    # annotations must not import the neural execution stack to reject it.
+    dtype_type = getattr(sys.modules.get("infernux.nn.dtypes"), "DType", None)
+    if dtype_type is not None and isinstance(marker_or_type, dtype_type):
+        if marker_or_type.name in _PRECISION_ANNOTATION_NAMES:
+            return marker_or_type.name
+    tname = getattr(marker_or_type, "__name__", None)
+    if tname in _PRECISION_ANNOTATION_NAMES:
+        return _PRECISION_ANNOTATION_NAMES[tname][1]
+    return None
 
 
 def resolve_annotation(annotation) -> Optional['FieldMetadata']:
@@ -1081,10 +1395,37 @@ def resolve_annotation(annotation) -> Optional['FieldMetadata']:
 
     Returns ``None`` if the annotation is not a recognised supported type.
     """
+    # Check DType / Precision direct annotation (e.g. `x: inx.float64 = 0.0`)
+    prec_tok = _extract_precision_token(annotation)
+    if prec_tok is not None and not isinstance(annotation, type):
+        ft, prec = _PRECISION_ANNOTATION_NAMES[prec_tok]
+        return FieldMetadata(
+            name="",
+            field_type=ft,
+            default=0.0 if ft == FieldType.FLOAT else 0,
+            precision=prec,
+        )
+
     if isinstance(annotation, str):
         text = annotation.strip()
+        if text in ("list", "List"):
+            return FieldMetadata(
+                name="",
+                field_type=FieldType.LIST,
+                default=[],
+                element_type=FieldType.UNKNOWN,
+                _allow_dynamic_list=True,
+            )
         if text.startswith(('list[', 'List[')) and text.endswith(']'):
             inner = text[text.find('[') + 1:-1].strip()
+            if inner in ("Any", "typing.Any", "object"):
+                return FieldMetadata(
+                    name="",
+                    field_type=FieldType.LIST,
+                    default=[],
+                    element_type=FieldType.UNKNOWN,
+                    _allow_dynamic_list=True,
+                )
             inner_meta = resolve_annotation(inner)
             if inner_meta is not None:
                 return FieldMetadata(
@@ -1096,10 +1437,19 @@ def resolve_annotation(annotation) -> Optional['FieldMetadata']:
                     enum_type=inner_meta.enum_type,
                     component_type=inner_meta.component_type,
                     asset_type=inner_meta.asset_type,
+                    precision=inner_meta.precision,
                 )
             return None
 
         simple_name = text.split('.')[-1]
+        if simple_name in _PRECISION_ANNOTATION_NAMES:
+            ft, prec = _PRECISION_ANNOTATION_NAMES[simple_name]
+            return FieldMetadata(
+                name="",
+                field_type=ft,
+                default=0.0 if ft == FieldType.FLOAT else 0,
+                precision=prec,
+            )
         if simple_name == 'Color':
             return FieldMetadata(
                 name="",
@@ -1151,25 +1501,50 @@ def resolve_annotation(annotation) -> Optional['FieldMetadata']:
     _origin = _typing.get_origin(annotation)
     if _origin in (list, tuple):
         _args = _typing.get_args(annotation)
-        if _args:
-            inner_meta = resolve_annotation(_args[0])
-            if inner_meta is not None:
-                return FieldMetadata(
-                    name="",
-                    field_type=FieldType.LIST,
-                    default=[],
-                    element_type=inner_meta.field_type,
-                    element_class=inner_meta.serializable_class,
-                    enum_type=inner_meta.enum_type,
-                    component_type=inner_meta.component_type,
-                    asset_type=inner_meta.asset_type,
-                )
+        if not _args or _args[0] in (_typing.Any, object):
+            return FieldMetadata(
+                name="",
+                field_type=FieldType.LIST,
+                default=[],
+                element_type=FieldType.UNKNOWN,
+                _allow_dynamic_list=True,
+            )
+        inner_meta = resolve_annotation(_args[0])
+        if inner_meta is not None:
+            return FieldMetadata(
+                name="",
+                field_type=FieldType.LIST,
+                default=[],
+                element_type=inner_meta.field_type,
+                element_class=inner_meta.serializable_class,
+                enum_type=inner_meta.enum_type,
+                component_type=inner_meta.component_type,
+                asset_type=inner_meta.asset_type,
+                precision=inner_meta.precision,
+            )
         return None
 
     if annotation is None or not isinstance(annotation, type):
         return None
 
+    if annotation is list:
+        return FieldMetadata(
+            name="",
+            field_type=FieldType.LIST,
+            default=[],
+            element_type=FieldType.UNKNOWN,
+            _allow_dynamic_list=True,
+        )
+
     type_name = annotation.__name__
+    if annotation not in (bool, int, float, str) and type_name in _PRECISION_ANNOTATION_NAMES:
+        ft, prec = _PRECISION_ANNOTATION_NAMES[type_name]
+        return FieldMetadata(
+            name="",
+            field_type=ft,
+            default=0.0 if ft == FieldType.FLOAT else 0,
+            precision=prec,
+        )
 
     # ── Basic value types ──
     if annotation is bool:  # bool before int: bool is an int subclass
@@ -1297,9 +1672,8 @@ def resolve_annotation(annotation) -> Optional['FieldMetadata']:
 
 _UNSET = object()
 
-#: Sentinel returned by build_field_from_annotation when the annotation is
-#: explicitly marked NonSerialized — distinct from None ("annotation
-#: unsupported"), so callers must NOT fall back to value inference.
+#: Returned for an annotation that explicitly marks a field NonSerialized.
+#: Skip value inference for this sentinel. None indicates an unsupported annotation.
 NON_SERIALIZED_FIELD = object()
 
 
@@ -1372,6 +1746,14 @@ def _apply_markers(meta: 'FieldMetadata', markers: list) -> Optional['FieldMetad
             meta.readonly = True
         elif _is_marker(m, HDR):
             meta.hdr = True
+        elif isinstance(m, FixedShape):
+            if m.length <= 0:
+                raise ValueError("FixedShape requires a positive integer length")
+            meta.fixed_shape = int(m.length)
+        else:
+            prec_tok = _extract_precision_token(m)
+            if prec_tok is not None:
+                meta.precision = prec_tok
     return meta
 
 
@@ -1423,10 +1805,13 @@ def build_field_from_annotation(annotation, default: Any = _UNSET) -> Optional['
         ft = infer_field_type_from_value(default)
         if ft == FieldType.UNKNOWN:
             return None
+        elem_type, allow_dyn = _infer_list_element_type(default) if ft == FieldType.LIST else (None, False)
         meta = FieldMetadata(
             name="",
             field_type=ft,
             default=default,
+            element_type=elem_type,
+            _allow_dynamic_list=allow_dyn,
             enum_type=type(default) if isinstance(default, Enum) else None,
         )
     if default is not _UNSET and default is not None:
@@ -1644,8 +2029,9 @@ def serialized_field(
             default = Gradient.from_dict(default)
 
     inferred_element_type = element_type
+    allow_dynamic_list = False
     if inferred_type == FieldType.LIST and inferred_element_type is None:
-        inferred_element_type = _infer_list_element_type(default)
+        inferred_element_type, allow_dynamic_list = _infer_list_element_type(default)
 
     if inferred_type == FieldType.SERIALIZABLE_OBJECT and serializable_class is None and default is not None:
         serializable_class = type(default)
@@ -1685,6 +2071,7 @@ def serialized_field(
         asset_type=asset_type,
         hidden=hidden,
         field_id=field_id,
+        _allow_dynamic_list=allow_dynamic_list,
     )
     
     # Keep authored type choices separate from value inference. At class
@@ -1762,10 +2149,9 @@ def _compile_serialized_fields(
     # ── Resolve own-class annotations once ──────────────────────────
     # String annotations (incl. files using ``from __future__ import
     # annotations``) are evaluated against the defining module's globals
-    # so Annotated[...]/Optional[...] survive. Resolution is per-name —
-    # a single unresolvable forward ref must not poison the others
-    # (deliberately NOT typing.get_type_hints, which walks the whole MRO
-    # and fails wholesale on any base-class forward reference).
+    # so Annotated and Optional metadata are preserved.
+    # Resolve each annotation independently so an unresolved forward reference
+    # affects only its field.
     own_annotations = dict(cls.__dict__.get('__annotations__', {}))
     resolved_hints: dict = {}
     if own_annotations:
@@ -1776,8 +2162,7 @@ def _compile_serialized_fields(
         try:
             resolved_hints = _inspect.get_annotations(cls, eval_str=True)
         except (NameError, TypeError):
-            # A forward reference that is not defined yet must not poison the
-            # other annotations. Resolve per name and keep the raw string.
+            # Keep the raw string when this forward reference cannot yet be resolved.
             import sys as _sys
             _module = _sys.modules.get(cls.__module__)
             _globalns = getattr(_module, '__dict__', {})
@@ -1865,9 +2250,12 @@ def _compile_serialized_fields(
                             'enum_type', 'element_type',
                             'element_class', 'serializable_class',
                             'component_type', 'asset_type', 'python_type',
+                            'precision', 'fixed_shape', '_allow_dynamic_list',
                         ):
                             if semantic_name not in explicit:
-                                setattr(attr.metadata, semantic_name, getattr(inferred, semantic_name))
+                                val_to_copy = getattr(inferred, semantic_name)
+                                if val_to_copy is not None or semantic_name != 'precision':
+                                    setattr(attr.metadata, semantic_name, val_to_copy)
                         if attr.metadata.default is None:
                             attr.metadata.default = inferred.default
                         else:
@@ -1901,10 +2289,13 @@ def _compile_serialized_fields(
                 continue  # bare ``x = None`` with no usable annotation
             from enum import Enum as _Enum
             field_type = infer_field_type_from_value(attr)
+            elem_type, allow_dyn = _infer_list_element_type(attr) if field_type == FieldType.LIST else (None, False)
             metadata = FieldMetadata(
                 name=attr_name,
                 field_type=field_type,
                 default=attr,
+                element_type=elem_type,
+                _allow_dynamic_list=allow_dyn,
                 enum_type=type(attr) if isinstance(attr, _Enum) else None,
             )
 

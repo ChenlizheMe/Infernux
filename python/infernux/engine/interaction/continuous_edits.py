@@ -22,10 +22,16 @@ class ContinuousEditSession:
     on_commit: Optional[Callable[["ContinuousEditSession"], Optional[bool]]] = None
     on_cancel: Optional[Callable[["ContinuousEditSession"], None]] = None
     last_update_at: float = field(default_factory=time.monotonic)
+    scene_history: Any = None
+    scene_epochs: tuple[tuple[str, int], ...] = ()
 
     @property
     def changed(self) -> bool:
         return self.current_value != self.initial_value
+
+    @property
+    def is_current(self) -> bool:
+        return self.scene_history is None or self.scene_history.is_current(self.scene_epochs)
 
 
 class ContinuousEditService:
@@ -63,7 +69,7 @@ class ContinuousEditService:
             raise ValueError("continuous edit key must not be empty")
         if not normalized_owner:
             raise ValueError("continuous edit owner must not be empty")
-        existing = self._sessions.get(normalized_key)
+        existing = self.get(normalized_key)
         if existing is not None:
             return existing
         session = ContinuousEditSession(
@@ -77,11 +83,23 @@ class ContinuousEditService:
             on_commit=on_commit,
             on_cancel=on_cancel,
         )
+        from infernux.engine.undo._manager import UndoManager
+
+        manager = UndoManager.instance()
+        if manager is not None:
+            session.scene_history = manager._scene_history
+            session.scene_epochs = manager.capture_document_scene_epochs(session.document_id)
         self._sessions[normalized_key] = session
         return session
 
     def get(self, key: str) -> Optional[ContinuousEditSession]:
-        return self._sessions.get(str(key or ""))
+        session = self._sessions.get(str(key or ""))
+        if session is not None and not session.is_current:
+            # The old scene ended; cancellation would apply its preview to a
+            # departed owner (or to a replacement incarnation with the same ID).
+            self._sessions.pop(session.key)
+            return None
+        return session
 
     def update(self, key: str, value: Any) -> bool:
         session = self.get(key)
@@ -103,7 +121,7 @@ class ContinuousEditService:
 
     def commit(self, key: str) -> bool:
         session = self._sessions.pop(str(key or ""), None)
-        if session is None:
+        if session is None or not session.is_current:
             return False
         callback = session.on_commit
         if callback is None:
@@ -123,6 +141,8 @@ class ContinuousEditService:
 
     @staticmethod
     def _rollback_rejected_commit(session: ContinuousEditSession) -> None:
+        if not session.is_current:
+            return
         callback = session.on_cancel
         if callback is None:
             return
@@ -135,7 +155,7 @@ class ContinuousEditService:
 
     def cancel(self, key: str) -> bool:
         session = self._sessions.pop(str(key or ""), None)
-        if session is None:
+        if session is None or not session.is_current:
             return False
         callback = session.on_cancel
         if callback is not None:
@@ -187,4 +207,4 @@ class ContinuousEditService:
 
     @property
     def active_count(self) -> int:
-        return len(self._sessions)
+        return sum(self.get(key) is not None for key in tuple(self._sessions))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import os
@@ -252,6 +253,7 @@ class AssetMutationService:
         self._paths_by_guid: dict[str, str] = {}
         self._prepared: dict[str, AssetRelocationPlan] = {}
         self._revision = 0
+        self._publication_buffers: list[list[AssetMutationNotification]] = []
         AssetMutationService._instance = self
 
     @classmethod
@@ -276,6 +278,8 @@ class AssetMutationService:
             raise TypeError("asset observer must be callable")
         if callback not in self._listeners:
             self._listeners.append(callback)
+            from infernux.engine.reload.owners import own_cleanup
+            own_cleanup(callback, lambda: self.remove_observer(callback))
 
     def remove_observer(
         self,
@@ -424,6 +428,38 @@ class AssetMutationService:
         self._notify(relocation)
         return relocation
 
+    @contextmanager
+    def defer_content_publication(self):
+        """Publish editor consequences only after an asset command succeeds.
+
+        Filesystem/catalog mutations and their rollback still run immediately.
+        Nested commands merge into their enclosing paste operation; an exception
+        discards both the failed operation's events and its compensation events.
+        Reserved revisions remain monotonic even when an operation is rejected.
+        """
+        pending: list[AssetMutationNotification] = []
+        self._publication_buffers.append(pending)
+        try:
+            yield
+        except BaseException:
+            self._publication_buffers.pop()
+            raise
+        else:
+            self._publication_buffers.pop()
+            if self._publication_buffers:
+                self._publication_buffers[-1].extend(pending)
+            else:
+                for change in pending:
+                    if isinstance(change, AssetContentChange):
+                        self._publish_content_change(change)
+                    else:
+                        # Relocation already applied its reversible document
+                        # remap. Keep its notification ordered with content.
+                        for mutation in change.mutations:
+                            if mutation.guid:
+                                self._paths_by_guid[mutation.guid] = mutation.destination_path
+                        self._notify(change)
+
     def publish_content_change(
         self,
         path: str,
@@ -444,6 +480,16 @@ class AssetMutationService:
             origin=origin,
             operation_id=operation_id,
         )
+        self._revision += 1
+        change = AssetContentChange(mutation, self._revision)
+        if self._publication_buffers:
+            self._publication_buffers[-1].append(change)
+        else:
+            self._publish_content_change(change)
+        return change
+
+    def _publish_content_change(self, change: AssetContentChange) -> None:
+        mutation = change.mutation
         if mutation.guid:
             if mutation.kind is AssetMutationKind.DELETED:
                 self._paths_by_guid.pop(mutation.guid, None)
@@ -461,12 +507,12 @@ class AssetMutationService:
                 guid=mutation.guid,
                 deleted=mutation.kind is AssetMutationKind.DELETED,
             )
-        self._revision += 1
-        change = AssetContentChange(mutation, self._revision)
         self._notify(change)
-        return change
 
     def _notify(self, change: AssetMutationNotification) -> None:
+        if self._publication_buffers:
+            self._publication_buffers[-1].append(change)
+            return
         # Capture once for the whole publication.  A callback cannot observe
         # two different runtime bodies while the same asset event is being
         # dispatched.
@@ -539,6 +585,7 @@ class AssetMutationService:
         return self.commit_relocation(plan).changes[0]
 
     def shutdown(self) -> None:
+        self._publication_buffers.clear()
         self._listeners.clear()
         self._component_listeners.remove_all_listeners()
         self._one_shot_listeners.clear()

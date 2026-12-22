@@ -7,6 +7,8 @@ import pytest
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager
+from tests.gpu.renderer_fixture import GameFrames
+
 from tests.gpu.surface_discard_case import STEPS, SurfaceDiscardCase
 from tests.gpu.surface_discard_diagnostics import SurfaceDiscardEvidence
 
@@ -30,16 +32,20 @@ def test_surface_discard_survives_material_alpha_clip_switch(engine, scene, tmp_
         engine.resize_game_render_target(320, 240)
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(case.pipeline)
-        manager.play()
-        manager.pause()
         engine.set_play_mode_rendering(True)
         phase = frame = changed = 0
         ticket = None
         results, failures = [], []
 
+        # A cold deferred pipeline can take over 60s before the first capture.
+        # Keep all eight execution windows and readbacks in the evidence.
+        frames = GameFrames(engine, timeout=180.0)
+
         def after_draw():
             nonlocal phase, frame, changed, ticket
             try:
+                if not frames.advance():
+                    return
                 frame += 1
                 assert frame < 180, results
                 snapshot = engine.renderer_frame_snapshot
@@ -91,7 +97,6 @@ def test_surface_discard_survives_material_alpha_clip_switch(engine, scene, tmp_
     finally:
         engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
-        manager.stop()
         engine.set_play_mode_rendering(previous_rendering)
         if case is not None:
             case.close()

@@ -99,6 +99,10 @@ ipch/
 # IDE & Editor
 # ============================================================================
 .vscode/
+.gemini/
+.codex/
+.workbuddy/
+/AGENTS.md
 .idea/
 *.swp
 *.swo

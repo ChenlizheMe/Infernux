@@ -98,6 +98,16 @@ class RendererList
         return (m_domains & RenderDomainBit(domain)) != 0;
     }
 
+    /// Extract an existing owned container to reuse its heap capacity and string/shared_ptr slots.
+    [[nodiscard]] Container TakeOwned() noexcept
+    {
+        Container result;
+        if (auto *owned = std::get_if<Container>(&m_storage))
+            result = std::move(*owned);
+        Clear();
+        return result;
+    }
+
     void Clear() noexcept
     {
         m_storage = Container{};

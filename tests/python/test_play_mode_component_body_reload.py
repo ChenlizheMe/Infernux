@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from infernux.components.component_identity import bind_asset_script_guid
+from infernux.components._cds_bridge import _CDS_FLOAT32
 from infernux.components.registry import (
     get_type,
     get_type_by_identity,
@@ -37,6 +38,10 @@ from infernux.engine.project_context import (
 class _NativeDispatchProbe:
     def __init__(self) -> None:
         self.handle = object()
+        # This identity-only probe is deliberately not attached to a Scene.
+        # A native component reports that state through its owner property.
+        self.game_object = None
+        self.enabled = True
 
 
 class _ScriptObject:
@@ -93,8 +98,17 @@ class _ScriptScene:
 
 
 class _ScriptSceneManager:
+    # The live class/native mirror under test belongs to the real author realm;
+    # PLAYING/PAUSED here select reload policy, not a fabricated runtime graph.
+    _runtime_world_ids = ()
+
     def __init__(self, scene) -> None:
         self._scene = scene
+
+    @property
+    def _authoring_runtime_world_id(self):
+        from infernux.lib import SceneManager
+        return SceneManager.instance()._authoring_runtime_world_id
 
     def get_active_scene(self):
         return self._scene
@@ -108,6 +122,14 @@ class _ScriptAssetDatabase:
     def get_guid_from_path(self, path: str) -> str:
         assert path == self._path
         return self._guid
+
+
+def _author_reload_transaction(batch):
+    """Inspect the real staged transaction inside this author-only publication."""
+    from infernux.lib import SceneManager
+    (identity, transaction), = batch.transaction.transactions
+    assert identity == SceneManager.instance()._authoring_runtime_world_id
+    return transaction
 
 
 class _ScriptBatchAssetDatabase:
@@ -591,7 +613,15 @@ def test_play_body_reload_preserves_identity_state_and_uses_new_body(
     assert component._awake_called is True
     assert component._has_started is True
 
-    component._call_update(0.25)
+    from infernux.components._component_lifecycle import RuntimeExecutionScheduler
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    owner = manager._get_scene_manager().get_active_scene().get_all_objects()[0]
+    monkeypatch.setattr(component, "_game_object", owner)
+    scheduler.register_component(component)
+    try:
+        scheduler.execute_phase("update", 0.25)
+    finally:
+        scheduler.unregister_component(component)
     assert component.phase == ("new", 0.25)
     assert component.helper() == "new-helper"
     assert component.label == "new-property"
@@ -636,6 +666,9 @@ def test_schema_reload_preserves_live_cds_values_and_uses_new_field_default(
     component.cruise_speed = 18.25
     component.buoyancy_per_point = 4321.0
     component.playback = 0.78
+    saved_playback = component.playback
+    assert saved_playback == pytest.approx(0.78)
+    assert component_type.playback._cds_type_code == _CDS_FLOAT32
     component.controls_enabled = False
     manager = _play_manager(monkeypatch, path, guid, (component,))
 
@@ -678,7 +711,7 @@ def test_schema_reload_preserves_live_cds_values_and_uses_new_field_default(
     assert component.engine_force == 7111.0
     assert component.cruise_speed == 18.25
     assert component.buoyancy_per_point == 4321.0
-    assert component.playback == 0.78
+    assert component.playback == saved_playback
     assert component.controls_enabled is False
     assert component.new_tuning == 7.5
 
@@ -727,7 +760,8 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         previous_layout = publish_class(known_type)
         previous_slot = lib._cds_alloc(previous_layout)
         previous_field = known_type.speed._cds_field_id
-        lib._cds_set(previous_layout, previous_field, previous_slot, 0, 71.0)
+        assert known_type.speed._cds_type_code == _CDS_FLOAT32
+        lib._cds_set(previous_layout, previous_field, previous_slot, _CDS_FLOAT32, 71.0)
     manager = _play_manager(monkeypatch, path, guid, (child,))
     candidate = (source + "    tuning: float = 7.5\n").encode("utf-8")
     path.write_bytes(candidate)
@@ -747,7 +781,7 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         assert set(get_class_info(child_type)[1]) == {"speed", "count", "tuning"}
         if existing_layout:
             assert child._cds_class_id != previous_layout
-            assert lib._cds_get(previous_layout, previous_field, previous_slot, 0) == 71.0
+            assert lib._cds_get(previous_layout, previous_field, previous_slot, _CDS_FLOAT32) == 71.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -759,7 +793,7 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         assert child.speed == batch_read([child], "speed")[0] == 23.0
         assert parent.speed == batch_read([parent], "speed")[0] == 11.0
         if existing_layout:
-            assert lib._cds_get(previous_layout, previous_field, previous_slot, 0) == 71.0
+            assert lib._cds_get(previous_layout, previous_field, previous_slot, _CDS_FLOAT32) == 71.0
     finally:
         if batch is not None and not closed:
             manager.rollback_script_reload_batch(batch)
@@ -815,7 +849,7 @@ def test_stable_field_id_rename_reloads_native_slots_and_can_rollback(
         assert get_field_schema(component_type, "velocity").attributes["field_id"] == "movement"
         assert original_schema.property_path.endswith(".speed")
         assert previous_epoch.descriptor_for(component_type) is not None
-        assert lib._cds_get(original_id, field_index, original_slot, 0) == 8.0
+        assert lib._cds_get(original_id, field_index, original_slot, _CDS_FLOAT32) == 8.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -829,11 +863,71 @@ def test_stable_field_id_rename_reloads_native_slots_and_can_rollback(
             closed = True
             component.velocity = 9.0
             assert batch_read([component], "velocity")[0] == 9.0
-            assert lib._cds_get(original_id, field_index, original_slot, 0) == 8.0
+            assert lib._cds_get(original_id, field_index, original_slot, _CDS_FLOAT32) == 8.0
     finally:
         if batch is not None and not closed:
             manager.rollback_script_reload_batch(batch)
         component._call_on_destroy()
+
+
+def test_undo_after_schema_name_swap_follows_stable_field_ids(component_script, monkeypatch, scene):
+    from infernux.engine.undo import ComponentFieldDeltaCommand, SetPropertyCommand
+
+    source = (
+        "from infernux.components import InxComponent, serialized_field\n"
+        "class SwapUndoProbe(InxComponent):\n"
+        "    speed = serialized_field(2.0, field_id='movement')\n"
+        "    delay = serialized_field(4.0, field_id='timing')\n"
+    )
+    guid = "field-name-swap-undo"
+    path, (component_type,) = component_script("SwapUndoProbe.py", source, guid)
+    component = scene.create_game_object("Swap Undo Probe").add_component(component_type)
+    movement = SetPropertyCommand(component, "speed", 2.0, 8.0)
+    timing = ComponentFieldDeltaCommand(component, "delay", 4.0, 16.0, field_kind="python_field")
+    movement.execute()
+    timing.execute()
+    candidate = source.replace("    speed =", "    marker =").replace("    delay =", "    speed =")
+    candidate = candidate.replace("    marker =", "    delay =").encode("utf-8")
+    path.write_bytes(candidate)
+    manager = _play_manager(monkeypatch, path, guid, (component,))
+    batch = manager.prepare_script_reload_batch((ScriptReloadBatchInput(str(path), guid, candidate),))
+    outcome = manager.commit_script_reload_batch(batch)
+    assert outcome.success, outcome.error
+    manager.finalize_script_reload_batch(batch)
+
+    assert (component.speed, component.delay) == (16.0, 8.0)
+    timing.undo()
+    assert (component.speed, component.delay) == (4.0, 8.0)
+    movement.undo()
+    assert (component.speed, component.delay) == (4.0, 2.0)
+    movement.redo()
+    timing.redo()
+    assert (component.speed, component.delay) == (16.0, 8.0)
+
+
+def test_epoch_moves_overlapping_column_renames_from_one_generation():
+    from infernux.engine.reload.epoch_transaction import (
+        EpochReloadTransaction, clear_column_gpu_authoritative,
+        get_gpu_authoritative_column, mark_column_gpu_authoritative,
+    )
+
+    class Columns:
+        pass
+
+    speed, delay = object(), object()
+    mark_column_gpu_authoritative(Columns, "speed", speed)
+    mark_column_gpu_authoritative(Columns, "delay", delay)
+    try:
+        tx = EpochReloadTransaction()
+        tx.stage_field_renames(Columns, {"speed": "delay", "delay": "speed"})
+        tx.commit()
+        assert get_gpu_authoritative_column(Columns, "speed") is delay
+        assert get_gpu_authoritative_column(Columns, "delay") is speed
+        tx.rollback()
+        assert get_gpu_authoritative_column(Columns, "speed") is speed
+        assert get_gpu_authoritative_column(Columns, "delay") is delay
+    finally:
+        clear_column_gpu_authoritative(Columns)
 
 
 @pytest.mark.parametrize("rollback", [False, True])
@@ -878,7 +972,7 @@ def test_range_reload_publishes_normalized_native_values_atomically(
         assert get_field_schema(component_type, "value").attributes["range"] == (0.0, 5.0)
         assert original_schema.attributes["range"] == (0.0, 10.0)
         assert component._cds_class_id != original_id
-        assert lib._cds_get(original_id, field_id, original_slot, 0) == 8.0
+        assert lib._cds_get(original_id, field_id, original_slot, _CDS_FLOAT32) == 8.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -892,7 +986,7 @@ def test_range_reload_publishes_normalized_native_values_atomically(
             # Even an unchanged numeric shape gets a private generation when
             # its constraints change. The previous epoch still owns its data.
             assert previous_epoch.descriptor_for(component_type) is not None
-            assert lib._cds_get(original_id, field_id, original_slot, 0) == 8.0
+            assert lib._cds_get(original_id, field_id, original_slot, _CDS_FLOAT32) == 8.0
             component.value = 9.0
             assert component.value == batch_read([component], "value")[0] == 5.0
     finally:
@@ -2001,7 +2095,7 @@ def test_edit_reload_keeps_stable_instances_and_retries_after_body_publish_failu
     assert outcome.success is True
     assert outcome.reloaded_count == 1
     manager.finalize_script_reload_batch(retry)
-    assert retry.transaction.finalized is True
+    assert _author_reload_transaction(retry).finalized is True
     assert first_object.get_py_components()[0] is first
     assert second_object.get_py_components()[0] is second
     assert type(first) is old_type
@@ -2088,7 +2182,7 @@ def test_edit_reload_publishes_component_free_helper_and_dependent_atomically(
     assert outcome.success is True
     assert outcome.reloaded_count == 1
     manager.finalize_script_reload_batch(batch)
-    assert batch.transaction.finalized is True
+    assert _author_reload_transaction(batch).finalized is True
     assert scene_object.get_py_components()[0] is component
     assert type(component) is probe_type
     assert component.marker() == 2
@@ -2279,7 +2373,7 @@ def test_play_class_rename_restores_snapshot_from_published_type_without_reading
             runtime_component_type_records, cook_runtime_component_semantics,
         )
         records = runtime_component_type_records(
-            batch.transaction.requests[0].source,
+            _author_reload_transaction(batch).requests[0].source,
             script_guid=guid, runtime_path="Assets/SnapshotRenameProbe.pyc",
         )
         cook_runtime_component_semantics(records)
@@ -2317,7 +2411,8 @@ def test_play_class_rename_restores_snapshot_from_published_type_without_reading
         )
         assert restored.helper() == ("old" if rollback else "new")
     finally:
-        if not batch.transaction.finalized and not batch.transaction.rolled_back:
+        transaction = _author_reload_transaction(batch)
+        if not transaction.finalized and not transaction.rolled_back:
             manager.rollback_script_reload_batch(batch)
         if restored is not None:
             restored._call_on_destroy()
@@ -2374,7 +2469,7 @@ def test_script_delete_batch_is_transactional_in_edit_and_play(
         def find_by_id(self, object_id):
             return next((obj for obj in self.objects if obj.id == object_id), None)
 
-    class _SceneManager:
+    class _SceneManager(_ScriptSceneManager):
         def __init__(self, scene):
             self.scene = scene
 
@@ -2402,6 +2497,99 @@ def test_script_delete_batch_is_transactional_in_edit_and_play(
         manager.commit_script_delete_batch(batch)
     assert first_obj.get_py_components() == (first,)
     assert failing_obj.get_py_components() == (second,)
+
+
+def test_failed_saved_script_stops_callbacks_and_repairs_component_in_place(component_script, scene):
+    from infernux.components.missing_script import MissingScript
+    from infernux.engine.resources_manager import ResourceChangeHandler
+    from infernux.runtime_services import register_update
+
+    guid = "repair-saved-script-guid"
+    source = textwrap.dedent("""
+        import infernux as inx
+
+        class SavedScriptProbe(inx.InxComponent):
+            value: int = inx.serialized_field(default=7)
+
+            def tick(self, delta):
+                return "first"
+    """)
+    path, (component_type,) = component_script("SavedScriptProbe.py", source, guid)
+    database = _ScriptBatchAssetDatabase({str(path): guid})
+    handler = ResourceChangeHandler(SimpleNamespace(get_asset_database=lambda: database))
+    manager = PlayModeManager()
+    owner = scene.create_game_object("Saved script owner")
+    component = component_type()
+    owner.add_py_component(component)
+    component_id = component.component_id
+    component.value = 41
+    registration = register_update(component.tick)
+    try:
+        assert registration.enabled
+        path.write_text(source.replace('return "first"', 'return "second"'), encoding="utf-8")
+        handler._check_script(str(path))
+        handler.process_pending_reloads(force=True)
+        assert component.tick(0.0) == "second"
+        assert registration.enabled
+
+        path.write_text("def invalid(:\n", encoding="utf-8")
+        handler._check_script(str(path))
+        handler.process_pending_reloads(force=True)
+        (missing,) = owner.get_py_components()
+        assert isinstance(missing, MissingScript)
+        assert missing.component_id == component_id
+        assert missing._preserved_fields["value"] == 41
+        assert not registration.enabled
+        assert component_type.__module__ not in sys.modules
+
+        path.write_text(source.replace('return "first"', 'return "repaired"'), encoding="utf-8")
+        handler._check_script(str(path))
+        handler.process_pending_reloads(force=True)
+        (restored,) = owner.get_py_components()
+        assert not isinstance(restored, MissingScript)
+        assert restored.component_id == component_id
+        assert restored.value == 41
+        assert restored.tick(0.0) == "repaired"
+        assert not get_script_error_by_path(str(path))
+    finally:
+        registration.close()
+        handler.cleanup()
+
+
+@pytest.mark.parametrize("initialization", ["awake", "on_enable"])
+def test_repaired_initialization_rebinds_the_native_component(component_script, scene, initialization):
+    guid = "repair-initialization-guid"
+    source = textwrap.dedent(f'''
+        import infernux as inx
+
+        class FailedInitialization(inx.InxComponent):
+            _execute_in_edit_mode_ = True
+            value: int = inx.serialized_field(default=7)
+
+            def {initialization}(self):
+                raise RuntimeError("expected initialization failure")
+    ''')
+    path, (component_type,) = component_script("FailedInitialization.py", source, guid)
+    owner = scene.create_game_object("Failed initialization")
+    component = owner.add_py_component(component_type())
+    component_id = component.component_id
+    component.value = 41
+    assert not component.enabled
+    component.enabled = True
+    assert not component.enabled
+
+    repaired = source.replace('raise RuntimeError("expected initialization failure")', "self.ready = True")
+    path.write_text(repaired, encoding="utf-8")
+    manager = PlayModeManager()
+    batch = manager.prepare_script_reload_batch((ScriptReloadBatchInput(str(path), script_guid=guid),))
+    outcome = manager.commit_script_reload_batch(batch)
+    assert outcome.success, outcome.error
+    manager.finalize_script_reload_batch(batch)
+
+    (restored,) = owner.get_py_components()
+    assert restored is not component
+    assert restored.component_id == component_id and restored.value == 41
+    assert restored.enabled and restored.ready
 
 
 def test_batch_rebinds_cross_module_candidate_types_to_stable_live_identity(

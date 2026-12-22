@@ -84,7 +84,7 @@ class BootstrapWiringMixin:
         def _toggle_play(_context):
             if not pmm:
                 return False
-            if not pmm.is_edit_mode:
+            if pmm.is_entering or not pmm.is_edit_mode:
                 return bool(pmm.exit_play_mode())
             if not pmm.enter_play_mode():
                 return False
@@ -97,6 +97,11 @@ class BootstrapWiringMixin:
         def _new_scene(_context):
             sfm.new_scene()
             return True
+
+        def _open_scene(context):
+            return self.interaction_core.project_asset_interactions.open(
+                "scene", str(context.payload.get("path", "") or ""),
+            )
 
         def _scene_world(context) -> int:
             try:
@@ -303,6 +308,11 @@ class BootstrapWiringMixin:
             if action == "unpack":
                 return service.unpack(object_id, origin=origin)
             return False
+
+        def _export_scene_fbx(context):
+            from infernux.engine.model_import.scene_fbx import export_hierarchy_selection
+
+            return export_hierarchy_selection(context, self.project_path)
 
         def _can_target_panel_command(
             context,
@@ -549,6 +559,15 @@ class BootstrapWiringMixin:
                 display_name="New Scene",
                 category="File",
                 default_shortcut="Ctrl+N",
+                creates_user_action=False,
+            ),
+            EditorCommand(
+                "file.open_scene",
+                _open_scene,
+                display_name="Open Scene",
+                category="File",
+                can_execute=lambda context: bool(context.payload.get("path")),
+                creates_user_action=False,
             ),
             EditorCommand(
                 "file.save",
@@ -694,6 +713,15 @@ class BootstrapWiringMixin:
                 display_name="Save As Prefab",
                 category="Prefab",
                 can_execute=lambda context: _can_prefab_command(context, "save_as"),
+            ),
+            EditorCommand(
+                "scene.export_fbx",
+                _export_scene_fbx,
+                display_name="Export as FBX…",
+                category="Hierarchy",
+                can_execute=lambda context: context.selection.domain is SelectionDomain.SCENE_OBJECT,
+                creates_user_action=False,
+                palette_visible=False,
             ),
             EditorCommand(
                 "prefab.select_asset",
@@ -928,6 +956,7 @@ class BootstrapWiringMixin:
                 _open_scene_additive,
                 display_name="Open Scene Additive",
                 category="Scene",
+                creates_user_action=False,
                 can_execute=lambda context: bool(context.payload.get("source_path", "")),
             ),
             _panel_entry(
@@ -1016,7 +1045,9 @@ class BootstrapWiringMixin:
                 _toggle_play,
                 display_name="Play / Stop",
                 category="Play",
-                can_execute=lambda _context: pmm is not None,
+                can_execute=lambda _context: bool(
+                    pmm and (not pmm.is_edit_mode or not sfm.is_loading or pmm.is_entering)
+                ),
             ),
             EditorCommand(
                 "play.pause",
@@ -1043,6 +1074,14 @@ class BootstrapWiringMixin:
                     _window_target(context)
                     and wm.is_window_open(_window_target(context))
                 ),
+            ),
+            EditorCommand(
+                "window.open.themes",
+                lambda _context: wm.open_window_from_user("themes") is not None,
+                display_name="Themes",
+                category="Window",
+                can_execute=lambda _context: "themes" in wm.get_registered_types(),
+                is_checked=lambda _context: wm.is_window_open("themes"),
             ),
             EditorCommand(
                 "window.toggle",
@@ -1090,10 +1129,6 @@ class BootstrapWiringMixin:
             ),
             _panel_entry(
                 'console.set_search', 'Search Console', 'Console',
-                target='console',
-            ),
-            _panel_entry(
-                'console.set_detail_height', 'Resize Console Details', 'Console',
                 target='console',
             ),
         )
@@ -1311,9 +1346,23 @@ class BootstrapWiringMixin:
         if native:
             mb.is_close_requested = lambda: native.is_close_requested()
 
-        # Utility settings are normal WindowManager-owned panel surfaces. The
-        # project menu only dispatches commands; it never owns their instances
-        # or renders a parallel panel list.
+        # Settings commands reveal one owned window; clicking an entry again
+        # focuses its page rather than closing it or opening another window.
+        for panel_id, display_name in (
+            ("project_settings", "Project Settings"),
+            ("build_settings", "Build Settings"),
+            ("preferences", "Preferences"),
+        ):
+            command_registry.register(
+                EditorCommand(
+                    f"window.open.{panel_id}",
+                    lambda _context, target=panel_id: wm.open_window_from_user(target),
+                    display_name=display_name,
+                    category="Window",
+                ),
+                replace=True,
+            )
+
         for command_id, display_name, panel_id in (
             ("window.toggle.build_settings", "Build Settings", "build_settings"),
             ("window.toggle.preferences", "Preferences", "preferences"),
@@ -1361,8 +1410,18 @@ class BootstrapWiringMixin:
         from infernux.engine.ui.asset_load_errors import AssetLoadErrors
 
         _asset_load_errors = AssetLoadErrors(
-            engine.get_asset_database(), self.interaction_core.project_assets
+            engine.get_asset_database(), self.interaction_core.project_asset_interactions
         )
+        # The plugin manager may start before this presenter exists. Let it
+        # observe asset-failure repairs now instead of silently losing the
+        # listener registration.
+        try:
+            from infernux.plugins import PluginManager
+            _plugin_manager = PluginManager.instance()
+            if _plugin_manager is not None:
+                _plugin_manager._attach_resource_events()
+        except (ImportError, AttributeError):
+            pass
         from infernux.engine.ui.command_palette import CommandPalettePresenter
 
         self._command_palette_presenter = CommandPalettePresenter(
@@ -1371,11 +1430,14 @@ class BootstrapWiringMixin:
         )
         from infernux.engine.ui.modal_portal import ModalPortal
         _modal_portal = ModalPortal(self.interaction_core.modals)
+        from infernux.engine.ui.editor_toasts import EditorToasts
+        _toasts = EditorToasts()
 
         class _EditorGlobalOverlays(InxGUIRenderable):
             def on_render(self, ctx: InxGUIContext):
                 _external_conflicts.poll()
                 _asset_load_errors.poll()
+                _toasts.render(ctx)
                 _modal_portal.on_render(ctx)
 
         self._editor_global_overlays = _EditorGlobalOverlays()
@@ -1397,7 +1459,9 @@ class BootstrapWiringMixin:
         from infernux.engine.i18n import t as _t
 
         # Native GUI builds own presentation work; simulation frames do not.
+        from infernux.engine.interaction import EditorInteractionCore
         from infernux.engine.ui.engine_status import EngineStatus
+        from infernux.engine.ui.viewport_utils import play_view_load_stage
 
         last_status = [None]
         last_hierarchy_header = [None]
@@ -1407,13 +1471,27 @@ class BootstrapWiringMixin:
             bootstrap = bootstrap_ref()
             if bootstrap is None:
                 return
+            sfm = bootstrap.scene_file_manager
+            stage = sfm.editor_load_stage if sfm and not sfm._is_play_mode() else None
+            EngineStatus.update_activity("editor_scene", stage, priority=25)
+            engine = getattr(bootstrap, "engine", None)
+            play = engine.get_play_mode_manager() if engine is not None else None
+            EngineStatus.update_activity("editor_play", play_view_load_stage(play.state) if play else None, priority=25)
+            core = EditorInteractionCore.instance()
+            EngineStatus.update_activity("editor_modal", core.modals.active_progress() if core else None, priority=30)
+            saves = core.documents.pending_save_titles() if core else ()
+            saving = None
+            if len(saves) == 1:
+                saving = (_t("editor.status.saving_document").format(document=saves[0]), None)
+            elif saves:
+                saving = (_t("editor.status.saving_documents").format(count=len(saves)), None)
+            EngineStatus.update_activity("editor_save", saving, priority=5)
             state = EngineStatus.get()
             if state != last_status[0]:
                 last_status[0] = state
                 text, progress, kind = state
                 bootstrap.status_bar.set_engine_status(text, progress, kind)
 
-            sfm = bootstrap.scene_file_manager
             prefab_mode = bool(sfm and sfm.is_prefab_mode)
             scene_name = sfm.get_display_name() if sfm else ""
             prefab_name = (
@@ -1444,10 +1522,10 @@ class BootstrapWiringMixin:
         """Wire C++ InspectorPanel callbacks to Python managers."""
         from infernux.engine.bootstrap_inspector import wire_inspector_callbacks
         wire_inspector_callbacks(self)
+        self.inspector_panel.render_diagnostic_inspector = lambda ctx: self.console.render_selection_inspector(ctx)
         self._wire_native_transient_interactions(self.inspector_panel, "inspector")
 
     def _wire_ui_editor(self):
-        ui_editor = self.ui_editor
 
         from infernux.engine.interaction import SelectionService
 

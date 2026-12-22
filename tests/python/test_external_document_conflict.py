@@ -358,6 +358,7 @@ class _ConflictModalContext:
         self.begin_results = list(begin_results)
         self.opened = []
         self.semantic_windows = []
+        self.drawn_triangles = []
 
     def open_popup(self, popup_id):
         self.opened.append(popup_id)
@@ -376,6 +377,12 @@ class _ConflictModalContext:
 
     def begin_popup_modal(self, _popup_id, _flags=0):
         return self.begin_results.pop(0)
+
+    def begin_child(self, _label, _width=0.0, _height=0.0, _border=False):
+        return True
+
+    def end_child(self):
+        return None
 
     def record_semantic_window(self, *args):
         self.semantic_windows.append(args)
@@ -410,6 +417,15 @@ class _ConflictModalContext:
     def button(self, *_args, **_kwargs):
         return False
 
+    def get_item_rect_max_x(self):
+        return 600.0
+
+    def get_item_rect_min_y(self):
+        return 0.0
+
+    def draw_triangle_filled(self, *args):
+        self.drawn_triangles.append(args)
+
     def record_semantic_item(self, *_args):
         return None
 
@@ -419,7 +435,22 @@ class _ConflictModalContext:
     def end_disabled(self):
         return None
 
-    def same_line(self):
+    def same_line(self, *_args):
+        return None
+
+    def calc_text_width(self, text):
+        return 7.0 * len(text)
+
+    def push_style_color(self, *_args):
+        return None
+
+    def pop_style_color(self, _count=1):
+        return None
+
+    def push_style_var_float(self, *_args):
+        return None
+
+    def pop_style_var(self, _count=1):
         return None
 
     def end_popup(self):
@@ -448,6 +479,7 @@ def test_external_conflict_popup_reopens_after_imgui_closes_it():
     modals.render(ctx)
     assert modals.is_presented(coordinator.MODAL_ID) is True
     assert modals.active_modal_id == coordinator.MODAL_ID
+    assert ctx.drawn_triangles  # The real primary-button decoration rendered.
     assert coordinator.choose_keep_local()
     assert not coordinator.is_active
 

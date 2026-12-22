@@ -3,6 +3,7 @@
 #include <function/renderer/vk/GpuTimestampQueries.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VkTypes.h>
+#include <function/renderer/vk/VulkanComputeQueue.h>
 #include <function/renderer/vk/VulkanQueueManager.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/renderer/vk/VulkanSubmissionExecutor.h>
@@ -23,6 +24,58 @@
 using namespace infernux;
 
 #include "VulkanCommandUploadsTests.h"
+
+static void VerifyBoundedComputeWait(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues)
+{
+    vk::VulkanComputeQueue compute;
+    assert(compute.Initialize(context, queues, 1));
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    semaphoreInfo.pNext = &type;
+    VkSemaphore gate = VK_NULL_HANDLE;
+    assert(vkCreateSemaphore(context.GetDevice(), &semaphoreInfo, nullptr, &gate) == VK_SUCCESS);
+    const uint64_t gateValue = 1;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    timeline.waitSemaphoreValueCount = 1;
+    timeline.pWaitSemaphoreValues = &gateValue;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.pNext = &timeline;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &gate;
+    submit.pWaitDstStageMask = &stage;
+    // Hold the real compute lane behind a host-signalled dependency. This
+    // makes timeout deterministic without a long-running shader or CPU polling.
+    const auto blocked = queues.Reserve(rhi::QueueRole::Compute);
+    assert(queues.SubmitReserved(blocked, &submit, 1, VK_NULL_HANDLE) == VK_SUCCESS);
+    auto payload = std::make_shared<int>(42);
+    const std::weak_ptr<int> retained = payload;
+    auto receipt = std::make_shared<rhi::ComputeExecutionReceipt>();
+    rhi::ComputeSubmissionResources resources{std::move(payload), receipt};
+    const auto ticket = compute.Submit([](rhi::ComputeRecordingContext &) { return true; }, std::move(resources));
+    const bool timedOut = !compute.WaitFor(ticket, 0);
+    const bool pendingRetained = !receipt->IsSettled() && !retained.expired() && compute.GetPendingSubmissionCount() == 1;
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signal.semaphore = gate;
+    signal.value = gateValue;
+    assert(vkSignalSemaphore(context.GetDevice(), &signal) == VK_SUCCESS);
+    assert(timedOut && pendingRetained);
+    assert(compute.WaitFor(ticket, 5'000'000'000ULL));
+    assert(receipt->Succeeded() && retained.expired() && compute.GetPendingSubmissionCount() == 0);
+    assert(compute.GetStatistics().waitCount == 2);
+    auto nextReceipt = std::make_shared<rhi::ComputeExecutionReceipt>();
+    const auto next = compute.Submit([](rhi::ComputeRecordingContext &) { return true; }, {{}, nextReceipt});
+    assert(compute.WaitFor(ticket, 0)); // Reused slot cannot change an older ticket's completion.
+    assert(!nextReceipt->IsSettled() && compute.GetPendingSubmissionCount() == 1);
+    compute.Wait(next);
+    assert(nextReceipt->Succeeded() && compute.GetStatistics().waitCount == 3);
+    vkDestroySemaphore(context.GetDevice(), gate, nullptr);
+    auto shutdownReceipt = std::make_shared<rhi::ComputeExecutionReceipt>();
+    (void)compute.Submit([](rhi::ComputeRecordingContext &) { return true; }, {{}, shutdownReceipt});
+    compute.Destroy();
+    assert(shutdownReceipt->Succeeded());
+}
 
 int main()
 {
@@ -472,6 +525,37 @@ int main()
     assert(vkWaitForFences(context.GetDevice(), 1, &completionFence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS);
     executor.CompleteFrame(0);
     queues.CompleteCompletionEpoch(sync.completionEpoch);
+
+    // An exact batch can finish while the group tail is gated. An internal
+    // serial settles at that tail even though it still identifies accepted work.
+    const uint64_t tailGateValue = 2;
+    const VkPipelineStageFlags tailGateStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo tailGate{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    tailGate.waitSemaphoreValueCount = 1;
+    tailGate.pWaitSemaphoreValues = &tailGateValue;
+    std::array<VkSubmitInfo, 3> grouped{};
+    for (auto &submit : grouped)
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    grouped.back().pNext = &tailGate;
+    grouped.back().waitSemaphoreCount = 1;
+    grouped.back().pWaitSemaphores = &backgroundGate;
+    grouped.back().pWaitDstStageMask = &tailGateStage;
+    const auto exact = queues.Reserve(rhi::QueueRole::Graphics, static_cast<uint32_t>(grouped.size()));
+    auto internal = exact;
+    ++internal.serial;
+    auto tail = internal;
+    ++tail.serial;
+    const std::array<uint8_t, 3> completionSignals{1, 0, 1};
+    assert(queues.SubmitReserved(exact, grouped.data(), static_cast<uint32_t>(grouped.size()), VK_NULL_HANDLE,
+                                 completionSignals.data()) == VK_SUCCESS);
+    const bool exactCompleted = queues.WaitWorkCompletion(exact, 5'000'000'000ull);
+    const bool internalPending = !queues.WaitWorkCompletion(internal, 20'000'000ull);
+    backgroundSignal.value = tailGateValue;
+    assert(vkSignalSemaphore(context.GetDevice(), &backgroundSignal) == VK_SUCCESS);
+    assert(exactCompleted && internalPending);
+    assert(queues.WaitWorkCompletion(tail, 5'000'000'000ull));
+    assert(queues.WaitWorkCompletion(internal, 0));
+
     vkDestroySemaphore(context.GetDevice(), backgroundGate, nullptr);
     sync.previousFrameTimeline = VK_NULL_HANDLE;
     sync.previousFrameTimelineValue = 0;
@@ -562,6 +646,7 @@ int main()
     }
     timestamps.Destroy();
     VerifyExecutorCommandUploads(context, queues, executor);
+    VerifyBoundedComputeWait(context, queues);
     vkDestroyFence(context.GetDevice(), completionFence, nullptr);
     executor.Destroy();
     queues.Destroy();

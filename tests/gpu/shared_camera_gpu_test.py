@@ -2,20 +2,29 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
+if __package__:
+    from .renderer_fixture import GameFrames
+else:
+    from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f
 
 
-MONITOR='''#version 450
-ShaderInfo { Name "Tutorial Shared View Monitor" Hidden On Capabilities [Fullscreen]
- Resources { Texture2D leftTex Texture2D rightTex }
- Inputs { Float2 inUV } Outputs { Float4 outColor } }
-void main() {
- outColor=inUV.x<0.5 ? texture(leftTex,vec2(inUV.x*2,inUV.y))
-                    : texture(rightTex,vec2(inUV.x*2-1,inUV.y));
-}
+MONITOR='''import infernux.shader as shader
+
+class SharedViewMonitor(shader.fullscreen):
+    shader_id = "tests/shared_view/monitor"
+    hidden = True
+    left = shader.input("Left", shader.Color2D)
+    right = shader.input("Right", shader.Color2D)
+
+    def main(self, uv: shader.vec2) -> shader.vec4:
+        if uv.x < 0.5:
+            return shader.sample_level(self.left, shader.vec2(uv.x * 2.0, uv.y), 0.0)
+        return shader.sample_level(self.right, shader.vec2(uv.x * 2.0 - 1.0, uv.y), 0.0)
 '''
+
 
 class Monitor(inx.renderstack.RenderPipeline):
     name='Tutorial Shared Topology Monitor'
@@ -23,17 +32,17 @@ class Monitor(inx.renderstack.RenderPipeline):
         self.builds+=1;g.set_msaa_samples(1)
         a=g.import_texture('left',self.targets[0]);b=g.import_texture('right',self.targets[1])
         color=g.create_texture('color',camera_target=True)
-        g.add_pass('CompareViews').write_color(color).set_texture('leftTex',a).set_texture('rightTex',b).fullscreen_quad('Tutorial Shared View Monitor')
+        g.add_pass('CompareViews').write_color(color).set_texture('left',a).set_texture('right',b).fullscreen_quad('tests/shared_view/monitor')
         g.screen_ui_overlay_section(resources={'color'});g.set_output(color)
-    def render_camera(self,context,camera,culling):
+    def render_view(self,context,camera,culling):
         self.native_id=int(context.graph_instance_id)
         assert culling.visible_object_count==0
-        super().render_camera(context,camera,culling)
+        super().render_view(context,camera,culling)
 
 class Router(inx.renderstack.RenderPipeline):
     name='Tutorial Shared Topology Router'
     def render(self,context,camera):
-        (self.monitor if camera.component_id==self.monitor_id else self.shared).render(context,camera)
+        (self.monitor if camera.camera_id==self.monitor_id else self.shared).render(context,camera)
     def dispose(self):
         self.shared.dispose();self.monitor.dispose();super().dispose()
 
@@ -44,16 +53,19 @@ def main():
         name='Tutorial Shared Views '+args.pipeline
         def define_topology(self,g):
             self.builds+=1;super().define_topology(g)
-        def render_camera(self,context,camera,culling):
-            self.views[camera.component_id]={'native_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'visible':int(culling.visible_object_count),'output_samples':int(context.output_samples)}
-            super().render_camera(context,camera,culling)
+        def render_view(self,context,camera,culling):
+            self.views[camera.camera_id]={'native_id':int(context.graph_instance_id),'source_revision':int(self._standalone_desc.source_revision),'visible':int(culling.visible_object_count),'output_samples':int(context.output_samples)}
+            super().render_view(context,camera,culling)
     with tempfile.TemporaryDirectory(prefix='infernux-shared-camera-') as folder:
         project=Path(folder)
         for name in ('Assets','Packages','ProjectSettings'):(project/name).mkdir()
         mesh=project/'Assets/Quad.obj';mesh.write_text('v -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nvn 0 0 -1\nf 1//1 3//1 2//1\nf 1//1 4//1 3//1\n',encoding='ascii')
-        shader=project/'Assets/Monitor.frag';shader.write_text(MONITOR,encoding='ascii')
+        shader=project/'Assets/monitor.frag.py';shader.write_text(MONITOR,encoding='ascii')
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=256
+        if args.pipeline == 'deferred':
+            # Exact comparisons across phases require an unjittered camera.
+            router.shared.temporal_aa = False
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two Cameras share one Python topology but retain independent native views, culling/matrices and differently sized saved targets. Consumer depth is first; independently move each side, reverse scheduling and resize one target.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
         try:
@@ -76,19 +88,27 @@ def main():
                 camera.background_color=vec4f(0,0,0,1);camera.clear_flags=CameraClearFlags.SolidColor;cameras.append(camera)
                 obj=scene.create_game_object('Layer'+str(i));obj.layer=i;obj.transform.position=Vector3(x,0,0);objects.append(obj)
                 renderer=obj.add_component(inx.MeshRenderer);renderer.set_mesh_asset_guid(mesh_guid)
-                material=inx.Material.create_unlit();material.set_color('baseColor',*color);renderer.set_material(0,material)
+                material=inx.Material.create_unlit();material.set_color('base_color',*color);renderer.set_material(0,material)
             owner=scene.create_game_object('Monitor');owner.transform.position=Vector3(0,0,-5);monitor=owner.add_component(inx.Camera);monitor.culling_mask=0;monitor.depth=-1;scene.main_camera=monitor
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
+            completed = GameFrames(native)
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
+                    if not completed.advance():
+                        return
                     frame+=1
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels=ticket.result_numpy().copy().astype(np.float32);left=pixels[:,:80,:3];right=pixels[:,80:,:3]
+                        # The monitor can publish a clear before the two
+                        # offscreen producers finish preparing their graphs.
+                        if phase == 0 and (not left.any() or not right.any()):
+                            changed, ticket = frame, None
+                            return
                         red=(left[...,0]>.9)&(left[...,1]<.02)&(left[...,2]<.02)
                         blue=(right[...,0]<.02)&(right[...,1]<.02)&(right[...,2]>.9)
                         if red.sum()<=50 or blue.sum()<=50:
@@ -123,7 +143,7 @@ def main():
                             owners[0].transform.position=Vector3(0,0,-5);objects[1].transform.position=Vector3(.4,0,0)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1;assert targets[0].resize(53,29)
                         changed=frame;ticket=None
-                    if frame>180:raise AssertionError('Shared camera audit timed out')
+                    if frame-changed>180:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()
             if failures:raise failures[0]

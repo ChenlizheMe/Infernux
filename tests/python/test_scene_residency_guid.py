@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from infernux.engine.scene_manager import SceneFileManager, _LoadedSceneDocument
-from infernux.engine.undo import AdditiveSceneResidencyCommand
+from tests.python.test_play_enter_recovery import authoring_project, complete_transition
 
 
 class _SceneAssetDatabase:
@@ -137,37 +140,28 @@ def test_scene_move_updates_io_path_without_changing_residency_identity(tmp_path
     assert binding.resource_path == destination
 
 
-def test_additive_residency_history_replays_guid_not_path():
-    calls = []
+def test_additive_open_queues_without_archiving_scene_navigation(tmp_path, monkeypatch):
+    path = tmp_path / "Additive.scene"
+    path.write_text("{}", encoding="utf-8")
+    manager = SceneFileManager()
+    manager.set_asset_database(_SceneAssetDatabase("additive-guid", str(path.resolve())))
+    monkeypatch.setattr(manager, "_can_replace_scene", lambda: True)
+    monkeypatch.setattr(manager, "_is_play_mode", lambda: False)
+    monkeypatch.setattr(manager, "_is_under_assets", lambda _: True)
+    monkeypatch.setattr(manager, "_resolve_scene_asset_draft", lambda *_: True)
+    monkeypatch.setattr(manager, "_set_scene_load_state", lambda **_: None)
 
-    class _SceneFiles:
-        def open_scene_additive_guid(self, guid, *, record_history):
-            calls.append(("open", guid, record_history))
-            return True
+    def forbidden_archive(*_args, **_kwargs):
+        raise AssertionError("Additive opening must not archive or record scene navigation")
 
-        def request_unload_scene_guid(self, guid):
-            calls.append(("unload", guid))
-            return True
-
-    command = AdditiveSceneResidencyCommand(
-        _SceneFiles(),
-        "scene-guid",
-        "Open Scene Additively",
-    )
-
-    command.execute()
-    command.undo()
-    command.redo()
-
-    assert calls == [
-        ("open", "scene-guid", False),
-        ("unload", "scene-guid"),
-        ("open", "scene-guid", False),
-    ]
+    monkeypatch.setattr(manager, "_stage_scene_navigation", forbidden_archive, raising=False)
+    monkeypatch.setattr(manager, "_archive_active_scene", forbidden_archive, raising=False)
+    assert manager.open_scene_additive(str(path))
+    assert manager._deferred_additive_guid == "additive-guid"
 
 
 @pytest.mark.parametrize("native_active_moved_early", [False, True])
-def test_additive_undo_rebinds_active_document_without_placeholder(
+def test_unload_rebinds_active_document_without_placeholder(
     scene, tmp_path, monkeypatch, native_active_moved_early
 ):
     from infernux.engine.interaction import DocumentRegistry
@@ -211,7 +205,7 @@ def test_additive_undo_rebinds_active_document_without_placeholder(
     if native_active_moved_early:
         native.set_active_scene(scene)
 
-    AdditiveSceneResidencyCommand(manager, "additive-guid", "Open Scene Additively").undo()
+    assert manager.request_unload_scene_guid("additive-guid")
     manager.poll_deferred_load()
 
     assert native.get_active_scene().world_id == scene.world_id
@@ -222,56 +216,98 @@ def test_additive_undo_rebinds_active_document_without_placeholder(
     assert registry.get(additive_id) is None
 
 
-def test_play_stop_restores_additive_scene_and_editor_document(scene, tmp_path):
+def test_play_stop_restores_additive_scene_and_editor_document(authoring_project, request):
     from infernux.engine.interaction import DocumentRegistry
-    from infernux.engine.play_mode import PlayModeManager
-    from infernux.lib import SceneManager
+    from infernux.engine.undo import SetPropertyCommand, UndoManager
+    from infernux.lib import SceneManager, _Infernux
+    from infernux.scene import LoadSceneMode, SceneManager as ScriptSceneManager
 
+    state = authoring_project
+    scene = state.scene
     native = SceneManager.instance()
-    primary = tmp_path / "Primary.scene"
-    additive_path = tmp_path / "Additive.scene"
-    primary.write_text("{}", encoding="utf-8")
-    additive_path.write_text("{}", encoding="utf-8")
-
-    class Database:
-        def get_guid_from_path(self, path):
-            return {
-                str(primary.resolve()): "primary-guid",
-                str(additive_path.resolve()): "additive-guid",
-            }.get(str(path), "")
-
-        def get_path_from_guid(self, guid):
-            return {
-                "primary-guid": str(primary.resolve()),
-                "additive-guid": str(additive_path.resolve()),
-            }.get(str(guid), "")
-
-    database = Database()
-    files = SceneFileManager()
-    files.set_asset_database(database)
-    primary_id = files._replace_scene_document(
-        kind="scene", resource_path=str(primary), title="Primary", dirty=False
-    ).document_id
+    files = state.files
+    database = state.manager._asset_database
+    primary_id = files.document_id
+    additive_path = state.path.with_name("Additive.scene")
     additive = native.create_scene("Additive")
+    additive.create_game_object("Authored additive owner")
+    additive_path.write_text(additive.serialize_asset(), encoding="utf-8")
+    imported = database.import_asset(str(additive_path))
+    assert imported, imported.error
     additive_id = files.register_loaded_scene(additive, str(additive_path))
-    files.activate_loaded_scene(additive)
-    play = PlayModeManager()
-    play.set_asset_database(database)
-    play._save_scene_state()
+    assert files.activate_loaded_scene(additive)
+    runtime_path = state.path.with_name("Runtime.scene")
+    runtime_source = native.create_scene("Runtime")
+    runtime_source.create_game_object("Runtime-only owner")
+    runtime_path.write_text(runtime_source.serialize_asset(), encoding="utf-8")
+    native.unload_scene(runtime_source)
+    imported_runtime = database.import_asset(str(runtime_path))
+    assert imported_runtime, imported_runtime.error
+    settings = Path(database.project_root) / "ProjectSettings" / "BuildSettings.json"
+    previous_settings = settings.read_bytes() if settings.exists() else None
+    request.addfinalizer(lambda: settings.write_bytes(previous_settings) if previous_settings is not None
+                         else settings.unlink(missing_ok=True))
+    settings.write_text(json.dumps({"scene_guids": [imported_runtime.guid]}), encoding="utf-8")
 
-    native.unload_scene(additive)
-    runtime = native.create_scene("Runtime")
-    native.set_active_scene(runtime)
-    runtime_world_id = int(runtime.world_id)
-    assert play._restore_loaded_scenes_after_play()
+    undo = UndoManager.instance()
+    owner = scene.find("AuthorEnterWitness")
+    assert undo.execute(SetPropertyCommand(owner, "name", owner.name, "Edited author", "Rename authored owner"))
+    registry = DocumentRegistry.instance()
+    documents = {identity: registry.require(identity) for identity in (primary_id, additive_id)}
+    revisions = {identity: (document.revision, document.saved_revision) for identity, document in documents.items()}
+    epochs = {identity: undo.capture_document_scene_epochs(identity) for identity in documents}
+    assert all(epochs.values())
+    edit_journal = undo.edit_action_journal
+    entries = tuple(edit_journal._entries)
+    assert entries
+    play = state.manager
+    assert play.enter_play_mode()
+    complete_transition(state)
+    assert play.is_playing
+    runtime_identity = int(native._runtime_world_ids[0])
+    with _Infernux._RuntimeWorldScope(runtime_identity):
+        runtime_additive = native.get_scene("Additive")
+        assert runtime_additive is not None and runtime_additive is not additive
+        runtime_world_id = int(runtime_additive.world_id)
+        assert ScriptSceneManager.load_scene(str(runtime_path), mode=LoadSceneMode.ADDITIVE)
+    deadline = time.monotonic() + 15
+    while True:
+        state.host.tick(0.0)
+        with _Infernux._RuntimeWorldScope(runtime_identity):
+            if not ScriptSceneManager.is_scene_load_pending():
+                runtime = native.get_scene("Runtime")
+                assert runtime is not None and runtime.find("Runtime-only owner") is not None
+                loaded_runtime_world = int(runtime.world_id)
+                ScriptSceneManager.unload_scene(runtime)
+                assert native.get_scene_by_world_id(loaded_runtime_world) is None
+                break
+        assert time.monotonic() < deadline, "Runtime additive load did not complete"
+        time.sleep(0.001)
+    assert {identity: undo.capture_document_scene_epochs(identity) for identity in documents} == epochs
+    assert tuple(edit_journal._entries) == entries
+    assert play.exit_play_mode()
+    complete_transition(state)
+    assert play.is_edit_mode
+    assert not native._runtime_world_ids
+    assert native.get_scene_by_world_id(scene.world_id) is scene
+    assert scene.find("Edited author") is owner
 
     restored = files.scene_for_document(additive_id)
-    assert restored is not None
+    assert restored is additive
     # The runtime Scene is destroyed by restoration.  Retain its scalar ID
     # before the transition rather than dereferencing a retired pybind wrapper.
     assert restored.world_id != runtime_world_id
     assert files.document_id == additive_id
     assert native.get_active_scene().world_id == restored.world_id
     assert files.scene_for_document(primary_id).world_id == scene.world_id
-    assert DocumentRegistry.instance().require(additive_id).key.identity == "additive-guid"
-    assert files._binding_for_document(additive_id).asset_guid == "additive-guid"
+    assert registry.require(additive_id).key.identity == imported.guid
+    assert files._binding_for_document(additive_id).asset_guid == imported.guid
+    assert {identity: undo.capture_document_scene_epochs(identity) for identity in documents} == epochs
+    assert {identity: (document.revision, document.saved_revision) for identity, document in documents.items()} == revisions
+    assert undo.edit_action_journal is edit_journal
+    assert tuple(edit_journal._entries) == entries
+    assert undo.undo_description == "Rename authored owner"
+    undo.undo()
+    assert owner.name == "AuthorEnterWitness"
+    undo.redo()
+    assert owner.name == "Edited author"

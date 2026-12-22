@@ -230,6 +230,7 @@ std::vector<Transform *> SkinnedMeshRenderer::GetBones() const
     std::vector<Transform *> result;
     if (m_skeleton) {
         const auto bones = m_skeleton->GetBones();
+        result.reserve(m_skinBoneNodes.size());
         for (auto node : m_skinBoneNodes)
             result.push_back(bones.at(node));
     }
@@ -321,6 +322,7 @@ SkinnedMeshRenderer::GetSkeletonNodeWorldMatrices(const std::vector<std::string>
     if (!m_skeleton)
         throw std::logic_error("SkinnedMeshRenderer has no owning skeleton");
     std::vector<glm::mat4> matrices;
+    matrices.reserve(nodeNames.size());
     for (const auto &name : nodeNames) {
         auto *bone = m_skeleton->GetBoneTransform(name);
         if (!bone)
@@ -515,19 +517,40 @@ void SkinnedMeshRenderer::ClearAnimationBlend()
 
 void SkinnedMeshRenderer::SubmitPoseStack(const std::vector<PoseStackLayer> &layers)
 {
-    std::vector<std::shared_ptr<const InxSkinnedMesh>> sources;
-    sources.reserve(layers.size());
-    for (size_t index = 0; index < layers.size(); ++index) {
-        const auto &layer = layers[index];
-        if (index < m_poseStack.size() && index < m_poseStackAnimationSources.size() &&
-            layer.sourceModelGuid == m_poseStack[index].sourceModelGuid && m_poseStackAnimationSources[index]) {
-            sources.push_back(m_poseStackAnimationSources[index]);
-        } else {
-            sources.push_back(LoadCompatibleAnimationSource(layer.sourceModelGuid, layer.takeName));
+    const bool anyExternalSource = std::any_of(
+        layers.begin(), layers.end(), [](const PoseStackLayer &layer) { return !layer.sourceModelGuid.empty(); });
+    if (!anyExternalSource) {
+        m_poseStackAnimationSources.clear();
+    } else {
+        bool reuseSources = layers.size() == m_poseStack.size() && m_poseStackAnimationSources.size() == layers.size();
+        if (reuseSources) {
+            for (size_t index = 0; index < layers.size(); ++index) {
+                if (layers[index].sourceModelGuid != m_poseStack[index].sourceModelGuid ||
+                    (!layers[index].sourceModelGuid.empty() && !m_poseStackAnimationSources[index])) {
+                    reuseSources = false;
+                    break;
+                }
+            }
+        }
+        if (!reuseSources) {
+            std::vector<std::shared_ptr<const InxSkinnedMesh>> sources;
+            sources.reserve(layers.size());
+            for (size_t index = 0; index < layers.size(); ++index) {
+                const auto &layer = layers[index];
+                if (layer.sourceModelGuid.empty()) {
+                    sources.push_back(nullptr);
+                } else if (index < m_poseStack.size() && index < m_poseStackAnimationSources.size() &&
+                           layer.sourceModelGuid == m_poseStack[index].sourceModelGuid &&
+                           m_poseStackAnimationSources[index]) {
+                    sources.push_back(m_poseStackAnimationSources[index]);
+                } else {
+                    sources.push_back(LoadCompatibleAnimationSource(layer.sourceModelGuid, layer.takeName));
+                }
+            }
+            m_poseStackAnimationSources = std::move(sources);
         }
     }
     m_poseStack = layers;
-    m_poseStackAnimationSources = std::move(sources);
     m_usePoseStack = true;
     // Keep a representative active take name so inspector/UI reflect playback.
     if (!layers.empty()) {
@@ -535,7 +558,8 @@ void SkinnedMeshRenderer::SubmitPoseStack(const std::vector<PoseStackLayer> &lay
         for (const auto &ly : layers)
             if (!ly.additive && ly.weight * ly.groupWeight > dominant->weight * dominant->groupWeight)
                 dominant = &ly;
-        m_activeTakeName = dominant->takeName;
+        if (m_activeTakeName != dominant->takeName)
+            m_activeTakeName = dominant->takeName;
         m_runtimeAnimationTime = dominant->timeSeconds;
     }
     RefreshRuntimeSkinnedMesh();
@@ -612,6 +636,14 @@ void SkinnedMeshRenderer::OnMeshAssetEvent(const std::string &guid, AssetEvent e
 
 void SkinnedMeshRenderer::UpdateAnimationDependencies()
 {
+    const auto &geometry = GetSourceModelGuid();
+    const bool hasPoseStackSource =
+        std::any_of(m_poseStack.begin(), m_poseStack.end(),
+                    [](const PoseStackLayer &layer) { return !layer.sourceModelGuid.empty(); });
+    if (m_animationSourceGuid.empty() && m_blendAnimationSourceGuid.empty() && !hasPoseStackSource &&
+        m_animationDependencies.empty() && geometry == m_dependencyGeometryGuid)
+        return;
+
     std::unordered_set<std::string> sources;
     const auto add = [&](const std::string &guid) {
         if (!guid.empty())
@@ -621,7 +653,6 @@ void SkinnedMeshRenderer::UpdateAnimationDependencies()
     add(m_blendAnimationSourceGuid);
     for (const auto &layer : m_poseStack)
         add(layer.sourceModelGuid);
-    const auto &geometry = GetSourceModelGuid();
     if (sources == m_animationDependencies && geometry == m_dependencyGeometryGuid)
         return;
     auto &graph = AssetDependencyGraph::Instance();
@@ -741,7 +772,10 @@ void SkinnedMeshRenderer::RefreshRuntimeSkinnedMesh(bool evaluateAnimation)
         m_animationSourceModel = LoadCompatibleAnimationSource(m_animationSourceGuid, m_activeTakeName);
     if (!m_blendAnimationSourceGuid.empty() && !m_blendAnimationSourceModel && !m_blendTakeName.empty())
         m_blendAnimationSourceModel = LoadCompatibleAnimationSource(m_blendAnimationSourceGuid, m_blendTakeName);
-    if (m_usePoseStack && m_poseStackAnimationSources.size() != m_poseStack.size()) {
+    const bool hasPoseStackExternalSource =
+        m_usePoseStack && std::any_of(m_poseStack.begin(), m_poseStack.end(),
+                                      [](const PoseStackLayer &layer) { return !layer.sourceModelGuid.empty(); });
+    if (hasPoseStackExternalSource && m_poseStackAnimationSources.size() != m_poseStack.size()) {
         m_poseStackAnimationSources.clear();
         m_poseStackAnimationSources.reserve(m_poseStack.size());
         for (const auto &layer : m_poseStack)
@@ -751,10 +785,64 @@ void SkinnedMeshRenderer::RefreshRuntimeSkinnedMesh(bool evaluateAnimation)
 
     std::shared_ptr<const EvaluatedSkinPose> nextPose;
     if (m_usePoseStack) {
-        // AnimationTree path: N-way weighted + additive + masked blend.
-        // Not cached (the stack changes most frames); built fresh each refresh.
-        nextPose = std::make_shared<const EvaluatedSkinPose>(
-            target->EvaluatePoseStack(m_poseStack, m_poseStackAnimationSources));
+        if (m_poseStack.size() == 1) {
+            const auto &layer0 = m_poseStack.front();
+            const float effWeight = glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
+            if (!layer0.additive && layer0.boneMask.empty() && layer0.blendGroup.empty() &&
+                effWeight >= 1.0f - kEpsilon) {
+                const InxSkinnedMesh *src0 = !m_poseStackAnimationSources.empty() && m_poseStackAnimationSources.front()
+                                                 ? m_poseStackAnimationSources.front().get()
+                                                 : target.get();
+                SkinnedSampleRequest request;
+                request.takeName = layer0.takeName;
+                request.timeSeconds = layer0.timeSeconds;
+                request.loop = layer0.loop;
+                nextPose = target->GetOrBuildEvaluatedPose(request, src0, nullptr);
+            }
+        } else if (m_poseStack.size() == 2) {
+            const auto &layer0 = m_poseStack[0];
+            const auto &layer1 = m_poseStack[1];
+            const float effWeight0 = glm::clamp(layer0.weight, 0.0f, 1.0f) * glm::clamp(layer0.groupWeight, 0.0f, 1.0f);
+            const float effWeight1 = glm::clamp(layer1.weight, 0.0f, 1.0f) * glm::clamp(layer1.groupWeight, 0.0f, 1.0f);
+            const float totalWeight = effWeight0 + effWeight1;
+            if (!layer0.additive && layer0.boneMask.empty() && layer0.blendGroup.empty() && !layer1.additive &&
+                layer1.boneMask.empty() && layer1.blendGroup.empty() && totalWeight >= 1.0f - kEpsilon &&
+                (effWeight0 <= kEpsilon || effWeight1 <= kEpsilon ||
+                 (!layer0.takeName.empty() && !layer1.takeName.empty()))) {
+                const InxSkinnedMesh *src0 = m_poseStackAnimationSources.size() > 0 && m_poseStackAnimationSources[0]
+                                                 ? m_poseStackAnimationSources[0].get()
+                                                 : target.get();
+                const InxSkinnedMesh *src1 = m_poseStackAnimationSources.size() > 1 && m_poseStackAnimationSources[1]
+                                                 ? m_poseStackAnimationSources[1].get()
+                                                 : target.get();
+                SkinnedSampleRequest request;
+                if (effWeight0 <= kEpsilon) {
+                    request.takeName = layer1.takeName;
+                    request.timeSeconds = layer1.timeSeconds;
+                    request.loop = layer1.loop;
+                    nextPose = target->GetOrBuildEvaluatedPose(request, src1, nullptr);
+                } else {
+                    request.takeName = layer0.takeName;
+                    request.timeSeconds = layer0.timeSeconds;
+                    request.loop = layer0.loop;
+                    if (effWeight1 > kEpsilon && !layer1.takeName.empty()) {
+                        request.blendTakeName = layer1.takeName;
+                        request.blendTimeSeconds = layer1.timeSeconds;
+                        request.blendWeight = effWeight1 / totalWeight;
+                        request.blendLoop = layer1.loop;
+                    }
+                    nextPose = target->GetOrBuildEvaluatedPose(request, src0, src1);
+                }
+            }
+        }
+        if (!nextPose) {
+            thread_local std::vector<SkinnedNodePose> s_poseStackLocals;
+            target->EvaluatePoseStackLocalPoses(m_poseStack, m_poseStackAnimationSources, s_poseStackLocals);
+            m_skeleton->ApplySampledLocalPoses(s_poseStackLocals);
+            if (modelChanged)
+                SceneManager::Instance().NotifyMeshRendererChanged(this);
+            return;
+        }
     } else {
         SkinnedSampleRequest request;
         request.takeName = m_activeTakeName;
@@ -774,6 +862,34 @@ void SkinnedMeshRenderer::CommitRuntimeSkinPoseHistory()
 {
     if (m_skinPoseHistory.CommitFrame())
         SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+}
+
+void SkinnedMeshRenderer::SetMorphTargetWeight(size_t index, float weight)
+{
+    if (index >= m_morphTargetWeights.size())
+        m_morphTargetWeights.resize(index + 1, 0.0f);
+    if (std::abs(m_morphTargetWeights[index] - weight) <= kEpsilon)
+        return;
+    m_morphTargetWeights[index] = weight;
+    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+}
+
+float SkinnedMeshRenderer::GetMorphTargetWeight(size_t index) const noexcept
+{
+    return index < m_morphTargetWeights.size() ? m_morphTargetWeights[index] : 0.0f;
+}
+
+void SkinnedMeshRenderer::SetMorphTargetWeights(const std::vector<float> &weights)
+{
+    if (m_morphTargetWeights == weights)
+        return;
+    m_morphTargetWeights = weights;
+    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+}
+
+bool SkinnedMeshRenderer::IsGpuSkinningEligible() const noexcept
+{
+    return m_runtimeModel != nullptr && m_runtimeModel->IsValid() && m_skeleton != nullptr;
 }
 
 nlohmann::json SkinnedMeshRenderer::SerializeDocument() const

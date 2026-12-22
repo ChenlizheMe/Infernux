@@ -7,6 +7,7 @@ validate the packaged product before importing the engine runtime.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from enum import Enum
 import os
@@ -548,7 +549,7 @@ class RuntimeProductManifest:
 class PlayerRuntimeAssetCatalog:
     """Immutable Player view of build-authored runtime asset identities.
 
-    Content paths come from the unpacked ``Content.inxpkg`` index. Identity
+    Content paths identify entries in the mounted ``Content.inxpkg``. Identity
     queries stay in memory; payload loaders report file availability.
     """
 
@@ -561,6 +562,7 @@ class PlayerRuntimeAssetCatalog:
     _source_paths_by_guid: Mapping[str, str]
     _source_extensions_by_guid: Mapping[str, str]
     _package_directories: Mapping[str, str]
+    _package_files: tuple[str, ...]
     _scene_paths_by_guid: Mapping[str, str]
     _source_identity_by_guid: Mapping[str, tuple[object, ...]]
     _content_roots: tuple[str, ...]
@@ -752,6 +754,10 @@ class PlayerRuntimeAssetCatalog:
             _source_paths_by_guid=MappingProxyType(source_paths_by_guid),
             _source_extensions_by_guid=MappingProxyType(source_extensions_by_guid),
             _package_directories=MappingProxyType({key: physical(path) for key, path in package_directories.items()}),
+            _package_files=tuple(sorted(
+                (physical(path) for path in content_artifact_paths if path.casefold().startswith("packages/")),
+                key=os.path.normcase,
+            )),
             _scene_paths_by_guid=MappingProxyType({guid: physical(path) for guid, path in scene_paths_by_guid.items()}),
             _source_identity_by_guid=MappingProxyType(source_identity_by_guid),
             _content_roots=(root,),
@@ -823,6 +829,10 @@ class PlayerRuntimeAssetCatalog:
             _scene_paths_by_guid=add_selected(self._scene_paths_by_guid, incoming._scene_paths_by_guid),
             _source_identity_by_guid=add_selected(self._source_identity_by_guid, incoming._source_identity_by_guid),
             _package_directories=MappingProxyType(directories | self._package_directories),
+            _package_files=tuple(sorted(
+                (*self._package_files, *(path for path in incoming._package_files if path in added_paths)),
+                key=os.path.normcase,
+            )),
             _content_roots=(*self._content_roots, incoming.project_root),
             additional_scene_guids=(
                 *self.additional_scene_guids, *sorted(new_guids & incoming._scene_paths_by_guid.keys())
@@ -943,8 +953,26 @@ class PlayerRuntimeAssetCatalog:
         key = runtime_path.casefold()
         if not key.startswith("packages/"):
             return None
-        directory = allow_directory and key in self._package_directories
-        return self._package_directories[key] if directory else self._asset_paths.get(key)
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, mounted_project_vfs
+
+        directory = self._package_directories.get(key) if allow_directory else None
+        if directory is not None:
+            if mounted_project_vfs(directory) is not None:
+                _materialize_project_files(self._files_in_package_directory(directory))
+            return directory
+        path = self._asset_paths.get(key)
+        if path is not None and mounted_project_vfs(path) is not None:
+            _materialize_project_files((path,))
+        return path
+
+    def _files_in_package_directory(self, directory: str) -> Iterator[str]:
+        prefix = os.path.normcase(directory + os.sep)
+        first = bisect_left(self._package_files, prefix, key=os.path.normcase)
+        for index in range(first, len(self._package_files)):
+            path = self._package_files[index]
+            if not os.path.normcase(path).startswith(prefix):
+                break
+            yield path
 
     def resolve_scene(self, scene_guid: str) -> Optional[str]:
         return self._scene_paths_by_guid.get(str(scene_guid))

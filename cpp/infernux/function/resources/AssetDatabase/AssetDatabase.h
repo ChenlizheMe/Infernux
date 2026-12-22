@@ -2,6 +2,7 @@
 
 #include <core/threading/JobSystem.h>
 #include <core/types/InxFwdType.h>
+#include <function/renderer/shader/ShaderDiagnostic.h>
 #include <function/resources/AssetDatabase/AssetIndex.h>
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetImporter/ImporterRegistry.h>
@@ -14,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -64,6 +66,7 @@ struct AssetMutationResult
     uint64_t queryGeneration = 0;
     std::string authoredMetadataGuid;
     std::optional<AtomicFileState> observedMetadata;
+    std::vector<ShaderDiagnostic> shaderDiagnostics;
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -82,6 +85,19 @@ struct AssetCatalogEntry
     std::string importError;
 };
 
+struct RefreshedShaderSource
+{
+    std::string guid;
+    std::string path;
+    std::string previousPath;
+};
+
+struct ShaderSourceMetadata
+{
+    std::string guid, path, shaderId, stage, domain;
+    bool hidden = false;
+};
+
 class AssetCatalogSnapshot final
 {
   public:
@@ -94,11 +110,17 @@ class AssetCatalogSnapshot final
     {
         return m_directories;
     }
+    /// Secondary Surface candidates also exist in Player snapshots without editor directories.
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>> &GetRaySurfaceSources() const noexcept
+    {
+        return m_raySurfaceSources;
+    }
 
   private:
     friend class AssetDatabase;
     uint64_t m_generation = 0;
     std::unordered_map<std::string, std::vector<AssetCatalogEntry>> m_directories;
+    std::vector<std::pair<std::string, std::string>> m_raySurfaceSources;
 };
 
 /**
@@ -127,7 +149,34 @@ class AssetCatalogSnapshot final
  */
 class AssetDatabase : public NativeLifetimeOwner
 {
+    struct QuerySnapshot;
+
   public:
+    class ShaderCatalog
+    {
+      public:
+        [[nodiscard]] const std::string &GetProjectRoot() const noexcept
+        {
+            return m_projectRoot;
+        }
+        [[nodiscard]] std::string GetGuidFromPath(const std::string &path) const;
+        [[nodiscard]] std::string GetPathFromGuid(const std::string &guid) const;
+        [[nodiscard]] std::string FindShaderPathById(const std::string &id, const std::string &stage) const;
+        [[nodiscard]] std::shared_ptr<const AssetCatalogSnapshot> GetCatalogSnapshot() const;
+        [[nodiscard]] uint64_t GetGeneration() const noexcept;
+        [[nodiscard]] std::vector<ShaderSourceMetadata> GetSourceMetadata() const;
+
+      private:
+        friend class AssetDatabase;
+        ShaderCatalog(std::string root, std::shared_ptr<const QuerySnapshot> query)
+            : m_projectRoot(std::move(root)), m_query(std::move(query))
+        {
+        }
+        std::string m_projectRoot;
+        std::shared_ptr<const QuerySnapshot> m_query;
+    };
+
+    [[nodiscard]] ShaderCatalog CaptureShaderCatalog() const;
     AssetDatabase();
     ~AssetDatabase();
 
@@ -164,6 +213,11 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Schedule filesystem enumeration and fingerprint collection.
     /// The worker never mutates AssetDatabase, metadata, or dependency state.
     void BeginRefresh();
+    /// First editor scan publishes repairable shader drafts as failed imports.
+    void BeginEditorStartupRefresh();
+    [[nodiscard]] std::vector<ShaderDiagnostic> TakeEditorStartupShaderDiagnostics();
+    [[nodiscard]] std::vector<RefreshedShaderSource> TakeRefreshedShaderSources();
+    [[nodiscard]] bool HasEditorRefreshWork() const;
     [[nodiscard]] FrameWorkSource GetCatalogWorkSource(FrameWorkOwner &owner);
 
     /// @brief Advance scan, worker import, and owner commit without blocking.
@@ -219,7 +273,7 @@ class AssetDatabase : public NativeLifetimeOwner
         std::function<void(std::string_view, const AssetMutationResult &, uint64_t, std::optional<float>)>;
     /// Prepare one external revision on the catalog worker and commit at the owner safe point.
     bool BeginWatcherImport(const std::string &path, WatcherImportReady ready, WatcherImportFinished finished,
-                            bool metadataOnly = false);
+                            bool metadataOnly = false, bool retrySourceFailure = false);
     void CompletePendingWatcherImport();
     [[nodiscard]] bool IsWatcherImportPending() const noexcept;
     using ModelReimportPublished = std::function<void(const AssetMutationResult &, uint64_t, std::optional<float>)>;
@@ -271,6 +325,10 @@ class AssetDatabase : public NativeLifetimeOwner
     /// Unlike the authoring alias resolver, this reads only the published index.
     [[nodiscard]] std::string GetGuidFromCatalogPath(const std::string &path) const;
 
+    /// Resolve an engine resource relative to its registered immutable roots.
+    /// Uses the published catalog; never searches parent directories or imports files.
+    [[nodiscard]] std::string GetPackagedResourceGuid(const std::string &relativePath) const;
+
     /// @brief Resolve the current mutable location of an authoritative GUID.
     /// Returns empty when the referenced asset is missing.
     [[nodiscard]] std::string GetPathFromGuid(const std::string &guid) const;
@@ -285,6 +343,9 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Get all GUIDs
     [[nodiscard]] std::vector<std::string> GetAllGuids() const;
 
+    /// Script identities from one published catalog; includes cooked bytecode.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> GetScriptGuidPaths() const;
+
     /// @brief Get all asset paths from one published database generation.
     [[nodiscard]] std::vector<std::string> GetAllAssetPaths() const;
 
@@ -295,6 +356,12 @@ class AssetDatabase : public NativeLifetimeOwner
     [[nodiscard]] std::string GetImportError(const std::string &guid) const;
     [[nodiscard]] std::vector<AssetCatalogEntry> GetImportFailures() const;
     void ReportAssetLoadFailure(const std::string &guid, const std::string &error);
+    /// Record a current runtime decode/publication failure for one identity.
+    void ReportRuntimeLoadFailure(const std::string &guid, const std::string &error);
+    /// Retire a recorded runtime failure after a successful load or repair.
+    bool ClearRuntimeLoadFailure(const std::string &guid);
+    /// Clear runtime failures of every asset that depends on this identity.
+    void ClearRuntimeLoadFailuresForDependents(const std::string &guid);
 
     /// @brief Published query snapshot generation and asset count.
     [[nodiscard]] uint64_t GetQueryGeneration() const;
@@ -411,6 +478,27 @@ class AssetDatabase : public NativeLifetimeOwner
     {
         return m_lastRefreshImportMilliseconds;
     }
+    struct ImportProfile
+    {
+        std::string path;
+        ResourceType resourceType = ResourceType::DefaultText;
+        size_t wave = 0;
+        uint64_t sourceBytes = 0;
+        uint64_t storageBytes = 0;
+        double admittedMilliseconds = 0.0;
+        double workerStartMilliseconds = 0.0;
+        double sourceMilliseconds = 0.0;
+        double importerMilliseconds = 0.0;
+        double validationMilliseconds = 0.0;
+        double stageSubmitMilliseconds = 0.0;
+        double workerEndMilliseconds = 0.0;
+        double completionObservedMilliseconds = 0.0;
+        bool succeeded = false;
+    };
+    [[nodiscard]] const std::vector<ImportProfile> &GetLastRefreshImportProfile() const noexcept
+    {
+        return m_lastRefreshImportProfile;
+    }
     [[nodiscard]] double GetLastRefreshIndexBuildMilliseconds() const noexcept
     {
         return m_lastRefreshIndexBuildMilliseconds;
@@ -466,6 +554,7 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Resolve the deterministic project-local runtime CPU artifact path.
     /// Returns empty for resource types that do not produce a runtime artifact.
     [[nodiscard]] std::string GetRuntimeArtifactPath(const std::string &guid, ResourceType type) const;
+    [[nodiscard]] std::string GetSceneMeshArtifactPath(const std::string &key) const;
     [[nodiscard]] std::string GetSkinnedMeshArtifactPath(const std::string &guid) const;
 
     [[nodiscard]] bool IsStagingRuntimeArtifact(const std::string &guid, ResourceType type) const noexcept;
@@ -482,10 +571,11 @@ class AssetDatabase : public NativeLifetimeOwner
     // ========================================================================
 
     /// @brief Read exact source bytes without platform newline translation.
-    bool ReadFile(const std::string &filePath, std::vector<char> &content) const;
+    static bool ReadFile(const std::string &filePath, std::vector<char> &content);
 
     /// @brief Find shader file path by shader_id
     [[nodiscard]] std::string FindShaderPathById(const std::string &shaderId, const std::string &shaderType) const;
+    [[nodiscard]] std::string FindShaderGuidById(const std::string &shaderId, const std::string &shaderType) const;
 
     /// @brief Get resource type by file extension
     [[nodiscard]] ResourceType GetResourcesType(const std::string &extensionName) const;
@@ -506,6 +596,8 @@ class AssetDatabase : public NativeLifetimeOwner
     {
         std::vector<AssetScanRoot> roots;
         std::string assetIndexPath;
+        std::string transactionJournalPath;
+        std::string projectRoot;
         std::string normalizedProjectRoot;
         uint64_t expectedQueryGeneration = 0;
     };
@@ -518,6 +610,7 @@ class AssetDatabase : public NativeLifetimeOwner
         AssetFileFingerprint source;
         AssetFileFingerprint meta;
         bool readOnly = false;
+        bool reusableIndexEntry = false;
     };
 
     struct AssetScanArtifact
@@ -532,13 +625,15 @@ class AssetDatabase : public NativeLifetimeOwner
 
     struct PendingAssetScan
     {
-        explicit PendingAssetScan(uint64_t generation) : expectedQueryGeneration(generation)
+        PendingAssetScan(uint64_t generation, bool allowShaderDrafts)
+            : expectedQueryGeneration(generation), allowShaderDrafts(allowShaderDrafts)
         {
         }
 
         std::optional<AssetScanArtifact> artifact;
         std::exception_ptr failure;
         uint64_t expectedQueryGeneration = 0;
+        bool allowShaderDrafts = false;
     };
 
     struct CachedFileState
@@ -579,15 +674,19 @@ class AssetDatabase : public NativeLifetimeOwner
 
     struct WorkerImport
     {
+        std::unique_ptr<ImportProfile> profile;
         size_t assetIndex = 0;
         AssetImporter *importer = nullptr;
         ImportRequest request;
         AssetFileFingerprint expectedSource;
         std::optional<ImportArtifact> artifact;
-        std::shared_ptr<FrameCpuStorageClaim> storage;
         std::optional<DocumentTransactionEntry> stagedTexture;
         std::shared_ptr<DocumentWriteTicket> stageWrite;
         std::exception_ptr stageFailure;
+        std::vector<DocumentTransactionEntry> coldModelWrites;
+        size_t coldModelWriteCursor = 0;
+        std::exception_ptr coldModelPreparationFailure;
+        std::exception_ptr coldModelStageFailure;
         std::string error;
         std::thread::id producerThread;
         std::optional<size_t> skeletonDependency;
@@ -625,6 +724,8 @@ class AssetDatabase : public NativeLifetimeOwner
         uint64_t textureWorkingBytes = 0;
         std::string texturePlanningError;
         std::string error;
+        std::vector<ShaderDiagnostic> shaderDiagnostics;
+        bool allowShaderDrafts = false;
         std::thread::id producerThread;
 
         [[nodiscard]] uint64_t SidecarWorkspace() const noexcept
@@ -760,15 +861,23 @@ class AssetDatabase : public NativeLifetimeOwner
 
     using RuntimeArtifactRoots = std::unordered_map<std::string, std::string>;
 
+    struct RuntimeContentMount
+    {
+        ~RuntimeContentMount();
+        std::string mountId;
+    };
+    using RuntimeContentMounts = std::vector<std::shared_ptr<RuntimeContentMount>>;
+
     struct QuerySnapshot
     {
         uint64_t generation = 0;
         std::unordered_map<std::string, std::string> guidToPath;
         std::unordered_map<std::string, std::string> pathToGuid;
         std::unordered_map<std::string, std::shared_ptr<const InxResourceMeta>> metas;
-        std::unordered_map<std::string, std::string> shaderPaths;
+        std::unordered_map<std::string, std::string> shaderGuids;
         std::unordered_map<std::string, std::string> importErrors;
         std::shared_ptr<const RuntimeArtifactRoots> runtimeArtifactRoots;
+        std::shared_ptr<const RuntimeContentMounts> runtimeContentMounts;
         std::shared_ptr<const AssetCatalogSnapshot> catalog;
     };
 
@@ -821,7 +930,25 @@ class AssetDatabase : public NativeLifetimeOwner
         std::vector<WorkerMetadataOutput> metadataOutputs;
         std::unordered_set<std::string> stagedTextureGuids;
         std::vector<size_t> importWave;
-        uint64_t importStorageWaitBytes = 0;
+        bool coldModelStaging = false;
+        std::vector<size_t> coldModelReady;
+        size_t coldModelReadyCursor = 0;
+        struct ModelStageReceipt
+        {
+            size_t workerIndex = 0;
+            std::shared_ptr<DocumentWriteTicket> ticket;
+        };
+        std::array<ModelStageReceipt, 2> coldModelStages;
+        uint64_t coldModelStageBytes = 0;
+        // Fixed after ImportPrepare. Only the completion mutex publishes worker
+        // results to the synchronous drain; metadata publication stays owner-only.
+        std::mutex importCompletionMutex;
+        std::condition_variable importCompletionChanged;
+        std::vector<uint8_t> importWorkerFinished;
+        uint32_t importCompletedCount = 0;
+        uint32_t importObservedCount = 0;
+        bool profileImports = false;
+        size_t importProfileWave = 0;
         std::exception_ptr metadataWriteFailure;
         std::exception_ptr indexBuildFailure;
         std::optional<AssetIndex> builtAssetIndex;
@@ -848,6 +975,7 @@ class AssetDatabase : public NativeLifetimeOwner
         std::chrono::steady_clock::time_point metadataWriteStarted;
         size_t metadataIdentityCursor = 0;
         std::unordered_map<std::string, std::string> authoredGuidPaths;
+        std::vector<ShaderDiagnostic> metadataShaderDiagnostics;
         size_t metadataMergeCursor = 0;
         size_t metadataPublicationEraseCursor = 0;
         size_t metadataPublicationMergeCursor = 0;
@@ -877,6 +1005,8 @@ class AssetDatabase : public NativeLifetimeOwner
     void InstallPreparedRuntimeCatalog(RuntimeCatalogPreparation &preparation) noexcept;
     [[nodiscard]] std::string RuntimeArtifactRoot(const std::string &guid) const;
     void PublishQuerySnapshot(bool includeCatalog = true);
+    bool RecordAssetLoadFailure(const std::string &guid, const std::string &error);
+    void ReportRuntimeAssetFailure(const std::string &guid, const std::string &error, bool keepPublished);
     void PublishModelSubAssetEvents(const std::shared_ptr<const QuerySnapshot> &previous,
                                     const std::unordered_set<std::string> *changedGuids = nullptr);
     void UpdateModelSubAssets(const std::string &owner, const QuerySnapshot &previous, QuerySnapshot &snapshot,
@@ -884,9 +1014,12 @@ class AssetDatabase : public NativeLifetimeOwner
     void PublishRefreshAssetEvents(const WorkingSet &previous);
     [[nodiscard]] std::unordered_set<std::string> PublishQuerySnapshotForPaths(const std::vector<std::string> &paths);
     void InstallQuerySnapshot(std::shared_ptr<QuerySnapshot> snapshot) noexcept;
-    static void BuildShaderPathIndex(QuerySnapshot &snapshot);
+    static void BuildShaderIdIndex(QuerySnapshot &snapshot);
+    static std::string FindShaderGuidInCatalog(const QuerySnapshot &snapshot, const std::string &shaderId,
+                                               const std::string &shaderType);
     [[nodiscard]] std::shared_ptr<const QuerySnapshot> LoadQuerySnapshot() const;
     [[nodiscard]] AssetScanRequest CaptureScanRequest() const;
+    [[nodiscard]] AssetIndexRoots CaptureScanRootIdentity() const;
     [[nodiscard]] static AssetScanArtifact BuildScanArtifact(const AssetScanRequest &request);
     static void PlanMetadataRead(WorkerMetadataPrepare &item, uint64_t range = 0);
     void RequireMetadataStorage(WorkerMetadataPrepare &item, const std::shared_ptr<FrameCpuStorageClaim> &storage,
@@ -900,7 +1033,7 @@ class AssetDatabase : public NativeLifetimeOwner
     [[nodiscard]] static AssetIndex
     BuildDerivedIndexArtifact(const WorkingSet &workingSet,
                               const std::unordered_map<std::string, std::vector<std::string>> &dependenciesByGuid,
-                              const std::string &normalizedProjectRoot);
+                              const std::string &normalizedProjectRoot, const AssetIndexRoots &scanRoots);
     [[nodiscard]] static std::shared_ptr<QuerySnapshot>
     BuildQuerySnapshotArtifact(const std::unordered_map<std::string, std::string> &guidToPath,
                                const std::unordered_map<std::string, std::string> &pathToGuid,
@@ -908,14 +1041,19 @@ class AssetDatabase : public NativeLifetimeOwner
                                const std::unordered_map<std::string, CachedFileState> &fileStates,
                                const std::unordered_map<std::string, ImportResultState> &importResults,
                                uint64_t generation, bool includeCatalog = true);
-    [[nodiscard]] bool CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration);
+    void QueueRefreshScan(bool allowShaderDrafts);
+    [[nodiscard]] bool CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration,
+                                          bool allowShaderDrafts);
     void QueueRefreshMetadataPlan(const std::shared_ptr<PendingRefreshCommit> &state);
     void QueueRefreshMetadata(const std::shared_ptr<PendingRefreshCommit> &state, bool adopting);
     [[nodiscard]] bool ContinuePendingMetadataMerge(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] bool ContinuePendingMetadataPublish(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] bool ContinuePendingImportPrepare(const std::shared_ptr<PendingRefreshCommit> &state);
-    [[nodiscard]] bool BeginNextImportWave(const std::shared_ptr<PendingRefreshCommit> &state, bool drain);
+    [[nodiscard]] bool BeginNextImportWave(const std::shared_ptr<PendingRefreshCommit> &state);
     [[nodiscard]] static bool AreImportWaveWritesComplete(const PendingRefreshCommit &state);
+    static void ServiceImportWaveWrites(PendingRefreshCommit &state, bool drain);
+    void StageColdModelTextures(PendingRefreshCommit &state);
+    [[nodiscard]] static bool ObserveColdModelStages(PendingRefreshCommit &state, bool wait);
     [[nodiscard]] static bool FinishImportWave(PendingRefreshCommit &state, bool managed, bool drain);
     [[nodiscard]] bool ContinuePendingImportMerge(const std::shared_ptr<PendingRefreshCommit> &state);
     void QueueRefreshMetadataOutput(const std::shared_ptr<PendingRefreshCommit> &state,
@@ -1000,11 +1138,9 @@ class AssetDatabase : public NativeLifetimeOwner
     void BeginMeshArtifactRepair(const std::shared_ptr<AssetLoadTicket> &ticket);
     AssetRegistry *BoundRegistry() const;
 
-    std::string CreateOrLoadMetadata(const std::string &filePath, ResourceType type, bool readOnly,
-                                     bool persistMetadata, const std::string &identityKey,
-                                     std::optional<AtomicFileState> *expectedMetadata = nullptr,
-                                     const PathWriteScope &writeScope = {},
-                                     TextureSourceSnapshot *textureSource = nullptr);
+    std::string CreateOrLoadMetadata(AssetMutationResult &result, bool readOnly, const std::string &identityKey,
+                                     std::optional<AtomicFileState> *expectedMetadata, const PathWriteScope &writeScope,
+                                     TextureSourceSnapshot *textureSource);
     void DeleteMetadata(const std::string &filePath);
     void MoveMetadata(const std::string &oldFilePath, const std::string &newFilePath, const PathWriteScope &writeScope,
                       const InxResourceMeta *replacement = nullptr);
@@ -1054,9 +1190,11 @@ class AssetDatabase : public NativeLifetimeOwner
     std::string m_assetStartupCachePath;
     std::string m_assetTransactionJournalPath;
     std::unordered_map<std::string, ImportResultState> m_importResults;
+    std::unordered_map<std::string, std::string> m_runtimeLoadFailures;
     size_t m_lastRefreshReusedCount = 0;
     size_t m_lastRefreshImportedCount = 0;
     std::vector<std::string> m_lastRefreshImportedPaths;
+    std::vector<RefreshedShaderSource> m_refreshedShaderSources;
     size_t m_lastRefreshImporterTaskCount = 0;
     size_t m_lastRefreshMetadataTaskCount = 0;
     size_t m_lastRefreshWorkerMetadataCount = 0;
@@ -1081,6 +1219,7 @@ class AssetDatabase : public NativeLifetimeOwner
     double m_lastRefreshJournalApplyMilliseconds = 0.0;
     double m_lastRefreshRestoreMilliseconds = 0.0;
     double m_lastRefreshImportMilliseconds = 0.0;
+    std::vector<ImportProfile> m_lastRefreshImportProfile;
     double m_lastRefreshIndexBuildMilliseconds = 0.0;
     double m_lastRefreshIndexSaveMilliseconds = 0.0;
     bool m_lastRefreshIndexBuildOnWorker = false;
@@ -1102,7 +1241,10 @@ class AssetDatabase : public NativeLifetimeOwner
     bool m_cookedRuntimeCatalogInstalled = false;
     std::array<uint64_t, static_cast<size_t>(CatalogIoStage::Count)> m_catalogIoCosts{};
     std::exception_ptr m_refreshFailure;
+    std::vector<ShaderDiagnostic> m_editorStartupShaderDiagnostics;
     bool m_preferApply = false;
+    bool m_isStartupRefresh = false;
+    bool m_startupRescanUsed = false;
 
   public:
     /// @brief Set a meta-creation loader for a resource type.

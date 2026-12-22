@@ -15,27 +15,35 @@ from types import ModuleType
 import numpy as np
 
 import infernux as inx
+from infernux import shader
 
 
 @inx.compute.function
-def _affine_term(value, scale, bias):
-    return value * scale + bias
+def _affine_term(new, scale, bias):
+    new *= scale
+    new += bias
+    return new
+
+
+@inx.compute.function
+def _integer_period(value, divisor):
+    return (value // divisor) * 10 + value % divisor
 
 
 @inx.compute.kernel
-def _helper_kernel(domain_values, output_values, scale, bias):
-    i = inx.compute.index(domain_values)
-    output_values[i] = _affine_term(domain_values[i], scale, bias)
+def _helper_kernel(new, 结果, uniform, inx_range_begin):
+    namespace = inx.compute.index(new)
+    结果[namespace] = _affine_term(new[namespace], uniform, inx_range_begin)
 
 
 @inx.compute.function
 def _nested_term(value, scale, bias=4):
-    result = _affine_term(value, scale, bias)
-    if result < 0:
-        result = -result
+    value = _affine_term(value, scale, bias)
+    if value < 0:
+        value = -value
     for increment in range(3):
-        result += increment
-    return result
+        value += increment
+    return value
 
 
 @inx.compute.kernel
@@ -98,6 +106,74 @@ def _intrinsic_components(values, sine, root):
     root[i] = math.sqrt(values[i] * values[i] + 1.0)
 
 
+@inx.compute.function
+def _floor_row(value):
+    return math.floor(value)
+
+
+@inx.compute.kernel
+def _literal_math(values):
+    i = inx.compute.index(values)
+    sine = math.sin(1)
+    root = math.sqrt(2)
+    quotient = (i + 1) / 2
+    identity = math.floor(16777217)
+    correction = identity - 16777217
+    row = _floor_row(float(i) + 0.25)
+    values[row] = sine + root + quotient + correction
+
+
+def _check_imported_helpers(project, domain, output):
+    def load(name, source, **bindings):
+        path = project / 'Assets' / (name + '.py')
+        path.write_text(source, encoding='utf8')
+        module = ModuleType(name)
+        module.__dict__.update(bindings)
+        exec(compile(source, str(path), 'exec'), module.__dict__)
+        return module
+
+    first = load('第一套数学', '''import infernux as inx
+import math as numeric
+GAIN = 2
+@inx.compute.function
+def apply(value, /, bias=GAIN):
+    return numeric.sqrt(value * value) * GAIN + bias
+''')
+    second = load('第二套数学', '''import infernux as inx
+GAIN = 5
+@inx.compute.function
+def apply(value):
+    return value * GAIN
+''')
+    middle = load('共享数学', '''import infernux as inx
+@inx.compute.function
+def combine(value):
+    return first.apply(value) + second.apply(value)
+''', first=first, second=second)
+    owner = load('跨文件入口', '''import infernux as inx
+GAIN = 100
+@inx.compute.kernel
+def run(domain, output):
+    i = inx.compute.index(domain)
+    output[i] = library.combine(domain[i]) + GAIN
+''', library=middle)
+    old, edited = owner.run, None
+    try:
+        inx.compute.launch(old, params=(domain, output))
+        np.testing.assert_array_equal(output.get_data().numpy(), np.arange(17) * 7 + 102)
+        first.GAIN = 3
+        edited = inx.compute.kernel(old.function)
+        inx.compute.launch(edited, params=(domain, output))
+        np.testing.assert_array_equal(output.get_data().numpy(), np.arange(17) * 8 + 102)
+        inx.compute.launch(old, params=(domain, output))
+        np.testing.assert_array_equal(output.get_data().numpy(), np.arange(17) * 7 + 102)
+        print('IMPORTED_HELPERS_GPU_OK own_scopes defaults aliases frozen_old_program', flush=True)
+    finally:
+        old._release_engine_resources()
+        if edited is not None:
+            edited._release_engine_resources()
+
+
 def main() -> int:
     # The embedded compiler must not claim or temporarily replace another
     # package's import namespace. GPU execution below still uses the real RHI.
@@ -138,28 +214,7 @@ def main() -> int:
 
             declaration = affine
             inx.compute.statistics(reset=True)
-            from infernux._compiler.taichi import frontend as compiler_frontend
-            compiler_vendor = compiler_frontend._load_vendor()
-            compiler_module = sys.modules[compiler_vendor.__name__ + '.lang.kernel_impl']
-            buffer_type = compiler_vendor.types.external_buffer
-            ensure_compiled = compiler_module.Kernel.ensure_compiled
-            compiler_context = compiler_vendor.lang.impl.get_runtime()
-            observed_signatures = []
-            compiler_references = []
-
-            def compile_from_metadata(compiler, *arguments):
-                observed_signatures.append(arguments)
-                for argument, declaration in zip(arguments, compiler.arguments):
-                    if isinstance(declaration.annotation, buffer_type):
-                        assert argument is declaration.annotation, 'Buffer schema was replaced by runtime data'
-                    else:
-                        assert argument is None, 'Scalar values must remain runtime arguments'
-                key = ensure_compiled(compiler, *arguments)
-                compiler_references.append((weakref.ref(compiler), weakref.ref(compiler.compiled_kernels[key])))
-                assert not hasattr(compiler, 'grad')
-                return key
-
-            compiler_module.Kernel.ensure_compiled = compile_from_metadata
+            # Cold preparation must not retain unrelated project globals.
             globals()['_compiler_lifetime_probe'] = ModuleType('compiler_lifetime_probe')
             globals_reference = weakref.ref(globals()['_compiler_lifetime_probe'])
             gc_was_enabled = gc.isenabled()
@@ -168,23 +223,17 @@ def main() -> int:
                 try:
                     inx.compute.prepare(affine, params=(values, 3, 11))
                 finally:
-                    compiler_module.Kernel.ensure_compiled = ensure_compiled
                     del globals()['_compiler_lifetime_probe']
-                assert globals_reference() is None, 'Generated compiler namespace retained project globals'
+                assert globals_reference() is None, 'Compiler retained unrelated project globals'
             finally:
                 if gc_was_enabled:
                     gc.enable()
-            assert len(observed_signatures) == 1
-            assert all(reference() is None for pair in compiler_references for reference in pair), \
-                'Completed compilation still retains its Python/native kernel'
-            assert not hasattr(compiler_context, 'kernels')
+            assert not any(name.startswith('infernux._compiler.taichi') for name in sys.modules)
             assert not any(name.startswith('<infernux-kernel:') for name in linecache.cache)
-            assert not hasattr(compiler_module, 'data_oriented')
-            assert not hasattr(compiler_module, '_inside_class')
             @inx.compute.kernel
             def invalid_lowering(payload):
                 i = inx.compute.index(payload)
-                payload[i] = undefined_compiler_value
+                payload[i] = undefined_compiler_value  # noqa: F821 -- compiler source diagnostic probe
 
             try:
                 inx.compute.prepare(invalid_lowering, params=(values,))
@@ -194,9 +243,6 @@ def main() -> int:
             else:
                 raise AssertionError('Invalid compiler AST unexpectedly accepted')
             assert not any(name.startswith('<infernux-kernel:') for name in linecache.cache)
-            assert compiler_context.current_kernel is None
-            assert compiler_context.compiling_callable is None
-            assert compiler_context.inside_kernel is False
             prepared_statistics = inx.compute.statistics()
             assert prepared_statistics.submission_count == 0
             assert prepared_statistics.dispatch_count == 0
@@ -209,16 +255,16 @@ def main() -> int:
             # Drop the process-local executable and make private frontend
             # initialization impossible. Preparing the same specialization
             # must reconstruct its Infernux pipeline from the project cache.
-            from infernux._compiler.taichi import frontend as compiler_frontend
+            from infernux.lib import _Infernux as compiler_service
             affine._release_engine_resources()
-            load_vendor = compiler_frontend._load_vendor
-            compiler_frontend._load_vendor = lambda: (_ for _ in ()).throw(
-                AssertionError("cached GPU artifact tried to initialize the compiler")
+            compile_program = compiler_service._compile_shader_program
+            compiler_service._compile_shader_program = lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("cached GPU artifact tried to compile source")
             )
             try:
                 inx.compute.prepare(affine, params=(values, 3, 11))
             finally:
-                compiler_frontend._load_vendor = load_vendor
+                compiler_service._compile_shader_program = compile_program
             readback = values.get_data_async(offset=31, count=67)
             assert isinstance(readback.done, bool)
             values.close()
@@ -234,7 +280,7 @@ def main() -> int:
             assert read_only_view.description.access == "read_only"
             try:
                 inx.compute.launch(affine, params=(read_only_view, 1, 0))
-            except ValueError as exception:
+            except RuntimeError as exception:
                 assert "read-only" in str(exception)
             else:
                 raise AssertionError("GPU kernel wrote a read-only inx.buffer view")
@@ -514,11 +560,57 @@ def main() -> int:
                 np.asarray([sum(range(1, 18))], dtype=np.int32),
             )
 
+            @inx.compute.kernel
+            def atomic_fetch(domain_values, total, tickets, increment):
+                i = inx.compute.index(domain_values)
+                tickets[i] = inx.compute.atomic_add(total[0], increment)
+                if i == 0:
+                    total[1] = total[2] + 1
+
+            for dtype, increment in ((np.int32, -1), (np.uint32, 1), (np.float32, .25)):
+                backing = inx.buffer(shape=5, dtype=dtype, device="gpu",
+                                     data=np.asarray([11, 0, 7, 33, 44], dtype=dtype))
+                total_view = backing.view(offset=1, count=3)
+                tickets = inx.buffer(shape=17, dtype=dtype, device="gpu")
+                try:
+                    inx.compute.launch(atomic_fetch, params=(explicit_domain, total_view, tickets, increment))
+                    np.testing.assert_array_equal(backing.get_data().numpy(),
+                                                  np.asarray([11, 17 * increment, 34, 33, 44], dtype=dtype))
+                    np.testing.assert_array_equal(np.sort(tickets.get_data().numpy()),
+                                                  np.sort(np.arange(17, dtype=dtype) * increment))
+                finally:
+                    tickets.close()
+                    total_view.close()
+                    backing.close()
+
+            @inx.compute.kernel
+            def vector_division(domain_values, output_values):
+                i = inx.compute.index(domain_values)
+                value = shader.ivec3(domain_values[i] - 5, domain_values[i] + 1, -domain_values[i]) / 2
+                output_values[i * 5] = value.x
+                output_values[i * 5 + 1] = value.y
+                output_values[i * 5 + 2] = value.z
+                output_values[i * 5 + 3] = _integer_period(domain_values[i] - 5, 2)
+                output_values[i * 5 + 4] = _integer_period(domain_values[i] - 5, -2)
+
+            ratios = inx.buffer(shape=85, dtype=np.float32, device="gpu")
+            try:
+                inx.compute.launch(vector_division, params=(explicit_domain, ratios))
+                division_values = np.arange(17, dtype=np.int32)
+                expected_ratios = np.stack((division_values - 5, division_values + 1, -division_values), axis=1).astype(np.float32) / 2
+                periods = ((division_values - 5) // 2) * 10 + (division_values - 5) % 2
+                negative_periods = ((division_values - 5) // -2) * 10 + (division_values - 5) % -2
+                np.testing.assert_array_equal(ratios.get_data().numpy().reshape(17, 5),
+                                              np.column_stack((expected_ratios, periods, negative_periods)))
+            finally:
+                ratios.close()
+
             inx.compute.launch(_helper_kernel, params=(explicit_domain, local_loop_output, 3, -2))
             np.testing.assert_array_equal(
                 local_loop_output.get_data().numpy(),
                 np.arange(17, dtype=np.int32) * 3 - 2,
             )
+            _check_imported_helpers(project, explicit_domain, local_loop_output)
             inx.compute.launch(_nested_helper_kernel, params=(explicit_domain, local_loop_output))
             np.testing.assert_array_equal(
                 local_loop_output.get_data().numpy(),
@@ -576,6 +668,10 @@ def main() -> int:
             wave_repeat = inx.buffer(shape=33, dtype=np.float32, device="gpu", data=wave_source)
             inx.compute.launch(_wave_kernel, params=(wave_repeat,))
             np.testing.assert_array_equal(wave_repeat.get_data().numpy(), wave_actual)
+            inx.compute.launch(_literal_math, params=(root_values,))
+            np.testing.assert_allclose(root_values.get_data().numpy(),
+                                       math.sin(1) + math.sqrt(2) + (np.arange(33) + 1) / 2,
+                                       rtol=0, atol=2.0 ** -11 + 2e-6)
             statistics = inx.compute.statistics()
             assert statistics.submission_count > 0
             assert statistics.dispatch_count >= 7
@@ -607,87 +703,7 @@ def main() -> int:
             assert profiled.gpu_profile_serial > 0
             assert profiled.gpu_time_ms is not None and profiled.gpu_time_ms >= 0.0
             inx.compute.set_profiling_enabled(False)
-            from infernux._compiler.taichi import frontend as compiler_frontend
-            compiler_native = compiler_frontend.load_native()
-            assert not hasattr(compiler_native, "_attach_engine_compute_host")
-            assert not hasattr(compiler_native, "_EngineComputeDevice")
-            assert not hasattr(compiler_native, "AotModuleBuilder")
-            assert not hasattr(compiler_native, "GraphBuilder")
-            assert not hasattr(compiler_native, "LoadedAotModule")
-            assert not hasattr(compiler_native, "SparseMatrix")
-            assert not hasattr(compiler_native, "SparseMatrixBuilder")
-            assert not hasattr(compiler_native, "SparseSolver")
-            assert not hasattr(compiler_native, "KernelProfilerQueryResult")
-            assert not hasattr(compiler_native, "KernelProfileTracedRecord")
-            assert not hasattr(compiler_native.Program, "create_ndarray")
-            assert not hasattr(compiler_native.Program, "create_texture")
-            assert not hasattr(compiler_native.Program, "launch_kernel")
-            assert not hasattr(compiler_native.Program, "materialize_runtime")
-            assert not hasattr(compiler_native, "Ndarray")
-            assert not hasattr(compiler_native, "ArgPack")
-            assert not hasattr(compiler_native, "Texture")
-            assert not hasattr(compiler_native, "SNodeTree")
-            assert not hasattr(compiler_native, "SNodeRegistry")
-            assert not hasattr(compiler_native, "SNode")
-            assert not hasattr(compiler_native, "Axis")
-            assert not hasattr(compiler_native, "Mesh")
-            assert not hasattr(compiler_native, "MeshPtr")
-            assert not hasattr(compiler_native, "finalize_snode_tree")
-            assert not hasattr(compiler_native, "trigger_crash")
-            assert not hasattr(compiler_native, "test_threading")
-            prefix = compiler_frontend._VENDOR_NAME
-            assert compiler_frontend._vendor.__name__ == prefix
-            private_modules = {"taichi" + name[len(prefix):] for name in sys.modules
-                               if name == prefix or name.startswith(prefix + ".")}
-            assert "taichi.types.quant" not in private_modules
-            assert not any(name == "taichi._snode" or name.startswith("taichi._snode.") for name in private_modules)
-            assert not any(name == "taichi.lang.simt" or name.startswith("taichi.lang.simt.") for name in private_modules)
-            assert "taichi.lang.mesh" not in private_modules
-            assert "taichi.lang.snode" not in private_modules
-            # Taichi field/ndarray modules are gone.  The one private marker
-            # module has no storage API; ownership remains with inx.buffer.
-            assert "taichi.lang._ndarray" not in private_modules
-            assert "taichi.lang.field" not in private_modules
-            assert "taichi.types.ndarray_type" not in private_modules
-            assert "taichi.lang._texture" not in private_modules
-            assert "taichi.types.texture_type" not in private_modules
-            assert prefix + ".lang._compiler_types" not in sys.modules
-            assert prefix + ".lang.runtime_ops" not in sys.modules
-            matrix_types = sys.modules[prefix + ".lang.matrix"]
-            assert not hasattr(matrix_types, "MatrixNdarray")
-            assert not hasattr(matrix_types, "VectorNdarray")
-            for numeric_type in (matrix_types.Matrix, matrix_types.Vector, matrix_types.MatrixType, matrix_types.VectorType):
-                assert not hasattr(numeric_type, "ndarray")
-                assert not hasattr(numeric_type, "field")
-            struct_types = sys.modules[prefix + ".lang.struct"]
-            assert not hasattr(struct_types, "StructField")
-            assert not hasattr(struct_types.Struct, "field")
-            assert not hasattr(struct_types.StructType, "field")
-            assert not hasattr(matrix_types, "MatrixField")
-            compiler_impl = compiler_frontend._vendor.lang.impl
-            for name in ("ndarray", "field", "root", "FieldsBuilder", "create_field_member", "axes", "Axis"):
-                assert not hasattr(compiler_impl, name)
-            for name in ("materialize", "sync", "materialized", "compiler_only", "global_vars",
-                         "unfinalized_fields_builder", "_finalize_root_fb_for_aot"):
-                assert not hasattr(compiler_impl.get_runtime(), name)
-            # Small numeric values remain compiler expressions, not storage
-            # proxies. Exercise their host construction and mutation as well.
-            vector_value = matrix_types.Vector([1.0, 2.0, 3.0])
-            vector_value[1] = 7.0
-            assert vector_value.to_list() == [1.0, 7.0, 3.0]
-            vector_value._set_entries([4.0, 5.0, 6.0])
-            np.testing.assert_array_equal(vector_value.to_numpy(), [4.0, 5.0, 6.0])
-            np.testing.assert_allclose(vector_value.norm(), np.sqrt(77.0))
-            matrix_value = matrix_types.Matrix([[1, 2], [3, 4]])
-            matrix_value[0, 1] = 9
-            assert matrix_value.to_list() == [[1, 9], [3, 4]]
-            matrix_value._set_entries([[5, 6], [7, 8]])
-            np.testing.assert_array_equal(matrix_value.to_numpy(), [[5, 6], [7, 8]])
-            np.testing.assert_array_equal(matrix_value.transpose().to_numpy(), [[5, 7], [6, 8]])
-            np.testing.assert_allclose(
-                matrix_value.inverse().to_numpy(), np.linalg.inv([[5.0, 6.0], [7.0, 8.0]])
-            )
-            assert matrix_types.Matrix([[], []]).to_list() == [[], []]
+            assert not any(name.startswith('infernux._compiler.taichi') for name in sys.modules)
             assert {name: module for name, module in sys.modules.items()
                     if name == "taichi" or name.startswith("taichi.")} == occupied
         except BaseException:

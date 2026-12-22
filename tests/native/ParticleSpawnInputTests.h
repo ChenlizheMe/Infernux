@@ -1,41 +1,42 @@
-bool VerifyParticleSpawnInputSnapshots(TestResources &resources, infernux::InxShaderLoader &compiler,
+bool VerifyParticleSpawnInputSnapshots(TestResources &resources,
                                        const infernux::particle::GpuParticleSpawnProgram &spawnProgram)
 {
     using namespace infernux;
     constexpr uint32_t wordCount = 48;
     constexpr uint64_t bytes = wordCount * sizeof(uint32_t);
     auto &device = resources.context.GetRhiDevice();
-    const auto code = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=1) in;
-layout(std430, set=0, binding=0) writeonly buffer Output { uint result[]; };
-layout(std430, set=3, binding=2) buffer Parameters { uvec4 parameters[]; };
-layout(std430, set=3, binding=3) buffer Requests { uint requests[]; };
-layout(std430, set=3, binding=4) readonly buffer Playing { uint playing[]; };
-void main() {
+    const auto code = CompileTestComputeTarget(R"slang(
+
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> result;
+[[vk::binding(2, 3)]] RWStructuredBuffer<uint4> parameters;
+[[vk::binding(3, 3)]] RWStructuredBuffer<uint> requests;
+[[vk::binding(4, 3)]] StructuredBuffer<uint> playing;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
     for (uint i=0u; i<12u; ++i) result[i] = parameters[i / 4u][i % 4u];
     for (uint i=0u; i<3u; ++i) {
         result[12u + i] = playing[i];
         result[15u + i] = requests[i];
     }
-    parameters[1] += uvec4(100u);
+    parameters[1] += uint4(100u);
     requests[0] = 2u;
     requests[1] = 1u;
 }
-)glsl",
-                                                             "Tests/SpawnInputSnapshot.comp"));
-    const auto poisonCode = SpirvWords(compiler.CompileComputeGlsl(R"glsl(
-#version 450
-layout(local_size_x=1) in;
-layout(std430, set=0, binding=0) buffer Metadata { uint metadata[]; };
-layout(push_constant) uniform MetadataLayout { uint strideWords; } layoutInfo;
-void main() {
+)slang",
+                                         "Tests/SpawnInputSnapshot.comp.slang");
+    const auto poisonCode = CompileTestCompute(R"slang(
+
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> metadata;
+struct MetadataLayout {  uint strideWords;  };
+INX_ROOT_CONSTANTS ConstantBuffer<MetadataLayout> layoutInfo;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
     for (uint word=0u; word<24u; ++word)
         metadata[(word / 8u) * layoutInfo.strideWords + word % 8u] = 0x12340000u + word;
 }
-)glsl",
-                                                                   "Tests/SpawnMetadataPoison.comp"));
-    if (!Require(!code.empty() && !poisonCode.empty(), "Spawn input shader failed"))
+)slang",
+                                               "Tests/SpawnMetadataPoison.comp.slang");
+    if (!Require(!code.entries.empty() && !poisonCode.empty(), "Spawn input shader failed"))
         return false;
     struct Owner
     {
@@ -43,7 +44,8 @@ void main() {
         vk::VulkanRhiDevice &device;
         vk::VulkanQueueManager queues;
         vk::VulkanSubmissionExecutor executor;
-        vk::RenderGraph graph;
+        infernux::RhiRenderGraph graphExecution;
+        infernux::test::PreparedVulkanGraph graph{graphExecution};
         particle::ParticleGpuRuntime runtime;
         particle::ParticleGpuGraphSpawnDomain spawn;
         rhi::BufferHandle readback;
@@ -88,9 +90,9 @@ void main() {
     particle::GpuEmitterDesc desc;
     desc.capacity = 1;
     desc.stateStride = 128;
-    for (auto &kernel : desc.kernels)
-        kernel = {code.data(), code.size()};
-    desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    particle::ParticleSimulationTargets targets;
+    targets.fill(code);
+    desc.shaderTargets = &targets;
     const std::vector<uint32_t> initial{10, 10, 10, 10, 20, 20, 20, 20, 30, 30, 30, 30};
     if (!Require(owner.readback.IsValid() && owner.runtime.Create(device, desc) &&
                      owner.spawn.Create(device, 99601, 3, spawnProgram, initial) &&
@@ -122,8 +124,9 @@ void main() {
         if (!Require(owner.spawn.SetEmitterAcceptingBurstRequests(slot, true), "Spawn acceptance setup failed"))
             return false;
     owner.graph.Initialize(&resources.context, nullptr);
-    particle::ParticleGpuGraphSpawnDomain::GraphResources spawnResources;
-    if (!Require(owner.spawn.Attach(owner.graph, "SpawnSnapshots", spawnResources), "Spawn advance attach failed"))
+    particle::ParticleSpawnGraphResources spawnResources;
+    if (!Require(particle::AttachParticleSpawnDomain<vk::VulkanGraphBindings>(
+                     owner.spawn, owner.graph, "SpawnSnapshots", spawnResources), "Spawn advance attach failed"))
         return false;
     if (!Require(owner.graph.Compile(), "Spawn advance compilation failed"))
         return false;
@@ -213,7 +216,7 @@ void main() {
                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0,
                                              nullptr);
                     }
-                    owner.graph.Execute(command, rhi::QueueRole::Compute);
+                    infernux::test::RecordPreparedGraph(owner.graphExecution, owner.graph, command, rhi::QueueRole::Compute);
                     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
                     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

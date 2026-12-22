@@ -1,6 +1,5 @@
 """
-Batch read/write API for high-performance data transfer between
-engine objects and numpy arrays.
+Batch reads and writes between engine objects and NumPy arrays.
 
 Usage::
 
@@ -37,6 +36,7 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
     from infernux.lib import TransformBatchHandle
+    from infernux.compute import Buffer
 
 # NumPy is a required engine runtime dependency. Import it on first batch API
 # use so importing this module itself stays lightweight.
@@ -170,7 +170,7 @@ def _try_cds_gather(targets: Sequence, prop_name: str):
     lib = _get_lib()
     result = np.asarray(lib._cds_batch_gather(class_id, field_id, type_code, slots))
     # Native bool storage is byte-addressable; the public field type is bool.
-    _, dtype = _field_shape_dtype(_component_metadata(targets, prop_name).field_type)
+    _, dtype = _field_shape_dtype(_component_metadata(targets, prop_name))
     return result.astype(dtype, copy=False)
 
 
@@ -193,9 +193,10 @@ def _try_cds_scatter(targets: Sequence, data: np.ndarray, prop_name: str) -> boo
     # Native scatter validates every generation before writing any value.
     # Publish the whole batch through one journal pass; per-component calls
     # dominated the write cost for large batches.
-    from .components._component_lifecycle import notify_runtime_component_values
+    from .components._component_lifecycle import RuntimeExecutionScheduler
 
-    notify_runtime_component_values(tuple(targets), prop_name)
+    if RuntimeExecutionScheduler._has_active_field_tracking():
+        RuntimeExecutionScheduler._notify_component_values(tuple(targets), prop_name)
     return True
 
 
@@ -203,14 +204,9 @@ class ComponentFieldBatch:
     """Validated component-field batch for repeated reads and writes.
 
     Creating a handle resolves the CDS layout, validates every target and packs
-    the generational slot handles once. Repeated ``read``/``write`` calls then
-    skip target validation and slot packing; the native store still validates
-    generations, so a destroyed target keeps raising instead of writing to a
-    reused slot.
-
-    The handle holds strong references to its targets. Keep it for the lifetime
-    of the batch (for example one training loop) rather than across a scene
-    unload.
+    the generational slot handles once into a native ``_CDSBatchHandle``.
+    Repeated ``read``/``write`` calls release the GIL in C++ without re-parsing
+    handle arrays; the native store still validates generations.
     """
 
     __slots__ = (
@@ -221,6 +217,7 @@ class ComponentFieldBatch:
         "type_code",
         "slots",
         "dtype",
+        "_native_handle",
     )
 
     def __init__(self, targets, prop_name, class_id, field_id, type_code, slots, dtype):
@@ -231,9 +228,16 @@ class ComponentFieldBatch:
         self.type_code = type_code
         self.slots = slots
         self.dtype = dtype
+        lib = _get_lib()
+        native_cls = getattr(lib, "_CDSBatchHandle", None)
+        self._native_handle = (
+            native_cls(class_id, field_id, type_code, slots) if native_cls is not None else None
+        )
 
     def read(self):
         """Read the whole batch from the native store."""
+        if self._native_handle is not None:
+            return self._native_handle.read()
         np = _get_np()
         result = np.asarray(
             _get_lib()._cds_batch_gather(
@@ -245,12 +249,16 @@ class ComponentFieldBatch:
     def write(self, data) -> None:
         """Scatter the whole batch; data is validated against the field contract."""
         prepared = _prepare_component_data(self.targets, data, self.prop_name)
-        _get_lib()._cds_batch_scatter(
-            self.class_id, self.field_id, self.type_code, self.slots, prepared
-        )
-        from .components._component_lifecycle import notify_runtime_component_values
+        if self._native_handle is not None:
+            self._native_handle.write(prepared)
+        else:
+            _get_lib()._cds_batch_scatter(
+                self.class_id, self.field_id, self.type_code, self.slots, prepared
+            )
+        from .components._component_lifecycle import RuntimeExecutionScheduler
 
-        notify_runtime_component_values(self.targets, self.prop_name)
+        if RuntimeExecutionScheduler._has_active_field_tracking():
+            RuntimeExecutionScheduler._notify_component_values(self.targets, self.prop_name)
 
 
 def create_component_batch_handle(targets: Sequence, prop: Any) -> ComponentFieldBatch:
@@ -277,7 +285,7 @@ def create_component_batch_handle(targets: Sequence, prop: Any) -> ComponentFiel
         )
     field_id, type_code = entry
     _elem_shape, dtype = _field_shape_dtype(
-        _component_metadata(targets, prop_name).field_type
+        _component_metadata(targets, prop_name)
     )
     return ComponentFieldBatch(
         tuple(targets), prop_name, class_id, field_id, type_code,
@@ -287,23 +295,55 @@ def create_component_batch_handle(targets: Sequence, prop: Any) -> ComponentFiel
 
 # ── FieldType → numpy dtype/shape mapping ───────────────────────────────
 
-def _field_shape_dtype(field_type) -> tuple[tuple[int, ...], "np.dtype"]:
-    """Return (per-element shape, dtype) for a FieldType enum."""
+_PRECISION_NP_DTYPES = {
+    "float32": "float32",
+    "float64": "float64",
+    "float16": "float16",
+    "bfloat16": "float32",
+    "int32": "int32",
+    "int64": "int64",
+    "uint32": "uint32",
+    "uint64": "uint64",
+    "int16": "int16",
+    "uint16": "uint16",
+    "int8": "int8",
+    "uint8": "uint8",
+}
+
+
+def _field_shape_dtype(field_or_meta) -> tuple[tuple[int, ...], "np.dtype"]:
+    """Return (per-element shape, dtype) for a FieldMetadata or FieldType enum."""
     from infernux.components.fields import FieldType
     np = _get_np()
+    ft = getattr(field_or_meta, "field_type", field_or_meta)
+    precision = getattr(field_or_meta, "precision", None)
+    if ft == FieldType.FLOAT:
+        dt_name = _PRECISION_NP_DTYPES.get(precision or "float32", "float32")
+        return (), np.dtype(dt_name)
+    if ft == FieldType.INT:
+        dt_name = _PRECISION_NP_DTYPES.get(precision or "int32", "int32")
+        return (), np.dtype(dt_name)
     _map = {
-        FieldType.INT:   ((), np.dtype('int64')),
-        FieldType.FLOAT: ((), np.dtype('float64')),
         FieldType.BOOL:  ((), np.dtype('bool')),
         FieldType.VEC2:  ((2,), np.dtype('float32')),
         FieldType.VEC3:  ((3,), np.dtype('float32')),
         FieldType.VEC4:  ((4,), np.dtype('float32')),
+        FieldType.COLOR: ((4,), np.dtype('float32')),
     }
-    result = _map.get(field_type)
+    if ft == FieldType.LIST:
+        fixed_n = getattr(field_or_meta, "fixed_shape", None)
+        elem_ft = getattr(field_or_meta, "element_type", None)
+        if fixed_n is not None and fixed_n > 0:
+            if elem_ft in (None, FieldType.UNKNOWN):
+                return (int(fixed_n),), np.dtype("float32")
+            elem_meta = type("_ElemMeta", (), {"field_type": elem_ft, "precision": precision})()
+            elem_shape, elem_dt = _field_shape_dtype(elem_meta)
+            return (int(fixed_n), *elem_shape), elem_dt
+    result = _map.get(ft)
     if result is None:
         raise TypeError(
-            f"batch_read/batch_write does not support FieldType.{field_type.name}. "
-            f"Only numeric types (INT, FLOAT, BOOL, VEC2, VEC3, VEC4) are supported."
+            f"batch_read/batch_write does not support FieldType.{ft.name}. "
+            f"Only numeric types (INT, FLOAT, BOOL, VEC2, VEC3, VEC4, COLOR, numeric LIST) are supported."
         )
     return result
 
@@ -312,21 +352,66 @@ def _field_shape_dtype(field_type) -> tuple[tuple[int, ...], "np.dtype"]:
 
 def _component_gather(targets: Sequence, prop_name: str) -> np.ndarray:
     """Gather a named attribute from a sequence of InxComponent instances."""
+    from infernux.components.adaptive_list import AdaptiveListProxy
     from infernux.components.fields import FieldType
 
     # Look up metadata from the class
     meta = _component_metadata(targets, prop_name)
-
-    elem_shape, dtype = _field_shape_dtype(meta.field_type)
     np = _get_np()
     n = len(targets)
+
+    if meta.field_type == FieldType.LIST:
+        elem_ft = meta.element_type
+        elem_meta = type("_ElemMeta", (), {"field_type": elem_ft, "precision": meta.precision})()
+        elem_shape, elem_dt = _field_shape_dtype(elem_meta) if elem_ft in (
+            FieldType.FLOAT, FieldType.INT, FieldType.BOOL, FieldType.VEC2, FieldType.VEC3, FieldType.VEC4,
+        ) else ((), np.dtype("float32"))
+        rows = []
+        expected_row_shape = None
+        for obj in targets:
+            val = getattr(obj, prop_name)
+            if isinstance(val, AdaptiveListProxy):
+                arr = val.as_numpy_view(elem_dt)
+            else:
+                converted = []
+                for index, item in enumerate(val):
+                    if elem_shape:
+                        axes = "xyzw"[:elem_shape[0]]
+                        if all(hasattr(item, axis) for axis in axes):
+                            converted.append(tuple(getattr(item, axis) for axis in axes))
+                            continue
+                    elif elem_dt.kind == "b" and isinstance(item, (bool, np.bool_)):
+                        converted.append(item)
+                        continue
+                    elif not isinstance(item, (bool, np.bool_)) and (
+                        elem_dt.kind in "iu" and isinstance(item, (int, np.integer))
+                        or elem_dt.kind == "f" and isinstance(item, (int, float, np.integer, np.floating))
+                    ):
+                        converted.append(item)
+                        continue
+                    raise TypeError(
+                        f"Cannot gather numeric batch for '{type(obj).__name__}.{prop_name}' "
+                        f"at index {index}: got {type(item).__name__}, expected {elem_dt.name}"
+                    )
+                arr = np.asarray(converted, dtype=elem_dt).reshape((len(converted), *elem_shape))
+            if expected_row_shape is None:
+                expected_row_shape = arr.shape
+            elif arr.shape != expected_row_shape:
+                raise ValueError(
+                    f"Jagged list lengths in batch_read for '{type(obj).__name__}.{prop_name}': "
+                    f"expected element shape {expected_row_shape}, got {arr.shape}"
+                )
+            rows.append(arr)
+        return np.stack(rows, axis=0) if rows else np.empty((0,), dtype=elem_dt)
+
+    elem_shape, dtype = _field_shape_dtype(meta)
     full_shape = (n, *elem_shape) if elem_shape else (n,)
     out = np.empty(full_shape, dtype=dtype)
 
     for i, obj in enumerate(targets):
         val = getattr(obj, prop_name)
         if elem_shape:
-            # Vector type — extract components
+            # Vector / Color type — extract components
             if meta.field_type == FieldType.VEC2:
                 out[i, 0] = val.x
                 out[i, 1] = val.y
@@ -339,6 +424,8 @@ def _component_gather(targets: Sequence, prop_name: str) -> np.ndarray:
                 out[i, 1] = val.y
                 out[i, 2] = val.z
                 out[i, 3] = val.w
+            elif meta.field_type == FieldType.COLOR:
+                out[i] = val[:4]
         else:
             out[i] = val
 
@@ -347,11 +434,21 @@ def _component_gather(targets: Sequence, prop_name: str) -> np.ndarray:
 
 def _component_scatter(targets: Sequence, data: np.ndarray, prop_name: str) -> None:
     """Scatter a numpy array back into named attributes of InxComponent instances."""
+    from infernux.components.adaptive_list import AdaptiveListProxy
     from infernux.components.fields import FieldType
 
     meta = _component_metadata(targets, prop_name)
-
     lib = _get_lib()
+
+    if meta.field_type == FieldType.LIST:
+        for i, obj in enumerate(targets):
+            row = data[i]
+            cur = getattr(obj, prop_name)
+            if isinstance(cur, AdaptiveListProxy):
+                cur._replace_all(row.tolist())
+            else:
+                setattr(obj, prop_name, row.tolist())
+        return
 
     for i, obj in enumerate(targets):
         if meta.field_type == FieldType.VEC2:
@@ -360,6 +457,8 @@ def _component_scatter(targets: Sequence, data: np.ndarray, prop_name: str) -> N
             setattr(obj, prop_name, lib.Vector3(float(data[i, 0]), float(data[i, 1]), float(data[i, 2])))
         elif meta.field_type == FieldType.VEC4:
             setattr(obj, prop_name, lib.vec4f(float(data[i, 0]), float(data[i, 1]), float(data[i, 2]), float(data[i, 3])))
+        elif meta.field_type == FieldType.COLOR:
+            setattr(obj, prop_name, [float(data[i, 0]), float(data[i, 1]), float(data[i, 2]), float(data[i, 3])])
         else:
             setattr(obj, prop_name, data[i].item())
 
@@ -372,8 +471,14 @@ def _prepare_component_data(targets: Sequence, data: NDArray, prop_name: str):
 
     np = _get_np()
     meta = _component_metadata(targets, prop_name)
-    elem_shape, dtype = _field_shape_dtype(meta.field_type)
     values = np.asarray(data)
+
+    if meta.field_type == FieldType.LIST:
+        if values.ndim < 2 or values.shape[0] < len(targets):
+            raise ValueError(f"LIST batch data must have shape (N, M, ...) with N >= {len(targets)}")
+        return np.ascontiguousarray(values[: len(targets)])
+
+    elem_shape, dtype = _field_shape_dtype(meta)
     if (values.ndim != 1 + len(elem_shape)
             or values.shape[1:] != elem_shape or values.shape[0] < len(targets)):
         raise ValueError(
@@ -382,19 +487,54 @@ def _prepare_component_data(targets: Sequence, data: NDArray, prop_name: str):
         )
     values = values[:len(targets)]
     if meta.range is not None and meta.field_type in (FieldType.INT, FieldType.FLOAT):
-        # Use exactly the scalar range contract, including integer conversion,
-        # without mutating the caller's array or exposing partially clamped data.
+        lo, hi = meta.range
+        if lo > hi:
+            raise ValueError(f"serialized field range must be ordered, got ({lo}, {hi})")
+        if meta.field_type == FieldType.FLOAT and values.dtype.kind in ("f", "i", "u"):
+            fvals = np.asarray(values, dtype=np.float64)
+            clamped = np.where(np.isnan(fvals), fvals, np.clip(fvals, float(lo), float(hi)))
+            return np.ascontiguousarray(clamped, dtype=dtype)
         return np.asarray([
             normalize_runtime_field_value(value.item(), meta) for value in values
         ], dtype=dtype)
     if meta.field_type == FieldType.BOOL:
         return np.ascontiguousarray(values, dtype=np.bool_)
+    if dtype.kind == "f" and values.dtype.kind in ("f", "i", "u"):
+        return np.ascontiguousarray(values, dtype=dtype)
+    if dtype.kind in ("i", "u") and values.dtype.kind in ("i", "u"):
+        info = np.iinfo(dtype)
+        if values.size > 0 and (int(values.min()) < info.min or int(values.max()) > info.max):
+            raise OverflowError(
+                f"batch integer values exceed {dtype.name} range [{info.min}, {info.max}]; "
+                f"annotate field with inx.int64 for 64-bit integers"
+            )
+        return np.ascontiguousarray(values, dtype=dtype)
     if not np.can_cast(values.dtype, dtype, casting='safe'):
         raise ValueError(f"batch data cannot be safely converted from {values.dtype} to {dtype}")
     return np.ascontiguousarray(values, dtype=dtype)
 
 
-def batch_read(targets: Sequence, prop: Any = None) -> NDArray:
+def batch_read(targets, prop=None, *, fields=None, out=None, deferred=False,
+               finish_within_frames=None, finish_within_ms=None, budget=None, leading_shape=None):
+    """Read properties in target order, using their public names and units."""
+    from infernux.channel import Channel
+
+    if isinstance(targets, Channel):
+        if prop is not None or fields is not None or leading_shape is not None:
+            raise TypeError("Channel already defines its properties and shape")
+        return targets.read(out=out, deferred=deferred, finish_within_frames=finish_within_frames,
+                            finish_within_ms=finish_within_ms, budget=budget)
+    if fields is None and out is None and not deferred:
+        if finish_within_frames is not None or finish_within_ms is not None or budget is not None:
+            raise ValueError("completion options require a deferred batch read")
+        return _batch_read_array(targets, prop)
+    from infernux._batch_properties import read
+
+    return read(targets, prop, fields, out, deferred=deferred, finish_within_frames=finish_within_frames,
+                finish_within_ms=finish_within_ms, budget=budget, leading_shape=leading_shape)
+
+
+def _batch_read_array(targets: Sequence, prop: Any = None) -> NDArray:
     """Read a property from all *targets* into a numpy array.
 
     Parameters
@@ -434,7 +574,8 @@ def batch_read(targets: Sequence, prop: Any = None) -> NDArray:
     _validate_targets(targets)
     if _is_transform_list(targets):
         if prop_name in _TRANSFORM_ALL_PROPS:
-            return lib._transform_batch_read(targets, prop_name)
+            native_targets = targets if isinstance(targets, list) else list(targets)
+            return lib._transform_batch_read(native_targets, prop_name)
         raise ValueError(
             f"Unknown Transform property '{prop_name}'. "
             f"Supported: {sorted(_TRANSFORM_ALL_PROPS)}"
@@ -452,7 +593,27 @@ def batch_read(targets: Sequence, prop: Any = None) -> NDArray:
     return _component_gather(targets, prop_name)
 
 
-def batch_write(targets: Sequence, data: NDArray, prop: Any = None):
+def batch_write(targets, data, prop=None, *, fields=None, expected_stamp=None):
+    """Write writable properties from a Tensor, Buffer, or NumPy array."""
+    from infernux.channel import Channel
+    from infernux.compute import Buffer
+    from infernux.nn._tensor import Tensor
+
+    if isinstance(targets, Channel):
+        if prop is not None or fields is not None:
+            raise TypeError("Channel already defines its properties")
+        targets.write(data, expected_stamp=expected_stamp)
+        return
+    if isinstance(data, Tensor) and fields is None and expected_stamp is None and data.device == "cpu":
+        return _batch_write_array(targets, data.detach().numpy(), prop)
+    if fields is None and expected_stamp is None and not isinstance(data, (Buffer, Tensor)):
+        return _batch_write_array(targets, data, prop)
+    from infernux._batch_properties import write
+
+    return write(targets, data, prop, fields, expected_stamp=expected_stamp)
+
+
+def _batch_write_array(targets: Sequence, data: NDArray, prop: Any = None):
     """Write a numpy array back to a property on all *targets*.
 
     Parameters
@@ -493,7 +654,8 @@ def batch_write(targets: Sequence, data: NDArray, prop: Any = None):
     _validate_targets(targets)
     if _is_transform_list(targets):
         if prop_name in _TRANSFORM_ALL_PROPS:
-            lib._transform_batch_write(targets, data, prop_name)
+            native_targets = targets if isinstance(targets, list) else list(targets)
+            lib._transform_batch_write(native_targets, data, prop_name)
             return
         raise ValueError(
             f"Unknown Transform property '{prop_name}'. "

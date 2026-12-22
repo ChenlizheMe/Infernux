@@ -54,18 +54,75 @@ class _EpochProbe(ComponentLifecycleMixin):
         return "helper-old"
 
 
-def _publish(component_type, instance):
-    del instance
-    publication = publish_runtime_dispatch_epoch(
-        (component_type,),
-    )
-    publication.commit()
-    return publication
+@pytest.fixture
+def _publish():
+    """Publish bare mixin probes explicitly and unwind each owner transaction."""
+    publications = []
+
+    def publish(component_type, instance):
+        del instance
+        publication = publish_runtime_dispatch_epoch((component_type,))
+        publication.commit()
+        publications.append(publication)
+        return publication
+
+    try:
+        yield publish
+    finally:
+        for publication in reversed(publications):
+            publication.rollback()
 
 
-def test_one_frame_uses_one_epoch_for_fixed_update_update_and_late_update():
-    scheduler = RuntimeExecutionScheduler()
+def test_callback_diagnostic_resolves_only_after_that_phase_succeeds(monkeypatch, _publish):
+    from infernux.debug import Debug, DebugConsole
+
+    monkeypatch.setattr(DebugConsole, "_instance", None)
+    console = DebugConsole.instance()
+
+    class RecoveryProbe(_EpochProbe):
+        broken_update = True
+        broken_fixed = True
+
+        def update(self, _delta_time):
+            if self.broken_update:
+                raise ValueError("update failed")
+
+        def fixed_update(self, _delta_time):
+            if self.broken_fixed:
+                raise ValueError("fixed failed")
+
+    probe = RecoveryProbe()
+    _publish(RecoveryProbe, probe)
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    scheduler.register_component(probe)
+    frame = scheduler.begin_frame()
+
+    def invoke(phase):
+        frame.execute_phase(phase, 0.016)
+
+    try:
+        Debug.log_error("unrelated history")
+        invoke("update")
+        invoke("fixed_update")
+        assert console.error_count == 3
+        probe.broken_update = False
+        invoke("update")
+        assert console.error_count == 2
+        assert [entry.message for entry in console.get_entries() if entry.diagnostic_owner] == [
+            "[Script @ RecoveryProbe.fixed_update] ValueError: fixed failed"
+        ]
+        probe.broken_fixed = False
+        invoke("fixed_update")
+        assert [entry.message for entry in console.get_entries()] == ["unrelated history"]
+    finally:
+        frame.close()
+        scheduler.unregister_component(probe)
+
+
+def test_one_frame_uses_one_epoch_for_fixed_update_update_and_late_update(_publish):
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     probe = _EpochProbe()
+    _publish(_EpochProbe, probe)
     old_methods = (
         _EpochProbe.fixed_update,
         _EpochProbe.update,
@@ -125,7 +182,7 @@ def test_one_frame_uses_one_epoch_for_fixed_update_update_and_late_update():
         _publish(_EpochProbe, probe)
 
 
-def test_phase_override_add_and_remove_are_published_to_the_next_frame():
+def test_phase_override_add_and_remove_are_published_to_the_next_frame(_publish):
     class AddRemoveProbe(ComponentLifecycleMixin):
         def __init__(self):
             self._component_id = 2
@@ -138,8 +195,9 @@ def test_phase_override_add_and_remove_are_published_to_the_next_frame():
         def update(self, _delta_time):
             self.calls.append("update")
 
-    scheduler = RuntimeExecutionScheduler()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     probe = AddRemoveProbe()
+    _publish(AddRemoveProbe, probe)
     scheduler.register_component(probe)
     assert scheduler.phase_plan("late_update") == ()
     assert scheduler.profiler_snapshot()["plan_builds"] == 1
@@ -183,7 +241,7 @@ def test_idle_ui_skips_gameplay_planning_but_can_start_coroutines(scene, monkeyp
     assert scheduler.phase_plan("update") == ()
 
 
-def test_phase_plan_is_not_rebuilt_for_update_or_helper_replacement():
+def test_phase_plan_is_not_rebuilt_for_update_or_helper_replacement(_publish):
     class PlanProbe(ComponentLifecycleMixin):
         def __init__(self):
             self._component_id = 3
@@ -198,8 +256,9 @@ def test_phase_plan_is_not_rebuilt_for_update_or_helper_replacement():
         def helper(self):
             return "old"
 
-    scheduler = RuntimeExecutionScheduler()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     probe = PlanProbe()
+    _publish(PlanProbe, probe)
     scheduler.register_component(probe)
     plan = scheduler.phase_plan("update")
     assert plan == (probe,)
@@ -213,7 +272,52 @@ def test_phase_plan_is_not_rebuilt_for_update_or_helper_replacement():
     assert scheduler.profiler_snapshot()["plan_builds"] == 1
 
 
-def test_direct_lifecycle_entry_requires_a_published_epoch_descriptor():
+def test_native_phase_continuations_keep_their_admission_clock_and_delta(monkeypatch):
+    from types import SimpleNamespace
+    from infernux.components import _component_lifecycle as lifecycle
+
+    manager = SimpleNamespace(simulation_epoch=1, fixed_step_index=3,
+                              _frame_time=SimpleNamespace(frame_count=8))
+    monkeypatch.setattr(lifecycle, "_get_scene_manager", lambda: manager)
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    calls = []
+
+    class YieldingFrame:
+        dispatch_plan = {"update": (1, 2), "fixed_update": (1, 2), "physics_pre_step": (1, 2)}
+        update_callbacks = {}
+
+        def execute_phase(self, phase, delta, *, cursor, dispatch_frame):
+            calls.append((phase, delta, dispatch_frame, cursor[0]))
+            cursor[0] += 1
+
+    first, later = YieldingFrame(), YieldingFrame()
+    scheduler._native_frame = first
+    scheduler.execute_native_phase("update", .1)
+    scheduler.execute_native_phase("fixed_update", .02)
+    scheduler._native_frame = later
+    scheduler.execute_native_phase("physics_pre_step", .02)
+    assert scheduler._resume_native_phase("update")
+    assert calls[-1] == ("update", .1, first, 1)
+
+    manager.fixed_step_index += 1
+    assert scheduler._resume_native_phase("fixed_update")
+    assert len(calls) == 4
+    scheduler.execute_native_phase("fixed_update", .03)
+    assert calls[-1] == ("fixed_update", .03, later, 0)
+    assert scheduler._resume_native_phase("physics_pre_step")
+    assert len(calls) == 5
+    scheduler.execute_native_phase("fixed_update", .09)
+    assert calls[-1] == ("fixed_update", .03, later, 1)
+
+    manager._frame_time.frame_count += 1
+    scheduler.execute_native_phase("update", .2)
+    assert calls[-1] == ("update", .2, later, 0)
+    manager.simulation_epoch += 1
+    assert scheduler._resume_native_phase("update")
+    assert len(calls) == 7
+
+
+def test_scheduled_lifecycle_uses_published_epoch_for_instance_static_and_class_methods():
     extra_calls = []
 
     class DirectEntryProbe(ComponentLifecycleMixin):
@@ -244,23 +348,28 @@ def test_direct_lifecycle_entry_requires_a_published_epoch_descriptor():
     probe = DirectEntryProbe()
     publication = publish_runtime_dispatch_epoch((DirectEntryProbe,))
     publication.commit()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    scheduler.register_component(probe)
+    frame = scheduler.begin_frame()
     try:
-        probe._call_update(0.1)
-        probe._call_fixed_update(0.1)
-        probe._call_late_update(0.1)
+        frame.execute_phase("fixed_update", 0.1)
+        frame.execute_phase("update", 0.1)
+        frame.execute_phase("late_update", 0.1)
         descriptor = current_runtime_epoch().require_descriptor(DirectEntryProbe)
         assert len(descriptor.phase_invokers) == 6
-        descriptor.phase_invokers[3](probe, 0.2)
-        descriptor.phase_invokers[4](probe, 0.3)
+        frame.execute_phase("physics_pre_step", 0.2)
+        frame.execute_phase("physics_post_step", 0.3)
         assert extra_calls == [("static", 0.2), (DirectEntryProbe, 0.3)]
-        assert probe.calls == ["update", "fixed", "late"]
+        assert probe.calls == ["fixed", "update", "late"]
         assert "_runtime_phase_dispatch" not in DirectEntryProbe.__dict__
         assert "_runtime_phase_invokers" not in DirectEntryProbe.__dict__
     finally:
+        frame.close()
+        scheduler.unregister_component(probe)
         publication.rollback()
 
 
-def test_scheduler_shares_one_cached_invoker_tuple_across_instances_and_frames():
+def test_scheduler_shares_one_cached_invoker_tuple_across_instances_and_frames(_publish):
     class SharedInvokerProbe(ComponentLifecycleMixin):
         def __init__(self):
             self._enabled = True
@@ -271,8 +380,9 @@ def test_scheduler_shares_one_cached_invoker_tuple_across_instances_and_frames()
             self.calls += 1
 
     first = SharedInvokerProbe()
+    _publish(SharedInvokerProbe, first)
     second = SharedInvokerProbe()
-    scheduler = RuntimeExecutionScheduler()
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     scheduler.register_component(first)
     scheduler.register_component(second)
 
@@ -300,8 +410,9 @@ def test_scheduler_shares_one_cached_invoker_tuple_across_instances_and_frames()
     assert independent.phase_invokers is independent.phase_invokers
 
 
-def test_helper_lookup_can_use_old_or_current_epoch():
+def test_helper_lookup_can_use_old_or_current_epoch(_publish):
     probe = _EpochProbe()
+    _publish(_EpochProbe, probe)
     old_helper = _EpochProbe.helper
     before = current_runtime_epoch()
     old = resolve_runtime_method(probe, "helper", epoch=before)
@@ -318,7 +429,7 @@ def test_helper_lookup_can_use_old_or_current_epoch():
         _publish(_EpochProbe, probe)
 
 
-def test_active_frame_rejects_transaction_before_class_mutation():
+def test_active_frame_rejects_transaction_before_class_mutation(_publish):
     class ActiveTarget(ComponentLifecycleMixin):
         def update(self, _delta_time):
             return self.helper()
@@ -336,7 +447,8 @@ def test_active_frame_rejects_transaction_before_class_mutation():
     ActiveCandidate.__name__ = ActiveTarget.__name__
     ActiveCandidate.__qualname__ = ActiveTarget.__qualname__
     probe = ActiveTarget()
-    scheduler = RuntimeExecutionScheduler()
+    _publish(ActiveTarget, probe)
+    scheduler = RuntimeExecutionScheduler(world_id=0)
     scheduler.register_component(probe)
     frame = scheduler.begin_frame()
     before = current_runtime_epoch()
@@ -438,7 +550,7 @@ def test_runtime_epoch_publication_rejects_non_owner_thread():
     assert "owner thread" in str(failures[0])
 
 
-def test_stale_publication_token_cannot_rewind_a_newer_epoch():
+def test_stale_publication_token_cannot_rewind_a_newer_epoch(_publish):
     class StaleProbe(ComponentLifecycleMixin):
         def helper(self):
             return "stable"

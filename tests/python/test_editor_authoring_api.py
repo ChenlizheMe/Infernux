@@ -162,6 +162,8 @@ def test_public_data_asset_edit_rejects_entire_invalid_batch(asset_authoring):
 
 
 def test_public_data_asset_edit_preserves_newer_document_for_stale_handle(asset_authoring):
+    import json
+
     from infernux.engine.interaction import DocumentKind, ensure_editable_resource_document
 
     path = editor.create_data_asset(AuthoringLevelData(), "Assets/StaleEditData.inxdata")
@@ -183,11 +185,20 @@ def test_public_data_asset_edit_preserves_newer_document_for_stale_handle(asset_
     assert current.difficulty == 9
     assert stale.difficulty == 1
     assert editor.load_data_asset(path) is current
+    # Finish the debounced edit before this shared host can become a Player.
+    # Even a save requested through the older handle must persist the live document.
+    assert editor.save_data_asset(stale).status in (
+        editor.DocumentActionStatus.APPLIED,
+        editor.DocumentActionStatus.NO_OP,
+    )
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))["fields"]
+    assert (saved["title"], saved["difficulty"]) == ("Newer Inspector value", 9)
 
 
 def test_public_build_scene_list_shares_settings_and_undo(authoring, monkeypatch, tmp_path):
     from infernux.engine import project_context
     from infernux.engine.interaction.project_settings import ensure_project_settings_document
+    from infernux.physics import settings as physics_settings
 
     monkeypatch.setattr(project_context, "get_project_root", lambda: str(tmp_path))
     assets = tmp_path / "Assets"
@@ -207,7 +218,12 @@ def test_public_build_scene_list_shares_settings_and_undo(authoring, monkeypatch
         get_path_from_guid=lambda guid: scene_paths.get(guid, ""),
     )
     authoring.project_assets.configure(str(tmp_path), database)
-    controller = ensure_project_settings_document(str(tmp_path))
+    # Opening this temporary project must not replace the shared test engine's solver settings.
+    applied_physics = []
+    controller = ensure_project_settings_document(
+        str(tmp_path),
+        physics_module=SimpleNamespace(normalize=physics_settings.normalize, apply=applied_physics.append),
+    )
     before = controller.capture_document()
     assert editor.set_build_scenes([assets / "Level.scene", "Assets/Start.scene"])
     expected = ["Assets/Level.scene", "Assets/Start.scene"]
@@ -225,6 +241,7 @@ def test_public_build_scene_list_shares_settings_and_undo(authoring, monkeypatch
     monkeypatch.setattr(authoring.documents, "request_save", lambda key: calls.append(key) or pending)
     assert editor.save_project_settings() is pending
     assert calls == [controller.document_id]
+    assert applied_physics == [before["physics"]]
 
 
 class PropertyRevertProbe(InxComponent):

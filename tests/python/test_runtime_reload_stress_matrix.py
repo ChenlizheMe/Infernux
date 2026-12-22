@@ -293,7 +293,15 @@ def test_cross_file_play_pause_step_reload_keeps_identity_and_switches_epoch(
     assert (a_first.helper(), b_first.helper(), a_first.label, b_first.label) == (
         "A-new", "B-new", "A-property-new", "B-property-new"
     )
-    a_first._call_update(0.016)
+    from infernux.components._component_lifecycle import RuntimeExecutionScheduler
+    scheduler = RuntimeExecutionScheduler(world_id=0)
+    # Drive admission from the same Play adapter as the reload transaction.
+    # A native host shut down by an earlier test no longer accepts frames.
+    scene_manager._can_continue_runtime_frame = lambda: manager.is_playing and not manager.is_paused
+    monkeypatch.setattr(scheduler, "_native_scene_manager", scene_manager)
+    monkeypatch.setattr(a_first, "_game_object", objects[0])
+    scheduler.register_component(a_first)
+    scheduler.execute_phase("update", 0.016)
     assert a_first.events[-1] == ("update-new", "A-new", "B-new", "A-helper-new")
     a_first._call_on_collision_stay("collision")
     assert a_first.events[-1] == ("collision-new", "A-new")
@@ -304,7 +312,8 @@ def test_cross_file_play_pause_step_reload_keeps_identity_and_switches_epoch(
     processor.process([canvas], [(0.0, 0.0)], False, True, False, (0.0, 0.0), 0.016)
     drain_runtime_events()
     assert a_first.events[-1] == ("ui-new", "A-new")
-    a_first._tick_coroutines_update(0.016)
+    scheduler.execute_phase("update", 0.016)
+    scheduler.unregister_component(a_first)
     assert ("old-resume", "A-new") in a_first.coroutine_values
     new_coroutine = a_first.start_coroutine(a_first._routine())
     assert new_coroutine.creation_epoch_id == current_runtime_epoch().epoch_id

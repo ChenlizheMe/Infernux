@@ -43,7 +43,7 @@ class VkDeviceContext;
 class VkSwapchainManager;
 class VkPipelineManager;
 class VkResourceManager;
-class RenderGraph;
+class VulkanGraphBindings;
 class RenderPass;
 
 // ============================================================================
@@ -61,6 +61,7 @@ struct QueueFamilyIndices
     std::optional<uint32_t> transferFamily; ///< Transfer queue family index
     uint32_t graphicsQueueIndex = 0;
     uint32_t computeQueueIndex = 0;
+    uint32_t presentQueueIndex = 0;
 
     /**
      * @brief Check if all required queue families are available
@@ -117,6 +118,9 @@ struct DeviceConfig
     /// Headless compute still uses a graphics/compute-capable adapter, without
     /// requiring a window surface, presentation queue or rendering features.
     bool presentation = true;
+    bool compileGraphicsPipelines = false;
+    /// Native host's writable Cache directory. Empty keeps the cache in memory.
+    std::string pipelineCacheDirectory;
     const char *appName = "Infernux App"; ///< Application name
     uint32_t appVersionMajor = 1;         ///< Application major version
     uint32_t appVersionMinor = 0;         ///< Application minor version

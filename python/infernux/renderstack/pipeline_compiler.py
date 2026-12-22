@@ -16,7 +16,11 @@ from infernux.renderstack.pipeline_dsl import (
     compile_queue_segments,
 )
 from infernux.renderstack.route_policy import RoutePolicy
-from infernux.renderstack._pipeline_common import draw_deferred_lighting
+from infernux.renderstack._pipeline_common import (
+    create_deferred_gbuffer,
+    draw_deferred_lighting,
+    write_deferred_gbuffer,
+)
 
 
 _CLEAR_TRANSPARENT = (0.0, 0.0, 0.0, 0.0)
@@ -42,10 +46,10 @@ class _ImageAccumulator:
         target = self.alternate
         with self.graph.name_scope(f"composite/{self.stable_id}"):
             with self.graph.add_pass(f"{self.composite_index:02d}_{label}") as render_pass:
-                render_pass.set_texture("_BaseTex", self.current)
-                render_pass.set_texture("_LayerTex", image)
+                render_pass.set_texture("base_tex", self.current)
+                render_pass.set_texture("layer_tex", image)
                 render_pass.write_color(target)
-                render_pass.fullscreen_quad("Route Alpha Composite")
+                render_pass.fullscreen_quad("infernux/internal/route_alpha_composite")
         self.current, self.alternate = target, self.current
         self.composite_index += 1
 
@@ -53,10 +57,10 @@ class _ImageAccumulator:
         target = self.alternate
         with self.graph.name_scope(f"additive/{self.stable_id}"):
             with self.graph.add_pass(f"{self.composite_index:02d}_{label}") as render_pass:
-                render_pass.set_texture("_BaseTex", self.current)
-                render_pass.set_texture("_AdditiveTex", image)
+                render_pass.set_texture("base_tex", self.current)
+                render_pass.set_texture("additive_tex", image)
                 render_pass.write_color(target)
-                render_pass.fullscreen_quad("Route Additive Composite")
+                render_pass.fullscreen_quad("infernux/internal/route_additive_composite")
         self.current, self.alternate = target, self.current
         self.composite_index += 1
 
@@ -65,10 +69,10 @@ class _ImageAccumulator:
         target = self.alternate
         with self.graph.name_scope(f"under/{self.stable_id}"):
             with self.graph.add_pass(f"{self.composite_index:02d}_{label}") as render_pass:
-                render_pass.set_texture("_BaseTex", image)
-                render_pass.set_texture("_LayerTex", self.current)
+                render_pass.set_texture("base_tex", image)
+                render_pass.set_texture("layer_tex", self.current)
                 render_pass.write_color(target)
-                render_pass.fullscreen_quad("Route Alpha Composite")
+                render_pass.fullscreen_quad("infernux/internal/route_alpha_composite")
         self.current, self.alternate = target, self.current
         self.composite_index += 1
 
@@ -526,16 +530,15 @@ def _compile_route(
             depth,
             motion,
             motion_draw,
-            shadow_map,
         )
         original_color = None
         if policy in {RoutePolicy.ADDITIVE_EXTRACT, RoutePolicy.ORDERED_COMPOSITE}:
             with graph.name_scope(f"route/{route.route_id}"):
                 original_color = graph.create_texture("original", format=color_format)
                 with graph.add_pass("PreserveOriginal") as render_pass:
-                    render_pass.set_texture("_SourceTex", route_color)
+                    render_pass.set_texture("source_tex", route_color)
                     render_pass.write_color(original_color)
-                    render_pass.fullscreen_quad("Fullscreen Copy")
+                    render_pass.fullscreen_quad("infernux/internal/fullscreen_copy")
 
         resources = _effect_resources(route_color, depth, motion, normal, shadow_map)
         for stage in route_stages:
@@ -554,10 +557,10 @@ def _compile_route(
         with graph.name_scope(f"route/{route.route_id}"):
             additive = graph.create_texture("additive_delta", format=color_format)
             with graph.add_pass("ExtractAdditiveDelta") as render_pass:
-                render_pass.set_texture("_OriginalTex", original_color)
-                render_pass.set_texture("_ProcessedTex", route_color)
+                render_pass.set_texture("original_tex", original_color)
+                render_pass.set_texture("processed_tex", route_color)
                 render_pass.write_color(additive)
-                render_pass.fullscreen_quad("Route Additive Delta")
+                render_pass.fullscreen_quad("infernux/internal/route_additive_delta")
         return _RouteContribution(color=original_color, additive=additive)
 
     if policy is RoutePolicy.INLINE and msaa_samples == 1:
@@ -569,7 +572,6 @@ def _compile_route(
             depth,
             motion,
             motion_draw,
-            shadow_map,
         )
         resources = _effect_resources(inline_target, depth, motion, normal, shadow_map)
         for stage in route_stages:
@@ -600,7 +602,6 @@ def _compile_route(
         depth,
         motion,
         motion_draw,
-        shadow_map,
         resolve=route_color if draw_color is not route_color else None,
     )
 
@@ -609,9 +610,9 @@ def _compile_route(
         with graph.name_scope(f"route/{route.route_id}"):
             original_color = graph.create_texture("original", format=color_format)
             with graph.add_pass("PreserveOriginal") as render_pass:
-                render_pass.set_texture("_SourceTex", route_color)
+                render_pass.set_texture("source_tex", route_color)
                 render_pass.write_color(original_color)
-                render_pass.fullscreen_quad("Fullscreen Copy")
+                render_pass.fullscreen_quad("infernux/internal/fullscreen_copy")
 
     resources = _effect_resources(route_color, depth, motion, normal, shadow_map)
     for stage in route_stages:
@@ -634,10 +635,10 @@ def _compile_route(
     with graph.name_scope(f"route/{route.route_id}"):
         additive = graph.create_texture("additive_delta", format=color_format)
         with graph.add_pass("ExtractAdditiveDelta") as render_pass:
-            render_pass.set_texture("_OriginalTex", original_color)
-            render_pass.set_texture("_ProcessedTex", route_color)
+            render_pass.set_texture("original_tex", original_color)
+            render_pass.set_texture("processed_tex", route_color)
             render_pass.write_color(additive)
-            render_pass.fullscreen_quad("Route Additive Delta")
+            render_pass.fullscreen_quad("infernux/internal/route_additive_delta")
     return _RouteContribution(color=original_color, additive=additive)
 
 
@@ -651,14 +652,14 @@ def _split_ordered_route(graph, route_id, original, processed, color_format):
     """
     outputs = []
     with graph.name_scope(f"route/{route_id}"):
-        for name, outside in (("ChainGeometry", 0.0), ("ChainOverflow", 1.0)):
+        for name, outside in (("ChainGeometry", False), ("ChainOverflow", True)):
             output = graph.create_texture(name, format=color_format)
             with graph.add_pass(name) as render_pass:
-                render_pass.set_texture("_OriginalTex", original)
-                render_pass.set_texture("_ProcessedTex", processed)
+                render_pass.set_texture("original_tex", original)
+                render_pass.set_texture("processed_tex", processed)
                 render_pass.set_param("outside", outside)
                 render_pass.write_color(output)
-                render_pass.fullscreen_quad("Route Coverage Split")
+                render_pass.fullscreen_quad("infernux/internal/route_coverage_split")
             outputs.append(output)
     return _RouteContribution(color=outputs[0], overlay=outputs[1])
 
@@ -671,11 +672,8 @@ def _draw_deferred_route(
     depth,
     motion,
     motion_draw,
-    shadow_map,
 ):
     """Rasterize one opaque route into the canonical GBuffer and light it."""
-    from infernux.rendergraph.graph import Format
-
     if route.domain != "opaque":
         raise ValueError(
             f"deferred route {route.route_id!r} belongs to {route.domain!r}; "
@@ -683,35 +681,19 @@ def _draw_deferred_route(
         )
 
     with graph.name_scope(f"route/{route.route_id}/deferred"):
-        albedo = graph.create_texture("albedo", format=Format.RGBA16_SFLOAT)
-        normal = graph.create_texture("normal", format=Format.RGBA16_SFLOAT)
-        material = graph.create_texture("material", format=Format.RGBA16_SFLOAT)
-        emission = graph.create_texture("emission", format=Format.RGBA16_SFLOAT)
-        object_data = graph.create_texture("object", format=Format.RGBA32_UINT)
+        surface = create_deferred_gbuffer(graph)
         lit = graph.create_texture("lit", format=color_format)
 
         with graph.add_pass("Clear") as clear_pass:
-            clear_pass.write_color(albedo, slot=0)
-            clear_pass.write_color(normal, slot=1)
-            clear_pass.write_color(material, slot=2)
-            clear_pass.write_color(emission, slot=3)
-            clear_pass.write_color(object_data, slot=4)
+            write_deferred_gbuffer(clear_pass, surface)
             clear_pass.set_clear(color=_CLEAR_TRANSPARENT)
 
         for index, selector in enumerate(selectors):
             with graph.add_pass(
                 f"Geometry_{index:02d}_{selector.minimum}_{selector.maximum}"
             ) as geometry_pass:
-                geometry_pass.write_color(albedo, slot=0)
-                geometry_pass.write_color(normal, slot=1)
-                geometry_pass.write_color(material, slot=2)
-                geometry_pass.write_color(emission, slot=3)
-                geometry_pass.write_color(object_data, slot=4)
+                write_deferred_gbuffer(geometry_pass, surface)
                 geometry_pass.write_depth(depth)
-                if shadow_map is not None:
-                    # Publish the View's shadow image for the per-view lighting
-                    # descriptor and retain the shadow caster in this graph.
-                    geometry_pass.set_texture("shadowMap", shadow_map)
                 geometry_pass.draw_renderers(
                     queue_range=selector.as_tuple(),
                     sort_mode="front_to_back",
@@ -735,8 +717,7 @@ def _draw_deferred_route(
         with graph.add_pass("Lighting") as lighting_pass:
             lighting_pass.write_color(lit)
             lighting_pass.set_clear(color=_CLEAR_TRANSPARENT)
-            draw_deferred_lighting(lighting_pass, albedo=albedo, normal=normal, material=material,
-                                   emission=emission, object_data=object_data, depth=depth)
+            draw_deferred_lighting(lighting_pass, {**surface, "depth": depth})
 
     return lit
 
@@ -749,7 +730,6 @@ def _draw_route(
     depth,
     motion,
     motion_draw,
-    shadow_map,
     *,
     resolve=None,
 ) -> None:
@@ -770,8 +750,6 @@ def _draw_route(
                     render_pass.write_depth(depth)
                 if resolve is not None:
                     render_pass.write_resolve(resolve)
-                if shadow_map is not None:
-                    render_pass.set_texture("shadowMap", shadow_map)
                 render_pass.draw_renderers(
                     queue_range=selector.as_tuple(),
                     sort_mode=sort_mode,
@@ -890,9 +868,9 @@ def _commit_scene_to_camera(graph, scene: _ImageAccumulator, camera_color) -> No
         return
     previous_current = scene.current
     with graph.add_pass("CommitSceneColor") as render_pass:
-        render_pass.set_texture("_SourceTex", previous_current)
+        render_pass.set_texture("source_tex", previous_current)
         render_pass.write_color(camera_color)
-        render_pass.fullscreen_quad("Fullscreen Copy")
+        render_pass.fullscreen_quad("infernux/internal/fullscreen_copy")
     scene.current = camera_color
     scene.alternate = previous_current
 

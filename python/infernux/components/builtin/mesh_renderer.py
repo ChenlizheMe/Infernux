@@ -261,6 +261,9 @@ class MeshRenderer(BuiltinComponent):
         if cpp is not None:
             cpp.set_material_slot_count(count)
 
+    _cached_cpp_type = None
+    _cached_set_parameter = None
+
     def set_parameter(
         self,
         name: str,
@@ -277,8 +280,32 @@ class MeshRenderer(BuiltinComponent):
         Neither mode modifies or clones the shared material.
         Matrix parameters accept NumPy (4,4) arrays indexed [row, column].
         """
+        obj_dict = self.__dict__
+        cpp = obj_dict.get("_cpp_component")
+        fn = MeshRenderer._cached_set_parameter
+        if (
+            fn is not None
+            and cpp is not None
+            and type(cpp) is MeshRenderer._cached_cpp_type
+            and not obj_dict.get("_is_destroyed", False)
+            and "_native_cleanup_binding" not in obj_dict
+        ):
+            scene = obj_dict.get("_native_scene")
+            scene_fget = BuiltinComponent._cached_scene_structure_fget
+            if scene is not None and scene_fget is not None and type(scene) is BuiltinComponent._cached_scene_cls:
+                try:
+                    if scene_fget(scene) == obj_dict.get("_bound_structure_version"):
+                        fn(cpp, name, value, material_slot, persistent, owner)
+                        return
+                except RuntimeError:
+                    self._require_cpp_component()
+                    raise
         cpp = self._require_cpp_component()
-        cpp.set_parameter(name, value, material_slot, persistent, owner)
+        cpp_cls = type(cpp)
+        if cpp_cls is not MeshRenderer._cached_cpp_type:
+            MeshRenderer._cached_cpp_type = cpp_cls
+            MeshRenderer._cached_set_parameter = cpp_cls.set_parameter
+        MeshRenderer._cached_set_parameter(cpp, name, value, material_slot, persistent, owner)
 
     def get_parameter(
         self,
@@ -392,6 +419,8 @@ class MeshRenderer(BuiltinComponent):
 
     def get_material_slot_names(self) -> List[str]:
         """Material slot names from the model file (e.g. 'Body', 'Glass')."""
+        if self.model_node_missing:
+            return []
         mesh = self.get_mesh_asset()
         if mesh is not None:
             names = list(mesh.material_slots)
@@ -413,6 +442,8 @@ class MeshRenderer(BuiltinComponent):
 
     def get_submesh_infos(self) -> List[dict]:
         """Get info dicts for each submesh: name, vertex/index counts, material slot."""
+        if self.model_node_missing:
+            return []
         mesh = self.get_mesh_asset()
         if mesh is None:
             return []
@@ -557,21 +588,28 @@ class MeshRenderer(BuiltinComponent):
         storage = np.zeros((capacity, data.shape[1]), dtype=np.float32)
         storage[:vertex_count] = data
         result = buffer(shape=storage.shape, dtype=np.float32, device="gpu", data=storage)
-        if result._cpu_mapped:
-            result._cpu_mesh_source = (
-                vertex_count,
-                np.asarray(cpp.get_indices(), dtype=np.uint32),
-                "Compute Mesh",
-            )
-        elif auto_normals or auto_tangents:
+        if auto_normals or auto_tangents:
             _enable_automatic_mesh_attributes(
-                result,
-                np.asarray(cpp.get_positions(), dtype=np.float32),
-                np.asarray(cpp.get_indices(), dtype=np.int32),
-                normals=bool(auto_normals),
-                tangents=bool(auto_tangents),
+                result, data[:, :3], np.asarray(cpp.get_indices(), dtype=np.int32),
+                normals=auto_normals, tangents=auto_tangents,
             )
         return result
+
+    def set_pose_buffer(self, source, element=0, *, continuity=0) -> None:
+        """Render one element of a resident compute PoseBuffer.
+
+        This changes the visual pose without synchronously reading GPU state
+        into Transform. Increment continuity on a teleport to reset motion.
+        """
+        from infernux.compute import PoseBuffer
+
+        if not isinstance(source, PoseBuffer):
+            raise TypeError("MeshRenderer.set_pose_buffer expects compute.PoseBuffer")
+        self._require_cpp_component().set_pose_buffer(source._native, element, continuity)
+
+    def clear_pose_buffer(self) -> None:
+        """Use the authored Transform again and reset device pose history."""
+        self._require_cpp_component().clear_pose_buffer()
 
     def set_vertex_buffer(self, value, bounds_min, bounds_max, *, space="local") -> None:
         """Render directly from a resident GPU vertex buffer.
@@ -582,7 +620,26 @@ class MeshRenderer(BuiltinComponent):
         position. Bounds use the same coordinate space.
         """
         from infernux.compute import Buffer
+        from infernux.lib import _Infernux
+        from infernux.nn._tensor import Tensor
 
+        tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+        if isinstance(value, Tensor):
+            if value.device != "gpu" or not value.is_contiguous():
+                raise TypeError("MeshRenderer.set_vertex_buffer expects a contiguous GPU inx.buffer or nn.Tensor")
+            if value._dtype_desc.name != "float32" or value.ndim != 2 or value.shape[1] != 25:
+                raise ValueError("MeshRenderer vertex storage must use float32 shape (capacity, 25)")
+            if value._storage_offset != 0:
+                raise ValueError("MeshRenderer vertex storage must cover the whole GPU allocation")
+            value = value.as_buffer(shape=value.shape)
+        elif tb_cls is not None and isinstance(value, tb_cls):
+            if value.device != "gpu" or value.gpu_buffer is None or not value.is_contiguous:
+                raise TypeError("MeshRenderer.set_vertex_buffer expects a contiguous GPU _TensorBuffer")
+            if str(value.dtype) != "float32" or len(value.shape) != 2 or value.shape[1] != 25:
+                raise ValueError("MeshRenderer vertex storage must use float32 shape (capacity, 25)")
+            if int(value.effective_byte_offset) != 0:
+                raise ValueError("MeshRenderer vertex storage must cover the whole GPU allocation")
+            value = Buffer._wrap_native(value.gpu_buffer, shape=tuple(value.shape), dtype="float32", device="gpu")
         if not isinstance(value, Buffer) or value.device != "gpu":
             raise TypeError("MeshRenderer.set_vertex_buffer expects a GPU inx.buffer")
         value._require_open()
@@ -598,48 +655,15 @@ class MeshRenderer(BuiltinComponent):
             raise ValueError("MeshRenderer vertex buffer space must be 'local' or 'world'")
         from infernux.math.coerce import coerce_vec3
 
-        if value._cpu_mapped:
-            source = getattr(value, "_cpu_mesh_source", None)
-            if source is None:
-                raise RuntimeError("Web CPU vertex storage has no authored mesh topology")
-            vertex_count, indices, name = source
-            value._cpu_mesh_binding = (self, vertex_count, indices, name, space)
-            self._infernux_cpu_vertex_buffer = value
-            self._publish_cpu_vertex_buffer(
-                value, vertex_count, indices, name, space
-            )
-            return
         if value._byte_offset or value.nbytes != value._native.byte_size:
             raise ValueError("MeshRenderer vertex storage must cover the whole GPU allocation")
         self._require_cpp_component().set_vertex_buffer(
             value._native, coerce_vec3(bounds_min), coerce_vec3(bounds_max), space == "world"
         )
 
-    def _publish_cpu_vertex_buffer(
-        self, value, vertex_count: int, indices, name: str, space: str
-    ) -> None:
-        """Publish one cooked CPU stream through the ordinary mesh RHI path."""
-        import numpy as np
-
-        data = value._array[:vertex_count]
-        positions = data[:, 0:3]
-        if space == "world":
-            matrix = np.asarray(
-                self.transform.world_to_local_matrix(), dtype=np.float32
-            ).reshape((4, 4), order="F")
-            positions = np.ascontiguousarray(
-                positions @ matrix[:3, :3].T + matrix[:3, 3]
-            )
-        self.set_inline_mesh_data(
-            positions, None, data[:, 13:15], indices, name, None
-        )
 
     def clear_vertex_buffer(self) -> None:
         """Return rendering to the authored CPU vertex stream."""
-        value = getattr(self, "_infernux_cpu_vertex_buffer", None)
-        if value is not None:
-            value._cpu_mesh_binding = None
-            self._infernux_cpu_vertex_buffer = None
         self._require_cpp_component().clear_vertex_buffer()
 
     @property
@@ -671,8 +695,12 @@ class MeshRenderer(BuiltinComponent):
     @property
     def model_subresource_id(self) -> str:
         """Stable imported subresource identity, when this is a model node."""
-        cpp = self._require_cpp_component()
-        return str(getattr(cpp, "model_subresource_id", "") or "")
+        return self._require_cpp_component().model_subresource_id
+
+    @property
+    def model_node_missing(self) -> bool:
+        """Whether the model node reference currently has no imported geometry."""
+        return self._cpp_component is not None and self._cpp_component.model_node_missing
 
     def clear_mesh_asset(self) -> None:
         """Clear the assigned asset mesh."""

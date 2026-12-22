@@ -98,6 +98,12 @@ class _InputMeta(type):
     """Metaclass that enables ``Input.mouse_position`` (no parentheses)."""
 
     @property
+    def _sample_identity(cls):
+        native = _NativeInputManager.instance()
+        return (int(native._read_world_id), int(native.frame_index), int(native._read_revision),
+                int(cls._automation_game_input_depth), float(cls.mouse_sensitivity))
+
+    @property
     def frame_index(cls) -> int:
         """Monotonic identity of the native input frame."""
         return int(_NativeInputManager.instance().frame_index)
@@ -118,13 +124,13 @@ class _InputMeta(type):
         """
         mgr = _NativeInputManager.instance()
         mouse = mgr.get_game_mouse_frame_state(0)
-        vx, vy = cls._game_viewport_origin
+        vx, vy = _NativeInputManager.instance()._sampled_game_viewport_origin
         return (mouse[0] - vx, mouse[1] - vy)
 
     @property
     def game_viewport_size(cls) -> Tuple[float, float]:
         """Current Game View size in pixels as ``(width, height)``."""
-        return cls._game_viewport_size
+        return tuple(_NativeInputManager.instance()._sampled_game_viewport_size)
 
     @property
     def mouse_scroll_delta(cls) -> Tuple[float, float]:
@@ -332,6 +338,9 @@ class Input(metaclass=_InputMeta):
     _game_focused: bool = True
     """When False, all queries return idle / zero values."""
 
+    _notified_game_focus: bool | None = None
+    _dispatching_focus: bool = False
+
     _automation_game_input_depth: int = 0
     """Internal scoped bypass used by background gameplay validation."""
 
@@ -360,7 +369,32 @@ class Input(metaclass=_InputMeta):
         When *focused* is ``False`` every query returns its "idle" value
         (``False`` for booleans, ``0.0`` for floats, ``""`` for strings).
         """
-        Input._game_focused = focused
+        normalized = bool(focused)
+        if _NativeInputManager.instance()._read_world_id == 0:
+            Input._game_focused = normalized
+        _NativeInputManager.instance()._set_game_focused(normalized)
+        if Input._dispatching_focus:
+            return
+        from infernux.lib import SceneManager
+
+        sm = SceneManager.instance()
+        if sm is None or not sm.is_playing() or sm.is_paused():
+            Input._notified_game_focus = None
+            return
+        if Input._notified_game_focus is normalized:
+            return
+        Input._notified_game_focus = normalized
+        Input._dispatching_focus = True
+        try:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+
+            dispatch_application_lifecycle(
+                "on_application_focus",
+                normalized,
+                world_ids=sm._runtime_world_ids,
+            )
+        finally:
+            Input._dispatching_focus = False
 
     @staticmethod
     def set_game_viewport_origin(x: float, y: float) -> None:
@@ -370,22 +404,27 @@ class Input(metaclass=_InputMeta):
         ``Input.game_mouse_position`` can convert absolute mouse
         coordinates to viewport-relative ones.
         """
-        Input._game_viewport_origin = (x, y)
+        if _NativeInputManager.instance()._read_world_id == 0:
+            Input._game_viewport_origin = (x, y)
+        _NativeInputManager.instance()._set_game_viewport_origin(float(x), float(y))
 
     @staticmethod
     def set_game_viewport_size(width: float, height: float) -> None:
         """Store the current Game View size in pixels."""
-        Input._game_viewport_size = (max(0.0, float(width)), max(0.0, float(height)))
+        size = (max(0.0, float(width)), max(0.0, float(height)))
+        if _NativeInputManager.instance()._read_world_id == 0:
+            Input._game_viewport_size = size
+        _NativeInputManager.instance()._set_game_viewport_size(*size)
 
     @staticmethod
     def is_game_focused() -> bool:
         """Return whether the Game View is currently focused."""
-        return Input._game_focused
+        return bool(_NativeInputManager.instance()._sampled_game_focused)
 
     @staticmethod
     def _accepts_game_input() -> bool:
         return (
-            Input._game_focused
+            bool(_NativeInputManager.instance()._sampled_game_focused)
             or Input._automation_game_input_depth > 0
             or bool(_NativeInputManager.instance().has_synthetic_gameplay_input)
         )
@@ -495,7 +534,7 @@ class Input(metaclass=_InputMeta):
     def get_game_mouse_frame_state(button: int = 0):
         """Return ``(game_x, game_y, scroll_x, scroll_y, held, down, up)`` for one button."""
         abs_x, abs_y, scroll_x, scroll_y, held, down, up = Input.get_mouse_frame_state(button)
-        vx, vy = Input._game_viewport_origin
+        vx, vy = _NativeInputManager.instance()._sampled_game_viewport_origin
         return (abs_x - vx, abs_y - vy, scroll_x, scroll_y, held, down, up)
 
     # ------------------------------------------------------------------
@@ -515,10 +554,12 @@ class Input(metaclass=_InputMeta):
         consume the delta. Cursor lock reports relative device motion, without
         axis sensitivity, frame-time, or Game View display-scale multipliers.
         """
-        if not Input._accepts_game_input():
-            return (0.0, 0.0)
         mgr = _NativeInputManager.instance()
-        return (mgr.mouse_delta_x, mgr.mouse_delta_y)
+        # A World sample already contains only the movement routed to its
+        # camera. Moving across Game tiles does not transfer keyboard focus.
+        if Input._accepts_game_input() or (mgr._read_world_id and mgr._sampled_pointer_active):
+            return (mgr.mouse_delta_x, mgr.mouse_delta_y)
+        return (0.0, 0.0)
 
     # ------------------------------------------------------------------
     # Axis helpers — Unity: Input.GetAxis / GetAxisRaw
@@ -537,10 +578,13 @@ class Input(metaclass=_InputMeta):
 
         Returns ``0.0`` for unknown axis names.
         """
+        name = axis_name.lower()
+        if name in ("mouse x", "mouse y"):
+            dx, dy = Input.get_mouse_delta()
+            return (dx if name == "mouse x" else dy) * Input.mouse_sensitivity
         if not Input._accepts_game_input():
             return 0.0
         mgr = _NativeInputManager.instance()
-        name = axis_name.lower()
         if name == "horizontal":
             val = 0.0
             if mgr.get_game_key(_NativeInputManager.name_to_scancode("d")) or \
@@ -559,10 +603,6 @@ class Input(metaclass=_InputMeta):
                mgr.get_game_key(_NativeInputManager.name_to_scancode("down")):
                 val -= 1.0
             return val
-        elif name == "mouse x":
-            return mgr.mouse_delta_x * Input.mouse_sensitivity
-        elif name == "mouse y":
-            return mgr.mouse_delta_y * Input.mouse_sensitivity
         elif name in ("mouse scrollwheel", "mouse scroll wheel"):
             return mgr.game_scroll_delta_y
         return 0.0

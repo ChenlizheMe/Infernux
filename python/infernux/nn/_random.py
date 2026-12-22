@@ -1,8 +1,10 @@
-"""One counter stream; numerical draws run through the common compute kernels."""
+"""Owned counter streams; numerical draws use the common compute kernels."""
 import math
 import operator
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
 
@@ -58,9 +60,56 @@ class _RandomState:
 
 
 _default = _RandomState()
-manual_seed = _default.manual_seed
-get_rng_state = _default.get_state
-set_rng_state = _default.set_state
+_recompute_state = ContextVar("infernux_nn_random_recompute_state", default=None)
+
+
+def _world_random_state(world_id):
+    """Address the requested live realm without changing the current World."""
+    from infernux.application import Application
+    engine = Application._current_engine()
+    runtime = engine._world_runtimes.get(int(world_id)) if engine is not None else None
+    if runtime is None:
+        return None
+    state = runtime.nn_random
+    if state is None:
+        state = runtime.nn_random = _RandomState()
+    return state
+
+
+def _current_random_state():
+    pinned = _recompute_state.get()
+    if pinned is not None:
+        return pinned
+    from infernux.engine.runtime_worlds import current_world_runtime
+    runtime = current_world_runtime()
+    if runtime is None:
+        return _default
+    if runtime.nn_random is None:
+        runtime.nn_random = _RandomState()
+    return runtime.nn_random
+
+
+@contextmanager
+def _using_random_state(state):
+    """Recompute on the original stream even when the caller changed Worlds."""
+    token = _recompute_state.set(state)
+    try:
+        yield
+    finally:
+        _recompute_state.reset(token)
+
+
+def manual_seed(seed):
+    """Seed the current World's stream, or the host stream outside a World."""
+    return _current_random_state().manual_seed(seed)
+
+
+def get_rng_state():
+    return _current_random_state().get_state()
+
+
+def set_rng_state(state):
+    _current_random_state().set_state(state)
 
 
 def _shape(size):
@@ -70,23 +119,28 @@ def _shape(size):
     return shape
 
 
-def _uniform(shape, lower, upper, device, *, parameter=False):
-    from ._tensor import Tensor, Parameter, _empty
+def _uniform(shape, lower, upper, device, *, parameter=False, dtype=None):
+    from infernux._work import prepare
+    from ._tensor import Tensor, Parameter, _check_float_options, _empty
     from . import _primitives as p
+    _check_float_options(dtype, device)
     values = _empty(shape, device)
     try:
-        params = (values, *_default.reserve(math.prod(shape)))
-        program = p.prepare(p.random_uniform, params, _SCALE=float(upper-lower), _SHIFT=float(lower))
+        params = (values, *_current_random_state().reserve(math.prod(shape)))
+        # Eager initialization dispatches here. It must not also queue a cold
+        # specialization using the temporary output wrapper.
+        program = prepare(p.random_uniform, params, _SCALE=float(upper-lower), _SHIFT=float(lower))
         with p.stage(device, (program,)):
             p.run(program, *params)
         result_type = Parameter if parameter else Tensor
-        return result_type._from_buffer(values, shape)
+        result = Tensor._from_buffer(values, shape).to(dtype=dtype)
+        return result_type._from_buffer(result._data, shape, dtype_desc=result._dtype_desc)
     finally:
         p.retire((values,))
 
 
 def rand(*size, out=None, dtype=None, layout=None, device=None, requires_grad=False, pin_memory=False):
-    """float32 [0,1) samples, sharing the model's per-invocation counter stream."""
+    """[0,1) samples from the model counter stream, converted to the requested dtype."""
     from ._tensor import _check_float_options
     from ._plan import _capture
     shape = _shape(size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size)
@@ -98,9 +152,12 @@ def rand(*size, out=None, dtype=None, layout=None, device=None, requires_grad=Fa
     if type(requires_grad) is not bool:
         raise TypeError("requires_grad must be bool")
     if capture is not None:
+        from .dtypes import resolve_dtype
+        if resolve_dtype(dtype).name != "float32":
+            raise NotImplementedError("captured random values require float32 dtype")
         if device != capture.device or requires_grad:
             raise ValueError("captured random values use the graph device and do not introduce gradient leaves")
         return capture.random_uniform(shape)
-    result = _uniform(shape, 0., 1., device)
+    result = _uniform(shape, 0., 1., device, dtype=dtype)
     result.requires_grad = requires_grad
     return result

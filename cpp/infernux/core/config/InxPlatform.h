@@ -2,16 +2,10 @@
 
 /**
  * @file InxPlatform.h
- * @brief Centralised platform detection and Windows header isolation.
+ * @brief Platform macros and the engine's Windows header.
  *
- * Include this header instead of <windows.h> anywhere in the engine.
- * It guarantees:
- *   - NOMINMAX is defined before windows.h (prevents min/max macro conflicts)
- *   - WIN32_LEAN_AND_MEAN is defined (reduces windows.h bloat)
- *   - Platform macros INX_PLATFORM_WINDOWS / LINUX / MACOS / ANDROID
- *
- * Usage:
- *   #include <core/config/InxPlatform.h>
+ * Include this header for Windows APIs. It defines NOMINMAX and
+ * WIN32_LEAN_AND_MEAN before including windows.h.
  */
 
 // ── Platform detection ────────────────────────────────────────────────────────

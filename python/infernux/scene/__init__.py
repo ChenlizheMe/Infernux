@@ -110,6 +110,26 @@ class LoadSceneMode(Enum):
     ADDITIVE = "additive"
 
 
+class RuntimeSceneLoadState:
+    def __init__(self):
+        self._pending_scene_load = None  # resolved file path
+        self._pending_scene_load_mode = LoadSceneMode.SINGLE
+        self._active_scene_transaction = None
+        self._active_scene_load_path = None
+        self._active_scene_load_mode = LoadSceneMode.SINGLE
+        self._active_scene_target = None
+        self._active_scene_file_manager = None
+        self._active_scene_wait_for_ready = False
+        self._active_scene_hold_for_activation = False
+        self._held_scene_last_service = None
+        self._scene_load_generation = 0
+        self._active_scene_load_generation = 0
+        self._runtime_scene_service = None
+
+
+_AUTHOR_SCENE_LOAD_STATE = RuntimeSceneLoadState()
+
+
 class SceneManager:
     """
     Unity-style scene management API, aligned with
@@ -146,19 +166,11 @@ class SceneManager:
             print(f"  {i}: {name}")
     """
 
-    # Pending scene load request — deferred until end-of-frame when in play mode
-    _pending_scene_load: Optional[str] = None  # resolved file path
-    _pending_scene_load_mode = LoadSceneMode.SINGLE
-    _active_scene_transaction = None
-    _active_scene_load_path: Optional[str] = None
-    _active_scene_load_mode = LoadSceneMode.SINGLE
-    _active_scene_target = None
-    _active_scene_file_manager = None
-    _active_scene_wait_for_ready = False
-    _active_scene_hold_for_activation = False
-    _scene_load_generation = 0
-    _active_scene_load_generation = 0
-    _runtime_scene_service = None
+    @staticmethod
+    def _load_state():
+        from infernux.engine.runtime_worlds import current_world_runtime
+        domain = current_world_runtime()
+        return domain.scene_loads if domain is not None else _AUTHOR_SCENE_LOAD_STATE
 
     @staticmethod
     def _coerce_load_mode(mode) -> LoadSceneMode:
@@ -174,12 +186,12 @@ class SceneManager:
         """Install the packaged Player scene owner."""
         if service is None:
             raise ValueError("runtime scene service is required")
-        SceneManager._runtime_scene_service = service
+        SceneManager._load_state()._runtime_scene_service = service
 
     @staticmethod
     def remove_runtime_service(service) -> None:
-        if SceneManager._runtime_scene_service is service:
-            SceneManager._runtime_scene_service = None
+        if SceneManager._load_state()._runtime_scene_service is service:
+            SceneManager._load_state()._runtime_scene_service = None
 
     # ------------------------------------------------------------------
     # Unity-aligned API
@@ -229,13 +241,15 @@ class SceneManager:
     @staticmethod
     def set_active_scene(scene) -> None:
         """Select the loaded Scene that receives newly authored objects."""
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             runtime_service.set_active_scene(scene)
             return
         from infernux.engine.scene_manager import SceneFileManager
 
         scene_files = SceneFileManager.instance()
+        if scene_files is not None and scene_files.is_loading:
+            raise RuntimeError("cannot change the active Scene during an editor scene transaction")
         if scene_files is not None and scene_files.document_id_for_scene(scene):
             if not scene_files.activate_loaded_scene(scene):
                 raise RuntimeError("failed to activate the Scene authoring document")
@@ -245,7 +259,7 @@ class SceneManager:
     @staticmethod
     def unload_scene(scene) -> None:
         """Unload one resident Scene without changing the others."""
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             runtime_service.unload_scene(scene)
             return
@@ -254,8 +268,9 @@ class SceneManager:
         scene_files = SceneFileManager.instance()
         native = _NativeSceneManager.instance()
         if scene_files is not None:
-            # Document snapshots and World identity belong to the live Scene.
-            # Complete authoring retirement before the native owner is destroyed.
+            if scene_files.is_loading:
+                raise RuntimeError("cannot unload a Scene during an editor scene transaction")
+            # The world identifies its editor document until native destruction.
             scene_files.unregister_loaded_scene(scene)
         native.unload_scene(scene)
         if scene_files is not None:
@@ -283,7 +298,7 @@ class SceneManager:
         scene_guids = list(
             normalize_build_settings(load_build_settings())["scene_guids"]
         )
-        if SceneManager._runtime_scene_service is not None:
+        if SceneManager._load_state()._runtime_scene_service is not None:
             return scene_guids
         from infernux.core.assets import AssetManager
 
@@ -295,12 +310,12 @@ class SceneManager:
 
     @staticmethod
     def _build_scene_display_path(identity: str) -> str:
-        if SceneManager._runtime_scene_service is None:
+        if SceneManager._load_state()._runtime_scene_service is None:
             return identity
         # A packaged Player has no authoring AssetDatabase.  Resolve the
         # display/source alias from its immutable runtime catalog so Unity-
         # style name and filename loads remain usable without scanning Assets.
-        runtime_catalog = getattr(SceneManager._runtime_scene_service, "_runtime_catalog", None)
+        runtime_catalog = getattr(SceneManager._load_state()._runtime_scene_service, "_runtime_catalog", None)
         source_path_for_guid = getattr(runtime_catalog, "source_path_for_guid", None)
         if callable(source_path_for_guid):
             source_path = str(source_path_for_guid(identity) or "")
@@ -364,7 +379,7 @@ class SceneManager:
     def _resolve_load_path(scene: Union[int, str]) -> Optional[str]:
         """Resolve and validate one public scene-load request."""
         scenes = SceneManager._load_build_list()
-        runtime = SceneManager._runtime_scene_service
+        runtime = SceneManager._load_state()._runtime_scene_service
         if isinstance(scene, str) and runtime is not None:
             scenes.extend(getattr(runtime, "additional_scene_guids", ()))
         if not scenes:
@@ -413,24 +428,31 @@ class SceneManager:
         Use :meth:`wait_for_load_scene` when the scene should begin preparing
         immediately while the current scene keeps running.
         """
+        import time
+        requested_ns = time.perf_counter_ns()
         load_mode = SceneManager._coerce_load_mode(mode)
         path = SceneManager._resolve_load_path(scene)
         if path is None:
             return False
 
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
+            from infernux.engine.player_log import profile_scene_request
             if load_mode is LoadSceneMode.SINGLE:
-                return bool(runtime_service.request_load(path))
-            return bool(runtime_service.request_load(path, mode=load_mode.value))
+                accepted = bool(runtime_service.request_load(path))
+            else:
+                accepted = bool(runtime_service.request_load(path, mode=load_mode.value))
+            profile_scene_request("load", requested_ns, runtime_service, target=path, mode=load_mode.value,
+                                  accepted=accepted)
+            return accepted
 
         # --- Defer during play mode to avoid invalidating C++ iterators ---
         if SceneManager._is_in_play_mode():
             generation = SceneManager._begin_scene_load_request()
             if generation is None:
                 return False
-            SceneManager._pending_scene_load = path
-            SceneManager._pending_scene_load_mode = load_mode
+            SceneManager._load_state()._pending_scene_load = path
+            SceneManager._load_state()._pending_scene_load_mode = load_mode
             return True
 
         # --- Not in play mode: load immediately (editor double-click, etc.) ---
@@ -452,16 +474,23 @@ class SceneManager:
         was accepted. Use :meth:`is_scene_load_pending` to observe completion.
         Outside Play mode it behaves like :meth:`load_scene`.
         """
+        import time
+        requested_ns = time.perf_counter_ns()
         load_mode = SceneManager._coerce_load_mode(mode)
         path = SceneManager._resolve_load_path(scene)
         if path is None:
             return False
 
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
+            from infernux.engine.player_log import profile_scene_request
             if load_mode is LoadSceneMode.SINGLE:
-                return bool(runtime_service.request_prepared_load(path))
-            return bool(runtime_service.request_prepared_load(path, mode=load_mode.value))
+                accepted = bool(runtime_service.request_prepared_load(path))
+            else:
+                accepted = bool(runtime_service.request_prepared_load(path, mode=load_mode.value))
+            profile_scene_request("load_prepared", requested_ns, runtime_service, target=path,
+                                  mode=load_mode.value, accepted=accepted)
+            return accepted
 
         if not SceneManager._is_in_play_mode():
             return SceneManager._do_load(path, mode=load_mode)
@@ -476,26 +505,28 @@ class SceneManager:
     def prepare_scene(
         scene: Union[int, str], mode: LoadSceneMode = LoadSceneMode.SINGLE
     ) -> bool:
-        """Prepare a scene without replacing the live scene.
+        """Prepare a scene while the current scene remains active.
 
-        Reading, resource preflight, and Python component preflight advance in
-        the background while the current scene keeps running. The transaction
-        stops immediately before its live-scene commit until
-        :meth:`activate_prepared_scene` is called. This is useful for seamless
-        cinematic transitions where the commit must happen under a fully
-        opaque frame.
+        Reading and preflight advance in the background. Call
+        :meth:`activate_prepared_scene` when ready to publish the prepared scene.
         """
+        import time
+        requested_ns = time.perf_counter_ns()
         load_mode = SceneManager._coerce_load_mode(mode)
         path = SceneManager._resolve_load_path(scene)
         if path is None:
             return False
 
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
+            from infernux.engine.player_log import profile_scene_request
             kwargs = {"hold_for_activation": True}
             if load_mode is LoadSceneMode.ADDITIVE:
                 kwargs["mode"] = load_mode.value
-            return bool(runtime_service.request_prepared_load(path, **kwargs))
+            accepted = bool(runtime_service.request_prepared_load(path, **kwargs))
+            profile_scene_request("prepare", requested_ns, runtime_service, target=path, mode=load_mode.value,
+                                  accepted=accepted)
+            return accepted
 
         if not SceneManager._is_in_play_mode():
             return False
@@ -513,12 +544,12 @@ class SceneManager:
     @staticmethod
     def is_scene_prepared() -> bool:
         """Return whether a held scene transaction is ready to publish."""
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             return bool(runtime_service.is_prepared)
-        transaction = SceneManager._active_scene_transaction
+        transaction = SceneManager._load_state()._active_scene_transaction
         return bool(
-            SceneManager._active_scene_hold_for_activation
+            SceneManager._load_state()._active_scene_hold_for_activation
             and transaction is not None
             and getattr(transaction, "status", "") == "ready_to_commit"
         )
@@ -526,12 +557,17 @@ class SceneManager:
     @staticmethod
     def activate_prepared_scene() -> bool:
         """Publish the scene previously prepared by :meth:`prepare_scene`."""
-        runtime_service = SceneManager._runtime_scene_service
+        import time
+        requested_ns = time.perf_counter_ns()
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
-            return bool(runtime_service.activate_prepared_load())
+            from infernux.engine.player_log import profile_scene_request
+            accepted = bool(runtime_service.activate_prepared_load())
+            profile_scene_request("activate", requested_ns, runtime_service, accepted=accepted)
+            return accepted
         if not SceneManager.is_scene_prepared():
             return False
-        SceneManager._active_scene_hold_for_activation = False
+        SceneManager._load_state()._active_scene_hold_for_activation = False
         return True
 
     @staticmethod
@@ -542,7 +578,7 @@ class SceneManager:
         Players intentionally do not construct that editor service, so the
         native scene manager is the authoritative fallback there.
         """
-        if SceneManager._runtime_scene_service is not None:
+        if SceneManager._load_state()._runtime_scene_service is not None:
             return bool(_NativeSceneManager.instance().is_playing())
         from infernux.engine.play_mode import PlayModeManager, PlayModeState
         pm = PlayModeManager.instance()
@@ -556,7 +592,7 @@ class SceneManager:
     ) -> bool:
         """Perform the actual scene file load (must be called outside C++ iteration)."""
         load_mode = SceneManager._coerce_load_mode(mode)
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             if load_mode is LoadSceneMode.SINGLE:
                 return bool(runtime_service.load_initial(path))
@@ -624,7 +660,15 @@ class SceneManager:
         load_mode = SceneManager._coerce_load_mode(mode)
         sfm = SceneFileManager.instance()
         if sfm is not None and load_mode is LoadSceneMode.SINGLE:
-            return sfm._create_open_scene_transaction(path), sfm, None
+            # A running World loads against its accepted script publication.
+            # The editor's source watcher owns updates to that publication.
+            return (
+                sfm._create_open_scene_transaction(
+                    path, publish_disk_scripts=False, interactive=False
+                ),
+                sfm,
+                None,
+            )
 
         sm = _NativeSceneManager.instance()
         if load_mode is LoadSceneMode.ADDITIVE:
@@ -643,6 +687,8 @@ class SceneManager:
                 path=path,
                 asset_database=asset_database,
                 clear_registries=load_mode is LoadSceneMode.SINGLE,
+                interactive=False,
+                publish_disk_scripts=False,
                 before_commit=(
                     getattr(sm, "prepare_active_scene_replacement", None)
                     if load_mode is LoadSceneMode.SINGLE
@@ -655,16 +701,17 @@ class SceneManager:
 
     @staticmethod
     def _clear_runtime_load_state() -> None:
-        SceneManager._pending_scene_load = None
-        SceneManager._pending_scene_load_mode = LoadSceneMode.SINGLE
-        SceneManager._active_scene_transaction = None
-        SceneManager._active_scene_load_path = None
-        SceneManager._active_scene_load_mode = LoadSceneMode.SINGLE
-        SceneManager._active_scene_target = None
-        SceneManager._active_scene_file_manager = None
-        SceneManager._active_scene_wait_for_ready = False
-        SceneManager._active_scene_hold_for_activation = False
-        SceneManager._active_scene_load_generation = 0
+        SceneManager._load_state()._pending_scene_load = None
+        SceneManager._load_state()._pending_scene_load_mode = LoadSceneMode.SINGLE
+        SceneManager._load_state()._active_scene_transaction = None
+        SceneManager._load_state()._active_scene_load_path = None
+        SceneManager._load_state()._active_scene_load_mode = LoadSceneMode.SINGLE
+        SceneManager._load_state()._active_scene_target = None
+        SceneManager._load_state()._active_scene_file_manager = None
+        SceneManager._load_state()._active_scene_wait_for_ready = False
+        SceneManager._load_state()._active_scene_hold_for_activation = False
+        SceneManager._load_state()._active_scene_load_generation = 0
+        SceneManager._load_state()._held_scene_last_service = None
 
     @staticmethod
     def _is_runtime_load_transaction_complete(transaction) -> bool:
@@ -681,7 +728,7 @@ class SceneManager:
     @staticmethod
     def _begin_scene_load_request() -> Optional[int]:
         """Supersede unfinished preparation and return the newest request token."""
-        transaction = SceneManager._active_scene_transaction
+        transaction = SceneManager._load_state()._active_scene_transaction
         if transaction is not None and not SceneManager._is_runtime_load_transaction_complete(
             transaction
         ):
@@ -696,17 +743,17 @@ class SceneManager:
                 Debug.log_error(f"SceneManager: failed to cancel stale scene load: {exc}")
                 return None
         SceneManager._clear_runtime_load_state()
-        SceneManager._scene_load_generation += 1
-        return SceneManager._scene_load_generation
+        SceneManager._load_state()._scene_load_generation += 1
+        return SceneManager._load_state()._scene_load_generation
 
     @staticmethod
     def _discard_active_additive_target() -> None:
-        if SceneManager._active_scene_load_mode is not LoadSceneMode.ADDITIVE:
+        if SceneManager._load_state()._active_scene_load_mode is not LoadSceneMode.ADDITIVE:
             return
-        target = SceneManager._active_scene_target
+        target = SceneManager._load_state()._active_scene_target
         if target is not None:
             _NativeSceneManager.instance().unload_scene(target)
-        SceneManager._active_scene_target = None
+        SceneManager._load_state()._active_scene_target = None
 
     @staticmethod
     def _start_runtime_load(
@@ -719,8 +766,8 @@ class SceneManager:
     ) -> bool:
         """Start background preparation now; live-scene mutation happens later."""
         if generation is None:
-            generation = SceneManager._scene_load_generation
-        if generation != SceneManager._scene_load_generation:
+            generation = SceneManager._load_state()._scene_load_generation
+        if generation != SceneManager._load_state()._scene_load_generation:
             return False
         load_mode = SceneManager._coerce_load_mode(mode)
         target = None
@@ -745,14 +792,14 @@ class SceneManager:
                 _NativeSceneManager.instance().unload_scene(target)
             Debug.log_error(f"SceneManager: failed to start scene load: {exc}")
             return False
-        SceneManager._active_scene_transaction = transaction
-        SceneManager._active_scene_load_path = path
-        SceneManager._active_scene_load_mode = load_mode
-        SceneManager._active_scene_target = target
-        SceneManager._active_scene_file_manager = sfm
-        SceneManager._active_scene_wait_for_ready = bool(wait_for_ready)
-        SceneManager._active_scene_hold_for_activation = bool(hold_for_activation)
-        SceneManager._active_scene_load_generation = generation
+        SceneManager._load_state()._active_scene_transaction = transaction
+        SceneManager._load_state()._active_scene_load_path = path
+        SceneManager._load_state()._active_scene_load_mode = load_mode
+        SceneManager._load_state()._active_scene_target = target
+        SceneManager._load_state()._active_scene_file_manager = sfm
+        SceneManager._load_state()._active_scene_wait_for_ready = bool(wait_for_ready)
+        SceneManager._load_state()._active_scene_hold_for_activation = bool(hold_for_activation)
+        SceneManager._load_state()._active_scene_load_generation = generation
         return True
 
     @staticmethod
@@ -762,31 +809,31 @@ class SceneManager:
         Called by ``PlayModeManager.tick()`` once per frame, after C++
         lifecycle calls (Update / LateUpdate / EndFrame) have finished.
         """
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             runtime_service.process_pending_load()
             return
 
-        transaction = SceneManager._active_scene_transaction
+        transaction = SceneManager._load_state()._active_scene_transaction
         if transaction is None:
-            path = SceneManager._pending_scene_load
+            path = SceneManager._load_state()._pending_scene_load
             if path is None:
                 return
-            load_mode = SceneManager._pending_scene_load_mode
-            SceneManager._pending_scene_load = None
-            SceneManager._pending_scene_load_mode = LoadSceneMode.SINGLE
+            load_mode = SceneManager._load_state()._pending_scene_load_mode
+            SceneManager._load_state()._pending_scene_load = None
+            SceneManager._load_state()._pending_scene_load_mode = LoadSceneMode.SINGLE
             SceneManager._start_runtime_load(
                 path,
                 wait_for_ready=False,
-                generation=SceneManager._scene_load_generation,
+                generation=SceneManager._load_state()._scene_load_generation,
                 mode=load_mode,
             )
             return
 
-        active_generation = SceneManager._active_scene_load_generation
+        active_generation = SceneManager._load_state()._active_scene_load_generation
         if (
             active_generation > 0
-            and active_generation != SceneManager._scene_load_generation
+            and active_generation != SceneManager._load_state()._scene_load_generation
         ):
             if not SceneManager._is_runtime_load_transaction_complete(transaction):
                 transaction.cancel()
@@ -795,7 +842,7 @@ class SceneManager:
             return
 
         if (
-            SceneManager._active_scene_hold_for_activation
+            SceneManager._load_state()._active_scene_hold_for_activation
             and getattr(transaction, "status", "") == "ready_to_commit"
         ):
             return
@@ -807,10 +854,10 @@ class SceneManager:
         if not transaction.poll():
             return
 
-        path = SceneManager._active_scene_load_path
-        sfm = SceneManager._active_scene_file_manager
-        load_mode = SceneManager._active_scene_load_mode
-        target = SceneManager._active_scene_target
+        path = SceneManager._load_state()._active_scene_load_path
+        sfm = SceneManager._load_state()._active_scene_file_manager
+        load_mode = SceneManager._load_state()._active_scene_load_mode
+        target = SceneManager._load_state()._active_scene_target
         succeeded = bool(transaction.succeeded)
         error = transaction.error
         if not succeeded:
@@ -820,7 +867,7 @@ class SceneManager:
             Debug.log_error(f"SceneManager: runtime scene load failed for {path}: {error}")
             return
         if sfm is not None and load_mode is LoadSceneMode.SINGLE:
-            sfm._finish_open_scene(path, runtime_load=True)
+            sfm._finish_open_scene(path, runtime_load=True, content_prepared=True)
 
         sm = _NativeSceneManager.instance()
         if load_mode is LoadSceneMode.ADDITIVE:
@@ -830,20 +877,18 @@ class SceneManager:
         else:
             scene = sm.get_active_scene()
             SceneManager._unload_other_scenes(scene)
-            from infernux.timing import Time
-            Time._reset_frame_delta()
             if scene:
                 sm._start_active_scene_for_play()
 
     @staticmethod
     def is_scene_load_pending() -> bool:
         """Return whether a deferred runtime scene load is queued or executing."""
-        runtime_service = SceneManager._runtime_scene_service
+        runtime_service = SceneManager._load_state()._runtime_scene_service
         if runtime_service is not None:
             return bool(runtime_service.is_load_pending)
         return (
-            SceneManager._pending_scene_load is not None
-            or SceneManager._active_scene_transaction is not None
+            SceneManager._load_state()._pending_scene_load is not None
+            or SceneManager._load_state()._active_scene_transaction is not None
         )
 
     # ------------------------------------------------------------------

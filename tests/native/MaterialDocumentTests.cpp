@@ -49,9 +49,9 @@ void VerifyCookedDocumentsLoadAndRemainImmutable()
     InxMaterial authored("Authored", "Unlit");
     authored.SetFloat("roughness", 0.375f);
     const std::string textureGuid(32, 'a');
-    authored.SetTextureGuid("texSampler", "white");
+    authored.SetTextureGuid("albedo_map", "white");
     auto document = authored.SerializeDocument();
-    document["properties"]["texSampler"]["guid"] = textureGuid;
+    document["properties"]["albedo_map"]["guid"] = textureGuid;
     const auto path = write("Surface.inxdoc", document);
     infernux::MaterialLoader loader;
     const auto loaded = loader.Load(path, "material-guid", nullptr).Get<InxMaterial>();
@@ -144,7 +144,7 @@ void VerifyGizmoIconPreservesAuthoredAlpha()
     assert(!state.alphaClipEnabled);
     assert(state.alphaClipThreshold == 0.0f);
     assert(state.depthTestEnable && !state.depthWriteEnable);
-    const auto *sampler = material->GetTextureSampler("texSampler");
+    const auto *sampler = material->GetTextureSampler("albedo_map");
     assert(sampler != nullptr);
     assert(sampler->minFilter == MaterialSamplerFilter::Linear);
     assert(sampler->magFilter == MaterialSamplerFilter::Linear);
@@ -395,23 +395,20 @@ void VerifyBuiltinSixWaySmokeMaterial()
     const auto material = InxMaterial::CreateParticleSixWaySmokeMaterial();
     assert(material);
     assert(material->IsBuiltin());
-    assert(material->GetVertShaderName() == "Particle Sprite");
-    assert(material->GetFragShaderName() == "Particle Six-Way Smoke");
-
+    // Particle geometry stages are injected by the particle renderer. The
+    // factory authors only the surface, leaving shader-owned defaults derived.
+    assert(!material->GetVertShaderReference().IsAssigned());
+    assert(material->GetFragShaderName() == "infernux/particle/six_way_smoke");
+    assert(material->GetRenderStateOverrides() == 0);
     const auto document = material->SerializeDocument();
     assert(document.at("builtin").get<bool>());
-    assert(document.at("properties").at("positiveAxesMap").at("guid") == "white");
-    assert(document.at("properties").at("negativeAxesMap").at("guid") == "black");
-    assert(document.at("properties").at("ambientIntensity").at("value") == 0.0f);
-
-    const auto &state = material->GetRenderState();
-    assert(state.renderQueue == 3000);
-    assert(state.cullMode == MaterialCullMode::None);
-    assert(state.depthTestEnable);
-    assert(!state.depthWriteEnable);
-    assert(state.blendEnable);
-    assert(state.srcColorBlendFactor == MaterialBlendFactor::One);
-    assert(state.dstColorBlendFactor == MaterialBlendFactor::OneMinusSourceAlpha);
+    assert(document.at("properties").empty());
+    auto clone = material->Clone();
+    assert(!clone->GetVertShaderReference().IsAssigned());
+    assert(clone->GetFragShaderReference() == material->GetFragShaderReference());
+    assert(!clone->IsBuiltin());
+    assert(clone->GetRenderStateOverrides() == 0);
+    assert(clone->SerializeDocument().at("properties") == document.at("properties"));
 }
 
 void VerifyBackendNeutralRenderStateSchema()
@@ -446,11 +443,11 @@ void VerifyBackendNeutralRenderStateSchema()
 void VerifySparseMaterialUsesLinkedShaderDefaults()
 {
     InxMaterial material("Sparse", "Lit");
-    material.SetColor("baseColor", glm::vec4(0.25f, 0.5f, 0.75f, 1.0f));
+    material.SetColor("base_color", glm::vec4(0.25f, 0.5f, 0.75f, 1.0f));
 
     ShaderProgramArtifact artifact;
     ShaderProgramPropertyBinding baseColor;
-    baseColor.name = "baseColor";
+    baseColor.name = "base_color";
     baseColor.type = "Color";
     baseColor.defaultValue = "[1.0,1.0,1.0,1.0]";
     baseColor.stages = ShaderProgramStageMask::Fragment;
@@ -472,16 +469,22 @@ void VerifySparseMaterialUsesLinkedShaderDefaults()
     const uint64_t authoredVersion = material.GetAuthoredVersion();
     assert(material.SynchronizeShaderPropertyDefaults(artifact));
     assert(material.GetAuthoredVersion() == authoredVersion);
-    assert(std::get<glm::vec4>(material.GetProperty("baseColor")->value) == glm::vec4(0.25f, 0.5f, 0.75f, 1.0f));
+    assert(std::get<glm::vec4>(material.GetProperty("base_color")->value) == glm::vec4(0.25f, 0.5f, 0.75f, 1.0f));
     assert(std::get<float>(material.GetProperty("smoothness")->value) == 0.5f);
     const uint64_t synchronizedVersion = material.GetVersion();
     assert(!material.SynchronizeShaderPropertyDefaults(artifact));
     assert(material.GetVersion() == synchronizedVersion);
+    const auto sparse = material.SerializeDocument();
+    assert(sparse["_shader_property_order"] == nlohmann::json::array({"base_color"}));
+    InxMaterial restored;
+    assert(restored.DeserializeDocument(sparse));
+    assert(restored.SynchronizeShaderPropertyDefaults(artifact));
+    assert(restored.GetFloat("smoothness") == 0.5f);
     material.ApplyShaderRenderMeta("", "", "", "", 2000, "", "", "0.3");
     assert(material.GetAuthoredVersion() == authoredVersion);
     material.InvalidateTextureAssets("unused", false);
     assert(material.GetAuthoredVersion() == authoredVersion);
-    material.SetColor("baseColor", glm::vec4(1.0f));
+    material.SetColor("base_color", glm::vec4(1.0f));
     assert(material.GetAuthoredVersion() > authoredVersion);
 }
 
@@ -518,10 +521,10 @@ void VerifyColorVectorShaderTransitionsPreserveAuthoredValues()
 {
     InxMaterial material("AuthoredTint", "Unlit");
     const glm::vec4 tint(1.0f, 0.55f, 0.12f, 1.0f);
-    material.SetVector4("baseColor", tint);
+    material.SetVector4("base_color", tint);
     ShaderProgramArtifact artifact;
     ShaderProgramPropertyBinding binding;
-    binding.name = "baseColor";
+    binding.name = "base_color";
     binding.type = "Color";
     binding.defaultValue = "[1,1,1,1]";
     artifact.properties.push_back(binding);
@@ -535,23 +538,32 @@ void VerifyColorVectorShaderTransitionsPreserveAuthoredValues()
         assert(material.GetVersion() > version);
         const auto expected = std::string(type) == "Color" ? infernux::MaterialPropertyType::Color
                                                            : infernux::MaterialPropertyType::Float4;
-        assert(material.GetProperty("baseColor")->type == expected);
-        assert(std::get<glm::vec4>(material.GetProperty("baseColor")->value) == tint);
-        assert(material.SerializeDocument()["properties"]["baseColor"]["type"] == static_cast<int>(expected));
+        assert(material.GetProperty("base_color")->type == expected);
+        assert(std::get<glm::vec4>(material.GetProperty("base_color")->value) == tint);
+        assert(material.SerializeDocument()["properties"]["base_color"]["type"] == static_cast<int>(expected));
         const auto synchronized = material.GetVersion();
         assert(!material.SynchronizeShaderPropertyDefaults(artifact));
         assert(material.GetVersion() == synchronized);
     }
-    // A genuinely incompatible shape still takes the shader's typed default.
-    material.SetFloat("baseColor", 0.25f);
-    assert(material.SynchronizeShaderPropertyDefaults(artifact));
-    assert(std::get<glm::vec4>(material.GetProperty("baseColor")->value) == glm::vec4(1.0f));
+    // Public updates cannot turn this color into a scalar or change its
+    // color-space semantics by choosing a different vector setter.
+    const auto version = material.GetVersion();
+    bool rejected = false;
+    try {
+        material.SetFloat("base_color", 0.25f);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    assert(rejected && material.GetVersion() == version);
+    material.SetVector4("base_color", tint);
+    assert(material.GetProperty("base_color")->type == infernux::MaterialPropertyType::Color);
+    assert(material.GetColor("base_color") == tint);
 }
 
 void VerifyTextureSamplerBindingRoundTrip()
 {
     InxMaterial material("SamplerBinding", "Lit");
-    material.SetTextureGuid("texSampler", "white");
+    material.SetTextureGuid("albedo_map", "white");
     MaterialTextureSampler sampler;
     sampler.minFilter = MaterialSamplerFilter::Nearest;
     sampler.magFilter = MaterialSamplerFilter::Linear;
@@ -559,31 +571,63 @@ void VerifyTextureSamplerBindingRoundTrip()
     sampler.addressU = MaterialSamplerAddress::Clamp;
     sampler.addressV = MaterialSamplerAddress::Mirror;
     sampler.addressW = MaterialSamplerAddress::Repeat;
-    material.SetTextureSampler("texSampler", sampler);
-    assert(material.GetTextureSampler("texSampler") && *material.GetTextureSampler("texSampler") == sampler);
+    material.SetTextureSampler("albedo_map", sampler);
+    assert(material.GetTextureSampler("albedo_map") && *material.GetTextureSampler("albedo_map") == sampler);
 
     const auto document = material.SerializeDocument();
-    assert(document.at("textureSamplers").at("texSampler").at("addressV") ==
+    assert(document.at("textureSamplers").at("albedo_map").at("addressV") ==
            static_cast<uint32_t>(MaterialSamplerAddress::Mirror));
     InxMaterial restored;
     assert(restored.DeserializeDocument(document));
-    assert(restored.GetTextureSampler("texSampler") && *restored.GetTextureSampler("texSampler") == sampler);
-    assert(restored.Clone()->GetTextureSampler("texSampler") &&
-           *restored.Clone()->GetTextureSampler("texSampler") == sampler);
+    assert(restored.GetTextureSampler("albedo_map") && *restored.GetTextureSampler("albedo_map") == sampler);
+    assert(restored.Clone()->GetTextureSampler("albedo_map") &&
+           *restored.Clone()->GetTextureSampler("albedo_map") == sampler);
 
     const auto before = restored.SerializeDocument();
     auto invalid = before;
-    invalid["textureSamplers"]["texSampler"]["minFilter"] = 99;
+    invalid["textureSamplers"]["albedo_map"]["minFilter"] = 99;
     assert(!restored.DeserializeDocument(invalid));
     assert(restored.SerializeDocument() == before);
     invalid = before;
-    invalid["textureSamplers"]["missing"] = invalid["textureSamplers"]["texSampler"];
+    invalid["textureSamplers"]["missing"] = invalid["textureSamplers"]["albedo_map"];
     assert(!restored.DeserializeDocument(invalid));
     assert(restored.SerializeDocument() == before);
 
-    assert(restored.RemoveProperty("texSampler"));
-    assert(restored.GetTextureSampler("texSampler") == nullptr);
+    assert(restored.RemoveProperty("albedo_map"));
+    assert(restored.GetTextureSampler("albedo_map") == nullptr);
     assert(!restored.SerializeDocument().contains("textureSamplers"));
+}
+
+void VerifyTypedSliderRangeRoundTrip()
+{
+    InxMaterial material("SliderRanges", "infernux/lit");
+    ShaderProgramArtifact artifact;
+    artifact.materialLayoutSignature = 0x52414e4745;
+    ShaderProgramPropertyBinding channel;
+    channel.name = "channel";
+    channel.type = "Int";
+    channel.defaultValue = "0";
+    channel.range = std::array<double, 2>{0, 1};
+    channel.stages = ShaderProgramStageMask::Fragment;
+    channel.byteSize = 4;
+    ShaderProgramPropertyBinding smoothness = channel;
+    smoothness.name = "smoothness";
+    smoothness.type = "Float";
+    smoothness.defaultValue = "0.5";
+    smoothness.bufferOffset = 4;
+    artifact.properties = {channel, smoothness};
+    assert(material.SynchronizeShaderPropertyDefaults(artifact));
+    material.SetInt("channel", 1);
+    material.SetFloat("smoothness", 0.25f);
+    const auto document = material.SerializeDocument();
+    const auto &integerRange = document.at("properties").at("channel").at("range");
+    const auto &floatRange = document.at("properties").at("smoothness").at("range");
+    assert(integerRange[0].is_number_integer() && integerRange[1].is_number_integer());
+    assert(floatRange[0].is_number_float() && floatRange[1].is_number_float());
+    InxMaterial restored;
+    assert(restored.DeserializeDocument(document));
+    assert(restored.GetInt("channel") == 1 && restored.GetFloat("smoothness") == 0.25f);
+    assert(restored.SerializeDocument() == document);
 }
 
 void VerifyReflectedArrayRoundTripAndLengthAuthority()
@@ -625,11 +669,11 @@ void VerifyLineWidthParticipatesInPipelineState()
 void VerifyDocumentRepublishesTextureReadiness()
 {
     InxMaterial material("TexturePublication", "Unlit");
-    material.SetTextureGuid("texSampler", "white");
+    material.SetTextureGuid("albedo_map", "white");
     material.PublishTextureAssets({});
     assert(!material.NeedsTextureAssetResolution());
     auto document = material.SerializeDocument();
-    document["properties"]["texSampler"]["guid"] = "black";
+    document["properties"]["albedo_map"]["guid"] = "black";
     assert(material.DeserializeDocument(document));
     assert(material.NeedsTextureAssetResolution());
     material.PublishTextureAssets({});
@@ -638,7 +682,41 @@ void VerifyDocumentRepublishesTextureReadiness()
     assert(!material.DeserializeDocument(document));
     assert(!material.NeedsTextureAssetResolution());
     assert(material.GetVersion() == version);
-    assert(std::get<std::string>(material.GetProperty("texSampler")->value) == "black");
+    assert(std::get<std::string>(material.GetProperty("albedo_map")->value) == "black");
+}
+
+void VerifyBoolUnsignedAndMatrix3Documents()
+{
+    InxMaterial material("Typed shader values", "Unlit");
+    const glm::mat3 basis(glm::vec3(1, 2, 3), glm::vec3(4, 5, 6), glm::vec3(7, 8, 9));
+    material.SetBool("enabled", true);
+    material.SetUInt("mask", 0xfedcba98u);
+    material.SetMatrix("basis", basis);
+    auto document = material.SerializeDocument();
+    document["properties"]["mask"]["range"] = {0u, 0xffffffffu};
+    InxMaterial restored;
+    assert(restored.DeserializeDocument(document));
+    assert(restored.GetBool("enabled"));
+    assert(restored.GetUInt("mask") == 0xfedcba98u);
+    assert(restored.GetMatrix3("basis") == basis);
+    assert(restored.Clone()->GetMatrix3("basis") == basis);
+    assert(restored.SerializeDocument() == document);
+    const auto version = restored.GetVersion();
+    for (const nlohmann::json invalid : {-1ll, 0x100000000ll}) {
+        auto bad = document;
+        bad["properties"]["mask"]["value"] = invalid;
+        assert(!restored.DeserializeDocument(bad));
+        assert(restored.GetVersion() == version && restored.SerializeDocument() == document);
+    }
+    auto bad = document;
+    bad["properties"]["enabled"]["value"] = 1;
+    assert(!restored.DeserializeDocument(bad));
+    assert(restored.SerializeDocument() == document);
+    restored.SetParameter("enabled", false);
+    restored.SetParameter("mask", uint32_t{7});
+    restored.SetParameter("basis", basis * 2.0f);
+    assert(!restored.GetBool("enabled") && restored.GetUInt("mask") == 7);
+    assert(restored.GetMatrix3("basis") == basis * 2.0f);
 }
 
 } // namespace
@@ -658,6 +736,7 @@ int main()
     VerifyShaderReferenceVersioning();
     VerifyPropertyRemoval();
     VerifyTextureSamplerBindingRoundTrip();
+    VerifyTypedSliderRangeRoundTrip();
     VerifyShaderDefaultsReplacePreviousShaderState();
     VerifyMaterialOverridesSurviveShaderDefaults();
     VerifyBuiltinSixWaySmokeMaterial();
@@ -666,6 +745,7 @@ int main()
     VerifyTextureDefaultsAreDerivedSchema();
     VerifyColorVectorShaderTransitionsPreserveAuthoredValues();
     VerifyReflectedArrayRoundTripAndLengthAuthority();
+    VerifyBoolUnsignedAndMatrix3Documents();
     std::cout << "Material document tests passed\n";
     return 0;
 }

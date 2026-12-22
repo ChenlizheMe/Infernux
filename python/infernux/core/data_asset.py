@@ -10,6 +10,7 @@ from typing import Any
 import zlib
 
 from infernux.components.serializable_object import SerializableObject
+from infernux.components.value_ownership import owned_operation, value_world
 
 
 DATA_ASSET_EXTENSION = ".inxdata"
@@ -24,7 +25,8 @@ def encode_data_asset_artifact(document: dict[str, Any]) -> bytes:
     """Serialize one DataAsset document into the Player binary format."""
     # Cook normalizes the authored values to the fields declared by the current
     # runtime type before writing the binary artifact.
-    document = DataAsset.from_document(document).serialize_document()
+    with value_world(None):  # This function cooks authored source documents.
+        document = DataAsset.from_document(document).serialize_document()
     payload = json.dumps(
         document,
         ensure_ascii=False,
@@ -120,6 +122,7 @@ class DataAsset(SerializableObject):
             )
         return value
 
+    @owned_operation
     def deserialize_document(self, document: dict[str, Any]) -> bool:
         """Apply an authored document without replacing this asset identity."""
         from infernux.components.fields import (
@@ -165,11 +168,12 @@ class DataAsset(SerializableObject):
     def load(cls, path: str) -> "DataAsset":
         from infernux.core.assets import AssetManager
         from infernux.engine.path_utils import resolved_path
+        from infernux.engine.platform_player_bootstrap import read_project_bytes, read_project_json
 
         extension = os.path.splitext(path)[1].casefold()
         if extension == DATA_ASSET_EXTENSION:
             resolved, database = cls._resolve_project_path(path)
-            document = json.loads(Path(resolved).read_text(encoding="utf-8"))
+            document = read_project_json(resolved)
         elif extension == DATA_ASSET_ARTIFACT_EXTENSION:
             database = AssetManager.require_asset_database()
             resolved = resolved_path(
@@ -179,7 +183,7 @@ class DataAsset(SerializableObject):
             )
             if not database.get_guid_from_path(resolved):
                 raise RuntimeError("DataAsset artifact is not registered in the AssetDatabase")
-            document = decode_data_asset_artifact(Path(resolved).read_bytes())
+            document = decode_data_asset_artifact(read_project_bytes(resolved))
         else:
             raise ValueError(
                 "DataAsset loading requires an .inxdata source or .inxasset artifact"
@@ -253,7 +257,7 @@ class DataAsset(SerializableObject):
         return value
 
     def _clone_for_play(self) -> "DataAsset":
-        value = type(self).from_document(self.serialize_document())
+        value = DataAsset.from_document(self.serialize_document())
         value._bind_asset(self.file_path, self.guid)
         value._play_isolated = True
         return value

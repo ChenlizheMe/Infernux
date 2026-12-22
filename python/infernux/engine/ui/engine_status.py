@@ -8,6 +8,7 @@ status bar, and a lower-priority status becomes visible again when it finishes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import deque
 import threading
 import time
 
@@ -28,6 +29,7 @@ class EngineStatus:
     _lock = threading.RLock()
     _entries: dict[str, _StatusEntry] = {}
     _sequence: int = 0
+    _notifications = deque(maxlen=32)
 
     @classmethod
     def _store(
@@ -50,6 +52,16 @@ class EngineStatus:
                 priority=int(priority),
                 sequence=cls._sequence,
             )
+            if expire_at > 0.0 and kind in ("success", "error"):
+                cls._notifications.append((cls._sequence, str(text), str(kind), source))
+
+    @classmethod
+    def take_notifications(cls):
+        """Consume completion events once, independent of activity priorities."""
+        with cls._lock:
+            messages = tuple(cls._notifications)
+            cls._notifications.clear()
+            return messages
 
     @classmethod
     def set(
@@ -64,6 +76,23 @@ class EngineStatus:
         """Set a persistent status for one producer."""
         resolved_kind = kind or ("progress" if progress >= 0.0 else "activity")
         cls._store(text, progress, resolved_kind, 0.0, source, priority)
+
+    @classmethod
+    def update_activity(cls, source: str, stage: tuple[str, float | None] | None, *, priority: int) -> None:
+        """Project the current state of an operation that is owned elsewhere."""
+        if stage is None:
+            cls.clear(source=source)
+            return
+        text, fraction = stage
+        progress = -1.0 if fraction is None else fraction
+        kind = "activity" if fraction is None else "progress"
+        with cls._lock:
+            previous = cls._entries.get(source)
+            if (previous is not None and not previous.expire_at
+                    and (previous.text, previous.progress, previous.kind, previous.priority)
+                    == (text, progress, kind, priority)):
+                return
+            cls._store(text, progress, kind, 0.0, source, priority)
 
     @classmethod
     def flash(
@@ -100,28 +129,31 @@ class EngineStatus:
         with cls._lock:
             if source is None:
                 cls._entries.clear()
+                cls._notifications.clear()
             else:
                 cls._entries.pop(source or "default", None)
 
     @classmethod
-    def _current_locked(cls) -> _StatusEntry | None:
+    def _current_locked(cls, source: str | None = None) -> _StatusEntry | None:
         now = time.monotonic()
         expired = [
             source
             for source, entry in cls._entries.items()
             if entry.expire_at > 0.0 and now >= entry.expire_at
         ]
-        for source in expired:
-            cls._entries.pop(source, None)
+        for expired_source in expired:
+            cls._entries.pop(expired_source, None)
+        if source is not None:
+            return cls._entries.get(source or "default")
         if not cls._entries:
             return None
         return max(cls._entries.values(), key=lambda entry: (entry.priority, entry.sequence))
 
     @classmethod
-    def get(cls) -> tuple[str, float, str]:
-        """Return the highest-priority active ``(text, progress, kind)``."""
+    def get(cls, *, source: str | None = None) -> tuple[str, float, str]:
+        """Return one producer's status or the highest-priority active status."""
         with cls._lock:
-            current = cls._current_locked()
+            current = cls._current_locked(source)
             if current is None:
                 return "", -1.0, "idle"
             return current.text, current.progress, current.kind

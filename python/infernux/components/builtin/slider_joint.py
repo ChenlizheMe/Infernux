@@ -1,10 +1,9 @@
-"""Single-axis prismatic joint backed by the engine's Jolt world."""
+"""Single-axis prismatic constraint."""
 
 from __future__ import annotations
 
 from infernux.components.builtin_component import BuiltinComponent, CppProperty
-from infernux.components.fields import FieldType
-from ._joint_fields import joint_fields
+from ._joint_fields import joint_fields, joint_motion_field, render_joint_inspector
 
 
 class SliderJoint(BuiltinComponent):
@@ -13,15 +12,18 @@ class SliderJoint(BuiltinComponent):
     _cpp_type_name = "SliderJoint"
     _component_category_ = "Physics"
 
-    anchor, connected_body, enable_collision = joint_fields("SliderJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("SliderJoint")
     axis = CppProperty.from_native("SliderJoint", "axis")
     use_limits = CppProperty.from_native("SliderJoint", "use_limits")
     minimum_distance = CppProperty.from_native("SliderJoint", "minimum_distance")
     maximum_distance = CppProperty.from_native("SliderJoint", "maximum_distance")
-    current_position = CppProperty(
-        "current_position", FieldType.FLOAT, default=0.0, readonly=True,
-        tooltip="Current position along the slider axis in metres",
+    current_position = joint_motion_field(
+        "current_position", "Current position along the slider axis in metres",
     )
+
+    def render_inspector(self, ctx):
+        render_joint_inspector(ctx, self, ("current_position",))
 
     def on_draw_gizmos_selected(self):
         from infernux.gizmos import Gizmos

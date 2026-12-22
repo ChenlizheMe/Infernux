@@ -2,8 +2,10 @@
 #include <function/scene/GameObject.h>
 #include <function/scene/InstantiationIds.h>
 #include <function/scene/PyComponentProxy.h>
+#include <function/scene/Rigidbody.h>
 #include <function/scene/Scene.h>
 #include <function/scene/SceneManager.h>
+#include <function/scene/physics/PhysicsECSStore.h>
 #include <function/scene/physics/PhysicsWorld.h>
 
 #ifdef NDEBUG
@@ -13,12 +15,41 @@
 #include <functional>
 #include <iostream>
 #include <new>
+#include <optional>
 #include <pybind11/embed.h>
 
 namespace py = pybind11;
 
 namespace
 {
+void TestReplacedPhysicsActorOwner()
+{
+    auto &manager = infernux::SceneManager::Instance();
+    auto &store = infernux::PhysicsECSStore::Instance();
+    auto &world = infernux::PhysicsWorld::Instance();
+    world.Initialize(); // Register shape authoring types; no GPU services or numerical step.
+    const auto initialActors = store.GetAliveActorCount();
+    for (bool rigidbodyFirst : {true, false}) {
+        auto *scene = manager.CreateScene("Object document physics owner");
+        auto *object = scene->CreateGameObject("Restored physics object");
+        if (rigidbodyFirst)
+            object->AddComponent<infernux::Rigidbody>();
+        object->AddComponent<infernux::BoxCollider>();
+        if (!rigidbodyFirst)
+            object->AddComponent<infernux::Rigidbody>();
+        infernux::InstantiationIds ids;
+        assert(object->DeserializeDocument(object->SerializeDocument(), ids));
+        const auto *body = object->GetComponent<infernux::Rigidbody>();
+        const auto actor = store.GetRigidbody(body->GetECSHandle()).actorHandle;
+        assert(store.IsValid(actor));
+        assert(store.GetActor(actor).owner == object);
+        assert(store.FindActor(object) == actor);
+        manager.UnloadScene(scene);
+        assert(store.GetAliveActorCount() == initialActors);
+    }
+    world.Shutdown();
+}
+
 class TeardownQueryProbe final : public infernux::Component
 {
   public:
@@ -258,6 +289,7 @@ class CollisionEnterOnlyProbe(InxComponent):
 )PY");
 
     TestRetainedPhysicsTargets();
+    TestReplacedPhysicsActorOwner();
     TestSceneTeardownQueries();
     TestSubtreeReplacementTeardown();
 
@@ -286,6 +318,8 @@ class CollisionEnterOnlyProbe(InxComponent):
     // Python work availability controls only Python callbacks. Native
     // components remain on the native Scene traversal.
     auto &sceneManager = infernux::SceneManager::Instance();
+    auto &runtimeWorld = sceneManager.BeginRuntimeWorld();
+    std::optional<infernux::WorldExecutionScope> scope(std::in_place, &runtimeWorld);
     infernux::Scene *scene = sceneManager.CreateScene("RuntimeSchedulerOwner");
     infernux::GameObject *owner = scene->CreateGameObject("PythonOwner");
     bool missingSchedulerRejected = false;
@@ -302,6 +336,9 @@ class CollisionEnterOnlyProbe(InxComponent):
     int runtimeUpdates = 0;
     sceneManager.SetRuntimeLifecycleCallbacks([] {}, [](float) {}, [&runtimeUpdates](float) { ++runtimeUpdates; },
                                               [](float) {}, [](float) {}, [] {});
+    const bool published = sceneManager.PublishRuntimeWorld(runtimeWorld.id);
+    assert(published);
+    scope.reset();
     sceneManager.SetRuntimeLifecycleWorkAvailable(false);
     sceneManager.Play();
     sceneManager.Update(1.0f / 60.0f);
@@ -310,10 +347,18 @@ class CollisionEnterOnlyProbe(InxComponent):
     assert(runtimeUpdates == 0);
     assert(nativeUpdates == 1);
     sceneManager.Stop();
+    const bool retired1 = sceneManager.CollectRetiredRuntimeWorlds();
+    assert(retired1);
 
     // The native frame driver consumes the published phase plan. A scheduler
     // may remain installed while a structural rebuild produces an empty phase;
     // that phase must not cross into Python until a newer plan enables it.
+    auto &plannedWorld = sceneManager.BeginRuntimeWorld();
+    scope.emplace(&plannedWorld);
+    sceneManager.CreateScene("RuntimeSchedulerPlan");
+    const bool plannedPublished = sceneManager.PublishRuntimeWorld(plannedWorld.id);
+    assert(plannedPublished);
+    scope.reset();
     sceneManager.SetRuntimeLifecycleWorkAvailable(true);
     sceneManager.SetRuntimeLifecyclePlan(1, 0, 0, 0, 0);
     sceneManager.Play();
@@ -327,6 +372,8 @@ class CollisionEnterOnlyProbe(InxComponent):
     sceneManager.EndFrame();
     assert(runtimeUpdates == 1);
     sceneManager.Stop();
+    const bool retired2 = sceneManager.CollectRetiredRuntimeWorlds();
+    assert(retired2);
     sceneManager.ClearRuntimeLifecycleCallbacks();
     sceneManager.UnloadAllScenes();
     return 0;

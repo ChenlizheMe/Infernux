@@ -3,12 +3,14 @@
  * @brief MeshCollider implementation — triangle mesh or convex hull shape creation.
  */
 
-// Jolt/Jolt.h MUST be the very first Jolt include in this TU
+// Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
-#include <Jolt/Geometry/ConvexHullBuilder.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+
+// Jolt's codec relies on MeshShape.h for AABox, ByteBuffer and IndexedTriangleList.
+#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 
 #include "ComponentDocumentValidation.h"
 #include "MeshCollider.h"
@@ -17,9 +19,12 @@
 #include "GameObject.h"
 #include "MeshRenderer.h"
 #include "Rigidbody.h"
+#include "core/math/Bvh.h"
 #include "core/threading/JobSystem.h"
 #include "physics/PhysicsECSStore.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -40,6 +45,7 @@ struct CookedGeometry
     JPH::RefConst<JPH::Shape> shape;
     std::vector<glm::vec3> hullPositions;
     std::vector<uint32_t> hullEdges;
+    bool closedMesh = false;
 };
 
 struct CookingCacheKey
@@ -86,7 +92,7 @@ std::atomic<size_t> g_asyncCookingSubmissions{0};
 
 struct CookingWaiter
 {
-    PhysicsECSStore::ColliderHandle handle;
+    PhysicsTargetReference target;
     uint64_t revision = 0;
 };
 
@@ -101,6 +107,13 @@ struct InflightCooking
 std::unordered_map<CookingCacheKey, InflightCooking, CookingCacheKeyHash> g_inflightCooking;
 std::mutex g_cookingCompletionMutex;
 std::deque<std::shared_ptr<const MeshCookingResult>> g_cookingCompletions;
+
+JPH::RefConst<JPH::Shape> OffsetMeshCenter(const JPH::RefConst<JPH::Shape> &shape, const glm::vec3 &center)
+{
+    if (center == glm::vec3(0.0f))
+        return shape;
+    return new JPH::RotatedTranslatedShape(JPH::Vec3(center.x, center.y, center.z), JPH::Quat::sIdentity(), shape);
+}
 
 CookingCacheKey HashGeometry(const std::vector<glm::vec3> &vertices, const std::vector<uint32_t> &indices, bool convex,
                              const glm::vec3 &worldScale)
@@ -257,6 +270,168 @@ static void CookMeshGeometry(std::vector<glm::vec3> &vertices, std::vector<uint3
     indices = std::move(clean);
 }
 
+static uint64_t MeshEdgeKey(uint32_t a, uint32_t b)
+{
+    return (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+}
+
+static std::unordered_map<uint64_t, uint32_t> CountMeshEdges(const std::vector<uint32_t> &indices)
+{
+    std::unordered_map<uint64_t, uint32_t> uses;
+    uses.reserve(indices.size());
+    for (size_t face = 0; face < indices.size(); face += 3)
+        for (size_t edge = 0; edge < 3; ++edge)
+            ++uses[MeshEdgeKey(indices[face + edge], indices[face + (edge + 1) % 3])];
+    return uses;
+}
+
+// Stitch partial, coplanar edge matches before Jolt classifies active edges.
+// Reusing existing vertices preserves the surface and leaves exposed portions
+// of a partly shared edge active. A child keeps its original cooked triangle ID.
+static std::vector<uint32_t> StitchMeshEdges(const std::vector<glm::vec3> &vertices, std::vector<uint32_t> &indices,
+                                             const JPH::VertexList &nativeVertices,
+                                             const std::unordered_map<uint64_t, uint32_t> &uses)
+{
+    constexpr float matchDistance = 1.0e-6f;
+    const glm::vec3 padding(matchDistance);
+    struct Edge
+    {
+        size_t index;
+        uint32_t start;
+        uint32_t end;
+        glm::dvec3 normal;
+    };
+    std::vector<Edge> edges;
+    std::vector<spatial::Bounds> bounds;
+    for (size_t face = 0; face < indices.size(); face += 3) {
+        const glm::dvec3 a = vertices[indices[face]];
+        const glm::dvec3 b = vertices[indices[face + 1]];
+        const glm::dvec3 c = vertices[indices[face + 2]];
+        const glm::dvec3 normal = glm::normalize(glm::cross(b - a, c - a));
+        for (size_t edge = 0; edge < 3; ++edge) {
+            const auto start = indices[face + edge];
+            const auto end = indices[face + (edge + 1) % 3];
+            if (uses.at(MeshEdgeKey(start, end)) != 1)
+                continue;
+            edges.push_back({face + edge, start, end, normal});
+            bounds.push_back({glm::min(vertices[start], vertices[end]), glm::max(vertices[start], vertices[end])});
+        }
+    }
+    if (edges.size() < 2)
+        return {};
+
+    const auto tree = spatial::BuildBvh(bounds);
+    std::unordered_map<size_t, std::vector<uint32_t>> cuts;
+    const auto interior = [](double distance, double length) {
+        return distance > matchDistance && distance < length - matchDistance;
+    };
+    const auto match = [&](const Edge &edge, const Edge &other) {
+        if (edge.index / 3 == other.index / 3 || glm::dot(edge.normal, other.normal) < 1.0 - 1.0e-12)
+            return;
+        const glm::dvec3 a = vertices[edge.start], b = vertices[edge.end];
+        const glm::dvec3 c = vertices[other.start], d = vertices[other.end];
+        const glm::dvec3 ab = b - a;
+        const double length = glm::length(ab);
+        const glm::dvec3 axis = ab / length;
+        const double tc = glm::dot(c - a, axis), td = glm::dot(d - a, axis);
+        if (tc <= td || std::min(tc, length) - std::max(td, 0.0) <= matchDistance)
+            return;
+        if (glm::length(c - a - tc * axis) > matchDistance || glm::length(d - a - td * axis) > matchDistance)
+            return;
+        if (interior(tc, length))
+            cuts[edge.index].push_back(other.start);
+        if (interior(td, length))
+            cuts[edge.index].push_back(other.end);
+        if (interior(-td, tc - td))
+            cuts[other.index].push_back(edge.start);
+        if (interior(length - td, tc - td))
+            cuts[other.index].push_back(edge.end);
+    };
+    for (size_t index = 0; index < edges.size(); ++index) {
+        const auto lo = bounds[index].minimum - padding;
+        const auto hi = bounds[index].maximum + padding;
+        const auto visit = [&](const auto &self, uint32_t nodeIndex) -> void {
+            const auto &node = tree.nodes[nodeIndex];
+            const glm::vec3 nodeLo(node.minimum[0], node.minimum[1], node.minimum[2]);
+            const glm::vec3 nodeHi(node.maximum[0], node.maximum[1], node.maximum[2]);
+            if (glm::any(glm::lessThan(hi, nodeLo)) || glm::any(glm::lessThan(nodeHi, lo)))
+                return;
+            if ((node.second & spatial::kBvhLeafBit) == 0) {
+                self(self, node.first);
+                self(self, node.second);
+                return;
+            }
+            const uint32_t end = node.first + (node.second & ~spatial::kBvhLeafBit);
+            for (uint32_t i = node.first; i < end; ++i) {
+                const auto other = tree.primitiveOrder[i];
+                if (other > index)
+                    match(edges[index], edges[other]);
+            }
+        };
+        visit(visit, 0);
+    }
+    if (cuts.empty())
+        return {};
+
+    // Jolt can reject a short split segment after compressing its vertices.
+    // The source and its subdivisions have the same bounds for that encoding.
+    JPH::IndexedTriangleList originalFaces;
+    originalFaces.reserve(indices.size() / 3);
+    for (size_t face = 0; face < indices.size(); face += 3)
+        originalFaces.emplace_back(indices[face], indices[face + 1], indices[face + 2], 0);
+    const JPH::TriangleCodecIndexed8BitPackSOA4Flags::ValidationContext codec(originalFaces, nativeVertices);
+    std::vector<uint32_t> stitched;
+    stitched.reserve(indices.size() + 3 * cuts.size());
+    std::vector<uint32_t> sourceTriangles;
+    sourceTriangles.reserve(stitched.capacity() / 3);
+    using Triangle = std::array<uint32_t, 3>;
+    std::vector<Triangle> faces;
+    for (size_t face = 0; face < indices.size(); face += 3) {
+        const Triangle original{indices[face], indices[face + 1], indices[face + 2]};
+        faces.assign(1, original);
+        for (size_t edge = 0; edge < 3; ++edge) {
+            const auto split = cuts.find(face + edge);
+            if (split == cuts.end())
+                continue;
+            const uint32_t start = original[edge], end = original[(edge + 1) % 3];
+            auto &points = split->second;
+            const glm::dvec3 origin = vertices[start];
+            const glm::dvec3 direction = glm::dvec3(vertices[end]) - origin;
+            const auto along = [&](uint32_t vertex) {
+                return glm::dot(glm::dvec3(vertices[vertex]) - origin, direction);
+            };
+            std::sort(points.begin(), points.end(),
+                      [&](uint32_t a, uint32_t b) { return std::pair{along(a), a} < std::pair{along(b), b}; });
+            points.erase(std::unique(points.begin(), points.end()), points.end());
+            // Splitting another original side never removes this side.
+            for (auto &piece : faces) {
+                const auto startAt = std::find(piece.begin(), piece.end(), start);
+                if (startAt == piece.end() || piece[(startAt - piece.begin() + 1) % 3] != end)
+                    continue;
+                const auto apex = piece[(startAt - piece.begin() + 2) % 3];
+                piece = {start, points.front(), apex};
+                points.push_back(end);
+                for (size_t i = 1; i < points.size(); ++i)
+                    faces.push_back({points[i - 1], points[i], apex});
+                break;
+            }
+        }
+        if (faces.size() > 1 && std::any_of(faces.begin(), faces.end(), [&](const Triangle &piece) {
+                const JPH::IndexedTriangle triangle(piece[0], piece[1], piece[2], 0);
+                return triangle.IsDegenerate(nativeVertices) || codec.IsDegenerate(triangle);
+            }))
+            faces.assign(1, original);
+        for (const auto &piece : faces) {
+            stitched.insert(stitched.end(), piece.begin(), piece.end());
+            sourceTriangles.push_back(static_cast<uint32_t>(face / 3));
+        }
+    }
+    if (stitched.size() == indices.size())
+        return {};
+    indices = std::move(stitched);
+    return sourceTriangles;
+}
+
 // ---------------------------------------------------------------------------
 // Winding-order correction for Jolt MeshShape (CCW = outward-facing front).
 //
@@ -267,36 +442,38 @@ static void CookMeshGeometry(std::vector<glm::vec3> &vertices, std::vector<uint3
 // reflections which flips winding).
 // ---------------------------------------------------------------------------
 static void EnsureOutwardWinding(std::vector<glm::vec3> &vertices, std::vector<uint32_t> &indices,
-                                 const glm::vec3 &worldScale)
+                                 const glm::vec3 &worldScale, bool closedMesh)
 {
     if (indices.size() < 3)
         return;
 
-    // Compute signed volume × 6 in double precision (already-scaled vertices).
-    double signedVol6 = 0.0;
-    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-        const glm::dvec3 a(vertices[indices[i]]);
-        const glm::dvec3 b(vertices[indices[i + 1]]);
-        const glm::dvec3 c(vertices[indices[i + 2]]);
-        signedVol6 += glm::dot(a, glm::cross(b, c));
-    }
-
-    // Compare against AABB volume to decide whether the mesh has enough
-    // "closed" volume for the heuristic to be reliable.
-    glm::vec3 mn(FLT_MAX), mx(-FLT_MAX);
-    for (const auto &v : vertices) {
-        mn = glm::min(mn, v);
-        mx = glm::max(mx, v);
-    }
-    double aabbVol =
-        static_cast<double>(mx.x - mn.x) * static_cast<double>(mx.y - mn.y) * static_cast<double>(mx.z - mn.z);
-
     bool needFlip = false;
-    if (std::abs(signedVol6) > aabbVol * 0.01) {
-        // Mesh has enough closed volume — trust the signed-volume test.
+    double signedVol6 = 0.0;
+    double aabbVol = 0.0;
+    if (closedMesh) {
+        // Compute signed volume × 6 in double precision (already-scaled vertices).
+        // The divergence theorem applies only to closed manifolds; open shells have
+        // origin-dependent signed tetrahedral sums.
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const glm::dvec3 a(vertices[indices[i]]);
+            const glm::dvec3 b(vertices[indices[i + 1]]);
+            const glm::dvec3 c(vertices[indices[i + 2]]);
+            signedVol6 += glm::dot(a, glm::cross(b, c));
+        }
+
+        glm::vec3 mn(FLT_MAX), mx(-FLT_MAX);
+        for (const auto &v : vertices) {
+            mn = glm::min(mn, v);
+            mx = glm::max(mx, v);
+        }
+        aabbVol =
+            static_cast<double>(mx.x - mn.x) * static_cast<double>(mx.y - mn.y) * static_cast<double>(mx.z - mn.z);
+    }
+
+    if (closedMesh && std::abs(signedVol6) > aabbVol * 0.01) {
         needFlip = (signedVol6 < 0.0);
     } else {
-        // Flat / open mesh — fall back to scale-determinant check.
+        // Open or degenerate mesh — preserve authored front faces unless odd-axis reflection inverted them.
         needFlip = (worldScale.x * worldScale.y * worldScale.z < 0.0f);
     }
 
@@ -324,44 +501,18 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
         return cooked;
     };
     if (convex) {
-        constexpr int kMaxConvexVerts = 100;
         JPH::Array<JPH::Vec3> allPoints;
         allPoints.reserve(static_cast<int>(vertices.size()));
         for (const auto &vertex : vertices)
             allPoints.emplace_back(vertex.x, vertex.y, vertex.z);
 
-        JPH::ConvexHullBuilder builder(allPoints);
-        const char *buildError = nullptr;
-        const auto buildResult = builder.Initialize(kMaxConvexVerts, 1.0e-3f, buildError);
-        JPH::Array<JPH::Vec3> hullPoints;
-
-        if (buildResult == JPH::ConvexHullBuilder::EResult::Success ||
-            buildResult == JPH::ConvexHullBuilder::EResult::MaxVerticesReached) {
-            std::vector<bool> used(allPoints.size(), false);
-            for (const auto *face : builder.GetFaces()) {
-                const auto *edge = face->mFirstEdge;
-                do {
-                    used[static_cast<size_t>(edge->mStartIdx)] = true;
-                    edge = edge->mNextEdge;
-                } while (edge != face->mFirstEdge);
-            }
-            for (size_t index = 0; index < allPoints.size(); ++index) {
-                if (!used[index])
-                    continue;
-                hullPoints.push_back(allPoints[index]);
-            }
-        }
-
-        if (hullPoints.empty())
-            hullPoints = std::move(allPoints);
-        JPH::ConvexHullShapeSettings settings(hullPoints);
+        JPH::ConvexHullShapeSettings settings(allPoints);
         // Keep the rounded support and the actual hull within narrow-phase accuracy.
         settings.mMaxErrorConvexRadius = JPH::cDefaultCollisionTolerance;
         const auto result = settings.Create();
         if (result.HasError())
             return finish(result, "convex mesh cooking failed");
-        // Queries and gizmos describe the final cooked hull, including Jolt's
-        // second hull construction, rather than the simplification prototype.
+        // Queries and gizmos describe the same final native hull used by physics.
         const auto *hull = static_cast<const JPH::ConvexHullShape *>(result.Get().GetPtr());
         const glm::vec3 inverseScale(worldScale.x != 0.0f ? 1.0f / worldScale.x : 1.0f,
                                      worldScale.y != 0.0f ? 1.0f / worldScale.y : 1.0f,
@@ -383,19 +534,32 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
     }
 
     CookMeshGeometry(vertices, indices);
-    EnsureOutwardWinding(vertices, indices, worldScale);
     if (indices.size() < 3) {
         error = "mesh cooking removed every triangle";
         return nullptr;
     }
+    // The source has already been welded and cleaned. Preserve its topological
+    // boundary with the immutable cook: ray parity and signed-volume winding
+    // checks only define an interior for a closed manifold, never for an open surface.
     JPH::MeshShapeSettings settings;
     settings.mTriangleVertices.reserve(static_cast<int>(vertices.size()));
     for (const auto &vertex : vertices)
         settings.mTriangleVertices.emplace_back(vertex.x, vertex.y, vertex.z);
+    auto edgeUses = CountMeshEdges(indices);
+    const bool hasBoundary =
+        std::any_of(edgeUses.begin(), edgeUses.end(), [](const auto &edge) { return edge.second == 1; });
+    const auto sourceTriangles = hasBoundary ? StitchMeshEdges(vertices, indices, settings.mTriangleVertices, edgeUses)
+                                             : std::vector<uint32_t>();
+    if (!sourceTriangles.empty())
+        edgeUses = CountMeshEdges(indices);
+    cooked->closedMesh = !edgeUses.empty() && std::all_of(edgeUses.begin(), edgeUses.end(),
+                                                          [](const auto &edge) { return edge.second == 2; });
+    EnsureOutwardWinding(vertices, indices, worldScale, cooked->closedMesh);
     settings.mIndexedTriangles.reserve(static_cast<int>(indices.size() / 3));
     for (size_t index = 0; index < indices.size(); index += 3) {
+        const uint32_t triangle = static_cast<uint32_t>(index / 3);
         settings.mIndexedTriangles.emplace_back(indices[index], indices[index + 1], indices[index + 2], 0,
-                                                static_cast<uint32_t>(index / 3));
+                                                sourceTriangles.empty() ? triangle : sourceTriangles[triangle]);
     }
     settings.mPerTriangleUserData = true;
     settings.SetEmbedded();
@@ -583,7 +747,8 @@ JPH::RefConst<JPH::Shape> MeshCollider::CreateJoltShape() const
     }
 
     const bool useConvex = m_convex;
-    if (auto *rb = GetAttachedRigidbody(); rb && rb->IsEnabled() && !rb->IsKinematic()) {
+    if (auto *rb = PhysicsECSStore::FindAttachedRigidbody(GetGameObject());
+        rb && rb->IsEnabled() && !rb->IsKinematic()) {
         if (!m_convex) {
             InvalidatePendingCooking();
             m_shapeError = "dynamic Rigidbody requires MeshCollider.convex = true";
@@ -620,7 +785,7 @@ JPH::RefConst<JPH::Shape> MeshCollider::CreateJoltShape() const
             m_pendingConvex = cookingKey.convex;
             m_cookingPending = true;
 
-            CookingWaiter waiter{m_ecsHandle, revision};
+            CookingWaiter waiter{PhysicsTargetReference(this), revision};
             auto inflight = g_inflightCooking.find(cookingKey);
             if (inflight != g_inflightCooking.end()) {
                 inflight->second.waiters.push_back(waiter);
@@ -655,24 +820,36 @@ JPH::RefConst<JPH::Shape> MeshCollider::CreateJoltShape() const
         InvalidatePendingCooking();
     if (!m_cookingResult)
         m_cookingResult = std::make_shared<MeshCookingResult>(MeshCookingResult{cookingKey, cookedGeometry, {}});
-    const auto &shape = cookedGeometry->shape;
-
-    glm::vec3 center = GetCenterInRigidSpace();
-    if (center != glm::vec3(0.0f)) {
-        return new JPH::RotatedTranslatedShape(JPH::Vec3(center.x, center.y, center.z), JPH::Quat::sIdentity(), shape);
-    }
-
-    return shape;
+    return OffsetMeshCenter(cookedGeometry->shape, GetCenterInRigidSpace());
 }
 
-void MeshCollider::PublishCookedGeometry()
+JPH::RefConst<JPH::Shape> MeshCollider::GetPublishedConvexQueryShape() const
 {
-    const auto &geometry = m_cookingResult->geometry;
+    if (m_publishedGeometry && m_publishedGeometry->shape->GetType() == JPH::EShapeType::Convex)
+        return OffsetMeshCenter(m_publishedGeometry->shape, Data().publishedRigidCenter);
+    if (m_publishedGeometry || !IsConvex())
+        throw std::invalid_argument("Collider penetration requires MeshCollider.convex = true");
+    throw std::runtime_error("MeshCollider has no published convex geometry for a penetration query");
+}
+
+bool MeshCollider::IsPublishedMeshClosed() const noexcept
+{
+    return m_publishedGeometry && m_publishedGeometry->closedMesh;
+}
+
+std::shared_ptr<const CookedGeometry> MeshCollider::CaptureCookedGeometry() const
+{
+    // Only contributing members of a completed actor candidate are captured.
+    return m_cookingResult->geometry;
+}
+
+void MeshCollider::PublishCookedGeometry(std::shared_ptr<const CookedGeometry> geometry) noexcept
+{
     if (m_publishedGeometry == geometry)
         return;
-    m_publishedGeometry = geometry;
+    m_publishedGeometry = std::move(geometry);
     ++m_collisionGeometryRevision;
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 }
 
 const std::vector<glm::vec3> &MeshCollider::GetConvexHullPositions() const
@@ -721,7 +898,6 @@ void MeshCollider::FlushCompletedCooking(bool waitForAll)
         completions.swap(g_cookingCompletions);
     }
 
-    auto &store = PhysicsECSStore::Instance();
     for (auto &completion : completions) {
         auto inflight = g_inflightCooking.find(completion->key);
         if (inflight == g_inflightCooking.end())
@@ -732,9 +908,7 @@ void MeshCollider::FlushCompletedCooking(bool waitForAll)
             StoreCookedGeometry(completion->key, completion->geometry);
 
         for (const auto &waiter : waiters) {
-            if (!store.IsValid(waiter.handle))
-                continue;
-            auto *collider = dynamic_cast<MeshCollider *>(store.GetCollider(waiter.handle).owner);
+            auto *collider = dynamic_cast<MeshCollider *>(waiter.target.GetComponent());
             if (!collider)
                 continue;
             collider->CompleteCooking(completion, waiter.revision);

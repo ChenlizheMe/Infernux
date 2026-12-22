@@ -1,10 +1,13 @@
 #include "ParticleGpuCollisionScene.h"
 
+#include <function/renderer/rhi/RhiComputeBuffer.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -57,74 +60,9 @@ struct BuiltMeshTopology
 {
     std::vector<std::array<float, 4>> vertices;
     std::vector<uint32_t> indices;
-    std::vector<GpuParticleCollisionBvhNode> nodes;
+    std::vector<spatial::BvhNode> nodes;
     std::unordered_map<uint64_t, std::array<uint32_t, 4>> geometryByIdentity;
 };
-
-struct BuildTriangle
-{
-    uint32_t sourceTriangle = 0;
-    std::array<float, 3> lower{};
-    std::array<float, 3> upper{};
-    std::array<float, 3> centroid{};
-};
-
-uint32_t BuildMeshBvhRecursive(const GpuParticleCollisionMeshGeometry &geometry, std::vector<BuildTriangle> &triangles,
-                               uint32_t first, uint32_t count, uint32_t vertexOffset,
-                               std::vector<uint32_t> &orderedIndices, std::vector<GpuParticleCollisionBvhNode> &nodes)
-{
-    const uint32_t nodeIndex = static_cast<uint32_t>(nodes.size());
-    nodes.emplace_back();
-    auto &node = nodes[nodeIndex];
-    std::array<float, 3> lower = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                                  std::numeric_limits<float>::max()};
-    std::array<float, 3> upper = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                                  std::numeric_limits<float>::lowest()};
-    std::array<float, 3> centroidLower = lower;
-    std::array<float, 3> centroidUpper = upper;
-    for (uint32_t index = first; index < first + count; ++index) {
-        for (size_t axis = 0; axis < 3; ++axis) {
-            lower[axis] = std::min(lower[axis], triangles[index].lower[axis]);
-            upper[axis] = std::max(upper[axis], triangles[index].upper[axis]);
-            centroidLower[axis] = std::min(centroidLower[axis], triangles[index].centroid[axis]);
-            centroidUpper[axis] = std::max(centroidUpper[axis], triangles[index].centroid[axis]);
-        }
-    }
-    node.boundsMin = {lower[0], lower[1], lower[2], 0.0f};
-    node.boundsMax = {upper[0], upper[1], upper[2], 0.0f};
-
-    constexpr uint32_t LeafTriangleCount = 4;
-    if (count <= LeafTriangleCount) {
-        const uint32_t leafIndexOffset = static_cast<uint32_t>(orderedIndices.size());
-        for (uint32_t index = first; index < first + count; ++index) {
-            const uint32_t source = triangles[index].sourceTriangle * 3u;
-            orderedIndices.push_back(vertexOffset + geometry.indices[source]);
-            orderedIndices.push_back(vertexOffset + geometry.indices[source + 1u]);
-            orderedIndices.push_back(vertexOffset + geometry.indices[source + 2u]);
-        }
-        node.metadata = {0u, 0u, leafIndexOffset, count};
-        return nodeIndex;
-    }
-
-    size_t splitAxis = 0;
-    if (centroidUpper[1] - centroidLower[1] > centroidUpper[splitAxis] - centroidLower[splitAxis])
-        splitAxis = 1;
-    if (centroidUpper[2] - centroidLower[2] > centroidUpper[splitAxis] - centroidLower[splitAxis])
-        splitAxis = 2;
-    const uint32_t middle = first + count / 2u;
-    std::nth_element(triangles.begin() + first, triangles.begin() + middle, triangles.begin() + first + count,
-                     [splitAxis](const BuildTriangle &left, const BuildTriangle &right) {
-                         if (left.centroid[splitAxis] != right.centroid[splitAxis])
-                             return left.centroid[splitAxis] < right.centroid[splitAxis];
-                         return left.sourceTriangle < right.sourceTriangle;
-                     });
-    const uint32_t leftNode =
-        BuildMeshBvhRecursive(geometry, triangles, first, middle - first, vertexOffset, orderedIndices, nodes);
-    const uint32_t rightNode =
-        BuildMeshBvhRecursive(geometry, triangles, middle, first + count - middle, vertexOffset, orderedIndices, nodes);
-    nodes[nodeIndex].metadata = {leftNode, rightNode, 0u, 0u};
-    return nodeIndex;
-}
 
 bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geometries, BuiltMeshTopology &output,
                        std::string *error)
@@ -150,14 +88,8 @@ bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geom
             output.vertices.push_back(position);
         }
         const uint32_t triangleCount = static_cast<uint32_t>(geometry.indices.size() / 3u);
-        std::vector<BuildTriangle> triangles(triangleCount);
+        std::vector<spatial::Bounds> triangles(triangleCount);
         for (uint32_t triangle = 0; triangle < triangleCount; ++triangle) {
-            auto &build = triangles[triangle];
-            build.sourceTriangle = triangle;
-            build.lower = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                           std::numeric_limits<float>::max()};
-            build.upper = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                           std::numeric_limits<float>::lowest()};
             for (uint32_t corner = 0; corner < 3; ++corner) {
                 const uint32_t sourceIndex = geometry.indices[triangle * 3u + corner];
                 if (sourceIndex >= geometry.positions.size()) {
@@ -165,15 +97,17 @@ bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geom
                     return false;
                 }
                 const auto &position = geometry.positions[sourceIndex];
-                for (size_t axis = 0; axis < 3; ++axis) {
-                    build.lower[axis] = std::min(build.lower[axis], position[axis]);
-                    build.upper[axis] = std::max(build.upper[axis], position[axis]);
-                    build.centroid[axis] += position[axis] / 3.0f;
-                }
+                const glm::vec3 vertex(position[0], position[1], position[2]);
+                triangles[triangle].Include({vertex, vertex});
             }
         }
-        const uint32_t root =
-            BuildMeshBvhRecursive(geometry, triangles, 0u, triangleCount, vertexOffset, output.indices, output.nodes);
+        const auto tree = spatial::BuildBvh(triangles);
+        const auto root = static_cast<uint32_t>(output.nodes.size());
+        for (const auto triangle : tree.primitiveOrder)
+            for (uint32_t corner = 0; corner < 3; ++corner)
+                output.indices.push_back(vertexOffset + geometry.indices[3u * triangle + corner]);
+        for (const auto &node : tree.nodes)
+            output.nodes.push_back(spatial::RelocateBvhNode(node, root, indexOffset / 3u));
         output.geometryByIdentity.emplace(geometry.identity,
                                           std::array<uint32_t, 4>{vertexOffset, indexOffset, root, triangleCount});
     }
@@ -335,8 +269,7 @@ bool ParticleGpuCollisionScene::Create(rhi::Device &device, uint32_t capacity, u
         static_cast<uint64_t>(meshVertexCapacity) >
             std::numeric_limits<uint64_t>::max() / sizeof(std::array<float, 4>) ||
         static_cast<uint64_t>(meshIndexCapacity) > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) ||
-        static_cast<uint64_t>(meshBvhNodeCapacity) >
-            std::numeric_limits<uint64_t>::max() / sizeof(GpuParticleCollisionBvhNode))
+        static_cast<uint64_t>(meshBvhNodeCapacity) > std::numeric_limits<uint64_t>::max() / sizeof(spatial::BvhNode))
         return false;
 
     m_device = &device;
@@ -349,7 +282,7 @@ bool ParticleGpuCollisionScene::Create(rhi::Device &device, uint32_t capacity, u
     const uint64_t gridIndexBytes = static_cast<uint64_t>(capacity) * MaxGridCellCount * sizeof(uint32_t);
     const uint64_t meshVertexBytes = static_cast<uint64_t>(meshVertexCapacity) * sizeof(std::array<float, 4>);
     const uint64_t meshIndexBytes = static_cast<uint64_t>(meshIndexCapacity) * sizeof(uint32_t);
-    const uint64_t meshBvhBytes = static_cast<uint64_t>(meshBvhNodeCapacity) * sizeof(GpuParticleCollisionBvhNode);
+    const uint64_t meshBvhBytes = static_cast<uint64_t>(meshBvhNodeCapacity) * sizeof(spatial::BvhNode);
     // Create() publishes an empty table, so the first GpuParticle/PrimeSimulation
     // records these copies on the independent Compute family. Graphics-only
     // exclusive buffers hang that queue the same way resident particle state did.
@@ -429,10 +362,46 @@ void ParticleGpuCollisionScene::Destroy() noexcept
     m_stagedMeshIndices.clear();
     m_stagedMeshBvhNodes.clear();
     m_stagedGeometryByIdentity.clear();
+    m_stagedDevicePayload.reset();
+    m_recordedDeviceConsumers.clear();
     m_pendingStaticUpload = false;
     m_pendingDynamicUpload = false;
     m_pendingTopologyUpload = false;
     m_uploadPending = false;
+}
+
+bool ParticleGpuCollisionScene::GrowDeviceUploadCapacity(uint32_t rows)
+{
+    if (rows <= m_capacity)
+        return true;
+    const uint64_t capacity = std::max<uint64_t>(rows, 2ull * m_capacity);
+    if (capacity > std::numeric_limits<uint32_t>::max())
+        return false;
+
+    rhi::BufferDesc desc;
+    desc.memory = rhi::BufferMemory::DeviceLocal;
+    desc.queueAccess =
+        rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute | rhi::QueueAccessFlags::Transfer;
+    desc.usage = rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination;
+    desc.byteSize = capacity * sizeof(GpuParticleColliderRecord);
+    const auto colliders = m_device->CreateBuffer(desc);
+    if (!colliders.IsValid())
+        return false;
+    desc.byteSize = capacity * MaxGridCellCount * sizeof(uint32_t);
+    const auto gridRefs = m_device->CreateBuffer(desc);
+    if (!gridRefs.IsValid()) {
+        m_device->Release(colliders);
+        return false;
+    }
+
+    // The next device upload replaces both tables in full. The RHI retains the
+    // original allocations for submissions that recorded the old handles.
+    m_device->Release(m_colliderBuffer);
+    m_device->Release(m_gridColliderIndexBuffer);
+    m_colliderBuffer = colliders;
+    m_gridColliderIndexBuffer = gridRefs;
+    m_capacity = static_cast<uint32_t>(capacity);
+    return true;
 }
 
 bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot &snapshot, std::string *error)
@@ -442,6 +411,88 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
     if (!IsValid() || snapshot.revision == 0 || snapshot.topologyRevision == 0) {
         SetError(error, "GPU particle collision snapshot is invalid");
         return false;
+    }
+
+    if (snapshot.device) {
+        const auto &value = *snapshot.device;
+        if (!snapshot.staticColliders.empty() || !snapshot.dynamicColliders.empty() ||
+            !snapshot.meshGeometries.empty() || snapshot.replaceMeshTopology || value.revision != snapshot.revision ||
+            value.topologyRevision != snapshot.topologyRevision || value.staticCount > value.rowCount ||
+            value.rows.size() != value.rowCount || !value.retained ||
+            uint64_t(value.gridRefCount) > uint64_t(value.rowCount) * MaxGridCellCount) {
+            SetError(error, "GPU particle device publication differs from its prepared table");
+            return false;
+        }
+        const auto validate = [&](const std::shared_ptr<rhi::ComputeBuffer> &buffer, uint64_t bytes) {
+            return buffer && buffer->IsFrozen() && &buffer->GetHost().device == m_device &&
+                   buffer->GetHost().IsAlive() && buffer->GetByteSize() >= bytes &&
+                   (!bytes || (buffer->HasInitializedRange(0, bytes) && buffer->GetLastWriteSubmission().IsValid() &&
+                               buffer->GetHost().Queue().IsComplete(buffer->GetLastWriteSubmission())));
+        };
+        if (!validate(value.records, uint64_t(value.rowCount) * sizeof(GpuParticleColliderRecord)) ||
+            !validate(value.header, sizeof(GpuParticleCollisionSceneHeader)) ||
+            !validate(value.gridOffsets, uint64_t(MaxGridCellCount + 1u) * sizeof(uint32_t)) ||
+            !validate(value.gridRefs, uint64_t(value.gridRefCount) * sizeof(uint32_t)) ||
+            !value.records->GetHost().SharesServicesWith(value.header->GetHost()) ||
+            !value.records->GetHost().SharesServicesWith(value.gridOffsets->GetHost()) ||
+            !value.records->GetHost().SharesServicesWith(value.gridRefs->GetHost())) {
+            SetError(error, "GPU particle device publication requires completed frozen values on the shared host");
+            return false;
+        }
+        // The completed export follows Store capture plus exact cold reads.
+        // Future disjoint writers/holes do not require freezing this arena.
+        if (!value.worldId || !value.geometry || !value.geometryLease || value.geometryWordRanges.empty() ||
+            !value.records->GetHost().SharesServicesWith(value.geometry->GetHost())) {
+            SetError(error, "GPU particle publication requires its shared cold geometry owner");
+            return false;
+        }
+        for (const auto &[first, end] : value.geometryWordRanges)
+            if (first >= end || end > value.geometry->GetByteSize() / 16u ||
+                !value.geometry->HasInitializedRange(first * 16u, (end - first) * 16u)) {
+                SetError(error, "GPU particle cold range has no accepted initialized writer");
+                return false;
+            }
+        const bool sameValidatedRows = m_stagedDevicePayload &&
+                                       m_stagedDevicePayload->topologyRevision == value.topologyRevision &&
+                                       m_stagedDevicePayload->rows == value.rows;
+        if (!sameValidatedRows) {
+            std::set<GpuParticleCollisionRowKey> identities;
+            for (const auto &row : value.rows)
+                if (!row.colliderId || !row.colliderGeneration || !row.geometryIdentity ||
+                    !identities.insert(row).second) {
+                    SetError(error, "GPU particle device publication has an invalid or duplicate leaf identity");
+                    return false;
+                }
+        }
+        const uint64_t currentRevision = m_uploadPending ? m_pendingRevision : m_publishedRevision;
+        if (snapshot.revision <= currentRevision) {
+            if (snapshot.revision == currentRevision && m_stagedDevicePayload == snapshot.device)
+                return true;
+            SetError(error, "GPU particle device publication revision did not advance");
+            return false;
+        }
+        if (!GrowDeviceUploadCapacity(value.rowCount)) {
+            SetError(error, "GPU particle device publication could not grow the collision upload tables");
+            return false;
+        }
+        m_stagedDevicePayload = snapshot.device;
+        // This is metadata for acceptance/diagnostics only; the real header,
+        // transforms, material, bounds and grid are copied from GPU output.
+        m_stagedHeader = {};
+        m_stagedHeader.colliderCount = value.rowCount;
+        m_stagedHeader.staticColliderCount = value.staticCount;
+        m_stagedHeader.revisionLow = static_cast<uint32_t>(value.revision);
+        m_stagedHeader.revisionHigh = static_cast<uint32_t>(value.revision >> 32u);
+        m_stagedHeader.topology[3] = static_cast<uint32_t>(value.topologyRevision);
+        m_stagedStaticColliders.clear();
+        m_stagedDynamicColliders.clear();
+        m_stagedGridOffsets.clear();
+        m_stagedGridColliderIndices.clear();
+        m_pendingStaticUpload = m_pendingDynamicUpload = m_pendingTopologyUpload = false;
+        m_pendingRevision = value.revision;
+        m_pendingTopologyRevision = value.topologyRevision;
+        m_uploadPending = true;
+        return true;
     }
 
     const uint64_t currentTopologyRevision =
@@ -494,7 +545,8 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
         return false;
     }
     if (snapshot.revision == currentRevision) {
-        if (!snapshot.replaceMeshTopology && EqualRecords(effectiveSnapshot.staticColliders, m_stagedStaticColliders) &&
+        if (!m_stagedDevicePayload && !snapshot.replaceMeshTopology &&
+            EqualRecords(effectiveSnapshot.staticColliders, m_stagedStaticColliders) &&
             EqualRecords(effectiveSnapshot.dynamicColliders, m_stagedDynamicColliders))
             return true;
         SetError(error, "GPU particle collision snapshot changed without a new revision");
@@ -525,6 +577,7 @@ bool ParticleGpuCollisionScene::Publish(const GpuParticleCollisionSceneSnapshot 
     m_pendingStaticUpload = m_pendingStaticUpload || staticChanged;
     m_pendingDynamicUpload = m_pendingDynamicUpload || staticChanged || dynamicChanged;
     m_stagedHeader = header;
+    m_stagedDevicePayload.reset();
 
     m_stagedStaticColliders = std::move(effectiveSnapshot.staticColliders);
     m_stagedDynamicColliders = std::move(effectiveSnapshot.dynamicColliders);
@@ -552,6 +605,25 @@ bool ParticleGpuCollisionScene::RecordPendingUpload(const rhi::TransferCommandEn
     if (m_recordedRevision != 0)
         return m_recordedRevision == m_pendingRevision;
 
+    if (m_stagedDevicePayload) {
+        const auto &value = *m_stagedDevicePayload;
+        const auto copy = [&](const std::shared_ptr<rhi::ComputeBuffer> &source, rhi::BufferHandle destination,
+                              uint64_t bytes) {
+            if (bytes)
+                encoder.CopyBuffer(source->GetBuffer(), destination, {0, 0, bytes});
+        };
+        copy(value.header, m_headerBuffer, sizeof(GpuParticleCollisionSceneHeader));
+        copy(value.records, m_colliderBuffer, uint64_t(value.rowCount) * sizeof(GpuParticleColliderRecord));
+        copy(value.gridOffsets, m_gridOffsetBuffer, uint64_t(MaxGridCellCount + 1u) * sizeof(uint32_t));
+        copy(value.gridRefs, m_gridColliderIndexBuffer, uint64_t(value.gridRefCount) * sizeof(uint32_t));
+        m_recordedHeader = m_stagedHeader;
+        m_recordedRevision = m_pendingRevision;
+        m_recordedTopologyRevision = m_pendingTopologyRevision;
+        m_recordedGridReferenceCount = value.gridRefCount;
+        CaptureDeviceConsumer();
+        return true;
+    }
+
     const auto upload = [&](rhi::BufferHandle buffer, uint64_t offset, const auto &values) {
         return values.empty() || encoder.UpdateBuffer(buffer, offset, values.data(), values.size() * sizeof(values[0]));
     };
@@ -577,8 +649,10 @@ bool ParticleGpuCollisionScene::RecordPendingUpload(const rhi::TransferCommandEn
 
 void ParticleGpuCollisionScene::NotifySubmission(bool submitted) noexcept
 {
-    if (m_recordedRevision == 0)
+    if (m_recordedRevision == 0) {
+        m_recordedDeviceConsumers.clear();
         return;
+    }
     if (submitted) {
         m_publishedRevision = m_recordedRevision;
         m_publishedTopologyRevision = m_recordedTopologyRevision;
@@ -601,6 +675,18 @@ void ParticleGpuCollisionScene::NotifySubmission(bool submitted) noexcept
     m_recordedTopologyRevision = 0;
     m_recordedGridReferenceCount = 0;
     m_recordedHeader = {};
+    m_recordedDeviceConsumers.clear();
+}
+
+void ParticleGpuCollisionScene::CaptureDeviceConsumer()
+{
+    if (m_stagedDevicePayload &&
+        (m_recordedDeviceConsumers.empty() || m_recordedDeviceConsumers.back() != m_stagedDevicePayload))
+        m_recordedDeviceConsumers.push_back(m_stagedDevicePayload);
+}
+rhi::BufferHandle ParticleGpuCollisionScene::MeshVertexBuffer() const noexcept
+{
+    return m_stagedDevicePayload ? m_stagedDevicePayload->geometry->GetBuffer() : m_meshVertexBuffer;
 }
 
 bool ParticleGpuCollisionScene::IsValid() const noexcept

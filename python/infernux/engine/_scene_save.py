@@ -16,10 +16,11 @@ This module orchestrates those primitives into a complete workflow.
 """
 from __future__ import annotations
 
+from infernux.engine.i18n import t
+
 import json
 import os
 import copy
-from typing import Optional
 
 from infernux.debug import Debug
 from infernux.engine.path_utils import (
@@ -38,18 +39,7 @@ from .scene_manager import (
 )
 
 
-def is_synthetic_input_frame() -> bool:
-    """Resolve the editor input probe lazily so headless imports stay UI-free."""
-    from infernux.engine.ui._dialogs import is_synthetic_input_frame as _probe
-
-    return _probe()
-
-
-def save_file_dialog(**kwargs):
-    """Resolve the native editor dialog lazily so headless imports stay UI-free."""
-    from infernux.engine.ui._dialogs import save_file_dialog as _save_file_dialog
-
-    return _save_file_dialog(**kwargs)
+_ATOMIC_TARGET_CHANGED = "target changed outside the editor before atomic replace"
 
 
 class SceneSaveMixin:
@@ -76,21 +66,19 @@ class SceneSaveMixin:
         self._save_as_modal_service = service
         service.register(
             self._SAVE_AS_MODAL_ID,
-            is_active=lambda: bool(
-                self._save_as_popup_open
-                or self._save_as_native_dialog_pending
-            ),
+            is_active=lambda: self._save_as_form is not None and self._save_as_form.active,
             render=self.render_save_as_popup,
             cancel=self._cancel_save_as,
             allowed_parent_ids=self._SAVE_AS_ALLOWED_PARENT_IDS,
         )
         return service
 
-    def save_current_scene(self) -> bool:
+    def save_current_scene(self, *, force: bool = False) -> bool:
         """Save the current scene.  If no file is associated, show a Save-As dialog.
 
         Returns True if the save happened synchronously, False if a dialog was
         opened (the actual save happens asynchronously via the dialog callback).
+        Automation can force an explicit save to capture native script edits.
         """
         if self._is_play_mode():
             Debug.log_warning("Cannot save scene while in Play mode.")
@@ -101,11 +89,15 @@ class SceneSaveMixin:
             DocumentRegistry,
         )
 
-        result = DocumentRegistry.instance().request_save(self.document_id)
+        result = DocumentRegistry.instance().request_save(self.document_id, force=force)
         return result.status in {
             DocumentActionStatus.APPLIED,
             DocumentActionStatus.NO_OP,
         }
+
+    def can_start_deferred_save(self) -> bool:
+        """Let UI saves remain queued while the catalog publishes a refresh."""
+        return not getattr(self._asset_database, "refresh_pending", False)
 
     def save(self, *, ticket, save_as: bool = False):
         from infernux.engine.interaction import (
@@ -213,7 +205,6 @@ class SceneSaveMixin:
             return bool(
                 self._do_open_scene(
                     self._current_scene_path,
-                    record_navigation=False,
                 )
             )
         return True
@@ -257,8 +248,12 @@ class SceneSaveMixin:
             active_ticket_id = registry.begin_save(document.document_id).ticket_id
         try:
             from infernux.engine.prefab_manager import _read_resolved_prefab_document
+            from infernux.engine.resources_manager import ResourcesManager
+
+            ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
             if _read_resolved_prefab_document(prefab_path, self._asset_database) != self.prefab_envelope:
                 raise RuntimeError("Prefab source or base changed since opening; reopen before saving")
+            scene._prepare_asset_references_for_save()
             prefab_document, _, _, _ = self.capture_prefab_mode_document()
             serialized_token = document_content_token(prefab_document)
             registry.capture_save_revision(
@@ -341,6 +336,7 @@ class SceneSaveMixin:
             DocumentIdentityKind, DocumentKind, DocumentRegistry, SaveTicketStatus,
             document_content_token,
         )
+        from infernux.engine.resources_manager import ResourcesManager
         from infernux.engine.ui.engine_status import EngineStatus
 
         registry = DocumentRegistry.instance()
@@ -366,15 +362,18 @@ class SceneSaveMixin:
         try:
             if not self._is_under_assets(target):
                 raise ValueError("Scenes must be saved under the project's Assets directory")
+            expected_state = registry.capture_save_target(ticket_id, target)
+            ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
             title = os.path.splitext(os.path.basename(target))[0]
             if scene is not None:
+                scene._prepare_asset_references_for_save()
                 scene.name = title
                 payload = json.loads(scene.serialize_asset())
             else:
                 from infernux.engine.scene_authoring import encode_scene_document
 
                 payload = encode_scene_document(dict(self._previous_scene_document, name=title))
-            serialized_token, committed_state = self._persist_scene_document(target, payload, ticket)
+            serialized_token, committed_state = self._persist_scene_document(target, payload, ticket, expected_state)
             if not ticket.is_pending:
                 return False
             if registry.get(document_id) is not document or document.controller is not self:
@@ -400,7 +399,7 @@ class SceneSaveMixin:
                 message=str(exc),
             )
             Debug.log_error(f"Failed to save Scene '{target}': {exc}")
-            EngineStatus.flash("保存失败 Save Failed", 0.0, duration=2.0)
+            EngineStatus.flash(t("editor.status.save_failed"), 0.0, duration=2.0)
             return False
 
         if binding is not None:
@@ -417,27 +416,54 @@ class SceneSaveMixin:
                     persist(target)
                 except Exception as exc:
                     Debug.log_warning(f"Scene saved, but Editor {label} was not recorded: {exc}")
-        EngineStatus.flash("保存完成 Saved", 1.0, duration=1.5)
+        EngineStatus.flash(t("editor.status.saved"), 1.0, duration=1.5)
         return True
 
-    def _persist_scene_document(self, path: str, payload: dict, ticket):
+    def _persist_scene_document(self, path: str, payload: dict, ticket, expected_state):
         """Use one conditional write/commit path for resident and suspended Scenes."""
         from infernux.core.assets import AssetManager
-        from infernux.core.document_store import capture_document_file_state, write_document_text
+        from infernux.core.document_store import capture_document_file_state, submit_document_text
         from infernux.engine.interaction import DocumentRegistry, document_content_token
+        from infernux.engine.interaction.documents import _durable_file_identity
+        from infernux.engine.resources_manager import ResourcesManager
 
         registry = DocumentRegistry.instance()
         content_token = document_content_token(payload)
         registry.capture_save_revision(ticket.ticket_id, content_token=content_token)
-        expected_state = registry.capture_save_target(ticket.ticket_id, path)
+        # A component can start a refresh during serialization. Finish that
+        # publication before the first filesystem write, using the captured revision.
+        ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
+        if not ticket.is_pending:
+            raise RuntimeError("the Scene save was cancelled before publication")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_document_text(
-            path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            expected_file_state=expected_state, commit_chain_token=ticket.commit_token,
-        )
-        committed_state = AssetManager.register_local_commit(
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        for attempt in range(2):
+            write = submit_document_text(
+                path, text, expected_file_state=expected_state, commit_chain_token=ticket.commit_token,
+            )
+            try:
+                write.wait()
+                break
+            except RuntimeError as exc:
+                if attempt or expected_state is None or str(exc) != _ATOMIC_TARGET_CHANGED:
+                    raise
+                observed = capture_document_file_state(path)
+                if _durable_file_identity(observed) != _durable_file_identity(expected_state):
+                    raise
+                # An unchanged source can have a new mtime or file identity.
+                # The next write still compares against this exact revision.
+                expected_state = observed
+        committed_state = write.committed_file_state
+        document = registry.require(ticket.document_id)
+        if (path_key(path) == path_key(document.resource_path)
+                and document.external_revision == ticket.captured_external_revision):
+            # A durable self-write is the next CAS baseline even if asset
+            # publication fails. The saved document revision advances only
+            # when the entire save completes.
+            document.durable_file_state = committed_state
+        AssetManager.register_local_commit(
             path, commit_token=ticket.commit_token, content_token=content_token,
-            file_state=capture_document_file_state(path),
+            file_state=committed_state,
             edit_revision=ticket.captured_revision, document_id=ticket.document_id,
         )
         if self._asset_database is not None:
@@ -448,30 +474,9 @@ class SceneSaveMixin:
                 raise RuntimeError(getattr(result, "error", "") or "Scene asset publication was rejected")
         return content_token, committed_state
 
-    def _default_scene_save_path(self) -> Optional[str]:
-        """Return a unique default scene path under Assets/ for untitled saves."""
-        root = _effective_project_root()
-        if not root:
-            return None
-
-        assets_dir = os.path.join(root, "Assets")
-        os.makedirs(assets_dir, exist_ok=True)
-
-        base_name = DEFAULT_SCENE_FILE_BASE
-        candidate = os.path.join(assets_dir, f"{base_name}{SCENE_EXTENSION}")
-        if not os.path.exists(candidate):
-            return candidate
-
-        index = 1
-        while True:
-            candidate = os.path.join(assets_dir, f"{base_name} {index}{SCENE_EXTENSION}")
-            if not os.path.exists(candidate):
-                return candidate
-            index += 1
-
     def _show_save_as_dialog(self, *, document_id: str) -> bool:
         """Open the appropriate Save As workflow for a user or automation agent."""
-        if self._save_as_popup_open or self._save_as_native_dialog_pending:
+        if self._save_as_form is not None and self._save_as_form.active:
             return False
         root = _effective_project_root()
         if not root:
@@ -497,97 +502,29 @@ class SceneSaveMixin:
         else:
             default_name = DEFAULT_SCENE_FILE_BASE
 
-        self._save_as_folder = "Assets"
-        self._save_as_name = default_name
-        self._save_as_error = ""
-        self._save_as_agent_modal = is_synthetic_input_frame()
-        self._save_as_focus_name = self._save_as_agent_modal
-        self._save_as_popup_requested = self._save_as_agent_modal
-        self._save_as_popup_open = self._save_as_agent_modal
-        self._save_as_native_dialog_pending = not self._save_as_agent_modal
+        from infernux.engine.ui.save_as_form import SaveAsForm
+
+        self._save_as_form = SaveAsForm.open(default_name)
         return True
 
     def render_save_as_popup(self, ctx) -> None:
-        """Render Scene Save As through the global ModalPortal."""
-        if self._save_as_native_dialog_pending:
-            self._save_as_native_dialog_pending = False
-            self._save_with_native_dialog()
-            return
+        if self._save_as_form is not None:
+            self._save_as_form.render(
+                ctx, title="Save Scene As", prefix="scene.save_as", semantic_id=self._SAVE_AS_MODAL_ID,
+                widget_id="scene_save_as", asset_label=t("asset.display_scene"), save=self._submit_save_as_form,
+                finish=self._reset_save_as_state, cancel=self._cancel_save_as, native=self._save_with_native_dialog,
+            )
 
-        if not self._save_as_popup_open:
-            return
-
-        from infernux.engine.ui.editor_modal import (
-            EditorModalAction,
-            begin_editor_modal,
-            end_editor_modal,
-            render_editor_modal_actions,
-        )
-
-        request_open = self._save_as_popup_requested
-        self._save_as_popup_requested = False
-        if not begin_editor_modal(
-            ctx,
-            popup_id="Save Scene As###scene_save_as",
-            title="Save Scene As",
-            semantic_id="scene.save_as",
-            request_open=request_open,
-            height=280.0,
-        ):
-            return
-        ctx.label("保存场景到项目 Assets 目录")
-        ctx.label("Save the scene under this project's Assets directory.")
-        ctx.spacing()
-
-        self._save_as_folder = ctx.text_input(
-            "Folder##scene_save_as_folder", self._save_as_folder, 512
-        )
-        ctx.record_semantic_item("text_input", "Folder", True, "scene.save_as.folder")
-        if self._save_as_focus_name:
-            ctx.set_keyboard_focus_here()
-            self._save_as_focus_name = False
-        self._save_as_name = ctx.text_input(
-            "Name##scene_save_as_name", self._save_as_name, 256
-        )
-        ctx.record_semantic_item("text_input", "Name", True, "scene.save_as.name")
-
-        if self._save_as_error:
-            ctx.spacing()
-            ctx.text_wrapped(self._save_as_error)
-
-        ctx.spacing()
-        ctx.separator()
-        ctx.spacing()
-
-        def _save() -> None:
-            path, error = self._resolve_save_as_path()
-            if error:
-                self._save_as_error = error
-                return
-            if not self._save_as_path(path):
-                return
-            self._close_save_as_popup(ctx)
-
-        def _cancel() -> None:
-            ctx.close_current_popup()
-            self._cancel_save_as()
-
-        render_editor_modal_actions(
-            ctx,
-            [
-                EditorModalAction("Save", "confirm", _save),
-                EditorModalAction("Cancel", "cancel", _cancel),
-            ],
-            semantic_prefix="scene.save_as",
-        )
-        end_editor_modal(ctx)
+    def _submit_save_as_form(self) -> bool:
+        path, self._save_as_form.error = self._resolve_save_as_path()
+        return not self._save_as_form.error and self._save_as_path(path)
 
     def _resolve_save_as_path(self) -> tuple[str, str]:
         root = _effective_project_root()
         if not root:
             return "", "No project root is available."
 
-        folder = str(self._save_as_folder or "").strip().replace("\\", "/")
+        folder = str(self._save_as_form.folder or "").strip().replace("\\", "/")
         if not folder:
             folder = "Assets"
         if os.path.isabs(folder):
@@ -597,7 +534,7 @@ class SceneSaveMixin:
         if not self._is_under_assets(target_folder):
             return "", "Scenes must be saved under the project's Assets directory."
 
-        name = str(self._save_as_name or "").strip()
+        name = str(self._save_as_form.name or "").strip()
         if name.lower().endswith(SCENE_EXTENSION):
             name = name[: -len(SCENE_EXTENSION)]
         if not name:
@@ -621,13 +558,9 @@ class SceneSaveMixin:
         if not root:
             return
 
-        path = save_file_dialog(
-            title="Save Scene As",
-            win32_filter="Scene (*.scene)\0*.scene\0\0",
-            initial_dir=os.path.join(root, "Assets"),
-            default_filename=f"{self._save_as_name}{SCENE_EXTENSION}",
-            default_ext=SCENE_EXTENSION.lstrip("."),
-            tk_filetypes=[("Scene (*.scene)", "*.scene")],
+        path = self._save_as_form.choose_file(
+            title="Save Scene As", label="Scene", extension=SCENE_EXTENSION.lstrip("."),
+            project_root=root,
         )
         if not path:
             self._cancel_save_as()
@@ -639,11 +572,13 @@ class SceneSaveMixin:
             self._cancel_save_as(message=error)
             return
         if not self._save_as_path(path):
-            message = self._save_as_error or "The scene could not be saved. Check the Console for details."
+            if self._save_as_form is None:
+                return
+            message = self._save_as_form.error or "The scene could not be saved. Check the Console for details."
             Debug.log_warning(message)
             self._cancel_save_as(message=message)
             return
-        self._finish_save_as()
+        self._reset_save_as_state()
 
     def _save_as_path(self, path: str) -> bool:
         from infernux.engine.interaction import DocumentRegistry, SaveTicketStatus
@@ -655,7 +590,7 @@ class SceneSaveMixin:
             self._cancel_save_as(message="the Save As Scene is no longer open")
             return False
         if os.path.exists(path) and path_key(path) != path_key(document.resource_path):
-            self._save_as_error = "A scene already exists at this location. Choose another name to avoid overwriting it."
+            self._save_as_form.error = "A scene already exists at this location. Choose another name to avoid overwriting it."
             return False
         if anchor.is_pending:
             result = registry._invoke_save_controller(
@@ -663,14 +598,14 @@ class SceneSaveMixin:
             )
         elif anchor.status is SaveTicketStatus.FAILED:
             if registry.active_save_ticket(document.document_id) is not None:
-                self._save_as_error = "A Scene save is already pending."
+                self._save_as_form.error = "A Scene save is already pending."
                 return False
             result = registry.request_save_to_resource(document.document_id, path)
         else:
-            self._save_as_error = "The Scene Save As session has ended."
+            self._save_as_form.error = "The Scene Save As session has ended."
             return False
         if not result.accepted:
-            self._save_as_error = result.message or "The scene could not be saved. Check the Console for details."
+            self._save_as_form.error = result.message or "The scene could not be saved. Check the Console for details."
             return False
         self._save_as_ticket_id = ""
         return True
@@ -685,21 +620,9 @@ class SceneSaveMixin:
                 ticket_id, success=False, cancelled=True, message=message,
             )
 
-    def _close_save_as_popup(self, ctx) -> None:
-        ctx.close_current_popup()
-        self._finish_save_as()
-
-    def _finish_save_as(self) -> None:
-        self._reset_save_as_state()
-
     def _reset_save_as_state(self) -> None:
         self._save_as_ticket_id = ""
-        self._save_as_popup_open = False
-        self._save_as_popup_requested = False
-        self._save_as_focus_name = False
-        self._save_as_agent_modal = False
-        self._save_as_native_dialog_pending = False
-        self._save_as_error = ""
+        self._save_as_form = None
         if self._save_as_modal_service is not None:
             self._save_as_modal_service.deactivate(self._SAVE_AS_MODAL_ID)
 

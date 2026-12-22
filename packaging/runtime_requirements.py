@@ -17,6 +17,7 @@ _RUNTIME_PACKAGE_SPECS: tuple[tuple[str, str], ...] = (
     ("Pillow", "PIL"),
     ("imageio", "imageio"),
     ("av", "av"),
+    ("jsonschema>=4.23,<5", "jsonschema"),
     # The default MCP plugin uses the SDK v1 server and FastMCP v3 client APIs.
     # Keep these ranges aligned with the plugin's own requirements.txt.
     ("mcp>=1.29,<1.30", "mcp"),

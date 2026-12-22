@@ -5,11 +5,18 @@ import pytest
 from infernux.components import InxComponent, serialized_field
 from infernux.instantiate import Destroy
 from infernux.lib import SceneManager, Vector3
+from tests.python.test_integration_physics import (
+    _collider_authoring_project as _collider_authoring_project,
+    _physics_play as _physics_play,
+)
 
 
-@pytest.fixture(autouse=True)
-def playing_scene(scene):
-    SceneManager.instance().play()
+@pytest.fixture
+def scene(scene, _physics_play):
+    """Run cleanup in the runtime clone admitted by normal prepared Play."""
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        yield runtime
 
 
 @pytest.mark.parametrize("operation", ["component", "object", "scene"])

@@ -40,6 +40,58 @@ class DocumentStore:
         """Return whether asynchronous document IO has fully drained."""
         return bool(NativeDocumentStore.instance().is_idle)
 
+    @classmethod
+    def matches_recent_self_write(cls, path: str, file_state) -> bool:
+        """Return whether *file_state* is in the 16-slot self-write ring for *path*."""
+        if not path or file_state is None:
+            return False
+        from infernux.lib import _Infernux
+
+        fn = getattr(_Infernux, "_document_store_matches_self_write", None)
+        return bool(fn(str(path), file_state)) if callable(fn) else False
+
+    @classmethod
+    def is_current_disk_self_write(cls, path: str) -> bool:
+        """Return whether the current on-disk file at *path* matches our recent self-writes."""
+        if not path:
+            return False
+        from infernux.lib import _Infernux
+
+        fn = getattr(_Infernux, "_document_store_is_disk_self_write", None)
+        return bool(fn(str(path))) if callable(fn) else False
+
+    @classmethod
+    def has_in_flight_write(cls, path: str) -> bool:
+        """Return whether *path* currently has an active or queued write in DocumentStore."""
+        if not path:
+            return False
+        from infernux.lib import _Infernux
+
+        fn = getattr(_Infernux, "_document_store_has_in_flight_write", None)
+        return bool(fn(str(path))) if callable(fn) else False
+
+    @classmethod
+    def record_self_write_state(cls, path: str, file_state) -> None:
+        """Explicitly record a committed self-write state into the native 16-slot ring."""
+        if not path or file_state is None:
+            return
+        from infernux.lib import _Infernux
+
+        fn = getattr(_Infernux, "_document_store_record_self_write", None)
+        if callable(fn):
+            fn(str(path), file_state)
+
+    @classmethod
+    def clear_self_write_history(cls, path: str) -> None:
+        """Clear recorded self-write fingerprints after an external disk edit is imported."""
+        if not path:
+            return
+        from infernux.lib import _Infernux
+
+        fn = getattr(_Infernux, "_document_store_clear_self_writes", None)
+        if callable(fn):
+            fn(str(path))
+
 
 def capture_document_file_state(path: str):
     """Capture the durable target state used by conditional atomic writes."""

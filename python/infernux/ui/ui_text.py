@@ -6,6 +6,7 @@ Hierarchy:
 
 from infernux.components import serialized_field, list_field, add_component_menu
 from infernux.components.fields import FieldType, get_raw_field_value
+from . import ui_font_asset
 from .inx_ui_screen_component import InxUIScreenComponent
 from .enums import TextAlignH, TextAlignV, TextOverflow, TextResizeMode
 
@@ -97,13 +98,47 @@ class UIText(InxUIScreenComponent):
             super().__setattr__(name, value)
             return
         previous = get_raw_field_value(self, name)
+        if type(value) is str and type(previous) is str and value == previous:
+            return
         super().__setattr__(name, value)
         if previous != get_raw_field_value(self, name):
             object.__setattr__(self, "_text_layout_key", None)
             if name == 'resize_mode' or self.is_auto_width() or self.is_auto_height():
-                from .inx_ui_screen_component import _invalidate_rect_cache
+                from .inx_ui_screen_component import _invalidate_rect_cache, _layout_canvas
 
-                _invalidate_rect_cache()
+                reflow = name == 'resize_mode' or self._local_intrinsic_driver() is None
+                _invalidate_rect_cache(layout=reflow, canvas=_layout_canvas(self) if reflow else None)
+
+    def _local_intrinsic_driver(self):
+        """Reuse a published self-size driver only when no other UI can reflow."""
+        if (type(self) is not UIText or self.rich_text
+                or self.__dict__.get('_text_geometry') is not None
+                or self.is_fixed_size() or not self._is_independent_screen_leaf()):
+            return None
+        layout = self.__dict__.get('_native_rect_layout')
+        if layout is None:
+            return None
+        owner = self._try_get_game_object()
+        topology = self.__dict__.get('_canvas_ancestor')
+        if topology is None or topology[0] is None or topology[1] is None:
+            return None
+        # Several visuals can share one native rectangle. Cache this membership
+        # using the validated scene/component topology, never a geometry query.
+        cached = self.__dict__.get('_intrinsic_owner_topology')
+        if cached is None or cached[0] is not topology:
+            sole_visual = [c for c in owner.get_py_components() if isinstance(c, InxUIScreenComponent)] == [self]
+            cached = topology, sole_visual
+            self.__dict__['_intrinsic_owner_topology'] = cached
+        if not cached[1]:
+            return None
+        canvas = topology[1]
+        transform = self.transform
+        target = canvas.__dict__.get('_native_layout_targets', {}).get(owner.id)
+        if (target is None or target[0] is not transform or target[1] is not transform
+                or target[2] is not layout or layout._driver is not transform
+                or canvas.__dict__.get('_native_viewport_driver') is transform):
+            return None
+        return transform, layout, 1 if self.is_auto_width() else 2
 
     def _deserialize_fields_document(self, data, **kwargs):
         if isinstance(data, dict):
@@ -126,13 +161,12 @@ class UIText(InxUIScreenComponent):
 
     def _resolve_text_geometry(self):
         from infernux.lib import TextGeometry
-        from .ui_font_asset import ui_font_paths, ui_font_signature
 
-        key = (str(self.text), ui_font_signature(self), float(self.font_size),
+        key = (str(self.text), ui_font_asset.ui_font_signature(self), float(self.font_size),
                float(self.get_wrap_width()), float(self.line_height), float(self.letter_spacing), bool(self.rich_text))
         geometry = self.__dict__.get("_text_geometry")
         if self.__dict__.get("_text_geometry_key") != key:
-            font_path, fallbacks = ui_font_paths(self)
+            font_path, fallbacks = ui_font_asset.ui_font_paths(self)
             arguments = (key[0], key[2], key[3], font_path, key[4], key[5], fallbacks, key[6])
             if geometry is None:
                 geometry = TextGeometry(*arguments)
@@ -202,10 +236,9 @@ class UIText(InxUIScreenComponent):
         """
         scale = max(1e-6, float(scale))
         wrap_width = self.get_wrap_width()
-        from .ui_font_asset import ui_font_paths, ui_font_signature
 
         key = (
-            str(self.text), ui_font_signature(self), float(self.font_size),
+            str(self.text), ui_font_asset.ui_font_signature(self), float(self.font_size),
             float(self.line_height), float(self.letter_spacing),
             float(wrap_width), scale, bool(self.rich_text),
         )
@@ -214,11 +247,14 @@ class UIText(InxUIScreenComponent):
 
         if self.rich_text:
             layout = self.get_text_layout()
+            if not getattr(layout, "glyphs_ready", True):
+                return False
             measured_width, measured_height = layout.width * scale, layout.height * scale
         else:
-            font_path, fallback_paths = ui_font_paths(self)
+            font_path, fallback_paths = ui_font_asset.ui_font_paths(self)
+            raw_text = str(self.text)
             arguments = (
-                str(self.text),
+                raw_text,
                 max(1.0, float(self.font_size) * scale),
                 0.0 if wrap_width <= 0.0 else wrap_width * scale,
                 font_path,
@@ -230,21 +266,40 @@ class UIText(InxUIScreenComponent):
                 if fallback_paths
                 else measure_text(*arguments)
             )
+            if raw_text and float(measured_width) <= 0.0 and float(measured_height) <= 0.0:
+                return False
         resolved = (
             max(1.0, float(measured_width) / scale),
             max(1.0, float(measured_height) / scale),
         )
+        if not self.is_auto_width() and not self.is_auto_height():
+            object.__setattr__(self, "_text_intrinsic_size", resolved)
+            object.__setattr__(self, "_text_layout_key", key)
+            return False
         previous_size = self.get_resolved_size()
         object.__setattr__(self, "_text_intrinsic_size", resolved)
         object.__setattr__(self, "_text_layout_key", key)
+        effective_size = self.get_resolved_size()
         changed = any(
             abs(float(a) - float(b)) > 0.01
-            for a, b in zip(previous_size, self.get_resolved_size())
+            for a, b in zip(previous_size, effective_size)
         )
         if changed:
-            from .inx_ui_screen_component import _invalidate_rect_cache
+            from .inx_ui_screen_component import _invalidate_rect_cache, _layout_canvas
 
-            _invalidate_rect_cache()
+            driver = self._local_intrinsic_driver()
+            if driver is None:
+                _invalidate_rect_cache(canvas=_layout_canvas(self))
+            else:
+                from infernux.lib import Vector2
+                from .ui_render_revision import mark_runtime_ui_dirty, _mark_hit_policy_dirty
+
+                transform, layout, mask = driver
+                layout._drive_size(transform, Vector2(*effective_size), mask)
+                _invalidate_rect_cache(layout=False)
+                mark_runtime_ui_dirty(self)
+                if self.raycast_target:
+                    _mark_hit_policy_dirty()
         return changed
 
     def get_resolved_size(self) -> tuple[float, float]:

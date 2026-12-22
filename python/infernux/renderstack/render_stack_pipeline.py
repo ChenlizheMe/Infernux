@@ -20,13 +20,30 @@ interacts with the standard ``RenderPipeline`` interface.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import weakref
+
+from infernux.lib import SceneManager
 from infernux.renderstack.render_pipeline import RenderPipeline
+from infernux.renderstack.render_stack import RenderStack
 
 
-def _scene_cache_key(scene) -> tuple[int, str]:
+def _scene_cache_key(scene) -> int:
     if scene is None:
-        return (0, "")
-    return (id(scene), str(getattr(scene, "name", "")))
+        return 0
+    world_id = getattr(scene, "world_id", None)
+    return int(world_id) if world_id is not None else id(scene)
+
+
+def _build_default_graph(output_samples: int = 0):
+    from infernux.rendergraph.graph import RenderGraph
+    from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+
+    pipeline = DefaultForwardPipeline()
+    graph = RenderGraph(pipeline.name, output_samples=output_samples)
+    pipeline.define_topology(graph)
+    graph.set_output("color")
+    return graph.build()
 
 
 class RenderStackPipeline(RenderPipeline):
@@ -44,25 +61,50 @@ class RenderStackPipeline(RenderPipeline):
         # The no-RenderStack case has one explicit default graph. It is not a
         # recovery path for a broken authored RenderStack.
         self._default_graphs = {}
-        self._default_pipeline = None
-        # One cache entry per loaded Scene. Multi-camera additive rendering may
-        # alternate between scene owners every frame.
-        self._cached_stacks: dict[tuple[int, str], tuple[int, object | None]] = {}
+        # Bounded LRU cache per loaded Scene so unloaded scenes do not accumulate.
+        self._cached_stacks: OrderedDict[int, tuple[int, weakref.ReferenceType | None]] = OrderedDict()
 
-    def render(self, context, camera) -> None:
-        """Render one engine-owned camera view."""
+    def render(self, context, view) -> None:
+        """Render one engine-owned view."""
+        self._render(context, view)
+
+    def _render(self, context, view, *, prepare_screen_ui=None) -> None:
         render_stack = self._find_render_stack(context)
 
         if render_stack is not None:
-            render_stack.render(context, camera)
-        else:
-            self._render_default(context, camera)
+            render = render_stack.render
+            if prepare_screen_ui is not None:
+                if getattr(render, "__func__", None) is RenderStack.render:
+                    render_stack._render(context, view, prepare_screen_ui=prepare_screen_ui)
+                    return
+                if not prepare_screen_ui(context, view):
+                    return
+            render(context, view)
+        elif prepare_screen_ui is None or prepare_screen_ui(context, view):
+            self._render_default(context, view)
+
+    def should_render_view(self, view) -> bool:
+        # Selection runs inside this new view's native WorldExecutionScope.
+        # A presentation variant bypasses selection and keeps its sealed F.
+        stack = self._find_scene_render_stack(SceneManager.instance().get_active_scene())
+        if stack is None:
+            return True
+        pipeline = stack._pipeline
+        if pipeline is None:
+            pipeline = stack.pipeline
+        should_render = pipeline.should_render_view
+        if getattr(should_render, "__func__", None) is RenderPipeline.should_render_view:
+            return True
+        return should_render(view)
 
     # ------------------------------------------------------------------
     # Private
     # ------------------------------------------------------------------
 
     def _find_render_stack(self, context):
+        return self._find_scene_render_stack(context.scene)
+
+    def _find_scene_render_stack(self, scene):
         """Find the active RenderStack in the current scene.
 
         Lookup order:
@@ -71,9 +113,6 @@ class RenderStackPipeline(RenderPipeline):
         3. Full scene scan across Python components
         4. ``None`` to select the engine default renderer
         """
-        from infernux.renderstack.render_stack import RenderStack
-
-        scene = context.scene
         if scene is None:
             return None
 
@@ -89,10 +128,15 @@ class RenderStackPipeline(RenderPipeline):
         ver = scene.structure_version
         cached_entry = self._cached_stacks.get(scene_key)
         if cached_entry is not None and cached_entry[0] == ver:
-            cached = cached_entry[1]
-            if cached is not None and not RenderStack._is_effectively_active(
-                cached,
-                scene=scene,
+            self._cached_stacks.move_to_end(scene_key)
+            cached_ref = cached_entry[1]
+            cached = cached_ref() if cached_ref is not None else None
+            if cached_ref is not None and (
+                cached is None
+                or not RenderStack._is_effectively_active(
+                    cached,
+                    scene=scene,
+                )
             ):
                 self._cached_stacks[scene_key] = (ver, None)
                 return None
@@ -115,12 +159,15 @@ class RenderStackPipeline(RenderPipeline):
             if found is not None:
                 break
 
-        self._cached_stacks[scene_key] = (ver, found)
+        self._cached_stacks[scene_key] = (ver, weakref.ref(found) if found is not None else None)
+        self._cached_stacks.move_to_end(scene_key)
+        while len(self._cached_stacks) > 16:
+            self._cached_stacks.popitem(last=False)
         if found is not None:
             RenderStack.refresh_active_instance(scene)
         return found
 
-    def _render_default(self, context, camera) -> None:
+    def _render_default(self, context, view) -> None:
         """Authoritative rendering path used when no RenderStack exists.
 
         This builds a graph directly from ``DefaultForwardPipeline`` without
@@ -129,19 +176,7 @@ class RenderStackPipeline(RenderPipeline):
         samples = context.output_samples
         description = self._default_graphs.get(samples)
         if description is None:
-            from infernux.rendergraph.graph import RenderGraph
-            from infernux.renderstack.default_forward_pipeline import (
-                DefaultForwardPipeline,
-            )
-
-            if self._default_pipeline is None:
-                self._default_pipeline = DefaultForwardPipeline()
-
-            graph = RenderGraph("Default Forward", output_samples=samples)
-            # Define topology (DefaultForwardPipeline inserts screen_ui_section)
-            self._default_pipeline.define_topology(graph)
-            graph.set_output("color")
-            description = self._default_graphs[samples] = graph.build()
+            description = self._default_graphs[samples] = _build_default_graph(samples)
             from infernux.debug import Debug
 
             screen_ui_passes = tuple(
@@ -155,5 +190,4 @@ class RenderStackPipeline(RenderPipeline):
                 f"screen_ui={','.join(screen_ui_passes) or 'none'}"
             )
 
-        if not context.render_compiled(camera, description.source_revision):
-            context.render_with_graph(camera, description)
+        context.render_with_graph(description)

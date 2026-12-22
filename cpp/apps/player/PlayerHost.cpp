@@ -190,20 +190,6 @@ void ClearPythonEnvironment()
 
 } // namespace
 
-Layout ResolveLayout(const std::filesystem::path &hostExecutable)
-{
-    Layout layout;
-    layout.hostExecutable = std::filesystem::absolute(hostExecutable);
-    layout.installRoot = layout.hostExecutable.parent_path();
-#ifdef _WIN32
-    layout.dataRoot = layout.installRoot / (layout.hostExecutable.stem().wstring() + L"_Data");
-#else
-    layout.dataRoot = layout.installRoot / (layout.hostExecutable.stem().string() + "_Data");
-#endif
-    layout.runtimeRoot = layout.dataRoot / "Runtime";
-    return layout;
-}
-
 bool IsSupportedExecutableLocation(const std::filesystem::path &hostExecutable)
 {
 #ifdef _WIN32
@@ -267,6 +253,9 @@ bool PlayerHost::LoadPython(const Layout &layout)
         !SetEnvironmentPath("_INFERNUX_PLAYER_RUNTIME_ROOT", layout.runtimeRoot) ||
         !SetEnvironmentPath("INFERNUX_NATIVE_MODULE_DIR", NativeFilePath(layout.runtimeRoot / "infernux" / "lib")))
         return Fail(ErrorText(L"Unable to configure the Player runtime environment"));
+    const auto contentPack = layout.dataRoot / "Content.inxpkg";
+    if (std::filesystem::is_regular_file(contentPack))
+        SetEnvironmentPath("_INFERNUX_PLAYER_CONTENT_PACK", contentPack);
     // The isolated PyConfig below owns all import paths. Remove inherited
     // Python environment variables before loading any extension module.
     ClearPythonEnvironment();

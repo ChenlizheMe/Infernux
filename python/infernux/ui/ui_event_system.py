@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 from infernux.engine.runtime_dispatch import (
@@ -20,6 +23,39 @@ _DRAG_THRESHOLD = 5.0
 _DOUBLE_CLICK_TIME = 0.3
 _MOUSE_POINTER_ID = -1
 _TERMINAL_CALLBACKS = frozenset({"on_pointer_up", "on_end_drag", "on_pointer_exit"})
+
+
+_logical_ui_callbacks = ContextVar("infernux_logical_ui_callbacks", default=None)
+
+
+@contextmanager
+def logical_ui_callback_batch(native, world_id):
+    """Finish gameplay UI after traversal, before leaving its logical Input phase."""
+    identity = (world_id, int(native.frame_index))
+    active = _logical_ui_callbacks.get()
+    if active is not None:
+        if active[0] != identity:
+            raise RuntimeError("Nested logical UI dispatch cannot replace its World/sample")
+        yield
+        return
+    callbacks = deque()
+    owner = native._read_owner
+    token = _logical_ui_callbacks.set((identity, callbacks))
+    try:
+        yield
+        # Pointer/view traversals have returned, while world_pointer_state is
+        # still installed. Callbacks may destroy/reparent, and may queue cancel.
+        while callbacks:
+            if owner.retired:
+                callbacks.clear()
+                break
+            if identity != (int(native._read_world_id), int(native.frame_index)):
+                raise RuntimeError("Logical UI callback escaped its World input sample")
+            callback = callbacks.popleft()
+            callback()
+    finally:
+        callbacks.clear()
+        _logical_ui_callbacks.reset(token)
 
 
 def _accepts_pointer_input(target, surface) -> bool:
@@ -75,8 +111,10 @@ class UIPointerFrame:
 
 
 def _mouse_pointer_frames(positions, button_states, scroll=(0.0, 0.0)):
+    if not isinstance(positions, tuple):
+        positions = tuple(positions)
     return [
-        UIPointerFrame(-1-index, PointerType.Mouse, tuple(positions),
+        UIPointerFrame(-1-index, PointerType.Mouse, positions,
                        held=held, down=down, up=up, button=PointerButton(index),
                        scroll_delta=scroll if index == 0 else (0.0, 0.0))
         for index, (held, down, up) in enumerate(button_states)
@@ -234,10 +272,12 @@ class UIEventProcessor:
         # Python's stable sort preserves the original winner for equal depths.
         order = (range(len(canvases)) if len(canvases) < 2 else
                  sorted(range(len(canvases)), key=surface_priority, reverse=True))
+        resolved_hits = getattr(pointer.canvas_positions, "_ui_hits", ())
         for index in order:
             canvas = canvases[index]
             position = pointer.canvas_positions[index]
-            candidate = _canvas_raycast(canvas, position[0], position[1])
+            candidate = (resolved_hits[index] if index in resolved_hits else
+                         _canvas_raycast(canvas, position[0], position[1]))
             if candidate is not None:
                 # Broad-phase misses do not need another component/owner walk.
                 # Surface eligibility still gates every actual event target.
@@ -469,6 +509,19 @@ class UIEventProcessor:
         state.hover_target = None
         state.hover_canvas = None
 
+    def _leave_mouse(self) -> None:
+        state = self._pointers.get((PointerType.Mouse, _MOUSE_POINTER_ID))
+        if state is None or state.hover_target is None:
+            return
+        positions = state.last_canvas_positions
+        current = self._xy(positions[0]) if positions else (0.0, 0.0)
+        pointer = UIPointerFrame(_MOUSE_POINTER_ID, PointerType.Mouse, positions)
+        target = state.hover_target
+        event = self._make_event(pointer, current, (0.0, 0.0), state.hover_canvas, target,
+                                 canvas_size=state.hover_canvas_size)
+        state.hover_target = state.hover_canvas = None
+        self._dispatch_pointer_callback(target, "on_pointer_exit", event, current_runtime_epoch())
+
     def reset(self) -> None:
         """Cancel every active pointer transaction."""
 
@@ -497,13 +550,11 @@ class UIEventProcessor:
         return dict(self._last_pointer_debug)
 
     def _dispatch_pointer_callback(self, target, method_name, event, epoch) -> None:
-        """Queue one callback outside the native GUI draw traversal.
+        """Queue outside traversal in the current owner/sample boundary.
 
-        Pointer callbacks are allowed to replace scenes and destroy UI objects.
-        Running them synchronously from ``PyGUIRenderable::OnRender`` lets that
-        mutation invalidate the C++ renderable traversal on Android and other
-        backends.  Resolve the runtime method again at the owner safe point so
-        a scene retired before the drain cannot call stale Python objects.
+        World Input batches drain after their traversal and before Fixed. GUI
+        and plugin callers retain the existing Host post-draw queue. A pointer
+        callback never mutates a Canvas traversal that is still running.
         """
         if getattr(target, "_is_destroyed", False):
             return
@@ -556,7 +607,9 @@ class UIEventProcessor:
                     })
                     return
             try:
-                callback(event)
+                from infernux.execution import component_execution
+                with component_execution(target):
+                    callback(event)
             except BaseException as exc:
                 self._last_pointer_debug.update({
                     "last_callback": method_name,
@@ -577,7 +630,11 @@ class UIEventProcessor:
                 "executed_callback_count": self._executed_callback_count,
             })
 
-        enqueue(invoke_later)
+        logical = _logical_ui_callbacks.get()
+        if logical is None:
+            enqueue(invoke_later)
+        else:
+            logical[1].append(invoke_later)
 
     @staticmethod
     def _make_event(

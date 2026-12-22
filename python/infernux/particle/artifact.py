@@ -1,4 +1,4 @@
-"""Save-time Particle AOT artifact registry with last-known-good publication."""
+"""Save-time Particle AOT products for the current accepted source revision."""
 
 from __future__ import annotations
 
@@ -17,14 +17,19 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
+from infernux.engine.platform_player_bootstrap import read_project_json, project_file_exists
+from infernux.graph.types import AssetReference, ValueType
 from .asset import ParticleGraphAsset
 from .hir import ParticleGraphCompiler, ParticleProgramHIR
 from .kernel_ir import ParticleKernelLowerer, ParticleKernelProgram
-from .runtime_metadata import decode_particle_runtime_metadata
-from .gpu_glsl_backend import (
-    GpuParticleGlslLowerer,
+from .runtime_metadata import ParticleProgramRuntimeMetadata, decode_particle_runtime_metadata
+from .gpu_backend import (
+    GpuParticleLowerer,
+    PARTICLE_SPIRV_TARGET,
+    PARTICLE_WGSL_TARGET,
+    _compile_gpu_particle_target,
     compile_gpu_particle_spirv,
-    decode_gpu_particle_spirv,
+    decode_gpu_particle_target,
     validate_gpu_particle_spirv,
 )
 from .script import ParticleScriptCompiler
@@ -67,8 +72,8 @@ class ParticleArtifact:
     artifact_path: str
     hir: Mapping[str, Any]
     kernel_ir: Mapping[str, Any]
-    gpu_glsl: Mapping[str, Any]
-    gpu_spirv: Mapping[str, Any]
+    gpu_source: Mapping[str, Any]
+    gpu_target: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -80,8 +85,8 @@ class _CompiledParticleArtifact:
     behavior_hash: str
     hir: Mapping[str, Any]
     kernel_ir: Mapping[str, Any]
-    gpu_glsl: Mapping[str, Any]
-    gpu_spirv: Mapping[str, Any]
+    gpu_source: Mapping[str, Any]
+    gpu_target: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -150,18 +155,28 @@ class ParticleArtifactRegistry:
     # the same AOT revision.  Instance parameters, controllers and playback
     # state deliberately remain on ParticleSystem.
     _runtime_decode_cache: dict[
-        tuple[str, str, int],
+        tuple[str, str, int, str],
         tuple[Any, ParticleKernelProgram, tuple[Mapping[str, Any], ...]],
     ] = {}
     _revision = 0
     _request_generation: dict[str, int] = {}
+    _failed_sources: dict[str, str] = {}
     _next_request_generation = 0
     _lock = threading.RLock()
     # Serialize durable publications without holding the runtime-reader lock
     # while waiting for disk. Request acceptance uses this same commit gate.
     _publication_lock = threading.RLock()
     # Cooked runtime readers never import the editor's thread-pool backend.
-    _save_executor = None
+    _artifact_executor = None
+
+    @classmethod
+    def _submit_artifact_work(cls, operation, *args, **kwargs):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with cls._lock:
+            if cls._artifact_executor is None:
+                cls._artifact_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="particle-artifact")
+            return cls._artifact_executor.submit(operation, *args, **kwargs)
 
     @classmethod
     def clear(cls) -> None:
@@ -170,6 +185,7 @@ class ParticleArtifactRegistry:
             cls._shader_schema_revisions.clear()
             cls._runtime_decode_cache.clear()
             cls._request_generation.clear()
+            cls._failed_sources.clear()
             cls._revision = 0
 
     @classmethod
@@ -179,7 +195,8 @@ class ParticleArtifactRegistry:
         """Decode one immutable AOT revision once for all scene instances."""
         if not isinstance(artifact, ParticleArtifact):
             raise TypeError("particle runtime artifact has an invalid type")
-        key = (artifact.source_hash, artifact.behavior_hash, artifact.revision)
+        target = artifact.gpu_target.get("target")
+        key = (artifact.source_hash, artifact.behavior_hash, artifact.revision, target)
         with cls._lock:
             cached = cls._runtime_decode_cache.get(key)
         if cached is not None:
@@ -187,8 +204,26 @@ class ParticleArtifactRegistry:
 
         metadata = decode_particle_runtime_metadata(artifact.hir)
         kernel = ParticleKernelProgram.from_dict(artifact.kernel_ir)
+        return cls._publish_runtime_decode(artifact, metadata, kernel)
+
+    @classmethod
+    def _publish_runtime_decode(
+        cls, artifact: ParticleArtifact, metadata: ParticleProgramRuntimeMetadata, kernel: ParticleKernelProgram
+    ) -> tuple[Any, ParticleKernelProgram, tuple[Mapping[str, Any], ...]]:
+        target = artifact.gpu_target.get("target")
+        key = (artifact.source_hash, artifact.behavior_hash, artifact.revision, target)
+        if (
+            metadata.behavior_hash != artifact.behavior_hash
+            or kernel.source_behavior_hash != artifact.behavior_hash
+            or artifact.gpu_source.get("$schema") != "infernux.particle_gpu_slang"
+            or artifact.gpu_source.get("kernel_hash") != kernel.kernel_hash
+            or artifact.gpu_target.get("$schema") != "infernux.particle_slang_targets"
+            or target not in (PARTICLE_SPIRV_TARGET, PARTICLE_WGSL_TARGET)
+            or artifact.gpu_target.get("kernel_hash") != kernel.kernel_hash
+        ):
+            raise ParticleArtifactError("particle artifact metadata and GPU target disagree")
         decoded_emitters = tuple(
-            decode_gpu_particle_spirv(artifact.gpu_spirv, index)
+            decode_gpu_particle_target(artifact.gpu_target, index)
             for index in range(len(metadata.emitters))
         )
         decoded = (metadata, kernel, decoded_emitters)
@@ -270,7 +305,7 @@ class ParticleArtifactRegistry:
             PARTICLE_RUNTIME_INDEX_FILENAME,
         )
         try:
-            index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            index = read_project_json(index_path)
         except (OSError, json.JSONDecodeError):
             return
         if (
@@ -326,6 +361,31 @@ class ParticleArtifactRegistry:
             return cls._current_unlocked(path, guid)
 
     @classmethod
+    def error(cls, path: str = "", *, guid: str = "") -> str:
+        with cls._lock:
+            return cls._failed_sources.get(cls._source_key(path, guid), "") or cls._failed_sources.get(
+                cls._source_key(path), ""
+            )
+
+    @classmethod
+    def invalidate(cls, path: str, *, guid: str = "", error: str, request_generation=None) -> None:
+        identity = cls._source_key(path)
+        with cls._publication_lock, cls._lock:
+            if request_generation is not None and cls._request_generation.get(identity) != request_generation:
+                return
+            keys = {identity, cls._source_key(path, guid)}
+            previous = cls._current_unlocked(path, guid)
+            if previous is not None:
+                keys.update(key for key, artifact in cls._artifacts.items() if artifact is previous)
+            for key in keys:
+                cls._artifacts.pop(key, None)
+                cls._failed_sources[key] = error
+            cls._revision += 1
+            cls._runtime_decode_cache = {
+                key: value for key, value in cls._runtime_decode_cache.items() if key[0] not in keys
+            }
+
+    @classmethod
     def iter_project_sources(cls, project_root: str) -> list[tuple[str, str]]:
         """Return ``(source_path, guid)`` for every particle authoring source."""
         root = resolved_path(project_root)
@@ -349,6 +409,34 @@ class ParticleArtifactRegistry:
                 sources.append((source_path, cls._resolve_source_guid(source_path)))
         return sources
 
+    _validated_file_stats: dict[tuple[str, int, int, str], tuple[int, int, int, int]] = {}
+
+    @staticmethod
+    def _file_stat_signature(file_path: str) -> tuple[int, int] | None:
+        try:
+            st = os.stat(file_path)
+            return int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return None
+
+    @classmethod
+    def _record_validated_stats_unlocked(
+        cls,
+        artifact: ParticleArtifact,
+        key: str,
+        src_sig: tuple[int, int] | None,
+        art_sig: tuple[int, int] | None,
+    ) -> None:
+        if src_sig is None or art_sig is None:
+            return
+        cache_key = (key, id(artifact), artifact.revision, artifact.source_hash)
+        cls._validated_file_stats[cache_key] = (src_sig[0], src_sig[1], art_sig[0], art_sig[1])
+        while len(cls._validated_file_stats) > 256:
+            oldest = next(iter(cls._validated_file_stats))
+            if oldest == cache_key and len(cls._validated_file_stats) == 1:
+                break
+            cls._validated_file_stats.pop(oldest, None)
+
     @classmethod
     def source_needs_compile(cls, source_path: str, *, guid: str = "") -> bool:
         """Return True when the Library artifact is missing or stale.
@@ -359,6 +447,19 @@ class ParticleArtifactRegistry:
         older lowering implementation after an engine upgrade.
         """
         owner = cls._resolve_source_guid(source_path, guid)
+        key = cls._source_key(source_path, owner)
+        path_identity = cls._source_key(source_path)
+        existing = cls.get(source_path, guid=owner)
+        src_sig = cls._file_stat_signature(source_path)
+        if existing is not None and src_sig is not None and existing.artifact_path:
+            art_sig = cls._file_stat_signature(existing.artifact_path)
+            if art_sig is not None:
+                cache_key = (key, id(existing), existing.revision, existing.source_hash)
+                with cls._lock:
+                    if cls._validated_file_stats.get(cache_key) == (
+                        src_sig[0], src_sig[1], art_sig[0], art_sig[1]
+                    ):
+                        return False
         try:
             source = Path(source_path).read_text(encoding="utf-8")
             if source_path.casefold().endswith(".particle.py"):
@@ -383,30 +484,135 @@ class ParticleArtifactRegistry:
         artifact_path = cls._existing_artifact_path(
             guid=owner, source_path=source_path, stable_id=stable_id
         ) or cls._artifact_path(owner or stable_id)
-        if not artifact_path or not os.path.isfile(artifact_path):
+        if not artifact_path or not project_file_exists(artifact_path):
             return True
-        return (
-            cls._load_persisted(
-                artifact_path,
-                key=cls._source_key(source_path, owner),
-                source_hash=current,
-                source_kind=(
-                    "script"
-                    if source_path.casefold().endswith(".particle.py")
-                    else "graph"
-                ),
-            )
-            is None
+        persisted = cls._load_persisted(
+            artifact_path,
+            key=key,
+            source_hash=current,
+            source_kind=(
+                "script"
+                if source_path.casefold().endswith(".particle.py")
+                else "graph"
+            ),
         )
+        if persisted is None:
+            return True
+        art_sig = cls._file_stat_signature(artifact_path)
+        with cls._publication_lock, cls._lock:
+            resident = cls._current_unlocked(source_path, owner)
+            if resident is None and not cls._failed_sources.get(key) and not cls._failed_sources.get(path_identity):
+                cls._register_unlocked(persisted, key, path_identity)
+                cls._revision = max(cls._revision, persisted.revision)
+                resident = persisted
+            if resident is not None and resident.source_hash == current and resident.artifact_path == artifact_path:
+                cls._record_validated_stats_unlocked(resident, key, src_sig, art_sig)
+        if resident is not None:
+            try:
+                cls.decode_runtime_artifact(resident)
+            except ParticleArtifactError:
+                return True
+        return False
 
     @classmethod
     def ensure_source_compiled(
         cls, source_path: str, *, guid: str = ""
     ) -> ParticleArtifact | None:
-        """Compile one source when its Library artifact is missing or stale."""
-        if not cls.source_needs_compile(source_path, guid=guid):
-            return cls.get(source_path, guid=guid)
-        return cls.compile_path(source_path, guid=guid, force_recompile=True)
+        """Load a current Library artifact or compile one when missing or stale."""
+        if cls.get(source_path, guid=guid) is None:
+            return cls.compile_path(source_path, guid=guid)
+        if cls.source_needs_compile(source_path, guid=guid):
+            return cls.compile_path(source_path, guid=guid, force_recompile=True)
+        return cls.get(source_path, guid=guid)
+
+    @classmethod
+    def scene_render_dependencies(cls, artifact: ParticleArtifact) -> tuple[set[str], set[str]]:
+        metadata, _, _ = cls.decode_runtime_artifact(artifact)
+        outputs = [output for emitter in metadata.emitters for output in emitter.outputs]
+        properties = list(metadata.parameters)
+        for output in outputs:
+            properties.extend(output.shader_properties)
+        textures = set()
+        for binding in properties:
+            if binding.value_type.value_type is ValueType.TEXTURE2D:
+                reference = AssetReference.from_dict(binding.default)
+                if reference:
+                    textures.add(reference.guid)
+        return {output.shader for output in outputs}, textures
+
+    @classmethod
+    def _try_fast_scene_preload(
+        cls, sources: tuple[tuple[str, str], ...], project_root: str
+    ) -> tuple[list[tuple[str, str]], list[str], tuple[str, ...]] | None:
+        if not sources:
+            return [], [], ()
+        from infernux.engine.project_context import using_project_root
+
+        shaders: set[str] = set()
+        textures: set[str] = set()
+        with using_project_root(project_root):
+            for source_path, guid in sources:
+                owner = cls._resolve_source_guid(source_path, guid)
+                key = cls._source_key(source_path, owner)
+                existing = cls.get(source_path, guid=owner)
+                if existing is None or not existing.artifact_path:
+                    return None
+                src_sig = cls._file_stat_signature(source_path)
+                art_sig = cls._file_stat_signature(existing.artifact_path) if src_sig is not None else None
+                if src_sig is None or art_sig is None:
+                    return None
+                cache_key = (key, id(existing), existing.revision, existing.source_hash)
+                target = existing.gpu_target.get("target")
+                decode_key = (existing.source_hash, existing.behavior_hash, existing.revision, target)
+                with cls._lock:
+                    if cls._validated_file_stats.get(cache_key) != (
+                        src_sig[0], src_sig[1], art_sig[0], art_sig[1]
+                    ):
+                        return None
+                    if decode_key not in cls._runtime_decode_cache:
+                        return None
+                artifact_shaders, artifact_textures = cls.scene_render_dependencies(existing)
+                shaders.update(artifact_shaders)
+                textures.update(artifact_textures)
+        return [], sorted(shaders), tuple(sorted(textures))
+
+    @classmethod
+    def begin_scene_preload(
+        cls, sources: tuple[tuple[str, str], ...], project_root: str
+    ) -> _Future[tuple[list[tuple[str, str]], list[str], tuple[str, ...]]]:
+        """Prepare the current scene's saved particle programs without creating emitters."""
+        fast = cls._try_fast_scene_preload(sources, project_root)
+        if fast is not None:
+            completed: _Future[tuple[list[tuple[str, str]], list[str], tuple[str, ...]]] = _Future()
+            completed.set_result(fast)
+            return completed
+
+        from infernux.engine.project_context import using_project_root
+
+        def prepare():
+            import time
+
+            errors = []
+            shaders = set()
+            textures = set()
+            with using_project_root(project_root):
+                for idx, (source_path, guid) in enumerate(sources):
+                    if idx > 0:
+                        # Yield the GIL between background artifact decodes so a
+                        # high-FPS main render loop is never starved.
+                        time.sleep(0.0015)
+                    try:
+                        artifact = cls.ensure_source_compiled(source_path, guid=guid)
+                        if artifact is None:
+                            continue
+                        artifact_shaders, artifact_textures = cls.scene_render_dependencies(artifact)
+                        shaders.update(artifact_shaders)
+                        textures.update(artifact_textures)
+                    except (OSError, ValueError) as exc:
+                        errors.append((source_path, str(exc)))
+            return errors, sorted(shaders), tuple(sorted(textures))
+
+        return cls._submit_artifact_work(prepare)
 
     @classmethod
     def ensure_project_compiled(
@@ -414,6 +620,7 @@ class ParticleArtifactRegistry:
         project_root: str,
         *,
         raise_on_error: bool = False,
+        prepare_runtime: bool = False,
     ) -> dict[str, list[str]]:
         """Fill missing or stale particle artifacts for every project source.
 
@@ -433,9 +640,15 @@ class ParticleArtifactRegistry:
             for source_path, guid in cls.iter_project_sources(root):
                 try:
                     if not cls.source_needs_compile(source_path, guid=guid):
+                        if prepare_runtime:
+                            artifact = cls.get(source_path, guid=guid)
+                            if artifact is not None:
+                                cls.decode_runtime_artifact(artifact)
                         skipped.append(source_path)
                         continue
-                    cls.compile_path(source_path, guid=guid, force_recompile=True)
+                    artifact = cls.compile_path(source_path, guid=guid, force_recompile=True)
+                    if prepare_runtime:
+                        cls.decode_runtime_artifact(artifact)
                     compiled.append(source_path)
                 except Exception as exc:
                     failed.append(source_path)
@@ -444,7 +657,9 @@ class ParticleArtifactRegistry:
                     )
                     if raise_on_error:
                         raise ParticleArtifactError(message) from exc
-                    Debug.log_error(message)
+                    from infernux.core.asset_load_reporting import report_asset_load_error
+
+                    report_asset_load_error(source_path, message)
         return {"compiled": compiled, "skipped": skipped, "failed": failed}
 
     @classmethod
@@ -461,10 +676,10 @@ class ParticleArtifactRegistry:
             project_root, "Library", "Artifacts", "Particle"
         )
         index_path = os.path.join(artifact_root, PARTICLE_RUNTIME_INDEX_FILENAME)
-        if not os.path.isfile(index_path):
+        if not project_file_exists(index_path):
             return None
         try:
-            index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            index = read_project_json(index_path)
         except (OSError, json.JSONDecodeError) as exc:
             raise ParticleArtifactError(
                 f"particle runtime index cannot be read: {index_path}"
@@ -501,25 +716,18 @@ class ParticleArtifactRegistry:
             artifact_root,
             particle_artifact_filename(wanted_guid),
         )
+        key = cls._source_key("", wanted_guid)
         try:
-            payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
-            source_hash = payload["source_hash"]
-            source_kind = payload["source_kind"]
-        except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            payload = read_project_json(artifact_path)
+            artifact = cls._read_artifact_payload(artifact_path, key, payload)
+            # Cook already lowers the graph and verifies its generated sources.
+            # Player consumes those outputs directly and shares the decoded
+            # stages with all instances of the graph.
+            cls.decode_runtime_artifact(artifact)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ParticleArtifactError(
-                f"shipped particle artifact cannot be read: {artifact_path}"
+                f"shipped particle artifact cannot be loaded: {artifact_path}: {exc}"
             ) from exc
-        key = cls._source_key("", guid)
-        artifact = cls._load_persisted(
-            artifact_path,
-            key=key,
-            source_hash=source_hash,
-            source_kind=source_kind,
-        )
-        if artifact is None:
-            raise ParticleArtifactError(
-                f"shipped particle artifact is invalid: {artifact_path}"
-            )
         with cls._lock:
             cls._register_unlocked(artifact, key, key)
             cls._revision = max(cls._revision, artifact.revision)
@@ -616,15 +824,10 @@ class ParticleArtifactRegistry:
             raise TypeError("prepared particle graph artifact has an invalid type")
         write_scope, index_context = cls._prepared_write_scope(prepared)
         try:
-            with cls._lock:
-                if cls._save_executor is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    cls._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="particle-save")
-                future = cls._save_executor.submit(
-                    cls._commit_prepared_graph, prepared, expected_file_state=expected_file_state,
-                    index_context=index_context, write_scope=write_scope,
-                )
+            future = cls._submit_artifact_work(
+                cls._commit_prepared_graph, prepared, expected_file_state=expected_file_state,
+                index_context=index_context, write_scope=write_scope,
+            )
         except BaseException:
             write_scope.close()
             raise
@@ -676,6 +879,25 @@ class ParticleArtifactRegistry:
         write_scope=None,
     ) -> ParticleArtifact:
         source_path = resolved_path(path)
+        request_generation = cls._begin_request(cls._source_key(source_path))
+        try:
+            return cls._compile_path(
+                source_path, guid=guid, force_recompile=force_recompile,
+                runtime_artifact_path=runtime_artifact_path, write_scope=write_scope,
+                request_generation=request_generation,
+            )
+        except ParticleArtifactSuperseded:
+            raise
+        except Exception as exc:
+            cls.invalidate(source_path, guid=guid, error=str(exc), request_generation=request_generation)
+            raise
+
+    @classmethod
+    def _compile_path(
+        cls, path: str, *, guid: str, force_recompile: bool, runtime_artifact_path: str,
+        write_scope, request_generation: int,
+    ) -> ParticleArtifact:
+        source_path = resolved_path(path)
         from infernux.core.document_store import PathWriteScope
 
         with PathWriteScope.begin_write([source_path], write_scope or PathWriteScope()) as source_scope:
@@ -686,7 +908,7 @@ class ParticleArtifactRegistry:
             source_kind = "script" if source_path.lower().endswith(".particle.py") else "graph"
             path_identity = cls._source_key(source_path)
             key = cls._source_key(source_path, guid)
-            ticket = cls._begin_request(path_identity)
+            ticket = request_generation
 
             try:
                 graph_asset = (
@@ -740,11 +962,15 @@ class ParticleArtifactRegistry:
                     source_kind=source_kind,
                 )
                 if persisted is not None:
+                    src_sig = cls._file_stat_signature(source_path)
+                    art_sig = cls._file_stat_signature(artifact_path)
+                    cls.decode_runtime_artifact(persisted)
                     with cls._lock:
                         if cls._request_generation.get(path_identity) != ticket:
                             return cls._superseded_unlocked(source_path, guid)
                         cls._register_unlocked(persisted, key, path_identity)
                         cls._revision = max(cls._revision, persisted.revision)
+                        cls._record_validated_stats_unlocked(persisted, key, src_sig, art_sig)
                         return persisted
 
             if not force_recompile and existing is not None and existing.source_hash == source_hash:
@@ -758,7 +984,7 @@ class ParticleArtifactRegistry:
                     )
                 except (TypeError, ValueError, json.JSONDecodeError) as exc:
                     raise ParticleArtifactError(f"particle AOT compile failed: {exc}") from exc
-            return cls._publish_compiled(
+            published = cls._publish_compiled(
                 compiled,
                 source_path=source_path,
                 key=key,
@@ -768,6 +994,13 @@ class ParticleArtifactRegistry:
                 index_context=cls._runtime_index_context(source_path, owner),
                 write_scope=write_scope if write_scope is not None else source_scope,
             ).artifact
+            cls.decode_runtime_artifact(published)
+            if publish_path:
+                src_sig = cls._file_stat_signature(source_path)
+                art_sig = cls._file_stat_signature(publish_path)
+                with cls._lock:
+                    cls._record_validated_stats_unlocked(published, key, src_sig, art_sig)
+            return published
 
     @classmethod
     def _compile_graph_asset(
@@ -804,8 +1037,8 @@ class ParticleArtifactRegistry:
         hir = _program_to_dict(program)
         kernel_program = ParticleKernelLowerer().lower(program)
         kernel_ir = kernel_program.to_dict()
-        gpu_program = GpuParticleGlslLowerer().lower(kernel_program)
-        gpu_glsl = gpu_program.to_dict()
+        gpu_program = GpuParticleLowerer().lower(kernel_program)
+        gpu_source = gpu_program.to_dict()
         gpu_spirv = compile_gpu_particle_spirv(gpu_program)
         return _CompiledParticleArtifact(
             source_hash,
@@ -815,7 +1048,7 @@ class ParticleArtifactRegistry:
             program.behavior_hash,
             hir,
             kernel_ir,
-            gpu_glsl,
+            gpu_source,
             gpu_spirv,
         )
 
@@ -831,8 +1064,8 @@ class ParticleArtifactRegistry:
             artifact.behavior_hash,
             artifact.hir,
             artifact.kernel_ir,
-            artifact.gpu_glsl,
-            artifact.gpu_spirv,
+            artifact.gpu_source,
+            artifact.gpu_target,
         )
 
     @classmethod
@@ -886,8 +1119,8 @@ class ParticleArtifactRegistry:
                     artifact_path,
                     compiled.hir,
                     compiled.kernel_ir,
-                    compiled.gpu_glsl,
-                    compiled.gpu_spirv,
+                    compiled.gpu_source,
+                    compiled.gpu_target,
                 )
 
                 from infernux.core.document_store import submit_document_text, write_document_text
@@ -905,7 +1138,7 @@ class ParticleArtifactRegistry:
                         json.dumps(
                             cls._artifact_payload(artifact),
                             ensure_ascii=False,
-                            indent=2,
+                            separators=(",", ":"),
                             sort_keys=True,
                         )
                         + "\n",
@@ -922,6 +1155,50 @@ class ParticleArtifactRegistry:
                     cls._revision = max(cls._revision, revision)
                     cls._register_unlocked(artifact, key, path_identity)
                 return _ParticlePublication(artifact, source_write)
+
+    @classmethod
+    def publish_live_preview_asset(
+        cls,
+        asset: ParticleGraphAsset,
+        source_path: str = "",
+        *,
+        guid: str = "",
+    ) -> ParticleArtifact:
+        """Compile and publish an in-memory live preview artifact without touching disk."""
+        if not isinstance(asset, ParticleGraphAsset):
+            raise ParticleArtifactError("particle live preview requires a ParticleGraphAsset")
+        norm_path = resolved_path(source_path) if source_path else ""
+        owner = cls._resolve_source_guid(norm_path, guid) if (norm_path or guid) else ""
+        path_identity = cls._source_key(norm_path) if norm_path else (owner or asset.stable_id)
+        key = cls._source_key(norm_path, owner) if (norm_path or owner) else asset.stable_id
+        compiled = cls._compile_graph_asset(asset, norm_path or f"<live_preview:{asset.stable_id}>")
+        with cls._publication_lock, cls._lock:
+            current = cls._artifacts.get(key) or cls._artifacts.get(path_identity)
+            if (
+                current is not None
+                and current.source_hash == compiled.source_hash
+                and current.semantic_hash == compiled.semantic_hash
+                and current.behavior_hash == compiled.behavior_hash
+            ):
+                return current
+            revision = cls._revision + 1
+            existing_artifact_path = current.artifact_path if current is not None else ""
+            artifact = ParticleArtifact(
+                key,
+                compiled.source_hash,
+                compiled.source_kind,
+                revision,
+                compiled.semantic_hash,
+                compiled.behavior_hash,
+                existing_artifact_path,
+                compiled.hir,
+                compiled.kernel_ir,
+                compiled.gpu_source,
+                compiled.gpu_target,
+            )
+            cls._revision = revision
+            cls._register_unlocked(artifact, key, path_identity)
+        return artifact
 
     @staticmethod
     def _runtime_index_context(source_path: str, guid: str = ""):
@@ -955,7 +1232,7 @@ class ParticleArtifactRegistry:
         index_path, path_hint, guid = index_context
         entries: list[dict[str, str]] = []
         try:
-            current = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            current = read_project_json(index_path)
             if (
                 type(current) is dict
                 and current.get("$schema") == PARTICLE_RUNTIME_INDEX_SCHEMA
@@ -1007,6 +1284,8 @@ class ParticleArtifactRegistry:
     def _current_unlocked(
         cls, path: str, guid: str = ""
     ) -> ParticleArtifact | None:
+        if cls._failed_sources.get(cls._source_key(path, guid)) or cls._failed_sources.get(cls._source_key(path)):
+            return None
         return cls._artifacts.get(cls._source_key(path, guid)) or cls._artifacts.get(
             cls._source_key(path)
         )
@@ -1015,6 +1294,8 @@ class ParticleArtifactRegistry:
     def _register_unlocked(
         cls, artifact: ParticleArtifact, key: str, path_identity: str
     ) -> None:
+        cls._failed_sources.pop(key, None)
+        cls._failed_sources.pop(path_identity, None)
         cls._artifacts[key] = artifact
         cls._artifacts[path_identity] = artifact
 
@@ -1049,9 +1330,23 @@ class ParticleArtifactRegistry:
             "behavior_hash": artifact.behavior_hash,
             "hir": artifact.hir,
             "kernel_ir": artifact.kernel_ir,
-            "gpu_glsl": artifact.gpu_glsl,
-            "gpu_spirv": artifact.gpu_spirv,
+            "gpu_source": artifact.gpu_source,
+            "gpu_target": artifact.gpu_target,
         }
+
+    @staticmethod
+    def stage_web_artifact(artifact_path: str, destination: str) -> None:
+        """Package WGSL compute archives and emission layout for Web Player."""
+        payload = read_project_json(artifact_path)
+        source = payload["gpu_source"]
+        payload["gpu_target"] = _compile_gpu_particle_target(
+            source, payload["gpu_target"]["parameter_words"], target=PARTICLE_WGSL_TARGET
+        )
+        for emitter in source["emitters"]:
+            del emitter["stages"]
+            if emitter["continuation"] is not None:
+                del emitter["continuation"]["stages"]
+        Path(destination).write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
 
     @staticmethod
     def _source_key(path: str, guid: str = "") -> str:
@@ -1093,10 +1388,10 @@ class ParticleArtifactRegistry:
         owner = cls._resolve_source_guid(source_path, guid)
         if owner:
             candidate = cls._artifact_path(owner)
-            return candidate if candidate and os.path.isfile(candidate) else ""
+            return candidate if candidate and project_file_exists(candidate) else ""
         if stable_id:
             candidate = cls._artifact_path(stable_id)
-            return candidate if candidate and os.path.isfile(candidate) else ""
+            return candidate if candidate and project_file_exists(candidate) else ""
         return ""
 
     @staticmethod
@@ -1130,8 +1425,9 @@ class ParticleArtifactRegistry:
             particle_artifact_filename(token),
         )
 
-    @staticmethod
+    @classmethod
     def _load_persisted(
+        cls,
         artifact_path: str,
         *,
         key: str,
@@ -1139,52 +1435,52 @@ class ParticleArtifactRegistry:
         source_kind: str,
     ) -> ParticleArtifact | None:
         try:
-            payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+            payload = read_project_json(artifact_path)
+            artifact = cls._read_artifact_payload(artifact_path, key, payload)
             if (
-                type(payload) is not dict
-                or set(payload) != {
-                    "$schema", "source_key", "source_hash", "source_kind", "revision",
-                    "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_glsl", "gpu_spirv",
-                }
-                or payload.get("$schema") != PARTICLE_ARTIFACT_SCHEMA
-                or type(payload.get("source_key")) is not str
-                or payload.get("source_hash") != source_hash
-                or payload.get("source_kind") != source_kind
-                or type(payload.get("hir")) is not dict
-                or type(payload.get("kernel_ir")) is not dict
-                or type(payload.get("gpu_glsl")) is not dict
-                or type(payload.get("gpu_spirv")) is not dict
+                artifact.source_hash != source_hash
+                or artifact.source_kind != source_kind
             ):
                 return None
-            revision = payload.get("revision")
-            if type(revision) is not int or revision <= 0:
+            runtime_metadata = decode_particle_runtime_metadata(artifact.hir)
+            if runtime_metadata.behavior_hash != artifact.behavior_hash:
                 return None
-            runtime_metadata = decode_particle_runtime_metadata(payload["hir"])
-            if runtime_metadata.behavior_hash != payload["behavior_hash"]:
+            kernel_program = ParticleKernelProgram.from_dict(artifact.kernel_ir)
+            if kernel_program.source_behavior_hash != artifact.behavior_hash:
                 return None
-            kernel_program = ParticleKernelProgram.from_dict(payload["kernel_ir"])
-            if kernel_program.source_behavior_hash != payload["behavior_hash"]:
+            gpu_program = GpuParticleLowerer().lower(kernel_program)
+            if artifact.gpu_source != gpu_program.to_dict():
                 return None
-            gpu_program = GpuParticleGlslLowerer().lower(kernel_program)
-            gpu_glsl = gpu_program.to_dict()
-            if payload["gpu_glsl"] != gpu_glsl:
-                return None
-            gpu_spirv = validate_gpu_particle_spirv(payload["gpu_spirv"], gpu_program)
-            return ParticleArtifact(
-                key,
-                source_hash,
-                source_kind,
-                revision,
-                str(payload["semantic_hash"]),
-                str(payload["behavior_hash"]),
-                artifact_path,
-                payload["hir"],
-                kernel_program.to_dict(),
-                gpu_glsl,
-                gpu_spirv,
-            )
-        except (OSError, TypeError, ValueError, json.JSONDecodeError, KeyError):
+            validate_gpu_particle_spirv(artifact.gpu_target, gpu_program)
+            cls._publish_runtime_decode(artifact, runtime_metadata, kernel_program)
+            return artifact
+        except (OSError, TypeError, ValueError, KeyError):
             return None
+
+    @staticmethod
+    def _read_artifact_payload(artifact_path: str, key: str, payload: Any) -> ParticleArtifact:
+        if (
+            type(payload) is not dict
+            or set(payload) != {
+                "$schema", "source_key", "source_hash", "source_kind", "revision",
+                "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_source", "gpu_target",
+            }
+            or payload["$schema"] != PARTICLE_ARTIFACT_SCHEMA
+            or any(type(payload[name]) is not str for name in (
+                "source_key", "source_hash", "source_kind", "semantic_hash", "behavior_hash",
+            ))
+            or any(type(payload[name]) is not dict for name in (
+                "hir", "kernel_ir", "gpu_source", "gpu_target",
+            ))
+            or type(payload["revision"]) is not int
+            or payload["revision"] <= 0
+        ):
+            raise ParticleArtifactError("particle artifact has an invalid header")
+        return ParticleArtifact(
+            key, payload["source_hash"], payload["source_kind"], payload["revision"],
+            payload["semantic_hash"], payload["behavior_hash"], artifact_path,
+            payload["hir"], payload["kernel_ir"], payload["gpu_source"], payload["gpu_target"],
+        )
 
 
 def _program_to_dict(program: ParticleProgramHIR) -> dict[str, Any]:

@@ -72,17 +72,36 @@ class BuildDependencyMixin:
             found.update(module for _spec, module in entries)
             self._player_dependency_requirements = tuple(spec for spec, _module in entries)
 
+        sibling_modules_by_dir: dict[str, set[str]] = {}
+        for source in source_paths:
+            parent_dir = path_key(os.path.dirname(source))
+            stem = os.path.splitext(os.path.basename(source))[0]
+            if stem == "__init__":
+                pkg_dir = os.path.dirname(source)
+                pkg_parent = path_key(os.path.dirname(pkg_dir))
+                pkg_name = os.path.basename(pkg_dir)
+                if pkg_name:
+                    sibling_modules_by_dir.setdefault(pkg_parent, set()).add(pkg_name)
+            elif stem:
+                sibling_modules_by_dir.setdefault(parent_dir, set()).add(stem)
+
         # --- Source 2: AST import scanning ------------------------------
         for fpath in source_paths:
             source = sources[fpath]
             tree = ast.parse(source, filename=fpath)
             if _jit_kernels.cpu_jit_declarations(source):
                 uses_infernux_jit = True
+            local_siblings = sibling_modules_by_dir.get(path_key(os.path.dirname(fpath)), ())
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    found.update(alias.name.split(".")[0] for alias in node.names)
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top not in local_siblings:
+                            found.add(top)
                 elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                    found.add(node.module.split(".")[0])
+                    top = node.module.split(".")[0]
+                    if top not in local_siblings:
+                        found.add(top)
         direct_parallel_runtime_imports = found & {"numba", "llvmlite"}
         # --- Filter: remove stdlib / engine / excluded ------------------
         found -= self._BUILTIN_MODULES

@@ -142,6 +142,13 @@ jobs:
           github-token: ${{ github.token }}
           name: windows-desktop-distribution-${{ inputs.run_id }}-${{ steps.source.outputs.attempt }}
           path: dist
+      - name: Download the same platform packages used by publication
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          name: engine-platform-plugins-${{ inputs.run_id }}-${{ steps.source.outputs.attempt }}
+          path: out/platform-plugins
       - name: Verify the real Windows signing state before any publication
         shell: pwsh
         env:
@@ -150,7 +157,7 @@ jobs:
         run: |
           $identity = python -c "import json,sys; sys.path.insert(0,'packaging'); from hub_release import project_version,project_hub_version; from build_hub import _windows_file_version; v=project_hub_version(); print(json.dumps([project_version(),v,_windows_file_version(v)]))" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & scripts/release/verify_windows_distribution.ps1 -ReleaseDirectory "dist/$($identity[0])" -HubVersion $identity[1] -ProductVersion $identity[2] -Thumbprint $env:CERTIFICATE -Signed:($env:REQUIRE_SIGNED -eq 'true')
+          & scripts/release/verify_windows_distribution.ps1 -ReleaseDirectory "dist/$($identity[0])" -HubVersion $identity[1] -ProductVersion $identity[2] -PlatformDirectory out/platform-plugins -PlayerVersion "$($identity[0]).0" -Thumbprint $env:CERTIFICATE -Signed:($env:REQUIRE_SIGNED -eq 'true')
 
   publish:
     needs: verify

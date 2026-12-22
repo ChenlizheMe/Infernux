@@ -30,12 +30,13 @@ def test_duplicate_notices_remain_owned_by_each_cooked_plugin():
 
 @pytest.mark.parametrize("installed", [False, True])
 def test_player_keeps_engine_notices_from_source_and_installed_wheel(tmp_path, monkeypatch, installed):
-    import importlib.metadata
     from infernux.engine import player_dependencies
 
     source = Path(__file__).resolve().parents[2]
     expected = {
         "LICENSE": (source / "LICENSE").read_bytes(),
+        "external/pybind11/LICENSE": (source / "external/pybind11/LICENSE").read_bytes(),
+        "external/zlib/LICENSE": (source / "external/zlib/LICENSE").read_bytes(),
         "utf8proc/LICENSE.md": (source / "licenses/utf8proc/LICENSE.md").read_bytes(),
         "python/infernux/resources/fonts/MapleMono-LICENSE.txt": (
             source / "python/infernux/resources/fonts/MapleMono-LICENSE.txt"
@@ -48,16 +49,19 @@ def test_player_keeps_engine_notices_from_source_and_installed_wheel(tmp_path, m
         (dist_info / "METADATA").write_text("Name: infernux\nVersion: 0.4.3\n", encoding="utf-8")
         records = []
         for name, content in expected.items():
-            relative = name if name == "LICENSE" or name.startswith("python/") else "licenses/" + name
+            relative = name if name == "LICENSE" or name.startswith(("python/", "external/")) else "licenses/" + name
             target = dist_info / "licenses" / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
             records.append([target.relative_to(site).as_posix(), "", len(content)])
         with (dist_info / "RECORD").open("w", encoding="utf-8", newline="") as stream:
             csv.writer(stream).writerows(records)
-        distribution = importlib.metadata.PathDistribution(dist_info)
-        monkeypatch.setattr(player_dependencies.metadata, "distribution", lambda name: distribution)
+        shadow = tmp_path / "checkout/python"
+        (shadow / "infernux.egg-info").mkdir(parents=True)
+        monkeypatch.syspath_prepend(str(shadow))
         monkeypatch.setattr(player_dependencies, "__file__", str(site / "infernux/engine/player_dependencies.py"))
+    else:
+        monkeypatch.setattr(player_dependencies, "__file__", str(source / "python/infernux/engine/player_dependencies.py"))
 
     destination = tmp_path / "player/licenses/infernux"
     written = player_dependencies.stage_engine_licenses(destination)
@@ -263,3 +267,30 @@ def test_dependency_errors_are_explicit_before_staging(tmp_path, monkeypatch, fa
         }[failure],
     ):
         resolve_runtime_dependencies([], requirements=["inx-bad"], forbidden=["numba", "llvmlite"])
+
+
+def test_same_directory_cooked_sibling_script_imports_are_not_treated_as_missing_pip_packages(tmp_path):
+    project = _make_project(tmp_path)
+    director = project / "Assets/Scripts/director.py"
+    overlays = project / "Assets/Scripts/overlays.py"
+    director.parent.mkdir(parents=True, exist_ok=True)
+    director.write_text(
+        "try:\n    from .overlays import Hud\nexcept ImportError:\n    from overlays import Hud\n",
+        encoding="utf-8",
+    )
+    overlays.write_text("class Hud:\n    pass\n", encoding="utf-8")
+    builder = GameBuilder(str(project), str(tmp_path / "output"))
+    sources = (director.resolve(), overlays.resolve())
+    builder._player_python_source_paths = {str(p) for p in sources}
+    builder._player_python_source_texts = {str(p): p.read_text(encoding="utf-8") for p in sources}
+    assert builder._collect_user_dependencies() == []
+
+    # Importing a non-sibling script module by bare name from another folder must still fail explicitly.
+    other = project / "Assets/Other/consumer.py"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text("from overlays import Hud\n", encoding="utf-8")
+    all_sources = (*sources, other.resolve())
+    builder._player_python_source_paths = {str(p) for p in all_sources}
+    builder._player_python_source_texts = {str(p): p.read_text(encoding="utf-8") for p in all_sources}
+    with pytest.raises(RuntimeError, match="overlays"):
+        builder._collect_user_dependencies()

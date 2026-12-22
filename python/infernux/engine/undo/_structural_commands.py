@@ -690,33 +690,6 @@ class CrossSceneHierarchyMoveCommand(UndoCommand):
         self._move_to_destination()
 
 
-class AdditiveSceneResidencyCommand(UndoCommand):
-    """Undo/redo one additive Scene residency change through its owner-safe queue."""
-
-    marks_dirty = False
-    separates_history = True
-    preserves_explicit_context = True
-
-    def __init__(self, scene_files, asset_guid: str, description: str) -> None:
-        super().__init__(description)
-        self._scene_files = scene_files
-        self._asset_guid = str(asset_guid or "").strip().casefold()
-        if not self._asset_guid:
-            raise ValueError("additive Scene history requires an asset GUID")
-
-    def execute(self) -> None:
-        if not self._scene_files.open_scene_additive_guid(
-            self._asset_guid,
-            record_history=False,
-        ):
-            raise RuntimeError("additive Scene could not be restored")
-
-    def undo(self) -> None:
-        if not self._scene_files.request_unload_scene_guid(self._asset_guid):
-            raise RuntimeError("additive Scene could not be unloaded")
-
-
-
 class GlobalSelectionCommand(UndoCommand):
     """Record a typed selection transition without replay side effects."""
 
@@ -734,6 +707,9 @@ class GlobalSelectionCommand(UndoCommand):
         self._new_snapshot = new_snapshot
         self.before_selection_snapshot = old_snapshot
         self.after_selection_snapshot = new_snapshot
+
+    def uses_scene_world(self) -> bool:
+        return _has_scene_selection(self._old_snapshot, self._new_snapshot)
 
     def execute(self) -> None:
         pass
@@ -795,6 +771,9 @@ class GlobalContextCommand(UndoCommand):
         self._before_context = before_context
         self._after_context = after_context
 
+    def uses_scene_world(self) -> bool:
+        return _has_scene_selection(self._before_context.selection, self._after_context.selection)
+
     def execute(self) -> None:
         pass
 
@@ -803,6 +782,12 @@ class GlobalContextCommand(UndoCommand):
 
     def redo(self) -> None:
         pass
+
+
+def _has_scene_selection(*snapshots) -> bool:
+    from infernux.engine.interaction import SelectionDomain
+
+    return any(snapshot.domain in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT) for snapshot in snapshots)
 
 
 class PrefabModeCommand(UndoCommand):

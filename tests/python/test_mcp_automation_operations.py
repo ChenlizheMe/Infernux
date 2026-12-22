@@ -7,8 +7,7 @@ import pytest
 from pathlib import Path
 
 from infernux.host import EditorAutomationHost, MainThreadCommandQueue
-from infernux_mcp import session
-from infernux_mcp.operations import build_operations
+from infernux.host.editor_operations import build_editor_operations
 
 
 def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
@@ -31,29 +30,46 @@ def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
 
     scene_manager = SimpleNamespace(
         get_global_transform_serial=lambda: 0,
+        _authoring_runtime_world_id=0,
+        _set_runtime_world_retirement_callbacks=lambda *_args: None,
+        set_runtime_input_callback=lambda *_args: None,
         set_runtime_lifecycle_callbacks=lambda *args: callbacks.update(begin=args[0]),
-        set_runtime_frame_barrier_callback=lambda _callback: None,
-        set_runtime_result_consumer_callback=lambda _callback: None,
+        set_runtime_frame_barrier_callback=lambda _callback, **_options: None,
+        set_runtime_result_consumer_callback=lambda _callback, **_options: None,
         _set_result_consumers_present=lambda _present: None,
         _is_executing_step=lambda: False,
     )
     monkeypatch.setattr(native, "SceneManager", SimpleNamespace(instance=lambda: scene_manager))
-    monkeypatch.setattr(MainThreadCommandQueue, "instance", lambda: SimpleNamespace(drain=drain))
+    monkeypatch.setattr(MainThreadCommandQueue, "instance",
+                        lambda: SimpleNamespace(drain=lambda **_kwargs: drain()))
     monkeypatch.setattr(engine_module, "_PLAYER_MODE", False)
-    engine = engine_module.Engine.__new__(engine_module.Engine)
+    monkeypatch.setattr(native._Infernux, "_RuntimeWorldScope", lambda _identity: nullcontext())
+    class _SchedulerEngine(engine_module.Engine):
+        _runtime_scheduler = property(lambda self: self.__dict__["_fake_scheduler"])
+
+    engine = _SchedulerEngine.__new__(_SchedulerEngine)
     engine._mode = engine_module.RuntimeMode.Graphical
     engine._engine = SimpleNamespace(
-        _set_runtime_frame_callbacks=lambda pre_scene, _prepare: callbacks.update(pre_scene=pre_scene),
+        _set_runtime_frame_callbacks=lambda pre_scene, _prepare, _observe_step=None: callbacks.update(
+            pre_scene=pre_scene),
+        _set_runtime_world_retirement_callbacks=lambda *_args: None,
     )
     engine._cpu_range_tasks = set()
     engine._result_consumers = []
-    engine._runtime_scheduler = SimpleNamespace(
+    engine._frame_work = SimpleNamespace(
+        begin_scope=lambda: None, end_scope=lambda: None,
+        active=False, accepting=False, remaining=lambda **_kwargs: 0,
+    )
+    engine._fake_scheduler = SimpleNamespace(
         change_journal=SimpleNamespace(transaction=nullcontext),
         begin_native_frame=begin,
         end_native_frame=lambda: None,
         execute_native_editor_update=lambda: None,
         bind_native_bridge=lambda _manager: None,
     )
+    engine._authoring_scheduler = engine._fake_scheduler
+    engine._world_runtimes = {}
+    engine._runtime_world_session = None
     engine.tick_play_mode = lambda dt: calls.append(("reload", dt))
     engine._install_pre_scene_time_callback()
     callbacks["pre_scene"](0.125)
@@ -64,7 +80,7 @@ def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
 
 
 def test_runtime_compute_operations_use_host_and_editor_boundary(monkeypatch):
-    from infernux_mcp import runtime_operations
+    from infernux.host import runtime_operations
     from infernux.host import OperationKind
 
     calls = []
@@ -130,15 +146,19 @@ def test_ui_input_query_distinguishes_filtered_clicks_without_dispatch(editor_pr
     from infernux.engine.bootstrap import EditorBootstrap
     from infernux.engine.ui import game_view_panel
     from infernux.host import OperationKind
-    from infernux_mcp import runtime_operations
+    from infernux.host import runtime_operations
 
     panel = game_view_panel.GameViewPanel()
     panel._last_game_width, panel._last_game_height = 480, 270
     panel._display_scale = 2.0
-    panel._ui_event_processor._last_pointer_debug = {"down": True, "hit_object": "Start"}
+    pointer = panel._pointer_state
+    pointer.ui._last_pointer_debug = {"down": True, "hit_object": "Start"}
     native = SimpleNamespace(
         frame_index=125, is_cursor_locked=False, is_editor_cursor_capture_allowed=False,
         has_synthetic_gameplay_input=False,
+        _sampled_game_focused=False,
+        _sampled_game_viewport_origin=(100.0, 50.0),
+        _sampled_game_viewport_size=(960.0, 540.0),
         get_mouse_frame_state=lambda button: (420.0, 150.0, 0.0, 0.0, button == 0, button == 0, False),
         get_game_mouse_frame_state=lambda button: (420.0, 150.0, 0.0, 0.0, False, False, False),
     )
@@ -166,8 +186,8 @@ def test_ui_input_query_distinguishes_filtered_clicks_without_dispatch(editor_pr
     assert state["viewport"]["raw_position_in_render_target"] == [160.0, 50.0]
     assert state["viewport"]["game_position_in_render_target"] == [-50.0, -25.0]
     state["last_ui_transition"]["down"] = False
-    assert panel._ui_event_processor.debug_state() == {"down": True, "hit_object": "Start"}
-    assert not panel._ui_event_processor._pointers
+    assert pointer.ui.debug_state() == {"down": True, "hit_object": "Start"}
+    assert not pointer.ui._pointers
     assert input_module.Input.is_game_focused() is False
 
 
@@ -285,23 +305,17 @@ class _AutomationHost(EditorAutomationHost):
 
 
 def _operations(tmp_path):
-    session.configure(
-        str(tmp_path),
-        {
-            "session": {"build_profile": "debug_feedback"},
-        },
-    )
     queue = MainThreadCommandQueue()
     queue._main_thread_id = threading.get_ident()
     MainThreadCommandQueue._instance = queue
     host = _AutomationHost(tmp_path / "capture.png")
     EditorAutomationHost.set_provider(host)
-    values = {item.schema.id: item.handler for item in build_operations(str(tmp_path))}
+    values = {item.schema.id: item.handler for item in build_editor_operations(str(tmp_path))}
     return values, host
 
 
 def test_pointer_click_publishes_one_native_gesture_batch(tmp_path, monkeypatch):
-    from infernux_mcp import input_operations
+    from infernux.host import input_operations
 
     operations, host = _operations(tmp_path)
     original = input_operations.on_editor
@@ -354,17 +368,8 @@ def test_runtime_stop_waits_for_scene_restore_after_state_becomes_edit(tmp_path)
 
 
 def test_capture_surface_cannot_fall_back_to_operating_system_pixels():
-    plugin = (
-        Path(__file__).parents[2]
-        / "external"
-        / "plugins"
-        / "infernux_mcp"
-        / "package"
-        / "editor"
-        / "infernux_mcp"
-        / "capture_operations.py"
-    )
-    tree = ast.parse(plugin.read_text(encoding="utf-8"), filename=str(plugin))
+    source = Path(__file__).parents[2] / "python/infernux/host/capture_operations.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     forbidden_roots = {"PIL", "pyautogui", "mss", "ImageGrab", "win32gui", "win32ui"}
     imported = set()
     for node in ast.walk(tree):

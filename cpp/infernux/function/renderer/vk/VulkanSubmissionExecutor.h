@@ -34,6 +34,10 @@ class VulkanSubmissionExecutor
     {
         // Recording can add actual resource producers before queue reservation.
         std::vector<SubmissionWait> producers;
+        // Empty preserves a completion signal for every batch. Frame submissions
+        // can opt in by marking the batches that publish their individual tickets.
+        std::vector<uint8_t> publishedBatches;
+        uint32_t presentationWork = 0;
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
         VkPipelineStageFlags imageAvailableStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSemaphore renderFinished = VK_NULL_HANDLE;
@@ -52,11 +56,14 @@ class VulkanSubmissionExecutor
     struct ExecuteResult
     {
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+        VkResult failureDrainResult = VK_SUCCESS; // Read only for a failed accepted prefix.
         rhi::SubmissionTicket completionTicket{};
         VkSemaphore completionTimeline = VK_NULL_HANDLE;
         uint64_t completionTimelineValue = 0;
         // Prefix of the plan accepted by the queues, even if a later submit fails.
         size_t submittedBatchCount = 0;
+        std::vector<rhi::SubmissionTicket> batchTickets;
+        ResidentProducerTelemetry residentProducers;
 
         [[nodiscard]] bool Succeeded() const noexcept
         {
@@ -91,12 +98,21 @@ class VulkanSubmissionExecutor
     friend class VulkanComputeQueue;
     [[nodiscard]] VulkanCommandUploads &CommandUploads(uint32_t frameSlot, rhi::QueueRole role) noexcept;
 
-    struct RolePool
+    static constexpr size_t kCommandPoolRingSize = 16;
+
+    struct CommandPoolSlice
     {
         VkCommandPool pool = VK_NULL_HANDLE;
         std::vector<VkCommandBuffer> buffers;
-        std::unique_ptr<VulkanCommandUploads> uploads;
         uint32_t cursor = 0;
+    };
+
+    struct RolePool
+    {
+        std::array<CommandPoolSlice, kCommandPoolRingSize> slices{};
+        std::unique_ptr<VulkanCommandUploads> uploads;
+        uint32_t activeSlice = 0;
+        bool active = false;
     };
 
     struct FrameState
@@ -112,6 +128,7 @@ class VulkanSubmissionExecutor
     VulkanQueueManager *m_queues = nullptr;
     VkDevice m_device = VK_NULL_HANDLE;
     // Borrowed device-owned timelines; executors own command pools, not queue identity.
+    std::array<uint32_t, static_cast<size_t>(rhi::QueueRole::Count)> m_roleLanes{};
     std::vector<VkSemaphore> m_laneTimelines;
     std::vector<FrameState> m_frames;
 };

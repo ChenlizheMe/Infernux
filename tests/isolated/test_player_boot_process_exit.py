@@ -53,6 +53,8 @@ lib = types.ModuleType("infernux.lib")
 lib.LogLevel = types.SimpleNamespace(Debug=0, Info=1)
 def run_player(**_kwargs):
     print("PLAYER_BOOT_BUFFERED_OUTPUT")
+    if sys.argv[4] == "missing-manifest":
+        raise RuntimeError("Player BuildManifest.json is unreadable")
     if sys.argv[4] == "failure":
         raise RuntimeError("PLAYER_BOOT_FAILURE_EXPECTED")
     if sys.argv[4] == "sys-exit-int":
@@ -86,9 +88,9 @@ Path(sys.argv[3]).write_text("returned", encoding="utf-8")
         assert "RuntimeError: PLAYER_BOOT_FAILURE_EXPECTED" in crash
         assert "CRASH: " in log and "PLAYER_BOOT_FAILURE_EXPECTED" in log
     elif outcome == "missing-manifest":
-        # Fails before run_player: still reported, never a silent GUI exit.
+        # The Player loads the build contract from its catalog during launch.
         assert "BuildManifest.json" in (logs / "crash.log").read_text(encoding="utf-8")
-        assert "CRASH: " in log and "boot: calling run_player" not in log
+        assert "CRASH: " in log and "boot: calling run_player" in log
     else:
         assert not (logs / "crash.log").exists()
         assert ("boot: run_player returned" in log) == (outcome == "success")

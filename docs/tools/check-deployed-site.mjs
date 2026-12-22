@@ -18,7 +18,7 @@ const requestTimeoutMs = 20_000;
 // Availability and public information only; markup/classes are design choices.
 const checks = [
     { route: "/" },
-    { route: "/tutorials.html" },
+    { route: "/start.html" },
     { route: "/download.html" },
     { route: "/roadmap.html" },
     { route: "/wiki/site/en/api/index.html" },

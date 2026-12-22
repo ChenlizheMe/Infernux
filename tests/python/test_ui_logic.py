@@ -7,8 +7,22 @@ geometry, and selection manager behavior.
 
 from __future__ import annotations
 
+import builtins
 
 import pytest as pytest
+
+
+def test_runtime_renderable_check_does_not_import_editor_panels(monkeypatch):
+    from infernux.engine.engine import Engine
+
+    original_import = builtins.__import__
+
+    def forbid_editor_panel_import(name, *args, **kwargs):
+        assert name != "infernux.engine.ui.editor_panel"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", forbid_editor_panel_import)
+    assert not Engine._is_editor_panel_renderable(object())
 
 
 class _WindowManagerPanelInteractions:

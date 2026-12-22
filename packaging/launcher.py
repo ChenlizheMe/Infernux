@@ -678,11 +678,12 @@ def _standalone_application():
     return app
 
 
-def _schedule_windows_application_removal(install_dir: str) -> None:
+def _schedule_windows_application_removal(install_dir: str, *, all_users: bool = False) -> None:
     """Run outside the Hub so its executable is no longer locked during removal."""
     import ctypes
     from ctypes import wintypes
     import subprocess
+    from installer_safety import read_install_marker
 
     powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
     helper = (
@@ -691,16 +692,34 @@ def _schedule_windows_application_removal(install_dir: str) -> None:
     )
     if not helper.is_file():
         raise FileNotFoundError(f"Hub uninstall helper is missing: {helper}")
+    marker = read_install_marker(install_dir) or {}
+    requires_elevation = all_users or marker.get("scope") == "machine"
+    ps_args = [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(helper),
+        "-InstallDir",
+        install_dir,
+        "-ParentPid",
+        str(os.getpid()),
+    ]
+    if not requires_elevation and marker.get("scope") == "user":
+        subprocess.Popen(
+            [powershell, "-WindowStyle", "Hidden", *ps_args],
+            cwd=install_dir,
+            creationflags=0x08000000,
+            close_fds=True,
+        )
+        return
     shell_execute = ctypes.windll.shell32.ShellExecuteW
     shell_execute.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
                               wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
     shell_execute.restype = wintypes.HINSTANCE
     result = shell_execute(
         None, "runas", powershell,
-        subprocess.list2cmdline([
-            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper),
-            "-InstallDir", install_dir, "-ParentPid", str(os.getpid()),
-        ]),
+        subprocess.list2cmdline(ps_args),
         install_dir, 0,
     )
     if int(result or 0) <= 32:
@@ -716,35 +735,60 @@ def _handle_uninstall() -> int:
     if sys.platform != "win32":
         return 1
     import winreg
+    from deelevate import is_process_elevated, relaunch_elevated
+    from installer_safety import read_install_marker
+
+    app_marker = read_install_marker(get_app_dir()) or {}
+    all_users = "--all-users" in sys.argv or app_marker.get("scope") == "machine"
+    if all_users and not is_process_elevated():
+        relaunch_args = list(sys.argv[1:])
+        if "--uninstall" not in relaunch_args:
+            relaunch_args.insert(0, "--uninstall")
+        if "--all-users" not in relaunch_args:
+            relaunch_args.append("--all-users")
+        if is_frozen():
+            relaunch_elevated(sys.executable, relaunch_args)
+        else:
+            relaunch_elevated(sys.executable, [os.path.abspath(__file__), *relaunch_args])
+        return 0
 
     # Read install location from registry before removing the key.
     install_dir = ""
-    reg_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\InfernuxHub"
+    reg_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\InfernuxHub"
+    root_hive = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key) as key:
+        with winreg.OpenKey(root_hive, reg_key) as key:
             install_dir, _ = winreg.QueryValueEx(key, "InstallLocation")
     except OSError as _exc:
         logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-        pass
+    if not install_dir and is_frozen():
+        install_dir = get_app_dir()
 
     # Remove registry entry
     try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_key)
+        winreg.DeleteKey(root_hive, reg_key)
     except OSError as _exc:
         logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-        pass
 
-    # Remove Start Menu shortcut
+    # Remove Start Menu and Desktop shortcuts
     try:
         import ctypes.wintypes
+        import shutil as _shutil
+
+        csidl_programs = 0x0017 if all_users else 0x0002
+        csidl_desktop = 0x0019 if all_users else 0x0010
         buf = ctypes.create_unicode_buffer(ctypes.wintypes.MAX_PATH)
-        ctypes.windll.shell32.SHGetFolderPathW(None, 0x0002, None, 0, buf)
+        ctypes.windll.shell32.SHGetFolderPathW(None, csidl_programs, None, 0, buf)
         if buf.value:
-            import shutil as _shutil
             _shutil.rmtree(os.path.join(buf.value, "Infernux Hub"), ignore_errors=True)
+        desk_buf = ctypes.create_unicode_buffer(ctypes.wintypes.MAX_PATH)
+        ctypes.windll.shell32.SHGetFolderPathW(None, csidl_desktop, None, 0, desk_buf)
+        if desk_buf.value:
+            lnk = os.path.join(desk_buf.value, "Infernux Hub.lnk")
+            if os.path.isfile(lnk):
+                os.remove(lnk)
     except Exception as _exc:
         logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-        pass
 
     # Ask user if they want to remove install files
     _app = _standalone_application()
@@ -756,7 +800,7 @@ def _handle_uninstall() -> int:
     if answer == dialogs.Yes and install_dir and os.path.isdir(install_dir):
         if can_remove_install_dir(install_dir):
             try:
-                _schedule_windows_application_removal(install_dir)
+                _schedule_windows_application_removal(install_dir, all_users=all_users)
             except OSError as exc:
                 dialogs.critical(None, tr("Uninstall Failed"), str(exc))
                 return 1

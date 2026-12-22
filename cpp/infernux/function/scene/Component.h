@@ -31,7 +31,10 @@ struct ComponentTypeConstraints
 class GameObject;
 class Transform;
 class Collider;
+class Joint;
 struct CollisionInfo;
+struct ComponentRegistry;
+struct WorldStoreBundle;
 void InvalidateGameObjectLifecycleCaches(GameObject *gameObject);
 
 /**
@@ -96,17 +99,17 @@ class Component : public NativeLifetimeOwner
     }
 
     /// @brief Called every frame
-    virtual void Update(float deltaTime)
+    virtual void Update([[maybe_unused]] float deltaTime)
     {
     }
 
     /// @brief Called at a fixed time step (physics / deterministic logic)
-    virtual void FixedUpdate(float fixedDeltaTime)
+    virtual void FixedUpdate([[maybe_unused]] float fixedDeltaTime)
     {
     }
 
     /// @brief Called every frame after all Update calls
-    virtual void LateUpdate(float deltaTime)
+    virtual void LateUpdate([[maybe_unused]] float deltaTime)
     {
     }
 
@@ -176,6 +179,16 @@ class Component : public NativeLifetimeOwner
         (void)other;
     }
 
+    virtual void OnJointBreak(Joint &joint)
+    {
+        (void)joint;
+    }
+
+    [[nodiscard]] virtual bool WantsJointBreakCallbacks() const
+    {
+        return false;
+    }
+
     // ========================================================================
     // Internal lifecycle wrappers
     // ========================================================================
@@ -197,6 +210,14 @@ class Component : public NativeLifetimeOwner
 
     /// @brief Call OnValidate (editor only)
     void CallOnValidate();
+    void NotifyPresentationChanged() const;
+    template <class T> void SetPresentationValue(T &field, T value)
+    {
+        if (field == value)
+            return;
+        field = std::move(value);
+        NotifyPresentationChanged();
+    }
 
     /// @brief Call Reset
     void CallReset();
@@ -259,7 +280,7 @@ class Component : public NativeLifetimeOwner
     }
 
     /// @brief Get a string key suitable for AssetDependencyGraph registration.
-    /// Only called by MeshRenderer when asset edges change — NOT on the hot creation path.
+    /// MeshRenderer uses this key when its asset dependencies change.
     [[nodiscard]] std::string GetInstanceGuid() const
     {
         return std::to_string(m_componentId);
@@ -284,6 +305,20 @@ class Component : public NativeLifetimeOwner
     [[nodiscard]] bool IsEnabled() const
     {
         return m_enabled;
+    }
+
+    /// A cold component producer gates activation without changing author enabled.
+    [[nodiscard]] bool IsPreparationReady() const
+    {
+        return m_preparationReady;
+    }
+    void SetPreparationReady(bool ready)
+    {
+        if (m_preparationReady == ready)
+            return;
+        m_preparationReady = ready;
+        if (m_gameObject)
+            InvalidateGameObjectLifecycleCaches(m_gameObject);
     }
 
     [[nodiscard]] bool HasAwake() const
@@ -460,6 +495,12 @@ class Component : public NativeLifetimeOwner
         (void)componentIdRemap;
     }
 
+    [[nodiscard]] const std::shared_ptr<ComponentRegistry> &GetRegistry() const noexcept
+    {
+        return m_registry;
+    }
+    void MigrateToRegistry(const std::shared_ptr<ComponentRegistry> &targetRegistry);
+
   protected:
     friend class GameObject;
     friend class Camera;
@@ -475,6 +516,7 @@ class Component : public NativeLifetimeOwner
     GameObject *m_gameObject = nullptr;
     bool m_enabled = true;
     bool m_wasEnabled = false; // Track previous enabled state for OnEnable/OnDisable
+    bool m_preparationReady = true;
     bool m_hasAwake = false;
     bool m_hasStarted = false;
     bool m_hasDestroyed = false;
@@ -484,13 +526,14 @@ class Component : public NativeLifetimeOwner
     uint64_t m_prefabSourceId = 0;
     std::string m_prefabSourceGuid;
     uint64_t m_lifetimeGeneration = 0;
+    std::shared_ptr<ComponentRegistry> m_registry;
 
   private:
     void UnregisterIfOwner();
     static uint64_t GenerateComponentID();
     static void EnsureNextComponentID(uint64_t id);
 
-    /// Static registry: component ID → Component*. Updated in ctor/dtor.
+    /// Active world registry: component ID → Component*.
     static std::unordered_map<uint64_t, Component *> &GetInstanceRegistry();
 
     friend class Scene; // Scene needs to call Start

@@ -2,18 +2,16 @@
  * @file CommandBuffer.cpp
  * @brief Implementation of the deferred-recording CommandBuffer.
  *
- * Supported operations capture a RenderCommand in the internal command list.
- * Unsupported target mutations are rejected before recording. GPU work is deferred to
- * ScriptableRenderContext::ExecuteCommandBuffer().
+ * Mesh draws capture their parameters before ScriptableRenderContext submits them.
  */
 
 #include "CommandBuffer.h"
+#include "MaterialBufferBinding.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <core/log/InxLog.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
-#include <function/renderer/shader/ShaderProgram.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -28,92 +26,17 @@ std::atomic<uint64_t> g_nextExplicitDrawId{1};
 
 bool PropertyValueIsFinite(const MaterialProperty &property)
 {
-    const auto finiteVector = [](const auto &value) {
-        for (glm::length_t component = 0; component < value.length(); ++component) {
-            if (!std::isfinite(value[component]))
-                return false;
-        }
-        return true;
-    };
-    switch (property.type) {
-    case MaterialPropertyType::Float:
-        return std::isfinite(std::get<float>(property.value));
-    case MaterialPropertyType::Float2:
-        return finiteVector(std::get<glm::vec2>(property.value));
-    case MaterialPropertyType::Float3:
-        return finiteVector(std::get<glm::vec3>(property.value));
-    case MaterialPropertyType::Float4:
-    case MaterialPropertyType::Color:
-        return finiteVector(std::get<glm::vec4>(property.value));
-    case MaterialPropertyType::Mat4: {
-        const auto &matrix = std::get<glm::mat4>(property.value);
-        for (glm::length_t column = 0; column < matrix.length(); ++column) {
-            if (!finiteVector(matrix[column]))
-                return false;
-        }
-        return true;
-    }
-    case MaterialPropertyType::Int:
-    case MaterialPropertyType::Texture2D:
-        return true;
-    case MaterialPropertyType::FloatArray: {
-        const auto &values = std::get<std::vector<float>>(property.value);
-        return !values.empty() &&
-               std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); });
-    }
-    case MaterialPropertyType::Float4Array: {
-        const auto &values = std::get<std::vector<glm::vec4>>(property.value);
-        return !values.empty() && std::all_of(values.begin(), values.end(), finiteVector);
-    }
-    }
-    return false;
+    if (property.type == MaterialPropertyType::FloatArray && std::get<std::vector<float>>(property.value).empty())
+        return false;
+    if (property.type == MaterialPropertyType::Float4Array && std::get<std::vector<glm::vec4>>(property.value).empty())
+        return false;
+    return MaterialPropertyValueIsFinite(property.value);
 }
 
 bool SamePropertyValue(const MaterialProperty &lhs, const MaterialProperty &rhs)
 {
-    if (lhs.name != rhs.name || lhs.type != rhs.type || lhs.hdr != rhs.hdr || lhs.range != rhs.range)
-        return false;
-    const auto sameVector = [](const auto &a, const auto &b) {
-        for (glm::length_t component = 0; component < a.length(); ++component) {
-            if (a[component] != b[component])
-                return false;
-        }
-        return true;
-    };
-    switch (lhs.type) {
-    case MaterialPropertyType::Float:
-        return std::get<float>(lhs.value) == std::get<float>(rhs.value);
-    case MaterialPropertyType::Float2:
-        return sameVector(std::get<glm::vec2>(lhs.value), std::get<glm::vec2>(rhs.value));
-    case MaterialPropertyType::Float3:
-        return sameVector(std::get<glm::vec3>(lhs.value), std::get<glm::vec3>(rhs.value));
-    case MaterialPropertyType::Float4:
-    case MaterialPropertyType::Color:
-        return sameVector(std::get<glm::vec4>(lhs.value), std::get<glm::vec4>(rhs.value));
-    case MaterialPropertyType::Int:
-        return std::get<int>(lhs.value) == std::get<int>(rhs.value);
-    case MaterialPropertyType::Mat4: {
-        const auto &a = std::get<glm::mat4>(lhs.value);
-        const auto &b = std::get<glm::mat4>(rhs.value);
-        for (glm::length_t column = 0; column < a.length(); ++column) {
-            if (!sameVector(a[column], b[column]))
-                return false;
-        }
-        return true;
-    }
-    case MaterialPropertyType::Texture2D:
-        return std::get<std::string>(lhs.value) == std::get<std::string>(rhs.value);
-    case MaterialPropertyType::FloatArray:
-        return std::get<std::vector<float>>(lhs.value) == std::get<std::vector<float>>(rhs.value);
-    case MaterialPropertyType::Float4Array: {
-        const auto &a = std::get<std::vector<glm::vec4>>(lhs.value);
-        const auto &b = std::get<std::vector<glm::vec4>>(rhs.value);
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(),
-                          [&](const auto &left, const auto &right) { return sameVector(left, right); });
-    }
-    }
-    return false;
+    return lhs.name == rhs.name && lhs.type == rhs.type && lhs.hdr == rhs.hdr && lhs.range == rhs.range &&
+           lhs.value == rhs.value;
 }
 } // namespace
 
@@ -154,9 +77,24 @@ void DrawParameterBlock::SetColor(const std::string &name, const glm::vec4 &valu
     Set({name, MaterialPropertyType::Color, value});
 }
 
+void DrawParameterBlock::SetBool(const std::string &name, bool value)
+{
+    Set({name, MaterialPropertyType::Bool, value});
+}
+
+void DrawParameterBlock::SetUInt(const std::string &name, uint32_t value)
+{
+    Set({name, MaterialPropertyType::UInt, value});
+}
+
 void DrawParameterBlock::SetInt(const std::string &name, int value)
 {
     Set({name, MaterialPropertyType::Int, value});
+}
+
+void DrawParameterBlock::SetMatrix(const std::string &name, const glm::mat3 &value)
+{
+    Set({name, MaterialPropertyType::Mat3, value});
 }
 
 void DrawParameterBlock::SetMatrix(const std::string &name, const glm::mat4 &value)
@@ -209,24 +147,11 @@ std::shared_ptr<const RendererParameterBlock> DrawParameterBlock::Capture(const 
     if (m_properties.empty() && m_buffers.empty())
         return nullptr;
 
-    const ShaderProgram *program = material.GetPassShaderProgram(ShaderCompileTarget::Forward);
-    const auto validateBuffer = [program](const std::string &name, const std::shared_ptr<rhi::ComputeBuffer> &buffer) {
+    const auto validateBuffer = [&material](const std::string &name,
+                                            const std::shared_ptr<rhi::ComputeBuffer> &buffer) {
         if (!buffer)
             throw std::invalid_argument("draw buffer '" + name + "' cannot be null");
-        // A newly-authored material may not have published its first Forward
-        // program yet. Preserve the binding and validate it when the renderer
-        // resolves the actual pass; never make Start-order determine whether
-        // a legitimate material/buffer configuration can be authored.
-        if (!program)
-            return;
-        const auto binding =
-            std::find_if(program->GetDescriptorBindings().begin(), program->GetDescriptorBindings().end(),
-                         [&](const MergedDescriptorBinding &candidate) {
-                             return candidate.set == 0 && candidate.name == name &&
-                                    candidate.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                         });
-        if (binding == program->GetDescriptorBindings().end())
-            throw std::invalid_argument("material shader has no storage buffer named '" + name + "'");
+        ValidateMaterialBufferBinding(material, name, *buffer);
     };
 
     const auto normalize = [&material](const std::string &name, const MaterialProperty &supplied) {
@@ -306,40 +231,6 @@ void CommandBuffer::Clear()
     m_commands.clear();
 }
 
-// ============================================================================
-// Render Target Management
-// ============================================================================
-
-RenderTargetHandle CommandBuffer::GetTemporaryRT(int, int, rhi::PixelFormat, rhi::SampleCount)
-{
-    throw std::logic_error(
-        "CommandBuffer.get_temporary_rt is not supported; create textures in RenderGraphDescription");
-}
-
-void CommandBuffer::ReleaseTemporaryRT(RenderTargetHandle)
-{
-    throw std::logic_error(
-        "CommandBuffer.release_temporary_rt is not supported; texture lifetime belongs to RenderGraphDescription");
-}
-
-void CommandBuffer::SetRenderTarget(RenderTargetHandle)
-{
-    throw std::logic_error("CommandBuffer.set_render_target is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
-void CommandBuffer::SetRenderTarget(RenderTargetHandle, RenderTargetHandle)
-{
-    throw std::logic_error("CommandBuffer.set_render_target_with_depth is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
-void CommandBuffer::ClearRenderTarget(bool, bool, float, float, float, float, float)
-{
-    throw std::logic_error("CommandBuffer.clear_render_target is not supported; use RenderGraph pass "
-                           "write_color/write_depth and set_clear to declare attachments and clear values");
-}
-
 void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::mat4 &worldMatrix,
                              const std::shared_ptr<InxMaterial> &material, int submeshIndex, int pass,
                              const DrawParameterBlock *parameters)
@@ -355,7 +246,7 @@ void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::ma
     if (pass != 0)
         throw std::out_of_range("draw_mesh currently exposes the material's primary pass only");
 
-    DrawMeshParams params;
+    DrawMeshCommand params;
     params.geometry = mesh->GetGeometrySnapshot();
     params.vertices = &params.geometry->vertices;
     params.indices = &params.geometry->indices;
@@ -373,8 +264,7 @@ void CommandBuffer::DrawMesh(const std::shared_ptr<InxMesh> &mesh, const glm::ma
         params.meshGeneration = AssetRegistry::Instance().GetAssetVersion(params.meshGuid);
     params.meshIndexFormat = mesh->GetIndexFormat();
     params.submeshIndex = submeshIndex;
-    params.pass = pass;
-    m_commands.push_back({RenderCommandType::DrawMesh, std::move(params)});
+    m_commands.push_back(std::move(params));
 }
 
 } // namespace infernux

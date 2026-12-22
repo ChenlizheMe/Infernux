@@ -75,6 +75,31 @@ def test_git_clone_preserves_authored_assets_without_private_runtime(tmp_path, m
     capabilities = source / "ProjectSettings/mcp_capabilities.json"
     capabilities.write_text('{"enabled": true}\n', encoding="utf-8")
 
+    probe = """
+import json, pathlib, sys
+from infernux.engine.engine import Engine
+from infernux.lib import LogLevel, RuntimeMode
+engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
+try:
+    engine.init_headless(sys.argv[1])
+    database = engine.get_asset_database()
+    database.refresh()
+    for meta in pathlib.Path(sys.argv[1]).rglob("*.meta"):
+        if "Library" in meta.parts: continue
+        document = json.loads(meta.read_text(encoding="utf-8"))
+        assert database.get_guid_from_path(str(meta)[:-5]) == document["metadata"]["guid"]["value"]
+finally:
+    engine.exit()
+"""
+    def scan(project):
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(project)], capture_output=True, text=True, encoding="utf-8", timeout=120
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    # The Hub seeds identity only. Publish the first importer's derived
+    # metadata before recording the authoring generation shared through Git.
+    scan(source)
     _git(source, "init", "-b", "main")
     _git(source, "add", ".")
     _git(source, "commit", "-m", "initial project")
@@ -105,26 +130,7 @@ def test_git_clone_preserves_authored_assets_without_private_runtime(tmp_path, m
         for path in directory.rglob("*")
         if path.is_file()
     }
-    probe = """
-import json, pathlib, sys
-from infernux.engine.engine import Engine
-from infernux.lib import LogLevel, RuntimeMode
-engine = Engine(LogLevel.Warn, RuntimeMode.Headless)
-try:
-    engine.init_headless(sys.argv[1])
-    database = engine.get_asset_database()
-    database.refresh()
-    for meta in pathlib.Path(sys.argv[1]).rglob("*.meta"):
-        if "Library" in meta.parts: continue
-        document = json.loads(meta.read_text(encoding="utf-8"))
-        assert database.get_guid_from_path(str(meta)[:-5]) == document["metadata"]["guid"]["value"]
-finally:
-    engine.exit()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", probe, str(clone)], capture_output=True, text=True, encoding="utf-8", timeout=120
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    scan(clone)
     changed = [str(path.relative_to(clone)) for path, before in assets.items() if path.read_bytes() != before]
     assert not changed, changed
     assert _git(clone, "status", "--porcelain") == ""

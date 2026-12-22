@@ -12,6 +12,8 @@ requires-python = ">=3.13,<3.14"
 license = "MIT"
 license-files = [
     "LICENSE",
+    "external/pybind11/LICENSE",
+    "external/zlib/LICENSE",
     "licenses/utf8proc/*.md",
     "python/infernux/resources/fonts/MapleMono-LICENSE.txt",
 ]
@@ -57,10 +59,12 @@ build-number = 3
 [tool.ruff]
 target-version = "py313"
 line-length = 120
-extend-exclude = ["*.pyi"]
 
 [tool.ruff.lint]
-select = ["E9", "F601", "F821", "F822", "F823"]
+select = ["E9", "F601", "F811", "F821", "F822", "F823", "F841", "B006", "B007", "UP034"]
+
+[tool.ruff.lint.per-file-ignores]
+"python/infernux/resources/shaders/**/*.py" = ["B007"]
 
 [tool.setuptools]
 py-modules = ["infernux_project_lock", "infernux_editor"]
@@ -78,6 +82,7 @@ infernux = [
     "*.so",
     "*.dylib",
     "lib/PlayerNativeContract.json",
+    "lib/InxPhyGpu.bin",
     "lib/InfernuxEditorProgress*",
     "**/_Infernux*.pyd",
     "**/_Infernux*.so",
@@ -90,8 +95,12 @@ infernux = [
     "resources/fonts/*.ttf",
     "resources/fonts/*.txt",
     "resources/pictures/*.png",
+    "resources/textures/noise/*.png",
+    "resources/textures/noise/*.txt",
     "diagnostics/schemas/*.json",
-    "resources/shaders/**/*",
+    "resources/shaders/*.py",
+    "resources/shaders/**/*.py",
+    "nn/slang/*.slang",
     "templates/project/*.txt",
     "templates/project/*.json",
     "resources/*.inxpkg",

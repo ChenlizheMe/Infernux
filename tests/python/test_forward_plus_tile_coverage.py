@@ -1,6 +1,5 @@
-"""Production Forward+ GLSL versus independent pixel-segment/sphere geometry."""
+"""Production Forward+ Slang versus independent pixel-segment/sphere geometry."""
 from pathlib import Path
-import re
 import struct
 
 import numpy as np
@@ -12,12 +11,15 @@ from infernux.lib import _Infernux
 @pytest.fixture(scope="module")
 def light_grid(engine):
     source = (Path(__file__).resolve().parents[2] /
-              "cpp/infernux/function/renderer/lighting/ForwardPlusLightGrid.cpp").read_text(encoding="utf-8")
-    match = re.search(r'ForwardPlusLightGrid::ShaderSource\(\).*?R"glsl\((.*?)\)glsl";', source, re.S)
-    assert match is not None
-    code = _Infernux._compile_compute_glsl_batch({"grid": match[1]}, "test-forward-plus-coverage")["grid"]
+              "cpp/infernux/function/renderer/shaders/forward_plus_grid.slang").read_text(encoding="utf-8")
+    shader = source.replace("ConstantBuffer<ForwardPlusGridConstants> pc;",
+                            "[[vk::push_constant]] ConstantBuffer<ForwardPlusGridConstants> pc;")
+    compiled = _Infernux._compile_shader_program(shader, "<test-forward-plus-coverage>", "light_grid", targets=["spirv"])
+    entry = compiled["targets"][0]["entries"][0]
     host = engine._acquire_compute_host()
-    kernel = host.create_kernel(code, buffer_binding_count=3, push_constant_bytes=112)
+    kernel = host._create_kernel_from_compiler(
+        bytes(entry["code"]), [(0, "read_only_storage"), (1, "storage"), (2, "storage")],
+        push_constant_bytes=112, entry_point=entry["name"], target="spirv")
     state = [host, kernel]
     yield state
     kernel.wait()
@@ -48,7 +50,7 @@ def _projection(kind, width, height):
     return projection
 
 
-def _dispatch(grid, matrix, lights, width, height, domain=1, count=None):
+def _dispatch(grid, matrix, lights, width, height, domain=1, count=None, spot_directions=()):
     host, kernel = grid
     count = len(lights) if count is None else count
     nx, ny = (width+15)//16, (height+15)//16
@@ -63,6 +65,8 @@ def _dispatch(grid, matrix, lights, width, height, domain=1, count=None):
         floats[:4] = (*center, radius)
         floats[19], floats[23] = area
         entry[24:28] = (light_type, 0xFFFFFFFF, 0, affects)
+    for index, direction in spot_directions:
+        entries[index].view(np.float32)[4:8] = direction
     arrays = [canonical, np.full((nx*ny+1)*4, 0xBAD, np.uint32),
               np.full(nx*ny*words, 0xFFFFFFFF, np.uint32)]
     push = struct.pack("<20f8I", *np.asarray(matrix, np.float32).flatten(order="F"),
@@ -97,6 +101,26 @@ def test_known_off_axis_light_keeps_affected_tile(light_grid):
     masks = _dispatch(light_grid, matrix, [light], 2048, 2048)
     assert masks[64, 119, 0] == 1, "Forward+ rejected a pixel segment intersecting the light sphere"
     assert masks[64, 0, 0] == 0, "A disjoint tile must still be culled"
+
+
+@pytest.mark.parametrize("half_angle", [0.03, 0.34, 1.45])
+def test_spot_grid_keeps_cone_rim_and_culls_behind_apex(light_grid, half_angle):
+    width = height = 256
+    center = np.array([0., 0., 0.5])
+    radius = 0.85
+    light = (center, radius, 2, 1, (0, 0))
+    cosine = np.cos(half_angle)
+    masks = _dispatch(light_grid, np.eye(4), [light], width, height,
+                      spot_directions=[(0, (1, 0, 0, cosine))])
+    assert masks[8, 3, 0] == 0  # A sphere of this radius would include this tile.
+    azimuth = np.linspace(0, 2 * np.pi, 128, endpoint=False)
+    rim = np.stack((np.full_like(azimuth, cosine), np.sin(half_angle) * np.cos(azimuth),
+                    np.sin(half_angle) * np.sin(azimuth)), axis=-1)
+    samples = center + radius * np.linspace(.01, .9999, 80)[:, None, None] * rim
+    pixels = ((samples[..., :2] + 1) * np.array([width, height]) / 2).astype(int)
+    xs, ys = pixels[..., 0] // 16, pixels[..., 1] // 16
+    in_depth = (samples[..., 2] >= 0) & (samples[..., 2] <= 1)
+    assert np.all(masks[ys[in_depth], xs[in_depth], 0] == 1)
 
 
 @pytest.mark.parametrize("scale", [.01, 1, 1000])

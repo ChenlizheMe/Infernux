@@ -47,7 +47,8 @@ class VerifiedFile
             throw std::out_of_range("verified file read exceeds its content");
         m_source->ReadAt(offset, output, bytes);
     }
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS)
     std::pair<uint64_t, uint64_t> Identity() const
     {
         return m_identity;
@@ -71,7 +72,7 @@ class VerifiedFile
     {
 #ifdef INX_PLATFORM_WINDOWS
         m_identity = m_source->Identity();
-#elif defined(INX_PLATFORM_LINUX)
+#elif defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) || defined(INX_PLATFORM_MACOS)
         m_identity = m_source->InspectRevision().identity;
 #endif
     }
@@ -80,7 +81,8 @@ class VerifiedFile
     uint64_t m_bytes;
     std::shared_ptr<FileInput> m_source;
     std::shared_ptr<void> m_anchors;
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS)
     std::pair<uint64_t, uint64_t> m_identity;
 #endif
 };

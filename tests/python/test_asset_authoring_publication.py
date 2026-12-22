@@ -51,3 +51,50 @@ def test_debounced_asset_save_writes_latest_resource(tmp_path, monkeypatch, mode
     assert AssetManager.flush_scheduled_saves(str(path), force=mode != "next_flush")
     assert AnimationTimeline.load(str(path)).duration == 7.0
     assert not AssetManager.flush_scheduled_saves(str(path), force=True)
+
+
+def test_idle_asset_inspector_does_not_resolve_filesystem_paths(monkeypatch):
+    import infernux.core.assets as assets_module
+
+    monkeypatch.setattr(AssetManager, "_scheduled_saves", {})
+    monkeypatch.setattr(AssetManager, "_pending_document_write_records", {})
+
+    def resolve_unexpectedly(_path):
+        pytest.fail("An idle Inspector must not issue filesystem path queries")
+
+    monkeypatch.setattr(assets_module, "path_key", resolve_unexpectedly)
+    assert AssetManager.flush_scheduled_saves("Assets/Idle.mat") is False
+
+
+def test_inspector_flush_retains_the_exact_pending_write_receipt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from infernux.engine.path_utils import path_key
+
+    path = str(tmp_path / "Pending.mat")
+    ticket = object()
+    monkeypatch.setattr(AssetManager, "_scheduled_saves", {})
+    monkeypatch.setattr(AssetManager, "_pending_document_write_records", {
+        path_key(path): [SimpleNamespace(ticket=ticket)],
+    })
+    assert AssetManager.flush_scheduled_saves(path) is ticket
+
+
+def test_asset_inspector_and_logging_use_host_state_without_a_viewed_world(monkeypatch):
+    from types import SimpleNamespace
+
+    import infernux.lib as lib
+    from infernux.application import Application
+    from infernux.engine import runtime_dispatch
+
+    runtime = SimpleNamespace(data_assets={}, epoch=object())
+    engine = SimpleNamespace(_world_runtimes={2: runtime})
+    manager = SimpleNamespace(_current_runtime_world_id=0, _authoring_runtime_world_id=1)
+    monkeypatch.setattr(Application, "_current_engine", staticmethod(lambda: engine))
+    monkeypatch.setattr(lib, "SceneManager", SimpleNamespace(instance=lambda: manager))
+
+    assert AssetManager._runtime_data_asset_cache() is None
+    assert runtime_dispatch.current_runtime_epoch() is runtime_dispatch._current_epoch
+
+    manager._current_runtime_world_id = 2
+    assert AssetManager._runtime_data_asset_cache() is runtime.data_assets
+    assert runtime_dispatch.current_runtime_epoch() is runtime.epoch

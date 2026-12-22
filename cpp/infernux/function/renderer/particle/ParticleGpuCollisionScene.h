@@ -2,15 +2,24 @@
 
 #include "ParticleRuntimeApi.h"
 
+#include <core/math/Bvh.h>
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+namespace infernux::rhi
+{
+class ComputeBuffer;
+}
 
 namespace infernux::particle
 {
@@ -22,6 +31,9 @@ enum class GpuParticleColliderType : uint32_t
     Capsule = 2,
     Mesh = 3,
     Terrain = 4,
+    Cylinder = 5,
+    NativeHull = 6,
+    DeviceMesh = 7,
 };
 
 enum GpuParticleColliderFlags : uint32_t
@@ -62,6 +74,7 @@ struct alignas(16) GpuParticleColliderRecord
     std::array<float, 4> previousWorldAabbMax{};
     std::array<uint32_t, 4> metadata{};
     std::array<uint32_t, 4> identity{};
+    std::array<uint32_t, 4> lifetime{}; // Full Collider generation low/high, reserved zero.
 };
 
 struct alignas(16) GpuParticleCollisionSceneHeader
@@ -76,14 +89,6 @@ struct alignas(16) GpuParticleCollisionSceneHeader
     std::array<uint32_t, 4> topology{};
 };
 
-struct alignas(16) GpuParticleCollisionBvhNode
-{
-    std::array<float, 4> boundsMin{};
-    std::array<float, 4> boundsMax{};
-    /// Internal: left/right node, count=0. Leaf: first index/count, left/right unused.
-    std::array<uint32_t, 4> metadata{};
-};
-
 struct GpuParticleCollisionMeshGeometry
 {
     uint64_t identity = 0;
@@ -91,11 +96,61 @@ struct GpuParticleCollisionMeshGeometry
     std::vector<uint32_t> indices;
 };
 
+/// Only immutable publication identity participates in history matching. A leaf
+/// ordinal can move during repacking; neither its index nor a hash is an identity.
+struct GpuParticleCollisionRowKey
+{
+    uint64_t colliderId = 0, colliderGeneration = 0;
+    uint32_t subShapeId = 0;
+    uint32_t subShapeBits = 0;
+    std::uintptr_t geometryIdentity = 0;
+
+    [[nodiscard]] bool operator==(const GpuParticleCollisionRowKey &other) const noexcept
+    {
+        return std::tie(colliderId, colliderGeneration, subShapeId, subShapeBits, geometryIdentity) ==
+               std::tie(other.colliderId, other.colliderGeneration, other.subShapeId, other.subShapeBits,
+                        other.geometryIdentity);
+    }
+    [[nodiscard]] bool operator<(const GpuParticleCollisionRowKey &other) const noexcept
+    {
+        return std::tie(colliderId, colliderGeneration, subShapeId, subShapeBits, geometryIdentity) <
+               std::tie(other.colliderId, other.colliderGeneration, other.subShapeId, other.subShapeBits,
+                        other.geometryIdentity);
+    }
+};
+
+/// Completed, frozen output of the common physics query/export work. Numeric
+/// transforms, material and broadphase data stay on the device. The particle
+/// submission copies these values into its existing collision tables.
+struct GpuParticleCollisionDevicePayload
+{
+    std::shared_ptr<rhi::ComputeBuffer> records;
+    std::shared_ptr<rhi::ComputeBuffer> header;
+    std::shared_ptr<rhi::ComputeBuffer> gridOffsets;
+    std::shared_ptr<rhi::ComputeBuffer> gridRefs;
+    std::shared_ptr<const void> retained;
+    uint32_t rowCount = 0;
+    uint32_t staticCount = 0;
+    uint32_t gridRefCount = 0;
+    uint64_t revision = 0;
+    uint64_t topologyRevision = 0;
+    uint64_t worldId = 0, simulationEpoch = 0;
+    // Same shared cold-word buffer and exact range owner as the publication.
+    // Raw particle readers retain this owner through their real submission.
+    std::shared_ptr<rhi::ComputeBuffer> geometry;
+    std::shared_ptr<const void> geometryLease;
+    std::vector<std::pair<uint64_t, uint64_t>> geometryWordRanges;
+    std::vector<GpuParticleCollisionRowKey> rows;
+    std::shared_ptr<const void> sourcePublication;
+    bool sourcePublicationStationary = false;
+};
+
 struct GpuParticleCollisionSceneSnapshot
 {
     uint64_t revision = 0;
     uint64_t topologyRevision = 0;
     bool replaceMeshTopology = false;
+    std::shared_ptr<const GpuParticleCollisionDevicePayload> device;
     std::vector<GpuParticleColliderRecord> staticColliders;
     std::vector<GpuParticleColliderRecord> dynamicColliders;
     std::vector<GpuParticleCollisionMeshGeometry> meshGeometries;
@@ -133,6 +188,15 @@ class ParticleGpuCollisionScene
     /// Report the actual submission result, not completion of command recording.
     /// A rejected submission keeps all prepared data available for the next frame.
     INFERNUX_PARTICLE_RUNTIME_API void NotifySubmission(bool submitted) noexcept;
+    /// The manager retires this owner against the real particle submission's
+    /// completion, since raw transfer reads are not ComputeBuffer readers.
+    /// Capture also when no upload is pending: kernels still read cold geometry.
+    INFERNUX_PARTICLE_RUNTIME_API void CaptureDeviceConsumer();
+    [[nodiscard]] const std::vector<std::shared_ptr<const GpuParticleCollisionDevicePayload>> &
+    RecordedDeviceConsumers() const noexcept
+    {
+        return m_recordedDeviceConsumers;
+    }
 
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool IsValid() const noexcept;
     [[nodiscard]] bool HasPendingUpload() const noexcept
@@ -175,10 +239,8 @@ class ParticleGpuCollisionScene
     {
         return m_gridColliderIndexBuffer;
     }
-    [[nodiscard]] rhi::BufferHandle MeshVertexBuffer() const noexcept
-    {
-        return m_meshVertexBuffer;
-    }
+    /// Binding4 raw words: old Mesh float4 vertices or native immutable Hull recipe.
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle MeshVertexBuffer() const noexcept;
     [[nodiscard]] rhi::BufferHandle MeshIndexBuffer() const noexcept
     {
         return m_meshIndexBuffer;
@@ -209,6 +271,7 @@ class ParticleGpuCollisionScene
     }
 
   private:
+    bool GrowDeviceUploadCapacity(uint32_t rows);
     rhi::Device *m_device = nullptr;
     rhi::BufferHandle m_headerBuffer;
     rhi::BufferHandle m_colliderBuffer;
@@ -242,8 +305,10 @@ class ParticleGpuCollisionScene
     std::vector<uint32_t> m_stagedGridColliderIndices;
     std::vector<std::array<float, 4>> m_stagedMeshVertices;
     std::vector<uint32_t> m_stagedMeshIndices;
-    std::vector<GpuParticleCollisionBvhNode> m_stagedMeshBvhNodes;
+    std::vector<spatial::BvhNode> m_stagedMeshBvhNodes;
     std::unordered_map<uint64_t, std::array<uint32_t, 4>> m_stagedGeometryByIdentity;
+    std::shared_ptr<const GpuParticleCollisionDevicePayload> m_stagedDevicePayload;
+    std::vector<std::shared_ptr<const GpuParticleCollisionDevicePayload>> m_recordedDeviceConsumers;
     bool m_pendingStaticUpload = false;
     bool m_pendingDynamicUpload = false;
     bool m_pendingTopologyUpload = false;
@@ -254,7 +319,7 @@ static_assert(sizeof(GpuParticleAffineTransform) == 48);
 static_assert(offsetof(GpuParticleAffineTransform, row0) == 0);
 static_assert(offsetof(GpuParticleAffineTransform, row1) == 16);
 static_assert(offsetof(GpuParticleAffineTransform, row2) == 32);
-static_assert(sizeof(GpuParticleColliderRecord) == 336);
+static_assert(sizeof(GpuParticleColliderRecord) == 352);
 static_assert(offsetof(GpuParticleColliderRecord, colliderToWorld) == 0);
 static_assert(offsetof(GpuParticleColliderRecord, worldToCollider) == 48);
 static_assert(offsetof(GpuParticleColliderRecord, previousWorldToCollider) == 96);
@@ -270,7 +335,7 @@ static_assert(offsetof(GpuParticleColliderRecord, previousWorldAabbMin) == 272);
 static_assert(offsetof(GpuParticleColliderRecord, previousWorldAabbMax) == 288);
 static_assert(offsetof(GpuParticleColliderRecord, metadata) == 304);
 static_assert(offsetof(GpuParticleColliderRecord, identity) == 320);
+static_assert(offsetof(GpuParticleColliderRecord, lifetime) == 336);
 static_assert(sizeof(GpuParticleCollisionSceneHeader) == 64);
-static_assert(sizeof(GpuParticleCollisionBvhNode) == 48);
 
 } // namespace infernux::particle

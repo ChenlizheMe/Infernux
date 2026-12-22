@@ -12,8 +12,9 @@ namespace infernux
 {
 namespace rhi
 {
+class Device;
 class RenderTexture;
-}
+} // namespace rhi
 
 /**
  * @brief Camera projection mode
@@ -194,6 +195,14 @@ class Camera : public Component
     void SetRect(const glm::vec4 &rect);
     [[nodiscard]] glm::vec4 GetPixelRect() const;
     void SetPixelRect(const glm::vec4 &rect);
+    [[nodiscard]] uint32_t GetOutputWidth() const
+    {
+        return static_cast<uint32_t>(GetOutputDimensions().x);
+    }
+    [[nodiscard]] uint32_t GetOutputHeight() const
+    {
+        return static_cast<uint32_t>(GetOutputDimensions().y);
+    }
     [[nodiscard]] uint32_t GetPixelWidth() const;
     [[nodiscard]] uint32_t GetPixelHeight() const;
     [[nodiscard]] bool HasCustomAspectRatio() const
@@ -246,7 +255,7 @@ class Camera : public Component
     }
     void SetCullingMask(uint32_t mask)
     {
-        m_cullingMask = mask;
+        SetPresentationValue(m_cullingMask, decltype(m_cullingMask)(mask));
     }
 
     /// Imported outputs persist by GUID; anonymous runtime allocations do not.
@@ -291,6 +300,8 @@ class Camera : public Component
             return {};
         return HasTargetTexture() ? m_targetTexture : m_memoryOutputTexture;
     }
+    /// Renderer-owned allocation; both devices use the same camera target policy.
+    void PrepareMemoryOutput(rhi::Device &device);
 
     // ========================================================================
     // Clear flags & background color
@@ -314,7 +325,7 @@ class Camera : public Component
     }
     void SetDithering(bool enabled)
     {
-        m_dithering = enabled;
+        SetPresentationValue(m_dithering, decltype(m_dithering)(enabled));
     }
 
     [[nodiscard]] bool GetStopNaNs() const
@@ -323,7 +334,7 @@ class Camera : public Component
     }
     void SetStopNaNs(bool enabled)
     {
-        m_stopNaNs = enabled;
+        SetPresentationValue(m_stopNaNs, decltype(m_stopNaNs)(enabled));
     }
 
     // ========================================================================
@@ -346,6 +357,7 @@ class Camera : public Component
     void ResetHistory()
     {
         ++m_temporalHistoryRevision;
+        NotifyPresentationChanged();
     }
     [[nodiscard]] uint64_t GetTemporalHistoryRevision() const
     {
@@ -364,7 +376,7 @@ class Camera : public Component
     }
     void SetInvertCulling(bool invert)
     {
-        m_invertCulling = invert;
+        SetPresentationValue(m_invertCulling, decltype(m_invertCulling)(invert));
     }
 
     /// @brief Get projection matrix
@@ -412,6 +424,7 @@ class Camera : public Component
     void InvalidateOutput();
     void UpdateProjectionMatrix() const;
     [[nodiscard]] glm::vec2 GetOutputDimensions() const;
+    [[nodiscard]] glm::uvec4 GetRasterRect() const;
     void RefreshViewportAspect();
     [[nodiscard]] glm::dmat4 BuildProjectionMatrix(double aspect) const;
     [[nodiscard]] const glm::dmat4 &GetInverseRayProjection(float aspect) const;

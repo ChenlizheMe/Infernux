@@ -1,9 +1,12 @@
 #pragma once
 
+#include "RhiBuffer.h"
 #include "RhiComputeQueue.h"
 #include "RhiDevice.h"
 #include <functional>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace infernux::rhi
 {
@@ -15,6 +18,7 @@ struct ComputeHostServices
     size_t leases = 0;
     std::function<void()> collect;
     std::function<GpuQueuePressure()> framePressure;
+    std::vector<std::shared_ptr<BufferResource>> readbackPool;
 };
 
 /// Borrowed engine services. Resources copy this view, not an acquired lease.
@@ -85,6 +89,10 @@ class ComputeHost
     [[nodiscard]] const std::shared_ptr<DeviceLifetime> &GetLifetime() const noexcept
     {
         return m_lifetime;
+    }
+    [[nodiscard]] const std::shared_ptr<ComputeHostServices> &GetServices() const noexcept
+    {
+        return m_services;
     }
 
     Device &device;

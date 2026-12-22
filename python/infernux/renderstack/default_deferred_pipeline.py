@@ -7,11 +7,10 @@ followed by a fullscreen lighting pass, then transparent forward pass.
 
 Private GBuffer layout (MRT)::
 
-    Slot 0 — Base Color         (RGBA16_SFLOAT)
-    Slot 1 — World Normals      (RGBA16_SFLOAT, alpha = smoothness)
-    Slot 2 — Material Params    (RGBA16_SFLOAT, alpha = shadingParam0)
-    Slot 3 — Emission           (RGBA16_SFLOAT)
-    Slot 4 — Object Metadata    (RGBA32_UINT: layer, model, receive shadows, reserved)
+    Slot 0 — Base color and metallic (RGBA16_SFLOAT)
+    Slot 1 — Octahedral normal, footprint-filtered PBR roughness and AO (RGBA16_SFLOAT)
+    Slot 2 — Emission and specular strength (RGBA16_SFLOAT)
+    Slot 3 — Surface ID and two packed model scalars (RG32_UINT)
     Depth  — Scene depth        (D32_SFLOAT)
 
 The public ``normal`` PassResult is generated only when requested. Its RGB is
@@ -23,7 +22,7 @@ Topology::
 
     ShadowCasterPass → GBufferPass → after_gbuffer
     → DeferredLightingPass → DeferredForwardFallbackPass → after_opaque
-    → SkyboxPass → after_sky
+    → SkyboxPass → after_sky → TAA (when enabled)
     → TransparentPass (Forward+) → after_transparent
     → [post-process injection points]
 
@@ -36,7 +35,7 @@ Usage::
     This pipeline requires the engine to support:
     - MRT (multiple render targets) — already supported
     - Depth buffer as shader input — now supported
-    - Deferred lighting shader (``deferred_lighting.frag``)
+    - Deferred lighting program (``infernux/internal/deferred_lighting``)
 
     Deferred lighting uses the same camera-local light, shadow, layer-mask,
     and Forward+ tile data as the built-in Forward+ path.
@@ -47,6 +46,10 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
+from infernux.renderstack._forward_indirect import add_sun_shadow_mask
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
+from infernux.renderstack.default_ray_tracer import DefaultRayTracer
+from infernux.renderstack.ray_tracer import RayTracer
 from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack.geometry_buffers import geometry_buffer
 from infernux.renderstack._platform_quality import effective_shadow_resolution
@@ -55,26 +58,23 @@ from infernux.renderstack._pipeline_common import (
     COLOR_TEXTURE,
     LIGHT_LIST_BUFFER,
     DEPTH_TEXTURE,
-    DEFERRED_GBUFFER_CLEAR_COLOR,
     DEFERRED_LIGHTING_CLEAR_COLOR,
-    GBUFFER_ALBEDO_TEXTURE,
-    GBUFFER_EMISSION_TEXTURE,
-    GBUFFER_MATERIAL_TEXTURE,
-    GBUFFER_NORMAL_TEXTURE,
-    GBUFFER_OBJECT_TEXTURE,
     NORMAL_TEXTURE,
     SHADOW_MAP_TEXTURE,
+    SURFACE_RECORDS_BUFFER,
     add_normal_buffer_pass,
     add_shadow_caster_pass,
     add_skybox_pass,
-    add_standard_post_process_section,
     add_transparent_pass,
+    draw_deferred_geometry,
     create_deferred_gbuffer,
     create_main_scene_targets,
     draw_deferred_lighting,
     opaque_queue_range,
     result_resources,
+    write_deferred_gbuffer,
 )
+from infernux.renderstack._temporal_aa import add_temporal_aa
 
 if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
@@ -85,7 +85,7 @@ class DeferredMSAA(IntEnum):
     OFF = 1
 
 
-class DefaultDeferredPipeline(RenderPipeline):
+class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
     """Standard deferred rendering pipeline.
 
     Uses GBuffer multi-target rendering to separate geometry and lighting,
@@ -104,6 +104,14 @@ class DefaultDeferredPipeline(RenderPipeline):
 
     ``before_post_process`` / ``after_post_process`` are automatically
     inserted by ``graph.screen_ui_section()``.
+
+    ``global_illumination`` enables diffuse indirect light. With GI active,
+    ``ray_quality`` sets the diffuse tracing rate.
+    At zero GI saturation, bounced light keeps its luminance and takes on the
+    receiver's color. SSAO runs independently when enabled, and always guides GI
+    reconstruction. Strength and contrast apply to the indirect lighting.
+    Light transport samples stay on their native grid through reconstruction.
+    Lighting resolves them against the full-resolution surface.
     """
 
     name: str = "Default Deferred"
@@ -118,11 +126,33 @@ class DefaultDeferredPipeline(RenderPipeline):
         tooltip="Shadow map resolution (width & height)",
         header="Shadows",
     )
+    temporal_aa: bool = serialized_field(
+        default=True,
+        tooltip="Temporal anti-aliasing. Always enabled while ray-traced GI is active.",
+        header="Anti-Aliasing",
+    )
+
+    def __init__(self, ray_tracer: RayTracer | None = None):
+        super().__init__()
+        self._ray_tracer = DefaultRayTracer() if ray_tracer is None else ray_tracer
+
+    @property
+    def ray_tracer(self) -> RayTracer:
+        return self._ray_tracer
+
+    @ray_tracer.setter
+    def ray_tracer(self, value: RayTracer) -> None:
+        self._ray_tracer = value
+        self._standalone_graphs.clear()
+        self._standalone_rejected_textures.clear()
+        self._standalone_desc = None
+        if self._render_stack is not None:
+            self._render_stack.invalidate_graph()
 
     @geometry_buffer(NORMAL_TEXTURE, dependencies={DEPTH_TEXTURE})
     def _provide_deferred_normal(self, context):
-        # The GBuffer normal's alpha stores smoothness. Replaying the same
-        # visible geometry publishes the public normal's 0/1 coverage alpha.
+        # The material frame stores octahedral normals with roughness and AO.
+        # This provider publishes the display-oriented normal with coverage.
         return add_normal_buffer_pass(
             context.graph,
             source=context.source,
@@ -142,14 +172,17 @@ class DefaultDeferredPipeline(RenderPipeline):
 
             ShadowCaster → GBuffer (MRT) → after_gbuffer
             → DeferredLighting → Deferred Forward+ Fallback → after_opaque
-            → Skybox → after_sky
+            → Skybox → after_sky → TAA (when enabled)
             → Transparent (forward) → after_transparent
         """
         # Deferred pipeline does not support MSAA on GBuffer
         if graph.set_msaa_samples(1) != 1:
             raise ValueError("Default Deferred requires a single-sample Camera target")
+        temporal_aa = self.global_illumination or self.temporal_aa
+        graph._builtin_anti_aliasing = True
 
-        shadow_res = effective_shadow_resolution(self.shadow_resolution)
+        quality_name = getattr(self.ray_quality, "name", "") if self.global_illumination else ""
+        shadow_res = effective_shadow_resolution(self.shadow_resolution, quality_name)
 
         # ---- GBuffer textures (MRT) ----
         create_main_scene_targets(
@@ -157,83 +190,91 @@ class DefaultDeferredPipeline(RenderPipeline):
             shadow_resolution=shadow_res,
             msaa_samples=1,
         )
-        create_deferred_gbuffer(graph)
+        surface = create_deferred_gbuffer(graph)
+        geometry_queues = opaque_queue_range()
+        geometry_sort = "front_to_back"
 
         # ---- Pass 0: Shadow casters ----
         add_shadow_caster_pass(graph)
 
         # ---- Pass 1: GBuffer (opaque geometry → MRT) ----
         with graph.add_pass("GBufferPass") as p:
-            p.write_color(GBUFFER_ALBEDO_TEXTURE, slot=0)
-            p.write_color(GBUFFER_NORMAL_TEXTURE, slot=1)
-            p.write_color(GBUFFER_MATERIAL_TEXTURE, slot=2)
-            p.write_color(GBUFFER_EMISSION_TEXTURE, slot=3)
-            p.write_color(GBUFFER_OBJECT_TEXTURE, slot=4)
-            p.write_depth(DEPTH_TEXTURE)
-            p.set_clear(
-                color=DEFERRED_GBUFFER_CLEAR_COLOR,
-                depth=0.0,
-            )
-            p.draw_renderers(
-                queue_range=opaque_queue_range(),
-                sort_mode="front_to_back",
-                material_pass="gbuffer",
-                material_filter="deferred_compatible",
-            )
+            write_deferred_gbuffer(p, surface)
+            draw_deferred_geometry(p, DEPTH_TEXTURE, geometry_queues, geometry_sort, "gbuffer")
 
         geometry_buffers = {
+            **surface,
             "color": graph.get_texture(COLOR_TEXTURE),
-            "base_color": graph.get_texture(GBUFFER_ALBEDO_TEXTURE),
             "depth": graph.get_texture(DEPTH_TEXTURE),
             "shadow_map": graph.get_texture(SHADOW_MAP_TEXTURE),
-            "material": graph.get_texture(GBUFFER_MATERIAL_TEXTURE),
-            "emission": graph.get_texture(GBUFFER_EMISSION_TEXTURE),
-            "object": graph.get_texture(GBUFFER_OBJECT_TEXTURE),
         }
         if LIGHT_LIST_BUFFER in self._required_geometry_buffers(graph):
             geometry_buffers[LIGHT_LIST_BUFFER] = graph.create_view_light_list()
+        plan_ray_reprojection = (
+            self.global_illumination
+            and type(self.ray_tracer).build is DefaultRayTracer.build
+        )
         current = self.geometry_stage(
             graph,
             "gbuffer",
             buffers=geometry_buffers,
-            queue_range=opaque_queue_range(),
+            queue_range=geometry_queues,
+            sort_mode=geometry_sort,
             clear=True,
+            materialize_requirements=not plan_ray_reprojection,
         )
+        raw_gbuffer = current
+        # Plan ray surface reprojection ahead of geometry-buffer requirements and
+        # the Sun shadow mask when GI is active so Ray Surface Replay seeds motion,
+        # Ray Surface Witness fuses reprojection, and Sun Shadow Temporal avoids raster motion.
+        if plan_ray_reprojection:
+            raw_gbuffer.sample("ray_surface_reprojection")
+            for semantic in sorted(graph.geometry_buffer_requirements):
+                raw_gbuffer.sample(semantic)
+        # Every lit pass reads the Sun's screen shadow mask through the per-view lighting bindings.
+        sun_shadow = add_sun_shadow_mask(graph, raw_gbuffer, quality_name=quality_name)
+        lit_reads = (sun_shadow,)
 
         with graph.pass_result(current):
             resources = result_resources(current)
             graph.injection_point("after_gbuffer", resources=resources)
             graph.effects(
                 "after_gbuffer", scope="stage", display_name="After GBuffer",
-                inputs=resources, outputs=resources,
+                inputs=resources, outputs=resources - {SURFACE_RECORDS_BUFFER, LIGHT_LIST_BUFFER, "ray_primary_surface"},
                 capabilities={"fullscreen", "multiple_render_targets"},
             )
             current = graph.current_pass_result
 
-        # ---- Pass 2: Deferred lighting (fullscreen) ----
-        with graph.add_pass("DeferredLightingPass") as p:
-            p.write_color(COLOR_TEXTURE)
-            p.set_clear(color=DEFERRED_LIGHTING_CLEAR_COLOR)
-            draw_deferred_lighting(
-                p, albedo=GBUFFER_ALBEDO_TEXTURE, normal=GBUFFER_NORMAL_TEXTURE,
-                material=GBUFFER_MATERIAL_TEXTURE, emission=GBUFFER_EMISSION_TEXTURE,
-                object_data=GBUFFER_OBJECT_TEXTURE, depth=DEPTH_TEXTURE,
-            )
-
-        # Opaque shading models are Deferred-compatible by default. Models
-        # that explicitly declare Unsupported [Deferred] skip the GBuffer and
-        # render here with the camera's Forward+ light list while sharing the
-        # same scene color/depth. This is a real topology fallback, not an
-        # error-material substitution inside GBufferPass.
-        with graph.add_pass("DeferredForwardFallbackPass") as p:
-            p.write_color(COLOR_TEXTURE)
-            p.write_depth(DEPTH_TEXTURE)
-            p.draw_renderers(
-                queue_range=opaque_queue_range(),
-                sort_mode="front_to_back",
-                material_pass="forward_plus",
-                material_filter="deferred_unsupported",
-            )
+        frame = None
+        if self.global_illumination:
+            ctx = self._ray_context(graph, current, raw_gbuffer)
+            frame = self.ray_tracer.build(ctx)
+            ctx.shade_deferred(frame, graph.get_texture(COLOR_TEXTURE),
+                               name="Ray Scene Color" if frame.scene_color is not None else "DeferredLightingPass")
+        else:
+            visibility = raw_gbuffer.sample("ambient_visibility") if self.ssao else None
+            with graph.add_pass("DeferredLightingPass") as p:
+                p.read(sun_shadow)
+                p.write_color(COLOR_TEXTURE)
+                p.set_clear(color=DEFERRED_LIGHTING_CLEAR_COLOR)
+                draw_deferred_lighting(
+                    p, current.snapshot, visibility=visibility, strength=self.ssao_strength,
+                    contrast=self.ssao_contrast, min_visibility=self.ssao_min_visibility,
+                    contact_offset=self.ssao_contact_offset,
+                )
+        whole_scene = frame is not None and frame.scene_color is not None
+        if not whole_scene:
+            with graph.add_pass("DeferredForwardFallbackPass") as p:
+                for texture in lit_reads:
+                    p.read(texture)
+                p.write_color(COLOR_TEXTURE)
+                p.write_depth(DEPTH_TEXTURE)
+                p.draw_renderers(
+                    queue_range=opaque_queue_range(),
+                    sort_mode="front_to_back",
+                    material_pass="forward_plus",
+                    material_filter="deferred_unsupported",
+                )
 
         opaque_buffers = {"color": graph.get_texture(COLOR_TEXTURE)}
         if current.has(NORMAL_TEXTURE):
@@ -260,7 +301,8 @@ class DefaultDeferredPipeline(RenderPipeline):
             current = graph.current_pass_result
 
         # ---- Pass 3: Skybox ----
-        add_skybox_pass(graph)
+        if not whole_scene:
+            add_skybox_pass(graph)
         current = graph.derive_pass_result("sky", current, {"color": graph.get_texture(COLOR_TEXTURE)})
         with graph.pass_result(current):
             resources = result_resources(current)
@@ -271,8 +313,9 @@ class DefaultDeferredPipeline(RenderPipeline):
             )
             current = graph.current_pass_result
 
-        # ---- Pass 4: Transparent objects (Forward+ rendering) ----
-        add_transparent_pass(graph, material_pass="forward_plus")
+        if temporal_aa:
+            add_temporal_aa(graph, current)
+        add_transparent_pass(graph, material_pass="forward_plus", reads=lit_reads)
         current = graph.derive_pass_result(
             "transparent", current, {"color": graph.get_texture(COLOR_TEXTURE)}
         )
@@ -286,8 +329,7 @@ class DefaultDeferredPipeline(RenderPipeline):
             )
             current = graph.current_pass_result
 
-        # ---- Camera UI + post-process + Screen UI tail ----
         with graph.pass_result(current):
-            add_standard_post_process_section(graph, current)
+            graph.screen_ui_section(resources=result_resources(current))
 
         graph.set_output(COLOR_TEXTURE)

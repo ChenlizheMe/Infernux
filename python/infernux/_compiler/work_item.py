@@ -6,17 +6,17 @@ from __future__ import annotations
 
 import ast
 import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import inspect
 import os
 import symtable
-import textwrap
+from types import FunctionType
 
 import numpy as np
 
-from .kernel_contract import (execution_domain, implicit_receiver_attribute,
+from .kernel_contract import (_INDEX_NAMES, execution_domain, implicit_receiver_attribute,
     implicit_receiver_name, receiver_field_names, receiver_issue, ARRAY_DTYPES)
-from .taichi.compile_inputs import snapshot_compilation_values
+from .compile_inputs import _snapshot, snapshot_compilation_values
 
 
 def _kernel_qualified_name(function) -> str:
@@ -132,40 +132,99 @@ class _ReceiverLowering(ast.NodeTransformer):
         return node
 
 
-def _function_definition(value, *, kind: str) -> ast.FunctionDef:
-    if value.__closure__:
-        raise TypeError(f"{kind} cannot capture Python closure values")
-    source = _function_source(value)
-    tree = ast.parse(source)
-    definition = next(
-        (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))),
-        None,
-    )
-    if not isinstance(definition, ast.FunctionDef):
-        raise TypeError(f"{kind} must be a synchronous Python function")
-    definition.decorator_list = []
+@dataclass(frozen=True, slots=True)
+class SourceOrigin:
+    path: str
+    source: str
+    line_offset: int
+    function: str
+
+
+def _parse_function_source(source):
+    """Parse an original indented block without changing its source columns."""
+    indented = source.startswith((' ', '\t'))
+    tree = ast.parse('if True:\n' + source if indented else source)
+    body = tree.body[0].body if indented else tree.body
+    definition = next((node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if indented and definition is not None:
+        ast.increment_lineno(definition, -1)
     return definition
 
 
-def _function_source(value) -> str:
+def _function_definition(value, *, kind: str):
+    if value.__closure__:
+        raise TypeError(f"{kind} cannot capture Python closure values")
+    origin = _function_origin(value)
+    definition = _parse_function_source(origin.source)
+    if not isinstance(definition, ast.FunctionDef):
+        raise TypeError(f"{kind} must be a synchronous Python function")
+    definition.decorator_list = []
+    return definition, origin
+
+
+def _function_origin(value) -> SourceOrigin:
+    code = value.__code__
     records = value.__globals__.get("__infernux_compute_sources__", {})
-    embedded = records.get(value.__qualname__) if isinstance(records, dict) else None
-    if embedded is not None:
-        if not isinstance(embedded, str) or not embedded.strip():
-            raise TypeError(f"compute source metadata is invalid for {value.__qualname__}")
-        return textwrap.dedent(embedded)
-    return textwrap.dedent(inspect.getsource(value))
+    embedded = records.get((value.__qualname__, code.co_firstlineno)) if isinstance(records, dict) else None
+    if embedded is None:
+        captured = getattr(value, "_infernux_compute_source_origin", None)
+        if captured is not None:
+            return captured
+        from .source_metadata import function_source_spans
+
+        lines, _ = inspect.findsource(value)
+        span = next((row for row in function_source_spans(''.join(lines))
+                     if row[:2] == (value.__qualname__, code.co_firstlineno)), None)
+        if span is None:
+            raise OSError(f"Cannot locate compute source for {_kernel_qualified_name(value)}")
+        _, _, first, last, _ = span
+        source = ''.join(lines[first - 1:last])
+    else:
+        source, first = embedded
+    return _source_origin(value, source, first)
+
+
+def _source_origin(value, source, first) -> SourceOrigin:
+    module = value.__globals__.get("__infernux_source_name__") or value.__module__ or "<module>"
+    return SourceOrigin(str(value.__code__.co_filename), source, first - 1, f"{module}.{value.__qualname__}")
+
+
+def capture_function_source(value, *, record=None) -> None:
+    """Pin the declaration's source without making source recovery an import-time error."""
+    if not isinstance(value, FunctionType) or hasattr(value, "_infernux_compute_source_origin"):
+        return
+    try:
+        origin = _function_origin(value) if record is None else _source_origin(value, *record)
+    except (OSError, SyntaxError):
+        # Source-less Player modules install their compiled source records at
+        # the end of module execution. Preparation reports unavailable source.
+        return
+    value._infernux_compute_source_origin = origin
+
+
+def _function_source(value) -> str:
+    return _function_origin(value).source
+
+
+def _index_names(globals_map: dict) -> set[str]:
+    import infernux as inx
+
+    compute = inx.compute
+    names = set(_INDEX_NAMES)
+    for name, value in globals_map.items():
+        if value is compute.index:
+            names.add(name)
+        elif value is compute:
+            names.add(name + ".index")
+        elif value is inx:
+            names.add(name + ".compute.index")
+    return names
 
 
 def receiver_fields(function) -> tuple[str, ...]:
     """Analyze a declaration once; no receiver or live values are cached."""
 
-    source = _function_source(function)
-    tree = ast.parse(source)
-    definition = next(
-        (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))),
-        None,
-    )
+    definition = _parse_function_source(_function_source(function))
     if not isinstance(definition, ast.FunctionDef):
         raise TypeError("compute kernel must be a synchronous Python function")
     positional = (*definition.args.posonlyargs, *definition.args.args)
@@ -198,41 +257,118 @@ def receiver_bindings(function, receiver, fields: tuple[str, ...]) -> tuple[tupl
     return tuple(bindings)
 
 
-def _helper_definitions(kernel_definition: ast.FunctionDef, globals_map: dict) -> list[ast.FunctionDef]:
-    """Collect explicitly declared helpers and reject recursive call graphs."""
-    from infernux.compute import Function
+def _helper_definitions(kernel_definition: ast.FunctionDef, globals_map: dict):
+    """Freeze each declared helper in its own scope, then link unique symbols."""
+    from infernux.compute import Function, _LibraryReference
 
     ordered: list[ast.FunctionDef] = []
-    states: dict[str, str] = {}
+    origins: dict[str, SourceOrigin] = {}
+    symbols = {}
+    library_symbols = {}
+    active = set()
+    compile_values = {}
+    reserved = set(globals_map)
 
-    def visit(definition: ast.FunctionDef) -> None:
-        for call in (node for node in ast.walk(definition) if isinstance(node, ast.Call)):
-            if not isinstance(call.func, ast.Name):
-                continue
-            name = call.func.id
-            helper = globals_map.get(name)
-            if not isinstance(helper, Function):
-                continue
-            state = states.get(name)
-            if state == "visiting":
-                raise TypeError(f"compute helper recursion is not supported: {name}")
-            if state == "done":
-                continue
-            states[name] = "visiting"
-            helper_definition = _function_definition(helper.function, kind="compute helper")
-            helper_definition.name = name
-            visit(helper_definition)
-            helper_definition.decorator_list = [ast.Name(id="_infernux_gpu_function", ctx=ast.Load())]
-            ordered.append(helper_definition)
-            states[name] = "done"
+    def reserve(base):
+        name, suffix = base, 0
+        while name in reserved:
+            suffix += 1
+            name = base + "_" + str(suffix)
+        reserved.add(name)
+        return name
+
+    def reserve_source(definition):
+        reserved.update(node.id if isinstance(node, ast.Name) else node.arg for node in ast.walk(definition)
+                        if isinstance(node, (ast.Name, ast.arg)))
+
+    reserve_source(kernel_definition)
+
+    class BindCalls(ast.NodeTransformer):
+        def __init__(self, definition, environment):
+            self.environment = environment
+            scope = symtable.symtable(ast.unparse(definition), "<infernux-helper>", "exec").get_children()[0]
+            self.locals = set(scope.get_locals())
+
+        def resolve(self, node):
+            if isinstance(node, ast.Name) and node.id not in self.locals:
+                return self.environment.get(node.id)
+            if isinstance(node, ast.Attribute):
+                owner = self.resolve(node.value)
+                return inspect.getattr_static(owner, node.attr, None) if owner is not None else None
+            return None
+
+        def visit_Call(self, node):
+            helper = self.resolve(node.func)
+            if isinstance(helper, Function):
+                symbol = visit(helper)
+                node.func = ast.copy_location(ast.Name(id=symbol, ctx=ast.Load()), node.func)
+                node.args = [self.visit(argument) for argument in node.args]
+                node.keywords = [self.visit(keyword) for keyword in node.keywords]
+                return node
+            if isinstance(node.func, ast.Attribute):
+                reference = self.resolve(node.func.value)
+                if isinstance(reference, _LibraryReference):
+                    key = reference, node.func.attr
+                    if key not in library_symbols:
+                        library_symbols[key] = reserve(f"_infernux_library_{len(library_symbols)}")
+                    node.func = ast.copy_location(ast.Name(id=library_symbols[key], ctx=ast.Load()), node.func)
+            return self.generic_visit(node)
+
+    class BindGlobals(ast.NodeTransformer):
+        def __init__(self, calls, symbol):
+            self.calls = calls
+            self.symbol = symbol
+            self.names = {}
+
+        def visit_Name(self, node):
+            name = node.id
+            if isinstance(node.ctx, ast.Load) and name not in self.calls.locals and name in self.calls.environment:
+                if name not in self.names:
+                    alias = reserve(self.symbol + "_global_" + str(len(self.names)))
+                    self.names[name] = alias
+                    globals_map[alias] = self.calls.environment[name]
+                return ast.copy_location(ast.Name(id=self.names[name], ctx=node.ctx), node)
+            return node
+
+    def visit(helper):
+        function = helper.function
+        if function in active:
+            raise TypeError(f"compute helper recursion is not supported: {_kernel_qualified_name(function)}")
+        if function in symbols:
+            return symbols[function]
+        definition, origin = _function_definition(function, kind="compute helper")
+        reserve_source(definition)
+        symbol = reserve(f"_infernux_helper_{len(symbols)}_{definition.name}")
+        symbols[function] = symbol
+        active.add(function)
+        # Python evaluated these once when the function was declared. Source
+        # expressions may now refer to different globals or execute host code.
+        for index, value in enumerate(function.__defaults__ or ()):
+            name = reserve(symbol + "_default_" + str(index))
+            compile_values[name], globals_map[name] = _snapshot(value)
+            definition.args.defaults[index] = ast.copy_location(
+                ast.Name(id=name, ctx=ast.Load()), definition.args.defaults[index])
+        calls = BindCalls(definition, dict(function.__globals__))
+        calls.visit(definition)
+        captures = snapshot_compilation_values([definition], calls.environment)
+        compile_values.update((symbol + "." + name, value) for name, value in captures.items())
+        BindGlobals(calls, symbol).visit(definition)
+        definition.name = symbol
+        definition.decorator_list = [ast.copy_location(ast.Name(id="_infernux_gpu_function", ctx=ast.Load()), definition)]
+        origins[symbol] = origin
+        globals_map[symbol] = helper
+        ordered.append(definition)
+        active.remove(function)
+        return symbol
 
     try:
-        visit(kernel_definition)
-        return ordered
+        BindCalls(kernel_definition, dict(globals_map)).visit(kernel_definition)
+        return ordered, origins, compile_values, {symbol: key for key, symbol in library_symbols.items()}
     finally:
-        # The recursive closure otherwise retains the unfiltered project
-        # globals until cyclic GC, including after a compilation failure.
+        # Recursive closures and temporary binder classes must release the
+        # unfiltered project namespace immediately, including on failure.
         visit = None
+        globals_map = None
 
 
 @dataclass(slots=True)
@@ -244,6 +380,10 @@ class WorkItem:
     index_name: str
     domain_name: str
     domain_parameter: int
+    origin: SourceOrigin
+    helper_origins: dict[str, SourceOrigin] = field(default_factory=dict)
+    library_calls: dict[str, tuple] = field(default_factory=dict)
+    count_parameter: int | None = None
 
     def loop_definition(self, definition=None, *, bounds: tuple[str, str] | None = None):
         """Wrap the one author body; backends never recover it independently."""
@@ -260,14 +400,14 @@ class WorkItem:
             body=definition.body, orelse=[])]
         return ast.fix_missing_locations(definition)
 
-    def analyze(self, *, argument_types=None):
+    def analyze(self, *, argument_types=None, value_calls=()):
         from infernux.jit_hir import TypeRef, ValueType, analyze_source
 
         types = {name: TypeRef(ValueType.ARRAY) for name, value in self.globals_map.items()
                  if isinstance(value, (np.ndarray, list, tuple, dict))}
         types.update(argument_types or {})
         return analyze_source(ast.unparse(self.loop_definition()), call_bindings=self.globals_map,
-                              argument_types=types if argument_types is not None else None)
+                              argument_types=types if argument_types is not None else None, value_calls=value_calls)
 
     def reduction_variants(self, plan, parameter_kinds):
         """Finite backend-independent programs from one ordered region."""
@@ -347,8 +487,8 @@ class WorkItem:
                           read_elements_per_iteration=(region.prefix_reads + region.term_reads * region.count
                               + (region.epilogue_reads if kind == "final" else 0) + (kind != "initial")),
                           write_elements_per_iteration=len(stores))
-        item = WorkItem(definition, copy.deepcopy(self.helpers), dict(self.globals_map), dict(self.compile_values),
-                        self.index_name, self.domain_name, self.domain_parameter)
+        item = replace(self, definition=definition, helpers=copy.deepcopy(self.helpers),
+                       globals_map=dict(self.globals_map), compile_values=dict(self.compile_values))
         return LoweredWorkItem(item, derived, (*parameter_kinds, "array_f32", "array_f32", "int32", "int32"))
 
 
@@ -359,7 +499,8 @@ class LoweredWorkItem:
     parameter_kinds: tuple[str, ...]
 
 
-def normalize_work_item(function, parameter_count: int, *, receiver_fields=None, target=None) -> WorkItem:
+def normalize_work_item(function, parameter_count: int, *, receiver_fields=None, target=None,
+                        allow_device_count=False) -> WorkItem:
     """Normalize source/receiver/helpers once, independently of storage device."""
     signature = inspect.signature(function)
     if any(parameter.kind not in {parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD}
@@ -377,8 +518,8 @@ def normalize_work_item(function, parameter_count: int, *, receiver_fields=None,
         raise TypeError(_kernel_diagnostic(
             function, f"arbitrary Python closure capture is not part of the work-item ABI ({captured or 'unknown value'})",
             "pass buffers or numeric scalars as explicit parameters; do not close over Python locals", target=target))
-    definition = next((node for node in ast.parse(_function_source(function)).body
-                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    origin = _function_origin(function)
+    definition = _parse_function_source(origin.source)
     if not isinstance(definition, ast.FunctionDef):
         raise TypeError("compute kernel must be a synchronous Python function")
     _validate_kernel_method(function, definition, target=target,
@@ -410,7 +551,10 @@ def normalize_work_item(function, parameter_count: int, *, receiver_fields=None,
         raise TypeError(f"compute kernel recursion is not supported: {function.__name__}")
     if any(isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom, ast.Await)) for node in ast.walk(definition)):
         raise TypeError("compute kernels write output buffer values in place and cannot return or yield")
-    position, index_name, domain_name, domain_parameter = execution_domain(definition)
+    globals_map = dict(function.__globals__)
+    position, index_name, domain_name, domain_parameter, count = execution_domain(definition, _index_names(globals_map))
+    if count is not None and not allow_device_count:
+        raise TypeError("Device-counted kernels require compute.prepare_work on GPU")
     body = list(definition.body)
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
             and isinstance(body[0].value.value, str):
@@ -418,9 +562,8 @@ def normalize_work_item(function, parameter_count: int, *, receiver_fields=None,
         position -= 1
     body.pop(position)
     definition.body = body
-    globals_map = dict(function.__globals__)
-    helpers = _helper_definitions(definition, globals_map)
-    compile_values = snapshot_compilation_values([*helpers, definition], globals_map)
+    helpers, helper_origins, compile_values, library_calls = _helper_definitions(definition, globals_map)
+    compile_values.update(snapshot_compilation_values([definition], globals_map))
     # Retained source plans own only actual dependencies, never an old snapshot
     # of unrelated worlds, models or a previous generation of declarations.
     scopes = [symtable.symtable(ast.unparse(ast.Module(body=[*helpers, definition], type_ignores=[])),
@@ -432,4 +575,5 @@ def normalize_work_item(function, parameter_count: int, *, receiver_fields=None,
                         if symbol.is_global() and symbol.is_referenced())
         scopes.extend(scope.get_children())
     globals_map = {name: value for name, value in globals_map.items() if name in required}
-    return WorkItem(definition, helpers, globals_map, compile_values, index_name, domain_name, domain_parameter)
+    return WorkItem(definition, helpers, globals_map, compile_values, index_name, domain_name, domain_parameter,
+                    origin, helper_origins, library_calls, count)

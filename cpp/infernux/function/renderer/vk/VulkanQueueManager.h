@@ -8,10 +8,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
 #include <vulkan/vulkan.h>
+
+namespace infernux::rhi
+{
+struct PresentationCallTiming;
+}
 
 namespace infernux::vk
 {
@@ -67,11 +73,19 @@ class VulkanQueueManager
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkResult SubmitReserved(rhi::SubmissionTicket firstTicket,
                                                                       const VkSubmitInfo *submits, uint32_t count,
                                                                       VkFence fence) noexcept;
+    /// If supplied, completionSignals has one entry per submit. The last submit always signals
+    /// the range's highest serial; earlier serials without signals complete at the next signal.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkResult SubmitReserved(rhi::SubmissionTicket firstTicket,
+                                                                      const VkSubmitInfo *submits, uint32_t count,
+                                                                      VkFence fence,
+                                                                      const uint8_t *completionSignals) noexcept;
     /// Consumes a reservation that will never reach Vulkan, preserving the
     /// submission order without claiming that any GPU work completed.
     INFERNUX_VULKAN_BACKEND_API bool CancelReservation(rhi::SubmissionTicket ticket) noexcept;
-    /// Serializes presentation with every submit, including aliased graphics/present queues.
-    [[nodiscard]] VkResult Present(const VkPresentInfoKHR &presentInfo) noexcept;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool HasIndependentPresentationQueue() const noexcept;
+    /// Serializes queue access. An independent present lane leaves work queues available.
+    [[nodiscard]] VkResult Present(const VkPresentInfoKHR &presentInfo,
+                                   rhi::PresentationCallTiming *timing = nullptr) noexcept;
     /// Drain only queues that can reference presentation resources. This is
     /// used for swapchain replacement and deliberately does not idle the device.
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkResult WaitIdleForPresentation() noexcept;
@@ -97,7 +111,9 @@ class VulkanQueueManager
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionSerial GetLastReservedCompletionEpoch() const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionSerial GetCompletedCompletionEpoch() const noexcept;
     /// Report a newly observed terminal fence without releasing or reusing the slot.
-    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool PollFrameCompletion(uint32_t frameSlot);
+    /// Optional bounded wait applies to this fence only; zero remains a poll.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool PollFrameCompletion(uint32_t frameSlot,
+                                                                       uint64_t timeoutNanoseconds = 0);
     /// Exact completion query for work that owns one known epoch. Unlike the
     /// contiguous retirement watermark, this remains true when an unrelated
     /// older epoch is still outstanding.
@@ -106,6 +122,14 @@ class VulkanQueueManager
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionSerial ReserveCompletionEpoch() noexcept;
     INFERNUX_VULKAN_BACKEND_API void CompleteCompletionEpoch(rhi::SubmissionSerial epoch) noexcept;
 
+    // Reserve observer metadata before any batch can be accepted.
+    INFERNUX_VULKAN_BACKEND_API void ReserveWorkCompletions(size_t additional);
+    INFERNUX_VULKAN_BACKEND_API void WatchWorkCompletion(rhi::SubmissionTicket ticket,
+                                                         std::shared_ptr<rhi::WorkCompletionReceipt> receipt);
+    // One native-lane query per Host opportunity; zero forces an immediate poll.
+    INFERNUX_VULKAN_BACKEND_API void ObserveWorkCompletions(uint64_t opportunity);
+    INFERNUX_VULKAN_BACKEND_API bool WaitWorkCompletion(rhi::SubmissionTicket ticket, uint64_t timeoutNanoseconds);
+    INFERNUX_VULKAN_BACKEND_API void FailWorkCompletions() noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API QueueSnapshot GetSnapshot(rhi::QueueRole role) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GpuQueuePressure GetFramePressure() const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionSerial
@@ -150,10 +174,14 @@ class VulkanQueueManager
     }
 
     [[nodiscard]] VkResult WaitIdleQueues(const std::array<rhi::QueueRole, 4> &roles, size_t roleCount) noexcept;
+    [[nodiscard]] bool HasIndependentPresentationQueueLocked() const noexcept;
     [[nodiscard]] rhi::SubmissionSerial ReserveCompletionEpochLocked() noexcept;
     void CompleteCompletionEpochLocked(rhi::SubmissionSerial epoch) noexcept;
 
+    std::vector<std::shared_ptr<rhi::WorkCompletionReceipt>> m_workCompletions;
+    uint64_t m_workObservation = uint64_t(-1);
     mutable std::mutex m_mutex;
+    std::mutex m_presentMutex;
     std::condition_variable m_submitCv;
     VkDevice m_device = VK_NULL_HANDLE;
     rhi::DeviceId m_deviceId = rhi::InvalidDeviceId;

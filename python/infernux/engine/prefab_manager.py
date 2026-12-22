@@ -263,11 +263,11 @@ def _prefab_source_loader(asset_database, sources, published, *, refresh=()):
         path = asset_database.get_path_from_guid(guid)
         if not path:
             raise PrefabDocumentError(f"Prefab source cannot be resolved: {guid}")
+        error = asset_database.get_import_error(guid)
+        if error:
+            raise PrefabDocumentError(f"Prefab source is unavailable: {path}: {error}")
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
-        if guid in published and guid not in refresh:
-            sources[guid] = published[guid]
-            return sources[guid]
         if guid in loading:
             raise PrefabDocumentError(f"Variant source cycle at '{guid}'")
         loading.add(guid)
@@ -303,7 +303,9 @@ def _load_prefab_template_payload(file_path: str, resolved_guid: str, asset_data
             dependencies[path] = _get_file_stamp(path)
         return _read_resolved_prefab_document(path, database, dependencies=dependencies)["root_object"]
 
-    return _build_prefab_template_payload(prefab_data, resolved_guid, load_source)
+    template = _build_prefab_template_payload(prefab_data, resolved_guid, load_source)
+    from infernux.lib import _resolve_imported_scene_meshes
+    return _resolve_imported_scene_meshes(file_path, {"root_object": template})["root_object"]
 
 
 def _build_prefab_template_payload(prefab_data, resolved_guid, load_source):
@@ -329,9 +331,13 @@ def _build_prefab_template_payload(prefab_data, resolved_guid, load_source):
 
 
 def _get_published_prefab_template(guid, asset_database, published):
+    from infernux.lib import AssetDependencyGraph
+
+    revision = AssetDependencyGraph.instance().get_content_revision(guid)
     cached = _PREFAB_TEMPLATE_CACHE.get(guid)
-    if cached and "sources" in cached and all(
-        published.get(identity) is document and os.path.isfile(asset_database.get_path_from_guid(identity) or "")
+    if cached and cached.get("content_revision") == revision and "sources" in cached and all(
+        published.get(identity) is document and not asset_database.get_import_error(identity)
+        and os.path.isfile(asset_database.get_path_from_guid(identity) or "")
         for identity, document in cached["sources"].items()
     ):
         return cached["document"]
@@ -346,7 +352,7 @@ def _get_published_prefab_template(guid, asset_database, published):
         return None
 
     published.update(sources)
-    _PREFAB_TEMPLATE_CACHE[guid] = {"sources": sources, "document": template}
+    _PREFAB_TEMPLATE_CACHE[guid] = {"sources": sources, "document": template, "content_revision": revision}
     return template
 
 
@@ -499,7 +505,7 @@ def _strip_prefab_runtime_fields(obj_data: dict, *, next_local_id=1, instance_sn
             return remapped
         return {key: rewrite_references(item, f"{path}.{key}") for key, item in value.items()}
 
-    components = [component for node, _ in nodes for component in node["components"]]
+    [component for node, _ in nodes for component in node["components"]]
     component_ids = {} if runtime_to_local is not None else None
     transform_ids = {node["transform"].get("component_id") for node, _ in nodes}
     if component_ids is not None:
@@ -510,12 +516,12 @@ def _strip_prefab_runtime_fields(obj_data: dict, *, next_local_id=1, instance_sn
         if len(linked) != len(set(linked)):
             raise PrefabDocumentError("ObjectGraph contains duplicate component source identities")
         next_component_id = max(next_component_id, max(linked, default=0) + 1)
-    for node, location in nodes:
+    for node, _location in nodes:
         node.pop("id", None)
         transform = node.get("transform")
         if isinstance(transform, dict):
             transform.pop("component_id", None)
-        for index, component in enumerate(node.get("components", [])):
+        for component in node.get("components", []):
             if not isinstance(component, dict):
                 continue
             runtime_id = component["component_id"]
@@ -818,6 +824,8 @@ def save_prefab(game_object, file_path: str, asset_database=None,
     if not file_path.lower().endswith(PREFAB_EXTENSION):
         file_path += PREFAB_EXTENSION
     try:
+        if game_object.scene is not None:
+            game_object.scene._prepare_asset_references_for_save()
         existing_save = expected_file_state is None or expected_file_state.exists
         previous = _read_prefab_document(file_path) if existing_save and os.path.isfile(file_path) else None
         prefab_data = serialize_prefab_document(

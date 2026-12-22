@@ -1,10 +1,36 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace infernux
 {
+
+/// Stable scene/GBuffer identity, independent of compiler and asset import order.
+[[nodiscard]] constexpr uint32_t ShadingModelId(std::string_view name) noexcept
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char character : name) {
+        hash ^= character;
+        hash *= 16777619u;
+    }
+    return hash == 0u ? 1u : hash;
+}
+
+/// Authored render-state defaults shared by assets and device publication.
+struct ShaderRenderMeta
+{
+    std::string cullMode;
+    std::string depthWrite;
+    std::string depthTest;
+    std::string blend;
+    int queue = -1;
+    std::string passTag;
+    std::string stencil;
+    std::string alphaClip;
+};
 
 enum class ShaderProgramDomain : unsigned char
 {
@@ -16,6 +42,11 @@ enum class ShaderProgramDomain : unsigned char
 
     Count,
 };
+
+[[nodiscard]] constexpr bool IsUIShaderDomain(ShaderProgramDomain domain) noexcept
+{
+    return domain == ShaderProgramDomain::ScreenUI || domain == ShaderProgramDomain::WorldUI;
+}
 
 [[nodiscard]] constexpr const char *ShaderProgramDomainName(ShaderProgramDomain domain) noexcept
 {
@@ -36,13 +67,21 @@ enum class ShaderProgramDomain : unsigned char
     return "Unknown";
 }
 
-class ShaderProgramDomainMismatch : public std::runtime_error
+/// A rejected author selection is local to a render publication. It never
+/// unwinds the editor frame or changes an accepted device program.
+class ShaderProgramSelectionError : public std::runtime_error
+{
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+class ShaderProgramDomainMismatch : public ShaderProgramSelectionError
 {
   public:
     ShaderProgramDomainMismatch(ShaderProgramDomain expected, ShaderProgramDomain actual)
-        : std::runtime_error("Material shader domain mismatch: expected " +
-                             std::string(ShaderProgramDomainName(expected)) + ", got " +
-                             ShaderProgramDomainName(actual)),
+        : ShaderProgramSelectionError("Material shader domain mismatch: expected " +
+                                      std::string(ShaderProgramDomainName(expected)) + ", got " +
+                                      ShaderProgramDomainName(actual)),
           expected(expected), actual(actual)
     {
     }
@@ -54,8 +93,8 @@ class ShaderProgramDomainMismatch : public std::runtime_error
 // ============================================================================
 // ShaderCompileTarget — identifies which rendering pass variant to compile for.
 //
-// Shared between InxShaderLoader (compile-time variant generation) and
-// InxMaterial (per-pass pipeline storage).  Defined in a lightweight header
+// Shared by typed program compilation and material pass storage.
+// Defined in a lightweight header
 // to avoid pulling in heavy shader-compiler includes through InxMaterial.h.
 // ============================================================================
 
@@ -70,9 +109,15 @@ enum class ShaderCompileTarget : int
     ForwardPlus = 6, // Tiled/clustered forward lighting
     Normal = 7,      // World-space normal output for screen-space effects
     BaseColor = 8,   // Linear surface albedo + alpha output for the Geometry Stage
+    RaySurface = 9,  // Primary geometric normal and a frozen GBuffer surface witness
 
     Count // Sentinel — number of targets; must be last
 };
+
+[[nodiscard]] constexpr bool IsForwardPlusMaterialPass(ShaderCompileTarget target) noexcept
+{
+    return target == ShaderCompileTarget::ForwardPlus;
+}
 
 [[nodiscard]] constexpr const char *ShaderCompileTargetName(ShaderCompileTarget target) noexcept
 {
@@ -95,6 +140,8 @@ enum class ShaderCompileTarget : int
         return "Normal";
     case ShaderCompileTarget::BaseColor:
         return "BaseColor";
+    case ShaderCompileTarget::RaySurface:
+        return "RaySurface";
     case ShaderCompileTarget::Count:
         return "Count";
     }
@@ -113,11 +160,12 @@ enum class ShaderCompileTarget : int
     case ShaderCompileTarget::GBuffer:
     case ShaderCompileTarget::Picking:
     case ShaderCompileTarget::Motion:
-        return true;
     case ShaderCompileTarget::Normal:
     case ShaderCompileTarget::BaseColor:
-    case ShaderCompileTarget::Shadow:
+    case ShaderCompileTarget::RaySurface:
     case ShaderCompileTarget::Depth:
+    case ShaderCompileTarget::Shadow:
+        return true;
     case ShaderCompileTarget::Count:
         return false;
     }

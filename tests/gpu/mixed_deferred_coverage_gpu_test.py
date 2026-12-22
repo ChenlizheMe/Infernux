@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from renderer_fixture import GameFrames
 
 from infernux import Engine
 from infernux.core.assets import AssetManager
@@ -74,7 +75,7 @@ def main():
                 renderer = obj.add_component("MeshRenderer")
                 renderer.set_mesh_asset_guid(imported.guid)
                 material = InxMaterial.create_default_unlit()
-                material.set_color("baseColor", *color)
+                material.set_color("base_color", *color)
                 material.set_render_queue(queue)
                 renderer.set_material(0, material)
             frontend.set_render_pipeline(MixedRouteProbe(4))
@@ -90,9 +91,13 @@ def main():
                     return False
                 return True
 
+            game_frames = GameFrames(engine, timeout=110.0)
+
             def after_draw():
                 nonlocal frame, switched_frame, stage, ticket, completed
                 try:
+                    if not game_frames.advance():
+                        return
                     frame += 1
                     if stage == "baseline" and frame >= 8 and probe_geometry_published():
                         ticket = frontend.request_render_target_readback(True)

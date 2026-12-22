@@ -16,7 +16,16 @@ icon_path: str
 """Absolute path to the engine window icon (``resources/icons/icon.png``)."""
 
 engine_font_path: str
-"""Absolute path to the bundled CJK monospace font (``MapleMono-CN-Regular.ttf``)."""
+"""Absolute path to the default editor and gameplay face (``MapleMono-CN-Regular.ttf``)."""
+
+engine_ui_font_path: str
+"""The shared default font used for editor interface text."""
+
+engine_font_cjk_path: str
+"""The shared default font, which includes CJK glyphs."""
+
+engine_mono_font_path: str
+"""Absolute path to the bundled monospace face (``MapleMono-CN-Regular.ttf``)."""
 
 engine_lib_path: str
 """Absolute path to the native library directory (``lib/``)."""
@@ -33,6 +42,9 @@ component_icons_dir: str
 __all__ = [
     "icon_path",
     "engine_font_path",
+    "engine_ui_font_path",
+    "engine_font_cjk_path",
+    "engine_mono_font_path",
     "engine_lib_path",
     "resources_path",
     "file_type_icons_dir",

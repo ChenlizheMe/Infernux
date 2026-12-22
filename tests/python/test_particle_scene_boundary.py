@@ -1,4 +1,7 @@
 """Real GPU simulation survives render-view invalidation at scene boundaries."""
+
+from contextlib import ExitStack
+
 import pytest
 
 from infernux.components import ParticleSystem
@@ -8,10 +11,12 @@ from infernux.lib import SceneManager
 from infernux.particle import ParticleScriptCompiler
 from infernux.renderstack import RenderStackPipeline
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
+from tests.python.test_play_enter_recovery import authoring_project
+from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
 
 
 @pytest.mark.parametrize("capacity", [4095, 4096])
-def test_view_boundary_preserves_first_burst_and_resident_particles(engine, scene, tmp_path, capacity):
+def test_view_boundary_preserves_first_burst_and_resident_particles(engine, scene, tmp_path, capacity, authoring_project):
     database = engine.get_asset_database()
     path = tmp_path / "Boundary.particlegraph"
     ParticleScriptCompiler().parse(f'''
@@ -34,24 +39,30 @@ class Boundary(ParticleScript):
     scene.create_game_object("Camera").add_component("Camera")
     component = scene.create_game_object("Burst").add_py_component(ParticleSystem())
     manager = SceneManager.instance()
+    component.play_on_awake = False
+    component.graph = ParticleGraphRef(guid=imported.guid)
+    from tests.gpu.renderer_fixture import GameFrames
+    completed = GameFrames(engine)
+    playback = ExitStack()
     install_runtime_service("gpu-particles", engine)
     pipeline = RenderStackPipeline()
     errors, snapshots = [], []
     frames, capture_after = 0, 4
     request = None
     try:
-        engine.set_render_pipeline(pipeline)
-        manager.play()
-        manager.pause()
-        # Publish before the first render frame, as an ordinary Play entry does.
-        component.graph = ParticleGraphRef(guid=imported.guid)
-        component.awake()
+        engine.resize_game_render_target(64, 64)
+        engine.set_game_camera_enabled(True)
+        scene = playback.enter_context(playing_particle_world(authoring_project, 64, 64, pipeline))
+        component = scene.find("Burst").get_component(ParticleSystem)
         assert component.play()
 
-        def update_frame(_delta):
+        @particle_callback(authoring_project)
+        def after_draw():
             nonlocal frames, capture_after, request
-            frames += 1
             try:
+                if not completed.advance():
+                    return
+                frames += 1
                 assert frames <= 240, (snapshots, request)
                 if request is not None:
                     result = component.poll_gpu_diagnostics(request)
@@ -77,24 +88,20 @@ class Boundary(ParticleScript):
                         elif len(snapshots) == 3:
                             engine.set_play_mode_rendering(False)
                         else:
-                            engine.exit()
                             return
-                component.update(1. / 120.)
                 if request is None and frames >= capture_after:
                     request = component.request_gpu_diagnostics(1, 8)
             except BaseException as error:
                 errors.append(error)
-                engine.exit()
 
-        engine.set_pre_scene_update_callback(update_frame)
-        engine.run()
+        engine.set_post_draw_callback(after_draw)
+        run_particle_frames(authoring_project, lambda: errors or len(snapshots) == 4)
         assert not errors, repr(errors)
         assert len(snapshots) == 4
     finally:
-        engine.set_pre_scene_update_callback(None)
+        engine.set_post_draw_callback(None)
         engine.set_play_mode_rendering(False)
         component._remove_native_batch()
-        engine.set_render_pipeline(None)
-        manager.stop()
+        playback.close()
         assert remove_runtime_service("gpu-particles", engine)
         assert database.delete_asset(str(path))

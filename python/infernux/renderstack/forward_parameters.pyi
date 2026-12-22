@@ -7,7 +7,13 @@ class MSAASamples(IntEnum):
     X4 = 4
     X8 = 8
 
+class AntiAliasing(IntEnum):
+    NONE = 0
+    MSAA = 1
+    TAA = 2
+
 class DefaultForwardParameters:
     name: str
     shadow_resolution: int
+    anti_aliasing: AntiAliasing
     msaa_samples: MSAASamples

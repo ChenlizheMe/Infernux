@@ -1,6 +1,8 @@
 #pragma once
 
+#include "FileRevision.h"
 #include "NativeFilePath.h"
+#include "VfsMount.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -50,25 +52,34 @@ inline std::string NormalizePortablePath(const std::string &path)
 }
 
 /**
- * @brief Convert a UTF-8 path string to std::filesystem::path.
+ * @brief Convert a UTF-8 string to a native filesystem path.
  *
- * On Windows the native encoding for narrow strings is the active code-page,
- * NOT UTF-8.  This helper ensures paths that were produced by Python
- * (which always outputs UTF-8) are correctly converted to wide-char
- * internally so that std::ifstream / std::filesystem operations work with
- * non-ASCII characters (e.g. Chinese filenames).
+ * Windows filesystem APIs receive a wide-character path.
  */
 inline std::filesystem::path ToFsPath(const std::string &utf8Path)
 {
 #ifdef INX_PLATFORM_WINDOWS
-    // MultiByteToWideChar: convert UTF-8 → wchar_t
+    // Try strict UTF-8 conversion first; only fall
+    // back to ACP if a legacy OS callback supplied non-UTF-8 narrow bytes.
     if (utf8Path.empty())
         return {};
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0);
+    UINT codePage = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int wlen = MultiByteToWideChar(codePage, flags, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0);
+    if (wlen <= 0) {
+        codePage = CP_ACP;
+        flags = 0;
+        wlen = MultiByteToWideChar(codePage, flags, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0);
+    }
+    if (wlen <= 0) {
+        codePage = CP_UTF8;
+        flags = 0;
+        wlen = MultiByteToWideChar(codePage, flags, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0);
+    }
     if (wlen <= 0)
-        return std::filesystem::path(utf8Path);
+        return {};
     std::wstring wstr(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(), static_cast<int>(utf8Path.size()), wstr.data(), wlen);
+    MultiByteToWideChar(codePage, flags, utf8Path.data(), static_cast<int>(utf8Path.size()), wstr.data(), wlen);
     return std::filesystem::path(std::move(wstr));
 #else
     // On Linux / macOS the native encoding is UTF-8 already.
@@ -77,12 +88,9 @@ inline std::filesystem::path ToFsPath(const std::string &utf8Path)
 }
 
 /**
- * @brief Convert a std::filesystem::path to a UTF-8 std::string.
+ * @brief Encode a native filesystem path as UTF-8.
  *
- * On Windows, std::filesystem::path::string() / generic_string() encode
- * using the active code-page (e.g. GBK), NOT UTF-8.  This helper always
- * produces a UTF-8 string so that the result is compatible with ToFsPath()
- * and with Python (which expects UTF-8).
+ * On Windows, convert directly from the wide-character representation.
  */
 inline std::string FromFsPath(const std::filesystem::path &p)
 {
@@ -92,7 +100,7 @@ inline std::string FromFsPath(const std::filesystem::path &p)
         return {};
     int len = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
     if (len <= 0)
-        return p.generic_string();
+        return {};
     std::string result(static_cast<size_t>(len), '\0');
     WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), result.data(), len, nullptr, nullptr);
     return result;
@@ -179,13 +187,49 @@ inline bool TryNormalizePortableRelativePath(const std::string &path, std::strin
     return true;
 }
 
+inline std::string FoldCaseOrdinalUpper(const std::string &utf8Text)
+{
+    if (utf8Text.empty())
+        return {};
+#ifdef INX_PLATFORM_WINDOWS
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
+    if (wlen <= 0)
+        return utf8Text;
+    std::wstring wide(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), wide.data(), wlen);
+
+    // Use Win32 invariant/ordinal uppercase mapping (matching NTFS $UpCase and
+    // CompareStringOrdinal(..., TRUE)) so Turkish 'I'/'ı', German 'ß', and CJK
+    // paths fold deterministically across all locales and across C++/Python.
+    int mappedLen = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), static_cast<int>(wide.size()),
+                                  nullptr, 0, nullptr, nullptr, 0);
+    std::wstring folded;
+    if (mappedLen > 0) {
+        folded.resize(static_cast<size_t>(mappedLen));
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), static_cast<int>(wide.size()), folded.data(),
+                      mappedLen, nullptr, nullptr, 0);
+    } else {
+        folded = std::move(wide);
+        CharUpperBuffW(folded.data(), static_cast<DWORD>(folded.size()));
+    }
+    int u8len =
+        WideCharToMultiByte(CP_UTF8, 0, folded.data(), static_cast<int>(folded.size()), nullptr, 0, nullptr, nullptr);
+    if (u8len <= 0)
+        return utf8Text;
+    std::string out(static_cast<size_t>(u8len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, folded.data(), static_cast<int>(folded.size()), out.data(), u8len, nullptr,
+                        nullptr);
+    return out;
+#else
+    return utf8Text;
+#endif
+}
+
 inline std::string FoldFilesystemPathCase(std::string path)
 {
 #ifdef INX_PLATFORM_WINDOWS
-    std::wstring folded = ToFsPath(path).generic_wstring();
-    if (!folded.empty())
-        CharLowerBuffW(folded.data(), static_cast<DWORD>(folded.size()));
-    return FromFsPath(std::filesystem::path(std::move(folded)));
+    const std::string portable = FromFsPath(ToFsPath(path));
+    return FoldCaseOrdinalUpper(portable);
 #else
     return path;
 #endif
@@ -296,27 +340,22 @@ class FileInput
         Snapshot
     };
 
-    struct State
-    {
-        uint64_t size;
-        std::pair<int64_t, int64_t> modified;
-    };
-
-    struct Revision
-    {
-        State data;
-        std::pair<uint64_t, uint64_t> identity;
-        std::pair<int64_t, int64_t> changed;
-
-        bool operator==(const Revision &other) const
-        {
-            return data.size == other.data.size && data.modified == other.data.modified && identity == other.identity &&
-                   changed == other.changed;
-        }
-    };
+    using State = FileRevision::State;
+    using Revision = FileRevision;
 
     explicit FileInput(const std::filesystem::path &path, Sharing sharing = Sharing::ReadWrite)
     {
+        // Only archives participate here: loose mounts continue using the OS
+        // snapshot semantics below. An opened archive entry pins its mount.
+        try {
+            auto entry = vfs::VfsRegistry::Instance().Open(FromFsPath(path.lexically_normal()));
+            if (entry && std::dynamic_pointer_cast<const vfs::InxPackVfsMount>(entry->mount)) {
+                virtualFile_ = std::move(entry);
+                return;
+            }
+        } catch (const std::invalid_argument &) {
+            // Ordinary host filenames may contain characters forbidden in VFS.
+        }
 #ifdef INX_PLATFORM_WINDOWS
         shareAccess_ = FILE_SHARE_READ | FILE_SHARE_DELETE;
         if (sharing == Sharing::ReadWrite)
@@ -333,8 +372,13 @@ class FileInput
             throw std::system_error(errno, std::generic_category(), "Cannot open file input: " + FromFsPath(path));
 #endif
     }
-#ifdef INX_PLATFORM_LINUX
-    int Descriptor() const
+#ifdef INX_PLATFORM_WINDOWS
+    HANDLE NativeHandle() const noexcept
+    {
+        return handle_;
+    }
+#else
+    int Descriptor() const noexcept
     {
         return descriptor_;
     }
@@ -349,6 +393,7 @@ class FileInput
     void Close() noexcept
     {
         std::lock_guard lock(mutex_);
+        virtualFile_.reset();
 #ifdef INX_PLATFORM_WINDOWS
         if (handle_ != INVALID_HANDLE_VALUE)
             ::CloseHandle(std::exchange(handle_, INVALID_HANDLE_VALUE));
@@ -366,6 +411,8 @@ class FileInput
     State Inspect()
     {
         std::lock_guard lock(mutex_);
+        if (virtualFile_)
+            return {virtualFile_->stat.rawBytes, {0, 0}};
 #ifdef INX_PLATFORM_WINDOWS
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(handle_, &info))
@@ -390,6 +437,10 @@ class FileInput
     Revision InspectRevision()
     {
         std::lock_guard lock(mutex_);
+        if (virtualFile_)
+            return {{virtualFile_->stat.rawBytes, {0, 0}},
+                    {virtualFile_->generation, virtualFile_->stat.archiveFileOffset},
+                    {0, 0}};
 #ifdef INX_PLATFORM_WINDOWS
         BY_HANDLE_FILE_INFORMATION info{};
         FILE_BASIC_INFO basic{};
@@ -428,12 +479,16 @@ class FileInput
     std::pair<uint64_t, uint64_t> Identity()
     {
         std::lock_guard lock(mutex_);
+        if (virtualFile_)
+            return {virtualFile_->generation, virtualFile_->stat.archiveFileOffset};
         return FileIdentity(handle_);
     }
 
     HANDLE OpenOverlapped()
     {
         std::lock_guard lock(mutex_);
+        if (virtualFile_)
+            throw std::logic_error("Archive entries use ranged VFS reads, not an OS file handle");
         const auto handle =
             ::ReOpenFile(handle_, GENERIC_READ, shareAccess_, FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
         if (handle == INVALID_HANDLE_VALUE)
@@ -458,9 +513,21 @@ class FileInput
         ReadExact(offset, destination, bytes);
     }
 
+    [[nodiscard]] bool IsVirtual() const noexcept
+    {
+        return virtualFile_.has_value();
+    }
+
   private:
     void ReadExact(uint64_t offset, void *destination, size_t bytes)
     {
+        if (virtualFile_) {
+            if (offset > virtualFile_->stat.rawBytes || bytes > virtualFile_->stat.rawBytes - offset)
+                throw std::runtime_error("File input ended before the requested range");
+            if (bytes && virtualFile_->ReadRange(offset, static_cast<uint8_t *>(destination), bytes) != bytes)
+                throw std::runtime_error("File input ended before the requested range");
+            return;
+        }
         auto *data = static_cast<unsigned char *>(destination);
         while (bytes) {
             const auto count = (std::min)(bytes, size_t{1} << 30);
@@ -492,6 +559,7 @@ class FileInput
     }
 
     std::mutex mutex_;
+    std::optional<vfs::VfsOpenedFile> virtualFile_;
     uint64_t position_ = 0;
 #ifdef INX_PLATFORM_WINDOWS
     DWORD shareAccess_;
@@ -501,17 +569,74 @@ class FileInput
 #endif
 };
 
+/// Runtime file availability includes mounted immutable content entries.
+inline bool InputFileExists(const std::filesystem::path &path)
+{
+    try {
+        if (vfs::VfsRegistry::Instance().Exists(FromFsPath(path.lexically_normal())))
+            return true;
+    } catch (const std::invalid_argument &) {
+    }
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error);
+}
+
 /**
  * @brief Read a file into a byte vector, supporting Unicode paths on Windows.
  */
-inline bool ReadFileBytes(const std::string &filePath, std::vector<unsigned char> &out)
+inline bool ReadFileBytes(const std::filesystem::path &path, std::vector<unsigned char> &out)
 {
     try {
-        FileInput file(ToFsPath(filePath));
-        out.resize(static_cast<size_t>(file.Size()));
-        file.Read(out.data(), out.size());
+        FileInput file(path);
+        const uint64_t sz = file.Size();
+        out.resize(static_cast<size_t>(sz));
+        if (sz > 0)
+            file.Read(out.data(), out.size());
         return true;
-    } catch (const std::runtime_error &) {
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+inline bool ReadFileBytes(const std::string &filePath, std::vector<unsigned char> &out)
+{
+    return ReadFileBytes(ToFsPath(filePath), out);
+}
+
+inline bool ReadFileText(const std::filesystem::path &path, std::string &out)
+{
+    try {
+        FileInput file(path);
+        const uint64_t sz = file.Size();
+        out.resize(static_cast<size_t>(sz));
+        if (sz > 0)
+            file.Read(out.data(), out.size());
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+inline bool ReadFileText(const std::string &filePath, std::string &out)
+{
+    return ReadFileText(ToFsPath(filePath), out);
+}
+
+inline bool ReadFilePrefix(const std::filesystem::path &path, void *destination, size_t maxBytes, size_t &bytesRead,
+                           uint64_t *outTotalSize = nullptr)
+{
+    bytesRead = 0;
+    try {
+        FileInput file(path);
+        const uint64_t sz = file.Size();
+        if (outTotalSize != nullptr)
+            *outTotalSize = sz;
+        const size_t toRead = (std::min)(maxBytes, static_cast<size_t>(sz));
+        if (toRead > 0)
+            file.Read(destination, toRead);
+        bytesRead = toRead;
+        return true;
+    } catch (const std::exception &) {
         return false;
     }
 }
