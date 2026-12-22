@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/zh/api/index.html">API</a>
@@ -339,7 +339,8 @@
 <p>刚体组件。让物体受物理引擎控制——牛顿看了都点头。</p>
 <!-- USER CONTENT START -->
 <p>description
-<strong>状态：</strong> Preview · <strong>验证版本：</strong> 0.4.8</p>
+场景内的所有 Rigidbody 使用场景选择的同一个物理后端。后端在场景设置中选择，关节的两个端点必须属于同一个物理域。</p>
+<p><strong>状态：</strong> Preview · <strong>验证版本：</strong> 0.4.8</p>
 <p>动态刚体应使用力或速度，不要每帧写 Transform。运动学刚体使用移动操作，仿真命令从固定更新发出。</p>
 <!-- USER CONTENT END -->
 

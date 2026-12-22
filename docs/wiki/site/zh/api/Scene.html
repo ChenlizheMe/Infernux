@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/zh/api/index.html">API</a>
@@ -338,6 +338,9 @@
 <p>运行时场景，包含 GameObject 层级。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>在文件管理器选中 <code>.scene</code> 文件，在 Inspector 的「物理」中选择 CPU 或 GPU。新场景默认使用 CPU。
+场景中的刚体、关节和碰撞查询都使用该后端。保存后，重新加载场景或重新进入 Play 即可生效。
+运行和暂停期间，当前实例保留加载时的选择。同一个物理世界里叠加加载的场景须使用同一后端，独立世界可以分别选择设备。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">属性<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
@@ -354,6 +357,16 @@
 <td>name</td>
 <td><code>str</code></td>
 <td>场景名称。</td>
+</tr>
+<tr>
+<td>physics_backend</td>
+<td><code>PhysicsBackend</code></td>
+<td>场景资产选用的设备，取值为 <code>PhysicsBackend.CPU</code> 或 <code>PhysicsBackend.GPU</code>。在 Scene Asset Inspector 设置，脚本只读。</td>
+</tr>
+<tr>
+<td>physics_backend_writable</td>
+<td><code>bool</code></td>
+<td>当前场景是否允许编辑后端选项。<em>(只读)</em></td>
 </tr>
 <tr>
 <td>is_preview</td>

@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">Get started</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/start.html">Get started</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -338,6 +338,8 @@ class in <b>infernux.debug</b>
 <p>Utility class for logging messages to the console.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>The Console retains ordinary log history and tracks current problems by operation. Shader compilation, asset import, script compilation, and script callbacks update one owned diagnostic when an operation fails repeatedly. A successful result resolves that problem and updates the error count. Ordinary <code>log_error</code> history remains independent.</p>
+<p>An <code>owner</code> identifies the reporting subsystem and a <code>key</code> identifies its operation or object. Source location supports navigation; <code>details</code> contains the full compiler output or traceback. Different objects and callback phases remain independent. Successful script compilation resolves compilation diagnostics; a runtime failure resolves only after the corresponding callback actually succeeds.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="static-methods">Static Methods<a class="headerlink" href="#static-methods" title="Permanent link">&para;</a></h2>
@@ -381,6 +383,18 @@ class in <b>infernux.debug</b>
 <td><code>static Debug.log_internal(message: Any, context: Any = ...) → None</code></td>
 <td>Log an internal engine message (hidden from user by default).</td>
 </tr>
+<tr>
+<td><code>static Debug.set_diagnostic(owner, key, message, context=None, *, source_file="", source_line=0, details="", log_type=LogType.ERROR) → None</code></td>
+<td>Publish or update a recoverable problem.</td>
+</tr>
+<tr>
+<td><code>static Debug.resolve_diagnostic(owner: str, key: str) → bool</code></td>
+<td>Resolve the problem and update the Console.</td>
+</tr>
+<tr>
+<td><code>static Debug.resolve_script_error(site: str, context=None) → bool</code></td>
+<td>Confirm recovery of one object's callback. Built-in lifecycle dispatch calls this automatically.</td>
+</tr>
 </tbody>
 </table>
 <!-- USER CONTENT START -->
@@ -390,9 +404,21 @@ class in <b>infernux.debug</b>
 <h2 id="example">Example<a class="headerlink" href="#example" title="Permanent link">&para;</a></h2>
 <!-- USER CONTENT START -->
 <p>example</p>
-<blockquote>
-<p><strong>Example status:</strong> No curated example has been verified for this symbol in 0.4.8. Use the signatures above; do not infer behavior from similarly named APIs in other engines.</p>
-</blockquote>
+<p>Custom tools can publish and resolve their own problems:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">infernux</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">inx</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">inx</span><span class="o">.</span><span class="n">Debug</span><span class="o">.</span><span class="n">set_diagnostic</span><span class="p">(</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="s2">"navigation"</span><span class="p">,</span> <span class="s2">"level_main"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="s2">"Navigation data has no entrance region"</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">source_file</span><span class="o">=</span><span class="s2">"Assets/Levels/main.py"</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">source_line</span><span class="o">=</span><span class="mi">12</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">details</span><span class="o">=</span><span class="s2">"Full build diagnostics go here."</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># Reporting the same owner/key updates that record. Resolve it after success.</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">inx</span><span class="o">.</span><span class="n">Debug</span><span class="o">.</span><span class="n">resolve_diagnostic</span><span class="p">(</span><span class="s2">"navigation"</span><span class="p">,</span> <span class="s2">"level_main"</span><span class="p">)</span>
+</code></pre></div>
+<p>Read current problems with <code>DebugConsole.instance().get_diagnostics()</code>, optionally supplying an <code>owner</code>. This queries active diagnostics without scanning log history or inferring recovery from message text.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="see-also">See Also<a class="headerlink" href="#see-also" title="Permanent link">&para;</a></h2>

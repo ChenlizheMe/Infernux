@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">Get started</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/start.html">Get started</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -338,6 +338,11 @@ class in <b>Infernux</b>
 <p>A single scene containing GameObjects.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Select a <code>.scene</code> file in the File Manager and choose <strong>Physics → Backend</strong> in its Inspector.
+New scenes use CPU. The selected backend runs rigidbodies, joints and collision queries for the loaded scene.
+Save the asset and reload the scene, or start a new Play session, to apply the selection.
+Play and Pause retain the backend chosen at load. Scenes loaded additively into one
+physics world must use the same backend. Independent worlds can use different backends.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="properties">Properties<a class="headerlink" href="#properties" title="Permanent link">&para;</a></h2>
@@ -354,6 +359,16 @@ class in <b>Infernux</b>
 <td>name</td>
 <td><code>str</code></td>
 <td></td>
+</tr>
+<tr>
+<td>physics_backend</td>
+<td><code>PhysicsBackend</code></td>
+<td>Read-only access to the <code>PhysicsBackend.CPU</code> or <code>PhysicsBackend.GPU</code> setting in the Scene Asset Inspector.</td>
+</tr>
+<tr>
+<td>physics_backend_writable</td>
+<td><code>bool</code></td>
+<td>Whether the backend can be edited in this scene context. <em>(read-only)</em></td>
 </tr>
 <tr>
 <td>is_preview</td>

@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">Get started</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/start.html">Get started</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -339,7 +339,8 @@ class in <b>infernux.components.builtin</b>
 <p>Controls physics simulation for the GameObject.</p>
 <!-- USER CONTENT START -->
 <p>description
-<strong>Status:</strong> Preview · <strong>Verified with:</strong> 0.4.8</p>
+All Rigidbody components use the physics backend selected for their Scene. Backend selection belongs to the Scene, and joint endpoints must belong to the same physics domain.</p>
+<p><strong>Status:</strong> Preview · <strong>Verified with:</strong> 0.4.8</p>
 <p>For dynamic bodies, use forces or velocity rather than writing Transform every frame. Use move operations for kinematic bodies and issue simulation commands from fixed updates.</p>
 <!-- USER CONTENT END -->
 

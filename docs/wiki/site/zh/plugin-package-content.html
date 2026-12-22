@@ -149,7 +149,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -179,7 +179,7 @@
             <div class="api-main article-page-content">
                 
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <span aria-current="page">插件</span>
@@ -341,6 +341,18 @@
 <h2 id="_7">按作者路径读取资产<a class="headerlink" href="#_7" title="Permanent link">&para;</a></h2>
 <p><code>inx.Application.asset_path("Assets/Data/message.txt")</code> 和 <code>inx.Application.asset_path("Packages/studio/server/runtime/config.json")</code> 使用同一个通用资产读取入口，不限于某种语言或 <code>Resources</code> 目录。Editor 解析 <code>Assets</code> 或 <code>Packages</code> 中的作者文件；Player 通过构建时冻结的作者路径、GUID 和 Cook 产物绑定解析，找不到绑定会明确失败，不会扫描松散文件来补齐。</p>
 <p>这个入口返回实际文件路径，可交给 <code>Path(...).read_text(encoding="utf-8")</code> 等读取函数。插件的 <code>preload()</code> 执行前，Player 已准备好这份资产目录，因此预载代码也可以读取 Cook 后的资产。路径只是查找键，作者目录不必原样存在于发行包旁边。</p>
+<h2 id="player_1">随桌面 Player 公开分发文件<a class="headerlink" href="#player_1" title="Permanent link">&para;</a></h2>
+<p>Windows 和 Linux 项目可在 <code>ProjectSettings/PlayerFiles.json</code> 逐项列出随游戏发布的文档、模组示例和参考数据。以下配置会在程序旁创建 <code>Mods</code> 目录。</p>
+<div class="language-json highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nt">"version"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nt">"files"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">    </span><span class="p">{</span><span class="nt">"source"</span><span class="p">:</span><span class="w"> </span><span class="s2">"PlayerFiles/Mods/README.md"</span><span class="p">,</span><span class="w"> </span><span class="nt">"path"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Mods/README.md"</span><span class="p">},</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">    </span><span class="p">{</span><span class="nt">"source"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Assets/Data/Languages/en.json"</span><span class="p">,</span><span class="w"> </span><span class="nt">"path"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Mods/SDK/Reference/en.json"</span><span class="p">}</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">  </span><span class="p">]</span>
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="p">}</span>
+</code></pre></div>
+<p>源文件须在项目的 <code>PlayerFiles/</code> 或 <code>Assets/</code> 内，路径使用正斜线。每项对应一个文件。目录、通配符、链接、越界路径、重名目标和已由构建产物占用的顶层目录会导致导出失败。未提供清单时保持默认布局。</p>
+<p>清单中的副本在封装结束后写入，并在发布前检查目录成员。玩家可以直接读写这些副本。游戏内的 <code>asset_path</code> 仍按冻结的资产目录解析。程序需要主动读取外部文件，并自行管理模组的启用和信任。开发笔记、生产源稿和本机进度放在运行资源目录外。</p>
 <h2 id="_8">运行时原始资源<a class="headerlink" href="#_8" title="Permanent link">&para;</a></h2>
 <p>需要以原始文件形式交给外部运行时或库的内容放在 <code>runtime/</code>，例如 JAR、JSON、Wasm、词表或一整棵带相对 <code>include</code> 的目录。构建 Player 时会逐字节保留这棵目录及其相对结构；不要依赖当前工作目录，也不要从生命周期脚本的 <code>__file__</code> 推断安装位置。</p>
 <p>普通玩法脚本通过 <code>inx.Application.package_path("studio/server", "runtime/server.jar")</code> 取得当前目标上的真实只读路径。<code>InxPreload.preload(context)</code> 内可用 <code>context.package_path("runtime/server.jar")</code>，不必重复 package reference。Windows/Linux/Android 从密封内容包准备产品私有的运行内容目录，Web 使用 Emscripten 虚拟文件系统；返回路径不承诺位于发行包旁边。接收文件路径并自行解析相对导入的库可以使用保留的包内目录结构。取得路径不代表目标平台能执行该文件：例如 Web 不能通过文件路径启动 Java 或原生 exe。</p>

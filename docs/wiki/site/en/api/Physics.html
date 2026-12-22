@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">Get started</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/start.html">Get started</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -340,6 +340,7 @@ class in <b>infernux.physics</b>
 <p>description
 <strong>Status:</strong> Preview · <strong>Verified with:</strong> 0.4.8</p>
 <p>Spatial queries accept layer masks and explicit trigger handling. Keep query volumes and distances bounded, and use the simplest query that answers the gameplay question.</p>
+<p>A query reads a coherent state of its own world. If a host callback adds a collider while a fixed step is publishing, a ray cast from that callback can still see the previous geometry. Code that needs the new collider should query after the world has published the edit. <code>Physics.query_generation</code> identifies the published query state.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="properties">Properties<a class="headerlink" href="#properties" title="Permanent link">&para;</a></h2>
@@ -416,7 +417,7 @@ class in <b>infernux.physics</b>
 </tr>
 <tr>
 <td><code>static Physics.get_contact_events() → dict[str, Any]</code></td>
-<td></td>
+<td>Read the current fixed step’s events. <code>contact_separation</code> gives the signed distance in metres at the representative contact point. Overlap is negative. Exit events and CPU sweeps without a measured distance report <code>NaN</code>.</td>
 </tr>
 <tr>
 <td><code>static Physics.set_contact_impulse_stream_enabled(enabled: bool = ...) → None</code></td>
@@ -449,6 +450,10 @@ class in <b>infernux.physics</b>
 <tr>
 <td><code>static Physics.raycast_batch(origins: npt.NDArray[np.float32], directions: npt.NDArray[np.float32], out: RaycastBatchOutput, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ..., profile: bool = ...) → RaycastBatchOutput</code></td>
 <td></td>
+</tr>
+<tr>
+<td><code>static Physics.raycast_into(origins, directions, out, max_distance=1000.0, layer_mask=None, query_triggers=True)</code></td>
+<td>In a GPU scene, supply two resident <code>inx.vector3</code> buffers or views, or two contiguous float32 NumPy arrays of shape <code>(N, 3)</code>. Writes closest hits into existing GPU buffers so the next shader can consume them directly.</td>
 </tr>
 <tr>
 <td><code>static Physics.raycast_all(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]</code></td>

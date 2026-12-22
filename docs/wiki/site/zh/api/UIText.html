@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/zh/api/index.html">API</a>
@@ -501,7 +501,7 @@
 <h2 id="_4">示例<a class="headerlink" href="#_4" title="Permanent link">&para;</a></h2>
 <!-- USER CONTENT START -->
 <p>example
-<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">infernux.ui</span><span class="w"> </span><span class="kn">import</span> <span class="n">TextGeometryLayer</span>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">infernux</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">inx</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="c1"># label 是已有的 UIText 组件。</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">label</span><span class="o">.</span><span class="n">rich_text</span> <span class="o">=</span> <span class="kc">True</span>
@@ -509,11 +509,11 @@
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">characters</span> <span class="o">=</span> <span class="n">label</span><span class="o">.</span><span class="n">create_character_buffer</span><span class="p">()</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">characters</span><span class="o">.</span><span class="n">offsets</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="mf">6.0</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">characters</span><span class="o">.</span><span class="n">rotations</span><span class="p">[:]</span> <span class="o">=</span> <span class="mf">8.0</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">label</span><span class="o">.</span><span class="n">set_character_data</span><span class="p">(</span><span class="n">characters</span><span class="p">,</span> <span class="n">TextGeometryLayer</span><span class="o">.</span><span class="n">Effects</span><span class="p">)</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">label</span><span class="o">.</span><span class="n">set_character_data</span><span class="p">(</span><span class="n">characters</span><span class="p">,</span> <span class="n">inx</span><span class="o">.</span><span class="n">ui</span><span class="o">.</span><span class="n">TextGeometryLayer</span><span class="o">.</span><span class="n">Effects</span><span class="p">)</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="n">label</span><span class="o">.</span><span class="n">max_visible_characters</span> <span class="o">=</span> <span class="mi">8</span>
 <a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
 <a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="c1"># 效果结束后恢复。</span>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">label</span><span class="o">.</span><span class="n">reset_character_data</span><span class="p">(</span><span class="n">TextGeometryLayer</span><span class="o">.</span><span class="n">Effects</span><span class="p">)</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">label</span><span class="o">.</span><span class="n">reset_character_data</span><span class="p">(</span><span class="n">inx</span><span class="o">.</span><span class="n">ui</span><span class="o">.</span><span class="n">TextGeometryLayer</span><span class="o">.</span><span class="n">Effects</span><span class="p">)</span>
 <a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="n">label</span><span class="o">.</span><span class="n">max_visible_characters</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span>
 </code></pre></div></p>
 <p>字符效果复用原生字体图集，适用于 Canvas 和世界空间文字。该接口保证按字素索引，

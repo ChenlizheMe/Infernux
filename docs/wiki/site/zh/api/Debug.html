@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/zh/api/index.html">API</a>
@@ -338,6 +338,8 @@
 <p>调试工具类。</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Console 同时保存普通日志和有明确归属的当前问题。Shader 编译、资产导入、脚本编译和脚本回调使用跟踪诊断：同一操作重复失败时更新原记录，成功后解决该问题，错误计数随之减少。普通 <code>log_error</code> 保留历史，不会因为某个资产修好而被顺带清除。</p>
+<p>诊断用 <code>owner</code> 和 <code>key</code> 标识。<code>owner</code> 区分功能，<code>key</code> 区分这个功能中的操作或对象；文件路径和行号负责定位，<code>details</code> 保存完整编译信息或调用栈。不同对象、不同回调及不同编译任务各自跟踪。脚本重新编译成功只解决编译诊断；运行错误要等对应回调真正成功执行后才会解决。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">静态方法<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
@@ -381,6 +383,18 @@
 <td><code>static Debug.log_internal(message: Any, context: Any = ...) → None</code></td>
 <td>Log an internal engine message (hidden from user by default).</td>
 </tr>
+<tr>
+<td><code>static Debug.set_diagnostic(owner, key, message, context=None, *, source_file="", source_line=0, details="", log_type=LogType.ERROR) → None</code></td>
+<td>发布或更新一个可恢复的问题。</td>
+</tr>
+<tr>
+<td><code>static Debug.resolve_diagnostic(owner: str, key: str) → bool</code></td>
+<td>解决对应问题，并同步更新 Console。</td>
+</tr>
+<tr>
+<td><code>static Debug.resolve_script_error(site: str, context=None) → bool</code></td>
+<td>确认特定对象的脚本回调已经恢复。内置生命周期调度会自动调用。</td>
+</tr>
 </tbody>
 </table>
 <!-- USER CONTENT START -->
@@ -390,9 +404,21 @@
 <h2 id="_3">示例<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h2>
 <!-- USER CONTENT START -->
 <p>example</p>
-<blockquote>
-<p><strong>示例状态：</strong> 当前尚未为此符号验证 0.4.8 示例。请以上方签名为准；不要根据其他引擎中的同名 API 推测行为。</p>
-</blockquote>
+<p>自定义工具也可以发布和解决自己的问题：</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">infernux</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">inx</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">inx</span><span class="o">.</span><span class="n">Debug</span><span class="o">.</span><span class="n">set_diagnostic</span><span class="p">(</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="s2">"navigation"</span><span class="p">,</span> <span class="s2">"level_main"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="s2">"导航数据缺少入口区域"</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">source_file</span><span class="o">=</span><span class="s2">"Assets/Levels/main.py"</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">source_line</span><span class="o">=</span><span class="mi">12</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">details</span><span class="o">=</span><span class="s2">"完整构建诊断放在这里。"</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># 同一个 owner/key 的再次报告更新同一项；构建成功后明确解决。</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">inx</span><span class="o">.</span><span class="n">Debug</span><span class="o">.</span><span class="n">resolve_diagnostic</span><span class="p">(</span><span class="s2">"navigation"</span><span class="p">,</span> <span class="s2">"level_main"</span><span class="p">)</span>
+</code></pre></div>
+<p>需要读取当前问题时，使用 <code>DebugConsole.instance().get_diagnostics()</code>；传入 <code>owner</code> 可只读取一个功能的问题。无需扫描全部日志，也不需要按错误文本猜测哪个问题已经解决。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_4">另请参阅<a class="headerlink" href="#_4" title="Permanent link">&para;</a></h2>

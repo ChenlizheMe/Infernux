@@ -149,7 +149,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">Get started</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -179,7 +179,7 @@
             <div class="api-main article-page-content">
                 
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/start.html">Get started</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <span aria-current="page">Plugins</span>
@@ -365,6 +365,18 @@ of the <code>editor/</code> role.</p>
 <h2 id="read-assets-by-authored-path">Read assets by authored path<a class="headerlink" href="#read-assets-by-authored-path" title="Permanent link">&para;</a></h2>
 <p><code>inx.Application.asset_path("Assets/Data/message.txt")</code> and <code>inx.Application.asset_path("Packages/studio/server/runtime/config.json")</code> use the same general asset lookup API, without a language-specific or <code>Resources</code> directory restriction. The Editor resolves author files under <code>Assets</code> or <code>Packages</code>. The Player resolves the build-frozen binding between the authored path, GUID, and cooked artifact. A missing binding fails explicitly; loose files are not scanned to fill the gap.</p>
 <p>The result is a filesystem path that can be passed to readers such as <code>Path(...).read_text(encoding="utf-8")</code>. The Player prepares this asset catalog before calling plugin <code>preload()</code>, so preloads can read cooked assets too. The authored path is a lookup key; the author directory need not exist beside the distribution.</p>
+<h2 id="public-files-next-to-a-desktop-player">Public files next to a desktop Player<a class="headerlink" href="#public-files-next-to-a-desktop-player" title="Permanent link">&para;</a></h2>
+<p>Windows and Linux projects can list documentation, example Mods and reference data in <code>ProjectSettings/PlayerFiles.json</code>. This example creates a <code>Mods</code> folder next to the executable.</p>
+<div class="language-json highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nt">"version"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nt">"files"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">    </span><span class="p">{</span><span class="nt">"source"</span><span class="p">:</span><span class="w"> </span><span class="s2">"PlayerFiles/Mods/README.md"</span><span class="p">,</span><span class="w"> </span><span class="nt">"path"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Mods/README.md"</span><span class="p">},</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">    </span><span class="p">{</span><span class="nt">"source"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Assets/Data/Languages/en.json"</span><span class="p">,</span><span class="w"> </span><span class="nt">"path"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Mods/SDK/Reference/en.json"</span><span class="p">}</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">  </span><span class="p">]</span>
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="p">}</span>
+</code></pre></div>
+<p>Use forward slashes and name one file per entry under the project's <code>PlayerFiles/</code> or <code>Assets/</code>. Directories, globs, links, traversal, duplicate destinations and top-level folders occupied by build products fail the export. Omitting the manifest keeps the default layout.</p>
+<p>The builder writes these copies after sealing the runtime and checks the directory contents before publication. Players can edit the public copies. Calls to <code>asset_path</code> still use the frozen asset catalog. The game must explicitly read external files and manage Mod activation and trust. Keep development notes, original art sources and local saves outside the runtime asset roots.</p>
 <h2 id="raw-runtime-resources">Raw runtime resources<a class="headerlink" href="#raw-runtime-resources" title="Permanent link">&para;</a></h2>
 <p>Place content that must remain a raw file for an external runtime or library under <code>runtime/</code>, such as JARs, JSON, Wasm, vocabularies, or a complete directory tree with relative <code>include</code> statements. Player builds preserve this tree byte-for-byte and keep its relative layout. Do not depend on the process working directory or infer the installed location from a lifecycle script's <code>__file__</code>.</p>
 <p>Gameplay code resolves a real read-only path with <code>inx.Application.package_path("studio/server", "runtime/server.jar")</code>. Inside <code>InxPreload.preload(context)</code>, use <code>context.package_path("runtime/server.jar")</code> without repeating the package reference. Windows, Linux, and Android prepare a product-private runtime content directory from the sealed archive; Web uses the Emscripten virtual filesystem. The returned path is not guaranteed to live beside the distribution. Libraries that accept filesystem paths can resolve sibling imports against the preserved package layout. Resolving a path does not grant execution support on the target: Web, for example, cannot launch Java or a native exe by its file path.</p>

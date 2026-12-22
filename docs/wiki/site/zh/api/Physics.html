@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/start.html" class="nav-priority">开始使用</a>
+                <a href="/start.html" class="nav-priority">教程</a>
                 <a href="/wiki/site/zh/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">路线图</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">社区</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="面包屑">
-        <a href="/start.html">开始使用</a>
+        <a href="/start.html">教程</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/zh/api/index.html">API</a>
@@ -340,6 +340,7 @@
 <p>description
 <strong>状态：</strong> Preview · <strong>验证版本：</strong> 0.4.8</p>
 <p>空间查询接受 Layer Mask 和明确的 Trigger 处理。应限制查询体积与距离，并选择能回答玩法问题的最简单查询。</p>
+<p>空间查询读取所属世界的一份完整状态。如果宿主回调在固定步发布过程中添加 Collider，同一回调里的射线查询可能仍看到原有几何。需要命中新 Collider 的代码应在世界发布这次变更后查询。可通过 <code>Physics.query_generation</code> 识别当前已发布的查询状态。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">属性<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
@@ -416,7 +417,7 @@
 </tr>
 <tr>
 <td><code>static Physics.get_contact_events() → dict[str, Any]</code></td>
-<td></td>
+<td>读取当前固定步的接触事件。<code>contact_separation</code> 给出代表接触点的有符号距离，单位为米，负值表示重叠。退出事件以及未测得距离的 CPU 连续碰撞返回 <code>NaN</code>。</td>
 </tr>
 <tr>
 <td><code>static Physics.set_contact_impulse_stream_enabled(enabled: bool = ...) → None</code></td>
@@ -449,6 +450,10 @@
 <tr>
 <td><code>static Physics.raycast_batch(origins: npt.NDArray[np.float32], directions: npt.NDArray[np.float32], out: RaycastBatchOutput, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ..., profile: bool = ...) → RaycastBatchOutput</code></td>
 <td></td>
+</tr>
+<tr>
+<td><code>static Physics.raycast_into(origins, directions, out, max_distance=1000.0, layer_mask=None, query_triggers=True)</code></td>
+<td>GPU 场景支持两种输入。起点和方向可以是两个驻留显存的 <code>inx.vector3</code> 缓冲区或视图，也可以是两个形状为 <code>(N, 3)</code> 的连续 float32 NumPy 数组。最近命中写入已有 GPU 缓冲区，后续着色器可直接读取。</td>
 </tr>
 <tr>
 <td><code>static Physics.raycast_all(origin: Any, direction: Any, max_distance: float = ..., layer_mask: int = ..., query_triggers: bool = ...) → List[Any]</code></td>
