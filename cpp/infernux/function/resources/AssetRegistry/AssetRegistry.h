@@ -417,6 +417,7 @@ class AssetRegistry
     std::shared_ptr<InxMaterial> BindBuiltinMaterial(std::shared_ptr<InxMaterial> material) const;
     std::unordered_map<std::string, BuiltinMaterial> m_builtinMaterials;
     mutable std::unordered_map<InxMaterial *, std::weak_ptr<InxMaterial>> m_runtimeMaterials;
+    mutable size_t m_runtimeMaterialInsertions = 0;
     mutable uint64_t m_accessSerial = 0;
     mutable std::map<std::weak_ptr<const void>, size_t, std::owner_less<>> m_cpuStorage;
     mutable size_t m_cpuStorageBytes = 0;

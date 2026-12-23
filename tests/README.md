@@ -100,6 +100,11 @@ checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
 material descriptors before sampling memory. Each
 drain has a five-second limit within the 90-second CTest timeout.
 
+`infernux.material_document` also counts outstanding allocations during runtime
+material churn without a shader reload. This catches expired registry entries
+that retain shared allocation storage after the material destructor runs.
+The check also verifies that the surviving material is still discoverable once.
+
 The Windows gate builds a pinned SwiftShader with patches in
 `scripts/setup/patches/`. The optimizer patch keeps the shadow sampling loops
 intact. The resolve patch limits dynamic MSAA resolves to the render area.
