@@ -1,4 +1,6 @@
 #include <core/types/ShaderProgramArtifact.h>
+#include <function/resources/AssetDatabase/AssetDatabase.h>
+#include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMaterial/MaterialLoader.h>
 #include <function/resources/PhysicMaterial/PhysicMaterial.h>
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <utility>
 
@@ -719,6 +722,48 @@ void VerifyBoolUnsignedAndMatrix3Documents()
     assert(restored.GetMatrix3("basis") == basis * 2.0f);
 }
 
+void VerifyRuntimeMaterialStorageRetiresWithoutShaderReload()
+{
+    // Expired weak pointers still pin the allocation containing a make_shared material.
+    // Count the allocation itself, since a destructor count cannot detect that retention.
+    struct MaterialStorage final : std::pmr::memory_resource
+    {
+        size_t outstanding = 0;
+        void *do_allocate(size_t bytes, size_t alignment) override
+        {
+            auto *block = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+            ++outstanding;
+            return block;
+        }
+        void do_deallocate(void *block, size_t bytes, size_t alignment) override
+        {
+            --outstanding;
+            std::pmr::new_delete_resource()->deallocate(block, bytes, alignment);
+        }
+        bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override
+        {
+            return this == &other;
+        }
+    } storage;
+
+    auto &registry = infernux::AssetRegistry::Instance();
+    registry.Initialize(std::make_unique<infernux::AssetDatabase>());
+    auto persistent = std::make_shared<InxMaterial>("Persistent");
+    registry.RegisterRuntimeMaterial(persistent);
+    registry.RegisterRuntimeMaterial(persistent);
+    for (int i = 0; i < 1024; ++i) {
+        auto transient = std::allocate_shared<InxMaterial>(std::pmr::polymorphic_allocator<InxMaterial>(&storage));
+        registry.RegisterRuntimeMaterial(transient);
+    }
+    // Enumerating materials for a shader reload also prunes the registry.
+    // Check steady-state churn before that operation can hide a leak.
+    assert(storage.outstanding < 128);
+    const auto materials = registry.GetAllMaterials();
+    assert(materials.size() == 1 && materials.front() == persistent);
+    assert(storage.outstanding == 0);
+    registry.Shutdown();
+}
+
 } // namespace
 
 int main()
@@ -746,6 +791,7 @@ int main()
     VerifyColorVectorShaderTransitionsPreserveAuthoredValues();
     VerifyReflectedArrayRoundTripAndLengthAuthority();
     VerifyBoolUnsignedAndMatrix3Documents();
+    VerifyRuntimeMaterialStorageRetiresWithoutShaderReload();
     std::cout << "Material document tests passed\n";
     return 0;
 }

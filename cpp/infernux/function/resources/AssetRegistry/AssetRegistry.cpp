@@ -97,6 +97,7 @@ void AssetRegistry::Shutdown()
     m_loaders.clear();
     m_builtinMaterials.clear();
     m_runtimeMaterials.clear();
+    m_runtimeMaterialInsertions = 0;
     m_handleSlots.clear();
     m_freeHandleIndices.clear();
     m_guidToHandle.clear();
@@ -1491,7 +1492,18 @@ void AssetRegistry::RegisterRuntimeMaterial(const std::shared_ptr<InxMaterial> &
     if (!material)
         throw std::invalid_argument("Runtime material registration requires a material");
     material->BindDependencyGraph(m_assetDb->GetDependencyGraph());
-    m_runtimeMaterials[material.get()] = material;
+    const bool inserted = m_runtimeMaterials.insert_or_assign(material.get(), material).second;
+    // Expired weak references pin the entire make_shared allocation. Shader reloads
+    // enumerate this map only on demand, so amortize cleanup over new registrations.
+    if (inserted && ++m_runtimeMaterialInsertions >= std::max<size_t>(64, m_runtimeMaterials.size() / 4)) {
+        for (auto it = m_runtimeMaterials.begin(); it != m_runtimeMaterials.end();) {
+            if (it->second.expired())
+                it = m_runtimeMaterials.erase(it);
+            else
+                ++it;
+        }
+        m_runtimeMaterialInsertions = 0;
+    }
 }
 
 std::vector<std::shared_ptr<InxMaterial>> AssetRegistry::GetAllMaterials() const
@@ -1529,6 +1541,7 @@ std::vector<std::shared_ptr<InxMaterial>> AssetRegistry::GetAllMaterials() const
             result.push_back(std::move(material));
         ++it;
     }
+    m_runtimeMaterialInsertions = 0;
     return result;
 }
 
