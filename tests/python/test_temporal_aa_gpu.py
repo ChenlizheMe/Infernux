@@ -51,21 +51,23 @@ def _warm_completed_frames(engine, world, tick, count, camera_id):
         tick()
 
 
-def _read_new_game_frame(engine, world, tick, after_sequence=0):
+def _read_new_game_frame(engine, world, tick):
     # A host tick can prepare shaders or poll an occupied GPU slot without
     # accepting a view. Drain every previously accepted view before sampling.
-    previous = max(after_sequence, engine._game_screen_status(world)["accepted_sequence"])
+    previous = engine._game_screen_status(world)["accepted_sequence"]
     deadline = monotonic() + 30
     while engine._game_screen_status(world)["completed_sequence"] <= previous:
         assert monotonic() < deadline, engine._game_screen_status(world)
         tick()
-    sequence = engine._game_screen_status(world)["completed_sequence"]
-    ticket = engine.request_render_target_readback(True)
+    return _finish_readback(engine, world, tick, engine.request_render_target_readback(True), deadline)
+
+
+def _finish_readback(engine, world, tick, ticket, deadline):
     while not ticket.done:
         assert monotonic() < deadline, engine._game_screen_status(world)
         tick()
     assert not ticket.error, ticket.error
-    return ticket.result_numpy().copy(), sequence
+    return ticket.result_numpy().copy()
 
 
 @pytest.mark.parametrize("pipeline_type,samples", [
@@ -130,8 +132,7 @@ def test_taa_retains_a_thin_gap_until_it_is_occluded(engine, scene, pipeline_typ
         engine.request_full_speed_frame()
         engine.tick(1 / 60)
 
-    def contrast(after_sequence=0):
-        image, _ = _read_new_game_frame(engine, world, tick, after_sequence)
+    def contrast(image):
         row = image[height // 2, width // 2 - 6:width // 2 + 7, 0].astype(np.float32)
         luminance = ((row + 0.055) / 1.055) ** 2.4
         assert luminance[0] > 0.1
@@ -139,21 +140,30 @@ def test_taa_retains_a_thin_gap_until_it_is_occluded(engine, scene, pipeline_typ
 
     try:
         _warm_completed_frames(engine, world, tick, 112, camera.component_id)
-        static = np.array([contrast() for _ in range(16)])
+        static = np.array([contrast(_read_new_game_frame(engine, world, tick)) for _ in range(16)])
         assert 0.32 < static.mean() < 0.65, static
         assert static.std() < 0.06, static
 
-        sequence = engine._game_screen_status(world)["accepted_sequence"]
         cover.transform.position = Vector3(gap_center, 0, -5)
-        assert contrast(sequence) < 0.025
+        assert contrast(_read_new_game_frame(engine, world, tick)) < 0.025
 
         cover.transform.position = Vector3(1.75, 0, -5)
-        moving = []
+        # Advance by 1/8 pixel per accepted view. A host tick can submit no
+        # view, and ticking to finish each readback repeats a stationary pose.
+        tickets = []
+        deadline = monotonic() + 30
+        sequence = engine._game_screen_status(world)["accepted_sequence"]
         for frame in range(24):
             camera_object.transform.position = Vector3(pitch * 0.125 * (frame - 12), 0, -30)
-            tick()
+            while engine._game_screen_status(world)["accepted_sequence"] == sequence:
+                assert monotonic() < deadline, engine._game_screen_status(world)
+                tick()
+            sequence = engine._game_screen_status(world)["accepted_sequence"]
             if frame >= 8:
-                moving.append(contrast())
+                tickets.append(engine.request_render_target_readback(True))
+                status = engine._game_screen_status(world)
+                assert status["completed_sequence"] == sequence, status
+        moving = [contrast(_finish_readback(engine, world, tick, ticket, deadline)) for ticket in tickets]
         # The peak contrast falls between pixel centers as the camera moves.
         assert np.mean(moving) > 0.20, moving
     finally:
@@ -188,7 +198,7 @@ def test_taa_reprojects_clear_depth_sky_during_camera_pitch(engine, scene, recor
         engine.tick(1 / 60)
 
     def readback():
-        image, _ = _read_new_game_frame(engine, world, tick)
+        image = _read_new_game_frame(engine, world, tick)
         return image[20:76, 40:88, :3]
 
     try:
@@ -226,7 +236,7 @@ def test_taa_stabilizes_a_stationary_soft_shadow(engine, scene, record_property)
         engine.tick(1 / 60)
 
     def luminance():
-        image, _ = _read_new_game_frame(engine, world, tick)
+        image = _read_new_game_frame(engine, world, tick)
         return image[30:-30, 25:-25, :3].mean(axis=2).astype(np.float32)
 
     try:
@@ -319,7 +329,7 @@ def test_taa_stabilizes_distant_slat_gaps_during_camera_pan(engine, scene, pipel
         engine.tick(1 / 60)
 
     def capture(speed):
-        image, _ = _read_new_game_frame(engine, world, lambda: tick(speed))
+        image = _read_new_game_frame(engine, world, lambda: tick(speed))
         row = image[height // 2, 36:108, 0].astype(np.float32)
         luminance = ((row + 0.055) / 1.055) ** 2.4
         # A shift by any whole pixel changes only the phase. The first

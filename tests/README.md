@@ -42,6 +42,12 @@ For installed-wheel validation, clear `PYTHONPATH` and
 `INFERNUX_NATIVE_MODULE_DIR` and pass `-o pythonpath=`. On headless Linux, use
 Xvfb and the Vulkan configuration from the desktop workflow.
 
+Run `python -m pytest tests/python/test_temporal_aa_gpu.py -q` for thin gaps,
+sky reprojection, soft shadows and distant slats. The thin-gap pan advances
+one eighth of a pixel per accepted Game view. It captures 16 consecutive
+views after eight steps and finishes their readbacks after the pan so that
+GPU polling cannot insert stationary frames into the motion sequence.
+
 The retained suites focus on scene and asset roundtrips, Play/Stop, script
 publication, Undo/Redo, GUID ownership, native lifetimes, JIT execution, rendering,
 audio and physics. Add a focused regression for a distinct failure; prefer

@@ -328,6 +328,13 @@ class TemporalAA(shader.fullscreen):
         clipped = shader.mix(shader.clamp(history, lo, hi), detail_history, retain_detail)
         weight = shader.mix(weight, (1.0 - self.feedback) * 0.5, retain_detail)
         weight = shader.lerp(weight, shader.min(weight, 0.045), stable_edge)
+        # A subpixel opening borrows the surrounding surface's velocity. During
+        # a pan, repeated reprojection spreads its coverage faster than the
+        # stationary edge filter can restore it. Restore normal feedback only
+        # on observed openings with coherent motion.
+        if detail and center_depth == 0.0 and anchor_depth > 0.0:
+            opening_motion = shader.smoothstep(0.0, 0.2, raster_motion) * retain_detail
+            weight = shader.lerp(weight, 1.0 - self.feedback, opening_motion)
         # A fast depth discontinuity exposes new background within the filter footprint.
         uncovered = (1.0 - detail_confidence) * shader.smoothstep(0.025, 0.14, depth_span)
         # A raster depth plane is affine. A kink between opaque layers can
