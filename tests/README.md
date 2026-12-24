@@ -100,11 +100,23 @@ and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
-change journal. Stop must unpublish the Play Worlds immediately. The fixture
-waits for their deferred disposal before unloading the authoring scene, then
+change journal. Each cycle waits for the Scene render graph to execute after
+activation and before Play. The fixture has no Game camera and owner callbacks
+can run even when the GPU cannot record a frame. Stop must unpublish the Play
+Worlds immediately. The fixture waits for their deferred disposal before
+unloading the authoring scene, collects cyclic proxies once per unload, then
 checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
-material descriptors before sampling memory. Each
-drain has a five-second limit within the 90-second CTest timeout.
+material descriptors before sampling memory. Each drain has a five-second
+limit within the 90-second CTest timeout.
+
+`infernux.render_graph_compute_indirect` attempts a second particle submission
+before recording the first burst after reset. The scheduler must preserve the
+burst until execution or an explicit reset. `test_particle_active_views.py`
+checks the resulting particle counts and rendered pixels across restart.
+
+`test_m0_filesystem_and_echo_ring.py` exercises duplicate save notifications
+and external rewrites. On Linux it also forces identical file revisions after
+a real rewrite to check both the native history query and Python ledger.
 
 `infernux.material_document` also counts outstanding allocations during runtime
 material churn without a shader reload. This catches expired registry entries
