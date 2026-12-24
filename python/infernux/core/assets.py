@@ -303,6 +303,9 @@ class AssetManager:
         cls._asset_revision_states.clear()
         cls._pending_document_write_records.clear()
         cls._self_write_commits.clear()
+        from infernux.core.document_store import DocumentStore
+
+        DocumentStore.release_publication_watches()
         cls._meta_write_suppression.clear()
         cls._watcher_echo_suppression.clear()
         cls._pending_model_instance_sync.clear()
@@ -1857,8 +1860,11 @@ class AssetManager:
 
     @classmethod
     def _file_state_matches(cls, file_path: str, expected_state: Any) -> bool:
+        from infernux.core.document_store import DocumentStore
+
         expected = cls._file_state_signature(expected_state)
-        return expected is not None and expected == cls._capture_file_fingerprint(file_path)
+        return (expected is not None and expected == cls._capture_file_fingerprint(file_path)
+                and DocumentStore.publication_unchanged(file_path, expected_state))
 
     @classmethod
     def _register_self_write_commit(cls, record: _PendingDocumentWrite) -> None:

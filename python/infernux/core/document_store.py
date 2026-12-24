@@ -1,8 +1,11 @@
 """Thin Python access to the native cross-language DocumentStore."""
 from __future__ import annotations
 
-from typing import Optional
+import sys
 from pathlib import Path
+from typing import Optional
+
+from infernux.engine.path_utils import path_key
 
 from infernux.lib import (
     DocumentWriteCancelled,
@@ -19,6 +22,23 @@ from infernux.lib import (
 class DocumentStore:
     """Access the C++-owned generation/coalescing write service."""
 
+    # Linux can reuse both ctime and mtime for a same-tick in-place write.
+    # Observe only the latest registered publication per watched path. Older
+    # revisions in the native ring remain available for delayed notifications.
+    _observed_writes = {}
+
+    @classmethod
+    def release_publication_watches(cls) -> None:
+        """Release Linux watches when the project write ledger is discarded."""
+        cls._observed_writes.clear()
+
+    @classmethod
+    def publication_unchanged(cls, path: str, state) -> bool:
+        if not cls._observed_writes:
+            return True
+        entry = cls._observed_writes.get(path_key(path))
+        return entry is None or entry[0] != getattr(state, "file_revision", None) or entry[1].unchanged()
+
     @classmethod
     def instance(cls) -> NativeDocumentStore:
         return NativeDocumentStore.instance()
@@ -26,6 +46,7 @@ class DocumentStore:
     @classmethod
     def shutdown(cls) -> None:
         NativeDocumentStore.instance().shutdown()
+        cls.release_publication_watches()
 
     @classmethod
     def flush(cls, path: Optional[str] = None) -> None:
@@ -48,7 +69,7 @@ class DocumentStore:
         from infernux.lib import _Infernux
 
         fn = getattr(_Infernux, "_document_store_matches_self_write", None)
-        return bool(fn(str(path), file_state)) if callable(fn) else False
+        return callable(fn) and bool(fn(str(path), file_state)) and cls.publication_unchanged(path, file_state)
 
     @classmethod
     def is_current_disk_self_write(cls, path: str) -> bool:
@@ -57,6 +78,8 @@ class DocumentStore:
             return False
         from infernux.lib import _Infernux
 
+        if cls._observed_writes and path_key(path) in cls._observed_writes:
+            return cls.matches_recent_self_write(path, capture_document_file_state(path))
         fn = getattr(_Infernux, "_document_store_is_disk_self_write", None)
         return bool(fn(str(path))) if callable(fn) else False
 
@@ -80,6 +103,15 @@ class DocumentStore:
         fn = getattr(_Infernux, "_document_store_record_self_write", None)
         if callable(fn):
             fn(str(path), file_state)
+        if sys.platform.startswith("linux") and file_state.file_revision is not None:
+            from .file_read_cache import FileObservations
+
+            key = path_key(path)
+            existing = cls._observed_writes.get(key)
+            if existing is None or existing[0] != file_state.file_revision:
+                observation = FileObservations()
+                observation.watch(path)
+                cls._observed_writes[key] = (file_state.file_revision, observation)
 
     @classmethod
     def clear_self_write_history(cls, path: str) -> None:
@@ -88,6 +120,7 @@ class DocumentStore:
             return
         from infernux.lib import _Infernux
 
+        cls._observed_writes.pop(path_key(path), None)
         fn = getattr(_Infernux, "_document_store_clear_self_writes", None)
         if callable(fn):
             fn(str(path))
