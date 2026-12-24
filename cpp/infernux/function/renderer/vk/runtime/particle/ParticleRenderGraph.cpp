@@ -1120,9 +1120,11 @@ bool ParticleRenderGraph::ShouldUseFusedUpdateRendering(const GpuParticleFrameRe
 
 bool ParticleRenderGraph::CanBeginFrame(const GpuParticleFrameRequest &request) const noexcept
 {
+    // A host update can run without recording a graphics slot. Only the
+    // reset-only control request may be replaced. Once armed, even the first
+    // burst after Reset must survive until the graph consumes it.
     if (!IsAttached() || !m_runtime->IsValid() || !IsFrameRequestValid(request) ||
-        (m_framePending && !m_resetPending && request.frameIndex == m_request.frameIndex &&
-         request.substepIndex <= m_request.substepIndex) ||
+        (m_framePending && (!m_resetPending || m_request.simulate || m_request.render)) ||
         (m_hasConsumedFrame && request.frameIndex == m_lastConsumedFrame &&
          request.substepIndex <= m_lastConsumedSubstep))
         return false;

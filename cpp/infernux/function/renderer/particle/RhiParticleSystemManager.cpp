@@ -1040,7 +1040,8 @@ bool RhiParticleSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
     for (const auto &item : items) {
         const auto found = m_impl->emitters.find(item.emitterId);
         if (found == m_impl->emitters.end() || found->second->graphInstanceId != graphInstanceId ||
-            !IsFiniteTransforms(item.transforms) || !IsValidFrameRequest(item.request))
+            !found->second->pendingRequests.empty() || !IsFiniteTransforms(item.transforms) ||
+            !IsValidFrameRequest(item.request))
             return false;
         for (const auto &preroll : item.prerollRequests) {
             if (!IsValidFrameRequest(preroll))
@@ -1052,7 +1053,6 @@ bool RhiParticleSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
         auto &emitter = *m_impl->emitters.at(item.emitterId);
         emitter.ownerLayerMask = item.ownerLayerMask;
         emitter.transforms = item.transforms;
-        emitter.pendingRequests.clear();
         emitter.pendingRequests.reserve(item.prerollRequests.size() + 1);
         for (const auto &preroll : item.prerollRequests)
             emitter.pendingRequests.push_back(preroll);
@@ -1084,14 +1084,17 @@ bool RhiParticleSystemManager::Reset(uint64_t id)
     const auto found = m_impl->emitters.find(id);
     if (found == m_impl->emitters.end())
         return false;
+    found->second->pendingRequests.clear();
     found->second->resetPending = true;
     return true;
 }
 
 void RhiParticleSystemManager::ResetAll()
 {
-    for (auto &[_, emitter] : m_impl->emitters)
+    for (auto &[_, emitter] : m_impl->emitters) {
+        emitter->pendingRequests.clear();
         emitter->resetPending = true;
+    }
 }
 
 void RhiParticleSystemManager::Clear()
