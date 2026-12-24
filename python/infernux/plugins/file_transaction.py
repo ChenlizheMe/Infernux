@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
+from infernux.engine.filesystem import remove_file, replace_path
 from infernux.engine.path_utils import is_path_within, resolved_path, same_path
 
 
@@ -76,7 +77,7 @@ class InstallTransaction:
             os.fsync(stream.fileno())
         if mode is not None:
             os.chmod(temporary, stat.S_IMODE(mode))
-        os.replace(temporary, destination)
+        replace_path(temporary, destination)
         self.backups.append((destination, backup))
 
     def remove(self, destination: str) -> None:
@@ -84,8 +85,8 @@ class InstallTransaction:
             return
         backup = os.path.join(self.root, f"backup-{len(self.backups)}")
         shutil.copy2(destination, backup)
+        remove_file(destination)
         self.backups.append((destination, backup))
-        os.remove(destination)
 
     def commit(self) -> None:
         self.committed = True
@@ -94,13 +95,29 @@ class InstallTransaction:
     def rollback(self) -> None:
         if self.committed:
             return
+        # Keep blocked backups for recovery, but restore unrelated members
+        # even if one file remains locked. Never delete a missing backup's target.
+        failures = []
+        pending = []
+        blocked = set()
         for destination, backup in reversed(self.backups):
-            if backup and os.path.isfile(backup):
-                os.replace(backup, destination)
-            else:
-                try:
-                    os.remove(destination)
-                except FileNotFoundError:
-                    pass
+            if destination in blocked:
+                pending.append((destination, backup))
+                continue
+            try:
+                if backup is not None:
+                    replace_path(backup, destination)
+                else:
+                    try:
+                        remove_file(destination)
+                    except FileNotFoundError:
+                        pass
+            except OSError as error:
+                blocked.add(destination)
+                pending.append((destination, backup))
+                failures.append(error)
         prune_package_directories(self.project_root, (destination for destination, backup in self.backups if backup is None))
+        self.backups = pending[::-1]
+        if failures:
+            raise ExceptionGroup(f"Package rollback incomplete. Recovery files retained at {self.root}", failures)
         shutil.rmtree(self.root, ignore_errors=True)

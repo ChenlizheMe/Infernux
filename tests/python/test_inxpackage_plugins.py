@@ -305,6 +305,80 @@ def test_selective_reimport_adds_missing_files_without_replacing_existing_owners
     assert {item["logical_path"] for item in after["files"]} == {"first.txt", "second.txt"}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_package_update_and_rollback_survive_transient_readers(tmp_path, monkeypatch):
+    project = _project(tmp_path / "project")
+    package = project / "Packages/vendor/audio"
+    package.mkdir(parents=True)
+    audio = package / "Current.wav"
+    meta = package / "inx_package.json.meta"
+    obsolete = package / "Removed.txt"
+    audio.write_bytes(b"original audio")
+    meta.write_bytes(b"original metadata")
+    obsolete.write_bytes(b"old content")
+    transaction = plugin_manager_module._InstallTransaction(str(project))
+    transaction.write(str(audio), b"updated audio")
+    blocked = []
+
+    def release_reader_on_conflict(operation):
+        def attempt(*args, **kwargs):
+            try:
+                return operation(*args, **kwargs)
+            except PermissionError:
+                # Release the real Windows handle only once it denied this operation.
+                if not reader.closed and Path(args[-1]) == Path(reader.name):
+                    blocked.append(Path(reader.name))
+                    reader.close()
+                raise
+        return attempt
+
+    monkeypatch.setattr(os, "replace", release_reader_on_conflict(os.replace))
+    monkeypatch.setattr(os, "remove", release_reader_on_conflict(os.remove))
+    with obsolete.open("rb") as reader:
+        transaction.remove(str(obsolete))
+    assert not obsolete.exists()
+    with meta.open("rb") as reader:
+        transaction.write(str(meta), b"updated metadata")
+    assert meta.read_bytes() == b"updated metadata"
+    with audio.open("rb") as reader:
+        transaction.rollback()
+    assert blocked == [obsolete, meta, audio]
+    assert obsolete.read_bytes() == b"old content"
+    assert meta.read_bytes() == b"original metadata"
+    assert audio.read_bytes() == b"original audio"
+    assert not Path(transaction.root).exists()
+
+
+def test_package_rollback_preserves_blocked_backups_and_restores_other_files(tmp_path, monkeypatch):
+    project = _project(tmp_path / "project")
+    first = project / "Assets/first.txt"
+    second = project / "Assets/second.txt"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    transaction = plugin_manager_module._InstallTransaction(str(project))
+    transaction.write(str(first), b"updated")
+    transaction.write(str(second), b"intermediate")
+    transaction.write(str(second), b"latest")
+    replace = os.replace
+
+    def block_second(source, destination):
+        if Path(destination) == second:
+            raise PermissionError("persistent failure")
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", block_second)
+        with pytest.raises(ExceptionGroup, match="Package rollback incomplete") as failure:
+            transaction.rollback()
+    assert isinstance(failure.value.exceptions[0], PermissionError)
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"latest"
+    assert len(transaction.backups) == 2
+    transaction.rollback()
+    assert second.read_bytes() == b"second"
+    assert not Path(transaction.root).exists()
+
+
 def test_selective_reimport_rollback_retains_previous_files_and_registry(tmp_path, monkeypatch):
     source = _source(tmp_path / "source", "vendor/partial-rollback")
     for name in ("first.txt", "second.txt", "third.txt"):

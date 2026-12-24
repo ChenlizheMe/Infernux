@@ -17,6 +17,12 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Run `python -m pytest tests/python/test_inxpackage_plugins.py tests/isolated/test_editor_plugin_asset_errors.py -q`
+to check package updates and rollback. The Windows test opens real readers
+during removal, metadata publication and audio restoration. A separate test
+checks that persistent errors retain blocked backups and allow unrelated
+files to be restored.
+
 Temporary authoring projects in shared tests should inject a physics settings
 recipient or restore the previous solver configuration. The pendulum momentum
 comparison fixes the Jolt baseline at 10 velocity steps and 4 position steps,
