@@ -186,6 +186,11 @@ image from the Player capture queue during presentation. Inspect
 sample. A paused capture reads the requested frame directly because the game
 will not submit another frame.
 
+The fixture click must publish a new diagnostic after the tap. Run
+`node --test tests/acceptance/web_canvas_capture_contract.test.cjs` to verify
+that stale messages cannot pass the check and a fresh message is observable
+even if the browser schedules no further animation frames.
+
 Inspect pytest's `-ra` output: an unavailable platform, tool or device is not a
 successful validation. Keep reports and temporary probes under ignored `out/` or
 `dev/`, not alongside authored engine resources.

@@ -4,7 +4,31 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {chromium} = require("playwright");
 const {PNG} = require("pngjs");
-const {captureCanvas, readCanvasFrame} = require("./web_mobile_input_smoke.cjs");
+const {captureCanvas, readCanvasFrame, waitForFixtureClick} = require("./web_mobile_input_smoke.cjs");
+
+test("fixture click requires a fresh diagnostic and no subsequent animation frame",
+  {timeout: 30000}, async () => {
+    const browser = await chromium.launch({channel: "chromium", headless: true});
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<canvas id="canvas"></canvas>');
+      await page.evaluate(() => {
+        window.requestAnimationFrame = () => 0;
+        const canvas = document.querySelector("#canvas");
+        const messages = ["INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY"];
+        canvas.dataset.infernuxDiagnostics = JSON.stringify(messages);
+        canvas.addEventListener("click", () => setTimeout(() => {
+          messages.push("INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY");
+          canvas.dataset.infernuxDiagnostics = JSON.stringify(messages);
+        }, 100));
+      });
+      await assert.rejects(waitForFixtureClick(page, 1, 300), {name: "TimeoutError"});
+      await page.mouse.click(20, 20);
+      await waitForFixtureClick(page, 1, 3000);
+    } finally {
+      await browser.close();
+    }
+  });
 
 function pixel(image, x, y) {
   const offset = (y * image.width + x) * 4;
