@@ -29,6 +29,7 @@ from infernux.renderstack.render_effect_asset import (
 from infernux.renderstack.route_policy import RoutePolicy
 
 if TYPE_CHECKING:
+    from infernux.core.file_read_cache import FileObservations
     from infernux.renderstack._effect_parameter_context import EffectParameterContext
 
 
@@ -153,7 +154,7 @@ def _effect_source_can_sync(path: str, guid: str) -> bool:
     )
 
 
-def _sync_editor_effect_source(document, path, guid, source_text, source_stamp):
+def _sync_editor_effect_source(document, path, guid, source_text):
     from infernux.core.document_store import (
         DocumentWriteCancelled, DocumentWriteSuperseded, PathWriteBusy,
         capture_document_file_state, read_document_text_snapshot, write_document_text,
@@ -163,21 +164,20 @@ def _sync_editor_effect_source(document, path, guid, source_text, source_stamp):
     feature = get_render_effect_feature(document.feature_type)
     merged = feature.with_parameter_defaults(document)
     if merged is document or not _effect_source_can_sync(path, guid):
-        return document, source_text, source_stamp
+        return document, source_text
 
     feature.instantiate(RenderEffect(merged))
     updated_text = dump_render_effect_document(merged)
     try:
         text, file_state = read_document_text_snapshot(path)
         if text != source_text:
-            return document, source_text, source_stamp
+            return document, source_text
         write_document_text(path, updated_text, expected_file_state=file_state)
-        stat = os.stat(path)
     except (OSError, RuntimeError, DocumentWriteCancelled, DocumentWriteSuperseded, PathWriteBusy) as exc:
         from infernux.debug import Debug
 
         Debug.log_warning(f"Could not sync RenderEffect defaults in '{path}': {exc}")
-        return document, source_text, source_stamp
+        return document, source_text
 
     registry = DocumentRegistry.instance()
     for editor_document in registry.documents_for_resource(path, guid=guid):
@@ -190,7 +190,7 @@ def _sync_editor_effect_source(document, path, guid, source_text, source_stamp):
             registry.establish_loaded_baseline(
                 editor_document.document_id, durable_file_state=capture_document_file_state(path),
             )
-    return merged, updated_text, (stat.st_mtime_ns, stat.st_size)
+    return merged, updated_text
 
 
 @dataclass(frozen=True)
@@ -206,12 +206,18 @@ class RenderEffectArtifact:
     features: tuple[Mapping[str, Any], ...]
 
 
+@dataclass(frozen=True)
+class _EffectSource:
+    path: str
+    observation: FileObservations
+    document: RenderEffectAsset
+
+
 class RenderEffectArtifactRegistry:
     """Publish current effect products; failed sources have no live artifact."""
 
     _artifacts: dict[str, RenderEffectArtifact] = {}
-    _source_stamps: dict[str, tuple[int, int]] = {}
-    _source_documents: dict[str, RenderEffectAsset] = {}
+    _source_documents: dict[str, _EffectSource] = {}
     _compiling: set[str] = set()
     _revision = 0
     _topology_generation = 0
@@ -231,7 +237,6 @@ class RenderEffectArtifactRegistry:
     @classmethod
     def clear(cls) -> None:
         cls._artifacts.clear()
-        cls._source_stamps.clear()
         cls._source_documents.clear()
         cls._compiling.clear()
         cls._revision = 0
@@ -247,7 +252,6 @@ class RenderEffectArtifactRegistry:
     def invalidate(cls, path: str, *, guid: str = "", error: str) -> None:
         for key in {cls._source_key(path, guid), cls._source_key(path, "")}:
             cls._artifacts.pop(key, None)
-            cls._source_stamps.pop(key, None)
             cls._source_documents.pop(key, None)
             cls._failed_sources[key] = error
         _LIVE_EFFECT_GROUP_DOCUMENTS.pop(path_key(path), None)
@@ -337,25 +341,25 @@ class RenderEffectArtifactRegistry:
         key = cls._source_key(source_path, guid)
         existing = cls._artifacts.get(key)
         cache_current = key not in cls._invalidated_sources
-        source_stamp: tuple[int, int] | None = None
-        try:
-            st = os.stat(source_path)
-            source_stamp = (int(st.st_mtime_ns), int(st.st_size))
-        except OSError as exc:
-            raise RenderEffectCompileError(f"failed to read render effect source: {exc}") from exc
+        from infernux.core.file_read_cache import FileObservations
 
-        cached_doc = cls._source_documents.get(key)
+        cached = cls._source_documents.get(key)
         if (
             existing is not None
             and cache_current
             and existing.kind == "effect"
-            and cached_doc is not None
-            and cls._source_stamps.get(key) == source_stamp
+            and cached is not None
+            and cached.path == source_path
+            and cached.observation.unchanged()
         ):
-            _validate_declared_effect_dependencies(cached_doc)
-            return existing, cached_doc
+            _validate_declared_effect_dependencies(cached.document)
+            return existing, cached.document
 
+        # Same-size edits can share an mtime. Arm the observation before
+        # reading so a concurrent save also invalidates this cache entry.
+        observation = FileObservations()
         try:
+            observation.watch(source_path)
             source_text = Path(source_path).read_text(encoding="utf-8", newline="")
             document = parse_render_effect_document(source_text)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -393,8 +397,8 @@ class RenderEffectArtifactRegistry:
             _validate_declared_effect_dependencies(document)
             if editor_source:
                 cls._editor_effect_sources[key] = (source_path, guid, document.feature_type)
-                document, source_text, source_stamp = _sync_editor_effect_source(
-                    document, source_path, guid, source_text, source_stamp,
+                document, source_text = _sync_editor_effect_source(
+                    document, source_path, guid, source_text,
                 )
             features = (cls._compile_feature_record(
                 RenderEffect(document, file_path=source_path, guid=guid)
@@ -418,6 +422,10 @@ class RenderEffectArtifactRegistry:
 
         source_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
         key = cls._source_key(source_path, guid)
+        if isinstance(document, RenderEffectAsset):
+            cls._source_documents[key] = _EffectSource(source_path, observation, document)
+        else:
+            cls._source_documents.pop(key, None)
         existing = cls._artifacts.get(key)
         cache_current = key not in cls._invalidated_sources
         if (
@@ -426,9 +434,6 @@ class RenderEffectArtifactRegistry:
             and existing.source_hash == source_hash
             and (features is None or existing.features == features)
         ):
-            if isinstance(document, RenderEffectAsset) and source_stamp is not None:
-                cls._source_stamps[key] = source_stamp
-                cls._source_documents[key] = document
             if group_sources is not None:
                 if live_group_document is None:
                     publish_live_effect_group_document(source_path, document)
@@ -449,9 +454,6 @@ class RenderEffectArtifactRegistry:
                 cls._artifacts[key] = persisted
                 cls._revision = max(cls._revision, persisted.revision)
                 cls._topology_generation += 1
-                if isinstance(document, RenderEffectAsset) and source_stamp is not None:
-                    cls._source_stamps[key] = source_stamp
-                    cls._source_documents[key] = document
                 if group_sources is not None:
                     if live_group_document is None:
                         publish_live_effect_group_document(source_path, document)
@@ -496,9 +498,6 @@ class RenderEffectArtifactRegistry:
         cls._revision = next_revision
         cls._artifacts[key] = artifact
         cls._invalidated_sources.discard(key)
-        if isinstance(document, RenderEffectAsset) and source_stamp is not None:
-            cls._source_stamps[key] = source_stamp
-            cls._source_documents[key] = document
         if existing is None or existing.structural_hash != structural_hash:
             cls._topology_generation += 1
         if group_sources is not None:

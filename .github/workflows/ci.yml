@@ -167,6 +167,25 @@ jobs:
           conda activate infernux
           ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
+      - name: Check Windows Vulkan loader for the shipping wheel
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          conda activate infernux
+          # The SDK cache restores headers and libraries, not the System32 loader.
+          # Only the test wheel carries its own software Vulkan implementation.
+          $loader = Join-Path ([Environment]::SystemDirectory) 'vulkan-1.dll'
+          if (-not (Test-Path -LiteralPath $loader -PathType Leaf)) {
+            ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -Runtime
+          }
+          $handle = [System.Runtime.InteropServices.NativeLibrary]::Load($loader)
+          try {
+            [void][System.Runtime.InteropServices.NativeLibrary]::GetExport($handle, 'vkGetInstanceProcAddr')
+            Write-Host "System Vulkan loader $loader $((Get-Item -LiteralPath $loader).VersionInfo.FileVersion)"
+          } finally {
+            [System.Runtime.InteropServices.NativeLibrary]::Free($handle)
+          }
+
       - name: Install build and test dependencies
         shell: pwsh
         run: |

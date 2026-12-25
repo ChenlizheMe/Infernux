@@ -20,6 +20,7 @@ from typing import Iterable, Mapping, Sequence
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from infernux.engine.filesystem import replace_path
 from infernux.engine.path_utils import (
     is_path_within,
     portable_path,
@@ -704,7 +705,7 @@ def _atomic_write(path: str, payload: bytes, project_root: str) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_path(temporary, path)
     finally:
         try:
             os.remove(temporary)

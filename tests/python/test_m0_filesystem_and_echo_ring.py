@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -90,6 +91,25 @@ def test_external_rewrite_of_self_written_bytes_is_not_an_echo(
     monkeypatch.setattr(DocumentStore, "is_current_disk_self_write", classmethod(lambda cls, path: False))
     assert AssetManager.local_write_event_state(target_str) == "none"
     assert not AssetManager.is_watcher_echo_suppressed("modified", target_str)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux inotify revision tracking")
+def test_same_tick_external_write_invalidates_both_echo_checks(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "collision.mat"
+    path = str(target)
+    write_document_text(path, "unchanged bytes")
+    published = capture_document_file_state(path)
+    AssetManager.register_local_commit(path, commit_token="save", file_state=published)
+    assert DocumentStore.matches_recent_self_write(path, published)
+    assert AssetManager.local_write_event_state(path) == "ack"
+
+    # Force the metadata collision independently of the host filesystem clock.
+    target.write_text("unchanged bytes", encoding="utf-8")
+    monkeypatch.setattr("infernux.core.document_store.capture_document_file_state", lambda _: published)
+    assert not DocumentStore.matches_recent_self_write(path, published)
+    assert not DocumentStore.is_current_disk_self_write(path)
+    assert AssetManager.local_write_event_state(path) == "none"
+    AssetManager.note_imported_disk_change(path, source_unchanged=False)
 
 
 def test_delayed_self_write_echo_preserves_newer_memory_draft_while_external_edit_silently_reloads(

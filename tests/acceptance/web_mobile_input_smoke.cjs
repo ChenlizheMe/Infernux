@@ -90,6 +90,17 @@ async function activateCanvas(page, canvasBox, cdpEndpoint) {
   );
 }
 
+const fixtureClickMarker = "INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY";
+
+async function waitForFixtureClick(page, firstMessage, timeout = captureTimeoutMs) {
+  // The input callback publishes diagnostics before the next animation
+  // frame. A software WebGPU frame alone can outlast the old 10 s wait.
+  await page.waitForFunction(({firstMessage, marker}) => {
+    const messages = JSON.parse(document.querySelector("#canvas")?.dataset.infernuxDiagnostics || "[]");
+    return messages.slice(firstMessage).some(message => message.includes(marker));
+  }, {firstMessage, marker: fixtureClickMarker}, {polling: 100, timeout});
+}
+
 async function captureCanvas(canvas, outputPath) {
   const clip = await canvas.boundingBox();
   if (!clip) throw new Error("The Player canvas has no visible bounds");
@@ -1197,22 +1208,18 @@ async function main() {
           y >= canvasBox.y + canvasBox.height) {
         throw new Error("Fixture UI button is outside the Web Player canvas");
       }
+      const firstMessage = await page.evaluate(() =>
+        JSON.parse(document.querySelector("#canvas").dataset.infernuxDiagnostics || "[]").length);
       await tapCanvasPoint(page, x, y, cdpEndpoint);
       try {
-        await page.waitForFunction(() => {
-          const diagnostics = JSON.parse(
-            document.querySelector("#canvas")?.dataset.infernuxDiagnostics || "[]",
-          );
-          return diagnostics.some((item) =>
-            item.includes("INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY")
-          );
-        }, null, { timeout: 10000 });
+        await waitForFixtureClick(page, firstMessage);
       } catch (error) {
         const diagnosticTail = await page.evaluate(() => JSON.parse(
           document.querySelector("#canvas")?.dataset.infernuxDiagnostics || "[]",
         ).slice(-100));
         throw new Error(JSON.stringify({
           phase: "fixture-ui-click",
+          firstMessage,
           point: { x, y },
           canvasBox,
           diagnosticTail,
@@ -1221,7 +1228,7 @@ async function main() {
           cause: String(error),
         }));
       }
-      fixtureUiClick = { x, y, marker: "INFERNUX_PLATFORM_FIXTURE_UI_CLICK_READY" };
+      fixtureUiClick = { x, y, marker: fixtureClickMarker };
     }
     const frameAfterInput = skipFrameChecks ? null : summarizeCanvasFrame(await readGameFrame());
     // Retain one actual screen-compositor gate, after the interactive/render
@@ -1447,7 +1454,7 @@ async function main() {
   }
 }
 
-module.exports = {captureCanvas, readCanvasFrame};
+module.exports = {captureCanvas, readCanvasFrame, waitForFixtureClick};
 
 if (require.main === module) {
   main().catch((error) => {

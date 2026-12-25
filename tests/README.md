@@ -17,6 +17,12 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Run `python -m pytest tests/python/test_inxpackage_plugins.py tests/isolated/test_editor_plugin_asset_errors.py -q`
+to check package updates and rollback. The Windows test opens real readers
+during removal, metadata publication and audio restoration. A separate test
+checks that persistent errors retain blocked backups and allow unrelated
+files to be restored.
+
 Temporary authoring projects in shared tests should inject a physics settings
 recipient or restore the previous solver configuration. The pendulum momentum
 comparison fixes the Jolt baseline at 10 velocity steps and 4 position steps,
@@ -41,6 +47,17 @@ python -m pytest tests/isolated/test_unsaved_panel_close.py -q -ra
 For installed-wheel validation, clear `PYTHONPATH` and
 `INFERNUX_NATIVE_MODULE_DIR` and pass `-o pythonpath=`. On headless Linux, use
 Xvfb and the Vulkan configuration from the desktop workflow.
+
+Run `python -m pytest tests/python/test_render_effect_runtime.py -q` to check
+live effect publication. The Bloom test preserves file length and modification
+time across an edit and verifies that repeating an unchanged publication keeps
+the same artifact revision.
+
+Run `python -m pytest tests/python/test_temporal_aa_gpu.py -q` for thin gaps,
+sky reprojection, soft shadows and distant slats. The thin-gap pan advances
+one eighth of a pixel per accepted Game view. It captures 16 consecutive
+views after eight steps and finishes their readbacks after the pan so that
+GPU polling cannot insert stationary frames into the motion sequence.
 
 The retained suites focus on scene and asset roundtrips, Play/Stop, script
 publication, Undo/Redo, GUID ownership, native lifetimes, JIT execution, rendering,
@@ -94,11 +111,23 @@ and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
-change journal. Stop must unpublish the Play Worlds immediately. The fixture
-waits for their deferred disposal before unloading the authoring scene, then
+change journal. Each cycle waits for the Scene render graph to execute after
+activation and before Play. The fixture has no Game camera and owner callbacks
+can run even when the GPU cannot record a frame. Stop must unpublish the Play
+Worlds immediately. The fixture waits for their deferred disposal before
+unloading the authoring scene, collects cyclic proxies once per unload, then
 checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
-material descriptors before sampling memory. Each
-drain has a five-second limit within the 90-second CTest timeout.
+material descriptors before sampling memory. Each drain has a five-second
+limit within the 90-second CTest timeout.
+
+`infernux.render_graph_compute_indirect` attempts a second particle submission
+before recording the first burst after reset. The scheduler must preserve the
+burst until execution or an explicit reset. `test_particle_active_views.py`
+checks the resulting particle counts and rendered pixels across restart.
+
+`test_m0_filesystem_and_echo_ring.py` exercises duplicate save notifications
+and external rewrites. On Linux it also forces identical file revisions after
+a real rewrite to check both the native history query and Python ledger.
 
 `infernux.material_document` also counts outstanding allocations during runtime
 material churn without a shader reload. This catches expired registry entries
@@ -156,6 +185,11 @@ image from the Player capture queue during presentation. Inspect
 `canvasReadbacks[].presentedFrame` alongside the independent Chromium compositor
 sample. A paused capture reads the requested frame directly because the game
 will not submit another frame.
+
+The fixture click must publish a new diagnostic after the tap. Run
+`node --test tests/acceptance/web_canvas_capture_contract.test.cjs` to verify
+that stale messages cannot pass the check and a fresh message is observable
+even if the browser schedules no further animation frames.
 
 Inspect pytest's `-ra` output: an unavailable platform, tool or device is not a
 successful validation. Keep reports and temporary probes under ignored `out/` or

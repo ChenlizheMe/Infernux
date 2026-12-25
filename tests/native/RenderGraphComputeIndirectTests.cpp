@@ -1275,6 +1275,12 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                      scheduledParticleTelemetry.requestedSpawnCount == managedFrame.spawnCount,
                  "GPU particle scheduling telemetry is incorrect"))
         return false;
+    auto nextBatchItem = managedBatchItem;
+    ++nextBatchItem.request.frameIndex;
+    nextBatchItem.request.spawnCount = 0;
+    if (!Require(!particleSystems.BeginFrameBatch(managedProgram.graphInstanceId, {nextBatchItem}),
+                 "A later host frame replaced an unrecorded particle request after reset"))
+        return false;
     if (!Require(!particleSystems.BeginFrameBatch(managedProgram.graphInstanceId + 1, {managedBatchItem}) &&
                      !particleSystems.BeginFrameBatch(managedProgram.graphInstanceId,
                                                       {managedBatchItem, managedBatchItem}) &&

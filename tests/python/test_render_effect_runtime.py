@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -257,11 +258,18 @@ def test_asset_publish_updates_loaded_render_effect_in_place(tmp_path, monkeypat
 
     assert AssetManager._compile_render_effect_runtime(str(path), "bloom-guid") == ""
     first_revision = loaded.artifact_revision
+    original = path.stat()
     _write_effect(path, intensity=2.0)
+    # Reproduce two equal-length saves within one filesystem clock tick.
+    assert path.stat().st_size == original.st_size
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert AssetManager._compile_render_effect_runtime(str(path), "bloom-guid") == ""
 
     assert loaded.get_float("intensity") == pytest.approx(2.0)
     assert loaded.artifact_revision > first_revision
+    updated_revision = loaded.artifact_revision
+    assert AssetManager._compile_render_effect_runtime(str(path), "bloom-guid") == ""
+    assert loaded.artifact_revision == updated_revision
 
 
 def test_effect_group_expands_in_order_with_non_destructive_overrides(tmp_path, effect_catalog):

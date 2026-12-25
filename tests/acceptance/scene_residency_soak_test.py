@@ -198,8 +198,19 @@ def main() -> int:
                     assert database.import_asset(str(scene_path)).succeeded
                     scene_files.register_loaded_scene(scene, str(scene_path))
                     assert scene_files.activate_loaded_scene(scene)
-                    assert play_mode.enter_play_mode()
                     state["scene"] = scene
+                    state["last_execution"] = engine.renderer_frame_snapshot["scene_render_graph_execution_count"]
+                    state["phase"] = "authoring_draw"
+                    return
+
+                if phase == "authoring_draw":
+                    # The fixture has no Game camera. Exercise a real Scene
+                    # draw before Play can hide that view. Owner callbacks
+                    # alone can run through entire cycles during cold setup.
+                    execution = engine.renderer_frame_snapshot["scene_render_graph_execution_count"]
+                    if not execution or execution == state["last_execution"]:
+                        return
+                    assert play_mode.enter_play_mode()
                     state["settle_frames"] = 3
                     state["phase"] = "entering"
                     return
@@ -242,14 +253,18 @@ def main() -> int:
                     scene_files.unregister_loaded_scene(state["scene"])
                     manager.unload_scene(state["scene"])
                     state["scene"] = None
-                    state["phase"] = "empty_frame"
+                    state["phase"] = "collect_proxies"
                     state["retirement_deadline"] = time.monotonic() + 5.0
                     return
 
-                # A single collection may leave cyclic pybind proxy batches in
-                # the generation queues after a native scene unload.
-                gc.collect()
-                gc.collect()
+                # A skipped graphics slot still runs this callback. Collect
+                # cyclic proxy batches once per unload, not on every GPU poll.
+                if phase == "collect_proxies":
+                    gc.collect()
+                    gc.collect()
+                    state["phase"] = "empty_frame"
+                    state["drain_polls"] = 0
+                state["drain_polls"] += 1
                 # The empty-world drain is time-bounded. Let subsequent frames
                 # retire the last draw's descriptors and UBOs before measuring
                 # steady residency, even on a busy software Vulkan device.
@@ -266,7 +281,8 @@ def main() -> int:
                 if drain_pending or retired:
                     if time.monotonic() >= state["retirement_deadline"]:
                         raise AssertionError(
-                            f"cycle {state['cycle']}: GPU drain pending={drain_pending}, "
+                            f"cycle {state['cycle']} after {state['drain_polls']} polls: "
+                            f"GPU drain pending={drain_pending}, "
                             f"retiring descriptors={retired}, runtime materials={residency['runtime_material_count']}"
                         )
                     return
