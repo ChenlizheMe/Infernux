@@ -6,7 +6,8 @@ import sys
 import tempfile
 from typing import TYPE_CHECKING, Any, Optional
 
-from infernux.application import ContentPublication
+from infernux import lib
+from infernux.application import Application, ContentPublication
 from infernux.debug import Debug
 from infernux.engine.player_scene import PlayerSceneService
 from infernux.engine.work_runtime import WorkRuntime
@@ -53,7 +54,6 @@ class PlayerRuntimeSession(WorkRuntime):
         self._scene_service_installed = False
         self._compilation = None
         self._startup_physics_ready = False
-        self._startup_gpu_archive = None
         self._runtime_world_session = None
         self._runtime_world_id = None
         if type(initial_world_count) is not int or initial_world_count < 1:
@@ -112,7 +112,10 @@ class PlayerRuntimeSession(WorkRuntime):
         plans = read_project_json(Path(project_path, "Library", SCENE_COMPILATION_FILENAME))
         self._compilation = PlayerCompilation(self._native_engine, self._runtime_catalog, plans,
                                               self._startup_warmup_records)
-        self._startup_gpu_archive = gpu_archive
+        if gpu_archive is not None:
+            from infernux.lib import Physics
+
+            Physics._prepare_startup_gpu_programs(gpu_archive)
         self._startup_physics_ready = self._compilation.physics_ready = gpu_archive is None
         self._scene_service.configure_compilation(self._compilation)
 
@@ -408,10 +411,20 @@ class PlayerRuntimeSession(WorkRuntime):
         scene = manager.get_active_scene()
         if scene.physics_backend == PhysicsBackend.GPU and not self._startup_physics_ready:
             return False
-        screen = self._native_engine._game_screen_status(manager._authoring_runtime_world_id)
+        world = manager._authoring_runtime_world_id
+        screen = self._native_engine._game_screen_status(world)
         if screen["error"]:
             raise RuntimeError(f"Player startup screen failed: {screen['error']}")
-        return bool(screen["no_camera"] or screen["completed_sequence"])
+        if screen["no_camera"]:
+            return True
+        if not screen["completed_sequence"]:
+            return False
+        # The screen keeps its previous image during a resize or a scene
+        # replacement. That image is drawable but cannot start the new reel.
+        sample = self._native_engine._acquire_game_screen(world)
+        return (sample is not None and sample.generation == screen["generation"]
+                and sample.active_scene_id == scene.world_id
+                and sample.active_scene_revision == scene.temporal_discontinuity_revision)
 
     def activate(self) -> bool:
         """Accept activation; cold Worlds and real GPU init use the existing Host service."""
@@ -512,13 +525,7 @@ class PlayerRuntimeSession(WorkRuntime):
         """Service cold activation and each published world's existing scene loader."""
         if self._compilation is not None:
             self._compilation.pump()
-        if self._startup_gpu_archive and (self.is_playing or self._compilation.physics_requested):
-            from infernux.lib import Physics
-
-            Physics._prepare_startup_gpu_programs(self._startup_gpu_archive)
-            self._startup_gpu_archive = None
-        if (self._startup_gpu_archive is None and not self._startup_physics_ready
-                and getattr(self._native_engine, "has_renderer", False)):
+        if not self._startup_physics_ready and getattr(self._native_engine, "has_renderer", False):
             from infernux.lib import Physics
 
             self._startup_physics_ready = Physics._poll_startup_gpu_programs()
@@ -536,19 +543,23 @@ class PlayerRuntimeSession(WorkRuntime):
         self._advance_activation()
         if not self.is_playing:
             return
-        from infernux.lib import SceneManager, _Infernux
-        from infernux.application import Application
         self._publish_ready_content()
         engine = Application._current_engine()
-        manager = SceneManager.instance()
+        manager = lib.SceneManager.instance()
+        warmup = self._membership_warmup_frames > 0
         for identity in manager._runtime_world_ids:
-            with _Infernux._RuntimeWorldScope(identity):
-                domain = engine._world_runtimes[int(identity)]
-                if self._membership_warmup_frames > 0:
+            domain = engine._world_runtimes[int(identity)]
+            service = domain.scene_loads._runtime_scene_service
+            # The host may poll many times per display interval. Only enter
+            # the World when there is scene or membership work to dispatch.
+            if not warmup and not service.is_load_pending:
+                continue
+            with lib._Infernux._RuntimeWorldScope(identity):
+                if warmup:
                     domain.scheduler._mark_scene_membership_dirty()
                     domain.scheduler._sync_native_work_availability()
-                domain.scene_loads._runtime_scene_service.process_pending_load()
-        if self._membership_warmup_frames > 0:
+                service.process_pending_load()
+        if warmup:
             self._membership_warmup_frames -= 1
 
     def shutdown(self) -> None:

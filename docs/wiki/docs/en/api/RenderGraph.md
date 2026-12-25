@@ -10,6 +10,8 @@ A declarative render graph that defines texture resources and render passes.
 
 <!-- USER CONTENT START --> description
 
+Declare a transient texture with `create_texture()`. Use `write_color()` or `write_depth()` on [RenderPassBuilder](RenderPassBuilder.md) to select the attachment and `set_clear()` to specify a clear value. Pass the same handle to subsequent readers so the graph can track dependencies.
+
 <!-- USER CONTENT END -->
 
 ## Constructors

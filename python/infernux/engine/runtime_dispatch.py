@@ -18,6 +18,7 @@ import sys
 import threading
 import weakref
 from infernux.execution import capture_execution_scope, component_execution
+from .runtime_worlds import current_world_runtime
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 
@@ -46,7 +47,41 @@ def _missing_runtime_phase(*_args: Any) -> None:
     return None
 
 
+# Each component publishes its own epoch, but the inherited callbacks are
+# often the very same function. Keep only immutable signature inputs here.
+_simple_contracts = weakref.WeakKeyDictionary()
+
+
 def _method_call_contract(raw: Any, kind: str) -> tuple[str, tuple[int, ...]]:
+    # Binding a class method creates a new object for each subclass. Its
+    # signature depends on the function and binding mode, not the subclass.
+    bound = type(raw) is MethodType
+    function = raw.__func__ if bound else raw
+    if type(function) is not FunctionType or function.__kwdefaults__:
+        return _inspect_method_call_contract(raw, kind)
+    attributes = function.__dict__
+    if attributes and not (len(attributes) == 1 and "__infernux_default_lifecycle__" in attributes):
+        return _inspect_method_call_contract(raw, kind)
+    defaults = function.__defaults__
+    if defaults and any(value is not None and type(value) is not bool and type(value) is not str for value in defaults):
+        return _inspect_method_call_contract(raw, kind)
+    # Never retain user-defined annotation objects or mutable defaults. Their
+    # repr can change in place, and they can retain a whole reload generation.
+    annotations = tuple(function.__annotations__.items())
+    for name, value in annotations:
+        if type(name) is not str or not (type(value) is str or value is None or value is Any or
+                                         value is int or value is float or value is str or value is bool):
+            return _inspect_method_call_contract(raw, kind)
+    stamp = (function.__code__, kind, bound, defaults, annotations)
+    previous = _simple_contracts.get(function)
+    if previous is not None and previous[0] == stamp:
+        return previous[1]
+    contract = _inspect_method_call_contract(raw, kind)
+    _simple_contracts[function] = (stamp, contract)
+    return contract
+
+
+def _inspect_method_call_contract(raw: Any, kind: str) -> tuple[str, tuple[int, ...]]:
     """Describe the bound signature and positional runtime event call forms."""
     try:
         signature = inspect.signature(raw)
@@ -803,7 +838,6 @@ _owner_thread_id: Optional[int] = None
 def current_runtime_epoch() -> RuntimeRevisionEpoch:
     """Return the current immutable epoch reference."""
     with _EPOCH_LOCK:
-        from .runtime_worlds import current_world_runtime
         domain = current_world_runtime()
         return domain.epoch if domain is not None else _current_epoch
 
@@ -873,7 +907,6 @@ def initial_runtime_world_epoch(shared_types) -> RuntimeRevisionEpoch:
 
 def _private_initial_publication_domain(types, retired, before):
     """Recognize add-only private declarations, never a published class body edit."""
-    from .runtime_worlds import current_world_runtime
     domain = current_world_runtime()
     if domain is None or not domain.initializing or not types or retired:
         return None
@@ -985,7 +1018,6 @@ def _make_method_descriptor(component_type: type, name: str, raw: Any, pin) -> R
 
 
 def _set_current_epoch(epoch: RuntimeRevisionEpoch) -> None:
-    from .runtime_worlds import current_world_runtime
     domain = current_world_runtime()
     if domain is not None:
         domain.epoch = epoch
@@ -1076,7 +1108,6 @@ def publish_runtime_dispatch_epoch(
     scheduler_changes = []
     try:
         from infernux.components._component_lifecycle import RuntimeExecutionScheduler
-        from .runtime_worlds import current_world_runtime
         from infernux.lib import SceneManager
         domain = current_world_runtime()
         owner_world_ids = ((domain.identity,) if domain is not None
@@ -1130,7 +1161,6 @@ def has_runtime_phase(component_type: type, phase: str) -> bool:
 
 
 _NO_PHASES = (False,) * len(RUNTIME_PHASE_NAMES)
-_PRESENCE_CACHE: dict[tuple[type, int], tuple[bool, ...]] = {}
 
 
 def _declared_phase_presence(component_type: type) -> tuple[bool, ...]:
@@ -1149,25 +1179,16 @@ def _declared_phase_presence(component_type: type) -> tuple[bool, ...]:
 def runtime_phase_presence(component_type: type) -> tuple[bool, ...]:
     """Return the immutable phase-presence tuple for this type and epoch.
 
-    Plan builds and registration ask for all phases at once; resolving them per
-    phase multiplied an epoch lock and descriptor lookup by five.
+    The descriptor already holds the complete tuple. Numeric epoch IDs can
+    repeat between worlds and after a publication is rolled back.
     """
     epoch = current_runtime_epoch()
-    key = (component_type, epoch.epoch_id)
-    cached = _PRESENCE_CACHE.get(key)
-    if cached is not None:
-        return cached
     descriptor = epoch.descriptor_for(component_type)
     if descriptor is not None:
-        presence = descriptor.phase_presence
-    elif component_type in epoch.retired_types:
-        presence = _NO_PHASES
-    else:
-        presence = _declared_phase_presence(component_type)
-    if len(_PRESENCE_CACHE) >= 4096:
-        _PRESENCE_CACHE.clear()
-    _PRESENCE_CACHE[key] = presence
-    return presence
+        return descriptor.phase_presence
+    if component_type in epoch.retired_types:
+        return _NO_PHASES
+    return _declared_phase_presence(component_type)
 
 
 def runtime_descriptor_diagnostic(component_type: type) -> dict[str, Any]:

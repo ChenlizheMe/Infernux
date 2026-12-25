@@ -6,6 +6,27 @@ on every platform; this class owns no device, worker pool or event loop.
 """
 
 
+def prepare_buffer_runtime():
+    """Import the first Buffer upload's host services in dependency order.
+
+    The caller owns the frame budget and can stop at any yield. No WorkOwner,
+    device, queue or scene is acquired until the first real request.
+    """
+    from importlib import import_module
+
+    for module in (
+        # compute declares kernels at import time. Allow hosts to yield between
+        # loading the language, the compiler's work items and those declarations.
+        "infernux.shader", "infernux._compiler.work_item",
+        "infernux._compute_recording", "infernux.compute_geometry", "infernux.compute",
+        ".service_windows", ".io_service", "._work_request_base",
+        "._transfer_continuation", "._nn_continuation", "._work_owner_planning",
+        "._work_owner_release", ".cpu_continuation",
+    ):
+        import_module(module, __package__)
+        yield
+
+
 class WorkRuntime:
     def _initialize_work_runtime(self, frame, *, accepting=False):
         self._frame_work = frame

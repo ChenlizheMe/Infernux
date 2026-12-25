@@ -12,6 +12,8 @@ import sys
 
 from infernux.runtime_services import _dispatch_updates, _update_snapshot
 from infernux.timing import Time
+from infernux.physics.participant import _retire_component_physics
+from infernux.engine.runtime_change_journal import RuntimeChangeDomain, RuntimeFrameBarrier
 from infernux.execution import (component_execution, close_component_execution, execution_phase,
                                 simulation_state, step_execution, lifecycle_step_execution)
 
@@ -20,13 +22,34 @@ from infernux.execution import (component_execution, close_component_execution, 
 from infernux.engine.runtime_dispatch import (
     RUNTIME_PHASE_NAMES as _RUNTIME_PHASE_NAMES,
     RUNTIME_SCHEDULER_PHASES as _RUNTIME_SCHEDULER_PHASES,
+    current_runtime_epoch,
 )
 _MISSING = object()
+_EMPTY_HOOKS = {}
+
+
+def _empty_lifecycle_hook(function):
+    """Keep base hooks callable via dispatch, without entering a user execution scope."""
+    _EMPTY_HOOKS[function.__name__] = function
+    return function
+
+
 _PHASE_INDEX = {phase: index for index, phase in enumerate(_RUNTIME_PHASE_NAMES)}
 _runtime_phase_presence_fn = None
-_structure_change_domains = None
-_runtime_change_types = None
-_runtime_phase_barriers = None
+_STRUCTURE_CHANGE_DOMAINS = frozenset((
+    RuntimeChangeDomain.SCENE_TOPOLOGY,
+    RuntimeChangeDomain.COMPONENT_STRUCTURE,
+    RuntimeChangeDomain.COMPONENT_ENABLED,
+    RuntimeChangeDomain.SCRIPT_SCHEMA,
+))
+_PHASE_BARRIERS = {
+    "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
+    "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
+    "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
+    "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
+    "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
+    "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
+}
 _record_commands_fn = None
 _scene_manager_cls = None
 
@@ -192,7 +215,7 @@ class RuntimeExecutionScheduler:
             return True
         return any(_runtime_phase_presence(type(component)))
 
-    def _note_component_work(self, component: Any, *, present: bool) -> None:
+    def _note_component_work(self, component: Any) -> None:
         """Update one component's work contribution and publish transitions.
 
         Scene loading registers thousands of components; each registration must
@@ -200,7 +223,7 @@ class RuntimeExecutionScheduler:
         work exists, so a set membership plus a level check is sufficient.
         """
         key = id(component)
-        if present and self._component_has_runtime_work(component):
+        if self._component_has_runtime_work(component):
             self._work_components.add(key)
         else:
             self._work_components.discard(key)
@@ -329,7 +352,6 @@ class RuntimeExecutionScheduler:
             previous = tuple(scheduler for scheduler in cls._component_schedulers(component)
                              if id(component) in scheduler._component_tokens)
             if previous:
-                from infernux.engine.runtime_change_journal import RuntimeChangeDomain
                 cls._publish_to_scheduler_journals(
                     previous, RuntimeChangeDomain.COMPONENT_STRUCTURE,
                     stable_id=cls._component_token(component))
@@ -340,21 +362,39 @@ class RuntimeExecutionScheduler:
 
     @classmethod
     def _notify_component_structure(cls, component: Any, *, present: bool) -> None:
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
         if present:
             cls._update_component_owner(component)
         # Native invalidation can clear the proxy before notifying removal.
         # Retain its registration owner until every removal observer has run.
         schedulers = cls._component_schedulers(component)
-        cls._publish_to_scheduler_journals(
-            schedulers,
-            RuntimeChangeDomain.COMPONENT_STRUCTURE,
-            stable_id=cls._component_token(component),
-        )
-        for scheduler in schedulers:
-            scheduler._on_component_structure(component, present=present)
+        if schedulers:
+            cls._publish_to_scheduler_journals(
+                schedulers,
+                RuntimeChangeDomain.COMPONENT_STRUCTURE,
+                stable_id=cls._component_token(component),
+            )
+            for scheduler in schedulers:
+                scheduler._on_component_structure(component, present=present)
         if not present:
             component._runtime_scheduler_world_id = 0
+
+    @classmethod
+    def _notify_scene_removals(cls, components) -> None:
+        """Coalesce one registry detach at the scene transaction barrier."""
+        batches = defaultdict(list)
+        for component in components:
+            batches[component._runtime_scheduler_world_id].append(component)
+        for owner, batch in batches.items():
+            schedulers = tuple(cls._schedulers_by_world.get(owner, ()))
+            if schedulers:
+                ids = tuple(map(cls._component_token, batch))
+                cls._publish_to_scheduler_journals(
+                    schedulers, RuntimeChangeDomain.COMPONENT_STRUCTURE, stable_ids=ids,
+                )
+                for scheduler in schedulers:
+                    scheduler._remove_members(batch)
+            for component in batch:
+                component.__dict__["_runtime_scheduler_world_id"] = 0
 
     @classmethod
     def _notify_component_revision(cls, component: Any, domain: Any) -> None:
@@ -380,7 +420,7 @@ class RuntimeExecutionScheduler:
         self._structure_revision += 1
         self._execution_snapshot = None
         self._counters["coroutine_plan_invalidations"] += 1
-        self._note_component_work(component, present=True)
+        self._note_component_work(component)
         if self._request_world_preparation is not None:
             self._request_world_preparation()
 
@@ -507,35 +547,38 @@ class RuntimeExecutionScheduler:
             self._request_world_preparation()
 
     def _on_component_structure(self, component: Any, *, present: bool) -> None:
-        if present and component._runtime_scheduler_world_id != self.world_id:
+        if not present:
+            self._remove_members((component,))
+            return
+        if component._runtime_scheduler_world_id != self.world_id:
             return
         self._registry_scan_pending = False
         self._dispatch_types_dirty = True
-        if present:
-            # A present event may also represent a rebind.  Refresh from the
-            # current owner instead of trusting the previous component mirror.
-            self._refresh_owner_active_mirror(component)
-            token = self._membership_token(component)
-            previous = self._component_tokens.get(id(component))
-            self._component_tokens[id(component)] = token
-            self._components[token] = component
-            if previous is not None and previous != token:
-                if self._components.get(previous) is component:
-                    self._components.pop(previous, None)
-        else:
-            previous = self._component_tokens.pop(id(component), None)
+        # A present event may also represent a rebind.
+        self._refresh_owner_active_mirror(component)
+        token = self._membership_token(component)
+        previous = self._component_tokens.get(id(component))
+        self._component_tokens[id(component)] = token
+        self._components[token] = component
+        if previous is not None and previous != token and self._components.get(previous) is component:
+            self._components.pop(previous, None)
+        self._note_component_work(component)
+
+    def _remove_members(self, components) -> None:
+        # A scene detach publishes one journal entry. The native work mirror
+        # only needs the final membership, including any surviving services.
+        self._registry_scan_pending = False
+        self._dispatch_types_dirty = True
+        for component in components:
+            key = id(component)
+            previous = self._component_tokens.pop(key, None)
             if previous is not None and self._components.get(previous) is component:
                 self._components.pop(previous, None)
-        # Registration happens per component during scene load; the work mirror
-        # is updated incrementally so loading stays O(1) per component.
-        self._note_component_work(component, present=present)
-        # The typed journal advances the plan revision at the next explicit
-        # runtime barrier.  The object map is updated immediately so that the
-        # next frame can build from authoritative membership without a scan.
+            self._work_components.discard(key)
+        self._recompute_work_availability()
 
     def register_component(self, component: Any) -> None:
         """Register a component for direct scheduler users and tests."""
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
         if self._update_component_owner(component) != self.world_id:
             return
 
@@ -546,8 +589,6 @@ class RuntimeExecutionScheduler:
         self._on_component_structure(component, present=True)
 
     def unregister_component(self, component: Any) -> None:
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
         if id(component) not in self._component_tokens:
             return
 
@@ -561,8 +602,6 @@ class RuntimeExecutionScheduler:
         """Invalidate the plan for topology/enabled/order changes."""
         del reason
         self._dispatch_types_dirty = True
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
         self._change_journal.publish(
             RuntimeChangeDomain.COMPONENT_STRUCTURE,
             broad=True,
@@ -579,8 +618,6 @@ class RuntimeExecutionScheduler:
         if phase_presence_changed:
             # Replacing a helper does not affect the phase plan.  Adding or
             # removing a runtime phase does.
-            from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
             type_id = (
                 getattr(component_type, "_type_guid_", None)
                 or f"{component_type.__module__}.{component_type.__qualname__}"
@@ -589,7 +626,13 @@ class RuntimeExecutionScheduler:
                 RuntimeChangeDomain.SCRIPT_SCHEMA,
                 stable_id=type_id,
             )
-            self._sync_native_work_availability(force=True)
+            # Dispatch descriptors belong to concrete types. A scene import
+            # often publishes new types while the previous scene is live.
+            # Only instances using this descriptor can change the work mirror.
+            if self._native_bridge and self._native_scene_manager is not None:
+                for component in self._components.values():
+                    if type(component) is component_type:
+                        self._note_component_work(component)
 
     def mark_runtime_revision(self, revision: int) -> None:
         """Apply an external structural revision monotonically."""
@@ -621,8 +664,6 @@ class RuntimeExecutionScheduler:
             self._dispatch_types_dirty = True
             for component in active.values():
                 self._ensure_owner_active_mirror(component)
-            from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
             self._change_journal.publish(
                 RuntimeChangeDomain.COMPONENT_STRUCTURE,
                 broad=True,
@@ -630,27 +671,9 @@ class RuntimeExecutionScheduler:
 
     def consume_runtime_changes(self, barrier: Any, *, frame: Any = None) -> Any:
         """Consume one deterministic barrier and update derived revisions."""
-        global _runtime_change_types
-        if _runtime_change_types is None:
-            from infernux.engine.runtime_change_journal import (
-                RuntimeChangeDomain,
-                RuntimeFrameBarrier,
-            )
-
-            _runtime_change_types = (RuntimeChangeDomain, RuntimeFrameBarrier)
-        RuntimeChangeDomain, RuntimeFrameBarrier = _runtime_change_types
-
         typed_barrier = barrier if isinstance(barrier, RuntimeFrameBarrier) else RuntimeFrameBarrier(barrier)
         changes = self._change_journal.consume(self._change_cursor)
-        global _structure_change_domains
-        if _structure_change_domains is None:
-            _structure_change_domains = frozenset((
-                RuntimeChangeDomain.SCENE_TOPOLOGY,
-                RuntimeChangeDomain.COMPONENT_STRUCTURE,
-                RuntimeChangeDomain.COMPONENT_ENABLED,
-                RuntimeChangeDomain.SCRIPT_SCHEMA,
-            ))
-        if not _structure_change_domains.isdisjoint(changes.changes):
+        if not _STRUCTURE_CHANGE_DOMAINS.isdisjoint(changes.changes):
             self._invalidate(revision=changes.revision)
         self._last_barrier_changes[typed_barrier] = changes
         if frame is not None:
@@ -671,8 +694,6 @@ class RuntimeExecutionScheduler:
         return int(self._change_cursor.revision)
 
     def consumed_domain_revision(self, domain: Any) -> int:
-        from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
         return int(
             self._change_cursor.domain_revisions.get(RuntimeChangeDomain(domain), 0)
         )
@@ -789,8 +810,6 @@ class RuntimeExecutionScheduler:
         plan, while a body reload publishes a different epoch object; either
         transition creates a fresh snapshot at the native frame boundary.
         """
-        from infernux.engine.runtime_dispatch import current_runtime_epoch
-
         epoch = current_runtime_epoch()
         snapshot = self._execution_snapshot
         if (
@@ -847,7 +866,6 @@ class RuntimeExecutionScheduler:
         """
         self.prepare_frame()
         frame = RuntimeExecutionFrame(self, self._execution_snapshot_for_frame())
-        _, RuntimeFrameBarrier = _runtime_change_types
 
         safe_point = self._last_barrier_changes.get(RuntimeFrameBarrier.SAFE_POINT)
         if safe_point is not None:
@@ -1076,8 +1094,6 @@ class RuntimeExecutionScheduler:
                 delta_time if late_delta_time is None else late_delta_time,
             )
         finally:
-            from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-
             self.consume_runtime_changes(RuntimeFrameBarrier.RETIREMENT, frame=frame)
             self._last_completed_frame_changes = dict(frame.barrier_changes)
             self._last_completed_barrier_sequence = tuple(frame.barrier_sequence)
@@ -1105,8 +1121,6 @@ class RuntimeExecutionScheduler:
         # Descriptor publication can emit ScriptSchema while establishing a
         # previously unseen type.  Consume after that publication so the same
         # safe point builds one plan, rather than rebuilding on the next call.
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-
         self.consume_runtime_changes(RuntimeFrameBarrier.SAFE_POINT)
         # Registration marks the native work mirror dirty; flush it once at the
         # frame boundary instead of once per component during scene load.
@@ -1192,8 +1206,6 @@ class RuntimeExecutionScheduler:
     def execute_native_editor_update(self, delta_time: float) -> None:
         if self._native_frame is None:
             raise RuntimeError("native editor phase requires SceneManager.begin_native_frame")
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-
         for phase, barrier in (
             ("update", RuntimeFrameBarrier.UPDATE_SCRIPT),
             ("animation_update", RuntimeFrameBarrier.ANIMATION_EVALUATION),
@@ -1222,8 +1234,6 @@ class RuntimeExecutionScheduler:
     def end_native_frame(self) -> None:
         if self._native_frame is None:
             return
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-
         self.consume_runtime_changes(
             RuntimeFrameBarrier.RETIREMENT,
             frame=self._native_frame,
@@ -1320,20 +1330,7 @@ class RuntimeExecutionFrame:
             raise RuntimeError("runtime execution frame is already closed")
         if phase not in _RUNTIME_SCHEDULER_PHASES:
             raise ValueError(f"unknown runtime phase: {phase}")
-        global _runtime_phase_barriers
-        barriers = _runtime_phase_barriers
-        if barriers is None:
-            from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-
-            barriers = _runtime_phase_barriers = {
-                "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
-                "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
-                "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
-                "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
-                "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
-                "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
-            }
-        self._scheduler.consume_runtime_changes(barriers[phase], frame=self)
+        self._scheduler.consume_runtime_changes(_PHASE_BARRIERS[phase], frame=self)
         dispatch = dispatch_frame or self
         if not dispatch.dispatch_plan[phase] and not dispatch.update_callbacks.get(phase):
             return
@@ -1392,8 +1389,6 @@ def notify_runtime_component_removed(component: Any) -> None:
 
 def notify_runtime_component_changed(component: Any) -> None:
     """Compatibility notification for component enabled/activity changes."""
-    from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
     RuntimeExecutionScheduler._notify_component_revision(
         component,
         RuntimeChangeDomain.COMPONENT_ENABLED,
@@ -1401,8 +1396,6 @@ def notify_runtime_component_changed(component: Any) -> None:
 
 
 def notify_runtime_component_structure_changed(component: Any) -> None:
-    from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
     RuntimeExecutionScheduler._notify_component_revision(
         component,
         RuntimeChangeDomain.COMPONENT_STRUCTURE,
@@ -1410,8 +1403,6 @@ def notify_runtime_component_structure_changed(component: Any) -> None:
 
 
 def notify_runtime_component_owner_activity_changed(component: Any) -> None:
-    from infernux.engine.runtime_change_journal import RuntimeChangeDomain
-
     RuntimeExecutionScheduler._notify_component_revision(
         component,
         RuntimeChangeDomain.SCENE_TOPOLOGY,
@@ -1526,6 +1517,13 @@ class ComponentLifecycleMixin:
         """Resolve a helper through the owner-published runtime epoch."""
         return resolve_runtime_method(self, name, epoch=epoch)
 
+    def _lifecycle_method(self, name, epoch):
+        descriptor = epoch.require_descriptor(type(self))
+        method = descriptor.methods.get(name)
+        if method is None:
+            raise AttributeError(f"{type(self).__name__} has no lifecycle method '{name}'")
+        return method
+
     def _safe_lifecycle_call(
         self,
         method_name: str,
@@ -1534,10 +1532,8 @@ class ComponentLifecycleMixin:
     ) -> bool:
         """Call a lifecycle method from the selected published epoch.
 
-        Lifecycle entry points are not cached on the instance.  Resolving the
-        immutable descriptor creates only the short-lived bound method needed
-        for this call, so a body publication is visible to the next safe-point
-        callback without retaining the previous Python function.
+        Use the immutable descriptor from this epoch directly. Binding even
+        an empty hook for every component adds up during scene transitions.
         """
         owner = self._reload_owner
         if owner is not None and not owner.active and method_name not in (
@@ -1546,17 +1542,13 @@ class ComponentLifecycleMixin:
             return False
         try:
             if epoch is None:
-                from infernux.engine.runtime_dispatch import current_runtime_epoch
-
                 epoch = current_runtime_epoch()
-            callback = self._resolve_runtime_method(method_name, epoch=epoch)
-            epoch.require_descriptor(type(self))
-            if callback is None:
-                raise AttributeError(
-                    f"{type(self).__name__} has no lifecycle method '{method_name}'"
-                )
-            with component_execution(self), execution_phase(), lifecycle_step_execution():
-                callback(*args)
+            method = self._lifecycle_method(method_name, epoch)
+            # Check the resolved epoch body, not the live class. A reload or
+            # a decorated override must still run with all of its permissions.
+            if args or method.raw is not _EMPTY_HOOKS.get(method_name, _MISSING) or not method.bind_instance:
+                with component_execution(self), execution_phase(), lifecycle_step_execution():
+                    method.invoke(self, *args)
             if self.__dict__.get("_failed_lifecycle_callbacks"):
                 self._resolve_lifecycle_exception(method_name)
             return True
@@ -1641,27 +1633,29 @@ class ComponentLifecycleMixin:
         # Keep the native owner available until cleanup returns. The in-progress
         # flag prevents reentrant destruction while disabled/removed membership
         # prevents any further runtime phase from scheduling this component.
-        self.__dict__["_is_destroying"] = True
-        self._retire_lifecycle_diagnostics()
-        from infernux.physics.participant import _retire_component_physics
+        state = self.__dict__
+        state["_is_destroying"] = True
+        if state.get("_failed_lifecycle_callbacks"):
+            self._retire_lifecycle_diagnostics()
         _retire_component_physics(self)
-        close_component_execution(self)
-        self._enabled = False
+        if "_runtime_execution_scope" in state or state.get("_reload_owner") is not None:
+            close_component_execution(self)
+        state["_enabled"] = False
         try:
-            self._remove_from_active_registry()
+            if state.get("_registered_go_id") is not None:
+                self._remove_from_active_registry()
             try:
                 # Coroutine cleanup also runs while the owner is still bound.
                 if self._coroutine_scheduler is not None:
                     self._coroutine_scheduler.stop_all()
             finally:
-                self._coroutine_scheduler = None
-                self.__dict__["_runtime_coroutine_scheduler"] = None
+                state["_coroutine_scheduler"] = state["_runtime_coroutine_scheduler"] = None
                 if self._awake_called:
                     self._safe_lifecycle_call("on_destroy")
         finally:
-            self.__dict__["_runtime_coroutine_scheduler"] = None
+            state["_runtime_coroutine_scheduler"] = None
             self._invalidate_native_binding()
-            self.__dict__["_is_destroying"] = False
+            state["_is_destroying"] = False
 
     def _finalize_play_domain_replacement(self, *, was_awake: bool) -> None:
         """Finish an edit-domain instance after transactional Play replacement.
@@ -1682,7 +1676,6 @@ class ComponentLifecycleMixin:
         owner = self.__dict__["_play_domain_retirement_owner"]
 
         def cleanup():
-            from infernux.physics.participant import _retire_component_physics
             _retire_component_physics(self)
             close_component_execution(self)
             try:
@@ -1730,7 +1723,15 @@ class ComponentLifecycleMixin:
                     detach()
         cds_slot = getattr(self, '_cds_slot', None)
         cds_class_id = getattr(self, '_cds_class_id', None)
-        self._set_component_data_slot(None, None)
+        if cds_slot is None and cds_class_id is None:
+            return
+        # The finalizer already holds the exact slot, class and release
+        # callback. Invoking it consumes that registration exactly once.
+        finalizer = self._cds_finalizer
+        self.__dict__.update(_cds_slot=None, _cds_class_id=None, _cds_key=None, _cds_finalizer=None)
+        if finalizer is not None:
+            finalizer()
+            return
         if cds_slot is None or cds_class_id is None:
             return
         from ._cds_bridge import release_slot as _cds_free
@@ -1763,17 +1764,10 @@ class ComponentLifecycleMixin:
 
     def _call_on_after_deserialize(self):
         """Trigger the transactional post-deserialize hook and propagate failure."""
-        from infernux.engine.runtime_dispatch import current_runtime_epoch
-
-        epoch = current_runtime_epoch()
-        callback = self._resolve_runtime_method("on_after_deserialize", epoch=epoch)
-        epoch.require_descriptor(type(self))
-        if callback is None:
-            raise AttributeError(
-                f"{type(self).__name__} has no lifecycle method 'on_after_deserialize'"
-            )
-        with component_execution(self), execution_phase():
-            callback()
+        method = self._lifecycle_method("on_after_deserialize", current_runtime_epoch())
+        if method.raw is not _EMPTY_HOOKS["on_after_deserialize"] or not method.bind_instance:
+            with component_execution(self), execution_phase():
+                method.invoke(self)
 
     def _call_on_before_serialize(self):
         """Internal: Trigger on_before_serialize lifecycle."""

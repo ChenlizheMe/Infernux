@@ -474,9 +474,7 @@ class BuiltinComponent(InxComponent):
         game_object reference.
         """
         self._bind_native_component(cpp_component, game_object)
-        # Cache by component_id
-        cache_key = cpp_component.component_id
-        BuiltinComponent._wrapper_cache[cache_key] = self
+        BuiltinComponent._wrapper_cache[self._component_id] = self
 
     @classmethod
     def _get_or_create_wrapper(

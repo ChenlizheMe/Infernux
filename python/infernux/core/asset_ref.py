@@ -54,16 +54,22 @@ class AssetRefBase:
     def path_hint(self) -> str:
         """Current editor path when known, otherwise the authoring hint."""
         if self._guid:
-            try:
-                from infernux.engine.interaction import AssetMutationService
+            from infernux.application import Application
 
-                mutations = AssetMutationService.instance()
-                if mutations is not None:
-                    resolved = mutations.resolve_path_hint(self._guid)
-                    if resolved:
-                        return resolved
-            except ImportError:
-                pass
+            # A packed Player resolves GUIDs from its catalog. Importing the
+            # editor mutation service here would load the whole document UI
+            # when deserializing the first texture reference.
+            if not Application.is_player():
+                try:
+                    from infernux.engine.interaction import AssetMutationService
+
+                    mutations = AssetMutationService.instance()
+                    if mutations is not None:
+                        resolved = mutations.resolve_path_hint(self._guid)
+                        if resolved:
+                            return resolved
+                except ImportError:
+                    pass
             database = _get_asset_database()
             # Duck-typed: headless play mode injects plain-Python database
             # stubs that may not implement the display-path lookup.

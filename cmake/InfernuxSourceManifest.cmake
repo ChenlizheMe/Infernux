@@ -975,6 +975,7 @@ set(BINDING_SOURCES
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingInfernuxGizmosAndUI.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingInfernuxParticles.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingInput.cpp"
+    "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingMeshSplit.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingModule.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingMotionPath.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/bindings/python/BindingPhysics.cpp"

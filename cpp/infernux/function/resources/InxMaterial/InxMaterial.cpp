@@ -1720,7 +1720,7 @@ ShaderAssetReference InxMaterial::ResolveShaderReference(ShaderAssetReference re
     if (auto *database = AssetRegistry::Instance().GetAssetDatabase()) {
         const auto path = database->FindShaderPathById(reference.shaderId, stage);
         if (asset_formats::FindShaderSourceKind(path))
-            reference = {database->GetGuidFromPath(path), reference.shaderId, path};
+            reference = {database->GetGuidFromCatalogPath(path), reference.shaderId, path};
     }
 #endif
     return reference;

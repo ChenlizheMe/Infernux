@@ -57,6 +57,9 @@ class Engine(RuntimeWorldHost):
         self._gui_objects = {}
         self._play_mode_manager = None
         self._initial_game_warmup = None
+        # Script-built materials can schedule cooked (fragment, vertex) GUIDs
+        # before their renderers exist. Merely loading the manifest does no GPU work.
+        self.player_shader_pairs: tuple[tuple[str, str], ...] = ()
         self._player_runtime = None
         self._requested_present_mode = None
         self._editor_present_mode_before_play = None

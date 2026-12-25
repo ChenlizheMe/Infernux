@@ -40,7 +40,7 @@ template <class Buffer> class InstanceStreamStorage
     }
 
     template <class Allocate, class Publish>
-    void Require(const Counts &required, const Counts &strides, Allocate allocate, Publish publish)
+    void Require(const Counts &required, const Counts &strides, const Counts &live, Allocate allocate, Publish publish)
     {
         size_t first = 0;
         while (first < BindingCount && required[first] <= m_streams[first].capacity)
@@ -65,8 +65,12 @@ template <class Buffer> class InstanceStreamStorage
             void *mapped = buffer->Map();
             if (!mapped)
                 throw std::runtime_error("Failed to map Vulkan instance stream");
-            if (current.capacity)
-                std::memcpy(mapped, current.mapped, current.capacity * strides[i]);
+            // Only earlier draws in this frame can have live ranges in the new
+            // bindings. Reading stale capacity from write-combined memory can
+            // stall a frame even when the replacement itself is already mapped.
+            const size_t preserve = (std::min)(live[i], current.capacity);
+            if (preserve)
+                std::memcpy(mapped, current.mapped, preserve * strides[i]);
             next[i] = {std::move(buffer), capacity, mapped};
         }
         // The publisher keeps the previous backing stores alive through submission

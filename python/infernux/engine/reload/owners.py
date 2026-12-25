@@ -6,6 +6,8 @@ from functools import partial
 import sys
 from types import FunctionType
 
+from infernux.execution import _current_owner
+
 
 _current = ContextVar("reload_owner", default=None)
 _modules = {}
@@ -22,6 +24,9 @@ class ReloadOwner:
         self._children = set()
         self.library_roots = set()
         self._dependencies = {}
+        # Only source owners normally bind modules. A component child should
+        # neither allocate an index nor walk every module when a scene retires.
+        self._module_names = None
         if parent is not None:
             parent._children.add(self)
 
@@ -54,7 +59,17 @@ class ReloadOwner:
         self._cleanup.append(callback)
 
     def bind_modules(self, names):
+        # An activation callback can retire its candidate before the
+        # coordinator reconciles imports. Do not reclaim its successor's names.
+        if self.closed:
+            return
+        if self._module_names is None:
+            self._module_names = set()
         for name in names:
+            previous = _modules.get(name)
+            if previous is not None and previous is not self:
+                previous._module_names.discard(name)
+            self._module_names.add(name)
             _modules[name] = self
 
     def stop_admission(self):
@@ -78,9 +93,13 @@ class ReloadOwner:
         self._dependencies.clear()
         if self._parent is not None:
             self._parent._children.discard(self)
-        for name in tuple(_modules):
-            if _modules[name] is self:
-                del _modules[name]
+        if self._module_names is not None:
+            for name in self._module_names:
+                if _modules.get(name) is self:
+                    del _modules[name]
+            self._module_names = None
+        if not self._children and not self._cleanup:
+            return
         callbacks, self._cleanup = self._cleanup, []
         errors = []
         for child in tuple(self._children):
@@ -99,8 +118,6 @@ class ReloadOwner:
 
 
 def owner_for(callback=None):
-    from infernux.execution import _current_owner
-
     while isinstance(callback, partial):
         callback = callback.func
     instance = getattr(callback, "__self__", None)

@@ -362,6 +362,9 @@ class InputManager
     [[nodiscard]] bool GetGameMouseButtonDown(int button) const;
     [[nodiscard]] bool GetGameMouseButtonUp(int button) const
     {
+        if (const auto *sample = InputReadScope::Current())
+            return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS &&
+                   std::get<6>(sample->gameMouseFrames[static_cast<size_t>(button)]);
         return IsGameMouseButtonOwned(button) && GetMouseButtonUp(button);
     }
     [[nodiscard]] std::tuple<float, float, float, float, bool, bool, bool> GetGameMouseFrameState(int button) const;

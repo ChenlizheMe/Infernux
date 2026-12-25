@@ -999,6 +999,8 @@ class InxUIScreenComponent(InxUIComponent):
 
 def is_ui_screen_component(component) -> bool:
     """Match screen UI elements across duplicated project module overlays."""
+    if isinstance(component, InxUIScreenComponent):
+        return True
     component_type = type(component)
     for base in getattr(component_type, "__mro__", ()):
         if (

@@ -19,6 +19,7 @@
     const search = app.querySelector('[data-roadmap-search]');
     const results = app.querySelector('[data-roadmap-results]');
     const detail = app.querySelector('[data-roadmap-detail]');
+    const list = app.querySelector('[data-goal-list]');
     const t = key => translateSiteKey(key);
     const label = item => item.key ? t(item.key) : item[document.documentElement.lang.startsWith('zh') ? 'zh' : 'en'];
     const statusLabel = status => t(`roadmap.graph.${status}`);
@@ -131,7 +132,7 @@
         shell.classList.toggle('map-detail-visible', pixelsPerUnit * 21 >= 10);
         const occupied = [];
         for (const { node, item, text, box } of view.labels) {
-            const factor = Math.max(1, Math.min(6, (item.type === 'root' ? 12 / 30 : 9 / 25) / pixelsPerUnit));
+            const factor = Math.max(1, Math.min(10, (item.type === 'root' ? 15 / 28 : 12 / 23) / pixelsPerUnit));
             const y = item.radius + 27;
             text.setAttribute('transform', `translate(0 ${y * (1 - factor)}) scale(${factor})`);
             const padding = 3 / pixelsPerUnit;
@@ -256,6 +257,50 @@
         return [key.slice(0, 3).toUpperCase(), ...indices.map(index => String(Number(index) + 1).padStart(2, '0'))].join('-');
     }
 
+    function apiLink(api) {
+        const link = document.createElement('a');
+        const lang = document.documentElement.lang.startsWith('zh') ? 'zh' : 'en';
+        link.href = `wiki/site/${lang}/api/${api}.html`;
+        link.textContent = api === 'index' ? 'API' : `${api} API`;
+        return link;
+    }
+
+    // The text view and the map share the same goals, statuses and permalinks.
+    function renderList(view) {
+        const groups = list.querySelector('.goal-groups');
+        groups.replaceChildren();
+        let group;
+        for (const node of view.nodes) {
+            if (node.type === 'root') continue;
+            if (node.type === 'branch') {
+                group = document.createElement('section');
+                const heading = document.createElement('h3');
+                heading.textContent = label(node);
+                group.append(heading);
+                if (node.api) group.append(apiLink(node.api));
+                groups.append(group);
+                continue;
+            }
+            const link = document.createElement('a');
+            link.href = `#node-${node.id}`;
+            link.textContent = label(node);
+            const status = document.createElement('span');
+            status.textContent = statusLabel(node.status);
+            status.className = `state-${node.status}`;
+            link.append(status);
+            group.append(link);
+        }
+    }
+
+    list.addEventListener('click', event => {
+        const link = event.target.closest('a[href^="#node-"]');
+        if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        list.open = false;
+        revealNode(activePanel(), link.hash.slice(6));
+        activePanel().scrollIntoView({ block: 'nearest' });
+    });
+
     function renderDetail(item, parent, root) {
         detail.replaceChildren();
         const part = (tag, className, text) => {
@@ -268,13 +313,14 @@
         part('span', `detail-led state-${item.status}`).setAttribute('aria-hidden', 'true');
         part('span', 'detail-code', nodeCode(item));
         const path = part('span', 'detail-path');
-        [root, parent, item.type !== 'root' ? item : null].filter(Boolean).forEach((entry, index, list) => {
+        [root, parent === root ? null : parent, item.type !== 'root' ? item : null].filter(Boolean).forEach((entry, index, list) => {
             const crumb = document.createElement(index === list.length - 1 ? 'strong' : 'span');
             crumb.textContent = label(entry);
             path.append(crumb);
             if (index < list.length - 1) path.append(' / ');
         });
         part('span', `detail-status state-${item.status}`, statusLabel(item.status));
+        if (item.type === 'leaf' && item.status === 'live' && parent.api) detail.append(apiLink(parent.api));
         if (item.type !== 'leaf') {
             const share = Math.round((item.completion || 0) * 100);
             const meter = part('span', 'detail-meter');
@@ -497,6 +543,7 @@
         renderDetail(item, parent, layout.nodes[0]);
         const hudSelection = panel.querySelector('[data-hud-sel]');
         if (hudSelection) hudSelection.textContent = nodeCode(item);
+        if (location.hash !== `#node-${item.id}`) history.replaceState(null, '', `#node-${item.id}`);
         if (item.type === 'branch') focusNode(node);
         if (item.type === 'root') fitMap();
     }
@@ -536,9 +583,13 @@
     function updateSummary() {
         const view = layouts.get(activePanel());
         if (!view) return;
-        const counts = { live: 0, partial: 0, progress: 0, planned: 0, future: 0 };
-        view.nodes.forEach(node => counts[node.status]++);
-        app.querySelector('[data-roadmap-count]').textContent = `${view.nodes.length} ${t('roadmap.graph.nodes')} · ` + Object.entries(counts).map(([status, count]) => `${statusLabel(status)} ${count}`).join(' / ');
+        renderList(view);
+        list.hidden = false;
+        const counts = { live: 0, progress: 0, planned: 0, future: 0 };
+        const goals = view.nodes.filter(node => node.type === 'leaf');
+        goals.forEach(node => counts[node.status]++);
+        const totals = Object.entries(counts).filter(([, count]) => count > 0);
+        app.querySelector('[data-roadmap-count]').textContent = `${goals.length} ${t('roadmap.graph.goals')} · ` + totals.map(([status, count]) => `${statusLabel(status)} ${count}`).join(' / ');
         const telemetry = app.querySelector('[data-roadmap-telemetry]');
         if (!telemetry) return;
         telemetry.replaceChildren();
@@ -559,8 +610,8 @@
             }
             telemetry.append(element);
         };
-        cell('total', String(view.nodes.length).padStart(3, '0'), t('roadmap.graph.nodes'));
-        Object.entries(counts).forEach(([status, count]) => cell(`state-${status}`, String(count).padStart(3, '0'), statusLabel(status), count / view.nodes.length));
+        cell('total', String(goals.length).padStart(3, '0'), t('roadmap.graph.goals'));
+        totals.forEach(([status, count]) => cell(`state-${status}`, String(count).padStart(3, '0'), statusLabel(status), count / goals.length));
     }
 
     /* ---------------------------------------------------- cross-map search
@@ -575,21 +626,25 @@
     const tabForPanel = panel => tabs.find(tab => tab.dataset.treePage === panel?.dataset.treePanel);
     const normalize = value => String(value || '').toLocaleLowerCase().replace(/\s+/g, ' ').trim();
 
-    function indexGalaxy(entry, data) {
-        if (searchIndex.has(entry.key)) return;
-        const rows = [{ map: entry.key, id: entry.key, type: 'root', key: entry.titleKey, status: roadmapStatusOf(data.branches.flatMap(branch => branch.leaves)) }];
-        data.branches.forEach((branch, index) => {
-            const hub = { map: entry.key, id: `${entry.key}-${index}`, type: 'branch', en: branch.en, zh: branch.zh, status: roadmapStatusOf(branch.leaves), parent: rows[0] };
+    function indexGalaxy(data) {
+        if (searchIndex.has(data.key)) return;
+        const rows = [{ map: data.key, id: data.key, type: 'root', key: data.titleKey, status: roadmapStatusOf(data.branches.flatMap(branch => branch.leaves)) }];
+        data.branches.forEach(branch => {
+            const hub = { map: data.key, id: `${data.key}-${branch.id}`, type: 'branch', en: branch.en, zh: branch.zh, status: roadmapStatusOf(branch.leaves), parent: rows[0] };
             rows.push(hub);
-            branch.leaves.forEach(([en, zh, status], leafIndex) => rows.push({ map: entry.key, id: `${hub.id}-${leafIndex}`, type: 'leaf', en, zh, status, parent: hub }));
+            branch.leaves.forEach(([en, zh, status, id]) => rows.push({ map: data.key, id: `${hub.id}-${id}`, type: 'leaf', en, zh, status, parent: hub }));
         });
-        searchIndex.set(entry.key, rows);
+        searchIndex.set(data.key, rows);
     }
 
     function ensureSearchIndex() {
-        if (!searchIndexPromise) {
-            searchIndexPromise = Promise.allSettled(GALAXIES.map(entry => loadEntry(entry).then(data => indexGalaxy(entry, data))))
-                .then(() => { if (search.value.trim()) updateSearch(); });
+        if (!searchIndexPromise && searchIndex.size < GALAXIES.length) {
+            const missing = GALAXIES.filter(entry => !searchIndex.has(entry.key));
+            searchIndexPromise = Promise.allSettled(missing.map(entry => loadEntry(entry).then(indexGalaxy)))
+                .then(() => {
+                    searchIndexPromise = null;
+                    if (search.value.trim()) updateSearch();
+                });
         }
         return searchIndexPromise;
     }
@@ -646,10 +701,11 @@
         results.replaceChildren();
         const total = groups.reduce((sum, group) => sum + group.hits.length, 0);
         const complete = searchIndex.size === GALAXIES.length;
+        const pendingLabel = searchIndexPromise ? t('roadmap.search.loading') : t('roadmap.search.incomplete');
         if (!total) {
             const empty = document.createElement('p');
             empty.className = 'search-empty';
-            empty.textContent = complete ? t('roadmap.graph.empty') : t('roadmap.search.loading');
+            empty.textContent = complete ? t('roadmap.graph.empty') : pendingLabel;
             results.append(empty);
             return;
         }
@@ -665,7 +721,7 @@
             count.textContent = String(hits.length).padStart(2, '0');
             header.append(title, count);
             results.append(header);
-            const limit = isCurrent ? 8 : 3;
+            const limit = isCurrent ? hits.length : 3;
             hits.slice(0, limit).forEach(({ row }) => results.append(resultButton(row)));
             if (hits.length > limit) {
                 const more = document.createElement('button');
@@ -674,8 +730,7 @@
                 more.textContent = t('roadmap.search.more').replace('{n}', hits.length - limit);
                 more.addEventListener('click', () => {
                     closeResults();
-                    if (isCurrent) return;
-                    selectPage(panelForMap(entry.key).dataset.treePanel, true);
+                    selectPage(panelForMap(entry.key).dataset.treePanel, true, { showResults: true });
                 });
                 results.append(more);
             }
@@ -683,7 +738,7 @@
         if (!complete) {
             const pending = document.createElement('p');
             pending.className = 'search-empty';
-            pending.textContent = t('roadmap.search.loading');
+            pending.textContent = pendingLabel;
             results.append(pending);
         }
     }
@@ -720,7 +775,10 @@
 
     function revealNode(panel, id) {
         const node = panel.querySelector(`.graph-node[data-node-id="${CSS.escape(id)}"]`);
-        if (!node) return;
+        if (!node) {
+            history.replaceState(null, '', '#tree-' + panel.dataset.treePanel);
+            return;
+        }
         selectNode(node);
         const item = nodeData.get(node);
         if (item.type === 'leaf') focusNode(node);
@@ -729,7 +787,6 @@
         node.classList.add('is-target');
         window.setTimeout(() => node.classList.remove('is-target'), 2600);
         node.focus({ preventScroll: true });
-        history.replaceState(null, '', `#node-${id}`);
     }
 
     function goToResult(row) {
@@ -799,11 +856,14 @@
                 const active = page === activePage;
                 page.classList.toggle("is-active", active);
                 page.hidden = !active;
+                if (!active) page.removeAttribute('aria-busy');
             });
             app.dataset.galaxy = activePage.dataset.galaxy;
         };
         results.hidden = true;
         app.querySelectorAll('[data-map-zoom]').forEach(button => { button.disabled = true; });
+        list.hidden = true;
+        app.querySelector('[data-roadmap-telemetry]').replaceChildren();
         activePage.setAttribute('aria-busy', 'true');
         app.querySelector('[data-roadmap-count]').textContent = t('roadmap.graph.loading');
         detail.textContent = t('roadmap.graph.loading');
@@ -812,6 +872,7 @@
             if (epoch !== selectionEpoch) return;
             showPage();
             renderGalaxy(activePage, data);
+            indexGalaxy(data);
             const previous = recentPanels.indexOf(activePage);
             if (previous >= 0) recentPanels.splice(previous, 1);
             recentPanels.push(activePage);
@@ -841,10 +902,13 @@
         animateGalaxy(activePage);
         updateSearch({ open: false });
         updateSummary();
+        if (options.showResults) search.focus();
         detail.textContent = t('roadmap.graph.select');
         const hudSelection = activeShell.querySelector('[data-hud-sel]');
         if (hudSelection) hudSelection.textContent = '—';
+        const selectedNode = layouts.get(activePage).selected;
         if (options.focusId) revealNode(activePage, options.focusId);
+        else if (selectedNode) selectNode(selectedNode);
         // Two frames: the first lays out the new plot at opacity 0, the second fades it in.
         requestAnimationFrame(() => requestAnimationFrame(() => {
             if (epoch === selectionEpoch) app.classList.remove('is-plotting');
@@ -854,7 +918,7 @@
     tabs.forEach((tab, index) => {
         const panel = pages.find(page => page.dataset.treePanel === tab.dataset.treePage);
         const entry = GALAXIES.find(galaxy => galaxy.key === panel?.dataset.galaxy);
-        if (entry) tab.dataset.nodes = String(entry.nodes);
+        if (entry) tab.dataset.goals = String(entry.goals);
         tab.addEventListener("click", () => selectPage(tab.dataset.treePage, true));
         tab.addEventListener("keydown", (event) => {
             const direction = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
@@ -953,19 +1017,23 @@
 
     window.addEventListener("hashchange", () => { const route = routeFromHash(); selectPage(route.page, false, route); });
     document.addEventListener('site:language-changed', () => {
+        for (const page of recentPanels) {
+            page.querySelectorAll('.graph-node').forEach(node => updateNodeLabel(node, nodeData.get(node)));
+        }
         if (activePanel().getAttribute('aria-busy') === 'true' || !layouts.has(activePanel())) {
             const key = activePanel().getAttribute('aria-busy') === 'true' ? 'loading' : 'loadError';
             detail.textContent = t(`roadmap.graph.${key}`);
             app.querySelector('[data-roadmap-count]').textContent = detail.textContent;
             return;
         }
-        app.querySelectorAll('.graph-node').forEach(node => {
-            updateNodeLabel(node, nodeData.get(node));
-        });
         refreshLabelMetrics();
         updateSummary();
         updateSearch();
-        detail.textContent = t('roadmap.graph.select');
+        const view = layouts.get(activePanel());
+        if (view.selected) {
+            const item = nodeData.get(view.selected);
+            renderDetail(item, view.nodes.find(n => n.id === item.parent), view.nodes[0]);
+        } else detail.textContent = t('roadmap.graph.select');
     });
     const initialRoute = routeFromHash();
     selectPage(initialRoute.page, false, initialRoute);

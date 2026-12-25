@@ -122,12 +122,13 @@ struct InxPhyGpuFixedWorld
     {
         return !projectStateInvalidated && (status == 0 || completedTicks != 0);
     }
-    [[nodiscard]] bool HasGrowableCapacityRejection() const noexcept
+    [[nodiscard]] bool CanRetryFromAcceptedState() const noexcept
     {
-        // A rejected sweep and a full impact stream have different remedies.
-        // Only the latter can reuse the accepted state with a larger layout.
+        // A sweep with an uncertified suffix needs a shorter interval, not
+        // more rows. Both changes of layout need the same accepted snapshot.
         constexpr uint32_t growable = 1u | 2u | 4u | SceneCcdImpactCapacityExceeded;
-        return !projectStateInvalidated && status != 0 && (status & ~growable) == 0;
+        return !projectStateInvalidated && status != 0 &&
+               (status == SceneCcdUnresolvedSweep || (status & ~growable) == 0);
     }
 };
 
@@ -455,6 +456,11 @@ class InxPhyGpuSceneRuntime final
     {
         return m_lastFixedDeviceNs;
     }
+    void PlanInitialFixed(bool hasCommands, bool reportContacts) noexcept
+    {
+        m_initialFixed =
+            InitialFixed{hasCommands || m_kinematicTargets || !m_pendingWrenchRows.empty(), reportContacts};
+    }
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.
     [[nodiscard]] bool HasInitialPublication() const noexcept
@@ -748,6 +754,12 @@ class InxPhyGpuSceneRuntime final
     uint64_t m_lastFixedCompleteNs = 0;
     uint64_t m_lastFixedDeviceNs = 0;
     Packet m_packetKind = Packet::Initialize;
+    struct InitialFixed
+    {
+        bool hasCommands;
+        bool reportContacts;
+    };
+    std::optional<InitialFixed> m_initialFixed;
     bool m_retiring = false;
     bool m_projectStepFailed = false;
     uint32_t m_quiescentStreak = 0;

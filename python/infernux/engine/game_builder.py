@@ -1417,6 +1417,9 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                     )
 
         # Second pass: compile and remove originals
+        from infernux.renderstack.discovery import _index_render_script
+
+        self._render_script_index = {}
         guid_by_runtime_path = {
             str(path).replace("\\", "/").casefold(): str(guid)
             for guid, path in guid_map.items()
@@ -1435,6 +1438,7 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                         )
                         self._player_python_source_texts[resolved_path(authored_source)] = source_text
                         cooked_source = self._cook_compute_source(source_text)
+                        _index_render_script(self._render_script_index, runtime_path, cooked_source)
                         if cooked_source != source_text:
                             with open(py_path, "w", encoding="utf-8", newline="\n") as compiled_source:
                                 compiled_source.write(cooked_source)
@@ -1460,11 +1464,13 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         data_root = Path(final_dir, "Data")
         web = self._runtime_platform == "web"
         startup_graphics = Path(final_dir, WEB_STARTUP_GRAPHICS_FILENAME) if web else None
+        self._script_shader_pairs = []
         gpu_physics = stage_scene_shader_programs(
             data_root, data_root / "Library" / self._RUNTIME_ASSET_RECORDS_FILENAME, self._cooked_asset_entries,
             self._build_scene_guids(), resource_root, Path(self.project_path, "Library", "Cache"), web,
             startup_graphics=startup_graphics, script_sources=self._player_python_source_texts,
-            script_programs=Path(self.project_path, "ProjectSettings", "PlayerShaders.json"))
+            script_programs=Path(self.project_path, "ProjectSettings", "PlayerShaders.json"),
+            script_shader_pairs=self._script_shader_pairs)
         if gpu_physics["required"]:
             if not player_runtime_root:
                 raise ValueError("GPU physics cook requires the selected platform Player payload directory")

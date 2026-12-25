@@ -127,6 +127,19 @@ def test_lighting_toggle_reuses_complete_graph_states_per_output(publication, mo
     assert len(builds) == 4
 
 
+def test_lighting_signature_only_depends_on_active_profile_overrides(publication, monkeypatch):
+    stack, *_ = publication
+    monkeypatch.delenv("INFERNUX_RENDER_PROFILE", raising=False)
+    desktop = stack._lighting_graph_signature(stack.pipeline)
+    monkeypatch.setenv("INFERNUX_MOBILE_MAX_SHADOW_RESOLUTION", "1024")
+    assert desktop == stack._lighting_graph_signature(stack.pipeline)
+    monkeypatch.setenv("INFERNUX_RENDER_PROFILE", " Mobile ")
+    mobile = stack._lighting_graph_signature(stack.pipeline)
+    assert mobile != desktop
+    monkeypatch.setenv("INFERNUX_MOBILE_MAX_SHADOW_RESOLUTION", "512")
+    assert mobile != stack._lighting_graph_signature(stack.pipeline)
+
+
 def test_custom_lighting_pipeline_keeps_ordinary_invalidation(publication, monkeypatch):
     from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
 

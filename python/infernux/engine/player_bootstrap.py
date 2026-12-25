@@ -58,6 +58,8 @@ class PlayerBootstrap:
         window_resizable: bool = True,
         render_output: Optional[dict] = None,
         gpu_physics: Optional[dict] = None,
+        render_script_index: Optional[dict] = None,
+        script_shader_pairs=(),
     ):
         self.project_path = project_path
         self.engine_log_level = engine_log_level
@@ -71,6 +73,14 @@ class PlayerBootstrap:
         self.window_resizable = window_resizable
         self.render_output = render_output
         self._gpu_physics = gpu_physics or {}
+        self._render_script_index = render_script_index
+        if not isinstance(script_shader_pairs, (list, tuple)) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or not all(isinstance(guid, str) and guid for guid in pair)
+            for pair in script_shader_pairs
+        ):
+            raise ValueError("Player script_shader_pairs must contain fragment and vertex asset GUID pairs")
+        self._script_shader_pairs = tuple(map(tuple, script_shader_pairs))
         self.engine: Optional[Engine] = None
         self.runtime_session = None
         self._player_gui: Optional[PlayerGUI] = None
@@ -197,14 +207,11 @@ class PlayerBootstrap:
             if layout == "platform_native_packages" else None
         )
 
-    def _load_runtime_asset_catalog(self) -> None:
-        """Load the immutable asset catalog before revealing the game window."""
+    def _read_runtime_asset_catalog(self) -> PlayerRuntimeAssetCatalog:
+        """Read mounted package data without touching engine or type registry state."""
         from infernux.engine.player_service_graph import PlayerRuntimeAssetCatalog
         from infernux.engine.runtime_artifact_catalog import CATALOG_SCHEMA
 
-        runtime_manifest = self._runtime_manifest
-        if runtime_manifest is None:
-            raise RuntimeError("Player runtime manifest is unavailable")
         required_root = self._runtime_package_root or self.project_path
 
         from infernux.engine.platform_player_bootstrap import read_player_asset_catalog
@@ -246,7 +253,7 @@ class PlayerBootstrap:
         records_path = os.path.join(
             self.project_path, "Library", "RuntimeAssetRecords.json"
         )
-        from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+        from infernux.engine.platform_player_bootstrap import read_project_json
 
         try:
             asset_records = read_project_json(records_path)
@@ -259,12 +266,16 @@ class PlayerBootstrap:
             or not isinstance(asset_records.get("entries"), list)
         ):
             raise RuntimeError("Player runtime asset records use an unsupported schema")
-        runtime_catalog = PlayerRuntimeAssetCatalog.from_documents(
-            self.project_path,
-            catalog,
-            asset_records,
-        )
+        return PlayerRuntimeAssetCatalog.from_documents(self.project_path, catalog, asset_records)
 
+    def _load_runtime_asset_catalog(self) -> None:
+        """Publish the catalog and native script types on the engine thread."""
+        runtime_manifest = self._runtime_manifest
+        if runtime_manifest is None:
+            raise RuntimeError("Player runtime manifest is unavailable")
+        runtime_catalog = self._runtime_catalog
+        if runtime_catalog is None:
+            runtime_catalog = self._read_runtime_asset_catalog()
         type_registry_path = os.path.join(
             self.project_path, "Library", "RuntimeTypeRegistry.json"
         )
@@ -396,9 +407,11 @@ class PlayerBootstrap:
         if self.window_icon:
             os.environ["_INFERNUX_PLAYER_WINDOW_ICON"] = self.window_icon
 
-        self.engine.init_renderer(
-            width=self.window_width, height=self.window_height, project_path=self.project_path
-        )
+        self._start_renderer()
+        from infernux.engine.project_context import set_render_script_index
+
+        set_render_script_index(self._render_script_index)
+        self.engine.player_shader_pairs = self._script_shader_pairs
         native = self.engine.get_native_engine()
         if native is not None:
             try:
@@ -430,6 +443,28 @@ class PlayerBootstrap:
             18,
         )
         self._pump_startup_events()
+
+    def _start_renderer(self) -> None:
+        def initialize():
+            self.engine.init_renderer(
+                width=self.window_width, height=self.window_height, project_path=self.project_path
+            )
+
+        # The native window and renderer initialize with the GIL released.
+        # The immutable VFS mount already exists. Web hosts have no Python
+        # worker threads and read the same documents at the publication step.
+        if sys.platform in {"emscripten", "wasi"}:
+            initialize()
+            return
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Player catalog") as worker:
+            catalog = worker.submit(self._read_runtime_asset_catalog)
+            initialize()
+            waited = time.perf_counter()
+            self._runtime_catalog = catalog.result()
+            _plog(f"[Startup.Content] catalog_join={(time.perf_counter() - waited) * 1000.0:.1f}ms")
 
     def _pump_startup_events(self) -> None:
         """Keep a visible Player window marked responsive during bootstrap."""
@@ -482,7 +517,8 @@ class PlayerBootstrap:
         if self.engine is None or self._runtime_manifest is None:
             raise RuntimeError("Player Engine is unavailable")
         self._runtime_manifest.require_service("engine")
-        self.engine.set_game_camera_enabled(True)
+        # The splash owns one hidden screen sample until Play is activated.
+        self.engine.set_game_camera_enabled(not self.splash_items)
 
 
     def _register_player_gui(self):

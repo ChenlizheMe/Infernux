@@ -2804,7 +2804,7 @@
         "__repr__() → str"
       ],
       "example_status": "curated",
-      "summary": "用户脚本组件的基类，类似于 Unity 的 MonoBehaviour。",
+      "summary": "自定义 Python 玩法组件的基类。",
       "status": "preview",
       "since": null,
       "url": "/wiki/site/zh/api/InxComponent.html",
@@ -4067,7 +4067,7 @@
         "build() → RenderGraphDescription"
       ],
       "example_status": "unavailable",
-      "summary": "声明式渲染图。用 Pass 描述你想怎么画，引擎帮你调度。",
+      "summary": "声明纹理、缓冲区和渲染通道，由引擎根据资源依赖调度执行。",
       "status": "preview",
       "since": null,
       "url": "/wiki/site/zh/api/RenderGraph.html",
@@ -4530,7 +4530,7 @@
         "int"
       ],
       "example_status": "curated",
-      "summary": "时间管理器。掌管每一帧的时间节奏——引擎的心跳。",
+      "summary": "提供帧间隔、固定步长和时间缩放参数。",
       "status": "preview",
       "since": null,
       "url": "/wiki/site/zh/api/Time.html",

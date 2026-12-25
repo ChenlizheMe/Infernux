@@ -31,6 +31,21 @@ _MISSING = object()
 _notify_value_changed = None
 
 
+def _active_write_barrier(instance):
+    # Undo is an editor service. Looking up the live owner also handles a
+    # manager created after this descriptor, without searching Player storage.
+    undo = sys.modules.get("infernux.engine.undo")
+    if undo is None:
+        return None
+    manager_type = getattr(undo, "UndoManager", None)
+    manager = manager_type.instance() if manager_type is not None else None
+    if manager is None or not getattr(manager, "has_active_write_barrier", False):
+        return None
+    if getattr(instance, "_is_destroyed", False) or getattr(instance, "_inf_deserializing", False):
+        return None
+    return manager
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  Unity-style Annotated[] markers
 #
@@ -328,6 +343,7 @@ class FieldMetadata:
 # An explicit formal-default operation, never ordinary copy/assignment.
 _DEFAULT_VALUE_OWNER = object()
 _DEFAULT_OWNER_UNSET = object()
+_DIRECT_FIELD_TYPES = (FieldType.INT, FieldType.FLOAT, FieldType.BOOL, FieldType.STRING, FieldType.ENUM)
 
 
 def _is_object_default(metadata):
@@ -337,8 +353,15 @@ def _is_object_default(metadata):
 
 def copy_serialized_field_default(metadata: FieldMetadata, *, _owner_world_id=_DEFAULT_OWNER_UNSET) -> Any:
     """Copy and normalize the default using the ordinary field-write contract."""
+    # Only exact built-in scalars are safe to share. A numeric subclass can
+    # carry mutable state, and a declaration can still require range clamping.
+    default = metadata.default
+    if type(default) in (int, float, bool, str, type(None)):
+        if metadata.range is None and metadata.field_type in _DIRECT_FIELD_TYPES:
+            return default
+        return normalize_runtime_field_value(default, metadata)
     if metadata.field_type in (FieldType.VEC2, FieldType.VEC3, FieldType.VEC4):
-        return normalize_runtime_field_value(metadata.default, metadata)
+        return normalize_runtime_field_value(default, metadata)
     if _is_object_default(metadata):
         # Known SO defaults are Python data. Do not swallow their copy/binding
         # errors and silently reuse the shared mutable declaration object.
@@ -374,16 +397,7 @@ class SerializedFieldDescriptor:
         self._explicit_type_options: frozenset[str] = frozenset()
         # Scalar fields without a range contract round-trip through the raw
         # value: normalize/resolve would only return the same object.
-        self._direct_value = (
-            metadata.range is None
-            and metadata.field_type in (
-                FieldType.INT,
-                FieldType.FLOAT,
-                FieldType.BOOL,
-                FieldType.STRING,
-                FieldType.ENUM,
-            )
-        )
+        self._direct_value = metadata.range is None and metadata.field_type in _DIRECT_FIELD_TYPES
         # Only materialization/set/attach boundaries bind source values.
         # Getters never inspect owner metadata or recursively walk values.
         from .value_ownership import is_owned_reference_field
@@ -484,16 +498,9 @@ class SerializedFieldDescriptor:
         return proxy
 
     def _notify_write_barrier(self, instance) -> None:
-        if getattr(instance, "_is_destroyed", False) or getattr(instance, "_inf_deserializing", False):
-            return
-        try:
-            from infernux.engine.undo import UndoManager
-
-            mgr = UndoManager.instance()
-            if mgr is not None and bool(getattr(mgr, "has_active_write_barrier", False)):
-                mgr.notify_component_field_write_barrier(instance, self.metadata.name)
-        except ImportError:
-            pass
+        manager = _active_write_barrier(instance)
+        if manager is not None:
+            manager.notify_component_field_write_barrier(instance, self.metadata.name)
     
     def _python_value(self, instance):
         """Read instance-owned storage, initializing an unset/deleted declaration.
@@ -617,17 +624,8 @@ class SerializedFieldDescriptor:
                 if not self._direct_value and self._cds_type_code not in (3, 4, 5, 16):
                     value = normalize_runtime_field_value(value, self.metadata)
 
-                import sys as _sys
-
-                undo_mod = _sys.modules.get("infernux.engine.undo._manager")
-                mgr = undo_mod.UndoManager._instance if undo_mod is not None else None
-                barrier_active = (
-                    mgr is not None
-                    and bool(getattr(mgr, "has_active_write_barrier", False))
-                    and not instance.__dict__.get("_is_destroyed", False)
-                    and not instance.__dict__.get("_inf_deserializing", False)
-                )
-                if not barrier_active:
+                mgr = _active_write_barrier(instance)
+                if mgr is None:
                     self._cds_native_set(
                         self._cds_class_id, self._cds_field_id, key[1], self._cds_type_code, value
                     )
@@ -2376,6 +2374,8 @@ def _compile_serialized_fields(
 
 
 _SERIALIZED_FIELDS_CACHE = weakref.WeakKeyDictionary()
+_DEFAULT_FIELDS = weakref.WeakKeyDictionary()
+_OWNER_FIELDS = weakref.WeakKeyDictionary()
 
 
 def clear_serialized_fields_cache(component_class=None):
@@ -2384,10 +2384,35 @@ def clear_serialized_fields_cache(component_class=None):
     If *component_class* is given, only that entry is removed.
     Otherwise the entire cache is flushed (used after hot-reload).
     """
-    if component_class is not None:
-        _SERIALIZED_FIELDS_CACHE.pop(component_class, None)
-    else:
-        _SERIALIZED_FIELDS_CACHE.clear()
+    for cache in (_SERIALIZED_FIELDS_CACHE, _DEFAULT_FIELDS, _OWNER_FIELDS):
+        if component_class is not None:
+            cache.pop(component_class, None)
+        else:
+            cache.clear()
+
+
+def _default_fields(cls):
+    """Resolve the MRO once per schema. Mutable defaults and CDS slots are per instance."""
+    fields = _DEFAULT_FIELDS.get(cls)
+    if fields is None:
+        entries = []
+        for name, metadata in get_serialized_fields(cls).items():
+            descriptor = next((base.__dict__[name] for base in cls.__mro__ if name in base.__dict__), None)
+            if not hasattr(descriptor, '_is_cpp_property'):
+                entries.append((name, metadata, descriptor if isinstance(descriptor, SerializedFieldDescriptor) else None))
+        fields = _DEFAULT_FIELDS[cls] = tuple(entries)
+    return fields
+
+
+def _owner_fields(cls):
+    """Reference types are available at scene attachment, after asset registration."""
+    fields = _OWNER_FIELDS.get(cls)
+    if fields is None:
+        from .value_ownership import is_owned_reference_field
+        fields = _OWNER_FIELDS[cls] = tuple(
+            (name, meta) for name, meta in get_serialized_fields(cls).items() if is_owned_reference_field(meta)
+        )
+    return fields
 
 
 def get_field_schema(component_class: type, field_name: str) -> 'FieldSchema':

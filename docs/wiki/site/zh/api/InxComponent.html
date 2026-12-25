@@ -335,11 +335,11 @@
 </div>
 
 <h2 id="_1">描述<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
-<p>用户脚本组件的基类，类似于 Unity 的 MonoBehaviour。</p>
+<p>自定义 Python 玩法组件的基类。</p>
 <!-- USER CONTENT START -->
 <p>description
 <strong>状态：</strong> Preview · <strong>验证版本：</strong> 0.4.8</p>
-<p>项目玩法组件应继承此基类。不要只阅读生命周期表；请先完成第一个组件。</p>
+<p>项目玩法组件应继承此基类。参阅<a href="https://infernux-engine.com/start.html?lang=zh#first-script-zh">第一个组件</a>，了解如何挂载脚本并使用 Inspector。</p>
 <!-- USER CONTENT END -->
 
 <h2 id="_2">构造函数<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
@@ -433,39 +433,39 @@
 <tbody>
 <tr>
 <td><code>physics_pre_step(fixed_delta_time: float) → None</code></td>
-<td>Called after Collider input is synchronized and before Jolt steps.</td>
+<td>在碰撞体输入同步完成后、物理后端开始求解前调用。</td>
 </tr>
 <tr>
 <td><code>physics_post_step(fixed_delta_time: float) → None</code></td>
-<td>Called after Jolt results and Rigidbody transforms are published.</td>
+<td>在物理后端发布模拟结果与刚体变换后调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_enter() → None</code></td>
-<td></td>
+<td>指针进入物体时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_over() → None</code></td>
-<td></td>
+<td>指针停留在物体上时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_exit() → None</code></td>
-<td></td>
+<td>指针离开物体时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_down() → None</code></td>
-<td></td>
+<td>在物体上按下鼠标按钮时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_drag() → None</code></td>
-<td></td>
+<td>按住鼠标拖动物体时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_up() → None</code></td>
-<td></td>
+<td>在物体上按下鼠标按钮后，释放按钮时调用。</td>
 </tr>
 <tr>
 <td><code>on_mouse_up_as_button() → None</code></td>
-<td></td>
+<td>在同一物体上按下并释放鼠标按钮时调用。</td>
 </tr>
 <tr>
 <td><code>destroy() → None</code></td>
@@ -473,27 +473,27 @@
 </tr>
 <tr>
 <td><code>on_collision_enter(collision: Any) → None</code></td>
-<td>Called when this collider starts touching another collider.</td>
+<td>两个碰撞体开始接触时调用。</td>
 </tr>
 <tr>
 <td><code>on_collision_stay(collision: Any) → None</code></td>
-<td>Called every fixed-update while two colliders remain in contact.</td>
+<td>两个碰撞体保持接触时，每个固定步调用。</td>
 </tr>
 <tr>
 <td><code>on_collision_exit(collision: Any) → None</code></td>
-<td>Called when two colliders stop touching.</td>
+<td>两个碰撞体分离时调用。</td>
 </tr>
 <tr>
 <td><code>on_trigger_enter(other: Any) → None</code></td>
-<td>Called when another collider enters this trigger volume.</td>
+<td>其他碰撞体进入触发区域时调用。</td>
 </tr>
 <tr>
 <td><code>on_trigger_stay(other: Any) → None</code></td>
-<td>Called every fixed-update while another collider is inside this trigger.</td>
+<td>其他碰撞体停留在触发区域内时，每个固定步调用。</td>
 </tr>
 <tr>
 <td><code>on_trigger_exit(other: Any) → None</code></td>
-<td>Called when another collider exits this trigger volume.</td>
+<td>其他碰撞体离开触发区域时调用。</td>
 </tr>
 <tr>
 <td><code>start_coroutine(generator: Any) → Coroutine</code></td>
@@ -509,7 +509,7 @@
 </tr>
 <tr>
 <td><code>compare_tag(tag: str) → bool</code></td>
-<td>Returns True if the attached GameObject's tag matches.</td>
+<td>检查所属游戏对象的标签是否匹配。</td>
 </tr>
 </tbody>
 </table>
@@ -528,7 +528,7 @@
 <tbody>
 <tr>
 <td><code>InxComponent.reserve_instances(count: int) → None</code></td>
-<td>Preallocate numeric-field storage for bulk component creation.</td>
+<td>为批量创建组件预分配数值字段的存储空间。</td>
 </tr>
 </tbody>
 </table>

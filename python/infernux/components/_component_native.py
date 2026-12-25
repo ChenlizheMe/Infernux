@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Optional, Any, TYPE_CHECKING
 import weakref
 
+from infernux.execution import close_component_execution
 from infernux.lib import GameObject
+from infernux.physics.participant import _retire_component_physics
+from ._component_lifecycle import notify_runtime_component_added, notify_runtime_component_removed
+from . import fields as _fields
 
 if TYPE_CHECKING:
     from infernux.lib import Transform
@@ -151,12 +155,11 @@ class ComponentNativeMixin:
         if game_object is not None:
             # Formal attach boundary; only reference declarations are visited.
             # Numeric lists are never read/walked here or by field getters.
-            from .fields import get_serialized_fields, get_raw_field_value
-            from .value_ownership import object_owner, bind_scene_value, is_owned_reference_field
-            for name, metadata in get_serialized_fields(type(self)).items():
-                if is_owned_reference_field(metadata):
-                    identity = object_owner(game_object)
-                    raw = get_raw_field_value(self, name)
+            if references := _fields._owner_fields(type(self)):
+                from .value_ownership import object_owner, bind_scene_value
+                identity = object_owner(game_object)
+                for name, metadata in references:
+                    raw = _fields.get_raw_field_value(self, name)
                     bound = bind_scene_value(raw, metadata, identity)
                     if bound is not raw:
                         setattr(self, name, bound)
@@ -173,7 +176,6 @@ class ComponentNativeMixin:
                 elif all(item is not self for item in lst):
                     lst.append(self)
                 self._registered_go_id = go_id
-                from ._component_lifecycle import notify_runtime_component_added
                 notify_runtime_component_added(self)
         else:
             self._game_object_ref = None
@@ -194,7 +196,6 @@ class ComponentNativeMixin:
             if not lst:
                 _registry.pop(old_id, None)
         self._registered_go_id = None
-        from ._component_lifecycle import notify_runtime_component_removed
         notify_runtime_component_removed(self)
 
     def _bind_native_component(self, cpp_component, game_object=None):
@@ -253,26 +254,24 @@ class ComponentNativeMixin:
 
     def _invalidate_native_binding(self, *, release_fields: bool = True):
         """Invalidate native references after scene rebuild/destruction."""
-        self.__dict__.pop("_transform_cache", None)
+        state = self.__dict__
+        state.pop("_transform_cache", None)
         if release_fields:
-            from infernux.execution import close_component_execution
-            close_component_execution(self)
-            from infernux.physics.participant import _retire_component_physics
+            # A destroy callback can acquire fresh work after the first close.
+            owner = state.get("_reload_owner")
+            if "_runtime_execution_scope" in state or (owner is not None and not owner.closed):
+                close_component_execution(self)
             _retire_component_physics(self)
             self._release_component_data_slot()
-        self._cpp_component = None
-        self._native_handle = None
-        self._native_scene = None
-        self._bound_structure_version = None
-        self._native_game_object_handle = None
-        self._enabled = False
-        self._awake_called = False
-        self._has_started = False
-        self._is_destroyed = True
-        self._remove_from_active_registry()
-        self._game_object = None
-        self._game_object_ref = None
-        self.__dict__.pop("_game_object_bound_version", None)
+        # Only private data owned by the native binding. Avoid running the
+        # UI/serialized-field assignment machinery for every cleared handle.
+        state.update(_cpp_component=None, _native_handle=None, _native_scene=None,
+                     _bound_structure_version=None, _native_game_object_handle=None,
+                     _enabled=False, _awake_called=False, _has_started=False, _is_destroyed=True)
+        if state.get('_registered_go_id') is not None:
+            self._remove_from_active_registry()
+        state['_game_object'] = state['_game_object_ref'] = None
+        state.pop("_game_object_bound_version", None)
 
     def _detach_native_binding_for_replacement(self):
         """Detach for script reload without invoking the user's on_destroy hook."""

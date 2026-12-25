@@ -777,6 +777,9 @@ class PreparedComputeBatch final
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool IsPipelinePreparationBlocked() const;
     /// Schedule or publish this batch's programs without touching its storage.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool PreparePipelines();
+    /// Background warmup. Pending jobs and new starts share the same window
+    /// across polls, including when the driver compiles synchronously.
+    [[nodiscard]] INFERNUX_RENDER_CORE_API bool PreparePipelineWindow(size_t slots);
     /// Prepare these pipelines with the packet without recording extra dispatches.
     INFERNUX_RENDER_CORE_API void RequirePipelines(const std::vector<std::shared_ptr<ComputeKernel>> &kernels);
     /// Synchronous consumers may wait for this batch's actual pipeline job.

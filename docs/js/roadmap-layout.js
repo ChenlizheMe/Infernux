@@ -58,15 +58,15 @@ function layoutRoadmap(galaxy) {
     const phase = random() * Math.PI * 2;
     const goldenAngle = 2.399963229728653;
     galaxy.branches.forEach((branch, index) => {
-        const hub = { id: `${galaxy.key}-${index}`, parent: galaxy.key, type: 'branch', x: 0, y: 0,
+        const hub = { id: `${galaxy.key}-${branch.id}`, api: branch.api, parent: galaxy.key, type: 'branch', x: 0, y: 0,
             radius: 32 + random() * 4, en: branch.en, zh: branch.zh, status: statusOf(branch.leaves),
             completion: completion(branch.leaves), kind: kinds[index % kinds.length] };
         hub.bounds = bounds(hub);
         const local = [hub];
         const rotation = random() * Math.PI * 2;
-        branch.leaves.forEach(([en, zh, status], leafIndex) => {
+        branch.leaves.forEach(([en, zh, status, id], leafIndex) => {
             const radius = 18 + random() * 4;
-            const leaf = { id: `${hub.id}-${leafIndex}`, parent: hub.id, type: 'leaf', radius, en, zh, status,
+            const leaf = { id: `${hub.id}-${id}`, parent: hub.id, type: 'leaf', radius, en, zh, status,
                 kind: ['asteroid', ...kinds][(index + leafIndex) % 5] };
             let attempt = 0;
             // The expanding disk finds the nearest available bilingual footprint.

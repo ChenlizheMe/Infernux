@@ -341,6 +341,11 @@ class BuildContentPackingMixin:
                 if payload_kind_for(logical_type) in RUNTIME_DOCUMENT_PAYLOAD_KINDS:
                     forbidden_direct_payloads.append(relative)
                 self._rewrite_player_document_paths(path, suffix)
+                if suffix == ".inxparticle":
+                    from infernux.particle.player_archive import cook_particle_archive
+
+                    staged = Path(path)
+                    staged.write_bytes(cook_particle_archive(staged.read_bytes()))
                 if self._runtime_catalog_payload_required(portable_relative):
                     catalog_payloads[portable_relative] = path
                 files.append((relative, path))
@@ -873,6 +878,10 @@ class BuildContentPackingMixin:
             },
         }
 
+        if getattr(self, "_render_script_index", None) is not None:
+            manifest["render_script_index"] = self._render_script_index
+        if getattr(self, "_script_shader_pairs", None):
+            manifest["script_shader_pairs"] = list(dict.fromkeys(self._script_shader_pairs))
         manifest_path = os.path.join(final_dir, "Data", "BuildManifest.json")
         write_json_atomic(manifest_path, manifest)
 

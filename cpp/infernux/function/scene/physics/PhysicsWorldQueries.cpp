@@ -155,6 +155,40 @@ bool PhysicsWorld::RunGpuShapeCast(PhysicsDomain &domain, const physics::inxphyg
 
 namespace
 {
+// During a script read another body may be entering or leaving the world.
+// A topology already being applied, or a pending batch, needs the normal barrier.
+bool CanInspectObservedRows(const PhysicsDomain &domain)
+{
+    return !domain.stepPending && !domain.retainingSceneTopology && !domain.nativeTopologyQueued &&
+           domain.gpuImpulseBatches.empty();
+}
+
+bool CanKeepObservedRows(const PhysicsDomain &domain, const PhysicsFixedMotionRows &rows)
+{
+    const auto &sim = domain.owner.simulation;
+    if (!sim.fixedExecuting || sim.fixedPhase != RuntimeWorld::FixedPhase::SceneScripts ||
+        !CanInspectObservedRows(domain))
+        return false;
+    // The selection stores sorted, unique body identities, independent of
+    // the requested output order and of the device's current slot numbers.
+    return std::none_of(domain.gpuBodyCommands.begin(), domain.gpuBodyCommands.end(), [&](const auto &entry) {
+        return std::binary_search(rows.bodies.begin(), rows.bodies.end(), entry.command.bodyId);
+    });
+}
+
+bool MatchesObservedBody(const PhysicsDomain &domain, const PhysicsBodyMotionState &row)
+{
+    const auto it = domain.bodyActors.find(row.bodyId);
+    if (it == domain.bodyActors.end() || it->second.stagedShapeRevision != row.shapeRevision)
+        return false;
+    const auto &store = *domain.owner.stores.physics;
+    const auto &actor = store.GetActor(it->second.actor);
+    const auto &publication = *domain.nativeFixedPublication;
+    return actor.bodyInBroadphase && !actor.sceneSuspended && actor.rigidbody &&
+           !actor.rigidbody->IsArticulationBody() &&
+           publication.FindPoseBody(publication.WorldRow(domain.owner.id), it->second.actor, row.bodyId).has_value();
+}
+
 PhysicsStateFields MotionFieldsForBoxes(PhysicsStateFields fields)
 {
     return static_cast<PhysicsStateFields>(static_cast<uint32_t>(fields) |
@@ -278,28 +312,37 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
 {
     RequireOwnerThread();
     const auto required = static_cast<uint32_t>(selection.fields) & static_cast<uint32_t>(PhysicsStateFields::All);
-    std::vector<GpuFixedPublication::MotionRange> groups;
+    struct ObservedGroup
+    {
+        GpuFixedPublication::MotionRange range;
+        const PhysicsDomain *changedLayout;
+    };
+    std::vector<ObservedGroup> groups;
     groups.reserve(selection.worlds.size());
     for (const auto &group : selection.worlds) {
         auto &domain = ResolveStateSelectionWorld(group);
-        // A prepared result is a slice of a completed GPU packet. Leave any
-        // additional owner work to the ordinary batched query, which can
-        // settle edits and choose the resulting publication once.
+        // Scene-wide work requires the regular barrier. For a body-only
+        // edit, check the affected identities before touching the device.
         if (!group.gpu || !domain.nativeFixedPublication || domain.nativeNeedsLayout ||
             domain.nativeLayoutEpoch != group.simulationEpoch || (domain.stepPending && !domain.stepCompleted) ||
-            HasDomainControl(domain, ReadsOnlyPose(selection.fields)))
+            HasPendingSceneControl(domain))
+            return std::nullopt;
+        const bool edited =
+            domain.nativeBodyLayoutDirty ||
+            (!domain.gpuBodyCommands.empty() && !(ReadsOnlyPose(selection.fields) && CanDeferFixedForces(domain)));
+        if (edited && !CanKeepObservedRows(domain, *group.rows))
             return std::nullopt;
         const auto &publication = InxPhyGpuQueryPublication(domain);
         const auto observed = publication.ObservedMotion(group.id);
         if (!observed || (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
             return std::nullopt;
-        groups.push_back(*observed);
+        groups.push_back({*observed, edited ? &domain : nullptr});
     }
     // Resolve every row before exposing any of them to the array writer.
     std::vector<const PhysicsBodyMotionState *> result;
     result.reserve(selection.order.size());
     for (const auto &[group, index] : selection.order) {
-        const auto [begin, end] = groups[group];
+        const auto [begin, end] = groups[group].range;
         const auto id = selection.worlds[group].rows->bodies[index];
         auto state = index < static_cast<size_t>(end - begin) ? begin + index : end;
         if (state == end || state->bodyId != id) {
@@ -309,6 +352,8 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
             if (state == end || state->bodyId != id)
                 return std::nullopt;
         }
+        if (groups[group].changedLayout && !MatchesObservedBody(*groups[group].changedLayout, *state))
+            return std::nullopt;
         result.push_back(state);
     }
     return result;
@@ -721,8 +766,19 @@ const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain 
     const bool blockedByControl =
         !(domain.presentationPoseReadDepth && domain.presentationPoseReadGeneration == generation) &&
         !IsFixedPublicationHeld(domain) && HasDomainControl(domain, ReadsOnlyPose(fields));
-    if ((!cachedFields && !fixedFields) || blockedByControl)
+    if (!cachedFields && !fixedFields)
         return nullptr;
+    if (blockedByControl) {
+        // A Transform read between Fixed steps must not force a full device
+        // layout rebuild merely because unrelated debris entered the world.
+        // Only an unedited, previously published pose can pass this barrier.
+        const auto &sim = domain.owner.simulation;
+        if (!publication || !domain.nativeBodyLayoutDirty || domain.nativeNeedsLayout || !ReadsOnlyPose(fields) ||
+            sim.fixedExecuting || sim.fixedPhase != RuntimeWorld::FixedPhase::Idle || sim.isPaused ||
+            domain.nativeLayoutEpoch != sim.simulationEpoch || !domain.gpuBodyCommands.empty() ||
+            !CanInspectObservedRows(domain) || HasPendingSceneControl(domain))
+            return nullptr;
+    }
     const PhysicsBodyMotionState *base = nullptr;
     if (cachedFields) {
         base = &cached->second.state;
@@ -733,7 +789,7 @@ const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain 
         if (state != end && state->bodyId == id)
             base = state;
     }
-    if (!base)
+    if (!base || (blockedByControl && !MatchesObservedBody(domain, *base)))
         return nullptr;
     if (domain.UsesGpu())
         EnrollHotTrackedBody(domain, id);

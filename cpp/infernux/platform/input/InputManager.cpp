@@ -1691,6 +1691,11 @@ bool InputManager::GetGameMouseButton(int button) const
 
 bool InputManager::GetGameMouseButtonDown(int button) const
 {
+    // ComposeWorldInput keeps the latest held state but accumulates routed
+    // edges. A later host frame can already have a different pointer owner.
+    if (const auto *sample = InputReadScope::Current())
+        return button >= 0 && button < INPUT_MAX_MOUSE_BUTTONS &&
+               std::get<5>(sample->gameMouseFrames[static_cast<size_t>(button)]);
     return IsGameMouseButtonOwned(button) && GetMouseButtonDown(button);
 }
 

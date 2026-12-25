@@ -354,7 +354,7 @@ class variables for Inspector-editable properties.</p>
 <!-- USER CONTENT START -->
 <p>description
 <strong>Status:</strong> Preview · <strong>Verified with:</strong> 0.4.8</p>
-<p>Use this base for project gameplay components. Read Your First Component before relying on the lifecycle table alone.</p>
+<p>Use this base for gameplay components. <a href="https://infernux-engine.com/start.html?lang=en#first-script">Create your first component</a> to attach a script and edit fields in the Inspector.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="constructors">Constructors<a class="headerlink" href="#constructors" title="Permanent link">&para;</a></h2>
@@ -448,11 +448,11 @@ class variables for Inspector-editable properties.</p>
 <tbody>
 <tr>
 <td><code>physics_pre_step(fixed_delta_time: float) → None</code></td>
-<td>Called after Collider input is synchronized and before Jolt steps.</td>
+<td>Called after Collider input is synchronized and before the physics backend steps.</td>
 </tr>
 <tr>
 <td><code>physics_post_step(fixed_delta_time: float) → None</code></td>
-<td>Called after Jolt results and Rigidbody transforms are published.</td>
+<td>Called after the physics backend publishes results and Rigidbody transforms.</td>
 </tr>
 <tr>
 <td><code>on_mouse_enter() → None</code></td>

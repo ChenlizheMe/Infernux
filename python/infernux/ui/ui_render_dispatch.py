@@ -270,14 +270,12 @@ def text_align_to_float(align_h, align_v) -> tuple[float, float]:
 def resolve_text_layout(elem, measure_text, scale: float = 1.0) -> bool:
     """Resolve a text element's intrinsic box through the shared layout path."""
     resolver = getattr(elem, "resolve_text_layout", None)
-    from .ui_font_asset import FontAssetUnavailable, report_font_asset_error
-
     try:
         return bool(resolver(measure_text, scale)) if callable(resolver) else False
-    except FontAssetUnavailable as error:
+    except ui_font_asset.FontAssetUnavailable as error:
         # A stale or missing font identity disables only this text; the rest of
         # the UI keeps its own layout and the error stays visible to the Editor.
-        report_font_asset_error(error)
+        ui_font_asset.report_font_asset_error(error)
         return False
 
 

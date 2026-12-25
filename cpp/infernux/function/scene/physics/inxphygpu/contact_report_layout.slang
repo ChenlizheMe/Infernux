@@ -3,6 +3,18 @@
 
 #pragma once
 
+// Every accepted impact can remain a support until the end of the step.
+// Size the history by the actual dispatch budget. Store two uint4 rows per
+// impact and two off-diagonal entries per spill row beyond the shared cache.
+#define INX_CCD_FILTER_CONNECTED 1u
+#define INX_CCD_CONSERVATIVE 2u
+#define INX_CCD_MAX_ROUNDS 256
+#define INX_CCD_HEADER_ROWS 27
+#define INX_CCD_LOCAL_EDGES 256
+#define INX_CCD_TRIANGLE(n) ((n) * ((n) - 1u) / 2u)
+#define INX_CCD_STATE_ROWS(n) (INX_CCD_HEADER_ROWS + 2u * (n) + \
+    (INX_CCD_TRIANGLE(n) > INX_CCD_LOCAL_EDGES ? (INX_CCD_TRIANGLE(n) - INX_CCD_LOCAL_EDGES + 1u) / 2u : 0u))
+
 #ifdef __cplusplus
 #include <cstdint>
 namespace infernux::physics::inxphygpu

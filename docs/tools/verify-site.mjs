@@ -109,7 +109,7 @@ if (homepageCurrentScene.includes("0.3.4")) {
 }
 
 const roadmap = await readFile(path.join(docsRoot, "roadmap.html"), "utf8");
-for (const contract of ["data-roadmap-app", "data-tree-page=\"foundation\"", "data-tree-page=\"pipeline\"", "data-tree-page=\"runtime\"", "data-tree-page=\"agents\"", "data-tree-page=\"audio\"", "data-tree-page=\"gameplay\"", "data-tree-page=\"toolchain\"", "data-tree-page=\"network\"", "data-tree-page=\"data\"", "node-graph", "data-graph-camera", "release-log", "js/roadmap.js?v=16", "js/bilingual-page.js?v=1"]) {
+for (const contract of ["data-roadmap-app", "data-tree-page=\"foundation\"", "data-tree-page=\"pipeline\"", "data-tree-page=\"runtime\"", "data-tree-page=\"agents\"", "data-tree-page=\"audio\"", "data-tree-page=\"gameplay\"", "data-tree-page=\"toolchain\"", "data-tree-page=\"network\"", "data-tree-page=\"data\"", "node-graph", "data-graph-camera", "release-log", "js/roadmap.js?v=17", "data-goal-list", "js/bilingual-page.js?v=1"]) {
     if (!roadmap.includes(contract)) {
         fail(`roadmap.html: missing interactive tree contract '${contract}'`);
     }
@@ -148,7 +148,7 @@ if (/since|last_verified|始于|验证于|zh\/manual\//i.test(start)) fail("star
 
 
 const download = await readFile(path.join(docsRoot, "download.html"), "utf8");
-for (const contract of ["InfernuxHub", "<details class=\"advanced-download\">", "data-version-select", "data-hub-link=\"windows-x64\"", "data-hub-link=\"linux-x64\"", ".whl", currentVersion, "0.3.4", "0.2.9", "0.2.1", "js/download.js?v=6"]) {
+for (const contract of ["InfernuxHub", "<details class=\"advanced-download\">", "data-version-select", "data-hub-link=\"windows-x64\"", "data-hub-link=\"linux-x64\"", ".whl", currentVersion, "0.3.4", "0.2.9", "0.2.1", "js/download.js?v=7"]) {
     if (!download.includes(contract)) fail(`download.html: missing '${contract}'`);
 }
 for (const wheel of release.assets.filter(asset => asset.kind === "python-wheel")) {
@@ -243,4 +243,4 @@ if (failures.length) {
     process.exit(1);
 }
 
-console.log("Website verification passed: Start, multi-course Learn, Hub-first downloads, API-only generated docs, and no Manual navigation.");
+console.log("Website verification passed: Start, roadmap, Hub downloads, API reference and navigation.");

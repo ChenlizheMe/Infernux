@@ -113,10 +113,12 @@ def test_cook_prepares_referenced_fullscreen_programs(tmp_path, monkeypatch):
     manifest = tmp_path / "PlayerShaders.json"
     manifest.write_text(json.dumps([{"fragment": "garden/leaves", "vertex": "garden/wind"},
                                     {"fragment": "garden/leaves"}]), encoding="utf8")
+    pairs = []
     shader_programs.stage_scene_shader_programs(
         tmp_path, tmp_path / "RuntimeAssetCatalog.json", entries, (), tmp_path, tmp_path, False,
-        script_programs=manifest,
+        script_programs=manifest, script_shader_pairs=pairs,
     )
+    assert pairs == [("surface", "waving")]
     assert compiled[-1][1] == [("surface", ""), ("surface", "waving"), ("taa", ""), ("waving", "")]
     manifest.write_text('[{"fragment":"garden/leaves","vertex":"garden/unknown"}]', encoding="utf8")
     with pytest.raises(ValueError, match="garden/unknown"):
@@ -667,14 +669,19 @@ class PackageFragment(shader.fullscreen):
     )
 
 
-def test_player_stages_font_as_guid_owned_runtime_blob(tmp_path):
+@pytest.mark.parametrize(("relative", "resource_type"), [
+    ("Assets/Fonts/ProjectFont.ttf", "Font"),
+    ("Assets/Data/Geometry.bin", "DefaultBinary"),
+])
+def test_player_stages_guid_owned_runtime_blob(tmp_path, relative, resource_type):
     builder = _make_builder(tmp_path, tmp_path / "build_output")
     project = Path(builder.project_path)
-    font = project / "Assets" / "Fonts" / "ProjectFont.ttf"
-    font.parent.mkdir(parents=True, exist_ok=True)
-    font.write_bytes(b"project font payload")
-    entry = _asset_index_entry(project, font, "font-guid", "", "Font")
-    builder._cooked_asset_entries = {"font-guid": entry}
+    source = project / relative
+    source.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"\x00project payload\xff"
+    source.write_bytes(payload)
+    entry = _asset_index_entry(project, source, "blob-guid", "", resource_type)
+    builder._cooked_asset_entries = {"blob-guid": entry}
     builder._runtime_artifact_bindings = {}
     builder._runtime_artifact_source_paths = set()
     data_dir = tmp_path / "dist" / "Data"
@@ -682,11 +689,10 @@ def test_player_stages_font_as_guid_owned_runtime_blob(tmp_path):
     _stage_document_inputs(builder, data_dir)
     builder._stage_library_runtime_documents(str(data_dir))
 
-    runtime_path = "Library/Artifacts/Blob/font-guid.ttf"
-    artifact = data_dir / Path(runtime_path)
-    assert artifact.read_bytes() == b"project font payload"
-    assert builder._runtime_artifact_bindings[runtime_path]["source_path"] == ("Assets/Fonts/ProjectFont.ttf")
-    assert "assets/fonts/projectfont.ttf" in builder._runtime_artifact_source_paths
+    runtime_path = f"Library/Artifacts/Blob/blob-guid{source.suffix}"
+    assert (data_dir / runtime_path).read_bytes() == payload
+    assert builder._runtime_artifact_bindings[runtime_path]["source_path"] == relative
+    assert relative.casefold() in builder._runtime_artifact_source_paths
 
 
 def test_player_cooks_data_asset_to_binary_infernux_artifact(tmp_path):
@@ -833,6 +839,16 @@ def test_game_data_includes_particle_artifacts(tmp_path):
     names = {entry["path"] for entry in header["files"]}
     assert f"Library/Artifacts/Particle/{guid}.inxparticle" in names
     assert "Library/Artifacts/Particle/RuntimeIndex.json" in names
+
+    from infernux.engine.player_package_native import read_entry
+    from infernux.particle.player_archive import read_particle_archive
+
+    packed = read_entry(
+        final_dir / "TestGame_Data" / builder._CONTENT_ARCHIVE_FILENAME,
+        f"Library/Artifacts/Particle/{guid}.inxparticle",
+    )
+    assert packed.startswith(b"INXPFX01")
+    assert read_particle_archive(packed)["source_hash"] == json.loads(artifact.read_bytes())["source_hash"]
 
 
 def test_game_data_compiles_missing_particle_artifact(tmp_path):

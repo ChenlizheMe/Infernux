@@ -26,6 +26,7 @@ from infernux.components import (
 from infernux.components.fields import FieldType
 from .inx_ui_component import InxUIComponent
 from .inx_ui_screen_component import is_ui_screen_component
+from .ui_canvas_utils import _is_uicanvas_component
 from .enums import RenderMode, UIScaleMode, ScreenMatchMode
 from .ui_render_revision import is_unchanged_ui_value, mark_runtime_ui_dirty
 
@@ -343,16 +344,20 @@ class UICanvas(InxUIComponent):
         yield from self._walk_children(go)
 
     def _walk_children(self, parent):
-        from .ui_canvas_utils import _is_uicanvas_component
-
-        for child in parent.get_children():
+        # Each element crosses the generator boundary once, even in a deep layout.
+        # Preserve sibling order for both drawing and reverse-order hit testing.
+        pending = list(reversed(parent.get_children()))
+        while pending:
+            child = pending.pop()
             components = child.get_py_components()
             if any(_is_uicanvas_component(comp, UICanvas) for comp in components):
                 continue
             for comp in components:
                 if is_ui_screen_component(comp):
                     yield comp
-            yield from self._walk_children(child)
+            children = child.get_children()
+            if children:
+                pending.extend(reversed(children))
 
     def raycast(
         self,

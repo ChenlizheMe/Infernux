@@ -28,7 +28,7 @@ Example::
 <!-- USER CONTENT START --> description
 **Status:** Preview · **Verified with:** 0.4.8
 
-Use this base for project gameplay components. Read Your First Component before relying on the lifecycle table alone.
+Use this base for gameplay components. [Create your first component](https://infernux-engine.com/start.html?lang=en#first-script) to attach a script and edit fields in the Inspector.
 <!-- USER CONTENT END -->
 
 ## Constructors
@@ -63,8 +63,8 @@ Use this base for project gameplay components. Read Your First Component before 
 
 | Method | Description |
 |------|------|
-| `physics_pre_step(fixed_delta_time: float) → None` | Called after Collider input is synchronized and before Jolt steps. |
-| `physics_post_step(fixed_delta_time: float) → None` | Called after Jolt results and Rigidbody transforms are published. |
+| `physics_pre_step(fixed_delta_time: float) → None` | Called after Collider input is synchronized and before the physics backend steps. |
+| `physics_post_step(fixed_delta_time: float) → None` | Called after the physics backend publishes results and Rigidbody transforms. |
 | `on_mouse_enter() → None` |  |
 | `on_mouse_over() → None` |  |
 | `on_mouse_exit() → None` |  |

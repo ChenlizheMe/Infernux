@@ -22,6 +22,14 @@ def mobile_profile_active() -> bool:
     return os.environ.get("INFERNUX_RENDER_PROFILE", "").strip().casefold() == "mobile"
 
 
+def lighting_profile_signature():
+    # Desktop quality uses authored settings only. On mobile, include the
+    # quality-specific overrides as well as the common limits.
+    if not mobile_profile_active():
+        return None
+    return tuple(sorted((name, os.environ[name]) for name in os.environ if name.startswith("INFERNUX_MOBILE_")))
+
+
 def effective_shadow_resolution(requested: int, quality_name: str = "") -> int:
     requested = max(256, min(8192, int(requested)))
     if not mobile_profile_active():

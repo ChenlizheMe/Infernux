@@ -16,7 +16,7 @@
 
 | 名称 | 类型 | 描述 |
 |------|------|------|
-| PI | `float` | π（3.14159...）——数学界的摇滚巨星。 |
+| PI | `float` | 圆周率 π，约为 3.14159。 |
 | TAU | `float` | The value of tau (2 * pi). |
 | Infinity | `float` | 正无穷。 |
 | NegativeInfinity | `float` | Negative infinity. |

@@ -54,6 +54,121 @@ def _stub_engine_status(monkeypatch):
     monkeypatch.setitem(sys.modules, "infernux.engine.ui.engine_status", module)
 
 
+def test_catalog_read_overlaps_renderer_but_publishes_on_owner(tmp_path, monkeypatch):
+    import threading
+    from infernux.engine import player_bootstrap, runtime_type_registry
+
+    boot = player_bootstrap.PlayerBootstrap.__new__(player_bootstrap.PlayerBootstrap)
+    boot.project_path = str(tmp_path)
+    boot.window_width, boot.window_height = 1280, 720
+    boot._runtime_manifest, catalog = _runtime_contract(tmp_path)
+    boot._runtime_catalog = None
+    owner = threading.get_ident()
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def read():
+        assert threading.get_ident() != owner
+        started.set()
+        assert release.wait(5)
+        calls.append("read")
+        return catalog
+
+    def initialize(**kwargs):
+        assert threading.get_ident() == owner
+        assert started.wait(5)
+        assert boot._runtime_catalog is None
+        calls.append("renderer")
+        release.set()
+
+    boot.engine = types.SimpleNamespace(init_renderer=initialize)
+    boot._read_runtime_asset_catalog = read
+    monkeypatch.setattr(player_bootstrap, "_plog", lambda text: None)
+    monkeypatch.setattr(runtime_type_registry, "install_runtime_type_registry",
+                        lambda path: calls.append(threading.get_ident()))
+    boot._start_renderer()
+    boot._load_runtime_asset_catalog()
+    assert calls == ["renderer", "read", owner]
+    assert boot._runtime_catalog is catalog
+
+
+def test_catalog_failure_reaches_startup_before_plugins(tmp_path):
+    from infernux.engine.player_bootstrap import PlayerBootstrap
+
+    boot = PlayerBootstrap.__new__(PlayerBootstrap)
+    boot.project_path = str(tmp_path)
+    boot.window_width, boot.window_height = 1280, 720
+    boot._runtime_catalog = None
+    boot.engine = types.SimpleNamespace(init_renderer=lambda **kwargs: None)
+
+    def invalid():
+        raise RuntimeError("Broken catalog")
+
+    boot._read_runtime_asset_catalog = invalid
+    with pytest.raises(RuntimeError, match="Broken catalog"):
+        boot._start_renderer()
+    assert boot._runtime_catalog is None
+
+
+def test_idle_player_enters_only_worlds_with_scene_work(monkeypatch):
+    from contextlib import contextmanager
+    from infernux.engine import player_runtime
+
+    calls = []
+
+    @contextmanager
+    def scope(identity):
+        calls.append(("enter", identity))
+        yield
+        calls.append(("leave", identity))
+
+    def domain(identity):
+        service = types.SimpleNamespace(is_load_pending=identity == 2,
+                                        process_pending_load=lambda: calls.append(("load", identity)))
+        return types.SimpleNamespace(scene_loads=types.SimpleNamespace(_runtime_scene_service=service))
+
+    ns = types.SimpleNamespace
+    engine = ns(_world_runtimes={i: domain(i) for i in (1, 2)})
+    monkeypatch.setattr(player_runtime, "Application", ns(_current_engine=lambda: engine))
+    monkeypatch.setattr(player_runtime, "lib", ns(
+        SceneManager=ns(instance=lambda: ns(_runtime_world_ids=(1, 2))),
+        _Infernux=ns(_RuntimeWorldScope=scope),
+    ))
+    session = ns(_compilation=None, _startup_physics_ready=True,
+                 _initial_scene_loading=False, _membership_warmup_frames=0, is_playing=True,
+                 _advance_activation=lambda: None, _publish_ready_content=lambda: None)
+    player_runtime.PlayerRuntimeSession.prepare_frame(session)
+    assert calls == [("enter", 2), ("load", 2), ("leave", 2)]
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+def test_player_prepares_gpu_archive_once_before_play(monkeypatch, tmp_path, gpu):
+    import infernux.lib as lib
+    from infernux.engine import platform_player_bootstrap, startup_warmup
+    from infernux.engine.player_runtime import PlayerRuntimeSession
+
+    calls = []
+    ns = types.SimpleNamespace
+    archive = str(tmp_path / "InxPhyGpu.bin") if gpu else None
+    results = iter((False, True) if gpu else ())
+    monkeypatch.setattr(lib, "Physics", ns(
+        _prepare_startup_gpu_programs=calls.append,
+        _poll_startup_gpu_programs=lambda: next(results),
+    ))
+    monkeypatch.setattr(startup_warmup, "player_startup_warmup_records", lambda _: ())
+    monkeypatch.setattr(platform_player_bootstrap, "read_project_json", lambda _: [])
+    session = ns(_native_engine=ns(has_renderer=True), _runtime_catalog=None,
+                 _scene_service=ns(configure_compilation=lambda _: None),
+                 _initial_scene_loading=False, _advance_activation=lambda: None, is_playing=False)
+    PlayerRuntimeSession.configure_startup_warmup(session, str(tmp_path), archive)
+    assert calls == ([archive] if gpu else [])
+    for ready in (not gpu, True, True):
+        PlayerRuntimeSession.prepare_frame(session)
+        assert session._compilation.physics_ready is ready
+        assert session._startup_physics_ready is ready
+    assert calls == ([archive] if gpu else [])
+
+
 @pytest.mark.parametrize("host", ["desktop", "web"])
 def test_plugin_preload_resolves_cooked_assets_before_scene_startup(monkeypatch, tmp_path, host):
     from infernux.application import Application
@@ -278,6 +393,49 @@ def test_player_activates_initial_scene_without_editor_deferred_tasks(monkeypatc
     assert not bootstrap._player_gui._play_start_failed
 
 
+@pytest.mark.parametrize("final_item", ["video", "image"])
+def test_splash_requests_one_hidden_game_output_per_size_until_play(monkeypatch, final_item):
+    from infernux import lib
+    from infernux.engine.player_bootstrap import PlayerBootstrap
+    from infernux.engine.player_gui import PlayerGUI
+
+    _stub_engine_status(monkeypatch)
+    monkeypatch.setattr(lib, "SceneManager", types.SimpleNamespace(
+        instance=lambda: types.SimpleNamespace(_authoring_runtime_world_id=37),
+    ))
+    calls = []
+    engine = types.SimpleNamespace(
+        _track_runtime_input_view=lambda view: None,
+        set_game_camera_enabled=lambda value: calls.append(("enabled", value)),
+        resize_game_render_target=lambda w, h, **kw: None,
+        _request_game_screen=lambda key, world, w, h, **kw: calls.append((key, world, w, h, kw["hidden"])),
+        _release_game_screen=lambda key: calls.append(("release", key)),
+    )
+    boot = PlayerBootstrap.__new__(PlayerBootstrap)
+    boot.engine = engine
+    boot._runtime_manifest = types.SimpleNamespace(require_service=lambda name: None)
+    boot.splash_items = [dict(type=final_item, path="intro", layout="cover", duration=3, fade_in=0, fade_out=0)]
+    boot._setup_game_camera()
+    panel = PlayerGUI(engine, splash_items=boot.splash_items, activate_play=lambda: calls.append("play") or True)
+    panel._render_scale = 1
+    panel._render_output = {"width": 0, "height": 0, "filter": "nearest"}
+    panel._prepare_game_target(640, 480)
+    panel._prepare_game_target(640, 480)
+    panel._prepare_game_target(800, 600)
+    assert not panel.begin_play_when_ready()
+    if final_item == "video":
+        panel._splash = None  # on_render releases the finished video before the next GUI frame
+    else:
+        panel._splash._holding_image = True
+    assert panel.begin_play_when_ready()
+    panel._prepare_game_target(960, 540)
+    assert calls == [
+        ("enabled", False), ("player/startup", 37, 640, 480, True),
+        ("player/startup", 37, 800, 600, True), ("enabled", True),
+        ("release", "player/startup"), "play",
+    ]
+
+
 def test_player_runtime_session_does_not_construct_editor_managers(tmp_path):
     from infernux.engine.player_bootstrap import PlayerBootstrap
 
@@ -361,6 +519,7 @@ def test_player_first_frame_prewarm_builds_target_before_composition(monkeypatch
         events.append(("target", width, height, point_filter))
 
     engine = types.SimpleNamespace(
+        _track_runtime_input_view=lambda view: None,
         resize_game_render_target=resize,
         get_game_live_texture_id=lambda: 17,
         get_native_engine=lambda: native,
@@ -382,9 +541,7 @@ def test_player_first_frame_prewarm_builds_target_before_composition(monkeypatch
         "capture_viewport_info",
         lambda _ctx: types.SimpleNamespace(image_min_x=0.0, image_min_y=0.0),
     )
-    gui = player_gui.PlayerGUI.__new__(player_gui.PlayerGUI)
-    gui._engine = engine
-    gui._last_w = gui._last_h = 0
+    gui = player_gui.PlayerGUI(engine)
     gui._render_scale = 1.0
     gui._render_output = {"width": 0, "filter": "linear"}
     gui._publish_pointer_view = lambda _view: None
@@ -473,19 +630,45 @@ def test_player_build_manifest_accepts_the_build_owned_contract(tmp_path):
     assert _load_player_build_manifest(str(tmp_path)) == manifest
 
 
-def test_player_init_engine_publishes_window_chrome_before_native_renderer():
-    from pathlib import Path
+def test_player_init_engine_publishes_window_chrome_before_native_renderer(monkeypatch, tmp_path):
+    import os
+    from unittest.mock import Mock
 
-    source = (
-        (Path(__file__).resolve().parents[2] / "python")
-        .joinpath("infernux", "engine", "player_bootstrap.py")
-        .read_text(encoding="utf-8")
+    from infernux.engine import engine, player_bootstrap, project_context
+
+    boot = player_bootstrap.PlayerBootstrap.__new__(player_bootstrap.PlayerBootstrap)
+    boot.project_path = str(tmp_path)
+    boot._runtime_manifest, catalog = _runtime_contract(tmp_path)
+    boot._read_runtime_asset_catalog = lambda: catalog
+    boot.engine_log_level = None
+    boot._render_script_index = {}
+    boot._script_shader_pairs = (("fragment", "vertex"),)
+    boot.display_mode = "fullscreen_borderless"
+    boot.window_width, boot.window_height = 1280, 720
+    boot.window_resizable = False
+    boot.game_name = "Example Player"
+    boot.window_icon = str(tmp_path / "icon.png")
+    expected = {
+        "_INFERNUX_PLAYER_FULLSCREEN": "1",
+        "_INFERNUX_PLAYER_WINDOW_RESIZABLE": "0",
+        "_INFERNUX_PLAYER_WINDOW_TITLE": boot.game_name,
+        "_INFERNUX_PLAYER_WINDOW_ICON": boot.window_icon,
+    }
+    for key in expected:
+        monkeypatch.setenv(key, "stale")
+    observed = {}
+    native_entry = Mock(_resources_manager=None)
+    native_entry.get_native_engine.return_value = None
+    native_entry.init_renderer.side_effect = lambda **kw: observed.update(
+        (key, os.environ[key]) for key in expected
     )
-    start = source.index("def _init_engine")
-    body = source[start : source.index("\n    def ", start + 1)]
-    assert body.index("_INFERNUX_PLAYER_FULLSCREEN") < body.index("init_renderer")
-    assert body.index("_INFERNUX_PLAYER_WINDOW_RESIZABLE") < body.index("init_renderer")
-    assert body.index("_INFERNUX_PLAYER_WINDOW_TITLE") < body.index("init_renderer")
+    monkeypatch.setattr(engine, "Engine", lambda level: native_entry)
+    monkeypatch.setattr(project_context, "set_render_script_index", lambda index: None)
+    monkeypatch.setattr(player_bootstrap, "_plog", lambda text: None)
+    boot._init_engine()
+    assert native_entry.player_shader_pairs == boot._script_shader_pairs
+    native_entry.init_renderer.assert_called_once()
+    assert observed == expected
 
 
 def test_player_asset_readers_use_mounted_content_without_materializing(tmp_path: Path, monkeypatch) -> None:

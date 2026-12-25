@@ -378,6 +378,12 @@ class RenderEffect:
 
     @staticmethod
     def _finite_json_clone(value: Any) -> Any:
+        # Hot animated parameters are already immutable JSON scalars. Keep
+        # the encoder for containers, subclasses and non-finite diagnostics.
+        if type(value) is float and math.isfinite(value):
+            return value
+        if value is None or type(value) in (bool, str):
+            return value
         try:
             return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
         except (TypeError, ValueError) as exc:

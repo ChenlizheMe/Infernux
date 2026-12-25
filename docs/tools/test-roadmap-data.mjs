@@ -9,7 +9,7 @@ const GALAXIES = await Promise.all(index.map(async entry => {
     const galaxy = JSON.parse(await readFile(new URL(`../${entry.file.split('?')[0]}`, import.meta.url), 'utf8'));
     assert.equal(galaxy.key, entry.key);
     assert.equal(galaxy.titleKey, entry.titleKey);
-    assert.equal(1 + galaxy.branches.length + galaxy.branches.reduce((n, branch) => n + branch.leaves.length, 0), entry.nodes);
+    assert.equal(galaxy.branches.reduce((n, branch) => n + branch.leaves.length, 0), entry.goals);
     return galaxy;
 }));
 const statuses = new Set(['live', 'progress', 'planned', 'future']);
@@ -60,7 +60,15 @@ for (const galaxy of GALAXIES) {
     const names = new Set();
     for (const branch of galaxy.branches) {
         assert(branch.en && branch.zh && branch.leaves.length);
-        for (const [en, zh, status] of branch.leaves) {
+        assert(Number.isSafeInteger(branch.id) && branch.id >= 0);
+        if (branch.api) {
+            assert(/^[A-Za-z_]\w*$/.test(branch.api));
+            for (const lang of ['en', 'zh']) {
+                await readFile(new URL(`../wiki/docs/${lang}/api/${branch.api}.md`, import.meta.url));
+            }
+        }
+        for (const [en, zh, status, id] of branch.leaves) {
+            assert(Number.isSafeInteger(id) && id >= 0);
             assert(en?.trim() && zh?.trim(), `${galaxy.key}: missing translation`);
             assert(statuses.has(status), `${galaxy.key}: unknown status`);
             const key = en.toLowerCase();
@@ -72,9 +80,20 @@ for (const galaxy of GALAXIES) {
 }
 const renderGoals = GALAXIES.find(g => g.key === 'rendering').branches.flatMap(b => b.leaves.map(row => row[0]));
 for (const goal of ['Cloud ray marching', 'Multiple importance sampling', 'MIS balance heuristic', 'Shader binding tables']) assert(renderGoals.includes(goal), `missing requested rendering detail: ${goal}`);
+// README permalinks must keep their meaning across reordering.
+const nodes = new Map(GALAXIES.flatMap(g => layoutRoadmap(g).nodes.map(node => [node.id, node])));
+for (const [id, name] of [['rendering-5-6', 'Ray-traced diffuse GI'], ['physics-0-0', 'InxPhyGPU AVBD solver'], ['foundation-1-9', 'Preload and activate scenes']]) {
+    assert.equal(nodes.get(id)?.en, name);
+    assert.equal(nodes.get(id).status, 'live');
+}
+const reordered = structuredClone(GALAXIES[0]);
+reordered.branches.reverse().forEach(branch => branch.leaves.reverse());
+for (const node of layoutRoadmap(reordered).nodes) assert.equal(nodes.get(node.id)?.en, node.en);
 // A growing roadmap must not depend on four/eight fixed slots per branch.
 const uneven = structuredClone(GALAXIES[0]);
-uneven.branches[0].leaves.push(...structuredClone(uneven.branches[1].leaves));
+for (const [en, zh, status, id] of uneven.branches[1].leaves) {
+    uneven.branches[0].leaves.push([en, zh, status, id + 100]);
+}
 uneven.branches[1].leaves = uneven.branches[1].leaves.slice(0, 3);
 uneven.branches.pop();
 checkLayout(uneven);
@@ -83,14 +102,14 @@ for (const branch of progressing.branches) for (const leaf of branch.leaves) lea
 progressing.branches[0].leaves[0][2] = 'live';
 const partialView = layoutRoadmap(progressing);
 assert.equal(partialView.nodes.find(node => node.type === 'root').status, 'partial');
-assert.equal(partialView.nodes.find(node => node.id === `${progressing.key}-0`).status, 'partial');
-assert.equal(partialView.nodes.find(node => node.id === `${progressing.key}-1`).status, 'planned');
+assert.equal(partialView.nodes.find(node => node.id === `${progressing.key}-${progressing.branches[0].id}`).status, 'partial');
+assert.equal(partialView.nodes.find(node => node.id === `${progressing.key}-${progressing.branches[1].id}`).status, 'planned');
 assert(!partialView.nodes.some(node => node.status === 'progress'), 'completion must never imply active work');
 progressing.branches[0].leaves[0][2] = 'progress';
 const progressView = layoutRoadmap(progressing);
 assert.equal(progressView.nodes.find(node => node.type === 'root').status, 'progress');
-assert.equal(progressView.nodes.find(node => node.id === `${progressing.key}-0`).status, 'progress');
-assert.equal(progressView.nodes.find(node => node.id === `${progressing.key}-1`).status, 'planned');
+assert.equal(progressView.nodes.find(node => node.id === `${progressing.key}-${progressing.branches[0].id}`).status, 'progress');
+assert.equal(progressView.nodes.find(node => node.id === `${progressing.key}-${progressing.branches[1].id}`).status, 'planned');
 for (const branch of progressing.branches) for (const leaf of branch.leaves) leaf[2] = 'live';
 assert(layoutRoadmap(progressing).nodes.every(node => node.status === 'live'));
 for (const branch of progressing.branches) for (const leaf of branch.leaves) leaf[2] = 'future';

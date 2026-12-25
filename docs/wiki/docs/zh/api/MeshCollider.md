@@ -8,7 +8,7 @@
 
 ## 描述
 
-网格碰撞体。用真实网格做碰撞——精确但费性能。
+使用网格几何定义碰撞形状。
 
 <!-- USER CONTENT START --> description
 

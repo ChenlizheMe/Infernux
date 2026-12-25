@@ -40,6 +40,19 @@ def test_section_filters_only_world_ui(helper):
     assert passes["Opaque"].commands[0].world_ui_layer_mask == ALL
 
 
+def test_world_effect_sits_between_labels_and_camera_controls():
+    graph = make_graph()
+
+    def bind(stage):
+        if stage.stable_id == "after_world_ui":
+            graph.add_pass("Focus").write_color("color").fullscreen_quad("Focus")
+
+    graph._effect_stage_callback = bind
+    graph.screen_ui_section()
+    names = [p.name for p in graph.build().passes]
+    assert names.index("_WorldUI") < names.index("Focus") < names.index("_ScreenUI_Camera")
+
+
 def test_predeclared_world_pass_keeps_its_authored_filter():
     graph = make_graph()
     graph.add_pass("_WorldUI").write_color("color").write_depth("view_z").draw_world_ui(layer_mask=1)

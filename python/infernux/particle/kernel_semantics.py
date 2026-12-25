@@ -459,7 +459,7 @@ def validate_instruction_semantics(
         )
     if opcode == "event_enqueue" and not operand_types:
         raise KernelSemanticError("kernel event_enqueue requires a condition operand")
-    if set(immediates) != set(spec.immediate_names):
+    if set(immediates) != spec.immediate_names:
         raise KernelSemanticError(
             f"kernel opcode {opcode!r} immediates must be {sorted(spec.immediate_names)}"
         )
@@ -474,14 +474,18 @@ def validate_instruction_semantics(
     _validate_opcode_types(opcode, result_type, tuple(operand_types), immediates)
 
 
+_F32 = TypeRef(ValueType.F32)
+_BOOL = TypeRef(ValueType.BOOL)
+
+
 def _validate_opcode_types(
     opcode: str,
     result_type: TypeRef | None,
     operands: tuple[TypeRef, ...],
     immediates: Mapping[str, Any],
 ) -> None:
-    f32 = TypeRef(ValueType.F32)
-    bool_type = TypeRef(ValueType.BOOL)
+    f32 = _F32
+    bool_type = _BOOL
     if opcode == "constant":
         _validate_literal(result_type, immediates["value"])
     elif opcode == "load_parameter":

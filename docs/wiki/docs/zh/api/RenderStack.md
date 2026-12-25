@@ -8,9 +8,11 @@
 
 ## 描述
 
-后处理效果栈。管理一系列后处理 Pass 的执行顺序。
+将效果资源绑定到当前场景渲染管线提供的阶段。
 
 <!-- USER CONTENT START --> description
+
+先通过 `RenderStack.instance(scene)` 获取目标场景的效果栈。切换管线后若某个效果消失，请对照 `effect_stages` 和 `orphan_effect_slots`，检查新管线是否仍提供原来的插入阶段。绑定失败看 `effect_binding_error`，编译失败看 `effect_compile_errors`。
 
 <!-- USER CONTENT END -->
 

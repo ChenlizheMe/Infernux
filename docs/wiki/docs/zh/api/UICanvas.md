@@ -8,7 +8,7 @@
 
 ## 描述
 
-UI 画布组件。所有 UI 元素的根容器——UI 的舞台。
+UI 元素的根容器，定义画布的坐标空间与缩放方式。
 
 <!-- USER CONTENT START --> description
 **状态：** Preview · **验证版本：** 0.4.8

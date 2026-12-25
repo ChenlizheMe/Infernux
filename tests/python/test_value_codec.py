@@ -20,6 +20,34 @@ def _meta(field_type: FieldType, name: str = "field") -> FieldMetadata:
     return FieldMetadata(name=name, field_type=field_type, default=None)
 
 
+def test_component_restore_validates_once_before_decoding_any_field(monkeypatch):
+    from infernux.components import InxComponent, value_codec
+
+    class TwoFields(InxComponent):
+        first: int = 0
+        second: int = 0
+
+    calls = []
+    registry = ValueCodecRegistry()
+    registry.register_codec(ValueCodecDescriptor(
+        name="counting-integer",
+        can_encode=lambda value: False,
+        can_decode=lambda meta: getattr(meta, "field_type", None) == FieldType.INT,
+        encode=lambda value, path, codecs: value,
+        validate=lambda value, meta, path, codecs: calls.append(("validate", value)),
+        decode=lambda value, meta, path, codecs: calls.append(("decode", value)) or value,
+    ))
+    monkeypatch.setattr(value_codec, "VALUE_CODECS", registry)
+    component = TwoFields()
+    try:
+        calls.clear()
+        component._deserialize_fields_document({"first": 5, "second": 7})
+        assert (component.first, component.second) == (5, 7)
+        assert calls == [("validate", 5), ("validate", 7), ("decode", 5), ("decode", 7)]
+    finally:
+        component._call_on_destroy()
+
+
 def test_nested_encode_error_contains_full_path():
     codec = ValueCodecRegistry()
 

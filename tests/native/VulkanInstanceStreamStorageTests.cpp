@@ -41,13 +41,13 @@ void CheckGrowth(int failure)
         ++publications;
     };
 
-    storage.Require({2, 2, 2, 2}, strides, allocate, publish);
+    storage.Require({2, 2, 2, 2}, strides, {}, allocate, publish);
     for (const auto &stream : bound)
         std::fill(stream.buffer->bytes.begin(), stream.buffer->bytes.end(), uint8_t{91});
     step = 0;
     failAt = failure;
     try {
-        storage.Require({3, 3, 3, 3}, strides, allocate, publish);
+        storage.Require({3, 3, 3, 3}, strides, {2, 2, 2, 2}, allocate, publish);
         Check(false);
     } catch (const std::runtime_error &) {
     }
@@ -59,7 +59,7 @@ void CheckGrowth(int failure)
     }
 
     failAt = -1;
-    storage.Require({3, 3, 3, 3}, strides, allocate, publish);
+    storage.Require({3, 3, 3, 3}, strides, {2, 2, 2, 2}, allocate, publish);
     Check(publications == 2);
     for (size_t i = 0; i < bound.size(); ++i) {
         const auto &stream = storage[static_cast<Storage::Binding>(i)];
@@ -67,8 +67,23 @@ void CheckGrowth(int failure)
         Check(std::equal(retired[i].buffer->bytes.begin(), retired[i].buffer->bytes.end(), stream.buffer->bytes.begin()));
     }
     step = 0;
-    storage.Require({0, 1, 4, 3}, strides, allocate, publish);
+    storage.Require({0, 1, 4, 3}, strides, {}, allocate, publish);
     Check(step == 0 && publications == 2);
+
+    const auto verifyPrefix = [&](const Storage::Counts &live, size_t required) {
+        for (auto &stream : bound)
+            std::fill(stream.buffer->bytes.begin(), stream.buffer->bytes.end(), uint8_t{63});
+        storage.Require({required, required, required, required}, strides, live, allocate, publish);
+        for (size_t i = 0; i < bound.size(); ++i) {
+            const auto &bytes = bound[i].buffer->bytes;
+            const auto middle = bytes.begin() + live[i] * strides[i];
+            Check(std::all_of(bytes.begin(), middle, [](auto b) { return b == 63; }));
+            Check(std::all_of(middle, bytes.end(), [](auto b) { return b == 0; }));
+            Check(retired[i].buffer->bytes.back() == 63);
+        }
+    };
+    verifyPrefix({1, 1, 3, 1}, 5); // A second view, with a separate bone cursor.
+    verifyPrefix({}, 9);            // Preallocate a fresh frame slot.
 }
 } // namespace
 

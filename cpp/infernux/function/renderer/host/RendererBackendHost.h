@@ -220,6 +220,7 @@ class BackendResidency
     [[nodiscard]] virtual uint64_t GetCompletedTextureUploadCount() const noexcept = 0;
     [[nodiscard]] virtual uint64_t GetAsyncTextureUploadCount() const noexcept = 0;
     [[nodiscard]] virtual FrameWorkSource GetTextureWorkSource(FrameWorkOwner &owner) = 0;
+    virtual void PrefetchMeshes(const std::vector<std::string> &guids) = 0;
     virtual void RegisterMeshUploadWork(FrameWorkOwner &owner) = 0;
     virtual bool AdvanceRequiredViewResources(const std::function<FrameGpuAvailability()> &gpuAvailability) = 0;
     [[nodiscard]] virtual uint64_t GetStagingPoolBytes() const noexcept = 0;

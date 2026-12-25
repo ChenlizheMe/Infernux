@@ -50,6 +50,11 @@ for (const [language, relative] of Object.entries(readmes)) {
     for (const ref of references(source)) {
         if (/^(?:https?:|mailto:)/i.test(ref)) {
             if (/^http:\/\//i.test(ref)) fail(`${relative}: use https for ${ref}`);
+            const url = new URL(ref);
+            if (url.hostname === "infernux-engine.com" && url.pathname.endsWith(".html")) {
+                const route = path.join("docs", url.pathname);
+                if (!(await exists(route))) fail(`${relative}: missing website page ${ref}`);
+            }
             continue;
         }
         const [target, anchor] = ref.split("#");

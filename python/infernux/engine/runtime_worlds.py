@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import importlib
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import time
@@ -15,6 +16,8 @@ import types
 from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from infernux.application import Application
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,6 @@ def capture_runtime_sources():
 
 
 def current_world_runtime():
-    from infernux.application import Application
     engine = Application._current_engine()
     if engine is None:
         return None
@@ -49,11 +51,9 @@ def current_world_runtime():
 
 def component_world_id(component):
     native = getattr(component, '_cpp_component', None)
-    if native is None:
-        return 0
-    owner = native.game_object
-    scene = owner.scene if owner is not None else None
-    return int(scene._runtime_world_id) if scene is not None else 0
+    # Resolve on the native side. Caching a world here would go stale when
+    # moving an object between scenes or replacing its owner during reload.
+    return native._runtime_world_id if native is not None else 0
 
 
 def source_module_name(name):
@@ -107,6 +107,10 @@ class ProjectModules:
         self.serializable_catalog = serializable_catalog
         self.prefix = f'_infernux_runtime_{identity}'
         self.roots = tuple(Path(root).resolve() for root in get_project_script_roots())
+        player_root = os.environ.get('_INFERNUX_PLAYER_VFS_PROJECT_ROOT')
+        self._player_dirs = ({} if player_root and self.roots and
+                             all(root.parent == Path(player_root) for root in self.roots) else None)
+        self._player_host_imports = set()
         self.modules = {}
         self.specifications = {}
         self.published = []
@@ -121,6 +125,26 @@ class ProjectModules:
         self.importlib.__dict__.update(vars(importlib))
         self.importlib.import_module = self.import_module
 
+    def _directory(self, path):
+        # Staged Player packages live in a generation-specific, immutable tree.
+        # Scan each directory once rather than stat every suffix for every import.
+        if path not in self._player_dirs:
+            try:
+                with os.scandir(path) as entries:
+                    self._player_dirs[path] = {Path(e.name): e.is_dir() for e in entries
+                                               if e.is_dir() or e.is_file()}
+            except (FileNotFoundError, NotADirectoryError):
+                self._player_dirs[path] = {}
+            from .platform_player_bootstrap import mounted_script_files
+            for name in mounted_script_files(path):
+                self._player_dirs[path][Path(name)] = False
+        return self._player_dirs[path]
+
+    def _is_directory(self, path):
+        if self._player_dirs is not None and path.parent in self._player_dirs:
+            return self._player_dirs[path.parent].get(Path(path.name), False)
+        return path.is_dir()
+
     def _path(self, name):
         # Packages/infernux is a vendor directory. The engine is shared across
         # Worlds, and installed scripts use their own package namespace.
@@ -128,29 +152,47 @@ class ProjectModules:
             return None
         if name in self.specifications:
             return self.specifications[name]
-        relative = Path(*name.split('.'))
-        roots = [(root, relative) for root in self.roots]
+        if name in self._player_host_imports:
+            return None
         parts = name.split('.')
+        relative = Path(*parts)
+        roots = [(root, relative) for root in self.roots]
         for count in range(len(parts) - 1, 0, -1):
             parent = self.specifications.get('.'.join(parts[:count]))
             if parent is not None:
-                root = parent if parent.is_dir() else parent.parent
-                roots.insert(0, (root, Path(*parts[count:])))
+                root = parent if self._is_directory(parent) else parent.parent
+                anchored = (root, Path(*parts[count:]))
+                if not roots or root / anchored[1] != roots[0][0] / relative:
+                    roots.insert(0, anchored)
                 break
         for root, relative in roots:
-            for extension in ('.py', '.pyc'):
-                package = root / relative / ('__init__' + extension)
-                if package.is_file():
-                    return package
-            for extension in ('.py', '.pyc'):
-                path = root / relative.with_suffix(extension)
-                if path.is_file():
-                    return path
             namespace = root / relative
-            if namespace.is_dir():
+            cached = self._player_dirs is not None and any(root.is_relative_to(p) for p in self.roots)
+            if cached:
+                directory = self._directory(namespace.parent)
+                folder = directory.get(Path(namespace.name))
+            else:
+                folder = namespace.is_dir()
+            if folder:
+                for extension in ('.py', '.pyc'):
+                    init = Path('__init__' + extension)
+                    package = namespace / init
+                    exists = self._directory(namespace).get(init) is False if cached else package.is_file()
+                    if exists:
+                        return package
+            for extension in ('.py', '.pyc'):
+                path = namespace.with_suffix(extension)
+                exists = directory.get(Path(path.name)) is False if cached else path.is_file()
+                if exists:
+                    return path
+            if folder:
                 return namespace
         if name == 'random':
             return Path(importlib.util.find_spec(name).origin)
+        # Only unqualified names search the immutable Player roots exclusively.
+        # A submodule can also come from a mod directory registered by load_file.
+        if self._player_dirs is not None and len(parts) == 1:
+            self._player_host_imports.add(name)
         return None
 
     def load_file(self, name, path):
@@ -168,21 +210,21 @@ class ProjectModules:
             directory = directory.parent
         return self.load(name)
 
-    def load(self, name):
+    def load(self, name, *, resolved=None):
         published = sys.modules.get(self.prefix + '.' + name)
         if published is not None:
             self.modules[name] = published
             return published
         if name in self.modules:
             return self.modules[name]
-        path = self._path(name)
+        path = resolved if resolved is not None else self._path(name)
         if path is None:
             return importlib.import_module(name)
         parent, _, child = name.rpartition('.')
         if parent:
             self.load(parent)
         qualified = self.prefix + '.' + name
-        if path.is_dir():
+        if self._is_directory(path):
             module = types.ModuleType(qualified)
             module.__package__ = qualified
             module.__path__ = [str(path)]
@@ -198,8 +240,10 @@ class ProjectModules:
             module = importlib.util.module_from_spec(spec)
             # The normal first-import/stage authority owns compilation and acceptance.
             # An existing accepted value never reads a changed disk file or its pyc.
+            from .project_context import script_path_key
             from .script_source import prepare_module_code
-            accepted_code = prepare_module_code(name, str(path))
+            source_key = script_path_key(str(path))
+            accepted_code = prepare_module_code(name, str(path), source_key=source_key)
             code = accepted_code.code
         module.__infernux_source_name__ = name
         module.__infernux_serializable_catalog__ = self.serializable_catalog
@@ -217,19 +261,22 @@ class ProjectModules:
                 with value_world(self.identity):
                     accepted_code.execute(vars(module))
                 if any(path.is_relative_to(root) for root in self.roots):
-                    from infernux.components.script_loader import (
-                        _bind_reload_source_owner, _class_literal_defaults, _declared_class_literals,
-                        _remember_module_literals,
-                    )
-                    from .script_closure_reload import remember_closure_code
-                    _class_literal_defaults.update(_declared_class_literals((module,)))
-                    _remember_module_literals(module)
-                    remember_closure_code(module, code)
-                    _bind_reload_source_owner(str(path), qualified, module)
+                    from infernux.components.script_loader import _bind_reload_source_owner
+                    # Mounted Player bytecode cannot be re-authored in this
+                    # generation. Still retire its callbacks with the World.
+                    if self._player_dirs is None or path.suffix != '.pyc':
+                        from infernux.components.script_loader import (
+                            _class_literal_defaults, _declared_class_literals, _remember_module_literals,
+                        )
+                        from .script_closure_reload import remember_closure_code
+                        _class_literal_defaults.update(_declared_class_literals((module,)))
+                        _remember_module_literals(module)
+                        remember_closure_code(module, code)
+                    _bind_reload_source_owner(str(path), qualified, module, source_key=source_key)
                 if accepted_code is not None:
                     from .script_source import publish_module_code
                     module.__infernux_accepted_code__ = accepted_code
-                    publish_module_code(str(path), accepted_code)
+                    publish_module_code(str(path), accepted_code, source_key=source_key)
         except BaseException:
             del self.modules[name]
             sys.modules.pop(qualified, None)
@@ -263,13 +310,17 @@ class ProjectModules:
             return module if fromlist else self.importlib
         # The world owns an accepted module until reload or retirement. Resolving
         # its source again probes every script root on each local import.
-        if name not in self.modules and self._path(name) is None:
+        resolved = None if name in self.modules else self._path(name)
+        if resolved is None and name not in self.modules:
             return builtins.__import__(name, globals, locals, fromlist, 0)
-        module = self.load(name)
+        module = self.load(name, resolved=resolved)
         if fromlist:
             for child in fromlist:
-                if child != '*' and not hasattr(module, child) and self._path(name + '.' + child) is not None:
-                    self.load(name + '.' + child)
+                if child != '*' and not hasattr(module, child):
+                    child_name = name + '.' + child
+                    source = self._path(child_name)
+                    if source is not None:
+                        self.load(child_name, resolved=source)
             return module
         return self.load(name.split('.')[0])
 
@@ -284,7 +335,33 @@ class ProjectModules:
                     _retire_reload_source_owner(source, module_name=name)
         self.modules.clear()
         self.specifications.clear()
+        self._player_host_imports.clear()
+        if self._player_dirs is not None:
+            self._player_dirs.clear()
         self.published.clear()
+
+
+def _prepare_world_components(identity, records):
+    """Let the frame owner schedule large restores without leaking a World scope."""
+    from infernux.lib import _Infernux
+    from infernux.components.value_ownership import value_world
+
+    try:
+        while True:
+            deadline = time.perf_counter() + .002
+            with _Infernux._RuntimeWorldScope(identity), value_world(identity):
+                try:
+                    while True:
+                        next(records)
+                        if time.perf_counter() >= deadline:
+                            break
+                except StopIteration as done:
+                    return done.value
+            yield
+    finally:
+        # A cancelled cursor still owns all of its partially restored proxies.
+        with _Infernux._RuntimeWorldScope(identity), value_world(identity):
+            records.close()
 
 
 class WorldRuntime:
@@ -489,7 +566,7 @@ class RuntimeWorldSession:
     def _prepare(self, handle, *, start_play):
         from infernux.lib import Physics, SceneManager, _Infernux
         from infernux.engine.component_restore import (
-            _prepare_python_component_records, _SnapshotNativeTypes, _SnapshotObjectIds, PreparedPythonComponentGraph,
+            _iter_prepare_python_component_records, _SnapshotNativeTypes, _SnapshotObjectIds, PreparedPythonComponentGraph,
             publish_prepared_scene_python_components,
         )
         manager = SceneManager.instance()
@@ -511,11 +588,10 @@ class RuntimeWorldSession:
             with _Infernux._RuntimeWorldScope(identity):
                 snapshots = tuple(source.snapshot for source in self.sources)
                 descriptors = [descriptor for scene_descriptors in self.descriptors for descriptor in scene_descriptors]
-                from infernux.components.value_ownership import value_world
-                with value_world(identity):
-                    prepared = _prepare_python_component_records(
-                        _SnapshotObjectIds(*snapshots), _SnapshotNativeTypes(*snapshots), descriptors,
-                        self.engine.get_asset_database(), allow_missing_scripts=False)
+                records = _iter_prepare_python_component_records(
+                    _SnapshotObjectIds(*snapshots), _SnapshotNativeTypes(*snapshots), descriptors,
+                    self.engine.get_asset_database(), allow_missing_scripts=False)
+            prepared = yield from _prepare_world_components(identity, records)
             yield
             scenes = []
             object_map, component_map = {}, {}

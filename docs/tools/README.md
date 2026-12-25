@@ -23,8 +23,14 @@ and crawler view of a page never drifts from the localized copy.
 
 Roadmap node content lives in `docs/data/roadmap/<category>.json`: keep each goal's
 English, Chinese and status together there. `docs/js/roadmap-data.js` is the category
-index; update its node count and data URL version when editing a category. The page
-loads only the selected category. The shell still uses `i18n-source.json`.
+index. Update its goal count and data URL version when editing a category. The page
+loads the selected category first and indexes the others on search. The shell uses
+`i18n-source.json`. Each branch has an integer `id` and an optional bilingual API
+page stem in `api`. Goals use `[english, chinese, status, id]`. Keep IDs stable
+within each parent and never reuse retired IDs. A link such as
+`roadmap.html#node-physics-0-0` identifies a goal even after a reorder.
+Tab totals and the status summary count individual goals, excluding category and branch labels.
+The roadmap tracks master. Use the changelog for published version availability.
 `live` denotes an implemented capability, `planned` a remaining or unverified goal, `progress`
 explicitly confirmed active work, and `future` a longer-term research direction.
 Only `progress` receives the slow GSAP pulse; do not infer it from partial completion.
@@ -44,17 +50,16 @@ notes in the ignored `dev/` directory.
 The GitHub workflows in `.github/workflows/build-wiki.yml` and
 `.github/workflows/website-quality.yml` define the authoritative execution
 order. When adding a new generator, add its check to the quality workflow and
-document whether it mutates a committed artifact. The deploy workflow repeats the
-behavioral checks (motion, roadmap data, course filter, tutorial tabs, i18n
-fallbacks), so a push to `main` cannot publish what a pull request would reject.
+document whether it mutates a committed artifact. Both workflows check roadmap data,
+localized bundles, mobile navigation, responsive layouts, visual states and contrast.
 
 Two checks guard copy outside `docs/`:
 
-- `check-readme.mjs` validates `README.md` and `README-zh.md`: relative links,
+- `check-readme.mjs` validates `README.md` and `README-zh.md` for local links, website routes,
   heading anchors, images and their alt text, identical EN/ZH section structure,
   the alpha notice, the 3N definition and the release-sync version literals.
 - `check-python-examples.mjs` requires every Python example in the READMEs,
-  learning guides, API pages, site pages and the new-script template to import
+  API pages, site pages and the new-script template to import
   the engine as `import infernux as inx` and to use `inx.` names.
 
 ## Release versions

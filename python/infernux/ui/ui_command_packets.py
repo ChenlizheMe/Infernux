@@ -8,8 +8,10 @@ from itertools import compress
 from weakref import WeakSet
 
 from .ui_render_dispatch import _UICommandDependencies, _can_retain_runtime_commands, _element_opacity, resolve_text_layout
-from .inx_ui_screen_component import _get_canvas_layout_revision, _get_layout_revision
+from .enums import UILayoutDirection, UILayoutSizing
+from .inx_ui_screen_component import InxUIScreenComponent, _get_canvas_layout_revision, _get_layout_revision
 from .ui_canvas_utils import scene_canvas_cache_key
+from .ui_frame import UIFrame
 
 
 class UIFrameViewCache:
@@ -61,10 +63,6 @@ def _element_layout_key(element, args):
 
 def _build_fast_rect_chain(element):
     """Return (native RectLayouts, UIFrames, UI elements) along element..Canvas if flow-free, else None."""
-    from .enums import UILayoutDirection
-    from .inx_ui_screen_component import InxUIScreenComponent
-    from .ui_frame import UIFrame
-
     if (
         getattr(element.get_rect, "__func__", None) is not InxUIScreenComponent.get_rect
         or getattr(element._resolved_rect_geometry, "__func__", None) is not InxUIScreenComponent._resolved_rect_geometry
@@ -111,8 +109,6 @@ def _build_fast_rect_chain(element):
 
 
 def _fast_rect_stamp(chain_info):
-    from .enums import UILayoutSizing
-
     chain, frames, ui_chain = chain_info
     Hug = UILayoutSizing.Hug
     layout_revs = tuple(l.revision for l in chain)
@@ -183,7 +179,13 @@ class _CommandGroup:
 
     def update_opacities(self):
         for index in self.opacity_dirty:
-            opacity = _element_opacity(self.elements[index])
+            # Canvas policy changes invalidate retained descendants on reveal.
+            # Keep measuring intrinsic sizes, but don't record empty packets
+            # or walk parent groups for an inactive branch.
+            element = self.elements[index]
+            owner = getattr(element, "game_object", None)
+            active = (owner is None or owner.active_in_hierarchy) and getattr(element, "enabled", True)
+            opacity = _element_opacity(element) if active else 0.0
             self.opacities[index] = opacity
             if opacity <= 0.0:
                 self.hidden.add(index)
@@ -270,7 +272,6 @@ class _CommandGroup:
         )
         same_args = args_stamp == self.last_args_stamp
         self.last_args_stamp = args_stamp
-        from .enums import UILayoutDirection
         NoneDir = UILayoutDirection.None_
         for auto_index, is_auto_height in self.auto_height_methods:
             if auto_index in self.hidden:
@@ -430,6 +431,8 @@ class UICommandPackets:
 
     def measure(self, element, renderer, scale):
         """Measure changed text before any sibling layout is consumed."""
+        if not callable(getattr(element, "resolve_text_layout", None)):
+            return
         state = element.__dict__
         if state.get('_text_layout_font_epoch') != self.font_epoch:
             state.pop('_text_layout_key', None)
@@ -466,7 +469,7 @@ class UICommandPackets:
                     for guid, previous in bindings.items():
                         current = polled.get(guid)
                         if current is None:
-                            self.texture_cache._get_imported(self._texture_engine, guid)
+                            self.texture_cache._get_imported(self._texture_engine, guid, retained=True)
                             current = polled[guid] = self.texture_cache.binding_state(guid)
                         if (current[1] and not self.freeze_custom) or current != previous:
                             group.dirty.add(index)

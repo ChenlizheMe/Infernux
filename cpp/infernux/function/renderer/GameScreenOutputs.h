@@ -57,6 +57,7 @@ class GameScreenOutputs final
         GameScreenOutputConfig config;
         rhi::SampleCount samples = rhi::SampleCount::One;
         bool retired = false;
+        uint64_t liveGuiTextureId = 0;
         uint64_t guiRecordedSequence = 0, guiRecordingCount = 0;
         uint64_t presentedSequence = 0, presentedCount = 0, presentedNs = 0;
         uint64_t slotStalls = 0;

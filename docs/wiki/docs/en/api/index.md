@@ -11,6 +11,11 @@ Welcome to the Infernux Scripting API Reference. Browse packages from the sideba
 
 <!-- USER CONTENT START --> description
 
+- **Gameplay** · [Component lifecycle](InxComponent.md) · [Inspector fields](serialized_field.md) · [Scene preloading](SceneManager.md)
+- **Physics** · [Rigid bodies](Rigidbody.md) · [Scene queries](Physics.md) · [Time steps](Time.md)
+- **Rendering** · [Effect stack](RenderStack.md) · [Render graph](RenderGraph.md) · [Shaders](Shader.md)
+- **Extensions** · [Editor tools](../editor-authoring.md) · [Plugin packaging](../plugin-package-content.md)
+
 <!-- USER CONTENT END -->
 
 ## Packages

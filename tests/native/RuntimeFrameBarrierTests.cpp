@@ -96,9 +96,9 @@ int main() try
         return KeyState{input.GetKey(SDL_SCANCODE_K), input.GetKeyDown(SDL_SCANCODE_K),
                         input.GetKeyUp(SDL_SCANCODE_K)};
     };
-    const auto poll = [&](float elapsed, bool hasRenderOpportunity = false) {
+    const auto poll = [&](float elapsed, bool hasRenderOpportunity = false, infernux::GameFramePacing pacing = {}) {
         hostClock.BeginOpportunity();
-        manager.ServiceRuntimeFrames(hostClock, elapsed, false, {}, hasRenderOpportunity);
+        manager.ServiceRuntimeFrames(hostClock, elapsed, false, pacing, hasRenderOpportunity);
         hostClock.AdvanceLate([] { return infernux::FrameGpuAvailability::Ready; });
         hostClock.EndOpportunity();
     };
@@ -354,6 +354,17 @@ int main() try
         poll(0.125f, true);
     assert(publishedFrame == firstPublication + 4);
     assert(manager.GetQueuedSimulationSeconds() == static_cast<double>(manager.GetMaxFixedDeltaTime()));
+    // Coalesced time behind a full display queue cannot advance the next
+    // simulation frame until this World's screen has been consumed.
+    poll(0.f, true, {60.f, true});
+    auto *pacedWorld = manager.GetPrimaryRuntimeWorld();
+    assert(pacedWorld && pacedWorld->frame.awaitingRenderDecision);
+    pacedWorld->frame.nextAutomaticStart = 0.0;
+    assert(manager.GetSecondsUntilNextPacedFrame() == 0.0);
+    assert(manager.GetSecondsUntilNextPacedFrame(pacedWorld->id + 1) == 0.0);
+    assert(manager.GetSecondsUntilNextPacedFrame(pacedWorld->id) > 0.001);
+    manager.FinishRuntimeRenderOpportunity();
+    assert(manager.GetSecondsUntilNextPacedFrame(pacedWorld->id) == 0.0);
     manager.Stop();
     const bool retiredAfterRender = manager.CollectRetiredRuntimeWorlds();
     assert(retiredAfterRender);
@@ -391,9 +402,12 @@ int main() try
     auto &transforms = TransformECSStore::Instance();
     std::vector<Transform *> invalidated;
     bool authoredRotationInvalidated = false;
+    unsigned authoredNotifications = 0;
     transforms.SetInvalidationObserver([&](Transform *transform, const Transform *physicsSource,
                                            const Transform *authoredSource, bool rotationAuthored) {
         invalidated.push_back(transform);
+        if (authoredSource)
+            ++authoredNotifications;
         authoredRotationInvalidated |= !physicsSource && authoredSource && rotationAuthored;
     });
     transforms.SyncSceneWorldMatrices(scene);
@@ -423,6 +437,31 @@ int main() try
     assert(transforms.EndFrameCache());
     assert(!authoredRotationInvalidated);
     assert((invalidated == std::vector<Transform *>{root->GetTransform(), child->GetTransform()}));
+
+    // Fixed drains only the physics notification. Another fixed step must
+    // still see a later edit and rendering must still see the entire subtree.
+    invalidated.clear();
+    authoredNotifications = 0;
+    transforms.BeginFrameCache();
+    static unsigned consumed = 0;
+    const auto countPose = [](Transform *, bool) { ++consumed; };
+    root->GetTransform()->SetPosition(glm::vec3(4.0f, 5.0f, 6.0f));
+    transforms.ConsumeAuthoredPoseWrites(countPose);
+    transforms.ConsumeAuthoredPoseWrites(countPose);
+    assert(consumed == 1);
+    root->GetTransform()->SetPosition(glm::vec3(5.0f, 6.0f, 7.0f));
+    transforms.ConsumeAuthoredPoseWrites(countPose);
+    assert(consumed == 2);
+    assert(!transforms.EndFrameCache());
+    assert(authoredNotifications == 0);
+    assert((invalidated == std::vector<Transform *>{root->GetTransform(), child->GetTransform()}));
+
+    transforms.BeginFrameCache();
+    root->GetTransform()->SetPosition(glm::vec3(6.0f, 7.0f, 8.0f));
+    transforms.ConsumeAuthoredPoseWrites(countPose);
+    root->GetTransform()->SetPosition(glm::vec3(7.0f, 8.0f, 9.0f));
+    assert(!transforms.EndFrameCache());
+    assert(authoredNotifications == 2);
 
     // Runtime authoring and bulk Instantiate may allocate transforms after
     // BeginFrameCache(). Every frame-cache array must grow in lockstep so the

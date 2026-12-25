@@ -18,6 +18,9 @@ namespace infernux
 
 namespace
 {
+constexpr uint8_t kAuthoredPosePending = 0x40;
+constexpr uint8_t kAuthoredPoseConsumed = 0x80;
+
 glm::quat EulerYXZToQuat(const glm::vec3 &eulerDeg)
 {
     glm::vec3 r = glm::radians(eulerDeg);
@@ -1089,7 +1092,10 @@ bool TransformECSStore::EndFrameCache()
         GameObject *go = owner->GetGameObject();
         const bool hasChildren = (go && go->GetChildCount() > 0);
 
-        const bool notifyOwner = (d & 0x40) != 0;
+        // Fixed may already have synchronized this subtree. Publishing the same
+        // source again would rebuild every compound collider on the next tick.
+        const bool notifyOwner = (d & (kAuthoredPosePending | kAuthoredPoseConsumed)) != 0;
+        const auto *authoredSource = (d & kAuthoredPosePending) ? owner : nullptr;
         bool changed = (d & 0x3C) != 0;
 
         const bool leafNonRect = !parent && !hasChildren && !m_rectLayouts[i];
@@ -1134,7 +1140,7 @@ bool TransformECSStore::EndFrameCache()
         // still need a new local pose when its parent moved this frame.
         if (!changed) {
             if (notifyOwner && m_invalidationObserver)
-                m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
+                m_invalidationObserver(owner, nullptr, authoredSource, (d & 0x30) != 0);
             return;
         }
 
@@ -1162,7 +1168,7 @@ bool TransformECSStore::EndFrameCache()
             if (++m_worldMatrixSerials[i] == 0)
                 m_worldMatrixSerials[i] = 1;
             if (notifyOwner && m_invalidationObserver)
-                m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
+                m_invalidationObserver(owner, nullptr, authoredSource, (d & 0x30) != 0);
             return;
         }
         if (positionOnlyDirty && !parent && !hasChildren) {
@@ -1171,7 +1177,7 @@ bool TransformECSStore::EndFrameCache()
                 m_worldMatrixSerials[i] = 1;
             m_worldMatrixDirty[i] = 0;
             if (notifyOwner && m_invalidationObserver)
-                m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
+                m_invalidationObserver(owner, nullptr, authoredSource, (d & 0x30) != 0);
             return;
         }
 
@@ -1180,10 +1186,10 @@ bool TransformECSStore::EndFrameCache()
         // Invalidate subtrees for any dirty slot.
         if (hasChildren) {
             const bool physicsCommit = !notifyOwner && (d & 0x03) != 0;
-            InvalidateSubtreeFrom(owner, (d & 0x02) != 0, physicsCommit ? owner : nullptr,
-                                  notifyOwner ? owner : nullptr, (d & 0x30) != 0);
+            InvalidateSubtreeFrom(owner, (d & 0x02) != 0, physicsCommit ? owner : nullptr, authoredSource,
+                                  (d & 0x30) != 0);
         } else if (notifyOwner && m_invalidationObserver) {
-            m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
+            m_invalidationObserver(owner, nullptr, authoredSource, (d & 0x30) != 0);
         }
     };
 
@@ -1399,14 +1405,18 @@ void TransformECSStore::MarkWorldMatrixDirty(uint32_t slotIndex)
         ++m_globalTransformSerial;
 }
 
-void TransformECSStore::VisitAuthoredPoseWrites(void (*visitor)(Transform *, bool)) const
+void TransformECSStore::ConsumeAuthoredPoseWrites(void (*visitor)(Transform *, bool))
 {
     if (!m_frameCacheActive)
         return;
+    // The sparse list is frame-local and allocation resets the flags. Local
+    // setters need not populate the lazy world-pose cache (m_fcStamp).
     for (const uint32_t index : m_fcDirtyIndices) {
-        if (m_alive[index] && m_owners[index] && m_fcStamp[index] == m_frameCacheSerial &&
-            (m_fcDirty[index] & 0x40) != 0)
+        if (m_alive[index] && m_owners[index] && (m_fcDirty[index] & kAuthoredPosePending) != 0) {
             visitor(m_owners[index], (m_fcDirty[index] & 0x30) != 0);
+            // Another write in this frame sets the pending bit again.
+            m_fcDirty[index] = static_cast<uint8_t>((m_fcDirty[index] & ~kAuthoredPosePending) | kAuthoredPoseConsumed);
+        }
     }
 }
 

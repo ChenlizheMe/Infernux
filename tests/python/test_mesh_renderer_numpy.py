@@ -7,6 +7,144 @@ import pytest
 
 from infernux.components.builtin.mesh_renderer import MeshRenderer
 from infernux import vector3
+from infernux.lib import _Infernux
+
+
+def _section(vertices, faces, distances):
+    normal = np.array([1., 0., 0.])
+    basis = np.eye(3)[:, 1:].copy()
+    return _Infernux._split_indexed_mesh(vertices, faces, distances, normal, basis)
+
+
+@pytest.mark.parametrize("dtype,width", [(np.float32, 8), (np.float64, 3)])
+@pytest.mark.parametrize("count", [1, 23, 1024])
+def test_position_center_span_preserves_precision_and_ignores_attributes(dtype, width, count):
+    points = np.random.default_rng(19).uniform(-5, 17, (count, width)).astype(dtype)
+    points[:, 3:] = np.nan
+    for stream in (points, points[::-1]):
+        center, span = _Infernux._position_center_span(stream)
+        lo, hi = stream[:, :3].min(axis=0), stream[:, :3].max(axis=0)
+        assert center.dtype == span.dtype == dtype
+        np.testing.assert_array_equal(center, (lo + hi) * .5)
+        np.testing.assert_array_equal(span, hi - lo)
+
+
+def test_position_center_span_invalid_stream():
+    for shape in ((0, 3), (3,), (3, 2)):
+        with pytest.raises(ValueError, match="XYZ"):
+            _Infernux._position_center_span(np.zeros(shape))
+    with pytest.raises(ValueError, match="finite"):
+        _Infernux._position_center_span(np.array([[1., 0., 1.], [0., np.nan, 2.]]))
+    with pytest.raises(ValueError, match="aligned"):
+        _Infernux._position_center_span(np.ndarray((1, 3), np.float64, buffer=bytearray(25), offset=1))
+
+
+@pytest.mark.parametrize("count", [0, 1, 31, 512])
+def test_indexed_face_terms_preserve_order_and_reference_origin(count):
+    rng = np.random.default_rng(713)
+    v = rng.uniform(-10, 10, (2048, 8)).astype(np.float32)
+    faces = rng.integers(1, len(v), (count, 4), dtype=np.int32)
+    if count > 1:
+        faces[1, 1] = faces[1, 0]
+    a, b, c = v[faces[:, :3], :3].transpose(1, 0, 2)
+    vectors = np.cross(b - a, c - a)
+    lengths = np.sqrt((vectors * vectors).sum(axis=1))
+    for surface_only in (False, True):
+        area, offsets, cross = _Infernux._indexed_triangle_terms(v, faces, surface_only)
+        np.testing.assert_array_equal(area, lengths)
+        n = 0 if surface_only else count
+        np.testing.assert_array_equal(offsets, a[:n] - a[:1])
+        np.testing.assert_array_equal(cross, vectors[:n])
+
+
+def test_indexed_face_terms_validate_streams_before_access():
+    v = np.zeros((3, 8), np.float32)
+    faces = np.array([[0, 1, 2, 11]], dtype=np.int32)
+    terms = _Infernux._indexed_triangle_terms
+    with pytest.raises(ValueError):
+        terms(v[:, :3], faces, False)
+    with pytest.raises(ValueError):
+        terms(v, faces[:, :3], True)
+    for index in (-1, len(v)):
+        faces[0, 1] = index
+        with pytest.raises(IndexError):
+            terms(v, faces, True)
+
+
+def test_indexed_split_preserves_hard_edges_and_closes_both_sides():
+    # Each triangle has its own vertex stream. Three cut segments have to
+    # meet despite their separate corner normals, UVs and material indices.
+    points = np.array([[-1, 0, 0], [1, 0, 0], [1, 2, 0], [1, 0, 2]], np.float32)
+    v = np.zeros((12, 8), np.float32)
+    v[:, :3] = points[[0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2]]
+    v[:, 3:6] = np.eye(3)[np.arange(12) // 3 % 3]
+    v[:, 6] = np.repeat(np.arange(4), 3)
+    faces = np.column_stack((np.arange(12).reshape(4, 3), np.arange(4))).astype(np.int32)
+    left, right = _section(v, faces, v[:, 0].astype(float))
+    for (vertices, triangles), sign, expected in ((left, 1, 6), (right, -1, 10)):
+        assert triangles.shape == (expected, 4)
+        assert set(triangles[:-3, 3]) == set(range(3 if sign == 1 else 4))
+        assert np.all(vertices[:, 0] * sign <= 0)
+        cap = vertices[triangles[-3:, :3]]
+        assert (cap[:, :, 0] == 0).all() and (cap[:, :, 3] == sign).all()
+        area = np.cross(cap[:, 1, :3] - cap[:, 0, :3], cap[:, 2, :3] - cap[:, 0, :3])
+        assert (area[:, 0] * sign > 0).all()
+        rim = vertices[triangles[:-3, :3]]
+        assert set(rim[:, :, 6][rim[:, :, 0] == 0]) == {0, 1, 2}
+
+
+@pytest.mark.parametrize("direction,offset", [
+    ((1., 0., 0.), 0.), ((0., -1., 0.), -.4), ((0., 0., 1.), .5),
+    ((1., 1., 1.), 0.), ((-1., .2, .3), .1), ((.1, .2, 1.), 24.),
+])
+def test_projected_split_preserves_explicit_corner_offset_and_cap_uvs(direction, offset):
+    v = np.zeros((4, 8), np.float32)
+    v[:, :3] = [[-1., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 2.]]
+    faces = np.array([[0, 1, 2, 1], [0, 2, 3, 2], [0, 3, 1, 3], [1, 3, 2, 4]], np.int32)
+    n = np.array(direction) / np.linalg.norm(direction)
+    heights = v[:, :3] @ n
+    saved = heights.copy()
+    u = np.cross(np.eye(3)[abs(n).argmin()], n)
+    u /= np.linalg.norm(u)
+    basis = np.column_stack((u, np.cross(n, u)))
+    d = heights - offset
+    if abs(d).min() < 1.e-6:
+        d = heights - (offset + 3.e-6)
+    expected = _Infernux._split_indexed_mesh(v, faces, d, n, basis)
+    result = _Infernux._split_projected_mesh(v, faces, heights, n, offset, 1.e-6)
+    np.testing.assert_array_equal(heights, saved)
+    assert result is not None and len(result) == len(expected)
+    for (vertices, indices), (ref_v, ref_i) in zip(result, expected):
+        np.testing.assert_array_equal(vertices, ref_v)
+        np.testing.assert_array_equal(indices, ref_i)
+
+
+def test_projected_split_validates_plane_and_vertex_stream():
+    v = np.zeros((3, 8), np.float32)
+    faces = np.array([[0, 1, 2, 8]], np.int32)
+    normal = np.array([0., 1., 0.])
+    for heights, n, offset, tolerance in [
+        (np.zeros(2), normal, 0., 0.), (np.zeros(3), normal * 0., 0., 0.),
+        (np.zeros(3), normal, np.inf, 0.), (np.zeros(3), normal, 0., -1.),
+        (np.array([0., np.nan, 1.]), normal, 0., 0.),
+    ]:
+        with pytest.raises(ValueError):
+            _Infernux._split_projected_mesh(v, faces, heights, n, offset, tolerance)
+
+
+def test_indexed_split_open_faces_missed_plane_and_invalid_indices():
+    v = np.zeros((3, 8), np.float32)
+    v[:, :3] = [[-1, 0, 0], [1, 1, 0], [1, -1, 0]]
+    faces = np.array([[0, 1, 2, 8]], dtype=np.int32)
+    assert _section(v, faces, np.ones(3)) == ()
+    a, b = _section(v, faces, v[:, 0].astype(float))
+    assert a[1][:, 3].tolist() == [8] and b[1][:, 3].tolist() == [8, 8]
+    with pytest.raises(ValueError):
+        _section(v, faces, np.ones(4))
+    for index in (-1, 3):
+        faces[0, 1] = index
+        with pytest.raises(IndexError):
+            _section(v, faces, np.ones(3))
 
 
 @pytest.mark.parametrize("type_name", ["MeshRenderer", "SpriteRenderer", "LineRenderer", "SkinnedMeshRenderer"])

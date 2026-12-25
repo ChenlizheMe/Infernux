@@ -119,6 +119,12 @@ void SceneManager::AdvanceFrameTime(float unscaledDeltaTime, float scaledDeltaTi
     ++world.simulation.frameTime.frameCount;
 }
 
+static bool WaitingForFrameDeadline(const RuntimeWorld &world, double period, double now) noexcept
+{
+    return period > 0 && !world.simulation.isPaused && !world.frame.pending.empty() &&
+           world.frame.pending.front().automaticHost && now < world.frame.nextAutomaticStart;
+}
+
 FrameWorkFacts SceneManager::DescribeRuntimeFrames()
 {
     const bool early = !m_runtimeFrameWork->IsLate();
@@ -138,6 +144,12 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
         const bool frame = !world->simulation.isPaused &&
                            (world->frame.phase != RuntimeWorld::FramePhase::Idle || !world->frame.pending.empty());
         if (!world->simulation.isPlaying || (!failed && !step && !frame && !world->pausedAuthor.Pending()))
+            return false;
+        // A coalesced input sample for the next display interval is not
+        // unfinished Fixed work. No continuation can advance its Host clock.
+        if (!failed && world->frame.phase == RuntimeWorld::FramePhase::Idle && !world->pausedAuthor.Pending() &&
+            WaitingForFrameDeadline(*world, m_runtimeFramePeriod, m_runtimeFrameNow) &&
+            !world->physics->HasUnsealedGpuWork())
             return false;
         facts.pending = true;
         if (failed)
@@ -335,8 +347,7 @@ bool SceneManager::CanAdmitRuntimeFrame(const RuntimeWorld &world) const noexcep
     // decision. Even an early publication uses this Host's logical turn.
     if (world.physics->retainingSceneTopology || (m_runtimeHasRenderOpportunity && world.frame.awaitingRenderDecision))
         return false;
-    if (m_runtimeFramePeriod > 0 && !world.simulation.isPaused && !world.frame.pending.empty() &&
-        world.frame.pending.front().automaticHost && m_runtimeFrameNow < world.frame.nextAutomaticStart)
+    if (WaitingForFrameDeadline(world, m_runtimeFramePeriod, m_runtimeFrameNow))
         return false;
     return !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
            world.frame.automaticCompletionOpportunity != m_runtimeFrameWork->Opportunity();
@@ -1127,7 +1138,7 @@ void SceneManager::SyncCollidersToPhysics(float fixedDeltaTime)
     TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
     // FixedUpdate may have authored cached poses. They must reach physics
     // before the solver, rather than waiting for the end-of-frame commit.
-    TransformECSStore::Instance().VisitAuthoredPoseWrites([](Transform *transform, bool rotationAuthored) {
+    TransformECSStore::Instance().ConsumeAuthoredPoseWrites([](Transform *transform, bool rotationAuthored) {
         PhysicsECSStore::Instance().MarkAuthoredHierarchyDirty(transform->GetGameObject(), rotationAuthored);
     });
     auto &store = PhysicsECSStore::Instance();

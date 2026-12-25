@@ -527,6 +527,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         return m_asyncTextureUploadCount;
     }
     [[nodiscard]] FrameWorkSource GetTextureWorkSource(FrameWorkOwner &owner);
+    void PrefetchMeshes(const std::vector<std::string> &guids) override;
     void RegisterMeshUploadWork(FrameWorkOwner &owner);
     bool AdvanceRequiredViewResources(const std::function<FrameGpuAvailability()> &gpuAvailability) override;
     [[nodiscard]] FrameWorkOwner *GetFrameWorkOwner() const noexcept
@@ -1457,6 +1458,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     void PumpPendingMeshUploads();
     bool QueueSharedMeshUpload(const SharedMeshKey &key, const std::vector<Vertex> &vertices,
                                const std::vector<uint32_t> &indices, std::shared_ptr<const void> source);
+    void QueueAssetMeshView(const std::string &assetGuid, uint64_t runtimeVersion, MeshGeometryView view);
     void QueueHierarchyCompanionView(const std::string &assetGuid, uint64_t runtimeVersion,
                                      MeshGeometryView currentView);
     void RetireUnusedRuntimeMeshBuffers();

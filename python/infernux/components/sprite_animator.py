@@ -14,7 +14,6 @@ Usage::
 
 from __future__ import annotations
 
-import os
 from typing import Dict, Optional
 
 from infernux.components.component import InxComponent, per_instance
@@ -41,10 +40,8 @@ def _resolve_clip_path(state: AnimState) -> Optional[str]:
     """Resolve an AnimState's clip exclusively through its asset GUID."""
     if not state.clip_guid:
         return None
-    path = _get_asset_database().get_path_from_guid(state.clip_guid)
-    if path and os.path.isfile(path):
-        return path
-    return None
+    # AnimationClip.load owns existence checks, including mounted Player packages.
+    return _get_asset_database().get_path_from_guid(state.clip_guid) or None
 
 
 def _resolve_timeline_path(state: AnimState) -> Optional[str]:

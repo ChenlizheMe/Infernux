@@ -35,7 +35,13 @@ def inspect_desktop_runtime(root: str) -> dict[str, object]:
         "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
         "platform": sys.platform,
     }
+    # A local build can change the Slang lowering contract without a version
+    # bump. A mismatched Player would recompile the cooked shaders at runtime.
+    from infernux.lib import _Infernux
     from infernux.plugins.platform_releases import PLAYER_SOURCE_REVISION
+
+    if "shader_author_contract" in manifest:
+        expected["shader_author_contract"] = _Infernux._shader_author_contract()
     if PLAYER_SOURCE_REVISION is not None:
         expected["engine_source_revision"] = PLAYER_SOURCE_REVISION
     if any(manifest.get(key) != value for key, value in expected.items()) or (

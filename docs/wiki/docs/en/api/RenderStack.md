@@ -12,6 +12,8 @@ Scene singleton that binds reusable Effect assets to pipeline stages.
 
 <!-- USER CONTENT START --> description
 
+Use `RenderStack.instance(scene)` to find the stack for a particular scene. If an effect disappears after a pipeline change, compare `effect_stages` and `orphan_effect_slots` to check whether its stage still exists. Inspect `effect_binding_error` for binding failures and `effect_compile_errors` for compilation failures.
+
 <!-- USER CONTENT END -->
 
 ## Properties

@@ -882,15 +882,26 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
     }
     result.dispatches.reserve(dispatchCount);
     result.kernels.reserve(dispatchCount);
-    std::unordered_set<ComputeBufferAllocation *> dispatchAllocations;
-    const auto markDispatchAllocation = [&](const auto &allocation) {
-        if (dispatchAllocations.insert(allocation.get()).second)
-            result.dispatchAllocations.push_back(allocation);
+    // Keep one record for each distinct allocation across the batch. A compute
+    // barrier and an indirect argument barrier release different dependencies.
+    struct AllocationUse
+    {
+        size_t computeEpoch = 0, indirectEpoch = 0;
+        uint8_t pending = 0;
+        bool written = false;
     };
-    std::unordered_set<ComputeBufferAllocation *> writtenBuffers;
-    const auto markWriter = [&](const auto &allocation) {
-        if (writtenBuffers.insert(allocation.get()).second)
+    size_t computeEpoch = 1, indirectEpoch = 1;
+    std::unordered_map<ComputeBufferAllocation *, AllocationUse> uses;
+    const auto markDispatchAllocation = [&](const auto &allocation) -> AllocationUse & {
+        auto [it, inserted] = uses.try_emplace(allocation.get());
+        if (inserted)
+            result.dispatchAllocations.push_back(allocation);
+        return it->second;
+    };
+    const auto markWriter = [&](const auto &allocation, AllocationUse &use) {
+        if (!std::exchange(use.written, true))
             result.writtenBuffers.push_back(allocation);
+        use.indirectEpoch = indirectEpoch;
     };
     for (const auto &dispatch : dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->m_host.SharesServicesWith(host))
@@ -898,8 +909,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         useKernel(dispatch.kernel);
     }
 
-    std::unordered_map<ComputeBufferAllocation *, uint8_t> pendingAccesses;
-    std::unordered_set<ComputeBufferAllocation *> dirtyForIndirect;
+    std::vector<AllocationUse *> bindings;
     bool followsBlock = false;
     const auto appendInline = [&](ComputeDispatchDesc &dispatch) {
         auto prepared = dispatch.kernel->CaptureDispatch(
@@ -907,45 +917,38 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ, std::move(dispatch.proof),
             std::move(dispatch.indirectArguments), {}, std::move(dispatch.bufferSlices));
         result.hasIndirect |= prepared.IsIndirect();
-        std::unordered_map<ComputeBufferAllocation *, uint8_t> currentAccesses;
-        for (size_t index = 0; index < prepared.allocations.size(); ++index) {
-            const auto bits = static_cast<uint8_t>(prepared.bufferAccesses[index]);
-            currentAccesses[prepared.allocations[index].get()] |= bits;
-            markDispatchAllocation(prepared.allocations[index]);
-        }
         const bool afterBlock = std::exchange(followsBlock, false);
         bool barrierBefore = afterBlock;
         bool indirectBarrier = afterBlock && prepared.IsIndirect();
-        if (prepared.IsIndirect() && !prepared.allocations.empty() &&
-            dirtyForIndirect.count(prepared.allocations.back().get()) != 0) {
+        constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
+        // Check every binding against earlier dispatches before recording this
+        // one. Aliased slots within the same dispatch must not self-synchronize.
+        bindings.clear();
+        for (size_t index = 0; index < prepared.allocations.size(); ++index) {
+            auto &use = markDispatchAllocation(prepared.allocations[index]);
+            bindings.push_back(&use);
+            if (!dispatch.concurrentWithPrevious && use.computeEpoch == computeEpoch &&
+                ((use.pending | static_cast<uint8_t>(prepared.bufferAccesses[index])) & write))
+                barrierBefore = true;
+        }
+        if (prepared.IsIndirect() && !bindings.empty() && bindings.back()->indirectEpoch == indirectEpoch) {
             barrierBefore = true;
             indirectBarrier = true;
         }
-        if (!dispatch.concurrentWithPrevious) {
-            for (const auto &[buffer, current] : currentAccesses) {
-                const auto found = pendingAccesses.find(buffer);
-                if (found == pendingAccesses.end())
-                    continue;
-                const auto previous = found->second;
-                constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
-                if ((previous & write) != 0 || (current & write) != 0) {
-                    barrierBefore = true;
-                    break;
-                }
-            }
-        }
         if (barrierBefore)
-            pendingAccesses.clear();
+            ++computeEpoch;
         if (indirectBarrier)
-            dirtyForIndirect.clear();
-        for (const auto &[buffer, access] : currentAccesses)
-            pendingAccesses[buffer] |= access;
-        constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
-        for (size_t index = 0; index < prepared.allocations.size(); ++index) {
-            if ((static_cast<uint8_t>(prepared.bufferAccesses[index]) & write) == 0)
-                continue;
-            markWriter(prepared.allocations[index]);
-            dirtyForIndirect.insert(prepared.allocations[index].get());
+            ++indirectEpoch;
+        for (size_t index = 0; index < bindings.size(); ++index) {
+            auto &use = *bindings[index];
+            const auto access = static_cast<uint8_t>(prepared.bufferAccesses[index]);
+            if (use.computeEpoch != computeEpoch) {
+                use.computeEpoch = computeEpoch;
+                use.pending = 0;
+            }
+            use.pending |= access;
+            if (access & write)
+                markWriter(prepared.allocations[index], use);
         }
         result.dispatches.push_back(
             {std::make_shared<PreparedDispatch>(std::move(prepared)), barrierBefore, indirectBarrier});
@@ -962,18 +965,18 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             useKernel(kernel);
         for (const auto &allocation : plan.dispatchAllocations)
             markDispatchAllocation(allocation);
-        for (const auto &allocation : plan.writtenBuffers) {
-            markWriter(allocation);
-            dirtyForIndirect.insert(allocation.get());
-        }
         for (const auto &dispatch : plan.dispatches) {
             const bool entersBlock = result.dispatches.size() == first && first != 0;
             const bool needsIndirect = dispatch.indirectBarrier || (entersBlock && plan.hasIndirect);
             if (needsIndirect)
-                dirtyForIndirect.clear();
+                ++indirectEpoch;
             result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock, needsIndirect});
         }
-        pendingAccesses.clear();
+        // A recorded block reports writes for the entire block. An indirect
+        // barrier at entry or inside it cannot release writes that follow it.
+        for (const auto &allocation : plan.writtenBuffers)
+            markWriter(allocation, uses.at(allocation.get()));
+        ++computeEpoch;
         followsBlock = true;
     }
     for (; next < dispatches.size(); ++next)
@@ -994,7 +997,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             region.destinationOffset < region.sourceOffset + region.byteSize)
             throw std::invalid_argument("Compute copies cannot overlap within one allocation");
         const auto source = copy.source->GetAllocation(), destination = copy.destination->GetAllocation();
-        markWriter(destination);
+        markWriter(destination, uses[destination.get()]);
         result.copies.push_back({source, destination, copy.source->m_state, copy.destination->m_state, region});
     }
     return result;
@@ -1514,11 +1517,29 @@ bool PreparedComputeBatch::RequiresPreparation() const
 
 bool PreparedComputeBatch::PreparePipelines()
 {
+    return PreparePipelineWindow(std::numeric_limits<size_t>::max());
+}
+
+bool PreparedComputeBatch::PreparePipelineWindow(size_t slots)
+{
     m_host.RequireAlive();
+    if (!slots)
+        throw std::invalid_argument("A pipeline preparation window needs at least one slot");
     bool ready = true;
-    if (m_batch)
-        for (const auto &kernel : m_batch->kernels)
-            ready &= kernel->TryPreparePipeline();
+    if (m_batch) {
+        for (const auto &kernel : m_batch->kernels) {
+            const auto &owner = kernel->PipelineOwner();
+            if (!owner.m_deferredPipeline)
+                continue;
+            if (!slots)
+                return false;
+            const bool started = !owner.m_pendingPipeline;
+            const bool complete = kernel->TryPreparePipeline();
+            if (started || !complete)
+                --slots;
+            ready &= complete;
+        }
+    }
     if (ready)
         m_pipelinePrerequisitesPending = false;
     return ready;

@@ -118,8 +118,12 @@ def build_prebuilt_runtime(
         manifest_path = os.path.join(exported_path, "Player.inxmanifest")
         with open(manifest_path, "r", encoding="utf-8") as manifest_file:
             manifest = json.load(manifest_file)
+        from infernux.lib import _Infernux
+
         manifest.update({
             "distribution": "platform-build",
+            "shader_author_contract": _Infernux._shader_author_contract(),
+            "packed_timeline_version": 1,
             "profile": profile,
             "engine_version": ENGINE_VERSION,
             "engine_release": ENGINE_RELEASE,

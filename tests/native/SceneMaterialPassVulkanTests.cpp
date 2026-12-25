@@ -7,6 +7,7 @@
 #include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
+#include <function/renderer/vk/runtime/VkSceneMeshVisibility.h>
 #include <function/resources/ShaderAsset/ShaderAuthorMaterial.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 
@@ -28,6 +29,25 @@ void Require(bool result, const char *message)
 {
     if (!result)
         throw std::runtime_error(message);
+}
+
+void CheckIndirectCameraLayers()
+{
+    VkSceneMeshVisibility view;
+    view.plan.candidates.resize(4);
+    view.plan.candidates[0].layers = 1;
+    view.plan.candidates[1].layers = 2;
+    view.plan.candidates[2].layers = 4;
+    view.plan.candidates[3].layers = 8;
+    view.plan.batches.push_back({2, 3, 0, 0});
+    const VkSceneMeshVisibility::Head head{1, 0};
+    Require(view.IntersectsCameraLayers(head), "An unfiltered camera must keep the batch");
+    view.cameraLayerMask = 4;
+    Require(view.IntersectsCameraLayers(head), "A visible second instance must retain the indirect command");
+    view.cameraLayerMask = 1 | 8;
+    Require(!view.IntersectsCameraLayers(head), "Adjacent batches must not cause an invisible material binding");
+    view.cameraLayerMask = 0;
+    Require(!view.IntersectsCameraLayers(head), "An overlay-only camera cannot bind World mesh materials");
 }
 
 void Barrier(VkCommandBuffer commands, VkImage image, VkImageLayout before, VkImageLayout after,
@@ -305,6 +325,7 @@ int main()
 {
     JobSystem::Initialize(2);
     try {
+        CheckIndirectCameraLayers();
         Run();
         JobSystem::Shutdown();
         return 0;

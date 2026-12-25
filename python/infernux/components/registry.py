@@ -122,16 +122,16 @@ def ensure_engine_component_catalog_loaded() -> None:
 
 
 def _normalized_path(path: str) -> str:
-    from infernux.engine.path_utils import path_key
+    from infernux.engine.project_context import script_path_key
 
-    return path_key(path) if path else ""
+    return script_path_key(path) if path else ""
 
 
 def _module_file(component_type: type) -> str:
-    from infernux.engine.path_utils import resolved_path
+    from infernux.engine.project_context import _script_path
 
     module = sys.modules.get(component_type.__module__)
-    return resolved_path(getattr(module, "__file__", "") or "") if module else ""
+    return _script_path(getattr(module, "__file__", "") or "") if module else ""
 
 
 def _is_project_script(path: str) -> bool:
@@ -157,10 +157,9 @@ def _build_component_registration(
     identity = getattr(component_type, "_get_type_guid", None)
     if not callable(identity):
         return None
-    from infernux.engine.path_utils import resolved_path
+    from infernux.engine.project_context import _script_path
 
-    source_path = script_path or _module_file(component_type)
-    path = resolved_path(source_path) if source_path else ""
+    path = _script_path(script_path) if script_path else _module_file(component_type)
     project_script = bool(script_path) or _is_project_script(path)
     menu_path = str(getattr(component_type, "_component_menu_path_", "") or "")
     category = str(getattr(component_type, "_component_category_", "") or "")
@@ -718,13 +717,13 @@ def resolve_published_type(component_type: Type['InxComponent']) -> Type['InxCom
     never by its short class name alone. Normal bound types use the GUID index.
     """
     if not component_type._asset_script_guid_ and not _is_builtin_component(component_type):
-        from infernux.engine.path_utils import is_path_within
-        from infernux.engine.project_context import get_project_root, is_project_component_script
+        from infernux.engine.path_utils import is_lexical_path_within
+        from infernux.engine.project_context import get_project_script_roots, is_project_component_script
 
         path = _module_file(component_type)
-        root = get_project_root()
-        if (root and path and is_path_within(path, os.path.join(root, "Assets"), allow_root=False)
-                and is_project_component_script(path)):
+        roots = get_project_script_roots() if path else ()
+        if (roots and is_lexical_path_within(path, roots[0], allow_root=False)
+                and is_project_component_script(path, _source_roots=roots)):
             normalized = _normalized_path(path)
             with _registration_lock:
                 for registration in _type_table().values():

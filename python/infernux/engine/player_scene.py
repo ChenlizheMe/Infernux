@@ -175,7 +175,7 @@ class PlayerSceneService:
 
     def request_prepared_load(
         self, path: str, *, hold_for_activation: bool = False, mode: Any = "single",
-        start_for_play: bool = True,
+        start_for_play: bool = True, preload_modules: tuple[str, ...] = (),
     ) -> bool:
         """Start preparing a replacement now and publish it when ready."""
         load_mode = self._normalize_mode(mode)
@@ -189,7 +189,10 @@ class PlayerSceneService:
         self._last_error = ""
         transaction, additive_target = self._transaction_for_mode(target, load_mode)
         try:
-            transaction.start()
+            if preload_modules:
+                transaction.start(preload_modules=preload_modules)
+            else:
+                transaction.start()
         except Exception as exc:
             if additive_target is not None:
                 from infernux.lib import SceneManager
@@ -207,6 +210,11 @@ class PlayerSceneService:
         if self._compilation is not None:
             self._compilation.request(self, target, urgent=not hold_for_activation)
         return True
+
+    def cancel_prepared_load(self) -> bool:
+        if not self._hold_for_activation or self._transaction is None:
+            return False
+        return self._begin_load_request() is not None
 
     def activate_prepared_load(self) -> bool:
         """Release a held prepared transaction for its owner-thread commit."""
@@ -250,6 +258,10 @@ class PlayerSceneService:
                 transaction.cancel()
             self._discard_additive_target()
             self._clear_pending_load()
+            return
+        # Once preflight and compilation are complete, only the caller's
+        # activation or cancellation can advance this transaction.
+        if self.is_prepared:
             return
         prepare_programs = getattr(transaction, "prepare_background_programs", None)
         if callable(prepare_programs):

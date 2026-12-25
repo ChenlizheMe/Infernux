@@ -338,12 +338,9 @@ class in <b>infernux.rendergraph</b>
 <p>Fluent builder for constructing a render pass.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
-<p>For a fullscreen effect, <code>set_buffer("values", graph.import_buffer("values", gpu_buffer))</code>
-binds an open <code>inx.buffer(..., dtype="uint32", device="gpu")</code> to a shader
-<code>Resources { BufferUInt values }</code> declaration. Shader resources and the pass's
-<code>set_texture()</code>/<code>set_buffer()</code> calls must have the same order. In GLSL, read
-<code>values.data[index]</code>. This declares a fragment-stage storage read in the same
-render graph; the buffer remains owned by the existing compute runtime.</p>
+<p><strong>Bind a GPU buffer to a fullscreen effect</strong></p>
+<p>In a <code>shader.fullscreen</code> subclass in a <code>.frag.py</code> asset, declare <code>values = shader.input("Values", shader.Buffer[shader.uint])</code>. Read an element with <code>self.values[index]</code> inside <code>main</code>.</p>
+<p>Call <code>render_pass.set_buffer("values", graph.import_buffer("source_values", gpu_buffer))</code>. The first argument matches the shader field <code>values</code>. The name <code>source_values</code> identifies the graph resource. The pass declares a fragment storage read. Keep the buffer alive until the draw finishes. See <a href="Shader.html">Shader</a> and <a href="RenderGraph.html">RenderGraph</a>.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="constructors">Constructors<a class="headerlink" href="#constructors" title="Permanent link">&para;</a></h2>

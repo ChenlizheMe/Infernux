@@ -8,7 +8,7 @@
 
 ## 描述
 
-UI 按钮组件。用户点击的地方——程序员 Debug 的地方。
+按钮组件，响应点击并触发绑定的回调。
 
 <!-- USER CONTENT START --> description
 

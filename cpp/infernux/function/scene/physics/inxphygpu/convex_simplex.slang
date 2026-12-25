@@ -121,24 +121,39 @@ float3 projectConvexTriangle(float3 vertices[3])
     return projectConvexTriangle(vertices, projection);
 }
 
-float4 projectConvexTetrahedron(float3 vertices[4], out float3 projection)
+float4 projectConvexSimplex(uint count, float3 vertices[4], out float3 projection)
 {
-    const float3 a = vertices[0];
-    const float3 b = vertices[1];
-    const float3 c = vertices[2];
-    const float3 d = vertices[3];
-    const float4 cofactors = float4(-dot(b, cross(c, d)), dot(a, cross(c, d)),
-                                    -dot(a, cross(b, d)), dot(a, cross(b, c)));
-    const float volume = cofactors.x + cofactors.y + cofactors.z + cofactors.w;
-    const bool4 interior = bool4(sameConvexSign(volume, cofactors.x), sameConvexSign(volume, cofactors.y),
-                                 sameConvexSign(volume, cofactors.z), sameConvexSign(volume, cofactors.w));
+    if (count == 1u)
+    {
+        projection = vertices[0];
+        return float4(1.0, 0.0, 0.0, 0.0);
+    }
+    if (count == 2u)
+        return float4(projectConvexSegment(vertices[0], vertices[1], projection), 0.0, 0.0);
+
+    // A triangle is the face opposite vertex 3. Reuse the same projection
+    // kernel as the tetrahedron without accessing the missing vertex.
     projection = float3(0.0);
-    if (all(interior))
-        return cofactors / volume;
+    bool4 interior = bool4(false);
+    if (count == 4u)
+    {
+        const float3 a = vertices[0];
+        const float3 b = vertices[1];
+        const float3 c = vertices[2];
+        const float3 d = vertices[3];
+        const float4 cofactors = float4(-dot(b, cross(c, d)), dot(a, cross(c, d)),
+                                        -dot(a, cross(b, d)), dot(a, cross(b, c)));
+        const float volume = cofactors.x + cofactors.y + cofactors.z + cofactors.w;
+        interior = bool4(sameConvexSign(volume, cofactors.x), sameConvexSign(volume, cofactors.y),
+                         sameConvexSign(volume, cofactors.z), sameConvexSign(volume, cofactors.w));
+        if (all(interior))
+            return cofactors / volume;
+    }
 
     float bestDistance = ConvexFarDistance;
     float4 weights = float4(0.0);
-    for (uint excluded = 0; excluded < 4; ++excluded)
+    [loop]
+    for (uint excluded = count == 3u ? 3u : 0u; excluded < 4; ++excluded)
     {
         if (interior[excluded])
             continue;
@@ -146,6 +161,11 @@ float4 projectConvexTetrahedron(float3 vertices[4], out float3 projection)
         float3 face[3] = {vertices[indices.x], vertices[indices.y], vertices[indices.z]};
         float3 witness;
         const float3 coord = projectConvexTriangle(face, witness);
+        if (count == 3u)
+        {
+            projection = witness;
+            return float4(coord, 0.0);
+        }
         const float distance2 = dot(witness, witness);
         if (distance2 < bestDistance)
         {
@@ -158,21 +178,4 @@ float4 projectConvexTetrahedron(float3 vertices[4], out float3 projection)
         }
     }
     return weights;
-}
-
-float4 projectConvexSimplex(uint count, float3 vertices[4], out float3 projection)
-{
-    switch (count)
-    {
-    case 2:
-        return float4(projectConvexSegment(vertices[0], vertices[1], projection), 0.0, 0.0);
-    case 3:
-        float3 face[3] = {vertices[0], vertices[1], vertices[2]};
-        return float4(projectConvexTriangle(face, projection), 0.0);
-    case 4:
-        return projectConvexTetrahedron(vertices, projection);
-    default:
-        projection = vertices[0];
-        return float4(1.0, 0.0, 0.0, 0.0);
-    }
 }

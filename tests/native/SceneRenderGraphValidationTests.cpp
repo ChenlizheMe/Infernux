@@ -387,6 +387,26 @@ void CheckDisplayTailForwarding()
     assert(post.passes[1].ReadsTexture("resolved_taa") && post.passes[1].WritesTexture("color"));
     assert(post.linearOutputTexture == "resolved_taa" && post.linearOutputPassCount == 1);
 
+    auto ms = graph;
+    ms.msaaSamples = 4;
+    ms.textures.pop_back();
+    ms.passes[2].writeColors.front().second = "color";
+    ms.passes.erase(ms.passes.begin() + 3);
+    constexpr auto four = rhi::SampleCount::Four;
+    const auto direct = NormalizeRenderGraphForOutput(ms, false, four, hdr, program);
+    assert(direct.passes.size() == 3 && direct.passes[2].name == "custom overlay");
+    assert(direct.passes[1].ReadsTexture("resolved_taa") && direct.passes[1].WritesTexture("color"));
+    assert(direct.passes[1].commands.front().inputBindings.front().second == "resolved_taa");
+    assert(direct.linearOutputPassCount == 1 && direct.linearOutputTexture == "resolved_taa");
+    const auto linear = NormalizeRenderGraphForOutput(ms, true, four, hdr, program);
+    assert(linear.passes.size() == 2 && linear.passes.back().name == "effects/final/Commit");
+    assert(NormalizeRenderGraphForOutput(ms, false, one, hdr, program).passes.size() == 4);
+    ms.passes[1].commands.front().alphaBlend = true;
+    assert(NormalizeRenderGraphForOutput(ms, false, four, hdr, program).passes.size() == 4);
+    ms.passes[1].commands.front().alphaBlend = false;
+    ms.textures[1].sizeDivisor = 2;
+    assert(NormalizeRenderGraphForOutput(ms, false, four, hdr, program).passes.size() == 4);
+
     graph.passes.back().readTextures = {"encoded"};
     const auto shared = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
     assert(shared.passes.size() == graph.passes.size() && shared.textures.size() == graph.textures.size());

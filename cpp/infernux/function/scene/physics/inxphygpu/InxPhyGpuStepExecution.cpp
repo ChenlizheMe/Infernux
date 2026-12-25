@@ -15,15 +15,19 @@ void InxPhyGpuStep::PrepareSceneFixedPipelines() const
     dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
     AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
     AppendBodyPublication(dispatches, true);
-    // Explicit state edits, snapshots and queries prepare their own batch on first use.
-    std::vector<std::shared_ptr<rhi::ComputeKernel>> kernels;
-    kernels.reserve(dispatches.size());
-    for (const auto &dispatch : dispatches)
-        kernels.push_back(dispatch.kernel);
     // Initial poses do not execute the solver. Start reusable Fixed programs
     // now, while each actual Fixed packet retains its own program prerequisites.
-    for (const auto &kernel : kernels)
-        (void)kernel->TryPreparePipeline();
+    for (const auto &dispatch : dispatches)
+        (void)dispatch.kernel->TryPreparePipeline();
+}
+
+void InxPhyGpuStep::PrepareInitialFixedBlock(bool hasCommands, bool reportContacts) const
+{
+    auto &cache = BlocksForWorldCount(0);
+    if (!hasCommands)
+        (void)FixedBlock(cache, reportContacts && m_reports.records ? FixedPart::ContactReports : FixedPart::Initial);
+    else if (!m_work->GetRecipe().GetDispatches().empty())
+        (void)SolverBlock(cache, SolverPart::Whole);
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
@@ -1000,8 +1004,12 @@ std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world
                                 name == "sceneJointReaction" || (name == "bodies" && m_controls.hasEditableBodies);
         if (!persistent)
             continue;
-        if (capacityHandoff && (name == "time" || name == "acceptedFixedSteps"))
-            continue; // The predecessor publication transfers the numerical clock separately.
+        // The predecessor publication transfers the clock. Rebuild seeds the
+        // admitted gravity and durations, including dt / substeps. A single
+        // step aliases the two duration ports, a refined retry splits them.
+        if (capacityHandoff && (name == "time" || name == "acceptedFixedSteps" || name == "timestep" ||
+                                name == "fixedTimestep" || name == "gravity"))
+            continue;
         // Empty generalized arrays and absent pose tables have a shared, unused
         // placeholder allocation. They carry no state for any world.
         if ((name == "qpos" && !m_controls.hasPositions) ||

@@ -619,12 +619,11 @@ class MeshRenderer(BuiltinComponent):
         use the GameObject Transform. World vertices already contain their final
         position. Bounds use the same coordinate space.
         """
-        from infernux.compute import Buffer
+        from infernux.compute import Buffer, _is_tensor
         from infernux.lib import _Infernux
-        from infernux.nn._tensor import Tensor
 
         tb_cls = getattr(_Infernux, "_TensorBuffer", None)
-        if isinstance(value, Tensor):
+        if _is_tensor(value):
             if value.device != "gpu" or not value.is_contiguous():
                 raise TypeError("MeshRenderer.set_vertex_buffer expects a contiguous GPU inx.buffer or nn.Tensor")
             if value._dtype_desc.name != "float32" or value.ndim != 2 or value.shape[1] != 25:

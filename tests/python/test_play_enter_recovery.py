@@ -215,7 +215,7 @@ def test_failed_enter_restores_authoring_and_can_enter_again(authoring_project, 
                 fail()
 
             # The real realm exists before the runtime component graph is prepared.
-            fault.setattr(component_restore, "_prepare_python_component_records", isolated_domain_then_fail)
+            fault.setattr(component_restore, "_iter_prepare_python_component_records", isolated_domain_then_fail)
         elif phase in ("enter_notification", "play_notification"):
             notify = state.manager._notify_state_change
 

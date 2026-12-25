@@ -764,11 +764,10 @@ class Material(ResourceProxy):
         if buffer is None:
             self._native.set_buffer(name, None)
             return
-        from infernux.compute import Buffer
+        from infernux.compute import Buffer, _is_tensor
         from infernux.lib import _Infernux
-        from infernux.nn._tensor import Tensor
 
-        if isinstance(buffer, Tensor):
+        if _is_tensor(buffer):
             if buffer.device != "gpu" or not buffer.is_contiguous():
                 raise TypeError("Material buffers require a contiguous GPU Tensor or Buffer")
             raw_buf = buffer._data

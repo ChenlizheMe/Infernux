@@ -60,12 +60,17 @@ class TimelinePlayback:
             return False
         revision = owner._playback_revision
         speed = owner.playback_speed * (state.speed if state is not None else 1.0)
-        owner._elapsed += delta_time * speed
-        finished = owner._elapsed >= self.span
-        self.apply(transform, min(owner._elapsed, self.span))
+        elapsed = owner._elapsed
+        owner._elapsed = now = elapsed + delta_time * speed
+        finished = now >= self.span
+        # A fixed-step attack can hold its sample across several render
+        # frames. A newly bound transform still needs that sample immediately.
+        if transform is not self._target or (not self._constant and now != elapsed):
+            self.apply(transform, self.span if finished else now)
         # Exit-time conditions see the final pose before a loop wraps. A
         # transition can replace the playback while this method is running.
-        try_transition(*transition_args)
+        if try_transition is not None:
+            try_transition(*transition_args)
         if not finished or owner._playback_revision != revision or not owner._playing:
             return False
         if state is None or state.loop:

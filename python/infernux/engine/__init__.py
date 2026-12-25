@@ -287,6 +287,8 @@ def run_player(project_path: str, engine_log_level=LogLevel.Info, *, _prepare_ru
             window_resizable=window_resizable,
             render_output=manifest["render_output"],
             gpu_physics=manifest.get("gpu_physics"),
+            render_script_index=manifest.get("render_script_index"),
+            script_shader_pairs=manifest.get("script_shader_pairs", ()),
         )
         bootstrap.run(prepare_runtime_modules=_prepare_runtime_modules)
         bootstrap.engine._set_process_owned_exit()

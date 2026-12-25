@@ -907,7 +907,7 @@ def _project_prefab_document(source, current, *, object_id_map=None, component_i
         node.pop("nested_prefab", None)
         for component in node["components"]:
             map_scene_references(component["data"])
-            component["data"] = _remap_local_reference_document(component["data"], local_to_runtime, "prefab")
+            component["data"] = _remap_local_reference_document(component["data"], local_to_runtime)
             component["data"] = rewrite_native_component_references(
                 component["type_id"], component["data"],
                 lambda target: -target if target < 0 else native_component_ids[target],

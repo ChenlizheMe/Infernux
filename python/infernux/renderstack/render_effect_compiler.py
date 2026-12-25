@@ -260,9 +260,14 @@ class RenderEffectArtifactRegistry:
 
     @classmethod
     def error(cls, path: str = "", guid: str = "") -> str:
-        return cls._failed_sources.get(cls._source_key(path, guid), "") or cls._failed_sources.get(
-            cls._source_key(path, ""), ""
-        )
+        # Animated parameters reach this method every revision. Resolving a
+        # file alias can touch the filesystem even for a packed Player asset.
+        if not cls._failed_sources:
+            return ""
+        identity = str(guid or "").strip()
+        if identity and (error := cls._failed_sources.get(identity)):
+            return error
+        return cls._failed_sources.get(path_key(path), "")
 
     @classmethod
     def invalidate_feature(cls, type_id: str) -> None:

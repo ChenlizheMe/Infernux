@@ -66,6 +66,17 @@ int main()
     } catch (const std::logic_error &) {
     }
 
+    // Rebuilt layouts start with the preceding slice counts. A merge can
+    // exceed 32 bits, but can never request more than the available storage.
+    ContactReportReadbackPrefix rebuilt;
+    rebuilt.Observe(107 + 83, InlineContactReportCapacity);
+    assert(rebuilt.ByteSize(available, recordBytes) == 256 * recordBytes);
+    for (unsigned i = 0; i < 64; ++i)
+        rebuilt.Observe(2, InlineContactReportCapacity);
+    assert(rebuilt.ByteSize(available, recordBytes) == 64 * recordBytes);
+    rebuilt.Observe(uint64_t{UINT32_MAX} + 7, InlineContactReportCapacity);
+    assert(rebuilt.ByteSize(available, recordBytes) == available);
+
     ContactReportReadbackPrefix large;
     assert(large.AcceptSingleSlice(UINT32_MAX, UINT32_MAX, 64 * recordBytes, recordBytes) == 64);
     const auto maxBytes = uint64_t{UINT32_MAX} * recordBytes;

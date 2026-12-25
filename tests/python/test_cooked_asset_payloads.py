@@ -58,6 +58,30 @@ def test_animation_loads_cooked_document(tmp_path, kind):
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("mode", ["absolute", "additive"])
+def test_packed_timeline_preserves_pose_order_precision_and_ids(tmp_path, mode):
+    from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe, INTERP_MODES, encode_timeline
+
+    keys = [TimelineKeyframe(t, [-0.0, i / 3, -i], [i, i + .25, 2.], [1., .375, 5.], curve, f"骨骼 {i}")
+            for i, (t, curve) in enumerate(zip([1., 0., .25, .25, 1.5], INTERP_MODES, strict=True))]
+    timeline = AnimationTimeline("摆臂", 1.5, mode, keys)
+    path = tmp_path / "摆臂.inxtl"
+    payload = encode_timeline(timeline.to_dict())
+    path.write_bytes(payload)
+    loaded = AnimationTimeline.load(str(path))
+    assert loaded.to_dict() == timeline.to_dict()
+    assert encode_timeline(loaded.to_dict()) == payload
+    assert all(loaded.sample(i / 40) == timeline.sample(i / 40) for i in range(61))
+    assert not loaded.save()
+    assert path.read_bytes() == payload
+    for invalid in (payload[:1], payload[:-1], payload + b"x", b"x" + payload[1:], payload[:-1] + b"\xff",
+                    payload[:-81] + struct.pack("<d", float("nan")) + payload[-73:],
+                    payload.replace(b" 1", b" 0")):
+        path.write_bytes(invalid)
+        assert AnimationTimeline.load(str(path)) is None
+    assert AnimationTimeline._from_cooked(encode_timeline(AnimationTimeline().to_dict())) == AnimationTimeline()
+
+
 @pytest.mark.parametrize("player,play", [(True, False), (False, True)])
 def test_material_runtime_changes_and_pending_flush_never_write(tmp_path, monkeypatch, player, play):
     path = tmp_path / "Material.mat"
@@ -170,6 +194,15 @@ def test_existing_effect_artifact_loads_without_compiling_or_writing(tmp_path, m
                             lambda *a, **k: pytest.fail("Player attempted source compilation"))
         effect = AssetManager._load_by_type(str(cooked), RenderEffect)
         assert isinstance(effect, RenderEffect)
+        monkeypatch.setattr(AssetManager, "_get_guid_from_path",
+                            lambda *a: pytest.fail("Cooked effect attempted a reverse path lookup"))
+        monkeypatch.setattr(project_context._context(), "asset_resolver",
+                            lambda guid: str(cooked) if guid == "cooked-effect" else None)
+        monkeypatch.setattr(project_context._context(), "asset_extension_resolver", lambda guid: ".effect")
+        monkeypatch.setattr(AssetManager, "_cache", {})
+        effect = AssetManager.load_by_guid("cooked-effect")
+        assert isinstance(effect, RenderEffect)
+        assert effect.guid == "cooked-effect"
         assert effect.get_float("intensity") == .5
         effect.set_float("intensity", .75)
         effect.flush()

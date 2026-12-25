@@ -124,6 +124,25 @@ def _compile_diagnostics(owner_path):
             if entry.diagnostic_owner == "asset.compile" and entry.diagnostic_key == path_key(owner_path)]
 
 
+def test_script_shader_pairs_publish_without_material_assets(engine, dependency_sources):
+    from test_material_preview_retirement import pump_until
+
+    prefix, create, _ = dependency_sources
+    library, _ = create("Library", ".shaderlib.py", LIBRARY)
+    _, fragment = create("Fragment", ".frag.py", _surface_source(prefix + "Fragment", library=library))
+    _, left = create("Left", ".vert.py", _vertex_source(prefix + "Left"))
+    _, right = create("Right", ".vert.py", _vertex_source(prefix + "Right"))
+    pairs = [(fragment, left), (fragment, right), (fragment, left)]
+    ticket = engine.begin_prepare_linked_shader_programs([], shader_pairs=pairs)
+    pump_until(engine, lambda _: ticket.complete)
+    assert not engine.try_commit_linked_shader_programs(ticket, max_programs=1)
+    assert not ticket.superseded
+    assert engine.try_commit_linked_shader_programs(ticket, max_programs=1)
+    assert ticket.committed
+    with pytest.raises(ValueError, match="fragment and vertex"):
+        engine.begin_prepare_linked_shader_programs([], shader_pairs=[(fragment, "")])
+
+
 def test_linked_preload_uses_cooked_pair_until_imported_source_changes(engine, dependency_sources, monkeypatch):
     from infernux._compiler import shader
     from test_material_preview_retirement import pump_until

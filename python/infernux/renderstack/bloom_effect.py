@@ -35,6 +35,17 @@ class BloomEffect(FullScreenEffect):
             "infernux/post/bloom_composite",
         ]
 
+    def get_pass_parameters(self):
+        # Only max_iterations changes the pyramid topology. Include the
+        # parameterless downsample passes so block indices stay aligned.
+        steps = max(1, min(self.max_iterations, 8)) - 1
+        return (
+            {"threshold": self.threshold, "knee": 0.5, "clamp_max": self.clamp},
+            *({} for _ in range(steps)),
+            *({"scatter": self.scatter} for _ in range(steps)),
+            {"intensity": self.intensity, "tint": tuple(self.tint)},
+        )
+
     def setup_passes(self, graph: "RenderGraph", bus: "ResourceBus") -> None:
         from infernux.rendergraph.graph import Format
 
@@ -42,7 +53,8 @@ class BloomEffect(FullScreenEffect):
         if color_in is None:
             return
 
-        iterations = max(1, min(self.max_iterations, 8))
+        params = self.get_pass_parameters()
+        iterations = len(params) // 2
         _tex = self.get_or_create_texture
         mips = [
             _tex(graph, f"_bloom_mip{i}", format=Format.RGBA16_SFLOAT, size_divisor=2 ** (i + 1))
@@ -50,9 +62,8 @@ class BloomEffect(FullScreenEffect):
         ]
         with graph.add_pass("Bloom_Prefilter") as p:
             p.set_texture("source_tex", color_in)
-            p.set_param("threshold", self.threshold)
-            p.set_param("knee", 0.5)
-            p.set_param("clamp_max", self.clamp)
+            for name, value in params[0].items():
+                p.set_param(name, value)
             p.write_color(mips[0])
             p.fullscreen_quad("infernux/post/bloom_prefilter")
 
@@ -63,13 +74,13 @@ class BloomEffect(FullScreenEffect):
                 p.fullscreen_quad("infernux/post/bloom_downsample")
 
         bloom = mips[-1]
-        for i in reversed(range(iterations - 1)):
+        for i, up_params in zip(reversed(range(iterations - 1)), params[iterations:-1], strict=True):
             upsampled = _tex(graph, f"_bloom_up{i}", format=Format.RGBA16_SFLOAT, size_divisor=2 ** (i + 1))
             with graph.add_pass(f"Bloom_Up{i + 1}") as p:
                 p.set_texture("source_tex", bloom)
                 p.set_texture("destination_tex", mips[i])
                 p.write_color(upsampled)
-                p.set_param("scatter", self.scatter)
+                p.set_param("scatter", up_params["scatter"])
                 p.fullscreen_quad("infernux/post/bloom_upsample")
             bloom = upsampled
 
@@ -80,8 +91,8 @@ class BloomEffect(FullScreenEffect):
             p.set_texture("bloom_tex", bloom)
             p.set_texture("scene_color", color_in)
             p.write_color(color_out)
-            p.set_param("intensity", self.intensity)
-            p.set_param("tint", tuple(self.tint))
+            for name, value in params[-1].items():
+                p.set_param(name, value)
             p.fullscreen_quad("infernux/post/bloom_composite")
 
         bus.set("color", color_out)

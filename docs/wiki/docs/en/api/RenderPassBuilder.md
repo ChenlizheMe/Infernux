@@ -10,12 +10,11 @@ Fluent builder for constructing a render pass.
 
 <!-- USER CONTENT START --> description
 
-For a fullscreen effect, `set_buffer("values", graph.import_buffer("values", gpu_buffer))`
-binds an open `inx.buffer(..., dtype="uint32", device="gpu")` to a shader
-`Resources { BufferUInt values }` declaration. Shader resources and the pass's
-`set_texture()`/`set_buffer()` calls must have the same order. In GLSL, read
-`values.data[index]`. This declares a fragment-stage storage read in the same
-render graph; the buffer remains owned by the existing compute runtime.
+**Bind a GPU buffer to a fullscreen effect**
+
+In a `shader.fullscreen` subclass in a `.frag.py` asset, declare `values = shader.input("Values", shader.Buffer[shader.uint])`. Read an element with `self.values[index]` inside `main`.
+
+Call `render_pass.set_buffer("values", graph.import_buffer("source_values", gpu_buffer))`. The first argument matches the shader field `values`. The name `source_values` identifies the graph resource. The pass declares a fragment storage read. Keep the buffer alive until the draw finishes. See [Shader](Shader.md) and [RenderGraph](RenderGraph.md).
 
 <!-- USER CONTENT END -->
 

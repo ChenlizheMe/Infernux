@@ -4,7 +4,7 @@ import os
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import spec_from_file_location
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Protocol
@@ -13,10 +13,12 @@ from infernux._source_kinds import is_gpu_source
 from infernux.engine.path_utils import (
     is_lexical_path_within,
     is_path_within,
+    lexical_path_key,
     portable_path,
     portable_relative_path,
     relative_path,
     resolved_path,
+    same_path,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +76,10 @@ class ProjectContext:
     content_imports: Optional[_RuntimeContentImports] = None
     guid_manifest: Optional[dict] = None
     guid_manifest_loaded: bool = False
+    render_script_index: Optional[dict] = None
+    player_script_roots: tuple[str, ...] = ()
+    player_bytecode_roots: tuple[str, ...] = ()
+    player_bytecode_paths: dict[str, str] = field(default_factory=dict)
     package_registry_cache: tuple[str, tuple, _PackageRegistryIndex] | None = None
     package_registry_reads: Optional["FileReadCache"] = None
     package_layout_reads: Optional["FileReadCache"] = None
@@ -97,8 +103,35 @@ def set_project_root(path: Optional[str]) -> None:
     _context().asset_extension_resolver = None
     _context().guid_manifest = None
     _context().guid_manifest_loaded = False
+    _context().render_script_index = None
+    _context().player_script_roots = ()
+    _context().player_bytecode_roots = ()
+    _context().player_bytecode_paths.clear()
     from .script_source import track_preload_sources
     track_preload_sources()
+
+
+def set_render_script_index(index: Optional[dict]) -> None:
+    """Bind the cooked declaration index for this project, including an empty index."""
+    if index is not None:
+        if not isinstance(index, dict):
+            raise ValueError("Player render_script_index must be an object")
+        for path, row in index.items():
+            if (not isinstance(path, str) or not path.endswith(".pyc") or "\\" in path or ":" in path
+                    or any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise ValueError(f"Invalid Player render script path: {path!r}")
+            if (not isinstance(row, dict) or not isinstance(row.get("effect"), bool)
+                    or not isinstance(row.get("classes"), list)
+                    or not all(isinstance(entry, (list, tuple)) and len(entry) == 2
+                               and isinstance(entry[0], str) and isinstance(entry[1], (list, tuple))
+                               and all(isinstance(base, str) for base in entry[1])
+                               for entry in row["classes"])):
+                raise ValueError(f"Invalid Player render declarations for {path!r}")
+    _context().render_script_index = index
+
+
+def get_render_script_index() -> Optional[dict]:
+    return _context().render_script_index
 
 
 def set_runtime_asset_resolver(
@@ -292,7 +325,8 @@ def get_assets_root() -> Optional[str]:
     if not _context().root:
         return None
     assets_root = os.path.join(_context().root, "Assets")
-    if os.path.isdir(assets_root):
+    # A cooked project can have an entirely virtual Assets directory.
+    if _context().render_script_index is not None or os.path.isdir(assets_root):
         return assets_root
     return None
 
@@ -300,13 +334,78 @@ def get_assets_root() -> Optional[str]:
 def get_project_script_roots(project_root: Optional[str] = None) -> tuple[str, ...]:
     """Return the authoritative Editor source roots for one project."""
 
-    root = resolved_path(project_root) if project_root else _context().root
+    context = _context()
+    current = not project_root or project_root == context.root
+    if current and context.player_script_roots:
+        return context.player_script_roots
+    root = context.root if current else resolved_path(project_root)
     if not root:
         return ()
-    return (
+    roots = (
         resolved_path(os.path.join(root, "Assets")),
         resolved_path(os.path.join(root, "Packages")),
     )
+    # Only the mounted Player generation has immutable import roots. Editor
+    # folders and live mod roots may be relinked while the project is open.
+    if current and root == os.environ.get("_INFERNUX_PLAYER_VFS_PROJECT_ROOT"):
+        context.player_script_roots = roots
+        # Inherited engine methods share the Player's read-only runtime
+        # package. Cache its canonical paths without adding it to the project
+        # script search path or changing how project methods are classified.
+        runtime = os.environ.get("_INFERNUX_PLAYER_RUNTIME_ROOT")
+        context.player_bytecode_roots = roots
+        if runtime:
+            package = resolved_path(os.path.join(runtime, "infernux"))
+            context.player_bytecode_roots += (package,)
+            # The Windows host may import via an extended-length path even
+            # when its runtime setting uses a normal drive letter.
+            imported = os.path.dirname(os.path.dirname(__file__))
+            if imported != package and same_path(imported, package):
+                context.player_bytecode_roots += (imported,)
+    return roots
+
+
+def _script_path(path: str) -> str:
+    """Reuse the resolved identity only for bytecode inside a fixed Player generation."""
+    context = _context()
+    if not context.player_bytecode_roots or not isinstance(path, str) or not path.endswith(".pyc"):
+        return resolved_path(path)
+    # The script GUID map uses portable separators. Keep the exact spelling
+    # check below so relative paths, .. components and aliases remain uncached.
+    if os.altsep:
+        path = path.replace(os.altsep, os.sep)
+    known = context.player_bytecode_paths.get(path)
+    if known is not None:
+        return known
+    if path.startswith(context.player_script_roots[0] + os.sep):
+        from .platform_player_bootstrap import is_canonical_mounted_script
+
+        if is_canonical_mounted_script(path):
+            context.player_bytecode_paths[path] = path
+            return path
+    canonical = resolved_path(path)
+    # Relative names, live Mods and paths through external aliases can be
+    # retargeted independently of the Player's staged Assets and Packages.
+    if canonical == path and any(is_lexical_path_within(path, root) for root in context.player_bytecode_roots):
+        context.player_bytecode_paths[path] = canonical
+    return canonical
+
+
+def script_path_key(path: str) -> str:
+    return lexical_path_key(_script_path(path))
+
+
+def _is_engine_package_source(path, package_roots):
+    """Use the same resolved Player identity for discovery, declaration and execution."""
+    candidate = _script_path(path)
+    fixed = _context().player_bytecode_roots
+    for root in package_roots:
+        # Live package roots and links can change between imports. Only the
+        # exact roots established by this Player mount have fixed identities.
+        parent = root if root in fixed else resolved_path(root)
+        if is_lexical_path_within(candidate, parent, allow_root=False):
+            return True
+    return False
 
 
 def is_plugin_page_path(project_relative_path: str) -> bool:
@@ -345,7 +444,7 @@ def package_script_reference(path: str, project_root: Optional[str] = None) -> s
     roots = get_project_script_roots(project_root)
     if len(roots) != 2:
         return ""
-    package_root, role, _ = _resolved_package_script_layout(resolved_path(path), roots[1], project_root)
+    package_root, role, _ = _resolved_package_script_layout(_script_path(path), roots[1], project_root)
     if not package_root or not role:
         return ""
     return relative_path(package_root, roots[1], resolve=False).strip("/")
@@ -360,7 +459,7 @@ def _package_script_layout(
     roots = get_project_script_roots(project_root)
     if len(roots) != 2:
         return "", "", ""
-    return _resolved_package_script_layout(resolved_path(path), roots[1], project_root)
+    return _resolved_package_script_layout(_script_path(path), roots[1], project_root)
 
 
 def _resolved_package_script_layout(
@@ -565,7 +664,7 @@ def release_preload_python_libraries(owner: str) -> None:
 
 def is_preload_python_library(path: str) -> bool:
     """Return whether a library root or source is owned by a live preload."""
-    return bool(_preload_python_libraries) and _is_preload_source(resolved_path(path))
+    return bool(_preload_python_libraries) and _is_preload_source(_script_path(path))
 
 
 def _is_preload_source(candidate: str) -> bool:
@@ -614,7 +713,7 @@ def _is_script_in_domain(
     roots = get_project_script_roots(project_root) if source_roots is None else source_roots
     if not roots:
         return False
-    candidate = resolved_path(path)
+    candidate = _script_path(path)
     if exclude_preloads and _preload_python_libraries and _is_preload_source(candidate):
         return False
     if host_source and is_lexical_path_within(candidate, roots[0], allow_root=False):
@@ -782,6 +881,13 @@ def temporary_script_import_paths(path: Optional[str]) -> Iterator[None]:
         sys.path = old_path
 
 
+def script_file_exists(path: str) -> bool:
+    if '_INFERNUX_PLAYER_VFS_PROJECT_ROOT' in os.environ and os.fspath(path).endswith('.pyc'):
+        from .platform_player_bootstrap import project_file_exists
+        return project_file_exists(path)
+    return os.path.isfile(path)
+
+
 def resolve_script_path(path: Optional[str]) -> Optional[str]:
     """Resolve a possibly relative script path to an absolute path.
 
@@ -792,18 +898,15 @@ def resolve_script_path(path: Optional[str]) -> Optional[str]:
     """
     if not path:
         return path
-    if os.path.isabs(path):
-        resolved = resolved_path(path)
-    elif _context().root:
-        resolved = resolved_path(os.path.join(_context().root, path))
-    else:
-        resolved = resolved_path(path)
+    if not os.path.isabs(path) and _context().root:
+        path = os.path.join(_context().root, path)
+    resolved = _script_path(path)
 
     # Fallback: .py → .pyc for packaged builds
-    if not os.path.exists(resolved) and resolved.endswith('.py'):
+    if resolved.endswith('.py') and not os.path.exists(resolved):
         pyc = resolved + 'c'
-        if os.path.exists(pyc):
-            return resolved_path(pyc)
+        if script_file_exists(pyc):
+            return _script_path(pyc)
     return resolved
 
 

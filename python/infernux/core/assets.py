@@ -31,7 +31,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Type
 
 from infernux.core.material import Material
 from infernux.core.texture import Texture
@@ -43,6 +44,7 @@ from infernux.core.asset_editor_hooks import asset_editor_observer
 from infernux.core.document_store import PathWriteScope
 from infernux._source_kinds import is_gpu_source, is_host_python_source, source_extension
 from infernux.core.asset_types import (
+    SpriteFrame, TextureType,
     IMAGE_EXTENSIONS, SHADER_EXTENSIONS, SHADER_DEPENDENCY_EXTENSIONS,
     SHADER_SOURCE_EXTENSIONS, MATERIAL_EXTENSIONS, AUDIO_EXTENSIONS,
     MESH_EXTENSIONS, FONT_EXTENSIONS,
@@ -172,6 +174,15 @@ class AssetFile:
         return self.read_bytes().decode(encoding)
 
 
+@dataclass(frozen=True, slots=True)
+class _SpriteSheet:
+    revision: tuple[int, int]
+    width: int
+    height: int
+    frames: tuple[SpriteFrame, ...]
+    by_id: Mapping[str, SpriteFrame]
+
+
 class _AssetReferenceRevision:
     """The cache generation shared by live references to one asset GUID."""
 
@@ -202,6 +213,7 @@ class AssetManager:
     # _cache keeps weak references to externally owned textures.
     _MAX_TEXTURE_CACHE_ENTRIES: int = 256
     _texture_cache: Dict[str, Any] = OrderedDict()
+    _sprite_sheets: OrderedDict[str, _SpriteSheet] = OrderedDict()
 
     # Defer native texture eviction until after drawing.
     # ImGui callbacks can apply import settings while scene updates or
@@ -427,7 +439,7 @@ class AssetManager:
                 elif resolved_type is AnimationClip3D and "::subanim:" in path:
                     asset = AnimationClip3D._load_imported_guid(guid, path, cls.require_asset_database())
                 else:
-                    asset = cls._load_by_type(path, resolved_type)
+                    asset = cls._load_by_type(path, resolved_type, guid=guid)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             error = f"Runtime load failed: {exc}"
             if player:
@@ -626,6 +638,37 @@ class AssetManager:
         return revision
 
     @classmethod
+    def _sprite_sheet(cls, guid: str) -> _SpriteSheet | None:
+        """Share validated frame tables, never a renderer's selection or material."""
+        from infernux.lib import AssetDependencyGraph
+        from infernux.core.asset_types import TextureImportSettings, read_asset_metadata
+
+        database = cls.require_asset_database()
+        revision = (database.catalog_generation, AssetDependencyGraph.instance().get_content_revision(guid))
+        sheets = cls._sprite_sheets
+        sheet = sheets.get(guid)
+        if sheet is not None and sheet.revision == revision:
+            sheets.move_to_end(guid)
+            return sheet
+        path = database.get_path_from_guid(guid)
+        if not path:
+            return None
+        metadata = read_asset_metadata(path, guid=guid)
+        if metadata is None:
+            return None
+        settings = TextureImportSettings.from_dict(metadata)
+        frames = tuple(settings.sprite_frames) if settings.texture_type is TextureType.SPRITE else ()
+        sheet = _SpriteSheet(
+            revision, int(metadata.get("width", 0)), int(metadata.get("height", 0)),
+            frames, MappingProxyType({frame.stable_id: frame for frame in frames}),
+        )
+        sheets[guid] = sheet
+        sheets.move_to_end(guid)
+        if len(sheets) > cls._MAX_TEXTURE_CACHE_ENTRIES:
+            sheets.popitem(last=False)
+        return sheet
+
+    @classmethod
     def invalidate(cls, guid: str) -> None:
         """Invalidate a cached asset (e.g. on file change).
 
@@ -634,6 +677,7 @@ class AssetManager:
         """
         cls._cache.pop(guid, None)
         cls._texture_cache.pop(guid, None)
+        cls._sprite_sheets.pop(guid, None)
         revision = cls._reference_revisions.pop(guid, None)
         if revision is not None:
             revision.current = False
@@ -650,6 +694,7 @@ class AssetManager:
         """Clear all cached assets."""
         cls._cache.clear()
         cls._texture_cache.clear()
+        cls._sprite_sheets.clear()
         for revision in cls._reference_revisions.values():
             revision.current = False
         cls._reference_revisions.clear()
@@ -2710,8 +2755,8 @@ class AssetManager:
         return None
 
     @classmethod
-    def _load_by_type(cls, path: str, asset_type: Optional[Type]) -> Optional[Any]:
-        """Load an asset given its path and resolved type."""
+    def _load_by_type(cls, path: str, asset_type: Optional[Type], *, guid: str = "") -> Optional[Any]:
+        """Keep the catalog identity when a GUID resolved to a cooked path."""
         from infernux.core.render_texture import RenderTexture
         if asset_type is Mesh:
             return Mesh.load(path)
@@ -2722,7 +2767,7 @@ class AssetManager:
         # Shader is a static utility — return a ShaderAssetInfo descriptor instead
         if asset_type is Shader:
             from infernux.core.asset_types import ShaderAssetInfo
-            guid = cls._get_guid_from_path(path) or ""
+            guid = guid or cls._get_guid_from_path(path) or ""
             return ShaderAssetInfo.from_path(path, guid=guid)
         if asset_type is AudioClip:
             return AudioClip.load(path)
@@ -2751,7 +2796,7 @@ class AssetManager:
                     RenderEffectArtifactRegistry,
                 )
 
-                guid = cls._get_guid_from_path(path) or ""
+                guid = guid or cls._get_guid_from_path(path) or ""
                 from infernux.application import Application
 
                 artifact = None
@@ -2785,7 +2830,7 @@ class AssetManager:
             try:
                 from infernux.particle.artifact import ParticleArtifactRegistry
 
-                guid = cls._get_guid_from_path(path) or ""
+                guid = guid or cls._get_guid_from_path(path) or ""
                 ParticleArtifactRegistry.compile_path(path, guid=guid)
                 cls._publish_compile_diagnostic(path)
                 return ParticleGraphAsset.load(path)

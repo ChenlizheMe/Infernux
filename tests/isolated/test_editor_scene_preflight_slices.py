@@ -55,6 +55,35 @@ def test_ready_mesh_publishes_while_shader_and_audio_are_loading(monkeypatch):
     assert publications == ['Mesh', 'Shader', 'Material', 'Audio']
 
 
+def test_component_imports_yield_and_cancel_before_document_construction(monkeypatch):
+    from infernux.components import value_ownership
+    from infernux.engine import runtime_worlds
+
+    clock = Clock()
+    imported = []
+
+    def load_module(name):
+        imported.append(name)
+        clock.work(.004)
+
+    world = S(modules=S(import_module=load_module))
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime_worlds, "current_world_runtime", lambda: world)
+    monkeypatch.setattr(value_ownership, "value_world", lambda *_: nullcontext())
+    monkeypatch.setattr(value_ownership, "scene_owner", lambda *_: 0)
+    load = runtime.SceneDocumentTransaction(S(), document={"objects": []}, native_engine=S(has_renderer=True))
+    load.start(preload_modules=("Actors", "Actors", "Landscape", "Unused"))
+    load._state = runtime.SceneDocumentTransactionState.RESOURCES_READY
+    assert not imported
+    assert not load.poll()
+    assert imported == ["Actors"]
+    assert not load.poll()
+    assert imported == ["Actors", "Landscape"]
+    assert load.cancel()
+    assert load.poll()
+    assert imported == ["Actors", "Landscape"]
+
+
 def test_unchanged_disk_scene_yields_python_preflight_and_cancel_closes_cursor(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(runtime, 'time', clock)

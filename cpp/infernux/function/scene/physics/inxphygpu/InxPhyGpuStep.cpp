@@ -18,7 +18,10 @@ uint32_t InxPhyGpuCollisionCapacity::SceneImpactCapacity(const InxPhyGpuModel &m
         if (row[2] != 0 && ++sources == 8u)
             break;
     }
-    return sources ? std::max(6u, 4u * sources) * scale : 0u;
+    // Bound the unrolled schedule by actual rounds, including when a
+    // larger scale survives a change in the number of continuous bodies.
+    constexpr uint32_t maxRounds = INX_CCD_MAX_ROUNDS;
+    return sources ? std::min(maxRounds, std::max(6u, 4u * sources) * scale) : 0u;
 }
 
 namespace

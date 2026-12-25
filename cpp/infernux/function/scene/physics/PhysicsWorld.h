@@ -323,7 +323,7 @@ class PhysicsWorld
     [[nodiscard]] std::pair<uint32_t, std::shared_ptr<rhi::PreparedComputeBatch>>
     PrepareCoreScenePrograms(bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
     void LoadGpuProgramArchive(const std::string &path);
-    void PrepareStartupGpuPrograms();
+    void PrepareStartupGpuPrograms(const std::string &path);
     bool PollStartupGpuPrograms();
     /// Settle the admitted physical prefix and zero-dt authors without consuming Fixed.
     [[nodiscard]] bool ServicePausedAuthorPresentation();
@@ -930,6 +930,7 @@ class PhysicsWorld
     void EnrollHotTrackedJoint(PhysicsDomain &domain, uint64_t jointId) const;
     bool HasDomainControl(PhysicsDomain &domain) const;
     bool HasDomainControl(PhysicsDomain &domain, bool poseOnly) const;
+    bool HasPendingSceneControl(PhysicsDomain &domain) const;
     void CompleteDomainStep(PhysicsDomain &domain);
     void RegisterDomain(PhysicsDomain &domain);
     void EnsureCpuReady(PhysicsDomain &domain);
@@ -1057,6 +1058,8 @@ class PhysicsWorld
     std::thread::id m_ownerThreadId{};
     std::unique_ptr<CpuServices> m_cpuServices;
     std::unique_ptr<rhi::ComputeHost> m_gpuHost;
+    struct StartupGpuArchive;
+    std::shared_ptr<StartupGpuArchive> m_startupGpuArchive;
     std::shared_ptr<rhi::PreparedComputeBatch> m_startupGpuPrograms;
     FrameWorkOwner *m_gpuWork = nullptr;
     std::unique_ptr<GpuPublicationReader> m_gpuPublicationReader;

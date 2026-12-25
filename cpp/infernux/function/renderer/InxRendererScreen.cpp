@@ -131,6 +131,14 @@ GameScreenOutputStatus InxRenderer::GetGameScreenOutputStatus(uint64_t worldId) 
                        : worldId == SceneManager::Instance().AuthoringWorld().id ? bridge.AcquirePreparedGameFrame()
                                                                                  : nullptr;
     result.sourcePublished = frame && frame->WorldId() == worldId;
+    if (result.sourcePublished && !runtime) {
+        // A scene can commit between extraction and the GUI poll. The previous
+        // scene's lack of a camera says nothing about the incoming scene.
+        const auto *active = SceneManager::Instance().AuthoringWorld().scenes.active;
+        result.sourcePublished =
+            frame->ActiveSceneId() == (active ? active->GetWorldId() : 0) &&
+            frame->ActiveSceneRevision() == (active ? active->GetTemporalDiscontinuityRevision() : 0);
+    }
     result.hasScreenCamera =
         runtime ? runtime->HasScreenViews()
                 : result.sourcePublished &&
@@ -202,7 +210,7 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
     const auto &seed = completedSample ? completedSample : (fallback ? fallback : output->lastAccepted);
     if (!seed)
         return 0;
-    return m_gui->PublishLiveImageForImGui(
+    output->liveGuiTextureId = m_gui->PublishLiveImageForImGui(
         "GameScreenLive/" + std::to_string(worldId), seed->image->sampledColor,
         [this, worldId]() -> InxGUI::FrameImage {
             const auto output = GameScreens().Find(worldId);
@@ -237,6 +245,7 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
                 return {output->front->generation, output->front->sequence};
             return {};
         });
+    return output->liveGuiTextureId;
 }
 
 bool InxRenderer::IsGamePresentationReady() const

@@ -697,7 +697,14 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
             }
             Rigidbody *body = cache.bodies[idx];
             const ObjectHandle &expectedHandle = cache.handles[idx];
-            if (!cache.isDirectNative[idx]) {
+            if (cache.isDirectNative[idx]) {
+                // A Python wrapper address can be reused while the old body
+                // is still alive. Check the current binding as well.
+                if (py::cast<Rigidbody *>(py::handle(item)) != body) {
+                    hit = false;
+                    break;
+                }
+            } else {
                 PyObject **dictPtr = _PyObject_GetDictPtr(item);
                 PyObject *borrowed = (dictPtr && *dictPtr) ? PyDict_GetItem(*dictPtr, attrName) : nullptr;
                 if (!borrowed || borrowed == Py_None || !py::isinstance<ObjectHandle>(py::handle(borrowed))) {
@@ -720,14 +727,19 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
     }
 
     if (hit) {
+        std::optional<std::vector<const PhysicsBodyMotionState *>> states;
         try {
-            if (auto states = physics.ReadPreparedRigidbodyStates(cache.selection))
-                return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+            states = physics.ReadPreparedRigidbodyStates(cache.selection);
+        } catch (const std::invalid_argument &) {
+            // The wrapper may outlive its previous world or body registration.
+            hit = false;
+        }
+        if (states)
+            return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+        if (hit) {
             const auto batch =
                 physics.GatherRigidbodyStates(cache.bodies, static_cast<PhysicsStateFields>(mask), false, true);
             return writer.Write(batch.states);
-        } catch (...) {
-            hit = false;
         }
     }
 
@@ -745,22 +757,23 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
         sources.emplace_back(handle);
     }
     const auto bodies = ResolveRigidbodyStateSources(sources);
-    const auto batch = physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true);
-
-    try {
-        cache.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
-        cache.wrapperPtrs.assign(items, items + count);
-        cache.wrapperTypes = std::move(wrapperTypes);
-        cache.isDirectNative = std::move(isDirectNative);
-        cache.handles = std::move(handles);
-        cache.bodies = bodies;
-        cache.selectedFields = selectedFields;
-        cache.mask = mask;
-        cache.explicitFields = explicitFields;
-    } catch (...) {
-        cache = {};
-    }
-    return writer.Write(batch.states);
+    // A changing contact subset can still be fully present in this tick's
+    // observation. Sequence identity only controls reuse of the row mapping.
+    CachedRigidbodySequenceSelection next;
+    next.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+    next.wrapperPtrs.assign(items, items + count);
+    next.wrapperTypes = std::move(wrapperTypes);
+    next.isDirectNative = std::move(isDirectNative);
+    next.handles = std::move(handles);
+    next.bodies = bodies;
+    next.selectedFields = selectedFields;
+    next.mask = mask;
+    next.explicitFields = explicitFields;
+    cache = std::move(next);
+    if (auto states = physics.ReadPreparedRigidbodyStates(cache.selection))
+        return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+    return writer.Write(
+        physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true).states);
 }
 
 struct PreparedRigidbodyStateRead
@@ -938,10 +951,23 @@ void WriteRigidbodyStateBuffers(const std::vector<RigidbodyStateSource> &sources
     (void)PhysicsWorld::Instance().GatherRigidbodyStates(bodies, PhysicsStateFields::All, false, true, exports);
 }
 
-py::dict GetContactEvents()
+py::dict GetContactEvents(double minRelativeSpeed)
 {
+    if (!std::isfinite(minRelativeSpeed) || minRelativeSpeed < 0.0)
+        throw py::value_error("min_relative_speed must be finite and non-negative");
     const auto &events = PhysicsWorld::Instance().GetContactEvents();
-    const py::ssize_t count = static_cast<py::ssize_t>(events.size());
+    // A consumer interested in moving contacts should not have to marshal
+    // the resting manifold. Preserve the published stream for other readers.
+    std::vector<const ContactEvent *> moving;
+    if (minRelativeSpeed > 0.0) {
+        const double limit = minRelativeSpeed * minRelativeSpeed;
+        for (const auto &event : events) {
+            const glm::dvec3 v(event.relativeVelocity);
+            if (glm::dot(v, v) >= limit)
+                moving.push_back(&event);
+        }
+    }
+    const py::ssize_t count = static_cast<py::ssize_t>(minRelativeSpeed > 0.0 ? moving.size() : events.size());
     py::array_t<uint8_t> type(count);
     py::array_t<uint32_t> bodyIds({count, py::ssize_t(2)});
     py::array_t<uint32_t> subShapeIds({count, py::ssize_t(2)});
@@ -957,8 +983,21 @@ py::dict GetContactEvents()
     auto normals = contactNormals.mutable_unchecked<2>();
     auto velocities = relativeVelocities.mutable_unchecked<2>();
     auto separations = contactSeparations.mutable_unchecked<1>();
+    py::array_t<uint64_t> colliderIds({count, py::ssize_t(2)}), colliderGenerations({count, py::ssize_t(2)});
+    py::array_t<uint32_t> substeps(count), features(count);
+    auto colliders = colliderIds.mutable_unchecked<2>();
+    auto generations = colliderGenerations.mutable_unchecked<2>();
+    auto steps = substeps.mutable_unchecked<1>();
+    auto featureValues = features.mutable_unchecked<1>();
     for (py::ssize_t index = 0; index < count; ++index) {
-        const auto &event = events[static_cast<size_t>(index)];
+        const auto row = static_cast<size_t>(index);
+        const auto &event = minRelativeSpeed > 0.0 ? *moving[row] : events[row];
+        colliders(index, 0) = event.colliderIdA;
+        colliders(index, 1) = event.colliderIdB;
+        generations(index, 0) = event.colliderGenerationA;
+        generations(index, 1) = event.colliderGenerationB;
+        steps(index) = event.substep;
+        featureValues(index) = event.feature;
         eventTypes(index) = static_cast<uint8_t>(event.type);
         separations(index) = event.contactSeparation;
         bodies(index, 0) = event.bodyIdA;
@@ -972,21 +1011,6 @@ py::dict GetContactEvents()
         }
     }
 
-    py::array_t<uint64_t> colliderIds({count, py::ssize_t(2)}), colliderGenerations({count, py::ssize_t(2)});
-    py::array_t<uint32_t> substeps(count), features(count);
-    auto colliders = colliderIds.mutable_unchecked<2>();
-    auto generations = colliderGenerations.mutable_unchecked<2>();
-    auto steps = substeps.mutable_unchecked<1>();
-    auto featureValues = features.mutable_unchecked<1>();
-    for (py::ssize_t index = 0; index < count; ++index) {
-        const auto &record = events[static_cast<size_t>(index)];
-        colliders(index, 0) = record.colliderIdA;
-        colliders(index, 1) = record.colliderIdB;
-        generations(index, 0) = record.colliderGenerationA;
-        generations(index, 1) = record.colliderGenerationB;
-        steps(index) = record.substep;
-        featureValues(index) = record.feature;
-    }
     const auto identity = PhysicsWorld::Instance().GetContactStreamIdentity();
     py::dict result;
     result["world_id"] = identity.worldId;
@@ -2242,9 +2266,7 @@ void RegisterPhysicsBindings(py::module_ &m)
 
     py::class_<PhysicsWorld, std::unique_ptr<PhysicsWorld, py::nodelete>>(m, "Physics")
         .def_static("_prepare_startup_gpu_programs", [](const std::string &archive) {
-            auto &world = PhysicsWorld::Instance();
-            world.LoadGpuProgramArchive(archive);
-            world.PrepareStartupGpuPrograms();
+            PhysicsWorld::Instance().PrepareStartupGpuPrograms(archive);
         }, py::arg("archive"))
         .def_static("_poll_startup_gpu_programs", [] {
             return PhysicsWorld::Instance().PollStartupGpuPrograms();
@@ -2430,7 +2452,7 @@ void RegisterPhysicsBindings(py::module_ &m)
             },
             "enabled"_a, "include_triggers"_a = false,
             "Enable the resolved fixed-step contact stream for custom solvers")
-        .def_static("get_contact_events", &GetContactEvents,
+        .def_static("get_contact_events", &GetContactEvents, "min_relative_speed"_a = 0.0,
                     "Return resolved contact events from the most recent completed fixed step")
         .def_static(
             "set_contact_impulse_stream_enabled",

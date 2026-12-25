@@ -22,6 +22,19 @@ namespace infernux
 
 namespace
 {
+struct RequiredMeshScope
+{
+    explicit RequiredMeshScope(bool &flag) : only(flag), previous(std::exchange(flag, true))
+    {
+    }
+    ~RequiredMeshScope()
+    {
+        only = previous;
+    }
+    bool &only;
+    bool previous;
+};
+
 bool IsPackagedPlayerRuntime()
 {
     const char *playerMode = std::getenv("_INFERNUX_PLAYER_MODE");
@@ -84,15 +97,7 @@ bool InxVkCoreModular::AdvanceRequiredViewResources(const std::function<FrameGpu
     const auto required = [this](const auto &entry) { return entry.second.requiredFrame == m_ensureFrameCounter; };
     bool pending = false;
     if (std::any_of(m_pendingSharedMeshBuffers.begin(), m_pendingSharedMeshBuffers.end(), required)) {
-        struct RequiredScope
-        {
-            bool &only;
-            ~RequiredScope()
-            {
-                only = false;
-            }
-        } scope{m_requiredMeshOnly};
-        m_requiredMeshOnly = true;
+        const RequiredMeshScope scope(m_requiredMeshOnly);
         // Only meshes needed by a view on the previous opportunity are required here.
         (void)m_frameWorkOwner->AdvanceRequired(m_meshWorkSource, gpuAvailability);
         pending = std::any_of(m_pendingSharedMeshBuffers.begin(), m_pendingSharedMeshBuffers.end(), required);
@@ -294,6 +299,18 @@ bool InxVkCoreModular::QueueSharedMeshUpload(const SharedMeshKey &key, const std
     return true;
 }
 
+void InxVkCoreModular::PrefetchMeshes(const std::vector<std::string> &guids)
+{
+    // Queue immutable geometry only. No fake visible object, no synchronous
+    // submission. First use promotes the same pending tickets to required.
+    auto &registry = AssetRegistry::Instance();
+    for (const auto &guid : guids) {
+        if (guid.empty() || !registry.IsLoaded(guid))
+            continue;
+        QueueAssetMeshView(guid, registry.GetAssetVersion(guid), MeshGeometryView::MergedModelSpace);
+    }
+}
+
 void InxVkCoreModular::QueueHierarchyCompanionView(const std::string &assetGuid, uint64_t runtimeVersion,
                                                    MeshGeometryView currentView)
 {
@@ -302,7 +319,12 @@ void InxVkCoreModular::QueueHierarchyCompanionView(const std::string &assetGuid,
     const MeshGeometryView companionView = currentView == MeshGeometryView::MergedModelSpace
                                                ? MeshGeometryView::NodeLocal
                                                : MeshGeometryView::MergedModelSpace;
-    const AssetMeshViewIdentity identity{assetGuid, runtimeVersion, companionView};
+    QueueAssetMeshView(assetGuid, runtimeVersion, companionView);
+}
+
+void InxVkCoreModular::QueueAssetMeshView(const std::string &assetGuid, uint64_t runtimeVersion, MeshGeometryView view)
+{
+    const AssetMeshViewIdentity identity{assetGuid, runtimeVersion, view};
     if (const auto known = m_assetMeshViewKeys.find(identity); known != m_assetMeshViewKeys.end()) {
         if (m_sharedMeshBuffers.find(known->second) != m_sharedMeshBuffers.end() ||
             m_pendingSharedMeshBuffers.find(known->second) != m_pendingSharedMeshBuffers.end())
@@ -312,22 +334,22 @@ void InxVkCoreModular::QueueHierarchyCompanionView(const std::string &assetGuid,
     auto &registry = AssetRegistry::Instance();
     if (!registry.IsLoaded(assetGuid) || registry.GetAssetVersion(assetGuid) != runtimeVersion)
         return;
-    const uint8_t companionBit = companionView == MeshGeometryView::MergedModelSpace ? uint8_t{1} : uint8_t{2};
-    if ((registry.GetMeshGpuViewResidencyMask(assetGuid, runtimeVersion) & companionBit) != 0)
+    const uint8_t viewBit = view == MeshGeometryView::MergedModelSpace ? uint8_t{1} : uint8_t{2};
+    if ((registry.GetMeshGpuViewResidencyMask(assetGuid, runtimeVersion) & viewBit) != 0)
         return;
     const auto mesh = registry.GetAsset<InxMesh>(assetGuid);
     if (!mesh)
         return;
     const auto source = mesh->GetModelSourceGeometry();
-    if (!source)
+    if (!source && view == MeshGeometryView::NodeLocal)
         return;
-    const auto geometry = companionView == MeshGeometryView::NodeLocal ? source : mesh->GetGeometrySnapshot();
+    const auto geometry = view == MeshGeometryView::NodeLocal ? source : mesh->GetGeometrySnapshot();
     if (!geometry || geometry->vertices.empty() || geometry->indices.empty())
-        throw std::logic_error("Hierarchical model CPU geometry was released before both GPU views became resident");
+        throw std::logic_error("Mesh geometry is unavailable before GPU publication");
     const MeshIndexFormat format =
         ResolveMeshIndexFormat(mesh->GetIndexFormat(), geometry->vertices.size(), geometry->indices);
-    const SharedMeshKey key{
-        assetGuid, 0, runtimeVersion, geometry->vertices.size(), geometry->indices.size(), format, companionView};
+    const SharedMeshKey key{assetGuid, 0,   runtimeVersion, geometry->vertices.size(), geometry->indices.size(),
+                            format,    view};
     (void)QueueSharedMeshUpload(key, geometry->vertices, geometry->indices, geometry);
 }
 
@@ -468,8 +490,23 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
         if (sharedKey.IsRegistryAsset())
             QueueHierarchyCompanionView(assetGuid, runtimeVersion, geometryView);
     }
-    if (auto pending = m_pendingSharedMeshBuffers.find(sharedKey); pending != m_pendingSharedMeshBuffers.end())
+    if (auto pending = m_pendingSharedMeshBuffers.find(sharedKey); pending != m_pendingSharedMeshBuffers.end()) {
+        const bool firstDemand = pending->second.requiredFrame != m_ensureFrameCounter;
         pending->second.requiredFrame = m_ensureFrameCounter;
+        // One-off mesh revisions are staged, not vkCmdUpdateBuffer commands.
+        // Let a bounded vertex/index pair larger than 64 KiB use this view's
+        // remaining slice. The owner still meters transfer bytes and GPU work.
+        constexpr uint64_t maxViewUploadBytes = 256 * 1024;
+        if (firstDemand && sharedKey.IsRegistryAsset() && m_frameWorkOwner && m_frameWorkOwner->IsActive() &&
+            !m_frameWorkOwner->IsLate() && !m_requiredMeshOnly && !m_frameWorkOwner->IsGpuForegroundBlocked() &&
+            vertices.size() * sizeof(Vertex) + indices.size() * sharedKey.IndexBytes() <= maxViewUploadBytes &&
+            !m_backend.GetFramePressure().recordingFrames) {
+            const RequiredMeshScope scope(m_requiredMeshOnly);
+            (void)m_frameWorkOwner->AdvanceDependency(m_meshWorkSource, [] { return FrameGpuAvailability::Ready; });
+            // Publication can insert multiple pairs and rehash the residency table.
+            sharedIt = m_sharedMeshBuffers.find(sharedKey);
+        }
+    }
     if (sharedIt == m_sharedMeshBuffers.end()) {
         // Read/Write-disabled Player assets rebind the resident generation.
         if (cpuGeometryReleased)

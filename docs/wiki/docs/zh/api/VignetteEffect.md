@@ -8,7 +8,7 @@
 
 ## 描述
 
-暗角效果。画面四周渐暗——电影感利器。
+降低画面边缘亮度，形成暗角。
 
 <!-- USER CONTENT START --> description
 

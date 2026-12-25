@@ -2,12 +2,12 @@
 Prepared Python component graph transactions for Scene and GameObject documents.
 """
 
-import os
+from infernux.components.value_document import ASSET_REF, COMPONENT_REF, GAME_OBJECT_REF, SERIALIZABLE_OBJECT, TYPE_KEY
 from infernux.components.value_ownership import scene_owner, typed_creation_owner, value_world
 import copy
 from dataclasses import dataclass
 from typing import Optional, Any, Generator
-from infernux.engine.project_context import resolve_script_guid_to_path, resolve_script_path
+from infernux.engine.project_context import resolve_script_guid_to_path, resolve_script_path, script_file_exists
 
 
 class PythonComponentRestoreError(RuntimeError):
@@ -47,14 +47,6 @@ def _validate_reference_documents(
         return
     if not isinstance(value, dict):
         return
-
-    from infernux.components.value_document import (
-        TYPE_KEY,
-        GAME_OBJECT_REF,
-        COMPONENT_REF,
-        ASSET_REF,
-        SERIALIZABLE_OBJECT,
-    )
 
     document_type = value.get(TYPE_KEY)
     if document_type == GAME_OBJECT_REF:
@@ -500,7 +492,7 @@ def _iter_prepare_python_component_records(
                 # Only tolerate identity drift for asset-backed script loads.
                 # Intrinsic/registry components must still match exactly.
                 script_path = resolve_script_from_guid(script_guid, asset_database)
-                if not (script_path and os.path.exists(script_path)):
+                if not (script_path and script_file_exists(script_path)):
                     instance._call_on_destroy()
                     raise PythonComponentRestoreError(
                         f"Python component '{type_name}' resolved to {instance_type.__module__}."
@@ -748,16 +740,12 @@ def rewrite_native_component_references(type_id, document, rewrite):
     return _Infernux._rewrite_native_component_references(type_id[len(prefix):], document, rewrite)
 
 
-def _remap_local_reference_document(value, object_id_map: dict[int | tuple[int, int], int], path: str,
-                                   component_id_map=None):
+def _remap_local_reference_document(value, object_id_map: dict[int | tuple[int, int], int],
+                                    component_id_map=None):
     if isinstance(value, list):
-        return [
-            _remap_local_reference_document(item, object_id_map, f"{path}[{index}]", component_id_map)
-            for index, item in enumerate(value)
-        ]
+        return [_remap_local_reference_document(item, object_id_map, component_id_map) for item in value]
     if not isinstance(value, dict):
         return value
-    from infernux.components.value_document import TYPE_KEY, GAME_OBJECT_REF, COMPONENT_REF
     document_type = value.get(TYPE_KEY)
     if document_type == GAME_OBJECT_REF:
         source_id = value["object_id"]
@@ -779,7 +767,7 @@ def _remap_local_reference_document(value, object_id_map: dict[int | tuple[int, 
                                         else object_id_map.get((source_id, component_id), component_id))
         return remapped
     return {
-        key: _remap_local_reference_document(item, object_id_map, f"{path}.{key}", component_id_map)
+        key: _remap_local_reference_document(item, object_id_map, component_id_map)
         for key, item in value.items()
     }
 
@@ -871,15 +859,22 @@ def _publish_prepared_scene_python_components(
     if len(consumed) != len(prepared):
         raise PythonComponentRestoreError("pending Python component queue changed during publish")
 
+    from infernux.components._component_serialization import restore_component_id
+
     try:
         for item, reference_map in zip(prepared, reference_maps):
             if reference_map is not None:
                 remapped_fields = _remap_local_reference_document(
                     item.fields_document,
                     reference_map,
-                    f"{item.document_path}.py_fields",
                     component_id_map,
                 )
+                # The native commit reserves a new proxy ID even for fields
+                # without local references. Only a change inside the payload
+                # requires re-decoding the already prepared component.
+                if remapped_fields == item.fields_document and not getattr(item.instance, "_is_broken", False):
+                    restore_component_id(item.instance, item.component_id)
+                    continue
                 # The native descriptor is compared to the authored identity
                 # above. Field replay uses the already accepted live class
                 # when that asset-backed script has been renamed.
@@ -1550,7 +1545,7 @@ def create_component_instance(
 
     instance = None
     loaded_from_asset = False
-    asset_exists = bool(script_path and os.path.exists(script_path))
+    asset_exists = bool(script_path and script_file_exists(script_path))
     if prefer_loaded_type and registered_type is not None and asset_exists:
         component_type = registered_type
         if component_type is not None:

@@ -445,8 +445,9 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             py::arg("name"), py::arg("texture_guid"))
         .def("begin_prepare_linked_shader_programs", &Infernux::BeginPrepareLinkedShaderPrograms,
              py::arg("material_guids"), py::arg("material_tickets") = std::vector<std::shared_ptr<AssetLoadTicket>>{},
+             py::arg("shader_pairs") = std::vector<std::pair<std::string, std::string>>{},
              py::call_guard<py::gil_scoped_release>(),
-             "Compile linked shader programs for loaded or ready unpublished materials on the engine JobSystem")
+             "Prepare programs for materials and explicit (fragment GUID, vertex GUID) pairs on the JobSystem")
         .def("try_commit_linked_shader_programs", &Infernux::TryCommitLinkedShaderPrograms, py::arg("ticket"),
              py::arg("max_programs") = size_t{0}, py::call_guard<py::gil_scoped_release>(),
              "Publish a completed linked-shader preload on the engine owner thread")
@@ -1689,6 +1690,14 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
              [](Infernux &self) { RequireRenderer(self).RetireActiveSceneViews(); })
         .def("_get_scene_view_error",
              [](Infernux &self) { return RequireRenderer(self).GetSceneViewError(); })
+        .def("_prefetch_mesh_materials",
+             [](Infernux &self, const std::vector<std::shared_ptr<InxMaterial>> &materials) {
+                 RequireRenderer(self).PrefetchMeshMaterials(materials);
+             },
+             py::arg("materials"), py::call_guard<py::gil_scoped_release>())
+        .def("_prefetch_meshes",
+             [](Infernux &self, const std::vector<std::string> &guids) { RequireRenderer(self).PrefetchMeshes(guids); },
+             py::arg("guids"), py::call_guard<py::gil_scoped_release>())
         .def(
             "_prepare_scene_render_assets",
             [](Infernux &self, uint64_t worldId, bool waitForMeshUploads) {

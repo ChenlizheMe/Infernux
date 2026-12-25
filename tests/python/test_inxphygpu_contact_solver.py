@@ -72,6 +72,49 @@ class _NativeContactContracts:
         kernel.wait()
 
 
+def test_box_contact_reduces_octagon_to_four_ordered_witnesses(tmp_path, engine):
+    """Two squares at 45 degrees clip to eight vertices, in either body order."""
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = """
+#include "convex_sweep.slang"
+#include "box_contacts.slang"
+[[vk::binding(0, 0)]] RWStructuredBuffer<float4> output;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void test_octagon(uint3 id : SV_DispatchThreadID)
+{
+    const CartesianFrame a = cartesianFrame(float3(0.0), float4(1, 0, 0, 0));
+    const CartesianFrame b = cartesianFrame(float3(0, 0, .95), float4(.92387953, 0, 0, .38268343));
+    const float3 size = float3(1, 1, .5);
+    const BoxManifold patch = boxBoxContact(id.x == 0 ? a : b, size, id.x == 0 ? b : a, size, .0);
+    const uint base = id.x * 5;
+    output[base] = float4(patch.normal, float(patch.count));
+    for (uint i = 0; i < min(patch.count, 4u); ++i)
+        output[base + i + 1] = patch.points[i];
+}
+"""
+    try:
+        output = contracts.buffer(np.zeros((2, 5, 4), np.float32))
+        contracts.run("test_octagon", source, {0: output}, groups=2)
+        patches = contracts.read(output, np.float32).reshape(2, 5, 4)
+        for patch, sign in zip(patches, (1, -1)):
+            np.testing.assert_allclose(patch[0], (0, 0, sign, 4), atol=1e-6)
+            points = patch[1:]
+            np.testing.assert_allclose(points[:, 2], .475, atol=1e-6)
+            np.testing.assert_allclose(points[:, 3], -.05, atol=1e-6)
+            # Every retained point lies on the octagon. Consecutive edges
+            # turn in one direction, independent of the starting corner.
+            corners = np.sort(np.abs(points[:, :2]), axis=1)
+            np.testing.assert_allclose(corners[:, 0], np.sqrt(2) - 1, atol=1e-6)
+            np.testing.assert_allclose(corners[:, 1], 1, atol=1e-6)
+            edges = np.roll(points[:, :2], -1, axis=0) - points[:, :2]
+            following = np.roll(edges, -1, axis=0)
+            turns = edges[:, 0] * following[:, 1] - edges[:, 1] * following[:, 0]
+            assert np.all(turns > 0) or np.all(turns < 0)
+    finally:
+        contracts.close()
+
+
 def test_ccd_sweeps_rounded_edges_and_recontact(tmp_path, engine):
     """Exercise the same casts used on both the initial sweep and the remainder of an impact step."""
     contracts = _NativeContactContracts(tmp_path, engine)
@@ -198,6 +241,14 @@ def test_ccd_nearly_parallel_rounded_cores(tmp_path, engine):
          (1.8752047, -2.6519458, 1.0097381, 0), (-.49505237, -10.986614, 1.1852182, 0),
          (9.084257, 3.0864449, -12.118524, 0), (.12721078, .17498046, 0, 0),
          (.16387805, .24056844, .32477826, 0)],
+        # A flat capsule pivots onto +Z even though its centre and -Z
+        # witness rise. Exercise both body orders, then let +Z overhang.
+        [unit, (0, -.48, 0, 0), (0, 1, 0, 0), (45, 0, 0, 0),
+         zero, (.2, .4, 0, 0), floor],
+        [unit, (0, -.48, 0, 0), (0, 1, 0, 0), (45, 0, 0, 0),
+         zero, (.2, .4, 0, 0), floor],
+        [unit, (0, -.48, -.4, 0), (0, 1, 0, 0), (45, 0, 0, 0),
+         zero, (.2, .4, 0, 0), (.3, .28, .12, .04)],
     ], np.float32)
     source = """
 #include "convex_sweep.slang"
@@ -233,6 +284,8 @@ void test_flat_cast(uint3 id : SV_DispatchThreadID)
                        geometry, scratch, horizon, hit);
         hit.normalDistance.w /= length(ma.linear);
     }
+    else if (id.x == 8u)
+        castCcdAngularPair(mb, model, b, ma, model, a, .02, identity, geometry, hit);
     else
         castCcdAngularPair(ma, model, a, mb, model, b, .02, identity, geometry, hit);
     hits[id.x] = hit;
@@ -246,7 +299,9 @@ void test_flat_cast(uint3 id : SV_DispatchThreadID)
         contracts.run("test_flat_cast", source, bindings, groups=len(rows))
         hits = contracts.read(result, np.float32).reshape(-1, 3, 4)
         np.testing.assert_array_equal(hits[:, 2, 3], 0)
-        np.testing.assert_array_equal(hits[:, 1, 0].view(np.uint32) == 1, [1, 0, 1, 1, 1, 0, 1])
+        np.testing.assert_array_equal(hits[:, 1, 0].view(np.uint32) == 1, [1, 0, 1, 1, 1, 0, 1, 1, 1, 0])
+        np.testing.assert_allclose(hits[7:9, 0], [[0, 1, 0, 0], [0, -1, 0, 0]], atol=1e-6)
+        np.testing.assert_allclose(hits[7:9, 2, 2], .4, atol=1e-6)
         np.testing.assert_allclose(hits[[0, 2, 3], 0, :3], [[0, 1, 0]] * 3, atol=1e-5)
         np.testing.assert_allclose(hits[[0, 2, 3], 2, 1], rows[[0, 2, 3], 1, 1] + .28, atol=1e-5)
         assert 0 < hits[0, 0, 3] < 2e-6
@@ -511,6 +566,101 @@ void test_angular_witness(uint3 id : SV_DispatchThreadID)
         contracts.close()
 
 
+def test_ccd_compares_certified_sweep_intervals(tmp_path, engine):
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = r'''
+#include "convex_sweep.slang"
+[[vk::binding(24, 0)]] RWStructuredBuffer<uint4> results;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void compare_certified_casts(uint3 id : SV_DispatchThreadID)
+{
+    ShapeCastHit best = {float4(0, 0, 0, 1.0), uint4(NoIndex), float4(0.0)};
+    const float t = 0.25 * float(1u + id.x / 2u);
+    if (id.x % 2u == 0u)
+        limitUnresolvedCast(0.5, uint4(1, 2, NoIndex, NoIndex), best);
+    acceptCast(float3(1, 0, 0), t, float3(0.0), uint4(3, 4, NoIndex, NoIndex), best);
+    if (id.x % 2u == 1u)
+        limitUnresolvedCast(0.5, uint4(1, 2, NoIndex, NoIndex), best);
+    results[id.x] = uint4(best.identity.x, best.identity.z, asuint(best.normalDistance.w), uint(best.point.w));
+}
+'''
+    try:
+        out = contracts.buffer(np.zeros((6, 4), np.uint32))
+        contracts.run("compare_certified_casts", source, {24: out}, groups=6)
+        rows = contracts.read(out).reshape(6, 4)
+        # The exact hit wins up to and including the certified time, in either order.
+        np.testing.assert_array_equal(rows[:4, 0], 3)
+        np.testing.assert_array_equal(rows[4:, 0], 0xFFFFFFFF)
+        np.testing.assert_array_equal(rows[4:, 1], 1)
+        np.testing.assert_array_equal(rows.view(np.float32)[:, 2], [.25, .25, .5, .5, .5, .5])
+        np.testing.assert_array_equal(rows[:, 3], [0, 0, 0, 0, 1, 1])
+    finally:
+        contracts.close()
+
+
+def test_ccd_recovery_stops_at_certified_sweep_time(tmp_path, engine):
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = r'''
+#include "scene_ccd.slang"
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void advance_failed_sweep(uint lane : SV_GroupIndex)
+{
+    advanceCcd<false>(lane, 0u);
+    syncSweepMotion();
+    finishSceneCcd<false>(lane, 0u);
+}
+'''
+    try:
+        # One swept body, its discrete target and a second sweep elsewhere.
+        table = np.zeros((9, 4), np.uint32)
+        table[0, 0] = 6
+        table[1, 2] = 4
+        table[6, 2] = table[8, 2] = 2
+        geoms = np.zeros((2, 3, 4), np.uint32)
+        geoms[:, 0, 0] = 1, 2
+        motion = np.zeros((4, 4, 4), np.float32)
+        motion[:, 1, 0] = 1.
+        motion[1:, 2, 0] = 8., -4., 1.
+        control = np.zeros((39, 4), np.uint32)
+        control[0] = 1, 0, 0, 0xFFFFFFFF
+        control.view(np.float32)[1, 0] = .5
+        control.view(np.float32)[2, 3] = .125
+        control[3] = 0xFFFFFFFF, 0xFFFFFFFF, 0, 1
+        for flags, search_round in ((0, 1), (2, 1), (2, 7)):
+            table[0, 3] = flags
+            control[0, 0] = search_round
+            grid = contracts.buffer(np.zeros((6, 4), np.uint32))
+            state = contracts.buffer(control)
+            poses = contracts.buffer(motion)
+            contracts.run("advance_failed_sweep", source, {
+                9: contracts.buffer(np.zeros((4, 10, 4), np.uint32)),
+                10: contracts.buffer(table), 14: poses, 17: contracts.buffer(geoms), 33: state, 34: grid,
+            })
+            result = contracts.read(state)
+            rows = contracts.read(poses, np.float32).reshape(4, 4, 4)
+            centers = rows[:, 0]
+            if flags == 0:
+                assert result[0] == 0
+                np.testing.assert_array_equal(centers[:, 3], [4., 0., 0., 0.])
+                continue
+            np.testing.assert_allclose(centers[1:3, 0], [1., -.5])
+            if search_round == 1:
+                # Only the pair stops. A new search is scheduled without
+                # inventing an impact or consuming any report slot.
+                np.testing.assert_array_equal(result[:4], [2, 0, 2, 0])
+                assert contracts.read(grid)[0] == 1
+                np.testing.assert_array_equal(centers[:, 3], [1., 1., 1., 0.])
+                np.testing.assert_array_equal(rows[1:, 2, 0], [0., 0., 1.])
+            else:
+                assert result[0] == 0
+                assert not contracts.read(grid).any()
+                np.testing.assert_array_equal(centers[:, 3], [1., 1., 1., 1.])
+    finally:
+        contracts.close()
+
+
 def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
     contracts = _NativeContactContracts(tmp_path, engine)
     try:
@@ -537,7 +687,12 @@ def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
         motion = np.zeros((bodies, 4, 4), np.float32)
         motion[0, 2, 3] = 1.0
         motion[1, 2, 0] = 10.0
-        state = contracts.buffer(np.zeros((27, 4), np.uint32))
+        # The screen uses 64 threads but a six-impact world owns just 39
+        # rows. A guard inside the bound buffer catches overwrites even on
+        # devices that discard out-of-bounds storage writes.
+        state_rows = 27 + 2 * capacity
+        guard = np.uint32(0xBADCAFE)
+        state = contracts.buffer(np.full((64, 4), guard, np.uint32))
         grid = contracts.buffer(np.zeros((capacity // 2 + 3, 4), np.uint32))
         motion_buffer = contracts.buffer(motion)
         bindings = {
@@ -555,7 +710,9 @@ def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
             motion[2, 2, 0] = target_speed
             motion_buffer.set_bytes(motion.tobytes())
             contracts.run("init_scene_ccd", '#include "scene_ccd.slang"\n', bindings)
-            active.append((contracts.read(state)[0], contracts.read(grid)[0]))
+            words = contracts.read(state)
+            assert np.all(words[4 * state_rows:] == guard)
+            active.append((words[0], contracts.read(grid)[0]))
         assert active == [(0, 0), (1, 1)]
         # The same fast target is ignored for a continuous source until it
         # becomes kinematic and appears in the compact target list.

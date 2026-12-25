@@ -627,14 +627,6 @@ bool InxRenderer::ShouldRenderGameCamera(const RenderViewData *camera, bool allo
                                     HasPendingGameLightingTransition(camera->cameraId));
 }
 
-bool InxRenderer::HasActiveGameViews(bool allowScreen)
-{
-    const auto &cameras = FindGameCamerasCached();
-    return std::any_of(cameras.begin(), cameras.end(), [this, allowScreen](const RenderViewData *camera) {
-        return ShouldRenderGameCamera(camera, allowScreen);
-    });
-}
-
 std::vector<SceneRenderGraph *>
 InxRenderer::CollectRequestedViews(bool sceneActive, bool gameActive,
                                    const std::vector<uint64_t> &skippedAuthorGameCameras)

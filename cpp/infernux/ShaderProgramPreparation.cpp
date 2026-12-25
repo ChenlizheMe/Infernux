@@ -10,6 +10,7 @@
 #include <function/resources/ShaderAsset/ShaderLoader.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -174,10 +175,22 @@ std::optional<std::string> ReadAuthorText(const std::string &path)
 
 struct LinkedShaderProgramLoadTicket::SourceIdentity
 {
+    struct Input
+    {
+        std::string guid;
+        std::string path;
+        std::shared_ptr<const InxResourceMeta> metadata;
+
+        bool operator==(const Input &other) const noexcept
+        {
+            return guid == other.guid && path == other.path && metadata == other.metadata;
+        }
+    };
+
     mutable uint64_t sourceStamp = binary_codec::Fnv1a64Basis;
     uint64_t statStamp = binary_codec::Fnv1a64Basis;
     mutable bool stampResolved = true;
-    std::vector<std::pair<std::string, std::shared_ptr<const InxResourceMeta>>> inputs;
+    std::array<Input, 2> inputs;
     mutable std::vector<std::weak_ptr<State>> pending;
     mutable std::shared_ptr<const ShaderAuthorObservations> accepted;
     mutable bool acceptedUi = false;
@@ -244,7 +257,6 @@ struct LinkedShaderProgramLoadTicket::State
     const AssetDatabase *database = nullptr;
     std::optional<AssetDatabase::ShaderCatalog> catalog;
     ShaderAuthorObservations sourceReads;
-    std::vector<std::pair<std::string, std::string>> sourcePaths;
     uint64_t checkedAssetGeneration = 0;
     size_t commitCursor = 0;
     bool completeObservationsValidated = false;
@@ -507,10 +519,11 @@ void Infernux::RetireShaderPreparations(const std::vector<std::string> &sourcePa
     const std::unordered_set<std::string> changed(sourcePaths.begin(), sourcePaths.end());
     for (auto entry = m_linkedShaderPreparations.begin(); entry != m_linkedShaderPreparations.end();) {
         const auto &inputs = entry->second->inputs;
-        const auto matches = [&](const auto &input) { return changed.count(input.first); };
+        const auto matchesInput = [&](const auto &input) { return changed.count(input.path); };
+        const auto matchesFile = [&](const auto &file) { return changed.count(file.first); };
         const auto &accepted = entry->second->accepted;
-        if (std::any_of(inputs.begin(), inputs.end(), matches) ||
-            (accepted && std::any_of(accepted->files.begin(), accepted->files.end(), matches))) {
+        if (std::any_of(inputs.begin(), inputs.end(), matchesInput) ||
+            (accepted && std::any_of(accepted->files.begin(), accepted->files.end(), matchesFile))) {
             entry->second->Retire();
             entry = m_linkedShaderPreparations.erase(entry);
         } else {
@@ -521,7 +534,8 @@ void Infernux::RetireShaderPreparations(const std::vector<std::string> &sourcePa
 
 std::shared_ptr<LinkedShaderProgramLoadTicket>
 Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids,
-                                           const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets)
+                                           const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets,
+                                           const std::vector<std::pair<std::string, std::string>> &shaderPairs)
 {
     auto ticket = std::make_shared<LinkedShaderProgramLoadTicket>();
     ticket->m_state = std::make_shared<LinkedShaderProgramLoadTicket::State>();
@@ -538,26 +552,32 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
     state->catalog = database->CaptureShaderCatalog();
     ShaderAuthorObservationValidator validate(*state->catalog);
 
-    const auto pathFor = [&](const ShaderAssetReference &reference, const char *stage) {
+    // A catalog GUID is already an exact identity. Resolving its virtual path
+    // through the host filesystem again costs a directory walk per lookup.
+    using Input = LinkedShaderProgramLoadTicket::SourceIdentity::Input;
+    const auto resolveStage = [&](const ShaderAssetReference &reference, const char *stage) {
+        Input input;
         if (!reference.guid.empty()) {
-            auto path = state->catalog->GetPathFromGuid(reference.guid);
-            state->sourcePaths.emplace_back(reference.guid, path);
-            return path;
+            input.guid = reference.guid;
+            input.path = state->catalog->GetPathFromGuid(input.guid);
+        } else if (reference.pathHint.empty()) {
+            try {
+                input.path = state->catalog->FindShaderPathById(reference.shaderId, stage);
+            } catch (const std::invalid_argument &) {
+                state->sourceReads.ids.emplace_back(reference.shaderId, stage, std::nullopt);
+                throw;
+            }
+            state->sourceReads.ids.emplace_back(reference.shaderId, stage, input.path);
+            if (!input.path.empty())
+                input.guid = state->catalog->GetGuidFromPath(input.path);
         }
-        if (!reference.pathHint.empty())
-            return std::string{};
-        std::string path;
-        try {
-            path = state->catalog->FindShaderPathById(reference.shaderId, stage);
-        } catch (const std::invalid_argument &) {
-            state->sourceReads.ids.emplace_back(reference.shaderId, stage, std::nullopt);
-            throw;
-        }
-        state->sourceReads.ids.emplace_back(reference.shaderId, stage, path);
-        return path;
+        if (!input.guid.empty())
+            input.metadata = database->GetMetaByGuid(input.guid);
+        return input;
     };
     std::unordered_map<std::string, std::shared_ptr<LinkedShaderProgramLoadTicket::State::Asset>> snapshots;
-    const auto freeze = [&](const std::string &path, const char *stage) {
+    const auto freeze = [&](const Input &input, const char *stage) {
+        const auto &path = input.path;
         const auto found = snapshots.find(path);
         if (found != snapshots.end())
             return found->second;
@@ -567,7 +587,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
         if (stat.exists && stat.cacheable) {
             if (auto cachedText = TryReadCachedAuthorText(path, stat)) {
                 auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
-                asset->guid = state->catalog->GetGuidFromPath(path);
+                asset->guid = input.guid;
                 asset->stageName = stage;
                 asset->fileStat = stat;
                 const auto revision = binary_codec::Fnv1a64(*cachedText);
@@ -578,7 +598,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
                 return asset;
             }
             auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
-            asset->guid = state->catalog->GetGuidFromPath(path);
+            asset->guid = input.guid;
             asset->stageName = stage;
             asset->fileStat = stat;
             asset->needsDiskRead = true;
@@ -593,7 +613,7 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
             throw std::invalid_argument(std::string("Material ") + stage + " source is unavailable: " + path);
         }
         auto asset = std::make_shared<LinkedShaderProgramLoadTicket::State::Asset>();
-        asset->guid = state->catalog->GetGuidFromPath(path);
+        asset->guid = input.guid;
         asset->stageName = stage;
         asset->fileStat = stat;
         const auto revision = binary_codec::Fnv1a64(*text);
@@ -625,33 +645,28 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
         state->materials.push_back(
             {guid, material->GetVertShaderReference(), material->GetFragShaderReference(), {}, {}});
     }
-    for (const auto &binding : state->materials) {
-        const auto material =
-            binding.prepared ? binding.prepared->material : registry.GetAsset<InxMaterial>(binding.guid);
-        const auto stages = material->GetShaderStages();
+    // Runtime-created materials have no Material asset. Share stage identity,
+    // source validation and publication with the serialized material path.
+    const auto schedule = [&](const ShaderAssetReference &vertex, const ShaderAssetReference &fragment) {
+        const ShaderStagePair stages{vertex.StableKey(), fragment.StableKey()};
         if (!stages.IsValid() || !scheduled.insert(stages).second)
-            continue;
+            return;
         LinkedShaderProgramLoadTicket::State::Work work;
         work.stages = stages;
         work.prepareMaterialDefaults = preparedStages.count(stages) != 0;
         LinkedShaderProgramLoadTicket::SourceIdentity identity;
-        const auto remember = [&](const std::string &path) {
-            if (!path.empty())
-                identity.inputs.emplace_back(path, database->GetMetaByPath(path));
-        };
         try {
-            const auto fragmentPath = pathFor(material->GetFragShaderReference(), "fragment");
-            const auto vertexPath =
-                stages.vertexKey.empty() ? std::string{} : pathFor(material->GetVertShaderReference(), "vertex");
-            remember(fragmentPath);
-            remember(vertexPath);
-            work.fragment = freeze(fragmentPath, "fragment");
-            const auto vertexMetadata = vertexPath.empty() ? nullptr : database->GetMetaByPath(vertexPath);
+            auto &[fragmentInput, vertexInput] = identity.inputs;
+            fragmentInput = resolveStage(fragment, "fragment");
+            if (!stages.vertexKey.empty())
+                vertexInput = resolveStage(vertex, "vertex");
+            work.fragment = freeze(fragmentInput, "fragment");
+            const auto &vertexMetadata = vertexInput.metadata;
             const bool standardVertex =
                 stages.vertexKey == kStandardVertexShaderId ||
                 (vertexMetadata && vertexMetadata->GetDataAs<std::string>("shader_id") == kStandardVertexShaderId);
-            if (!vertexPath.empty() && !standardVertex) {
-                work.vertex = freeze(vertexPath, "vertex");
+            if (!vertexInput.path.empty() && !standardVertex) {
+                work.vertex = freeze(vertexInput, "vertex");
             }
             const auto hashWord = [](uint64_t word, uint64_t seed) {
                 return binary_codec::Fnv1a64(std::string_view(reinterpret_cast<const char *>(&word), sizeof(uint64_t)),
@@ -699,9 +714,16 @@ Infernux::BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &mater
         if (!work.failure && !work.prepareMaterialDefaults && current->accepted &&
             (current->acceptedUi || programReady)) {
             state->cached.push_back(current->accepted);
-            continue;
+            return;
         }
         state->work.push_back(std::move(work));
+    };
+    for (const auto &binding : state->materials)
+        schedule(binding.vertex, binding.fragment);
+    for (const auto &[fragment, vertex] : shaderPairs) {
+        if (fragment.empty() || vertex.empty())
+            throw std::invalid_argument("Linked shader pairs require both fragment and vertex asset GUIDs");
+        schedule({vertex, {}, {}}, {fragment, {}, {}});
     }
     if (state->work.empty())
         return ticket;
@@ -762,14 +784,15 @@ bool Infernux::TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderP
     const auto generation = database ? database->GetQueryGeneration() : 0;
     const bool generationChanged = generation != state.checkedAssetGeneration;
     if ((complete && !state.completeObservationsValidated) || generationChanged) {
-        for (const auto &[guid, path] : state.sourcePaths)
-            current = current && database && database->GetPathFromGuid(guid) == path;
         for (const auto &[stages, identity] : state.sources) {
             const auto prepared = m_linkedShaderPreparations.find(stages);
             current =
                 current && database && prepared != m_linkedShaderPreparations.end() && prepared->second == identity;
-            for (const auto &[path, metadata] : identity->inputs)
-                current = current && database->GetMetaByPath(path) == metadata;
+            for (const auto &input : identity->inputs) {
+                if (!input.guid.empty())
+                    current = current && database->GetPathFromGuid(input.guid) == input.path &&
+                              database->GetMetaByGuid(input.guid) == input.metadata;
+            }
         }
         state.checkedAssetGeneration = generation;
     }
