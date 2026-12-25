@@ -1277,8 +1277,8 @@ bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc, bool multisampl
     };
     const auto camera = texture(color);
     const auto source = texture(resolved);
-    if (camera == desc.textures.end() || !camera->IsViewColor() ||
-        source == desc.textures.end() || !IsFullResolutionHdr(*source) ||
+    if (camera == desc.textures.end() || !camera->IsViewColor() || source == desc.textures.end() ||
+        !IsFullResolutionHdr(*source) ||
         (source->role != GraphTextureRole::Transient && source->role != GraphTextureRole::TemporalWrite))
         return false;
 
@@ -1297,8 +1297,7 @@ bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc, bool multisampl
         if (toDisplay.name != "_DisplayEncode_Commit" || !IsDisplayTailPass(toDisplay, copyShader) ||
             toDisplay.readTextures.front() != intermediate || toDisplay.writeColors.front().second != color ||
             temporary == desc.textures.end() || temporary->role != GraphTextureRole::Transient ||
-            !IsFullResolutionHdr(*temporary) ||
-            std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
+            !IsFullResolutionHdr(*temporary) || std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
                 return &pass != &encode && &pass != &toDisplay &&
                        (pass.ReadsTexture(intermediate) || pass.WritesTexture(intermediate));
             }))
@@ -1430,8 +1429,7 @@ RenderGraphDescription NormalizeRenderGraphForOutput(
                                              return command && command->type == GraphCommandType::DrawScreenUI;
                                          }),
                           desc.passes.end());
-    } else if (static_cast<int>(actualSamples) == desc.msaaSamples &&
-               colorFormat == rhi::PixelFormat::RGBA16SFloat) {
+    } else if (static_cast<int>(actualSamples) == desc.msaaSamples && colorFormat == rhi::PixelFormat::RGBA16SFloat) {
         const bool multisample = actualSamples != rhi::SampleCount::One;
         if (ForwardResolvedColorToDisplay(desc, multisample) && !multisample && forwardTemporalColor)
             ForwardTemporalColorToPostEffects(desc);

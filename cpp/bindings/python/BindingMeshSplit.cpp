@@ -397,8 +397,8 @@ py::object SplitProjectedMesh(const Input<float> &vertices, const Input<int32_t>
     CheckSection(vertices, faces, heights, normal);
     const auto *n = normal.data();
     const double norm2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-    if (!std::isfinite(norm2) || std::abs(norm2 - 1.) > 1.e-6 || !std::isfinite(offset) ||
-        !std::isfinite(epsilon) || epsilon < 0.)
+    if (!std::isfinite(norm2) || std::abs(norm2 - 1.) > 1.e-6 || !std::isfinite(offset) || !std::isfinite(epsilon) ||
+        epsilon < 0.)
         throw py::value_error("Expected a unit normal, finite offset and non-negative corner tolerance");
 
     std::vector<double> d(heights.size());

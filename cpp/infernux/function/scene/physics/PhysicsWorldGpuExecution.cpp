@@ -335,9 +335,8 @@ CreateInxPhyGpuRuntime(FrameWorkOwner &work, rhi::ComputeHost &host, const InxPh
                        const std::vector<InxPhyGpuScenePredecessor> &predecessors = {},
                        GpuCapacityScale capacityScale = {}, bool conservativeCcd = false)
 {
-    const auto [collision, solver] =
-        InxPhyGpuSceneLimits(model, worlds.size(), capacityScale, host.device.GetCapabilities(), substeps,
-                             conservativeCcd);
+    const auto [collision, solver] = InxPhyGpuSceneLimits(model, worlds.size(), capacityScale,
+                                                          host.device.GetCapabilities(), substeps, conservativeCcd);
     const auto commandCapacity =
         std::clamp<uint32_t>(static_cast<uint32_t>(model.model.dimensions.state[2]), 16u, 8192u);
     return std::make_shared<InxPhyGpuSceneRuntime>(
@@ -994,9 +993,9 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 const auto input = members.front()->nativeFixedAdmission->input;
                 const bool conservativeCcd = first.nativeFixedAdmission->conservativeCcd;
                 if (members.size() == 1 && runtime) {
-                    const auto [collision, solver] = InxPhyGpuSceneLimits(
-                        *model, members.size(), capacityScale, m_gpuHost->device.GetCapabilities(), substeps,
-                        conservativeCcd);
+                    const auto [collision, solver] =
+                        InxPhyGpuSceneLimits(*model, members.size(), capacityScale, m_gpuHost->device.GetCapabilities(),
+                                             substeps, conservativeCcd);
                     auto &admission = *members.front()->nativeFixedAdmission;
                     const auto *previous = admission.retryPublication ? admission.retryPublication.get()
                                                                       : first.nativeFixedPublication.get();
@@ -1228,12 +1227,11 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
     const bool canRetry = admission.mayResize && result.CanRetryFromAcceptedState();
     const bool ccdFailure = result.status == physics::inxphygpu::SceneCcdImpactCapacityExceeded ||
                             result.status == physics::inxphygpu::SceneCcdUnresolvedSweep;
-    auto nextScale =
-        canRetry && !(ccdFailure && admission.conservativeCcd)
-            ? NextGpuCapacityScale(*admission.batch->model, *admission.batch->runtime, gpuCapacityScale, result.status,
-                                   physics.m_gpuHost->device.GetCapabilities(), nextSubsteps,
-                                   !admission.recordConstraints)
-            : std::nullopt;
+    auto nextScale = canRetry && !(ccdFailure && admission.conservativeCcd)
+                         ? NextGpuCapacityScale(*admission.batch->model, *admission.batch->runtime, gpuCapacityScale,
+                                                result.status, physics.m_gpuHost->device.GetCapabilities(),
+                                                nextSubsteps, !admission.recordConstraints)
+                         : std::nullopt;
     if (canRetry && ccdFailure && !nextScale && !admission.conservativeCcd && !admission.recordConstraints) {
         // Only a verified rollback can replay inputs. Keep the last layout that
         // actually fit on this device and cap motion at a certified contact time.
@@ -1279,9 +1277,8 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
         WithdrawCandidate(*admission.batch, owner.id, nativeRuntime.get());
         admission.batch.reset();
         admission.identity.fixedStepIndex = attemptStart + result.completedTicks;
-        admission.fixedTicks = admission.collisionSteps == admittedSubsteps && !admission.conservativeCcd
-                                   ? admission.remainingTicks
-                                   : 1u;
+        admission.fixedTicks =
+            admission.collisionSteps == admittedSubsteps && !admission.conservativeCcd ? admission.remainingTicks : 1u;
         physics.m_pendingGpuFixed.push_back(this);
         return true;
     }

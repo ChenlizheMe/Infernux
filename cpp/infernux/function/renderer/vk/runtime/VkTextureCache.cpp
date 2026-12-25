@@ -116,7 +116,8 @@ std::shared_ptr<rhi::TextureGpuViewSlot> VkTextureCache::FindAsset(const std::st
         // Removing the lookup entry does not free an image still referenced by UI.
         // Transfer its existing byte charge back to the live slot without uploading it again.
         for (auto lease = m_retiredLeases.begin(); lease != m_retiredLeases.end(); ++lease) {
-            if (lease->reusableKey.empty() || lease->reusableKey != key || lease->contentGeneration != contentGeneration)
+            if (lease->reusableKey.empty() || lease->reusableKey != key ||
+                lease->contentGeneration != contentGeneration)
                 continue;
             auto view = lease->publication.lock();
             if (!view || view->GetSourceId() != assetGuid || view->GetRevision() != runtimeVersion)
@@ -124,8 +125,8 @@ std::shared_ptr<rhi::TextureGpuViewSlot> VkTextureCache::FindAsset(const std::st
             auto slot = std::make_shared<rhi::TextureGpuViewSlot>(key);
             if (!slot->TryPublish(std::move(view)))
                 throw std::logic_error("GPU texture slot rejected a retained publication");
-            m_textures.emplace(key, Entry{slot, lease->residentBytes, frame, false, assetGuid, runtimeVersion,
-                                          contentGeneration});
+            m_textures.emplace(
+                key, Entry{slot, lease->residentBytes, frame, false, assetGuid, runtimeVersion, contentGeneration});
             m_retiredLeases.erase(lease);
             m_latestFrame = (std::max)(m_latestFrame, frame);
             return slot;
@@ -372,8 +373,8 @@ void VkTextureCache::RetireEntryLocked(Entry entry, bool budgetEviction)
         return;
     }
     const bool reusable = budgetEviction && !entry.assetGuid.empty() && !entry.slot->NeedsRefresh();
-    m_retiredLeases.push_back({publication, entry.residentBytes, reusable ? entry.slot->GetKey() : std::string{},
-                               entry.contentGeneration});
+    m_retiredLeases.push_back(
+        {publication, entry.residentBytes, reusable ? entry.slot->GetKey() : std::string{}, entry.contentGeneration});
 }
 
 void VkTextureCache::RetirePublicationLocked(std::shared_ptr<const rhi::TextureGpuView> publication,

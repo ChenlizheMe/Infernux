@@ -135,8 +135,9 @@ GameScreenOutputStatus InxRenderer::GetGameScreenOutputStatus(uint64_t worldId) 
         // A scene can commit between extraction and the GUI poll. The previous
         // scene's lack of a camera says nothing about the incoming scene.
         const auto *active = SceneManager::Instance().AuthoringWorld().scenes.active;
-        result.sourcePublished = frame->ActiveSceneId() == (active ? active->GetWorldId() : 0) &&
-                                 frame->ActiveSceneRevision() == (active ? active->GetTemporalDiscontinuityRevision() : 0);
+        result.sourcePublished =
+            frame->ActiveSceneId() == (active ? active->GetWorldId() : 0) &&
+            frame->ActiveSceneRevision() == (active ? active->GetTemporalDiscontinuityRevision() : 0);
     }
     result.hasScreenCamera =
         runtime ? runtime->HasScreenViews()

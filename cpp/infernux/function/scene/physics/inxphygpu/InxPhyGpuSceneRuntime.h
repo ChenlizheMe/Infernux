@@ -458,7 +458,8 @@ class InxPhyGpuSceneRuntime final
     }
     void PlanInitialFixed(bool hasCommands, bool reportContacts) noexcept
     {
-        m_initialFixed = InitialFixed{hasCommands || m_kinematicTargets || !m_pendingWrenchRows.empty(), reportContacts};
+        m_initialFixed =
+            InitialFixed{hasCommands || m_kinematicTargets || !m_pendingWrenchRows.empty(), reportContacts};
     }
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.

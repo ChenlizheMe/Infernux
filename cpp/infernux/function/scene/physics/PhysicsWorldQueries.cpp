@@ -166,7 +166,8 @@ bool CanInspectObservedRows(const PhysicsDomain &domain)
 bool CanKeepObservedRows(const PhysicsDomain &domain, const PhysicsFixedMotionRows &rows)
 {
     const auto &sim = domain.owner.simulation;
-    if (!sim.fixedExecuting || sim.fixedPhase != RuntimeWorld::FixedPhase::SceneScripts || !CanInspectObservedRows(domain))
+    if (!sim.fixedExecuting || sim.fixedPhase != RuntimeWorld::FixedPhase::SceneScripts ||
+        !CanInspectObservedRows(domain))
         return false;
     // The selection stores sorted, unique body identities, independent of
     // the requested output order and of the device's current slot numbers.
@@ -326,9 +327,9 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
             domain.nativeLayoutEpoch != group.simulationEpoch || (domain.stepPending && !domain.stepCompleted) ||
             HasPendingSceneControl(domain))
             return std::nullopt;
-        const bool edited = domain.nativeBodyLayoutDirty ||
-                            (!domain.gpuBodyCommands.empty() &&
-                             !(ReadsOnlyPose(selection.fields) && CanDeferFixedForces(domain)));
+        const bool edited =
+            domain.nativeBodyLayoutDirty ||
+            (!domain.gpuBodyCommands.empty() && !(ReadsOnlyPose(selection.fields) && CanDeferFixedForces(domain)));
         if (edited && !CanKeepObservedRows(domain, *group.rows))
             return std::nullopt;
         const auto &publication = InxPhyGpuQueryPublication(domain);

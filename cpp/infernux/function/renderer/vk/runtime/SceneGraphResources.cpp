@@ -254,11 +254,10 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         }
 
         const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            bool available =
-                core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
+            bool available = core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
             if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
-                available &= core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible,
-                                                          command->materialFilter);
+                available &=
+                    core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible, command->materialFilter);
             return available;
         };
         std::array<std::unordered_set<const InxMaterial *>, 2> tracked;

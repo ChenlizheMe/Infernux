@@ -264,11 +264,14 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
     }
 
     if (reduced) {
-        roundPasses.push_back(b.Dispatch(
-            "scene_ccd", "advance_reduced_ccd", 1,
-            {{9, bodies, R}, {10, ccd.table, R}, {14, motion, RW}, {17, geometry.geometries, R},
-             {30, ccd.work, RW}, {33, state, RW}},
-            true));
+        roundPasses.push_back(b.Dispatch("scene_ccd", "advance_reduced_ccd", 1,
+                                         {{9, bodies, R},
+                                          {10, ccd.table, R},
+                                          {14, motion, RW},
+                                          {17, geometry.geometries, R},
+                                          {30, ccd.work, RW},
+                                          {33, state, RW}},
+                                         true));
         const auto refresh = b.Dispatch(
             "scene_ccd", "refresh_reduced_ccd", 1,
             {{9, bodies, R}, {10, ccd.table, R}, {14, motion, RW}, {30, ccd.work, RW}, {33, state, R}}, true);

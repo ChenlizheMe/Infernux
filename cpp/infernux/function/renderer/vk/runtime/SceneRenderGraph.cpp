@@ -454,12 +454,13 @@ bool SceneRenderGraph::HasPendingBufferInputs(bool forStep) const
         static const bool auditPresent = SDL_getenv("INFERNUX_PRESENT_AUDIT") != nullptr;
         if (auditPresent) {
             const auto stamp = std::chrono::steady_clock::now().time_since_epoch();
-            SDL_Log("INFERNUX_PRESENT_BLOCKED now_ns=%llu geometry=%d mesh=%d particle=%d fullscreen=%d "
-                    "compute=%d rays=%d reads=%d result=%d",
-                    static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(stamp).count()),
-                    int(geometry), int(m_meshPipelinesPending), int(m_particlePipelinesPending),
-                    int(!m_pendingFullscreenPipelines.empty()), int(m_builtinComputePipelinesPending),
-                    int(m_worldRayPending), int(m_graphWorkReadsPending), int(HasPendingResultInputs(forStep)));
+            SDL_Log(
+                "INFERNUX_PRESENT_BLOCKED now_ns=%llu geometry=%d mesh=%d particle=%d fullscreen=%d "
+                "compute=%d rays=%d reads=%d result=%d",
+                static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(stamp).count()),
+                int(geometry), int(m_meshPipelinesPending), int(m_particlePipelinesPending),
+                int(!m_pendingFullscreenPipelines.empty()), int(m_builtinComputePipelinesPending),
+                int(m_worldRayPending), int(m_graphWorkReadsPending), int(HasPendingResultInputs(forStep)));
         }
     }
     return pending;

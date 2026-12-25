@@ -348,8 +348,8 @@ void InxVkCoreModular::QueueAssetMeshView(const std::string &assetGuid, uint64_t
         throw std::logic_error("Mesh geometry is unavailable before GPU publication");
     const MeshIndexFormat format =
         ResolveMeshIndexFormat(mesh->GetIndexFormat(), geometry->vertices.size(), geometry->indices);
-    const SharedMeshKey key{
-        assetGuid, 0, runtimeVersion, geometry->vertices.size(), geometry->indices.size(), format, view};
+    const SharedMeshKey key{assetGuid, 0,   runtimeVersion, geometry->vertices.size(), geometry->indices.size(),
+                            format,    view};
     (void)QueueSharedMeshUpload(key, geometry->vertices, geometry->indices, geometry);
 }
 

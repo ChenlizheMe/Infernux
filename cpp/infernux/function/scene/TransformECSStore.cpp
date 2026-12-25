@@ -1186,8 +1186,8 @@ bool TransformECSStore::EndFrameCache()
         // Invalidate subtrees for any dirty slot.
         if (hasChildren) {
             const bool physicsCommit = !notifyOwner && (d & 0x03) != 0;
-            InvalidateSubtreeFrom(owner, (d & 0x02) != 0, physicsCommit ? owner : nullptr,
-                                  authoredSource, (d & 0x30) != 0);
+            InvalidateSubtreeFrom(owner, (d & 0x02) != 0, physicsCommit ? owner : nullptr, authoredSource,
+                                  (d & 0x30) != 0);
         } else if (notifyOwner && m_invalidationObserver) {
             m_invalidationObserver(owner, nullptr, authoredSource, (d & 0x30) != 0);
         }
@@ -1415,8 +1415,7 @@ void TransformECSStore::ConsumeAuthoredPoseWrites(void (*visitor)(Transform *, b
         if (m_alive[index] && m_owners[index] && (m_fcDirty[index] & kAuthoredPosePending) != 0) {
             visitor(m_owners[index], (m_fcDirty[index] & 0x30) != 0);
             // Another write in this frame sets the pending bit again.
-            m_fcDirty[index] = static_cast<uint8_t>((m_fcDirty[index] & ~kAuthoredPosePending) |
-                                                     kAuthoredPoseConsumed);
+            m_fcDirty[index] = static_cast<uint8_t>((m_fcDirty[index] & ~kAuthoredPosePending) | kAuthoredPoseConsumed);
         }
     }
 }

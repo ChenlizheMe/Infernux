@@ -772,7 +772,8 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
     cache = std::move(next);
     if (auto states = physics.ReadPreparedRigidbodyStates(cache.selection))
         return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
-    return writer.Write(physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true).states);
+    return writer.Write(
+        physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true).states);
 }
 
 struct PreparedRigidbodyStateRead

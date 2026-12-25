@@ -748,8 +748,8 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         // A pending automatic input sample cannot advance through a blocked
         // render decision. Do not keep pumping empty Hosts until the next
         // refresh. Leave Fixed, uploads and explicit work unthrottled.
-        const bool displayBlocked = result.queuedDisplayWorld && !m_frameWork.WasServiced() &&
-                                    !m_renderer->HasPendingGameScreenCompletion();
+        const bool displayBlocked =
+            result.queuedDisplayWorld && !m_frameWork.WasServiced() && !m_renderer->HasPendingGameScreenCompletion();
         if (!displayBlocked && sceneManager.HasPendingRuntimeContinuation())
             return;
         // A splash receipt or worker pipeline can be pending for several
@@ -767,7 +767,8 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         constexpr double wakeMargin = 0.00035;
         if (pending && !displayBlocked)
             return;
-        const double remaining = sceneManager.GetSecondsUntilNextPacedFrame(displayBlocked ? result.queuedDisplayWorld : 0);
+        const double remaining =
+            sceneManager.GetSecondsUntilNextPacedFrame(displayBlocked ? result.queuedDisplayWorld : 0);
         if (remaining > wakeMargin + 0.0001 && !m_renderer->HasPendingBackgroundGpuWork(false))
             SDL_DelayNS(static_cast<uint64_t>((std::min)(maxSleep, remaining - wakeMargin) * 1e9));
     }
