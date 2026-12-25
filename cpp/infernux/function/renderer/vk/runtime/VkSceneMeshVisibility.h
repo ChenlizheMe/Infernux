@@ -25,6 +25,25 @@ struct VkSceneMeshVisibility
     std::vector<const void *> resolvedPreviousPoses;
     std::vector<SceneMeshInstanceSeed> seeds;
     std::vector<Head> heads;
+    // Material inputs are bound once per indirect batch, even if GPU culling
+    // eventually writes an instance count of zero.
+    std::vector<size_t> bufferHeads;
+    uint32_t cameraLayerMask = UINT32_MAX;
+
+    // A single indirect command can instance the same mesh on several
+    // layers. The GPU filters individual instances, but recording even an
+    // empty command would bind its material against the current view.
+    [[nodiscard]] bool IntersectsCameraLayers(const Head &head) const noexcept
+    {
+        if (cameraLayerMask == UINT32_MAX)
+            return true;
+        const size_t end = head.firstInstance + plan.batches[head.batch].instanceCount;
+        for (size_t index = head.firstInstance; index < end; ++index)
+            if ((plan.candidates[index].layers & cameraLayerMask) != 0)
+                return true;
+        return false;
+    }
+
     std::vector<uint32_t> submittedBatches;
     const DrawCall *sourceDrawsData = nullptr;
     size_t sourceDrawsSize = 0;

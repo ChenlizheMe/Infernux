@@ -7,6 +7,26 @@ import pytest
 from infernux.ui.ui_texture_cache import UITextureCache
 
 
+def test_ready_atlas_reused_only_within_one_observed_packet():
+    from unittest.mock import Mock
+
+    cache = UITextureCache()
+    query = Mock(side_effect=[(0, True), (7, False), (8, False), (9, False), (10, False)])
+    native = SimpleNamespace(_get_imported_texture_ui_texture_id=query)
+    engine = SimpleNamespace(get_native_engine=lambda: native)
+    cache.begin_command_packet()
+    assert cache._get_imported(engine, "atlas") == 0
+    assert cache._get_imported(engine, "atlas") == 7
+    assert cache._get_imported(engine, "atlas") == 7
+    cache.invalidate("atlas")
+    assert cache._get_imported(engine, "atlas") == 8
+    assert cache.end_command_packet() == {"atlas": (8, False)}
+    cache.begin_command_packet()
+    assert cache._get_imported(engine, "atlas", observe=False) == 9
+    assert cache._get_imported(engine, "atlas") == 10
+    assert cache.end_command_packet() == {"atlas": (10, False)}
+
+
 class Renderer:
     def __init__(self):
         self.key = None
@@ -250,6 +270,45 @@ def ui(scene, monkeypatch, request):
     )
 
 
+def test_retired_hidden_image_stays_released_until_preload_or_draw(ui):
+    from infernux.core.asset_ref import TextureRef
+    from infernux.ui import UIImage
+
+    image = ui.add(UIImage)
+    guid = "retired-image"
+    image.texture = TextureRef(guid=guid)
+    host = ui.submission._engine_ref()
+    native = host.get_native_engine()
+    calls = []
+    native.has_imgui_texture = lambda name: True
+    native.remove_imgui_texture = lambda name: calls.append(("remove", name))
+
+    def query(name, key):
+        calls.append(("read", name))
+        return ui.published_textures[key]
+
+    native._get_imported_texture_ui_texture_id = query
+    ui.published_textures[guid] = (31, False)
+    ui.frame()
+    assert ui.textures.binding_state(guid) == (31, False)
+    for explicit, new_id in ((False, 32), (True, 33)):
+        image.opacity = 0.0
+        calls.clear()
+        ui.textures.release_imported(native, (guid,))
+        ui.published_textures[guid] = (new_id, False)
+        ui.frame()
+        ui.submission.submit(force=True)
+        ui.frame()
+        assert calls == [("remove", "ui_img|" + guid)]
+        assert ui.textures.binding_state(guid) == (0, False)
+        if explicit:
+            ui.textures.prepare_imported(host, (guid,))
+            assert ui.textures.binding_state(guid) == (new_id, False)
+        image.opacity = 1.0
+        _, commands = ui.frame()
+        assert [args[1] for name, args, _ in commands if name == "add_image"] == [new_id]
+
+
 def test_text_edit_and_font_epoch_preserve_packet_locality(ui, monkeypatch):
     from infernux.ui import ui_command_packets as packets
 
@@ -479,6 +538,7 @@ def test_unrelated_scene_edits_retain_screen_geometry(ui, monkeypatch):
     bridge = ui.scene.create_game_object("HUD parent")
     bridge.set_parent(ui.root)
     label = ui.add(parent=bridge)
+    label.text = "HUD"
     decoration = ui.add(UIImage)
     decoration.raycast_target = False
     walks = []
@@ -527,8 +587,10 @@ def test_unrelated_scene_edits_retain_screen_geometry(ui, monkeypatch):
     hit_geometry = ui.canvas._hit_geometry
     captures = ui.renderer.captures
     decoration.game_object.active = False
-    ui.frame()
-    assert ui.renderer.captures == captures + 1
+    _, visible = ui.frame()
+    assert ui.renderer.captures == captures
+    assert [args[5] for name, args, _ in visible if name == "add_text"] == ["HUD"]
+    assert all(name not in ("add_image", "add_filled_rect") for name, _, _ in visible)
     assert ui.extracted == []
     ui.canvas.raycast(1, 1)
     assert ui.canvas._hit_geometry is hit_geometry
@@ -537,8 +599,9 @@ def test_unrelated_scene_edits_retain_screen_geometry(ui, monkeypatch):
     ui.matches_fresh()
     captures = ui.renderer.captures
     bridge.active = False
-    ui.frame()
-    assert ui.renderer.captures == captures + 1
+    _, visible = ui.frame()
+    assert ui.renderer.captures == captures
+    assert all(name != "add_text" for name, _, _ in visible)
     assert ui.extracted == []
     bridge.active = True
     ui.matches_fresh()

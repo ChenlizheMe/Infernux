@@ -312,6 +312,8 @@ struct RenderFrameResult
     bool submitted = false;
     uint64_t presentationAcceptedNs = 0;
     bool pendingStepView = false;
+    bool waitingForDisplayWork = false;
+    uint64_t queuedDisplayWorld = 0;
 };
 
 class InxRenderer
@@ -360,6 +362,8 @@ class InxRenderer
     void WaitForGpuIdle();
     void RetireActiveSceneViews();
     void WaitForPresentation();
+    void PrefetchMeshes(const std::vector<std::string> &guids);
+    void PrefetchMeshMaterials(const std::vector<std::shared_ptr<InxMaterial>> &materials);
     void PrepareSceneAssets(bool waitForMeshUploads);
     void QueueSceneMaterialAssets(const std::vector<std::string> &materialGuids);
     void SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs);
@@ -1106,7 +1110,6 @@ class InxRenderer
     void SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewData &view, const EditorGizmosContext &content,
                             const std::shared_ptr<const RenderViewPlan> &plan);
     [[nodiscard]] bool HasPendingGameLightingTransition(uint64_t cameraId) const;
-    bool HasActiveGameViews(bool allowScreen = true);
     void PrepareWorldRenderInputs();
     bool PublishRuntimeRenderFrame(RuntimeWorld &world, bool pausedAuthor = false);
     bool IsStepScreenComplete(RuntimeWorld &world);

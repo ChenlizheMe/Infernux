@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 
 from infernux.engine.path_utils import portable_path
 
@@ -122,9 +123,19 @@ class TypeRef:
 
     @classmethod
     def from_dict(cls, value) -> "TypeRef":
-        if type(value) is not dict or set(value) != {"value_type", "space"}:
+        if type(value) is not dict or len(value) != 2 or "value_type" not in value or "space" not in value:
             raise ValueError("type reference requires value_type and space")
-        return cls(ValueType(value["value_type"]), CoordinateSpace(value["space"]))
+        kind, space = value["value_type"], value["space"]
+        if cls is TypeRef and type(kind) is str and type(space) is str:
+            return _decoded_type_ref(kind, space)
+        return cls(ValueType(kind), CoordinateSpace(space))
+
+
+@lru_cache(maxsize=128)
+def _decoded_type_ref(kind: str, space: str) -> TypeRef:
+    # Decoded instructions repeatedly use the same small set of immutable
+    # signatures. TypeRef validates both enum values and their combination.
+    return TypeRef(ValueType(kind), CoordinateSpace(space))
 
 
 class TypeSystem:

@@ -252,11 +252,15 @@ std::string CookVulkanGraphics(const std::vector<RenderGraphDescription> &graphs
             const bool readsWorldRays =
                 std::any_of(command->inputBindings.begin(), command->inputBindings.end(),
                             [](const auto &input) { return input.first == "ray_lit_materials"; });
-            if (!readsWorldRays || pass.writeColors.empty())
+            if (pass.writeColors.empty())
                 continue;
             const auto attachments = ResolveMaterialPass(graph, pass, view);
             const auto key = GraphFullscreenPipelineKey(pass, *command, attachments, {});
             const auto program = programs.AcquireProgram(key.shaderName);
+            // Only a cooked shader can be requested by asset identity before
+            // the scene exists. Runtime-only programs stay with the graph.
+            if (!readsWorldRays && !program)
+                continue;
             size_t cost = 0;
             if (program) {
                 for (const auto &entry : program->code->entries)
@@ -272,6 +276,10 @@ std::string CookVulkanGraphics(const std::vector<RenderGraphDescription> &graphs
                           {"blend", key.alphaBlend},
                           {"write_mask", key.colorWriteMask},
                           {"cost", cost}};
+            // World-ray pipelines use the desktop compiler workers. Ordinary
+            // post passes are small enough for the renderer's async device queue.
+            if (!readsWorldRays)
+                entry["preload_guid"] = program->assetGuid;
             if (signatures.insert(entry.dump()).second)
                 pipelines.push_back(std::move(entry));
         }

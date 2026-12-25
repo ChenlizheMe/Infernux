@@ -26,6 +26,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                                              bool usesMotionHistory)
 {
     output.active = nullptr;
+    output.cameraLayerMask = camera.cullingMask;
     const uint64_t renderMetaRevision = m_shaderCache.GetRenderMetaRevision();
     const uint64_t materialRoutingRevision = InxMaterial::GetRoutingPublicationRevision();
     const bool reuseInputs = output.drawOwner && &output.drawOwner->DrawCalls().drawCalls == &draws &&
@@ -66,6 +67,8 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                     draw.indexCount != prevDraw.indexCount || draw.indexStart != prevDraw.indexStart ||
                     draw.vertexStart != prevDraw.vertexStart ||
                     bool(draw.parameterBlock) != bool(prevDraw.parameterBlock) ||
+                    (draw.parameterBlock &&
+                     draw.parameterBlock->buffers.empty() != prevDraw.parameterBlock->buffers.empty()) ||
                     draw.parameterBlock.get() != batchParam) {
                     onlyParametersChanged = false;
                     break;
@@ -357,6 +360,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sourceDrawIndices.clear();
         output.resolvedPreviousPoses.clear();
         output.heads.clear();
+        output.bufferHeads.clear();
         output.ClearInstances(draws);
         output.sources.reserve(draws.size());
         output.sourceDrawIndices.reserve(draws.size());
@@ -525,8 +529,12 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             output.sourceDrawIndices.push_back(item.drawIndex);
             output.resolvedPreviousPoses.push_back(item.previous);
             output.InsertInstance(item.drawIndex, draw.identity);
-            if (location.head)
+            if (location.head) {
+                if (!draw.material->GetBuffers().empty() ||
+                    (draw.parameterBlock && !draw.parameterBlock->buffers.empty()))
+                    output.bufferHeads.push_back(output.heads.size());
                 output.heads.push_back({instance, location.batch});
+            }
         }
         output.FinalizeInstances();
         output.allSourcesSynchronized = true;
@@ -722,7 +730,10 @@ bool SceneRenderGraph::PrepareMeshVisibility()
             const auto *command = pass.PrimaryCommand();
             return command && UsesUnorderedSceneMeshBatches(*command);
         });
-    const bool usesMeshes = m_appliedPlan && m_appliedPlan->world && hasMeshPass;
+    // The indirect list is built from the whole World, before the GPU rejects
+    // individual layers. With no camera layers it would still bind materials
+    // for zero-instance draws that have no resources in this view.
+    const bool usesMeshes = m_cachedCameraView.cullingMask != 0 && m_appliedPlan && m_appliedPlan->world && hasMeshPass;
     if (usesMeshes) {
         if (!m_backend->meshVisibility)
             m_backend->meshVisibility = std::make_unique<VkSceneMeshVisibility>();

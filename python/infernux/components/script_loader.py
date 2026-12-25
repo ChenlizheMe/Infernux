@@ -21,8 +21,10 @@ from typing import TYPE_CHECKING, Iterable, Type, List, Optional
 
 from infernux.engine.path_utils import path_key, resolved_path
 from infernux.engine.project_context import (
+    _script_path,
     get_script_module_name,
     resolve_script_path,
+    script_file_exists,
     temporary_script_import_paths,
 )
 if TYPE_CHECKING:
@@ -66,11 +68,11 @@ _NOT_LITERAL = object()
 _reload_source_owners: dict[str, dict[str, object]] = {}
 
 
-def _bind_reload_source_owner(file_path: str, module_name: str, module) -> None:
+def _bind_reload_source_owner(file_path: str, module_name: str, module, *, source_key=None) -> None:
     from infernux.engine.path_utils import path_key
     from infernux.engine.reload.owners import ReloadOwner
 
-    key = path_key(file_path)
+    key = source_key or path_key(file_path)
     owners = _reload_source_owners.setdefault(key, {})
     owner = owners.get(module_name)
     if owner is None:
@@ -1979,7 +1981,8 @@ def _load_script_module(
             from infernux.engine.script_source import prepare_module_code
             if code is None and source is None:
                 if file_path.endswith('.pyc'):
-                    code = importlib.machinery.SourcelessFileLoader(module_name, file_path).get_code(module_name)
+                    from infernux.engine.script_source import _PlayerBytecodeLoader
+                    code = _PlayerBytecodeLoader(module_name, file_path).get_code(module_name)
                 else:
                     with open(file_path, 'rb') as stream:
                         source = stream.read()
@@ -2077,7 +2080,7 @@ def get_script_error_revision() -> int:
 
 def get_script_error_by_path(file_path: str) -> Optional[str]:
     """Return the error string for *file_path*, or ``None`` if it loaded OK."""
-    return _script_errors.get(_normalize_script_path(file_path))
+    return _script_errors.get(_normalize_script_path(file_path)) if _script_errors else None
 
 
 def load_component_from_file(file_path: str) -> Type[InxComponent]:
@@ -2129,8 +2132,8 @@ def load_all_components_from_file(
     # Resolve path (project-relative allowed)
     file_path = resolve_script_path(file_path)
 
-    # Validate file exists
-    if not os.path.exists(file_path):
+    # The Player can load compiled project scripts from the mounted archive.
+    if not script_file_exists(file_path):
         raise ScriptLoadError(f"Script file not found: {file_path}")
     
     if not file_path.endswith(('.py', '.pyc')):
@@ -2304,7 +2307,7 @@ def load_and_create_component(
 
     instance = create_component_instance(component_class)
     instance._script_guid = guid
-    instance._script_path = resolved_path(file_path)
+    instance._script_path = _script_path(file_path)
     return instance
 
 

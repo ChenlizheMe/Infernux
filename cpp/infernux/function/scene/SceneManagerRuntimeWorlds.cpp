@@ -527,7 +527,7 @@ uint64_t SceneManager::GetTotalRuntimeFrameCount() const noexcept
     return total;
 }
 
-double SceneManager::GetSecondsUntilNextPacedFrame() const noexcept
+double SceneManager::GetSecondsUntilNextPacedFrame(uint64_t queuedDisplayWorld) const noexcept
 {
     if (m_runtimeFramePeriod <= 0.0 || HasPendingRuntimeSteps() || m_pausedStepObservationPending)
         return 0.0;
@@ -538,6 +538,13 @@ double SceneManager::GetSecondsUntilNextPacedFrame() const noexcept
         if (!world->simulation.isPlaying || world->simulation.isPaused || world->pausedAuthor.Pending() ||
             world->frame.phase != RuntimeWorld::FramePhase::Idle)
             return 0.0;
+        // Only the World with an unconsumed screen image can be blocked by
+        // this display slot. A second World still owns its normal deadline.
+        if (queuedDisplayWorld && world->id == queuedDisplayWorld && world->frame.awaitingRenderDecision &&
+            !world->physics->HasUnsealedGpuWork()) {
+            anyPaced = true;
+            continue;
+        }
         if (world->frame.nextAutomaticStart <= now)
             return 0.0;
         earliest = (std::min)(earliest, world->frame.nextAutomaticStart - now);
@@ -581,7 +588,8 @@ void SceneManager::RecordPresentedWorldFrame(uint64_t worldId, uint64_t simulati
     for (size_t i = 0; i < sim.fixedStepTimingCount; ++i) {
         auto &entry = sim.fixedStepTimings[i];
         if (entry.simulationEpoch == simulationEpoch && entry.logicalFrame != 0 &&
-            entry.logicalFrame <= completedWorldFrame && entry.presentAcceptedNs == 0) {
+            entry.logicalFrame <= completedWorldFrame && entry.snapshotPublishedNs <= acceptedNs &&
+            entry.presentAcceptedNs == 0) {
             entry.presentAcceptedNs = acceptedNs;
         }
     }
@@ -724,7 +732,9 @@ bool SceneManager::TryPublishRuntimeFrame()
         auto &sample = world.simulation.fixedStepTimings[i];
         if (sample.simulationEpoch == world.simulation.simulationEpoch && sample.publishedNs != 0 &&
             sample.logicalFrame == 0) {
-            sample.logicalFrame = world.simulation.runtimeFrameCount;
+            // Match SceneRenderExtractor's session frame. runtimeFrameCount restarts
+            // on scene replacement while the screen still has older images in flight.
+            sample.logicalFrame = world.simulation.frameTime.frameCount;
             sample.snapshotPublishedNs = snapshotNs;
         }
     }

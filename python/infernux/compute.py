@@ -588,6 +588,16 @@ def _cancel_work_commands(host, packet):
     packet._cancel_unaccepted()
 
 
+def _loaded_slab_allocator():
+    # Mesh and particle uploads also use this queue. A process that hasn't
+    # loaded the tensor arena has no deferred tensor allocations to retire.
+    return getattr(sys.modules.get("infernux.nn.arena"), "_DEFAULT_SLAB_ALLOCATOR", None)
+
+
+def _is_tensor(value):
+    return isinstance(value, getattr(sys.modules.get("infernux.nn._tensor"), "Tensor", ()))
+
+
 def _submit_commands(packet, *, block: bool, on_accepted, host=None, stream: dict | None = None) -> bool:
     """The one acceptance path for an imperative head or detached managed work."""
     try:
@@ -614,13 +624,10 @@ def _submit_commands(packet, *, block: bool, on_accepted, host=None, stream: dic
     if stream is not None:
         stream["_last_submitted_serial"] = serial_int
     packet._release_accepted(on_accepted)
-    try:
-        from infernux.nn.arena import _DEFAULT_SLAB_ALLOCATOR
-
+    allocator = _loaded_slab_allocator()
+    if allocator is not None:
         actually_complete = bool(host is not None and host.is_serial_complete(serial_int))
-        _DEFAULT_SLAB_ALLOCATOR.advance_timeline(mark_completed=actually_complete)
-    except ImportError:
-        pass
+        allocator.advance_timeline(mark_completed=actually_complete)
     return True
 
 
@@ -768,12 +775,9 @@ def synchronize(host=None) -> None:
         if serial > 0:
             resolved.wait_serial(serial)
         resolved.collect()
-    try:
-        from infernux.nn.arena import default_slab_allocator
-
-        default_slab_allocator().advance_timeline(mark_completed=True)
-    except ImportError:
-        pass
+    allocator = _loaded_slab_allocator()
+    if allocator is not None:
+        allocator.advance_timeline(mark_completed=True)
 
 
 def _fail_command_stream(stream: dict, exception: Exception) -> None:
@@ -820,10 +824,9 @@ def _collect_commands(host) -> bool:
         # Python work. Its public counters/pressure remain global queue facts.
         host.collect()
         retiring = _collect_retiring_native_kernels()
-        if int(host.get_statistics().get("pending_submission_count", 0)) == 0:
-            from infernux.nn.arena import default_slab_allocator
-
-            default_slab_allocator().advance_timeline(mark_completed=True)
+        allocator = _loaded_slab_allocator()
+        if allocator is not None and int(host.get_statistics().get("pending_submission_count", 0)) == 0:
+            allocator.advance_timeline(mark_completed=True)
     except Exception as exception:
         if stream is None:
             stream = _command_stream(host)
@@ -1413,14 +1416,12 @@ class Buffer:
             raise RuntimeError("inx.buffer view is read-only")
 
     def _input_array(self, data) -> np.ndarray:
-        from infernux.nn._tensor import Tensor
-
         if isinstance(data, Buffer):
             data._require_open()
             if data.device != "cpu":
                 raise TypeError("GPU-to-GPU copies require the compute copy operation")
             source = data._array
-        elif isinstance(data, Tensor):
+        elif _is_tensor(data):
             if data.device != "cpu":
                 raise TypeError("GPU-to-GPU copies require the compute copy operation")
             source = data.detach().numpy()
@@ -2170,7 +2171,6 @@ def buffer(
 
     from infernux._compiler.kernel_contract import ARRAY_KINDS
     from infernux.lib import _Infernux
-    from infernux.nn._tensor import Tensor, as_tensor
 
     if isinstance(source, Buffer):
         target_dev = source.device if device is _BUFFER_UNSET else device
@@ -2180,9 +2180,11 @@ def buffer(
         source = arr
 
     if isinstance(source, _Infernux._TensorBuffer):
+        from infernux.nn._tensor import as_tensor
+
         source = as_tensor(source)
 
-    if isinstance(source, Tensor):
+    if _is_tensor(source):
         target_dev = source.device if device is _BUFFER_UNSET else device
         t_src = source if target_dev == source.device else source.to(device=target_dev)  # type: ignore[arg-type]
         if dtype is _BUFFER_UNSET and t_src._dtype_desc.name in ARRAY_KINDS:

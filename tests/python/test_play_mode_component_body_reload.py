@@ -39,8 +39,8 @@ class _NativeDispatchProbe:
     def __init__(self) -> None:
         self.handle = object()
         # This identity-only probe is deliberately not attached to a Scene.
-        # A native component reports that state through its owner property.
         self.game_object = None
+        self._runtime_world_id = 0
         self.enabled = True
 
 

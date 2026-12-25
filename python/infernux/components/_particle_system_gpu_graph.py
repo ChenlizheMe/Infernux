@@ -7,10 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import math
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    pass
+from typing import NamedTuple
 
 from infernux.core.shader import Shader
 from infernux.particle import (
@@ -34,6 +31,13 @@ from ._particle_system_support import (  # noqa: F401
     ParticleOffscreenPolicy,
     _decode_gpu_state_value,
 )
+
+
+class _EmitterSnapshot(NamedTuple):
+    values: list[float]
+    matrix: object
+    layer_mask: int
+    position: tuple[float, float, float]
 
 
 class _ParticleGpuGraphMixin:
@@ -437,22 +441,34 @@ class _ParticleGpuGraphMixin:
         return tuple(result)
 
     def _update_gpu_particle_graph(self, delta_time: float) -> None:
-        native = self._native_engine()
         metadata = self._particle_metadata
-        if native is None or metadata is None:
+        if metadata is None:
             return
-        emitter_to_world = self._emitter_matrix()
-        if self._emitter_to_world_cache is None or not self._matrix_equal(
-            emitter_to_world, self._emitter_to_world_cache
-        ):
-            self._emitter_to_world_cache = emitter_to_world
-            self._gpu_transform_buffers = {}
+        # The native getter returns a fresh column-major list of 16 floats.
+        # Compare before boxing it as a NumPy matrix, once for the whole graph.
+        owner = self.game_object
+        layer_mask = 1 << int(owner.layer)
+        values = owner.transform.local_to_world_matrix()
+        snapshot = self._emitter_to_world_cache
+        if snapshot is None or values != snapshot.values:
+            np = _particle_numpy()
+            matrix = tuple(values) if np is None else np.asarray(values, dtype=np.float32).reshape((4, 4), order="F")
+            self._gpu_transform_buffers.clear()
+            snapshot = self._emitter_to_world_cache = _EmitterSnapshot(values, matrix, layer_mask, tuple(values[12:15]))
+            self._gpu_update_dirty = True
+        elif layer_mask != snapshot.layer_mask:
+            snapshot = self._emitter_to_world_cache = snapshot._replace(layer_mask=layer_mask)
+            self._gpu_update_dirty = True
+        # A moved paused emitter still needs a draw. Keep it dirty until
+        # batch acceptance, even when the GPU is busy on the first submit.
+        if not self._playing and not self._gpu_update_dirty:
+            return
+        native = self._native_engine()
+        if native is None:
+            return
 
         frame_items = []
-        if _particle_numpy() is None:
-            emitter_position = tuple(float(emitter_to_world[index]) for index in (12, 13, 14))
-        else:
-            emitter_position = tuple(float(value) for value in emitter_to_world[0:3, 3])
+        emitter_to_world, emitter_position = snapshot.matrix, snapshot.position
         bounds_mode, manual_bounds_lower, manual_bounds_upper = (
             self._gpu_bounds_request(emitter_to_world)
         )
@@ -470,12 +486,6 @@ class _ParticleGpuGraphMixin:
         completed_prewarm = set()
         completed_seek = set()
         instance_seed = self._instance_random_seed()
-        live_stable_ids = {str(emitter.stable_id) for emitter in metadata.emitters}
-        replay_seconds = [
-            float(seconds)
-            for stable_id, seconds in self._pending_seek_seconds.items()
-            if stable_id in live_stable_ids
-        ]
         graph_running = bool(self._playing)
         executing_any = graph_running and any(
             controller.is_playing and self._emitter_is_enabled(emitter_index)
@@ -484,31 +494,21 @@ class _ParticleGpuGraphMixin:
             )
         )
         graph_ticks = int(self._graph_simulation_time_ticks)
-        startup_prewarm_seconds = max(
-            (
-                float(emitter.settings.start_delay)
-                + float(emitter.settings.duration)
+        startup_prewarm_seconds = 0.0
+        if (graph_running and graph_ticks == 0 and self._prewarm_pending_emitters
+                and get_raw_field_value(self, "prewarm")):
+            startup_prewarm_seconds = max((
+                float(emitter.settings.start_delay) + float(emitter.settings.duration)
                 for emitter in metadata.emitters
-                if str(emitter.stable_id) in self._prewarm_pending_emitters
-                and bool(emitter.settings.loop)
-            ),
-            default=0.0,
-        )
-        graph_prewarm = bool(
-            graph_running
-            and bool(get_raw_field_value(self, "prewarm"))
-            and graph_ticks == 0
-            and startup_prewarm_seconds > 0.0
-        )
-        if graph_prewarm:
-            replay_seconds.append(startup_prewarm_seconds)
-        replay_end_ticks = max(
-            [graph_ticks]
-            + [
-                int(round(seconds * 1_000_000_000.0))
-                for seconds in replay_seconds
-            ]
-        )
+                if str(emitter.stable_id) in self._prewarm_pending_emitters and emitter.settings.loop
+            ), default=0.0)
+        graph_prewarm = startup_prewarm_seconds > 0.0
+        replay_end_ticks = round(startup_prewarm_seconds * 1_000_000_000.0) if graph_prewarm else graph_ticks
+        if self._pending_seek_seconds:
+            for emitter in metadata.emitters:
+                seconds = self._pending_seek_seconds.get(str(emitter.stable_id))
+                if seconds is not None:
+                    replay_end_ticks = max(replay_end_ticks, round(float(seconds) * 1_000_000_000.0))
         next_graph_ticks = replay_end_ticks
         if executing_any:
             next_graph_ticks = min(
@@ -582,13 +582,13 @@ class _ParticleGpuGraphMixin:
                 simulation_time_ticks=next_graph_ticks,
             )
             transforms = self._gpu_transform_buffer(
-                emitter.settings.simulation_space.value == "local"
+                emitter.settings.simulation_space.value == "local", emitter_to_world
             )
             frame_items.append(
                 {
                     "emitter_id": emitter_id,
                     "preroll_steps": preroll_steps,
-                    "owner_layer_mask": 1 << int(self.game_object.layer),
+                    "owner_layer_mask": layer_mask,
                     "spawn_count": schedule.spawn_count,
                     "spawn_base_id": schedule.spawn_base_id,
                     "spawn_generation": schedule.spawn_generation,
@@ -623,8 +623,7 @@ class _ParticleGpuGraphMixin:
                     for controller, checkpoint in rollback_controllers:
                         controller._restore(checkpoint)
             if accepted:
-                if executing_any or replay_seconds:
-                    self._graph_simulation_time_ticks = next_graph_ticks
+                self._graph_simulation_time_ticks = next_graph_ticks
                 if executing_any:
                     self._unsubmitted_simulation_seconds = 0.0
                     if self._unsubmitted_emitter_seconds:

@@ -5,6 +5,16 @@ from typing import Any
 from .value_ownership import owned_operation
 
 
+def restore_component_id(instance, saved_id: int) -> None:
+    """Adopt a validated document or native ID before attaching the proxy."""
+    from .component import InxComponent
+
+    instance._component_id = saved_id
+    with InxComponent._id_lock:
+        if InxComponent._next_component_id <= saved_id:
+            InxComponent._next_component_id = saved_id + 1
+
+
 class ComponentSerializationMixin:
     """ComponentSerializationMixin method group for InxComponent."""
 
@@ -74,38 +84,23 @@ class ComponentSerializationMixin:
                 )
 
         fields = get_serialized_fields(self.__class__)
-        metadata_keys = {"__type_name__"}
-        if "__component_id__" in data:
-            metadata_keys.add("__component_id__")
-        current_document = {
-            key: value
-            for key, value in data.items()
-            if key in fields or key in metadata_keys
-        }
-        from .fields import validate_serialized_field_document
-        validate_serialized_field_document(
-            current_document,
-            fields,
-            owner_name=self.__class__.__name__,
-            metadata_keys=metadata_keys,
-            allow_missing=True,
-        )
-
-        saved_id = current_document.get("__component_id__")
+        saved_id = data.get("__component_id__")
         if saved_id is not None and (type(saved_id) is not int or saved_id <= 0):
             if not repair:
                 raise ValueError("__component_id__ must be a positive integer when present")
             saved_id = None
 
         from .value_codec import VALUE_CODECS
-        present_fields = {
-            name: meta for name, meta in fields.items() if name in current_document
-        }
-        accepted = {}
-        for name, meta in present_fields.items():
+        # Validate the whole component before any decoder can create an
+        # owned value. Keep the selected codec just for this transaction.
+        accepted = []
+        for name, meta in fields.items():
+            if name not in data:
+                continue
             path = f"{self.__class__.__name__}.{name}"
+            value = data[name]
             try:
-                VALUE_CODECS.validate(current_document[name], meta, path)
+                decoder = VALUE_CODECS._validated_decoder(value, meta, path)
             except (TypeError, ValueError):
                 if not repair:
                     raise
@@ -114,13 +109,15 @@ class ComponentSerializationMixin:
                     f"{path}: scene value is invalid; keeping the editor default"
                 )
                 continue
-            accepted[name] = meta
+            accepted.append((name, value, meta, path, decoder))
 
         decoded = {}
-        for name, meta in accepted.items():
-            path = f"{self.__class__.__name__}.{name}"
+        deserialize = self._deserialize_value
+        standard = getattr(deserialize, "__func__", None) is ComponentSerializationMixin._deserialize_value
+        for name, value, meta, path, decoder in accepted:
             try:
-                decoded[name] = self._deserialize_value(current_document[name], meta)
+                decoded[name] = (decoder.decode(value, meta, path, VALUE_CODECS)
+                                 if standard else deserialize(value, meta))
             except (TypeError, ValueError):
                 if not repair:
                     raise
@@ -140,11 +137,7 @@ class ComponentSerializationMixin:
             for name, value in decoded.items():
                 setattr(self, name, value)
             if saved_id is not None:
-                self._component_id = saved_id
-                from infernux.components.component import InxComponent as _InxComp
-                with _InxComp._id_lock:
-                    if _InxComp._next_component_id <= saved_id:
-                        _InxComp._next_component_id = saved_id + 1
+                restore_component_id(self, saved_id)
         except Exception:
             self._component_id = previous_component_id
             for name, value in previous_values.items():

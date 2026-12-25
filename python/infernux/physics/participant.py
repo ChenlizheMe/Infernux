@@ -315,14 +315,17 @@ def _build_component_physics(component):
 
 
 def _retire_component_physics(component, *, cancel=True):
+    state = component.__dict__
     if cancel:
-        _clear_preparation_marker(component)
-        component.__dict__.pop('_physics_preparation_ticket', None)
-        component.__dict__.pop('_physics_preparation_key', None)
-        component.__dict__.pop('_physics_rebuild_requested', None)
-    plan = component.__dict__.pop('_physics_build_plan', None)
-    if plan is not None:
-        plan.close()
+        if '_physics_preparation_key' in state:
+            _clear_preparation_marker(component)
+            state.pop('_physics_preparation_ticket', None)
+            state.pop('_physics_preparation_key', None)
+        # A rebuild can be requested before its preparation has been queued.
+        if '_physics_rebuild_requested' in state:
+            del state['_physics_rebuild_requested']
+    if '_physics_build_plan' in state:
+        state.pop('_physics_build_plan').close()
 
 
 def _clear_preparation_marker(component):

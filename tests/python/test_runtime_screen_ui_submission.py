@@ -210,6 +210,40 @@ def test_runtime_submission_publishes_latest_hud_without_a_game_panel(monkeypatc
     assert [entry[0] for entry in dispatches] == ["first", "latest"]
 
 
+def test_disabled_canvas_releases_draw_dependencies_and_restores_current_content(monkeypatch, scene):
+    import infernux.engine.runtime_screen_ui as module
+
+    engine = _Engine(_Renderer())
+    canvas, element = _screen_element(scene, UIButton, 100, 50)
+    other, sibling = _screen_element(scene, UIButton, 100, 50)
+    element.label = "first"
+    sibling.label = "sibling"
+    drawn = []
+    monkeypatch.setattr(module, "_get_tex_cache", lambda: UITextureCache())
+    monkeypatch.setattr(module, "_ui_dispatch", lambda obj, *a, **kw: drawn.append(obj.label))
+    submission = module.RuntimeScreenUISubmission(engine)
+    submission.set_target_size(200, 100)
+
+    def draw():
+        drawn.clear()
+        submission.submit(force=True)
+        assert not module._collect_world_ui_elements(scene)
+        return set(drawn)
+
+    assert draw() == {"first", "sibling"}
+    canvas.enabled = False
+    assert "first" not in draw()
+    assert id(canvas) not in submission._submitted_packets.dependencies.scopes
+    assert id(other) in submission._submitted_packets.dependencies.scopes
+    element.label = "changed while hidden"
+    canvas.enabled = True
+    assert "changed while hidden" in draw()
+    canvas.game_object.active = False
+    assert "changed while hidden" not in draw()
+    canvas.game_object.active = True
+    assert "changed while hidden" in draw()
+
+
 def test_runtime_submission_anchors_against_live_logical_canvas(monkeypatch, scene):
     import infernux.engine.runtime_screen_ui as module
     from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission

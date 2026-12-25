@@ -536,12 +536,19 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
     const int presentMode = m_vkCore->GetPresentMode();
     const bool pacePlayer = m_guiPlayerMode && pace && !explicitDelta;
-    const bool syncedPlayer = pacePlayer && (presentMode == 2 || presentMode == 3);
+    const bool fifo = presentMode == 2 || presentMode == 3;
+    const bool syncedPlayer = pacePlayer && fifo;
     const int syncInterval = GetDisplaySyncInterval();
+    // Game and editor UI can submit independently. A second desktop frame
+    // with the old Game texture can fill FIFO and stall unrelated Vulkan
+    // calls on the next Game recording. Pace presentation only, so Fixed,
+    // offscreen cameras and the next Game publication can still progress.
+    const bool syncEditor = !m_guiPlayerMode && pace && !explicitDelta && fifo && syncInterval > 0 &&
+                            sceneManager.IsPlaying() && !sceneManager.IsPaused();
     FrameClock::duration screenPeriod{};
     // FIFO feedback covers ordinary refresh pacing. Use a screen deadline
     // for longer intervals, or for the software cap with VSync disabled.
-    if (syncedPlayer && (syncInterval > 1 || !m_vkCore->HasDisplayCompletionFeedback()))
+    if ((syncedPlayer || syncEditor) && (syncInterval > 1 || !m_vkCore->HasDisplayCompletionFeedback()))
         screenPeriod = m_view->GetDisplayRefreshPeriod() * (std::max)(1, syncInterval);
     if (pacePlayer && gameFrameRate > 0 && (!syncedPlayer || syncInterval == 0)) {
         const auto capPeriod =
@@ -563,10 +570,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
     // Explicit screen consumers and off-screen cameras are still selected by
     // ShouldRenderGameCamera while the standalone window waits for the display.
-    const bool gatePlayerScreen = syncedPlayer || screenPeriod != FrameClock::duration{};
+    const bool gatePlayerScreen = syncedPlayer || (pacePlayer && screenPeriod != FrameClock::duration{});
     const bool allowViewportViews = (gatePlayerScreen ? allowPresentation : !windowSuspended) || stepping;
-    const bool allowGameViews = allowViewportViews || (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
-                                                       sceneManager.IsPlaying() && !sceneManager.IsPaused());
     const bool sceneViewActive =
         (((allowViewportViews && m_sceneViewVisible) || HasPendingCapture(CaptureSource::Scene) ||
           (m_scenePickingService && m_scenePickingService->HasPendingRecord())) &&
@@ -601,7 +606,24 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                                       previousEditorFrame->CompletedWorldFrame());
     bridge.PrepareFrame(sceneViewActive, reuseEditorPublication);
     SyncPrimaryScreenRequest();
-    const bool gameViewActive = HasActiveGameViews(allowGameViews);
+    const bool allowGameViews = allowViewportViews || (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
+                                                       sceneManager.IsPlaying() && !sceneManager.IsPaused());
+    uint64_t pacedWorld = 0;
+    if (allowGameViews && syncedPlayer && syncInterval > 0 && !stepping && !needsWindowCapture) {
+        // The live desktop image samples the latest accepted Game output at record time.
+        // Keep one image ahead of FIFO, without overwriting a frame still awaiting its
+        // first desktop recording. Explicit consumers and offscreen cameras remain due.
+        const auto output = GameScreens().Find(PrimaryScreenWorldId());
+        if (output && output->lastAccepted && output->lastAccepted->generation == output->generation &&
+            output->lastAccepted->sequence > output->guiRecordedSequence && !output->PresentationFallback() &&
+            output->HasPresentationConsumer() && m_gui->IsTextureReferencedByCurrentDrawData(output->liveGuiTextureId))
+            pacedWorld = PrimaryScreenWorldId();
+    }
+    const auto shouldRenderCamera = [this, allowGameViews, pacedWorld](const RenderViewData *camera) {
+        return ShouldRenderGameCamera(camera, allowGameViews && (!pacedWorld || camera->worldId != pacedWorld));
+    };
+    const auto &gameCameras = FindGameCamerasCached();
+    const bool gameViewActive = std::any_of(gameCameras.begin(), gameCameras.end(), shouldRenderCamera);
     auto _prepareEnd = std::chrono::high_resolution_clock::now();
     m_prepareFrameMs = std::chrono::duration<double, std::milli>(_prepareEnd - _prepareStart).count();
 #if INFERNUX_FRAME_PROFILE
@@ -616,6 +638,15 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     std::vector<uint64_t> skippedAuthorGameCameras;
     // A compiled view is reusable, but each draw must request it again.
     if (m_renderPipeline) {
+        // Gameplay can consume the host work allowance before culling reveals
+        // geometry created by this very update. Share one short admission
+        // window across all views. No waiting, no new transfer or GPU credits.
+        const auto budget = m_frameWorkOwner->OwnerNanoseconds();
+        const int64_t viewSlice = (std::min)(uint64_t{750'000}, budget);
+        const int64_t remaining = m_frameWorkOwner->Remaining();
+        const FrameWorkOwner::RequiredHostAllowanceScope viewAllowance(
+            *m_frameWorkOwner, remaining < viewSlice ? budget + (viewSlice - remaining) : 0);
+
         EditorGizmosContext gizmoCtx;
         if (m_editorGizmos) {
             gizmoCtx.gizmos = m_editorGizmos.get();
@@ -716,7 +747,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             const auto _srpT2 = std::chrono::high_resolution_clock::now();
             uint32_t authorScreenSelections = 0, authorSkippedScreenSelections = 0;
             for (const auto *view : FindGameCamerasCached()) {
-                if (!ShouldRenderGameCamera(view, allowGameViews))
+                if (!shouldRenderCamera(view))
                     continue;
                 if (sceneManager.IsRuntimeWorldManagementActive()) {
                     const auto &publication = m_gamePublications.at(view->worldId);
@@ -898,11 +929,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const auto windowOutput = !presentDesktop      ? WindowOutput::Disabled
                               : needsWindowCapture ? WindowOutput::DisplayAndCapture
                                                    : WindowOutput::Display;
-    // The swapchain paces editor composition. Waiting for each scanout here
-    // leaves no next image queued and can miss the following refresh.
-    const auto schedule = !pace || explicitDelta ? rhi::PresentationSchedule::Inline
-                          : syncedPlayer         ? rhi::PresentationSchedule::DisplayPaced
-                                                 : rhi::PresentationSchedule::Queued;
+    const auto schedule = !pace || explicitDelta       ? rhi::PresentationSchedule::Inline
+                          : syncedPlayer || syncEditor ? rhi::PresentationSchedule::DisplayPaced
+                                                       : rhi::PresentationSchedule::Queued;
     const auto drawStart =
         samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (samplePerformanceFrame) {
@@ -1311,7 +1340,24 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #endif
     if (pace && windowSuspended)
         SDL_Delay(16);
-    return {true, renderSubmitted, presentation.acceptedNs, pendingStepView};
+    // The startup queue can retire long before a display slot. During a scene
+    // load a worker may likewise own the only missing pipeline for many host
+    // iterations. Report either wait to the owner after servicing this frame.
+    const bool idleDisplay = gatePlayerScreen && !windowSuspended && !renderSubmitted && !presentation.acceptedNs;
+    bool waitingForDisplayWork = false;
+    if (idleDisplay && !sceneManager.IsRuntimeWorldManagementActive()) {
+        waitingForDisplayWork =
+            m_vkCore->HasQueuedPresentation() ||
+            (!screenDue && m_nextPlayerScreenFrame > FrameClock::now() + std::chrono::microseconds(1750));
+    } else if (idleDisplay && !stepping && !needsWindowCapture && !HasPendingGameScreenCompletion()) {
+        waitingForDisplayWork = std::any_of(m_scheduledViews.begin(), m_scheduledViews.end(), [](const auto &view) {
+            return view.waitingForResult && view.graph->HasPendingPipelines();
+        });
+    }
+    // A completed Game image waiting for its first desktop recording prevents
+    // the World from publishing another one until the FIFO slot is returned.
+    const auto queuedDisplayWorld = idleDisplay && pacedWorld && m_vkCore->HasQueuedPresentation() ? pacedWorld : 0;
+    return {true, renderSubmitted, presentation.acceptedNs, pendingStepView, waitingForDisplayWork, queuedDisplayWorld};
 }
 
 // ============================================================================

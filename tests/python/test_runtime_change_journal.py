@@ -104,8 +104,7 @@ def test_component_notifications_follow_owner_even_after_native_invalidation():
         _native_generation = 1
 
         def __init__(self, owner):
-            self._cpp_component = SimpleNamespace(game_object=SimpleNamespace(
-                scene=SimpleNamespace(_runtime_world_id=owner)))
+            self._cpp_component = SimpleNamespace(_runtime_world_id=owner)
             self._registered_go_id = 1
 
     first_id, second_id = 10**15 + 1, 10**15 + 2
@@ -159,8 +158,7 @@ def test_component_notifications_follow_owner_even_after_native_invalidation():
 
         # First native binding after direct unbound registration must retire
         # that old membership even though _registered_go_id had no real owner.
-        unbound._cpp_component = SimpleNamespace(game_object=SimpleNamespace(
-            scene=SimpleNamespace(_runtime_world_id=second_id)))
+        unbound._cpp_component = SimpleNamespace(_runtime_world_id=second_id)
         unbound._registered_go_id = 1
         notify_runtime_component_added(unbound)
         assert not schedulers[2]._components
@@ -189,8 +187,7 @@ def test_batch_component_notifications_group_real_owners_and_keep_candidates_pri
         def __init__(self, owner, component_id, registered=True):
             self._component_id = component_id
             self._registered_go_id = 1 if registered else None
-            self._cpp_component = SimpleNamespace(game_object=SimpleNamespace(
-                scene=SimpleNamespace(_runtime_world_id=owner)))
+            self._cpp_component = SimpleNamespace(_runtime_world_id=owner)
 
     owners = (10**15 + 3, 10**15 + 4)
     journals = [RuntimeChangeJournal(), RuntimeChangeJournal()]
@@ -210,6 +207,54 @@ def test_batch_component_notifications_group_real_owners_and_keep_candidates_pri
             changes = journal.consume(cursor)
             assert changes.for_domain(RuntimeChangeDomain.COMPONENT_FIELD).fields == frozenset(
                 RuntimeFieldKey(Probe._type_guid_, identity, "speed") for identity in ids)
+    finally:
+        for scheduler in schedulers:
+            scheduler.clear()
+
+
+def test_scene_detach_coalesces_membership_without_retiring_other_world(monkeypatch):
+    from types import SimpleNamespace
+    from infernux import lib
+    from infernux.components._component_coroutine import ComponentCoroutineMixin
+    from infernux.components._component_lifecycle import ComponentLifecycleMixin, RuntimeExecutionScheduler
+
+    class Probe(ComponentCoroutineMixin, ComponentLifecycleMixin):
+        _active_instances = {}
+
+        def __init__(self, owner, number):
+            self._component_id = number
+            self._native_generation = 4
+            self._registered_go_id = 9
+            self._cpp_component = SimpleNamespace(_runtime_world_id=owner)
+
+    one, two = 10**15+3, 10**15+4
+    journal = RuntimeChangeJournal()
+    schedulers = [RuntimeExecutionScheduler(world_id=owner, change_journal=journal)
+                  for owner in (one, one, two)]
+    a, b, c = Probe(one, 1), Probe(two, 1), Probe(one, 2)
+    Probe._active_instances[9] = [a, b, c]
+    try:
+        for component in (a, b, c):
+            RuntimeExecutionScheduler._notify_component_structure(component, present=True)
+        journal.flush()
+        cursor = journal.create_cursor("scene-retire")
+        updates = []
+        refresh = schedulers[0]._recompute_work_availability
+        monkeypatch.setattr(schedulers[0], "_recompute_work_availability",
+                            lambda: updates.append(len(schedulers[0]._components)) or refresh())
+        monkeypatch.setattr(lib, "SceneManager", SimpleNamespace(
+            instance=lambda: SimpleNamespace(_current_runtime_world_id=one)))
+        Probe._clear_all_instances()
+        assert updates == [0]
+        assert Probe._active_instances == {9: [b]}
+        assert a._registered_go_id is c._registered_go_id is None
+        assert b._registered_go_id == 9 and b._runtime_scheduler_world_id == two
+        assert not schedulers[0]._components and not schedulers[1]._components
+        assert list(schedulers[2]._components.values()) == [b]
+        changed = journal.consume(cursor).for_domain(RuntimeChangeDomain.COMPONENT_STRUCTURE)
+        assert not changed.broad and changed.stable_ids == {(1, 4), (2, 4)}
+        Probe._clear_all_instances()
+        assert not journal.consume(cursor).changed
     finally:
         for scheduler in schedulers:
             scheduler.clear()

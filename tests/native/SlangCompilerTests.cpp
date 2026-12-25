@@ -54,7 +54,17 @@ auto BindingFields(const rhi::BindingLayoutEntry &binding)
 void CheckTargetArchive(const ShaderTargetCode &expected)
 {
     const auto bytes = EncodeShaderTarget(expected);
-    const auto decoded = DecodeShaderTarget(bytes);
+    // The physics and author caches embed length-prefixed target archives.
+    // Decoding must not keep any borrowed data after the package is released.
+    const auto decoded = [&] {
+        std::string payload;
+        shader_target_archive::AppendString(payload, bytes);
+        shader_target_archive::Reader reader(payload);
+        const auto view = reader.ReadStringView(false);
+        Require(reader.AtEnd() && view.data() == payload.data() + sizeof(uint32_t) && view == bytes,
+                "Shader target did not borrow the complete archive payload");
+        return DecodeShaderTarget(view);
+    }();
     Require(decoded.target == expected.target && decoded.reflection == expected.reflection &&
                 decoded.entries.size() == expected.entries.size() &&
                 decoded.resources.size() == expected.resources.size(),

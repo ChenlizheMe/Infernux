@@ -76,31 +76,38 @@ _GPU_FIELD_SCALAR_DTYPES = {
 
 def _unwrap_tensor_or_tb(value):
     from infernux.lib import _Infernux
-    from infernux.nn._tensor import as_tensor
 
     tb_cls = getattr(_Infernux, "_TensorBuffer", None)
     if tb_cls is not None and isinstance(value, tb_cls):
+        from infernux.nn._tensor import as_tensor
+
         return as_tensor(value)
     return value
 
 
-def _is_gpu_physics_container(value) -> bool:
-    from infernux.compute import Buffer
-    from infernux.nn._tensor import Tensor
+def _is_physics_storage(value) -> bool:
+    from infernux.compute import Buffer, _is_tensor
 
+    return isinstance(value, Buffer) or _is_tensor(value)
+
+
+def _is_gpu_physics_container(value) -> bool:
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        return False
     value = _unwrap_tensor_or_tb(value)
-    return isinstance(value, (Buffer, Tensor)) and value.device == "gpu"
+    return _is_physics_storage(value) and value.device == "gpu"
 
 
 def _extract_gpu_physics_view(value, name: str, expected_lanes: int, *, writable: bool = True):
-    from infernux.compute import Buffer
-    from infernux.nn._tensor import Tensor
+    from infernux.compute import Buffer, _is_tensor
 
     value = _unwrap_tensor_or_tb(value)
     expected_dt = _GPU_FIELD_SCALAR_DTYPES.get(name, "float32")
     stride = expected_lanes * 4
 
-    if isinstance(value, Tensor):
+    if _is_tensor(value):
         if value.device != "gpu":
             return None
         if writable and (
@@ -159,11 +166,16 @@ def _extract_gpu_physics_view(value, name: str, expected_lanes: int, *, writable
 
 
 def _cpu_physics_array(value, *, writable: bool, gpu_error: str):
-    from infernux.compute import Buffer
-    from infernux.nn._tensor import Tensor
+    # Ordinary fixed-step snapshots must not initialize compute or autograd.
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        return value
+
+    from infernux.compute import Buffer, _is_tensor
 
     value = _unwrap_tensor_or_tb(value)
-    if isinstance(value, Tensor):
+    if _is_tensor(value):
         if value.device != "cpu":
             raise TypeError(gpu_error)
         return value._writable_cpu_numpy() if writable else value.detach().numpy()
@@ -470,8 +482,6 @@ class Physics(metaclass=_PhysicsMeta):
         their own typed batches instead of an untyped union with guessed fields.
         Disabled boxes and, by default, triggers are omitted.
         """
-        from infernux.compute import Buffer
-
         sources = _rigidbody_state_sources(rigidbodies)
         if out is None:
             return _CppPhysics.get_rigidbody_box_states(
@@ -548,14 +558,13 @@ class Physics(metaclass=_PhysicsMeta):
         """Submit aggregated feedback using CPU arrays, Tensors, or resident GPU buffers."""
         import numpy as np
 
-        from infernux.compute import Buffer
-        from infernux.nn._tensor import Tensor
-
         native_bodies = [body._require_cpp_component() for body in rigidbodies]
         linear_impulses = _unwrap_tensor_or_tb(linear_impulses)
         angular_impulses = _unwrap_tensor_or_tb(angular_impulses)
-        containers = isinstance(linear_impulses, (Buffer, Tensor)), isinstance(angular_impulses, (Buffer, Tensor))
+        containers = _is_physics_storage(linear_impulses), _is_physics_storage(angular_impulses)
         if any(containers):
+            from infernux.compute import Buffer
+
             if not all(containers) or linear_impulses.device != angular_impulses.device:
                 raise TypeError("Rigidbody impulse inputs must use the same CPU or GPU storage kind")
             count = len(native_bodies)
@@ -652,8 +661,13 @@ class Physics(metaclass=_PhysicsMeta):
         _CppPhysics.set_contact_event_stream_enabled(bool(enabled), bool(include_triggers))
 
     @staticmethod
-    def get_contact_events():
+    def get_contact_events(*, min_relative_speed: float = 0.0):
         """Return resolved contacts from the most recent completed fixed step.
+
+        A positive ``min_relative_speed`` selects rows by the magnitude of
+        relative velocity in metres per second, before NumPy arrays are built.
+        This includes tangential motion. Zero returns every event, including
+        stationary contacts and exits. The filter applies only to this read.
 
         The result contains NumPy columns plus integer batch metadata:
         ``world_id``, ``simulation_epoch`` and ``fixed_step_index``. ``type`` uses
@@ -676,7 +690,7 @@ class Physics(metaclass=_PhysicsMeta):
         This stream contains no solver impulse; use :meth:`get_contact_impulses`
         for the solved response, including contacts with zero response.
         """
-        return _CppPhysics.get_contact_events()
+        return _CppPhysics.get_contact_events(min_relative_speed)
 
     @staticmethod
     def set_contact_impulse_stream_enabled(enabled: bool = True):
@@ -831,18 +845,15 @@ class Physics(metaclass=_PhysicsMeta):
     def raycast_into(origins, directions, out, max_distance: float = 1000.0,
                      layer_mask: Optional[int] = None, query_triggers: bool = True):
         """Cast closest-hit rays directly into resident GPU compute buffers or Tensors."""
-        from infernux.compute import Buffer
-        from infernux.nn._tensor import Tensor
-
         origins = _unwrap_tensor_or_tb(origins)
         directions = _unwrap_tensor_or_tb(directions)
-        if isinstance(origins, (Buffer, Tensor)) or isinstance(directions, (Buffer, Tensor)):
+        if _is_physics_storage(origins) or _is_physics_storage(directions):
             inputs = (origins, directions)
-            if all(isinstance(v, (Buffer, Tensor)) and v.device == "cpu" for v in inputs):
+            if all(_is_physics_storage(v) and v.device == "cpu" for v in inputs):
                 origins = _cpu_physics_array(origins, writable=False, gpu_error="")
                 directions = _cpu_physics_array(directions, writable=False, gpu_error="")
             else:
-                if not all(isinstance(value, (Buffer, Tensor)) and value.device == "gpu" for value in inputs):
+                if not all(_is_physics_storage(value) and value.device == "gpu" for value in inputs):
                     raise TypeError("pass two GPU vector3/(N, 3) buffers/tensors or two float32 CPU arrays")
                 ov = _extract_gpu_physics_view(origins, "origins", 3, writable=False)
                 dv = _extract_gpu_physics_view(directions, "directions", 3, writable=False)

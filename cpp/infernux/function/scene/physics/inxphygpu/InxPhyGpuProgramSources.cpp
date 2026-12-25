@@ -16,10 +16,15 @@ namespace
 std::vector<ShaderTargetCode> s_programs;
 }
 
-void LoadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target)
+bool HasInxPhyGpuArchive(ShaderCodeTarget target)
 {
-    if (!s_programs.empty())
-        return;
+    if (!s_programs.empty() && s_programs.front().target != target)
+        throw std::logic_error("Cooked inxphygpu physics target does not match the compute device");
+    return !s_programs.empty();
+}
+
+std::vector<ShaderTargetCode> ReadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target)
+{
     std::string bytes;
     if (!ReadFileText(std::string(path), bytes))
         throw std::runtime_error("Could not open InxPhyGPU shader archive: " + std::string(path));
@@ -30,12 +35,20 @@ void LoadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target)
     std::vector<ShaderTargetCode> programs;
     programs.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        auto code = DecodeShaderTarget(archive.ReadString());
+        auto code = DecodeShaderTarget(archive.ReadStringView());
         if (code.target != target)
             throw std::runtime_error("InxPhyGPU shader archive target does not match the compute device");
         programs.push_back(std::move(code));
     }
-    s_programs = std::move(programs);
+    if (!archive.AtEnd())
+        throw std::runtime_error("Trailing data in InxPhyGPU shader archive: " + std::string(path));
+    return programs;
+}
+
+void PublishInxPhyGpuArchive(std::vector<ShaderTargetCode> programs)
+{
+    if (s_programs.empty())
+        s_programs = std::move(programs);
 }
 
 const ShaderTargetCode &LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target, bool packedWorlds)

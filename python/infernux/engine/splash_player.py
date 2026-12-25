@@ -75,6 +75,12 @@ class SplashPlayer:
         return (not self._finished and self._idx == 0 and self._start is None
                 and self._items[0]["type"] == "video")
 
+    def prepare_first_frame(self, native_engine):
+        """Overlap the opening video's first upload with world preparation."""
+        if self._vfile is None:
+            self._load_item(native_engine)
+        self._poll_video_texture(native_engine, 0)
+
     def update(self, ctx, native_engine, x0: float, y0: float,
                vp_w: float, vp_h: float, *, game_ready: bool = True):
         """Call once per frame to advance & render the splash sequence."""
@@ -89,8 +95,9 @@ class SplashPlayer:
         now = _time.monotonic()
 
         if self._start is None:
+            if self._vfile is None:
+                self._load_item(native_engine)
             self._start = now
-            self._load_item(native_engine)
 
         item = self._items[self._idx]
         elapsed = now - self._start

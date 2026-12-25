@@ -1221,6 +1221,8 @@ void InxVkCoreModular::DrawSceneFiltered(
 
     if (meshVisibility) {
         for (const auto &head : meshVisibility->heads) {
+            if (!meshVisibility->IntersectsCameraLayers(head))
+                continue;
             auto entry = meshVisibility->sources[head.firstInstance];
             const InxMaterial &material = *entry.material;
             if (!SceneDrawMatchesSource(material.GetRenderQueue(), material.GetPassTag(), queueMin, queueMax, passTag,
@@ -1596,6 +1598,10 @@ void InxVkCoreModular::DrawSceneFiltered(
     VkPipelineLayout batchPipelineLayout = VK_NULL_HANDLE;
     bool batchUsesPushConstants = false;
 
+    // All indirect draws in this view share the same two frame buffers.
+    // Resolve once, after instance preparation has finished replacing streams.
+    VkBuffer visibleInstances = VK_NULL_HANDLE;
+    VkBuffer indirectArguments = VK_NULL_HANDLE;
     auto emitBatch = [&]() {
         if (batchInstanceCount == 0)
             return;
@@ -1605,21 +1611,23 @@ void InxVkCoreModular::DrawSceneFiltered(
             glm::mat4 model;
             glm::mat4 normalMat;
         };
-        PushConstants pushData;
-        pushData.model = eligibleDraws[batchFirstInstance].dc->worldMatrix;
-        pushData.normalMat = glm::mat4(1.0f); // normalMat computed in shader from SSBO model
-        if (batchUsesPushConstants)
+        if (batchUsesPushConstants) {
+            const PushConstants pushData{eligibleDraws[batchFirstInstance].dc->worldMatrix, glm::mat4(1.0f)};
             vkCmdPushConstants(cmdBuf, batchPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants),
                                &pushData);
+        }
         const auto &first = eligibleDraws[batchFirstInstance];
         const bool indirect = first.visibilityBatch != UINT32_MAX;
         if (indirect) {
-            auto &device = m_backend.Device().GetRhiDevice();
             const auto &gpu = *meshVisibility->active;
-            const VkBuffer visible = device.Resolve(gpu.VisibleInstances());
+            if (!visibleInstances) {
+                auto &device = m_backend.Device().GetRhiDevice();
+                visibleInstances = device.Resolve(gpu.VisibleInstances());
+                indirectArguments = device.Resolve(gpu.Arguments());
+            }
             const VkDeviceSize offset = gpu.VisibleByteOffset(first.visibilityBatch);
-            vkCmdBindVertexBuffers(cmdBuf, MeshVisibleInstanceBuffer, 1, &visible, &offset);
-            vkCmdDrawIndexedIndirect(cmdBuf, device.Resolve(gpu.Arguments()),
+            vkCmdBindVertexBuffers(cmdBuf, MeshVisibleInstanceBuffer, 1, &visibleInstances, &offset);
+            vkCmdDrawIndexedIndirect(cmdBuf, indirectArguments,
                                      VkDeviceSize(first.visibilityBatch) * SceneMeshVisibilityFrame::ArgumentStride, 1,
                                      SceneMeshVisibilityFrame::ArgumentStride);
             vk::RenderStatisticsScope::Draw(cmdBuf, 1);

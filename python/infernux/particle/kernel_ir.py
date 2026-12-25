@@ -48,6 +48,15 @@ class KernelCompileError(ValueError):
     pass
 
 
+def _finish_decode(steps):
+    """Synchronous readers use the same validation and ordering as frame-sliced loads."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
 @dataclass(frozen=True)
 class KernelSourceRef:
     node_uid: str = ""
@@ -315,6 +324,10 @@ class ParticleKernelFunction:
 
     @classmethod
     def from_dict(cls, value: Any) -> "ParticleKernelFunction":
+        return _finish_decode(cls._decode_steps(value))
+
+    @classmethod
+    def _decode_steps(cls, value):
         _exact_dict(
             value,
             {"stage", "instructions", "read_attributes", "written_attributes"},
@@ -325,9 +338,14 @@ class ParticleKernelFunction:
                 raise KernelCompileError(f"kernel function {name} must be an array")
         if not all(type(item) is str for item in value["read_attributes"] + value["written_attributes"]):
             raise KernelCompileError("kernel function attribute summaries must contain strings")
+        instructions = []
+        for item in value["instructions"]:
+            instructions.append(KernelInstruction.from_dict(item))
+            if len(instructions) % 32 == 0:
+                yield
         return cls(
             value["stage"],
-            tuple(KernelInstruction.from_dict(item) for item in value["instructions"]),
+            tuple(instructions),
             tuple(value["read_attributes"]),
             tuple(value["written_attributes"]),
         )
@@ -1068,6 +1086,10 @@ class ParticleEmitterKernelIR:
 
     @classmethod
     def from_dict(cls, value: Any) -> "ParticleEmitterKernelIR":
+        return _finish_decode(cls._decode_steps(value))
+
+    @classmethod
+    def _decode_steps(cls, value):
         expected = {
             "stable_id",
             "random_seed",
@@ -1104,14 +1126,15 @@ class ParticleEmitterKernelIR:
             except (TypeError, ValueError) as exc:
                 raise KernelCompileError("kernel attribute type is invalid") from exc
             attributes.append((item["stable_id"], value_type, item["default"]))
+        functions = []
+        for stage in ("init", "update", "contact", "rendering"):
+            functions.append((yield from ParticleKernelFunction._decode_steps(value[stage])))
+            yield
         emitter = cls(
             value["stable_id"],
             value["random_seed"],
             tuple(attributes),
-            ParticleKernelFunction.from_dict(value["init"]),
-            ParticleKernelFunction.from_dict(value["update"]),
-            ParticleKernelFunction.from_dict(value["contact"]),
-            ParticleKernelFunction.from_dict(value["rendering"]),
+            *functions,
             tuple(KernelLifecycleFlow.from_dict(item) for item in value["flows"]),
             tuple(
                 particle_runtime_resource_from_dict(
@@ -1502,6 +1525,10 @@ class ParticleKernelProgram:
 
     @classmethod
     def from_dict(cls, value: Any) -> "ParticleKernelProgram":
+        return _finish_decode(cls._decode_steps(value))
+
+    @classmethod
+    def _decode_steps(cls, value):
         _exact_dict(
             value,
             {
@@ -1523,11 +1550,16 @@ class ParticleKernelProgram:
             contract = KernelRuntimeContract.from_dict(value["contract"])
         except KernelSemanticError as exc:
             raise KernelCompileError(str(exc)) from exc
+        parameters = tuple(KernelParameter.from_dict(item) for item in value["parameters"])
+        emitters = []
+        for item in value["emitters"]:
+            emitters.append((yield from ParticleEmitterKernelIR._decode_steps(item)))
+            yield
         return cls(
             value["source_behavior_hash"],
             value["kernel_hash"],
-            tuple(KernelParameter.from_dict(item) for item in value["parameters"]),
-            tuple(ParticleEmitterKernelIR.from_dict(item) for item in value["emitters"]),
+            parameters,
+            tuple(emitters),
             KernelEventABI.from_dict(value["events"]),
             contract,
         )
@@ -1552,9 +1584,20 @@ def _authored_source_ref(
     )
 
 
-def _finite_json(value: Any) -> Any:
+def _finite_json(value: Any) -> None:
+    # Scalar immediates dominate a cooked graph. Keep the encoder's checks
+    # for containers, non-standard types and oversized integers.
+    kind = type(value)
+    if value is None or kind is str or kind is bool:
+        return
+    if kind is float:
+        if not math.isfinite(value):
+            raise KernelCompileError("kernel values must be finite JSON data")
+        return
+    if kind is int and value.bit_length() <= 64:
+        return
     try:
-        return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise KernelCompileError("kernel values must be finite JSON data") from exc
 

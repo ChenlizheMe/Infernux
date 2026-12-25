@@ -807,6 +807,22 @@ class TestSpriteAnimatorAssetReload:
             fps=fps,
         )
 
+    def test_clip_can_resolve_from_player_package(self, monkeypatch):
+        import json
+        from infernux.components import sprite_animator as animator_module
+        from infernux.engine import platform_player_bootstrap
+
+        path = "Assets/Animations/Packaged Walk.animclip2d"
+        clip = self._clip(3, 12.)
+        database = SimpleNamespace(get_path_from_guid=lambda guid: path)
+        monkeypatch.setattr(animator_module, "_get_asset_database", lambda: database)
+        files = {path: json.dumps(clip.to_dict()).encode()}
+        registry = SimpleNamespace(exists=files.__contains__, read_all=files.__getitem__)
+        monkeypatch.setattr(platform_player_bootstrap, "mounted_project_vfs", lambda name: registry)
+        state = AnimState(name="Walk", clip_guid="a" * 32)
+        loaded = SpriteAnimator()._resolve_clip(state)
+        assert loaded.frame_count == 3 and loaded.fps == 12.
+
     def test_clip_hot_reload_preserves_state_progress_and_playback(self, tmp_path, monkeypatch):
         import json
         from infernux.components import sprite_animator as animator_module

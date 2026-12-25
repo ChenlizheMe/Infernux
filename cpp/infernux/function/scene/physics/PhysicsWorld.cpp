@@ -213,6 +213,7 @@ void PhysicsWorld::Shutdown()
         m_domains.clear();
     }
     m_runningGpuBatches.clear();
+    m_startupGpuArchive.reset();
     m_startupGpuPrograms = {};
     if (m_gpuHost)
         physics::inxphygpu::InxPhyGpuKernelCache::Clear(*m_gpuHost);
@@ -1288,14 +1289,19 @@ bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
 
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain, bool poseOnly) const
 {
+    return domain.nativeBodyLayoutDirty ||
+           (!domain.gpuBodyCommands.empty() && !(poseOnly && CanDeferFixedForces(domain))) ||
+           HasPendingSceneControl(domain);
+}
+
+bool PhysicsWorld::HasPendingSceneControl(PhysicsDomain &domain) const
+{
     const auto &world = domain.owner;
     const auto &store = *world.stores.physics;
     return domain.pendingRagdollHead || HasCpuControl(domain) || domain.nativeEdit || domain.nativeTopology ||
-           domain.nativeBodyLayoutDirty || domain.gpuJointLayoutDirty ||
-           (!domain.gpuBodyCommands.empty() && !(poseOnly && CanDeferFixedForces(domain))) ||
-           domain.HasGpuJointEdits() || store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
-           store.HasPendingBroadphaseAdds(world) || store.HasPendingBroadphaseRemoves(world) ||
-           store.HasPendingJointDependencies(world) ||
+           domain.gpuJointLayoutDirty || domain.HasGpuJointEdits() || store.HasDirtyColliders(world) ||
+           store.HasPendingBodyCreations(world) || store.HasPendingBroadphaseAdds(world) ||
+           store.HasPendingBroadphaseRemoves(world) || store.HasPendingJointDependencies(world) ||
            // Surface revisions are global, but RefreshBodySurfaces only visits resident bodies.
            (!domain.bodyIds.empty() && PhysicMaterial::GetSurfaceRevision() != domain.surfaceRevision);
 }

@@ -105,3 +105,38 @@ def test_prepared_track_keeps_key_boundaries_and_rebinds_constant_pose():
             assert len(a.writes) == 1
         track.apply(b, .2)
         assert b.writes[-1][:3] == tuple(clip.sample(.2)[0])
+
+
+def test_held_track_rebinds_and_checks_transitions_without_resampling(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from infernux.core import _timeline_playback as playback
+    from infernux.core.timeline_fsm_runtime import TimelineFSMRuntime
+
+    sample = Mock(wraps=playback._sample_pose)
+    monkeypatch.setattr(playback, "_sample_pose", sample)
+    clip = AnimationTimeline(duration=1., apply_mode=APPLY_ABSOLUTE, keyframes=[
+        TimelineKeyframe(time=0.), TimelineKeyframe(time=1., position=[2., 0., 0.]),
+    ])
+    owner = TimelineFSMRuntime()
+    owner._playing = True
+    owner._state = SimpleNamespace(loop=True, speed=1., transitions=[])
+    owner._timeline_playback = playback.TimelinePlayback(clip, None)
+    a, b = Mock(), Mock()
+    owner.update(.25, a)
+    owner.update(0., a)
+    assert sample.call_count == 1
+    owner.update(0., b)
+    assert sample.call_count == 2
+    assert b.set_local_trs.call_args == a.set_local_trs.call_args
+    owner.update(1., b)
+    assert owner.normalized_time == .25
+    owner._state.transitions = [object()]
+    owner._try_transition = Mock()
+    owner.update(0., b)
+    owner._try_transition.assert_called_once_with(b)
+    owner._state.transitions.clear()
+    owner._state.loop = False
+    owner.update(.9, b)
+    assert not owner.is_playing
+    assert b.set_local_trs.call_args.args[:3] == (2., 0., 0.)

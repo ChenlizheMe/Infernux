@@ -32,9 +32,19 @@ bool castPrecedes(ShapeCastHit a, ShapeCastHit b)
             (a.identity.y < b.identity.y || (a.identity.y == b.identity.y && a.identity.z < b.identity.z)));
 }
 
+// Retain the end of the certified interval. A real impact at or before
+// that point changes the trajectory, invalidating the uncertain suffix.
+void limitUnresolvedCast(float distance, uint4 identity, inout ShapeCastHit best)
+{
+    const ShapeCastHit limit = {float4(0.0, 0.0, 0.0, distance), uint4(NoIndex, NoIndex, identity.xy),
+                                float4(0.0, 0.0, 0.0, 1.0)};
+    if (castPrecedes(limit, best))
+        best = limit;
+}
+
 void acceptCast(float3 normal, float distance, float3 witness, uint4 identity, inout ShapeCastHit best)
 {
-    const ShapeCastHit hit = {float4(normal, distance), identity, float4(witness, best.point.w)};
+    const ShapeCastHit hit = {float4(normal, distance), identity, float4(witness, 0.0)};
     if (castPrecedes(hit, best))
         best = hit;
 }
@@ -378,7 +388,7 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
                                               workspace, geometryWords, scratch, horizon);
             if (metric.status == EpaCapacity || metric.status == EpaDegenerate)
             {
-                best.point.w = 1.0;
+                limitUnresolvedCast(0.0, identity, best);
                 return;
             }
             const float3 delta = metric.second - metric.first;
@@ -419,14 +429,14 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
             return;
         if (next <= travel)
         {
-            best.point.w = 1.0;
+            limitUnresolvedCast(travel, identity, best);
             return;
         }
         travel = next;
     }
     if (!reached)
     {
-        best.point.w = 1.0;
+        limitUnresolvedCast(travel, identity, best);
         return;
     }
     if (target.shape.type.x == GeomTriangle)

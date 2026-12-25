@@ -34,6 +34,38 @@ def _entry(scene, obj, parent):
     return document, prepared, parent
 
 
+def test_batch_replays_only_the_component_with_changed_references(scene, monkeypatch):
+    from infernux.components.ref_wrappers import ComponentRef, GameObjectRef
+
+    parent = scene.create_game_object("Parent")
+    root = scene.create_game_object("Source")
+    child = scene.create_game_object("Child")
+    child.set_parent(root, False)
+    source = root.add_component(_ObjectGraphRefsComponent)
+    target = child.add_component(_ObjectGraphRefsComponent)
+    source.target_object = GameObjectRef(child)
+    source.target_component = ComponentRef(target)
+    entry = _entry(scene, root, parent)
+    restored = []
+    deserialize = _ObjectGraphRefsComponent._deserialize_fields_document
+
+    def replay(self, *args, **kwargs):
+        restored.append(self)
+        return deserialize(self, *args, **kwargs)
+
+    monkeypatch.setattr(_ObjectGraphRefsComponent, "_deserialize_fields_document", replay)
+    clone, = instantiate_prepared_game_object_documents(scene, [entry])
+    copied = clone.get_component(_ObjectGraphRefsComponent)
+    copied_child = clone.get_child(0)
+    referenced = copied_child.get_component(_ObjectGraphRefsComponent)
+    assert restored == [copied]
+    assert copied.target_object is copied_child
+    assert copied.target_component is referenced
+    assert referenced._component_id == referenced._cpp_component.component_id
+    assert referenced._component_id != target._component_id
+    assert referenced._serialize_fields_document()["__component_id__"] == referenced._component_id
+
+
 def test_object_graph_batch_remaps_forward_joint_and_keeps_parent_order(scene):
     parent = scene.create_game_object('BatchParent')
     owner = scene.create_game_object('JointOwner')

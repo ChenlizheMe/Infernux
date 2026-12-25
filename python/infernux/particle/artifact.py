@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Mapping
+from typing import Any, Generator, Mapping
 
 from infernux.engine.path_utils import (
     path_key,
@@ -17,11 +17,11 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
-from infernux.engine.platform_player_bootstrap import read_project_json, project_file_exists
+from infernux.engine.platform_player_bootstrap import read_project_bytes, read_project_json, project_file_exists
 from infernux.graph.types import AssetReference, ValueType
 from .asset import ParticleGraphAsset
 from .hir import ParticleGraphCompiler, ParticleProgramHIR
-from .kernel_ir import ParticleKernelLowerer, ParticleKernelProgram
+from .kernel_ir import ParticleKernelLowerer, ParticleKernelProgram, _finish_decode
 from .runtime_metadata import ParticleProgramRuntimeMetadata, decode_particle_runtime_metadata
 from .gpu_backend import (
     GpuParticleLowerer,
@@ -193,6 +193,10 @@ class ParticleArtifactRegistry:
         cls, artifact: ParticleArtifact
     ) -> tuple[Any, ParticleKernelProgram, tuple[Mapping[str, Any], ...]]:
         """Decode one immutable AOT revision once for all scene instances."""
+        return _finish_decode(cls._decode_runtime_steps(artifact))
+
+    @classmethod
+    def _decode_runtime_steps(cls, artifact):
         if not isinstance(artifact, ParticleArtifact):
             raise TypeError("particle runtime artifact has an invalid type")
         target = artifact.gpu_target.get("target")
@@ -202,8 +206,9 @@ class ParticleArtifactRegistry:
         if cached is not None:
             return cached
 
+        yield
         metadata = decode_particle_runtime_metadata(artifact.hir)
-        kernel = ParticleKernelProgram.from_dict(artifact.kernel_ir)
+        kernel = yield from ParticleKernelProgram._decode_steps(artifact.kernel_ir)
         return cls._publish_runtime_decode(artifact, metadata, kernel)
 
     @classmethod
@@ -279,6 +284,8 @@ class ParticleArtifactRegistry:
             # path's authority to a different source or destination occupant.
             cls._request_generation.pop(source_key, None)
             cls._request_generation.pop(destination_key, None)
+            if guid_key:
+                cls._request_generation.pop(guid_key, None)
             if artifact is not None:
                 next_key = guid_key or destination_key
                 moved = replace(artifact, source_key=next_key)
@@ -380,6 +387,8 @@ class ParticleArtifactRegistry:
             for key in keys:
                 cls._artifacts.pop(key, None)
                 cls._failed_sources[key] = error
+            if guid:
+                cls._request_generation.pop(cls._source_key("", guid), None)
             cls._revision += 1
             cls._runtime_decode_cache = {
                 key: value for key, value in cls._runtime_decode_cache.items() if key[0] not in keys
@@ -667,6 +676,16 @@ class ParticleArtifactRegistry:
         cls, *, guid: str
     ) -> ParticleArtifact | None:
         """Load a shipped AOT artifact by its imported asset GUID."""
+        return _finish_decode(cls.iter_load_runtime_reference(guid=guid))
+
+    @classmethod
+    def iter_load_runtime_reference(cls, *, guid: str) -> Generator[None, None, ParticleArtifact | None]:
+        """Advance a cooked graph on its owner thread, publishing only at completion.
+
+        Each yield is a safe place to return to the frame loop. Closing the
+        iterator discards partial work. A first use may supersede a pending
+        preload by loading the same GUID synchronously.
+        """
         from infernux.engine.project_context import get_project_root
 
         project_root = get_project_root()
@@ -717,18 +736,28 @@ class ParticleArtifactRegistry:
             particle_artifact_filename(wanted_guid),
         )
         key = cls._source_key("", wanted_guid)
+        request = cls._begin_request(key)
         try:
-            payload = read_project_json(artifact_path)
+            from .player_archive import read_particle_archive
+
+            payload = read_particle_archive(read_project_bytes(artifact_path))
             artifact = cls._read_artifact_payload(artifact_path, key, payload)
-            # Cook already lowers the graph and verifies its generated sources.
-            # Player consumes those outputs directly and shares the decoded
-            # stages with all instances of the graph.
-            cls.decode_runtime_artifact(artifact)
+            for _ in cls._decode_runtime_steps(artifact):
+                yield
+                # A project reset or a newer request can intervene at any
+                # suspension point. Never hold a registry lock over a yield.
+                if get_project_root() != project_root:
+                    return None
+                with cls._lock:
+                    if cls._request_generation.get(key) != request:
+                        return cls._artifacts.get(key)
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ParticleArtifactError(
                 f"shipped particle artifact cannot be loaded: {artifact_path}: {exc}"
             ) from exc
         with cls._lock:
+            if cls._request_generation.get(key) != request:
+                return cls._artifacts.get(key)
             cls._register_unlocked(artifact, key, key)
             cls._revision = max(cls._revision, artifact.revision)
         return artifact

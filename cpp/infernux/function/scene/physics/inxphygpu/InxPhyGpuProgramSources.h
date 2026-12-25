@@ -6,6 +6,7 @@
 #include <function/renderer/shader/ShaderProgramCode.h>
 
 #include <string_view>
+#include <vector>
 
 namespace infernux::physics::inxphygpu
 {
@@ -79,7 +80,11 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"wrench", true},
 };
 
-void LoadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target);
+// Only the detached decode runs on an asset worker. The physics owner
+// publishes the complete archive before admitting any of its kernels.
+[[nodiscard]] std::vector<ShaderTargetCode> ReadInxPhyGpuArchive(std::string_view path, ShaderCodeTarget target);
+[[nodiscard]] bool HasInxPhyGpuArchive(ShaderCodeTarget target);
+void PublishInxPhyGpuArchive(std::vector<ShaderTargetCode> programs);
 [[nodiscard]] const ShaderTargetCode &LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target,
                                                            bool packedWorlds = false);
 

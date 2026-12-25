@@ -365,11 +365,11 @@ def test_player_load_resolves_path_to_guid_without_asset_database(monkeypatch, t
     monkeypatch.setattr(
         AssetManager,
         "_load_by_type",
-        classmethod(lambda cls, path, asset_type: observed.append((path, asset_type)) or loaded),
+        classmethod(lambda cls, path, asset_type, *, guid: observed.append((path, asset_type, guid)) or loaded),
     )
 
     assert AssetManager.load("Assets/Materials/Gold.mat") is loaded
-    assert observed == [(str(cooked), Material)]
+    assert observed == [(str(cooked), Material, "material-guid")]
 
 
 def test_player_managed_file_reads_cooked_guid_payload(monkeypatch, tmp_path):

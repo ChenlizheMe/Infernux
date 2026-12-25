@@ -17,6 +17,7 @@ void RegisterSceneBindings(pybind11::module_ &m)
     BindComponent(m);
     BindTransform(m);
     BindMeshRenderer(m);
+    BindMeshSplit(m);
     BindLineRenderer(m);
     BindSkinnedMeshRenderer(m);
     BindSkeletonInstance(m);

@@ -60,6 +60,28 @@ def test_asset_reference_does_not_reuse_retired_play_mode_database(monkeypatch):
     assert reference.path_hint == "Assets/Original.inxdata"
 
 
+def test_player_path_hint_uses_live_catalog_without_loading_editor_documents(monkeypatch):
+    import builtins
+    from types import SimpleNamespace
+    from infernux.application import Application
+    from infernux.core.asset_ref import AssetRefBase
+
+    original = builtins.__import__
+
+    def import_without_documents(name, *args, **kwargs):
+        if name == "infernux.engine.interaction":
+            raise AssertionError("Player reference resolution must not import the editor")
+        return original(name, *args, **kwargs)
+
+    ref = AssetRefBase(guid="c" * 32, path_hint="Assets/Author.png")
+    monkeypatch.setattr(Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(builtins, "__import__", import_without_documents)
+    monkeypatch.setattr(AssetManager, "_asset_database", SimpleNamespace(get_path_from_guid=lambda _: "Assets/Live.png"))
+    assert ref.path_hint == "Assets/Live.png"
+    monkeypatch.setattr(AssetManager, "_asset_database", None)
+    assert ref.path_hint == "Assets/Author.png"
+
+
 def test_registry_resolution_failure_is_not_suppressed(monkeypatch):
     class BrokenRegistry:
         @staticmethod

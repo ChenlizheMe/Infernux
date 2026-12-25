@@ -11,7 +11,8 @@ wrapper — the two are parallel, same-level renderer types.
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import replace
+from typing import Mapping, Optional, Sequence
 
 from infernux.components.builtin_component import BuiltinComponent, CppProperty
 from infernux.components.fields import FieldType
@@ -119,8 +120,8 @@ class SpriteRenderer(BuiltinComponent):
     # ── Private runtime state ───────────────────────────────────────
 
     _sprite_material = None
-    _sprite_frames: list = []
-    _sprite_frames_by_id: dict = {}
+    _sprite_frames: Sequence = []
+    _sprite_frames_by_id: Mapping = {}
     _tex_w: int = 0
     _tex_h: int = 0
     _last_frame_id: str = ""
@@ -268,22 +269,14 @@ class SpriteRenderer(BuiltinComponent):
             if isinstance(candidate, dict)
             else ""
         )
-        adb = _get_asset_database()
-        asset_path = adb.get_path_from_guid(guid) if adb else ""
-        if not asset_path:
-            raise ValueError("sprite texture is missing from the Asset Database")
-        from infernux.core.asset_types import (
-            TextureType,
-            TextureImportSettings,
-            read_asset_metadata,
-        )
+        from infernux.core.assets import AssetManager
 
-        settings = TextureImportSettings.from_dict(read_asset_metadata(asset_path, guid=guid))
-        if settings.texture_type is not TextureType.SPRITE:
+        sheet = AssetManager._sprite_sheet(guid)
+        if sheet is None:
+            raise ValueError("sprite texture is missing from the Asset Database")
+        if not sheet.frames:
             raise ValueError("SpriteRenderer requires a texture imported as Sprite")
-        if not settings.sprite_frames:
-            raise ValueError("SpriteRenderer requires at least one persisted SpriteFrame")
-        frame_ids = {frame.stable_id for frame in settings.sprite_frames}
+        frame_ids = sheet.by_id
         if requested_frame_id and requested_frame_id not in frame_ids:
             raise ValueError(
                 f"SpriteFrame '{requested_frame_id}' does not belong to the selected texture"
@@ -294,7 +287,7 @@ class SpriteRenderer(BuiltinComponent):
             or (
                 current_frame_id
                 if current_frame_id in frame_ids
-                else settings.sprite_frames[0].stable_id
+                else sheet.frames[0].stable_id
             )
         )
         return {"sprite_guid": guid, "frame_id": frame_id}
@@ -360,7 +353,8 @@ class SpriteRenderer(BuiltinComponent):
     @property
     def sprite_frames(self) -> list:
         """Currently loaded sprite frames (read-only at runtime)."""
-        return list(self._sprite_frames)
+        # Authoring frames are mutable. Keep edits to a returned list local.
+        return [replace(frame) for frame in self._sprite_frames]
 
     @property
     def frame_count(self) -> int:
@@ -726,35 +720,13 @@ class SpriteRenderer(BuiltinComponent):
             self._apply_texture_to_material()
             return
 
-        adb = _get_asset_database()
-        asset_path = adb.get_path_from_guid(guid)
-        if not asset_path:
-            self._apply_texture_to_material()
-            return
+        from infernux.core.assets import AssetManager
 
-        from infernux.core.asset_types import read_asset_metadata
-        meta = read_asset_metadata(asset_path, guid=guid)
-        if meta is None:
-            self._apply_texture_to_material()
-            return
-
-        self._tex_w = int(meta.get("width", 0))
-        self._tex_h = int(meta.get("height", 0))
-
-        tex_type = meta.get("texture_type", "default")
-        if tex_type == "sprite":
-            raw_frames = meta.get("sprite_frames", [])
-            if type(raw_frames) is not list:
-                raise TypeError("texture sprite_frames must be an array")
-
-            from infernux.core.asset_types import SpriteFrame
-            self._sprite_frames = [SpriteFrame.from_dict(f) for f in raw_frames]
-            self._sprite_frames_by_id = {
-                frame.stable_id: frame for frame in self._sprite_frames
-            }
-            if len(self._sprite_frames_by_id) != len(self._sprite_frames):
-                raise ValueError("texture sprite frame stable_id values must be unique")
-
+        sheet = AssetManager._sprite_sheet(guid)
+        if sheet is not None:
+            self._tex_w, self._tex_h = sheet.width, sheet.height
+            self._sprite_frames = sheet.frames
+            self._sprite_frames_by_id = sheet.by_id
         self._apply_texture_to_material()
 
     def _apply_texture_to_material(self):

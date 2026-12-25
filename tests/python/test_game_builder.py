@@ -1803,3 +1803,30 @@ def test_runtime_pack_stores_the_environment_used_for_compilation(tmp_path, monk
 
     assert stored == ["compiled-environment"]
     assert builder.last_runtime_pack_key == "compiled-environment"
+
+
+@pytest.mark.parametrize("version,expected", [(None, ".inxdoc"), (1, ".inxtl")])
+def test_timeline_cook_uses_target_runtime_format(tmp_path, version, expected):
+    from infernux.core.animation_timeline import AnimationTimeline, TimelineKeyframe
+
+    builder = _make_builder(tmp_path, tmp_path / "Output")
+    builder._runtime_platform = "windows"
+    builder.player_runtime_root = str(tmp_path / "runtime")
+    manifest = Path(builder.player_runtime_root, "Player.inxmanifest")
+    manifest.parent.mkdir()
+    fields = {"packed_timeline_version": version} if version else {}
+    manifest.write_text(json.dumps(fields), encoding="utf-8")
+    project = Path(builder.project_path)
+    source = project / "Assets" / "walk.animtimeline"
+    clip = AnimationTimeline("walk", keyframes=[TimelineKeyframe(time=.125)])
+    source.write_text(json.dumps(clip.to_dict()), encoding="utf-8")
+    guid = "fedcba9876543210fedcba9876543210"
+    builder._cooked_asset_entries = {guid: _asset_index_entry(project, source, guid, "", "AnimationTimeline")}
+    builder._runtime_artifact_bindings = {}
+    builder._runtime_artifact_source_paths = set()
+    data = tmp_path / "Build" / "Data"
+    _stage_document_inputs(builder, data)
+    builder._stage_library_runtime_documents(str(data))
+    dest = data / "Library" / "Artifacts" / "Document" / (guid + expected)
+    assert AnimationTimeline.load(str(dest)).keyframes == clip.keyframes
+    assert list(builder._runtime_artifact_bindings.values())[0]["source_guid"] == guid

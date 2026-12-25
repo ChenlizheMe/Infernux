@@ -46,7 +46,7 @@ struct InxPhyGpuReadbackStatsEntry
 [[nodiscard]] std::vector<InxPhyGpuReadbackStatsEntry> SnapshotInxPhyGpuReadbackStats(bool reset = false);
 void ResetInxPhyGpuReadbackStats() noexcept;
 
-/// One numerical layout owns the predicted record count for its first readback.
+/// A layout may seed its first transfer with the sum of its predecessor worlds' reports.
 class ContactReportReadbackPrefix
 {
   public:
@@ -60,9 +60,9 @@ class ContactReportReadbackPrefix
         return uint64_t{count} * recordBytes <= readbackBytes;
     }
 
-    void Observe(uint32_t count, uint32_t capacity) noexcept
+    void Observe(uint64_t observed, uint32_t capacity) noexcept
     {
-        count = std::min(count, capacity);
+        const auto count = static_cast<uint32_t>(std::min<uint64_t>(observed, capacity));
         if (m_records < count) {
             while (m_records < count)
                 m_records = static_cast<uint32_t>(std::min<uint64_t>(2ull * m_records, capacity));

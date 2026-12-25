@@ -218,6 +218,27 @@ class _PreparedComputeBatch:
         return self.submit()
 
 
+def test_plain_array_upload_does_not_import_tensor_runtime(monkeypatch):
+    import builtins
+    from infernux.core.material import Material
+    from infernux.components.builtin.mesh_renderer import MeshRenderer
+
+    original = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        assert not name.startswith("infernux.nn"), name
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    data = np.arange(8, dtype=np.float32)
+    buf = inx.buffer(data, device="cpu")
+    np.testing.assert_array_equal(buf.numpy(), data)
+    with pytest.raises(TypeError, match="GPU"):
+        Material.set_buffer(None, "positions", buf)
+    with pytest.raises(TypeError, match="GPU"):
+        MeshRenderer.set_vertex_buffer(None, buf, None, None)
+
+
 def test_buffer_cpu_typed_storage_and_explicit_snapshot():
     values = inx.buffer(shape=4, dtype=inx.vector3, device="cpu")
     values.set_data(np.arange(12, dtype=np.float32).reshape(4, 3))

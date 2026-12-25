@@ -172,9 +172,11 @@ InxPhyGpuSceneSetup BuildInxPhyGpuSceneSetup(ContactStreamIdentity identity,
         throw std::logic_error("inxphygpu topology requires the last accepted world publication");
 
     std::unordered_map<uint32_t, uint32_t> rowById;
-    rowById.reserve(bodies.size());
-    for (uint32_t row = 0; row < bodies.size(); ++row)
-        rowById.emplace(bodies[row].bodyId, row);
+    if (!proposedJoints.empty()) {
+        rowById.reserve(bodies.size());
+        for (uint32_t row = 0; row < bodies.size(); ++row)
+            rowById.emplace(bodies[row].bodyId, row);
+    }
 
     std::vector<InxPhyGpuSceneJoint> joints;
     std::vector<InxPhyGpuRegisteredJoint> jointOwners;
@@ -301,7 +303,10 @@ struct InxPhyGpuSceneLayout
         }
     };
     std::vector<World> worlds;
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> colliderGeometry; // Body row, collider order.
+    // Immutable after admission. Consecutive ranges avoid a heap allocation
+    // per body each time a shape enters or leaves the broad phase.
+    std::vector<size_t> surfaceOffsets;
+    std::vector<std::pair<uint32_t, uint32_t>> colliderGeometry;
     std::unordered_map<uint64_t, uint32_t> worldRows;
     std::vector<Geometry> geometries;
     struct BoxGeometry
@@ -363,7 +368,7 @@ struct InxPhyGpuSceneLayout
         });
         if (surface == surfaces.end())
             return std::nullopt;
-        const auto range = colliderGeometry[*row][surface - surfaces.begin()];
+        const auto range = colliderGeometry[surfaceOffsets[*row] + (surface - surfaces.begin())];
         return range.first == NoModelIndex ? std::nullopt : std::make_optional(range);
     }
 
@@ -904,9 +909,12 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     layout->worldRows.reserve(worlds.size());
     m_acceptedWorlds.reserve(worlds.size());
     layout->geometries.reserve(scene.geometries.size());
-    layout->colliderGeometry.resize(m_bodyCount);
+    layout->surfaceOffsets.resize(size_t(m_bodyCount) + 1);
     for (const auto &body : scene.bodies)
-        layout->colliderGeometry[body.bodyRow].resize(body.surfaceCount, {NoModelIndex, 0});
+        layout->surfaceOffsets[body.bodyRow + 1] = body.surfaceCount;
+    for (size_t row = 1; row < layout->surfaceOffsets.size(); ++row)
+        layout->surfaceOffsets[row] += layout->surfaceOffsets[row - 1];
+    layout->colliderGeometry.resize(layout->surfaceOffsets.back(), {NoModelIndex, 0});
     layout->boxes.resize(m_bodyCount);
     layout->motion.reserve(m_bodyCount);
     layout->drive.resize(m_bodyCount);
@@ -957,7 +965,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
              geometry.shape,
              geometry.centerOfMassOffset,
              geometry.localRotation});
-        auto &range = layout->colliderGeometry[body][geometry.surface];
+        auto &range = layout->colliderGeometry[layout->surfaceOffsets[body] + geometry.surface];
         range.first = std::min(range.first, row);
         range.second = row + 1;
         if (shape.indices[1] != Box)
@@ -985,10 +993,12 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         InxPhyGpuSceneLayout::World world{std::vector<InxPhyGpuRegisteredBody>(m_bodyCount), {}, {}, {}, {}};
         world.topologyGeneration = source.topologyGeneration;
         world.rows.reserve(source.bodies.size());
+        world.surfaceRanges.reserve(layout->colliderGeometry.size());
         const auto &bodyParameters = initialWorlds.back().model->bodies;
         if (bodyParameters.size() != m_bodyCount)
             throw std::invalid_argument("inxphygpu world motion parameters require the shared body count");
-        for (uint32_t row = 0; row < m_bodyCount; ++row) {
+        const auto overrideCount = &bodyParameters == &scene.model.bodies ? 0u : m_bodyCount;
+        for (uint32_t row = 0; row < overrideCount; ++row) {
             const auto &body = bodyParameters[row];
             const auto &sharedBody = scene.model.bodies[row];
             if (body.inertiaMass[3] <= 0.0f || (body.inertiaMass == sharedBody.inertiaMass &&
@@ -1029,7 +1039,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 world.freeArticulationForces.emplace(row, modelBody.dofs[0]);
             for (size_t s = 0; s < binding.surfaces.size(); ++s) {
                 const auto &surf = binding.surfaces[s];
-                const auto &geomRange = layout->colliderGeometry[row][s];
+                const auto &geomRange = layout->colliderGeometry[layout->surfaceOffsets[row] + s];
                 if (geomRange.first < geomRange.second)
                     world.surfaceRanges.emplace(surf.colliderId,
                                                 InxPhyGpuSceneLayout::World::SurfaceGeometryRange{
@@ -1058,6 +1068,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                           m_latestJointStates.begin() + world * count);
         }
     }
+    uint64_t priorReportCount = 0;
     if (!predecessors.empty()) {
         InxPhyGpuSceneKinematicTargets retainedKinematic;
         std::unordered_map<const InxPhyGpuFixedPublication *, size_t> sources;
@@ -1074,6 +1085,10 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 continue;
             if (prior.projectStateInvalidated)
                 throw std::logic_error("inxphygpu cannot rebuild a scene after a rejected project step in its epoch");
+            // Splits and merges can change the order and number of worlds in the batch.
+            // Sum just the slices that belong to this particular continuing world.
+            for (size_t slice = old->second; slice < previous->contacts.size(); slice += previous->worlds.size())
+                priorReportCount += previous->contacts[slice].size();
             previous->ResolveRestoredJointState();
             const auto [source, inserted] = sources.emplace(previous, handoff.sources.size());
             if (inserted)
@@ -1277,6 +1292,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     if (!prepared.step)
         throw std::runtime_error("Could not allocate the inxphygpu scene world layout");
     m_step = std::move(prepared.step);
+    if (priorReportCount && m_step->HasContactReports())
+        m_step->SeedContactReadback(priorReportCount);
     if (m_step->JointState()) {
         InxPhyGpuFixedPublication initialReactions;
         initialReactions.m_layout = m_layout;
@@ -1383,8 +1400,8 @@ InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpu
         throw std::invalid_argument("inxphygpu topology replacement requires its accepted publication");
     const bool capacityOnly = !capacityState.empty();
     const auto capacityWorld = capacityOnly ? EnrolledRow(setup.world.worldId) : 0u;
-    if (capacityOnly && !previous.worlds.at(capacityWorld).HasGrowableCapacityRejection())
-        throw std::invalid_argument("inxphygpu capacity replacement requires a growable rejection receipt");
+    if (capacityOnly && !previous.worlds.at(capacityWorld).CanRetryFromAcceptedState())
+        throw std::invalid_argument("inxphygpu layout replacement requires a retryable rejection receipt");
     const auto grow = [](uint32_t capacity, uint64_t current, uint64_t count) {
         current = std::max(uint64_t{1}, current);
         const auto scaled = uint64_t{capacity} * std::max(current, count);
@@ -1397,7 +1414,7 @@ InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpu
     const auto commandCapacity = grow(m_commandCapacity, m_capacityBodyRows, bodies);
     auto host = m_host;
     auto replacement = std::make_shared<InxPhyGpuSceneRuntime>(
-        m_work, host, m_target, *setup.model, std::vector<InxPhyGpuRegisteredWorld>{setup.world}, input.duration,
+        m_work, host, m_target, *setup.model, std::vector<InxPhyGpuRegisteredWorld>(1, setup.world), input.duration,
         ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, commandCapacity,
         m_contactReportsConfigured, substeps, m_rayLayout,
         std::vector<InxPhyGpuScenePredecessor>{{&previous, capacityOnly ? nullptr : this}});
@@ -2170,10 +2187,12 @@ InxPhyGpuSceneShapeRead InxPhyGpuSceneRuntime::PrepareBodyShapes(const InxPhyGpu
         throw std::invalid_argument("inxphygpu shape read requires an accepted body in the selected world");
     InxPhyGpuSceneShapeRead result;
     result.identity = publication.worlds[world].identity;
-    for (const auto &[first, last] : m_layout->colliderGeometry[*row])
+    for (auto i = m_layout->surfaceOffsets[*row]; i < m_layout->surfaceOffsets[*row + 1]; ++i) {
+        const auto &[first, last] = m_layout->colliderGeometry[i];
         for (uint32_t leaf = first; leaf < last; ++leaf)
             if (triggers || (m_layout->geometries[leaf].flags & 2u) == 0)
                 result.m_leaves.push_back(leaf);
+    }
     if (result.m_leaves.empty())
         return result;
 
@@ -2713,6 +2732,11 @@ bool InxPhyGpuSceneRuntime::Submit()
     }
     m_receipt.emplace(std::move(receipt));
     ++m_generation;
+    // The device is publishing initial poses. Capture only the reusable
+    // dispatch descriptions here. BeginFixed still owns all input and state
+    // changes, and block refresh checks the actual buffers before submission.
+    if (kind == Packet::Initialize && m_initialFixed)
+        m_step->PrepareInitialFixedBlock(m_initialFixed->hasCommands, m_initialFixed->reportContacts);
     return true;
 }
 
@@ -3085,7 +3109,7 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     }
     for (uint32_t world = 0; world < worldCount; ++world) {
         const auto &state = result.worlds[world];
-        if (!state.HasGrowableCapacityRejection())
+        if (!state.CanRetryFromAcceptedState())
             continue;
         if (result.m_capacityState.empty())
             result.m_capacityState.resize(worldCount);

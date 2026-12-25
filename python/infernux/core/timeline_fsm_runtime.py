@@ -149,7 +149,13 @@ class TimelineFSMRuntime:
     def update(self, delta_time: float, transform=None):
         if self._timeline_playback is None or not self._playing:
             return
-        self._timeline_playback.advance(self, delta_time, self._state, transform, self._try_transition, transform)
+        state = self._state
+        # Skeleton joints driven explicitly by gameplay often have no edges.
+        # Keep the clock running without binding a transition callback per bone.
+        if state.transitions:
+            self._timeline_playback.advance(self, delta_time, state, transform, self._try_transition, transform)
+        else:
+            self._timeline_playback.advance(self, delta_time, state, transform, None)
 
     # ── Internals ──────────────────────────────────────────────────────
     def _resolve_timeline(self, state: AnimState) -> AnimationTimeline:

@@ -37,9 +37,11 @@ class PlayerCompilation:
         self._receipt = None
         self._cached = set()
         self._seed_cache = None
+        self._shader_loads = {}
 
         identities = {}
         self._dependencies = {}
+        self._background = {}
         for plan in plans:
             path = resolved_path(catalog.resolve_scene(plan["scene"]))
             ids = []
@@ -50,15 +52,20 @@ class PlayerCompilation:
                 if index == len(self._pipelines):
                     self._pipelines.append({**recipe, "id": index})
                 ids.append(index)
-            self._dependencies[path] = tuple(ids)
+            ordered = tuple(sorted(dict.fromkeys(ids), key=lambda i: -self._pipelines[i].get("cost", 0)))
+            self._dependencies[path] = ordered
+            # Small fullscreen passes are prepared on the renderer's device
+            # only when their scene is requested. They need no worker process.
+            self._background.update(dict.fromkeys(i for i in ordered if "preload_guid" not in self._pipelines[i]))
             self._plans[path] = plan
             types = set(plan["component_types"])
             self._warmups[path] = tuple(record for record in startup_records if record["type_guid"] in types)
-        self._configure_process_cache(identities)
+        if self._background:
+            self._configure_process_cache(key for key, i in identities.items() if i in self._background)
 
     def _configure_process_cache(self, identities):
         package = os.environ.get("_INFERNUX_PLAYER_DATA_ROOT")
-        if not (self._pipelines and package and sys.platform in {"win32", "linux"}):
+        if not (package and sys.platform in {"win32", "linux"}):
             return
         identity = os.environ["_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256"]
         path, self._merge, self._cache_persisted = self._native._vulkan_pipeline_cache()
@@ -75,8 +82,8 @@ class PlayerCompilation:
             except (OSError, ValueError):
                 receipt = None
             if receipt == self._identity:
-                self._cached.update(range(len(self._pipelines)))
-        if len(self._cached) == len(self._pipelines):
+                self._cached.update(self._background)
+        if len(self._cached) == len(self._background):
             write_player_log(f"[Compilation] Vulkan cache covers {len(self._cached)} cooked pipelines")
             return
         # Web uses the same scene plans without the desktop Python worker modules.
@@ -100,11 +107,6 @@ class PlayerCompilation:
 
     def warmup_records(self, path):
         return self._warmups.get(path, ())
-
-    @property
-    def physics_requested(self):
-        return any(self._plans.get(path, {}).get("physics_gpu", False)
-                   for path, urgent in self._requests.values() if urgent)
 
     def _launch(self, indices):
         import subprocess
@@ -162,6 +164,7 @@ class PlayerCompilation:
                 write_player_log(f"[Compilation] merged {len(indices)} Vulkan pipelines")
 
     def close(self):
+        self._shader_loads.clear()
         for process in self._workers:
             if process.poll() is None:
                 process.terminate()
@@ -173,8 +176,29 @@ class PlayerCompilation:
             self._session.cleanup()
             self._executor = self._session = None
 
+    def _shader_ready(self, guid):
+        from infernux.lib import AssetRegistry
+
+        registry = AssetRegistry.instance()
+        ticket = self._shader_loads.get(guid)
+        if ticket is None:
+            if registry.is_loaded(guid):
+                return True
+            # Share the scene transaction's ticket. AcquireProgram in the
+            # native pipeline cache must never wait for a cold shader read.
+            ticket = registry.begin_load_shader_by_guid(guid)
+            self._shader_loads[guid] = ticket
+        if not registry.try_commit_asset_load(ticket):
+            return False
+        del self._shader_loads[guid]
+        return True
+
     def pump(self):
-        if len(self._ready) == len(self._pipelines):
+        if self._shader_loads and not self._requests:
+            # A cancelled request may share a ticket with another loader.
+            self._shader_loads.clear()
+        if len(self._ready) == len(self._pipelines) or (
+                not self._requests and not self._running and not self._background):
             if self._receipt is not None and self._merged and self._cache_persisted():
                 from infernux.engine.filesystem import write_json_atomic
 
@@ -183,6 +207,8 @@ class PlayerCompilation:
             return
         completed = self._native._poll_startup_graphics() if self._native_pending else ()
         self._ready.update(completed)
+        for index in completed:
+            self._background.pop(index, None)
         self._running.difference_update(completed)
         self._native_pending.difference_update(completed)
         self._collect_workers()
@@ -192,15 +218,13 @@ class PlayerCompilation:
         requested = tuple(path for path, _ in requests)
         limit = self._urgent_workers if urgent else self._background_workers
         worker_slots = (limit - len(self._workers) - len(self._merges)) if self._use_processes else 0
-        candidates = dict.fromkeys((*urgent, *requested, *self._plans))
-        ordered_ids = []
-        for path in candidates:
-            ids = self._dependencies.get(path, ())
-            ordered_ids.extend(sorted(ids, key=lambda index: -self._pipelines[index].get("cost", 0)))
-        outstanding = [index for index in dict.fromkeys(ordered_ids)
+        candidates = dict.fromkeys((*urgent, *requested))
+        ordered_ids = dict.fromkeys(index for path in candidates for index in self._dependencies.get(path, ()))
+        ordered_ids.update(self._background)
+        outstanding = [index for index in ordered_ids
                        if index not in self._ready and index not in self._running]
         if self._use_processes:
-            cold = [index for index in outstanding if index not in self._cached]
+            cold = [index for index in outstanding if index in self._background and index not in self._cached]
             for start in range(0, min(len(cold), worker_slots * self._threads_per_worker), self._threads_per_worker):
                 indices = cold[start:start + self._threads_per_worker]
                 try:
@@ -208,9 +232,12 @@ class PlayerCompilation:
                 except OSError as error:
                     self._worker_failed(indices, error)
                     break
-            outstanding = [index for index in outstanding if index in self._cached]
+            outstanding = [index for index in outstanding if index not in self._background or index in self._cached]
         available = max(0, (self._urgent_workers if urgent else 2) - len(self._native_pending))
-        selected = outstanding[:available]
+        batch = outstanding[:available]
+        shaders = dict.fromkeys(self._pipelines[i].get("preload_guid") for i in batch)
+        waiting = {guid for guid in shaders if guid and not self._shader_ready(guid)}
+        selected = [i for i in batch if self._pipelines[i].get("preload_guid") not in waiting]
         if selected:
             self._native._prepare_startup_graphics(json.dumps([self._pipelines[index] for index in selected],
                                                            separators=(",", ":")))

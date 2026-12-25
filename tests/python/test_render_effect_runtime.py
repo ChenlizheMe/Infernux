@@ -130,6 +130,43 @@ class _SingleCameraContext:
         self.calls.append(("submit", culling))
 
 
+def test_successful_parameter_revisions_do_not_touch_source_paths(monkeypatch):
+    from infernux.renderstack import render_effect_compiler as compiler
+
+    aliases = []
+    monkeypatch.setattr(compiler, "path_key", lambda path: aliases.append(path) or path.lower())
+    monkeypatch.setattr(RenderEffectArtifactRegistry, "_failed_sources", {})
+    assert not RenderEffectArtifactRegistry.error("Film.effect", "film")
+    assert not RenderEffectArtifactRegistry.error("Film.effect")
+    assert not aliases
+    RenderEffectArtifactRegistry._failed_sources.update({"film": "guid error", "film.effect": "path error"})
+    assert RenderEffectArtifactRegistry.error("Film.effect", "film") == "guid error"
+    assert not aliases
+    assert RenderEffectArtifactRegistry.error("Film.effect", "other") == "path error"
+    assert aliases == ["Film.effect"]
+
+
+def test_stack_compiles_declared_stages_without_reentering_the_pipeline(monkeypatch):
+    stack = RenderStack()
+    stack.set_pipeline(_SingleCameraPipeline.name)
+    pipeline = stack.pipeline
+    define = pipeline.define_topology
+    calls = []
+
+    def record(graph):
+        calls.append(graph)
+        define(graph)
+        graph.effect_stage("final")
+        assert pipeline._defining_graph is graph
+
+    monkeypatch.setattr(pipeline, "define_topology", record)
+    stack.build_graph()
+    assert len(calls) == 1
+    assert not stack.effect_compile_errors
+    with pytest.raises(ValueError, match="does not declare"):
+        stack.get_effect_stage_slots("missing_stage")
+
+
 def test_render_effect_clone_is_runtime_only_and_parameter_isolated():
     shared = RenderEffect(
         RenderEffectAsset(
@@ -454,6 +491,39 @@ def test_effect_group_parameter_publication_reaches_compiled_render_stack(tmp_pa
 
     assert requires_rebuild is False
     assert any(dict(update.values).get("intensity") == pytest.approx(1.5) for update in updates)
+
+
+@pytest.mark.parametrize("levels", [1, 3, 8])
+def test_bloom_and_tonemapping_use_ordered_parameter_blocks(levels):
+    from infernux.rendergraph.graph import RenderGraph
+    from infernux.renderstack.render_effect_compiler import _compile_effect
+    from infernux.renderstack.resource_bus import ResourceBus
+
+    graph = RenderGraph("Post effects")
+    target = graph.create_texture("color", camera_target=True)
+    bus = ResourceBus({"color": target}, graph=graph)
+    bloom = RenderEffect(RenderEffectAsset("infernux.post.bloom", {"max_iterations": levels}))
+    tone = RenderEffect(RenderEffectAsset("infernux.post.tonemapping"))
+    pyramid = _compile_effect(bloom, graph, bus, binding_id="post/bloom")
+    mapping = _compile_effect(tone, graph, bus, binding_id="post/tone")
+    assert pyramid.parameter_context is mapping.parameter_context is None
+    assert graph.pass_count == 2 * levels + 1
+    assert [b.pass_index for b in pyramid.blocks] == [0, *range(levels, 2 * levels)]
+
+    bloom.set_float("threshold", 1.25)
+    bloom.set_float("scatter", 0.375)
+    bloom.set_float("intensity", 0.625)
+    rebuild, updates = pyramid.collect_updates()
+    assert not rebuild
+    values = [dict(update.values) for update in updates]
+    assert values[0]["threshold"] == 1.25
+    assert values[1:-1] == [{"scatter": 0.375}] * (levels - 1)
+    assert values[-1]["intensity"] == 0.625
+    tone.set_float("exposure", 1.5)
+    rebuild, (update,) = mapping.collect_updates()
+    assert not rebuild and dict(update.values)["exposure"] == 1.5
+    bloom.set_int("max_iterations", 2)
+    assert pyramid.collect_updates() == (True, [])
 
 
 def test_effect_replay_uses_published_lighting_and_rebuilds_for_a_new_input():

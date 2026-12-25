@@ -39,23 +39,40 @@ class UITextureCache:
         self._stamp: dict[str, int] = {}        # GUID → latest stamp
         self._pending_keys: set[str] = set()
         self._prefetch_failures: set[str] = set()
+        self._released_imports: set[str] = set()
         self._generation: int = 0
         self._packet_bindings = None
+        self._packet_engine = None
 
     def begin_command_packet(self):
         """Record GUID texture bindings used by one retained draw packet."""
         self._packet_bindings = {}
+        self._packet_engine = None
 
     def end_command_packet(self):
         bindings, self._packet_bindings = self._packet_bindings, None
+        self._packet_engine = None
         return bindings
 
     def binding_state(self, guid):
         return self._cache.get(guid, 0), guid in self._pending_keys
 
-    def _get_imported(self, engine, guid, *, observe=True):
+    def _get_imported(self, engine, guid, *, observe=True, retained=False):
+        # Retained groups can still reference an image from a previous draw.
+        # Only a new draw or an explicit preload may reacquire a released view.
+        if guid in self._released_imports:
+            if retained:
+                return 0
+            self._released_imports.remove(guid)
         if not guid:
             raise ValueError("UI TextureRef requires a non-empty GUID")
+        # One retained element may paint many quads from the same atlas.
+        # Reuse only a ready binding already observed in this capture.
+        bindings = self._packet_bindings
+        if bindings is not None and observe and engine is not None and engine is self._packet_engine:
+            bound = bindings.get(guid)
+            if bound and bound[0] and not bound[1] and self.binding_state(guid) == bound:
+                return bound[0]
         native = engine.get_native_engine() if engine is not None else None
         if native is None:
             return 0
@@ -77,13 +94,19 @@ class UITextureCache:
             self._pending_keys.add(guid)
         else:
             self._pending_keys.discard(guid)
-        if self._packet_bindings is not None:
-            self._packet_bindings[guid] = self.binding_state(guid)
+        if bindings is not None:
+            if not bindings and observe:
+                self._packet_engine = engine
+            elif not observe or engine is not self._packet_engine:
+                self._packet_engine = None
+            bindings[guid] = self.binding_state(guid)
         return tid
 
-    def prepare_imported(self, engine, guids):
+    def prepare_imported(self, engine, guids, *, retained=False):
         """Advance authored image imports before an element becomes visible."""
         for guid in guids:
+            if retained and guid in self._released_imports:
+                continue
             if self._cache.get(guid) or guid in self._prefetch_failures:
                 continue
             if not self._get_imported(engine, guid, observe=False) and guid not in self._pending_keys:
@@ -99,7 +122,10 @@ class UITextureCache:
             name = f"ui_img|{guid}"
             if native is not None and (guid in self._pending_keys or native.has_imgui_texture(name)):
                 native.remove_imgui_texture(name)
+            tracked = guid in self._cache or guid in self._pending_keys or guid in self._released_imports
             self.invalidate(guid)
+            if tracked:
+                self._released_imports.add(guid)
 
     # ── internal ─────────────────────────────────────────────────────
 
@@ -289,6 +315,7 @@ class UITextureCache:
             self._stamp.clear()
             self._pending_keys.clear()
             self._prefetch_failures.clear()
+            self._released_imports.clear()
             self._generation += 1
         else:
             # Direct removal (identifier is a GUID key)
@@ -296,6 +323,7 @@ class UITextureCache:
             self._stamp.pop(identifier, None)
             self._pending_keys.discard(identifier)
             self._prefetch_failures.discard(identifier)
+            self._released_imports.discard(identifier)
             # Resolve path → key and remove that too
             resolved = self._path_to_key.pop(identifier, None)
             if resolved and resolved != identifier:
@@ -303,6 +331,7 @@ class UITextureCache:
                 self._stamp.pop(resolved, None)
                 self._pending_keys.discard(resolved)
                 self._prefetch_failures.discard(resolved)
+                self._released_imports.discard(resolved)
             self._generation += 1
 
 

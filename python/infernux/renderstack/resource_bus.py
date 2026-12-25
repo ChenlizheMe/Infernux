@@ -60,15 +60,8 @@ class ResourceBus:
 
     def set(self, name: str, handle: "ResourceHandle") -> None:
         """Publish a graph-local handle for the current View build."""
-        if self._graph is not None:
-            from infernux.rendergraph.graph import BufferHandle, TextureHandle
-
-            owned = (
-                isinstance(handle, TextureHandle) and self._graph._owns_texture(handle)
-                or isinstance(handle, BufferHandle) and self._graph._owns_buffer(handle)
-            )
-            if not owned:
-                raise ValueError(f"Resource '{name}' does not belong to this RenderGraph")
+        if self._graph is not None and not self._graph._owns_resource(handle):
+            raise ValueError(f"Resource '{name}' does not belong to this RenderGraph")
         self._resources[name] = handle
 
     def require_buffer(self, name: str) -> "BufferHandle":

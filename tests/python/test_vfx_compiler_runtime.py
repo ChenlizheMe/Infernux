@@ -899,6 +899,25 @@ def test_particle_system_runs_gpu_emitters_by_active_index(scene, monkeypatch, t
     component.pause()
     component.update(0.5)
     assert all(item["simulation_time_ticks"] == 1_125_000_000 for item in native.frames[-1][1])
+    paused_count = len(native.frames)
+    component.update(0.5)
+    assert len(native.frames) == paused_count
+    # An occupied GPU may decline a draw-only update. The next accepted
+    # frame must reflect the move without advancing either emitter clock.
+    from infernux.lib import Vector3
+    game_object.transform.local_position = Vector3(3., 2., 1.)
+    native.accept_batches = False
+    component.update(0.5)
+    native.accept_batches = True
+    component.update(0.5)
+    assert len(native.frames) == paused_count + 2
+    for item in native.frames[-1][1]:
+        assert tuple(item["transforms"][12:15]) == (3., 2., 1.)
+        assert item["simulation_time_ticks"] == 1_125_000_000
+    game_object.layer = 4
+    component.update(0.5)
+    assert len(native.frames) == paused_count + 3
+    assert all(item["owner_layer_mask"] == 1 << 4 for item in native.frames[-1][1])
     component.play()
     component.offscreen_policy = ParticleOffscreenPolicy.PAUSE_WHEN_OFFSCREEN
     component.update(0.0)

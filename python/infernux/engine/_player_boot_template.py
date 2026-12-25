@@ -177,8 +177,26 @@ def _run_game(_data_root, _cache_root, _core_runtime_dir, _infernux_lib_dir,
     global _DEBUG_MODE, _debug_fh
     from infernux.engine.platform_player_bootstrap import prepare_platform_player
 
-    _data_dir = prepare_platform_player(_data_root, _cache_root)
-    _mark_boot_phase("content_ready")
+    if sys.platform == "win32" and not os.environ.get("SDL_VULKAN_LIBRARY"):
+        # Let CPython load native extensions first. Driver discovery during
+        # those imports can serialize both workers on the Windows loader lock.
+        # Stage game files while the system Vulkan loader enumerates drivers.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Player Vulkan") as _worker:
+            _discovery = _worker.submit(_NATIVE_PACK._inxplayer_discover_vulkan)
+            _data_dir = prepare_platform_player(_data_root, _cache_root)
+            _mark_boot_phase("content_ready")
+            # Resolve the bundled plugin manager while discovery is in flight.
+            # Activation still waits for the runtime catalog and scene services.
+            if not _discovery.done():
+                import infernux.plugins
+            _wait = time.perf_counter()
+            _issue = _discovery.result()
+            _log("boot: Vulkan discovery joined in " + format(time.perf_counter() - _wait, ".3f") + "s"
+                 + (", " + _issue if _issue else ""))
+    else:
+        _data_dir = prepare_platform_player(_data_root, _cache_root)
+        _mark_boot_phase("content_ready")
     _DEBUG_MODE = os.environ["_INFERNUX_PLAYER_DEBUG_BUILD"] == "1"
     if _DEBUG_MODE:
         _debug_fh = open(os.path.join(_LOGS_DIR, _SAFE_GAME_NAME + "_debug.log"), "w", encoding="utf-8")

@@ -141,8 +141,13 @@ void InxVkCoreModular::RequireInstanceStreams(uint32_t frameIndex, const Instanc
 {
     constexpr InstanceStreams::Counts strides{sizeof(glm::mat4), sizeof(GPUSkinInstanceData), sizeof(glm::mat4),
                                               sizeof(GPUInstanceAuxData)};
+    // All per-instance streams use the draw's firstInstance. The bone
+    // palette has its own cursor. Preallocation after a frame reset copies
+    // nothing, while a later view keeps every range already staged.
+    const InstanceStreams::Counts live{m_instanceWriteOffset, m_instanceWriteOffset, m_skinPaletteWriteOffset,
+                                      m_instanceWriteOffset};
     m_instanceStreams[frameIndex].Require(
-        counts, strides, [this](size_t bytes) { return m_resourceManager.CreateStorageBuffer(bytes, false); },
+        counts, strides, live, [this](size_t bytes) { return m_resourceManager.CreateStorageBuffer(bytes, false); },
         [this, frameIndex](const auto &previous, const auto &next) {
             PublishGlobalsDescriptorRevision(frameIndex, previous, next);
         });

@@ -55,10 +55,8 @@ void cast_scene_shapes(uint lane : SV_GroupIndex)
         if (lane < stride)
         {
             const ShapeCastHit other = castMatches[lane + stride];
-            const float failed = max(best.point.w, other.point.w);
             if (castPrecedes(other, best))
                 best = other;
-            best.point.w = failed;
             castMatches[lane] = best;
         }
         GroupMemoryBarrierWithGroupSync();

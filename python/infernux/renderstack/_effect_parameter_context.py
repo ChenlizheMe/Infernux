@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from heapq import merge
-from itertools import compress
+from itertools import compress, islice
 
 from infernux.lib import GraphTextureDesc
 from infernux.rendergraph.graph import BufferHandle, RenderGraph, RenderPassBuilder, TextureHandle, WorkBinding
@@ -134,8 +134,12 @@ class EffectGraphCheckpoint:
         return [p for p in graph._passes[self.first_pass:] if p.name.startswith(self.prefix)]
 
     def discard_mount(self, graph):
-        for items in (graph._passes, graph._textures, graph._buffers, graph._work_bindings):
+        for items in (graph._passes, graph._work_bindings):
             items[:] = [item for item in items if not item.name.startswith(self.prefix)]
+        for resources in (graph._textures_by_name, graph._buffers_by_name):
+            for name in tuple(resources):
+                if name.startswith(self.prefix):
+                    del resources[name]
         # Descendants of earlier publications can be appended during setup.
         # Compare their publication position at the depth of this mount.
         additions = graph._topology[self.first_topology:]
@@ -218,7 +222,7 @@ class EffectParameterContext:
             tex_tuple = self._base_tex_tuple
         else:
             new_tex = sorted(
-                ((h.name, n_tex + i, _freeze_texture(h)) for i, h in enumerate(g._textures[n_tex:])),
+                ((h.name, i, _freeze_texture(h)) for i, h in enumerate(islice(g._textures, n_tex, None), n_tex)),
                 key=lambda item: (item[0], item[1]),
             )
             tex_tuple = tuple(
@@ -226,12 +230,12 @@ class EffectParameterContext:
             )
 
         n_buf = self._n_buf
-        buf_usages_same = all(g._buffers[i].usage == self._base_buffer_usages[i] for i in range(n_buf))
+        buf_usages_same = all(b.usage == usage for b, usage in zip(g._buffers, self._base_buffer_usages))
         if buf_usages_same and len(g._buffers) == n_buf:
             buf_tuple = self._base_buf_tuple
         elif buf_usages_same:
             new_buf = sorted(
-                ((h.name, n_buf + i, _freeze(vars(h))) for i, h in enumerate(g._buffers[n_buf:])),
+                ((h.name, i, _freeze(vars(h))) for i, h in enumerate(islice(g._buffers, n_buf, None), n_buf)),
                 key=lambda item: (item[0], item[1]),
             )
             buf_tuple = tuple(
@@ -293,16 +297,20 @@ class EffectParameterContext:
         except _NewEffectInput:
             return None
         finally:
-            del g._textures[self._n_tex:]
-            del g._buffers[self._n_buf:]
+            # Replay only appends declarations after the checkpoint. Drop them
+            # in reverse declaration order, including any partial failed setup.
+            while g.texture_count > self._n_tex:
+                g._textures_by_name.popitem()
+            while g.buffer_count > self._n_buf:
+                g._buffers_by_name.popitem()
             del g._work_bindings[self._n_wb:]
             del g._passes[self._n_pass:]
             del g._topology[self._n_topo:]
             del g._injection_points_list[self._n_ip:]
             del g._effect_stages_list[self._n_es:]
-            for i, usage in enumerate(self._base_buffer_usages):
-                if g._buffers[i].usage != usage:
-                    g._buffers[i].usage = usage
+            for buffer, usage in zip(g._buffers, self._base_buffer_usages):
+                if buffer.usage != usage:
+                    buffer.usage = usage
             g._topology_serial = self._topology_serial
             g._pass_result_revision = self._pass_result_revision
             if len(g._pass_results) != len(self._pass_results) or g._pass_results != self._pass_results:

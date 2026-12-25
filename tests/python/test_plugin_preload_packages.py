@@ -24,6 +24,28 @@ from test_inxpackage_plugins import (
 )
 
 
+def test_cooked_preloads_only_visit_declared_enabled_bytecode(tmp_path, monkeypatch):
+    from infernux.engine import platform_player_bootstrap
+    from infernux.plugins import preload
+
+    directory = tmp_path / "Packages/vendor/tools/runtime"
+    directory.mkdir(parents=True)
+    entries = []
+    for name in ("Startup", "Helper", "Disabled"):
+        script = directory / (name + ".pyc")
+        script.touch()
+        entries.append({"compiled_path_hint": script.relative_to(tmp_path).as_posix(),
+                        "preload_declarations": [] if name == "Helper" else [{"name": name}]})
+    registry = SimpleNamespace(installed=lambda: [
+        {"reference": "vendor/tools", "files": entries[:2]},
+        {"reference": "vendor/other", "files": entries[2:], "enabled": False}])
+    manager = preload.PreloadManager(str(tmp_path), runtime=True, registry=registry)
+    monkeypatch.setattr(platform_player_bootstrap, "mounted_project_vfs", lambda _: object())
+    monkeypatch.setattr(preload, "project_guid_paths", lambda *a, **k: pytest.fail("walked player"))
+    monkeypatch.setattr(preload, "_is_editor_source", lambda *a: False)
+    assert list(manager._source_paths()) == [str(directory / "Startup.pyc")]
+
+
 def test_package_preload_relative_imports_refresh_changed_helpers(tmp_path):
     source = _source(tmp_path / "source", "vendor/relative-preload")
     package_module = source / "editor" / "infernux_relative_preload"

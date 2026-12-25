@@ -239,6 +239,24 @@ void InxRenderer::WarmUIMaterials(const std::vector<UIShaderMaterialBinding> &sc
     SDL_PumpEvents();
 }
 
+void InxRenderer::PrefetchMeshMaterials(const std::vector<std::shared_ptr<InxMaterial>> &materials)
+{
+    const auto *current = WorldExecutionScope::Current();
+    const auto world = current ? current->id : PrimaryScreenWorldId();
+    for (auto &[id, graph] : m_gameRenderGraphs) {
+        if (!graph)
+            continue;
+        const auto &camera = graph->GetCachedCameraView();
+        if (camera.worldId == world && !camera.renderToTexture)
+            graph->QueueMeshMaterials(materials);
+    }
+}
+
+void InxRenderer::PrefetchMeshes(const std::vector<std::string> &guids)
+{
+    m_vkCore->Residency().PrefetchMeshes(guids);
+}
+
 bool InxRenderer::PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait)
 {
     bool complete = true;

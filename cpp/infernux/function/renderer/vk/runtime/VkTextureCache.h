@@ -109,9 +109,12 @@ class VkTextureCache
     {
         std::weak_ptr<const rhi::TextureGpuView> publication;
         uint64_t residentBytes = 0;
+        // Only budget evictions can be reused while a draw or UI descriptor owns the view.
+        std::string reusableKey;
+        uint64_t contentGeneration = 0;
     };
 
-    void RetireEntryLocked(Entry entry);
+    void RetireEntryLocked(Entry entry, bool budgetEviction = false);
     void RetirePublicationLocked(std::shared_ptr<const rhi::TextureGpuView> publication, uint64_t residentBytes);
     void SweepRetiredLeasesLocked() const;
 

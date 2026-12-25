@@ -503,13 +503,23 @@ class SceneManager:
 
     @staticmethod
     def prepare_scene(
-        scene: Union[int, str], mode: LoadSceneMode = LoadSceneMode.SINGLE
+        scene: Union[int, str], mode: LoadSceneMode = LoadSceneMode.SINGLE,
+        *, preload_modules: tuple[str, ...] = (),
     ) -> bool:
         """Prepare a scene while the current scene remains active.
 
         Reading and preflight advance in the background. Call
         :meth:`activate_prepared_scene` when ready to publish the prepared scene.
+        Optional absolute module names are imported in order on the owning
+        World before component construction, with a yield between expensive
+        imports. Use declaration-only modules. Like normal imports, completed
+        modules stay in the World cache if the transition is cancelled.
         """
+        if not isinstance(preload_modules, (tuple, list)):
+            raise TypeError("preload_modules must be a sequence of absolute module names")
+        preload_modules = tuple(preload_modules)
+        if any(not isinstance(name, str) or not name or name.startswith(".") for name in preload_modules):
+            raise ValueError("preload_modules requires non-empty absolute module names")
         import time
         requested_ns = time.perf_counter_ns()
         load_mode = SceneManager._coerce_load_mode(mode)
@@ -521,6 +531,8 @@ class SceneManager:
         if runtime_service is not None:
             from infernux.engine.player_log import profile_scene_request
             kwargs = {"hold_for_activation": True}
+            if preload_modules:
+                kwargs["preload_modules"] = preload_modules
             if load_mode is LoadSceneMode.ADDITIVE:
                 kwargs["mode"] = load_mode.value
             accepted = bool(runtime_service.request_prepared_load(path, **kwargs))
@@ -537,6 +549,7 @@ class SceneManager:
             path,
             wait_for_ready=True,
             hold_for_activation=True,
+            preload_modules=preload_modules,
             generation=generation,
             mode=load_mode,
         )
@@ -553,6 +566,17 @@ class SceneManager:
             and transaction is not None
             and getattr(transaction, "status", "") == "ready_to_commit"
         )
+
+    @staticmethod
+    def cancel_prepared_scene() -> bool:
+        """Release a held preparation without disturbing an activated or ordinary load."""
+        state = SceneManager._load_state()
+        service = state._runtime_scene_service
+        if service is not None:
+            return service.cancel_prepared_load()
+        if not state._active_scene_hold_for_activation:
+            return False
+        return SceneManager._begin_scene_load_request() is not None
 
     @staticmethod
     def activate_prepared_scene() -> bool:
@@ -761,6 +785,7 @@ class SceneManager:
         *,
         wait_for_ready: bool,
         hold_for_activation: bool = False,
+        preload_modules: tuple[str, ...] = (),
         generation: Optional[int] = None,
         mode: LoadSceneMode = LoadSceneMode.SINGLE,
     ) -> bool:
@@ -786,7 +811,10 @@ class SceneManager:
                 if target is not None:
                     _NativeSceneManager.instance().unload_scene(target)
                 return False
-            transaction.start()
+            if preload_modules:
+                transaction.start(preload_modules=preload_modules)
+            else:
+                transaction.start()
         except Exception as exc:
             if target is not None:
                 _NativeSceneManager.instance().unload_scene(target)

@@ -246,7 +246,7 @@ std::optional<ShaderAuthorProgramRecord> DecodeProgram(const std::string &bytes,
         compiled->diagnostics =
             ReadVector<ShaderDiagnostic>(in, [&paths](Reader &source) { return ReadDiagnostic(source, paths); });
         compiled->targets = ReadVector<ShaderTargetCode>(
-            in, [](Reader &source) { return DecodeShaderTarget(source.ReadString(false)); });
+            in, [](Reader &source) { return DecodeShaderTarget(source.ReadStringView(false)); });
         if (!in.AtEnd() || compiled->targets.empty())
             return std::nullopt;
         record.compilation = std::move(compiled);

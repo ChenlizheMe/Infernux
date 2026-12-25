@@ -70,23 +70,24 @@ inline std::string_view GpuParticleSortShaderSources::Small() noexcept
     static const std::string Source = shader_sources::sort::BuildShader(R"slang(
 static const uint INX_SMALL_SORT_CAPACITY = 1024u;
 static const uint INX_SMALL_SORT_LANES = 256u;
-static const uint INX_SMALL_SORT_VALUES_PER_LANE = 4u;
 groupshared uint2 shared_keys[INX_SMALL_SORT_CAPACITY];
-groupshared uint shared_indices[INX_SMALL_SORT_CAPACITY];
+groupshared uint visible_count;
+
+uint inx_visible_count(uint lane) {
+    // The loop bounds have to be uniform at every group barrier.
+    __target_switch {
+    case wgsl:
+        if (lane == 0u)
+            visible_count = min(indirect_args[0].instance_count, pc.capacity);
+        return workgroupUniformLoad(visible_count);
+    default:
+        return min(indirect_args[0].instance_count, pc.capacity);
+    }
+}
 
 uint inx_ordered_float(float value) {
     uint bits = asuint(value);
     return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
-}
-
-bool inx_greater(uint2 left_key, uint left_index, uint2 right_key, uint right_index) {
-    return left_key.x > right_key.x ||
-           (left_key.x == right_key.x &&
-            (left_key.y > right_key.y || (left_key.y == right_key.y && left_index > right_index)));
-}
-
-bool inx_less(uint2 left_key, uint left_index, uint2 right_key, uint right_index) {
-    return inx_greater(right_key, right_index, left_key, left_index);
 }
 
 uint2 inx_particle_sort_key(float view_depth, uint particle_id) {
@@ -98,54 +99,46 @@ uint2 inx_particle_sort_key(float view_depth, uint particle_id) {
 [shader("compute")] [numthreads(256, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     uint lane = group_thread_id.x;
-    uint live_count = min(indirect_args[0].instance_count, pc.capacity);
-    for (uint item = 0u; item < INX_SMALL_SORT_VALUES_PER_LANE; ++item) {
-        uint index = lane + item * INX_SMALL_SORT_LANES;
-        uint particle_index = index < live_count ? source_indices[index] : 0xffffffffu;
+    uint live_count = inx_visible_count(lane);
+    if (live_count <= 1u) {
+        if (lane < live_count)
+            input_indices[0] = source_indices[0];
+        return;
+    }
+    // Pad only the visible prefix. The depth key already carries the source
+    // index in its second word, including for equal depths in descending order.
+    uint width = 1u << (firstbithigh(live_count - 1u) + 1u);
+    for (uint index = lane; index < width; index += INX_SMALL_SORT_LANES) {
         uint2 key = uint2(0xffffffffu, 0xffffffffu);
         if (index < live_count) {
+            uint particle_index = source_indices[index];
             float4 view_position = mul(pc.view, float4(visibility[particle_index].position_radius.xyz, 1.0));
             key = inx_particle_sort_key(view_position.z, particle_index);
         }
         shared_keys[index] = key;
-        shared_indices[index] = particle_index;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Sort the full power-of-two workspace. Invalid lanes carry the maximum
-    // tuple and therefore remain at the tail; every compare/exchange pair is
-    // handled by exactly one lane before the GroupMemoryBarrierWithGroupSync.
-    for (uint k = 2u; k <= INX_SMALL_SORT_CAPACITY; k <<= 1u) {
+    for (uint k = 2u; k <= width; k <<= 1u) {
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            for (uint item = 0u; item < INX_SMALL_SORT_VALUES_PER_LANE; ++item) {
-                uint index = lane + item * INX_SMALL_SORT_LANES;
-                uint partner = index ^ j;
-                if (partner > index) {
-                    const bool ascending = (index & k) == 0u;
-                    const bool swap = ascending
-                                          ? inx_greater(shared_keys[index], shared_indices[index],
-                                                        shared_keys[partner], shared_indices[partner])
-                                          : inx_less(shared_keys[index], shared_indices[index],
-                                                     shared_keys[partner], shared_indices[partner]);
-                    if (swap) {
-                        uint2 key = shared_keys[index];
-                        uint particle_index = shared_indices[index];
-                        shared_keys[index] = shared_keys[partner];
-                        shared_indices[index] = shared_indices[partner];
-                        shared_keys[partner] = key;
-                        shared_indices[partner] = particle_index;
-                    }
+            for (uint pair = lane; pair < width / 2u; pair += INX_SMALL_SORT_LANES) {
+                // Insert a zero at the stride bit so each pair has one writer.
+                uint index = pair + (pair & ~(j - 1u));
+                uint partner = index + j;
+                uint2 a = shared_keys[index];
+                uint2 b = shared_keys[partner];
+                bool greater = a.x > b.x || (a.x == b.x && a.y > b.y);
+                bool ascending = (index & k) == 0u;
+                if (greater == ascending) {
+                    shared_keys[index] = b;
+                    shared_keys[partner] = a;
                 }
             }
             GroupMemoryBarrierWithGroupSync();
         }
     }
-
-    for (uint item = 0u; item < INX_SMALL_SORT_VALUES_PER_LANE; ++item) {
-        uint index = lane + item * INX_SMALL_SORT_LANES;
-        if (index < live_count)
-            input_indices[index] = shared_indices[index];
-    }
+    for (uint index = lane; index < live_count; index += INX_SMALL_SORT_LANES)
+        input_indices[index] = shared_keys[index].y;
 }
 )slang");
     return Source;

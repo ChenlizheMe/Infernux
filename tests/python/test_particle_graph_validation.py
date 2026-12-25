@@ -207,7 +207,8 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
 
 
 @pytest.mark.parametrize("web", (False, True), ids=("spirv", "wgsl"))
-def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch, web):
+@pytest.mark.parametrize("packed", (False, True), ids=("loose", "archive"))
+def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch, web, packed):
     from infernux.engine import project_context
     from infernux.lib import _Infernux as native
 
@@ -220,6 +221,20 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     assert Path(compiled.artifact_path).is_file()
     if web:
         ParticleArtifactRegistry.stage_web_artifact(compiled.artifact_path, compiled.artifact_path)
+
+    from infernux.particle.gpu_backend import decode_gpu_particle_target
+
+    path = Path(compiled.artifact_path)
+    expected = decode_gpu_particle_target(json.loads(path.read_bytes())["gpu_target"], 0)
+    if packed:
+        from infernux.particle.player_archive import cook_particle_archive, read_particle_archive
+
+        archive = cook_particle_archive(path.read_bytes())
+        with pytest.raises(ValueError, match="bounds"):
+            read_particle_archive(archive[:-1])
+        with pytest.raises(ValueError, match="Unexpected data"):
+            read_particle_archive(archive + b"x")
+        path.write_bytes(archive)
 
     runtime_index = Path(compiled.artifact_path).parent / "RuntimeIndex.json"
     runtime_index.write_text(
@@ -247,7 +262,27 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
 
     monkeypatch.setattr(GpuParticleLowerer, "lower", unexpected_lowering)
     monkeypatch.setattr(native, "_compile_shader_program", unexpected_lowering)
+    pending = ParticleArtifactRegistry.iter_load_runtime_reference(guid="smoke-guid")
+    next(pending)
+    next(pending)
+    assert ParticleArtifactRegistry.get(guid="smoke-guid") is None
+    ParticleArtifactRegistry.clear()
+    assert list(pending) == []
+    assert ParticleArtifactRegistry.get(guid="smoke-guid") is None
+
+    pending = ParticleArtifactRegistry.iter_load_runtime_reference(guid="smoke-guid")
+    next(pending)
     restored = ParticleArtifactRegistry.load_runtime_reference(guid="smoke-guid")
+    assert list(pending) == []
+    assert ParticleArtifactRegistry.get(guid="smoke-guid") is restored
+
+    ParticleArtifactRegistry.clear()
+    chunks = tuple(ParticleArtifactRegistry.iter_load_runtime_reference(guid="smoke-guid"))
+    assert len(chunks) > 1
+    sliced = ParticleArtifactRegistry.get(guid="smoke-guid")
+    assert sliced == restored
+    assert ParticleArtifactRegistry.decode_runtime_artifact(sliced)[1].to_dict() == restored.kernel_ir
+    restored = sliced
 
     assert restored is not None
     assert restored.source_kind == "script"
@@ -255,7 +290,8 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     assert restored.artifact_path == compiled.artifact_path
     assert ParticleArtifactRegistry.get(guid="smoke-guid") is restored
     assert restored.gpu_target["target"] == ("wgsl" if web else "vulkan1.2-spirv1.5")
-    assert ("stages" in restored.gpu_source["emitters"][0]) is not web
+    assert ("stages" in restored.gpu_source["emitters"][0]) is (not web and not packed)
+    assert decode_gpu_particle_target(restored.gpu_target, 0) == expected
     assert ParticleArtifactRegistry.decode_runtime_artifact(restored)[2][0]["stages"]["update"]
 
 

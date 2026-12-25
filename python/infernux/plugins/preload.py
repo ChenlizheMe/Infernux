@@ -19,6 +19,7 @@ from typing import Any, Iterable, Iterator, Mapping
 from infernux.debug import Debug
 from infernux.engine.path_utils import (
     VERSION_CONTROL_DIRECTORIES,
+    is_lexical_path_within,
     is_path_within,
     lexical_path_key,
     path_key,
@@ -26,6 +27,7 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
+from infernux.engine.project_context import _script_path, script_path_key
 from infernux.lifecycle import InxPreload, PreloadContext
 
 from .registry import PluginRegistry
@@ -437,7 +439,7 @@ class PreloadManager:
         stamps: dict[str, tuple[int, int]] = {}
         package_files = self._package_file_records() if self.runtime else {}
         for path in self._source_paths():
-            key = path_key(path)
+            key = script_path_key(path)
             try:
                 stamp = _file_stamp(path)
                 if self._declaration_stamps.get(key) == stamp:
@@ -478,7 +480,7 @@ class PreloadManager:
                     if not hint:
                         continue
                     candidate = os.path.join(self.project_root, *hint.split("/"))
-                    records.setdefault(path_key(candidate), item)
+                    records.setdefault(script_path_key(candidate), item)
         self._package_files_document = document
         self._package_files = records
         return records
@@ -500,7 +502,7 @@ class PreloadManager:
             return declarations
         if package_files is None:
             package_files = self._package_file_records()
-        record = package_files.get(path_key(path))
+        record = package_files.get(script_path_key(path))
         raw_declarations = (
             record.get("preload_declarations", []) if record is not None else []
         )
@@ -604,6 +606,30 @@ class PreloadManager:
         return [item for item in values if item.key in selected]
 
     def _source_paths(self) -> Iterator[str]:
+        if self.runtime:
+            from infernux.engine.platform_player_bootstrap import mounted_project_vfs
+
+            if mounted_project_vfs(self.project_root) is not None:
+                # The package mount contains no authoring sources. Bytecode preloads
+                # are declared only by the installed file records consumed below.
+                candidates = {}
+                for package in self.registry.installed():
+                    if not package.get("enabled", True) or self._package_readiness.get(
+                        str(package.get("reference", "")).casefold()
+                    ):
+                        continue
+                    for item in package.get("files", []):
+                        if not isinstance(item, Mapping) or item.get("preload_declarations", []) == []:
+                            continue
+                        hint = portable_path(str(item.get("compiled_path_hint") or item.get("path_hint", ""))).strip("/")
+                        if not hint.casefold().endswith(".pyc"):
+                            continue
+                        path = _script_path(os.path.join(self.project_root, *hint.split("/")))
+                        if os.path.isfile(path) and not _is_editor_source(path, self.project_root, package):
+                            candidates[lexical_path_key(path)] = path
+                for key in sorted(candidates):
+                    yield candidates[key]
+                return
         guid_paths, native = project_guid_paths(
             self.project_root,
             engine=self.engine,
@@ -750,16 +776,16 @@ class PreloadManager:
                     str(item.get("compiled_path_hint", ""))
                 ).strip("/")
                 if compiled_hint:
-                    compiled_path = resolved_path(
+                    compiled_path = _script_path(
                         os.path.join(self.project_root, *compiled_hint.split("/"))
                     )
                     if os.path.isfile(compiled_path):
-                        result[path_key(compiled_path)] = package
+                        result[lexical_path_key(compiled_path)] = package
         self._ownership_cache = result
         return result
 
     def _package_for_path(self, path: str) -> str:
-        owner = self._path_ownership().get(path_key(path))
+        owner = self._path_ownership().get(script_path_key(path))
         if owner is not None:
             return str(owner.get("reference", ""))
         from infernux.engine.project_context import package_script_reference
@@ -900,7 +926,7 @@ class PreloadManager:
         from infernux.engine.reload.owners import ReloadOwner
         from infernux.engine.reload.source import SourceResult
 
-        path = resolved_path(path)
+        path = _script_path(path)
         self._unload_paths((path,))
         module_name = _module_name(path, self.project_root)
         try:
@@ -924,7 +950,7 @@ class PreloadManager:
                 modules = batch.load()
                 owner.bind_modules(modules)
                 records = self._package_file_records()
-                batch.publish_components(lambda source: str(records.get(path_key(source), {}).get("guid", "")))
+                batch.publish_components(lambda source: str(records.get(script_path_key(source), {}).get("guid", "")))
                 self._bytecode_owners[path] = owner
                 owner.add_cleanup(lambda: self._bytecode_owners.pop(path, None))
                 self.failures.pop(path_key(path), None)
@@ -965,7 +991,7 @@ class PreloadManager:
                 return []
             return (self._load_bytecode_path(path, expected_classes) if path.endswith(".pyc")
                     else list(self._publish_paths((path,))))
-        record = self._package_file_records().get(path_key(path))
+        record = self._package_file_records().get(script_path_key(path))
         script_guid = (
             str(record.get("guid", "")).strip().casefold()
             if record is not None
@@ -1541,30 +1567,26 @@ def _ensure_module_parents(module_name: str, path: str, package_reference: str) 
 def _new_project_modules(
     project_root: str, modules_before: set[str]
 ) -> tuple[str, ...]:
-    result: list[str] = []
-    project_key = lexical_path_key(project_root)
-    for name in set(sys.modules) - modules_before:
-        module = sys.modules.get(name)
-        path = str(getattr(module, "__file__", "") or "")
-        if path and _lexically_below(path, project_key) and is_path_within(
-            path, project_root, allow_root=False
-        ):
-            result.append(name)
-    return tuple(sorted(result))
+    names = set(sys.modules) - modules_before
+    return _modules_below(project_root, ((name, sys.modules.get(name)) for name in names))
 
 
 def _package_module_names(
     project_root: str, package_reference: str
 ) -> tuple[str, ...]:
-    roots = (os.path.join(project_root, "Packages", *package_reference.split("/")),)
-    root_keys = tuple(lexical_path_key(root) for root in roots)
+    root = os.path.join(project_root, "Packages", *package_reference.split("/"))
+    return _modules_below(root, tuple(sys.modules.items()))
+
+
+def _modules_below(root: str, modules: Iterable[tuple[str, object]]) -> tuple[str, ...]:
+    # Keep both checks. A lexical child may be a link out of the project.
+    root_key = lexical_path_key(root)
+    canonical_root = resolved_path(root)
     result: list[str] = []
-    for name, module in tuple(sys.modules.items()):
+    for name, module in modules:
         path = str(getattr(module, "__file__", "") or "")
-        if path and any(
-            _lexically_below(path, root_key)
-            and is_path_within(path, root, allow_root=False)
-            for root, root_key in zip(roots, root_keys)
+        if path and _lexically_below(path, root_key) and is_lexical_path_within(
+            _script_path(path), canonical_root, allow_root=False
         ):
             result.append(name)
     return tuple(sorted(result))

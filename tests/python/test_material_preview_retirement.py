@@ -140,6 +140,49 @@ def test_release_imported_ui_texture_retires_its_binding_and_allows_reuse(engine
         database.delete_asset(str(path))
 
 
+def test_evicted_ui_atlas_reuses_live_descriptor_without_upload(engine, scene):
+    database = engine.get_asset_database()
+    path = Path(database.assets_root) / "BudgetedUIAtlas.png"
+    Image.new("RGBA", (64, 64), "blue").save(path)
+    result = database.import_asset(str(path))
+    assert result, result.error
+    guid = result.guid
+    key = f"ui_img|{guid}"
+    budget = engine.texture_gpu_budget_bytes
+
+    def bound(_frame):
+        return engine._get_imported_texture_ui_texture_id(key, guid)[0] != 0
+
+    try:
+        pump_until(engine, bound)
+        descriptor = engine.get_imgui_texture_id(key)
+        previous = engine.texture_gpu_eviction_count
+        engine.set_texture_gpu_budget_bytes(1)
+        pump_until(engine, lambda frame: frame >= 3)
+        assert engine.texture_gpu_eviction_count > previous
+        assert engine.retired_texture_gpu_lease_count > 0
+        engine.set_texture_gpu_budget_bytes(budget)
+        uploads = engine.submitted_texture_gpu_upload_count
+        resident = engine.texture_gpu_resident_bytes
+        assert engine._get_imported_texture_ui_texture_id(key, guid) == (descriptor, False)
+        assert engine.submitted_texture_gpu_upload_count == uploads
+        assert engine.texture_gpu_resident_bytes == resident
+
+        # A reimport must not resurrect the previous live image.
+        engine.set_texture_gpu_budget_bytes(1)
+        pump_until(engine, lambda frame: frame >= 3)
+        engine.set_texture_gpu_budget_bytes(budget)
+        Image.new("RGBA", (64, 64), "green").save(path)
+        assert database.import_asset(str(path))
+        pump_until(engine, bound)
+        assert engine.submitted_texture_gpu_upload_count > uploads
+    finally:
+        engine.set_texture_gpu_budget_bytes(budget)
+        engine.remove_imgui_texture(key)
+        engine.reload_texture(str(path))
+        database.delete_asset(str(path))
+
+
 def test_rejected_material_does_not_block_texture_or_repeat_without_change(engine, scene, tmp_path):
     key = f"mat|{tmp_path / 'Missing.mat'}"
     texture_key = f"preview-control|{tmp_path}"

@@ -215,7 +215,7 @@ inline ShaderEntryPointCode ReadEntry(Reader &in)
         size = in.ReadU32();
     entry.bindings = ReadVector<std::array<uint32_t, 2>>(
         in, [](Reader &bytes) { return std::array<uint32_t, 2>{bytes.ReadU32(), bytes.ReadU32()}; });
-    const auto code = in.ReadString();
+    const auto code = in.ReadStringView();
     entry.code.assign(code.begin(), code.end());
     entry.inputs = ReadVector<ShaderStageVariable>(in, ReadVariable);
     entry.outputs = ReadVector<ShaderStageVariable>(in, ReadVariable);

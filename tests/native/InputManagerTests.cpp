@@ -638,15 +638,37 @@ int main()
     input.ProcessSDLEvent(release, false);
     assert(input.GetMouseButtonUp(0) && !input.GetGameMouseButtonUp(0));
     assert(!std::get<6>(input.GetGameMouseFrameState(0)));
+    const auto editorClick = input.CaptureFrame();
     input.BeginFrame();
     input.ProcessSDLEvent(gamePress, true);
     assert(input.GetGameMouseButtonDown(0));
+    const auto worldPress = input.CaptureFrame();
+    {
+        auto merged = input.ComposeWorldInput(1, worldPress, {editorClick, worldPress}, 1);
+        infernux::InputReadScope scope(merged, 1);
+        if (!input.GetGameMouseButton(0) || !input.GetGameMouseButtonDown(0) || input.GetGameMouseButtonUp(0))
+            throw std::runtime_error("an earlier editor release leaked into the gameplay drag");
+    }
     input.BeginFrame();
     release.button.x = release.button.y = 200;
     input.ProcessSDLEvent(release, false);
     assert(input.GetGameMouseButtonUp(0) && std::get<6>(input.GetGameMouseFrameState(0)));
+    const auto worldRelease = input.CaptureFrame();
     input.BeginFrame();
     assert(!input.GetGameMouseButtonUp(0));
+    {
+        // The editor may own a subsequent press before a busy world consumes the previous click.
+        input.ProcessSDLEvent(gamePress, false);
+        auto editorPress = input.CaptureFrame();
+        auto merged = input.ComposeWorldInput(1, editorPress, {worldPress, worldRelease, editorPress}, 1);
+        infernux::InputReadScope scope(merged, 1);
+        const auto frame = input.GetGameMouseFrameState(0);
+        if (input.GetGameMouseButton(0) || !input.GetGameMouseButtonDown(0) || !input.GetGameMouseButtonUp(0) ||
+            !std::get<5>(frame) || !std::get<6>(frame))
+            throw std::runtime_error("a completed gameplay click was lost after host capture ended");
+    }
+    input.ProcessSDLEvent(release, false);
+    input.BeginFrame();
 
     input.ProcessKeyEvent(SDL_SCANCODE_A, true, false);
     assert(input.GetKey(SDL_SCANCODE_A) && input.GetKeyDown(SDL_SCANCODE_A));

@@ -13,7 +13,7 @@ static const float BoxEdgeBias = 1.0e-6;
 struct BoxManifold
 {
     float3 normal;
-    float4 points[MaxBoxVertices]; // world position and signed distance
+    float4 points[4]; // World position and signed distance for at most four selected vertices.
     uint count;
 };
 
@@ -77,15 +77,17 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
     poly.vertices[1] = center - spanU + spanV;
     poly.vertices[2] = center - spanU - spanV;
     poly.vertices[3] = center + spanU - spanV;
-    poly = clipBoxPolygon(poly, 0, 1.0, referenceExtent[x]);
-    poly = clipBoxPolygon(poly, 0, -1.0, referenceExtent[x]);
-    poly = clipBoxPolygon(poly, 1, 1.0, referenceExtent[y]);
-    poly = clipBoxPolygon(poly, 1, -1.0, referenceExtent[y]);
+    // Preserve the signed X, then signed Y clip order and reuse the
+    // two polygons rather than spilling four copies per contact.
+    [loop]
+    for (uint plane = 0; plane < 4; ++plane)
+        poly = clipBoxPolygon(poly, plane >> 1, (plane & 1u) == 0 ? 1.0 : -1.0,
+                              plane < 2 ? referenceExtent[x] : referenceExtent[y]);
 
     BoxManifold manifold;
     manifold.count = 0;
     manifold.normal = (referenceIsFirst ? sign : -sign) * frameAxis(reference, axis);
-    float3 candidates[MaxBoxVertices];
+    // Keep the accepted prefix in the polygon. The write position never passes the reader.
     uint candidateCount = 0;
     const float2 faceExtent = float2(referenceExtent[x], referenceExtent[y]);
     const float duplicateRadius2 = BoxDuplicateEpsilon * dot(faceExtent, faceExtent);
@@ -97,7 +99,7 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
         bool duplicate = false;
         for (uint j = 0; j < candidateCount; ++j)
         {
-            const float2 delta = candidates[j].xy - vertex.xy;
+            const float2 delta = poly.vertices[j].xy - vertex.xy;
             if (dot(delta, delta) < duplicateRadius2)
             {
                 duplicate = true;
@@ -105,30 +107,23 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
             }
         }
         if (!duplicate)
-            candidates[candidateCount++] = vertex;
+            poly.vertices[candidateCount++] = vertex;
     }
 
-    uint selected[4];
-    uint selectedCount = 0;
-    if (candidateCount <= 4)
-    {
-        selectedCount = candidateCount;
-        for (uint i = 0; i < candidateCount; ++i)
-            selected[i] = i;
-    }
-    else
+    uint selected = 0xfu;
+    if (candidateCount > 4)
     {
         // Retain at most 4 extreme support points (deepest + maximal area quad)
         // to bound per-face solver rows without losing rotational support torque.
         uint p0 = 0;
         for (uint i = 1; i < candidateCount; ++i)
-            if (candidates[i].z < candidates[p0].z)
+            if (poly.vertices[i].z < poly.vertices[p0].z)
                 p0 = i;
         uint p1 = p0;
         float bestDist2 = -1.0;
         for (uint i = 0; i < candidateCount; ++i)
         {
-            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float2 d = poly.vertices[i].xy - poly.vertices[p0].xy;
             const float dist2 = dot(d, d);
             if (dist2 > bestDist2)
             {
@@ -136,14 +131,14 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
                 p1 = i;
             }
         }
-        const float2 e01 = candidates[p1].xy - candidates[p0].xy;
+        const float2 e01 = poly.vertices[p1].xy - poly.vertices[p0].xy;
         uint p2 = p0;
         float bestArea = -1.0;
         for (uint i = 0; i < candidateCount; ++i)
         {
             if (i == p0 || i == p1)
                 continue;
-            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float2 d = poly.vertices[i].xy - poly.vertices[p0].xy;
             const float area = abs(e01.x * d.y - e01.y * d.x);
             if (area > bestArea)
             {
@@ -151,7 +146,7 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
                 p2 = i;
             }
         }
-        const float2 d2 = candidates[p2].xy - candidates[p0].xy;
+        const float2 d2 = poly.vertices[p2].xy - poly.vertices[p0].xy;
         const float sign2 = e01.x * d2.y - e01.y * d2.x;
         uint p3 = p0;
         float bestOpposite = -1.0;
@@ -159,7 +154,7 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
         {
             if (i == p0 || i == p1 || i == p2)
                 continue;
-            const float2 d = candidates[i].xy - candidates[p0].xy;
+            const float2 d = poly.vertices[i].xy - poly.vertices[p0].xy;
             const float signedArea = e01.x * d.y - e01.y * d.x;
             if (signedArea * sign2 < 0.0 && abs(signedArea) > bestOpposite)
             {
@@ -174,9 +169,9 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
             {
                 if (i == p0 || i == p1 || i == p2)
                     continue;
-                const float2 a = candidates[i].xy - candidates[p0].xy;
-                const float2 b = candidates[i].xy - candidates[p1].xy;
-                const float2 c = candidates[i].xy - candidates[p2].xy;
+                const float2 a = poly.vertices[i].xy - poly.vertices[p0].xy;
+                const float2 b = poly.vertices[i].xy - poly.vertices[p1].xy;
+                const float2 c = poly.vertices[i].xy - poly.vertices[p2].xy;
                 const float minDist2 = min(dot(a, a), min(dot(b, b), dot(c, c)));
                 if (minDist2 > bestFallback)
                 {
@@ -185,15 +180,15 @@ BoxManifold boxFaceManifold(CartesianFrame reference, float3 referenceExtent, fl
                 }
             }
         }
-        // Emit in original polygon winding order for stable ordinal keys.
-        for (uint i = 0; i < candidateCount && selectedCount < 4; ++i)
-            if (i == p0 || i == p1 || i == p2 || i == p3)
-                selected[selectedCount++] = i;
+        selected = (1u << p0) | (1u << p1) | (1u << p2) | (1u << p3);
     }
 
-    for (uint k = 0; k < selectedCount; ++k)
+    // Emit in original polygon winding order for stable ordinal keys.
+    for (uint i = 0; i < candidateCount; ++i)
     {
-        const float3 vertex = candidates[selected[k]];
+        if ((selected & (1u << i)) == 0)
+            continue;
+        const float3 vertex = poly.vertices[i];
         float3 position;
         position[x] = vertex.x;
         position[y] = vertex.y;
@@ -377,7 +372,10 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
             return boxEdgeManifold(first, extentA, extentB, centerB, axesB, edge.x, edge.y, edgeAxis, tolerance);
     }
 
-    if (face < 3)
-        return boxFaceManifold(first, extentA, extentB, centerB, axesB, face, true, margin);
-    return boxFaceManifold(second, extentB, extentA, centerA, transpose(axesB), face - 3, false, margin);
+    // Choose the reference frame before clipping. Slang inlines the entire
+    // polygon and witness search at every call site, including inside CCD.
+    const bool referenceA = face < 3;
+    return boxFaceManifold(referenceA ? first : second, referenceA ? extentA : extentB,
+                           referenceA ? extentB : extentA, referenceA ? centerB : centerA,
+                           referenceA ? axesB : transpose(axesB), referenceA ? face : face - 3, referenceA, margin);
 }

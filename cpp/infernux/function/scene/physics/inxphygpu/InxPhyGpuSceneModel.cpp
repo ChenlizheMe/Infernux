@@ -702,12 +702,24 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     firstGeometry.reserve(actors.size() + 1);
     bodies.reserve(actors.size());
     std::unordered_map<uint64_t, uint32_t> actorIndexByObjectId;
-    actorIndexByObjectId.reserve(actors.size());
-    for (uint32_t index = 0; index < actors.size(); ++index) {
-        if (actors[index].objectId != 0)
-            actorIndexByObjectId.emplace(actors[index].objectId, index);
+    // Most topology changes involve independent rigid bodies. Only an
+    // articulated child needs the reverse lookup for resolving its parent.
+    size_t surfaceCount = 0;
+    bool needsParentRows = false;
+    for (const auto &actor : actors) {
+        surfaceCount += actor.colliders.size();
+        needsParentRows |= actor.articulation && actor.articulation->parentObjectId != 0;
     }
-    std::vector<uint32_t> parentActorIndices(actors.size(), NoModelIndex);
+    if (needsParentRows) {
+        actorIndexByObjectId.reserve(actors.size());
+        for (uint32_t index = 0; index < actors.size(); ++index) {
+            if (actors[index].objectId != 0)
+                actorIndexByObjectId.emplace(actors[index].objectId, index);
+        }
+    }
+    geometries.reserve(surfaceCount);
+    collision.reserve(surfaceCount);
+    result.geometries.reserve(surfaceCount);
 
     for (uint32_t index = 0; index < actors.size(); ++index) {
         firstGeometry.push_back(static_cast<uint32_t>(geometries.size()));
@@ -724,7 +736,6 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                 if (found != actorIndexByObjectId.end() && found->second != index)
                     parentIdx = found->second;
             }
-            parentActorIndices[index] = parentIdx;
             if (parentIdx == NoModelIndex) {
                 if (art.immovableRoot || actor.kinematic || !actor.mass) {
                     body.kinematic = actor.kinematic;
@@ -813,7 +824,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     BindSceneJoints(result, actors, joints);
     std::set<std::pair<uint32_t, uint32_t>> ignored;
     for (size_t index = 0; index < actors.size(); ++index) {
-        const uint32_t parentIdx = parentActorIndices[index];
+        const uint32_t parentIdx = bodies[index].parent;
         if (parentIdx == NoModelIndex)
             continue;
         for (uint32_t first = firstGeometry[index]; first < firstGeometry[index + 1]; ++first)
@@ -842,17 +853,21 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     if (!ignoredColliders.empty()) {
         using ColliderKey = std::pair<uint64_t, uint64_t>;
         std::map<ColliderKey, std::vector<uint32_t>> geometryByCollider;
+        for (const auto &[firstId, firstGeneration, secondId, secondGeneration] : ignoredColliders) {
+            geometryByCollider.try_emplace(ColliderKey{firstId, firstGeneration});
+            geometryByCollider.try_emplace(ColliderKey{secondId, secondGeneration});
+        }
         for (uint32_t row = 0; row < result.geometries.size(); ++row) {
             const auto &collider = result.geometries[row].collider;
-            geometryByCollider[{collider.componentId, collider.generation}].push_back(row);
+            const auto entry = geometryByCollider.find({collider.componentId, collider.generation});
+            if (entry != geometryByCollider.end())
+                entry->second.push_back(row);
         }
         for (const auto &[firstId, firstGeneration, secondId, secondGeneration] : ignoredColliders) {
-            const auto first = geometryByCollider.find({firstId, firstGeneration});
-            const auto second = geometryByCollider.find({secondId, secondGeneration});
-            if (first == geometryByCollider.end() || second == geometryByCollider.end())
-                continue;
-            for (const auto a : first->second)
-                for (const auto b : second->second)
+            const auto &first = geometryByCollider.at({firstId, firstGeneration});
+            const auto &second = geometryByCollider.at({secondId, secondGeneration});
+            for (const auto a : first)
+                for (const auto b : second)
                     ignored.emplace(std::minmax(a, b));
         }
     }
@@ -920,7 +935,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         }
         const uint32_t qpos = firstJoint == NoModelIndex ? NoModelIndex : result.model.joints[firstJoint].indices[1];
         const uint32_t qvel = body.dofs[0];
-        if (actor.articulation && parentActorIndices[index] != NoModelIndex && firstJoint != NoModelIndex) {
+        if (actor.articulation && bodies[index].parent != NoModelIndex && firstJoint != NoModelIndex) {
             const auto &art = *actor.articulation;
             const float target = art.jointKind == 1u ? glm::radians(art.targetPosition) : art.targetPosition;
             initial.sceneJointParameters[compiled.articulationDriveOffset + firstJoint] =

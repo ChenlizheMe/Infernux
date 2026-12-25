@@ -348,11 +348,13 @@ def test_player_cook_checks_engine_and_required_runtime_package_closure(player_p
     assert manager.registry.load() == before
 
 
-@pytest.mark.parametrize("field", ["engine_version", "engine_release", "python_abi", "platform", "machine"])
+@pytest.mark.parametrize("field", ["engine_version", "engine_release", "python_abi", "platform", "machine",
+                                   "shader_author_contract"])
 def test_desktop_player_validator_reports_the_actual_incompatible_identity(tmp_path, field):
     import platform
     import sys
     from infernux.engine.precompiled_player import inspect_desktop_runtime
+    from infernux.lib import _Infernux
     from infernux.plugins.platform_releases import PLAYER_SOURCE_REVISION
     from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 
@@ -366,6 +368,9 @@ def test_desktop_player_validator_reports_the_actual_incompatible_identity(tmp_p
     if sys.platform == "win32":
         (tmp_path / "InfernuxPlayer.dll").write_bytes(b"runtime")
     path = tmp_path / "Player.inxmanifest"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert inspect_desktop_runtime(str(tmp_path)) == manifest
+    manifest["shader_author_contract"] = _Infernux._shader_author_contract()
     path.write_text(json.dumps(manifest), encoding="utf-8")
     assert inspect_desktop_runtime(str(tmp_path)) == manifest
     manifest[field] = "wrong-identity"

@@ -131,6 +131,26 @@ def test_canvas_stops_ancestor_layout_and_clipping(scene):
     assert button not in tuple(outer_canvas.iter_ui_elements())
 
 
+def test_canvas_walk_preserves_sibling_order_across_deep_branches_and_nested_canvases():
+    class Node:
+        def __init__(self, *components, children=()):
+            self.components, self.children = components, children
+
+        def get_children(self):
+            return self.children
+
+        def get_py_components(self):
+            return self.components
+
+    first, leaf, last = UIFrame(), UIButton(), UIFrame()
+    branch = Node(leaf)
+    for _ in range(1200):
+        branch = Node(children=(branch,))
+    island = Node(UIFrame(), UICanvas(), children=(Node(UIButton()),))
+    root = Node(children=(Node(first, children=(branch,)), island, Node(last)))
+    assert list(UICanvas()._walk_children(root)) == [first, leaf, last]
+
+
 def test_world_ui_still_inherits_parent_pose(scene):
     parent = scene.create_game_object("World parent")
     button = _button(scene, parent)

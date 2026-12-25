@@ -617,7 +617,9 @@ def decode_gpu_particle_target(value: Any, emitter_index: int) -> dict[str, Any]
     ):
         raise GpuParticleCompileError("particle GPU emitter payload is invalid")
 
-    def decode(encoded: str, stage: str) -> bytes:
+    def decode(encoded: str | bytes, stage: str) -> bytes:
+        if isinstance(encoded, bytes):
+            return encoded
         try:
             return zlib.decompress(base64.b64decode(encoded, validate=True))
         except (TypeError, ValueError, zlib.error) as exc:

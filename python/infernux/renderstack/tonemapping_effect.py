@@ -64,6 +64,9 @@ class ToneMappingEffect(FullScreenEffect):
     def get_shader_list(self) -> List[str]:
         return ["infernux/post/tonemapping"]
 
+    def get_pass_parameters(self):
+        return ({"mode": int(self.mode), "exposure": self.exposure},)
+
     def setup_passes(self, graph: "RenderGraph", bus: "ResourceBus") -> None:
         """Inject the tonemapping pass into the render graph."""
         from infernux.rendergraph.graph import Format
@@ -75,8 +78,5 @@ class ToneMappingEffect(FullScreenEffect):
             pass_name="ToneMap_Apply",
             shader_name="infernux/post/tonemapping",
             format=Format.RGBA16_SFLOAT,
-            params={
-                "mode": int(self.mode),
-                "exposure": self.exposure,
-            },
+            params=self.get_pass_parameters()[0],
         )

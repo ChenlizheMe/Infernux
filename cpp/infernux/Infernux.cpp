@@ -740,6 +740,37 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         m_renderer->RecordFramePerformanceSample(
             result, drawEnd, lateWorkMs,
             std::chrono::duration<double, std::milli>(continuationEnd - lateStart).count());
+
+    // A submitted screen texture progresses on the graphics queue. Re-running
+    // the entire host loop until it signals burns a core without advancing it.
+    // Keep the final part of the interval free for input and presentation.
+    if (interactiveRun && !result.submitted && !result.presentationAcceptedNs) {
+        // A pending automatic input sample cannot advance through a blocked
+        // render decision. Do not keep pumping empty Hosts until the next
+        // refresh. Leave Fixed, uploads and explicit work unthrottled.
+        const bool displayBlocked = result.queuedDisplayWorld && !m_frameWork.WasServiced() &&
+                                    !m_renderer->HasPendingGameScreenCompletion();
+        if (!displayBlocked && sceneManager.HasPendingRuntimeContinuation())
+            return;
+        // A splash receipt or worker pipeline can be pending for several
+        // refreshes. Back off only when nothing advanced in this host turn.
+        if (result.waitingForDisplayWork && !m_frameWork.WasServiced()) {
+            std::unique_lock<std::mutex> lock(m_runMutex);
+            m_runCv.wait_for(lock, std::chrono::milliseconds(1),
+                             [this] { return m_exitRequested.load(std::memory_order_acquire); });
+            return;
+        }
+        // A millisecond condition-variable timeout can round up past the
+        // deadline. Use the same sub-millisecond timer as the window driver.
+        // Poll at least once per millisecond for input and completed images.
+        constexpr double maxSleep = 0.001;
+        constexpr double wakeMargin = 0.00035;
+        if (pending && !displayBlocked)
+            return;
+        const double remaining = sceneManager.GetSecondsUntilNextPacedFrame(displayBlocked ? result.queuedDisplayWorld : 0);
+        if (remaining > wakeMargin + 0.0001 && !m_renderer->HasPendingBackgroundGpuWork(false))
+            SDL_DelayNS(static_cast<uint64_t>((std::min)(maxSleep, remaining - wakeMargin) * 1e9));
+    }
 }
 
 void Infernux::SetPreSceneUpdateCallback(std::function<void(float)> callback)
@@ -1195,9 +1226,7 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
     phaseBegin = StartupClock::now();
     InitializePhysics();
     if (!playerMode) {
-        auto &physics = PhysicsWorld::Instance();
-        physics.LoadGpuProgramArchive(m_builtinPhysicsArchive);
-        physics.PrepareStartupGpuPrograms();
+        PhysicsWorld::Instance().PrepareStartupGpuPrograms(m_builtinPhysicsArchive);
     }
     startupPhase("physics", phaseBegin);
 

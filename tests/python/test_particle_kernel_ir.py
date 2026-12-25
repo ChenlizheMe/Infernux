@@ -31,6 +31,8 @@ from infernux.particle import (
     particle_random_u32,
 )
 from infernux.particle.kernel_ir import (
+    KernelCompileError,
+    KernelOperand,
     KernelSourceRef,
     _PURE_KERNEL_VALUE_OPCODES,
     _KernelBuilder,
@@ -40,6 +42,18 @@ from infernux.particle.kernel_semantics import KERNEL_OPCODE_SPECS
 
 def _lower(asset: ParticleGraphAsset):
     return ParticleKernelLowerer().lower(ParticleGraphCompiler().compile(asset))
+
+
+def test_decoded_kernel_types_remain_validated_and_literals_must_be_finite():
+    encoded = TypeRef(ValueType.F32).to_dict()
+    assert TypeRef.from_dict(encoded) == TypeRef(ValueType.F32)
+    with pytest.raises(ValueError, match="coordinate spaces"):
+        TypeRef.from_dict(dict(encoded, space=CoordinateSpace.SIMULATION.value))
+    with pytest.raises(ValueError, match="value_type and space"):
+        TypeRef.from_dict(dict(encoded, extra=1))
+    for literal in (float("inf"), -float("inf"), float("nan"), [0, float("nan")], {"a": float("inf")}):
+        with pytest.raises(KernelCompileError, match="finite JSON"):
+            KernelOperand(TypeRef.from_dict(encoded), literal=literal)
 
 
 def test_data_interface_abi_round_trips_and_resource_rebind_preserves_state():

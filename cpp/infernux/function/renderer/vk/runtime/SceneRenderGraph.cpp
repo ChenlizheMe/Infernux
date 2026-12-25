@@ -39,7 +39,9 @@
 #include "vk/VkPipelineManager.h"
 #include "vk/VkRenderUtils.h"
 #include "vk/VulkanRhiDevice.h"
+#include <SDL3/SDL.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <core/config/EngineConfig.h>
 #include <core/error/InxError.h>
@@ -445,8 +447,22 @@ bool SceneRenderGraph::HasPendingBufferInputs(bool forStep) const
     // revision is only a ready marker here; another view changing its bindings
     // must not withhold this view. Retry the retained plan after uploads finish
     // rather than publishing a clear-only image as the completed World frame.
-    return HasPendingPipelines() || m_worldRayPending || m_graphWorkReadsPending ||
-           (m_hasCachedDrawCalls && m_cachedObjectBufferRevision == 0) || HasPendingResultInputs(forStep);
+    const bool geometry = m_hasCachedDrawCalls && m_cachedObjectBufferRevision == 0;
+    const bool pending = HasPendingPipelines() || m_worldRayPending || m_graphWorkReadsPending || geometry ||
+                         HasPendingResultInputs(forStep);
+    if (pending) {
+        static const bool auditPresent = SDL_getenv("INFERNUX_PRESENT_AUDIT") != nullptr;
+        if (auditPresent) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch();
+            SDL_Log("INFERNUX_PRESENT_BLOCKED now_ns=%llu geometry=%d mesh=%d particle=%d fullscreen=%d "
+                    "compute=%d rays=%d reads=%d result=%d",
+                    static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(stamp).count()),
+                    int(geometry), int(m_meshPipelinesPending), int(m_particlePipelinesPending),
+                    int(!m_pendingFullscreenPipelines.empty()), int(m_builtinComputePipelinesPending),
+                    int(m_worldRayPending), int(m_graphWorkReadsPending), int(HasPendingResultInputs(forStep)));
+        }
+    }
+    return pending;
 }
 
 bool SceneRenderGraph::HasPendingResultInputs(bool forStep) const
@@ -1794,8 +1810,6 @@ void SceneRenderGraph::EnsureGraphBuilt()
 
     // Culling is submitted after the Python graph. Discover runtime material
     // inputs here, before graph compilation and cross-camera scheduling.
-    RefreshMaterialTextureReads();
-    RefreshDeferredFallbackPasses();
     const bool hasSkyboxDraws = !m_hasCachedDrawCalls || m_cachedRenderers.ContainsDomain(RenderDomain::Skybox);
     if (m_backend->hasSkyboxDraws != hasSkyboxDraws) {
         m_backend->hasSkyboxDraws = hasSkyboxDraws;
@@ -1813,6 +1827,9 @@ void SceneRenderGraph::EnsureGraphBuilt()
         m_graphBuilt = false;
         return;
     }
+    // Resource discovery needs this view's current indirect batch heads.
+    RefreshMaterialTextureReads();
+    RefreshDeferredFallbackPasses();
     if (m_builtinComputePipelinesPending) {
         // Kick off material and shadow graphics pipeline compilation concurrently on worker threads
         // while built-in visibility/light-grid compute shaders compile on cold start.
@@ -1841,7 +1858,8 @@ void SceneRenderGraph::EnsureGraphBuilt()
                 const bool usesVisible = UsesUnorderedSceneMeshBatches(*command);
                 auto overrideMaterial = command->rendererSelection ? command->rendererSelection->Material()
                                                                    : command->overrideMaterialValue;
-                const bool stableWorldDraws = m_appliedPlan && m_appliedPlan->world && m_appliedPlan->draws.empty() &&
+                const bool stableWorldDraws = m_cachedCameraView.cullingMask != 0 && m_appliedPlan &&
+                                              m_appliedPlan->world && m_appliedPlan->draws.empty() &&
                                               m_appliedPlan->commands.empty();
                 const auto &warmDraws = stableWorldDraws && !sky ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
                 std::unordered_set<const InxMaterial *> warmed;

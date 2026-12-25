@@ -134,6 +134,44 @@ class TestTypedResourcePasses:
 # ══════════════════════════════════════════════════════════════════════
 
 
+def test_resource_lookup_is_local_to_the_effect_fork_and_rollback():
+    from infernux.renderstack._effect_parameter_context import EffectGraphCheckpoint, EffectParameterContext
+    from infernux.renderstack.resource_bus import ResourceBus
+
+    graph = _make_graph()
+    base = graph.create_buffer("base", 16)
+    checkpoint = EffectGraphCheckpoint(graph, "effects/a")
+    with graph.name_scope("effects/a"):
+        tex = graph.create_texture("scratch")
+        buf = graph.create_buffer("params", 32)
+        assert graph.get_texture("scratch") is tex and graph.get_buffer("params") is buf
+    later = graph.create_texture("later")
+    replay = EffectParameterContext(graph, {"base": base}, checkpoint)
+    fork = replay._graph
+    assert [t.name for t in fork._textures] == ["color", "depth", "later"]
+    assert fork.get_texture("effects/a/scratch") is None and fork.get_buffer("effects/a/params") is None
+    assert fork.get_buffer("base") is not base
+    with pytest.raises(ValueError, match="does not belong"):
+        ResourceBus({"base": base}, graph=fork)
+
+    class AbortEffect:
+        def instantiate(self, source):
+            return self
+
+        def setup_passes(self, g, bus):
+            g.create_texture("scratch")
+            g.create_buffer("params", 32)
+            raise RuntimeError("aborted setup")
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="aborted setup"):
+            replay.record(None, AbortEffect(), "a")
+        assert fork.texture_count == 3 and fork.buffer_count == 1
+    assert graph.get_buffer("effects/a/params") is buf
+    assert graph.get_texture("effects/a/scratch") is tex
+    assert graph.get_texture("later") is later
+
+
 class TestGraphTextures:
     def test_imported_volume_asset_uses_guid_and_is_sample_only(self, monkeypatch):
         class TextureAsset:

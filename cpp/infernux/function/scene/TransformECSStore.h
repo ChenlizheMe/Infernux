@@ -441,9 +441,8 @@ class TransformECSStore
     /// A later local write supersedes only the corresponding cached world channel.
     void RecordLocalPoseWrite(Handle h, bool position, bool rotation);
 
-    // Publish sparse authored edits at the fixed-step boundary while cached
-    // world poses remain authoritative. Physics readback is not an edit.
-    void VisitAuthoredPoseWrites(void (*visitor)(Transform *, bool)) const;
+    // Consume each authored pose once for physics, retaining its render notification.
+    void ConsumeAuthoredPoseWrites(void (*visitor)(Transform *, bool));
     [[nodiscard]] bool HasUncommittedPoseWrites() const noexcept
     {
         return m_frameCacheActive && !m_fcDirtyIndices.empty();
@@ -568,7 +567,8 @@ class TransformECSStore
     // Dirty flags: bit 0 = world position dirty, bit 1 = world rotation dirty,
     // bit 2 = local position dirty, bit 3 = local scale dirty,
     // bit 4 = local rotation dirty, bit 5 = local euler dirty,
-    // bit 6 = at least one authored write requires observer publication.
+    // bit 6 = authored write pending physics notification,
+    // bit 7 = physics consumed a write, frame observers still need publication.
     std::vector<uint8_t> m_fcDirty;
     std::vector<uint64_t> m_fcStamp;
     std::vector<uint32_t> m_fcDirtyIndices;

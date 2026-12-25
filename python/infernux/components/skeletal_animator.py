@@ -158,9 +158,10 @@ class SkeletalAnimator(InxComponent):
         self._clear_blend_state()
 
         from infernux.application import Application
-        from infernux.engine.interaction import AssetMutationService
 
         if not Application.is_player():
+            from infernux.engine.interaction import AssetMutationService
+
             self._asset_mutation_service = AssetMutationService.instance()
             if self._asset_mutation_service is not None:
                 self._asset_mutation_listener = self._asset_mutation_service.add_component_listener(

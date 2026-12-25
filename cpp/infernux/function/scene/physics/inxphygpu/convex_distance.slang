@@ -195,6 +195,9 @@ ConvexDistance convexDistancePhase<let TriangleFirst : bool = false>(inout Conve
                                    float overlapLimit = 0.0)
 {
     needsPenetration = false;
+    ConvexGeometry coreA = first;
+    ConvexGeometry coreB = second;
+    float inflateA = 0.0, inflateB = 0.0;
     if (first.margin > 0.0 || second.margin > 0.0 || first.shape.type.x <= GeomCapsule ||
         second.shape.type.x <= GeomCapsule)
     {
@@ -202,43 +205,52 @@ ConvexDistance convexDistancePhase<let TriangleFirst : bool = false>(inout Conve
         const bool faceB = convexFaceGeometry(second.shape.type.x);
         const bool polygonalPair = (faceA && (faceB || second.shape.type.x == GeomCapsule)) ||
                                    (faceB && first.shape.type.x == GeomCapsule);
-        ConvexGeometry reducedA = first;
-        ConvexGeometry reducedB = second;
-        const float inflateA = shrinkConvexGeometry(reducedA, polygonalPair);
-        const float inflateB = shrinkConvexGeometry(reducedB, polygonalPair);
-        const float thickness = inflateA + inflateB;
-        if (thickness > 0.0)
+        inflateA = shrinkConvexGeometry(coreA, polygonalPair);
+        inflateB = shrinkConvexGeometry(coreB, polygonalPair);
+    }
+
+    // Core and full shapes share the same simplex workspace. Only an
+    // inconclusive core query needs the second pass, starting with the
+    // vertex hints produced by the first.
+    const float thickness = inflateA + inflateB;
+    ConvexDistance result;
+    [loop]
+    for (uint phase = thickness > 0.0 ? 0u : 1u; phase < 2u; ++phase)
+    {
+        const bool core = phase == 0u;
+        ConvexGeometry a = core ? coreA : first;
+        ConvexGeometry b = core ? coreB : second;
+        result = gjkDistance<TriangleFirst>(a, b, tolerance, core ? cutoff + thickness : cutoff, iterations,
+                                            model, !core && seedCoincident);
+        first.cachedVertex = a.cachedVertex;
+        second.cachedVertex = b.cachedVertex;
+        if (!core)
+            break;
+
+        // A pair of points in the two unrounded cores bounds the
+        // separation from above. With enough skin this proves an
+        // initial overlap even if the simplex has no stable normal.
+        // Queries requiring a penetration witness still run full GJK.
+        if (overlapLimit > 0.0 && thickness > overlapLimit && result.count != 0u && result.distance <= tolerance)
         {
-            ConvexDistance result = gjkDistance<TriangleFirst>(reducedA, reducedB, tolerance, cutoff + thickness, iterations,
-                                               model);
-            first.cachedVertex = reducedA.cachedVertex;
-            second.cachedVertex = reducedB.cachedVertex;
-            // A pair of points in the two unrounded cores bounds the
-            // separation from above. With enough skin this proves an
-            // initial overlap even if the simplex has no stable normal.
-            // Queries requiring a penetration witness still run full GJK.
-            if (overlapLimit > 0.0 && thickness > overlapLimit && result.count != 0u && result.distance <= tolerance)
+            const float upper = length(result.first - result.second) - thickness;
+            if (upper < -overlapLimit)
             {
-                const float upper = length(result.first - result.second) - thickness;
-                if (upper < -overlapLimit)
-                {
-                    result.distance = upper;
-                    return result;
-                }
-            }
-            if (result.distance > tolerance)
-            {
-                if (result.distance < ConvexFarDistance)
-                {
-                    result.first -= inflateA * result.outward;
-                    result.second += inflateB * result.outward;
-                    result.distance -= thickness;
-                }
+                result.distance = upper;
                 return result;
             }
         }
+        if (result.distance > tolerance)
+        {
+            if (result.distance < ConvexFarDistance)
+            {
+                result.first -= inflateA * result.outward;
+                result.second += inflateB * result.outward;
+                result.distance -= thickness;
+            }
+            return result;
+        }
     }
-    const ConvexDistance result = gjkDistance<TriangleFirst>(first, second, tolerance, cutoff, iterations, model, seedCoincident);
     needsPenetration = result.distance <= tolerance && result.count >= 2 && !result.separated;
     return result;
 }

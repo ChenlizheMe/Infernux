@@ -24,6 +24,76 @@ from infernux.engine.runtime_dispatch import (
 )
 
 
+def test_inherited_signature_reused_without_stale_contracts(monkeypatch):
+    from infernux.engine import runtime_dispatch as dispatch
+
+    def action(self, count: int):
+        pass
+
+    def renamed(self, count, other):
+        pass
+
+    calls = []
+    inspect_contract = dispatch._inspect_method_call_contract
+
+    def observe(function, kind):
+        calls.append(kind)
+        return inspect_contract(function, kind)
+
+    monkeypatch.setattr(dispatch, "_inspect_method_call_contract", observe)
+    first = dispatch.RuntimeMethodDescriptor("action", action, "instance")
+    second = dispatch.RuntimeMethodDescriptor("other", action, "instance")
+    assert calls == ["instance"]
+    assert first.signature == second.signature and first.accepted_arg_counts == (1,)
+    action.__annotations__["count"] = "float"
+    assert dispatch.RuntimeMethodDescriptor("action", action, "instance").signature != first.signature
+    assert dispatch.RuntimeMethodDescriptor("action", action, "static").accepted_arg_counts == (2,)
+    action.__code__ = renamed.__code__
+    assert dispatch.RuntimeMethodDescriptor("action", action, "instance").accepted_arg_counts == (2,)
+    action.__defaults__ = (3,)
+    assert dispatch.RuntimeMethodDescriptor("action", action, "instance").accepted_arg_counts == (1, 2)
+    assert first.accepted_arg_counts == (1,)
+
+
+def test_inherited_class_contract_rechecks_defaults_and_annotations(monkeypatch):
+    from infernux.engine import runtime_dispatch as dispatch
+
+    class Base:
+        @classmethod
+        def action(cls, active=False):
+            pass
+
+    class Other(Base):
+        pass
+
+    calls = []
+    inspect_method = dispatch._inspect_method_call_contract
+
+    def inspect(raw, kind):
+        calls.append(kind)
+        return inspect_method(raw, kind)
+
+    monkeypatch.setattr(dispatch, "_inspect_method_call_contract", inspect)
+    method = Base.action.__func__
+    method.__annotations__ = {"active": bool, "return": None}
+
+    def describe(owner):
+        return dispatch.RuntimeMethodDescriptor("action", owner.action, "class").signature
+
+    assert describe(Base) == describe(Other)
+    assert calls == ["class"]
+    method.__defaults__ = (True,)
+    assert "True" in describe(Base)
+    method.__annotations__["active"] = str
+    assert "str" in describe(Other)
+    values = []
+    method.__defaults__ = (values,)
+    before = describe(Base)
+    values.append(1)
+    assert describe(Base) != before
+    assert len(calls) == 5
+
+
 class _EpochProbe(ComponentLifecycleMixin):
     def __init__(self) -> None:
         self._component_id = 1
@@ -71,6 +141,40 @@ def _publish():
     finally:
         for publication in reversed(publications):
             publication.rollback()
+
+
+def test_lifecycle_scopes_follow_the_published_body_not_the_live_class(monkeypatch, _publish):
+    from functools import wraps
+
+    from infernux.components import _component_lifecycle as lifecycle
+    from infernux.components.component import InxComponent
+
+    class Probe(_EpochProbe):
+        on_destroy = InxComponent.on_destroy
+        on_after_deserialize = InxComponent.on_after_deserialize
+
+    component = Probe()
+    _publish(Probe, component)
+    empty_epoch = current_runtime_epoch()
+    entries = []
+    enter = lifecycle.component_execution
+    monkeypatch.setattr(lifecycle, "component_execution", lambda obj: entries.append(obj) or enter(obj))
+
+    @wraps(InxComponent.on_destroy)
+    def destroy(self):
+        self.calls.append("destroy")
+
+    Probe.on_destroy = destroy
+    Probe.on_after_deserialize = lambda self: self.calls.append("restore")
+    component._call_on_after_deserialize()
+    assert component._safe_lifecycle_call("on_destroy")
+    assert entries == []
+    _publish(Probe, component)
+    component._call_on_after_deserialize()
+    assert component._safe_lifecycle_call("on_destroy")
+    assert component._safe_lifecycle_call("on_destroy", epoch=empty_epoch)
+    assert component.calls == ["restore", "destroy"]
+    assert entries == [component, component]
 
 
 def test_callback_diagnostic_resolves_only_after_that_phase_succeeds(monkeypatch, _publish):
@@ -211,6 +315,61 @@ def test_phase_override_add_and_remove_are_published_to_the_next_frame(_publish)
     _publish(AddRemoveProbe, probe)
     assert scheduler.phase_plan("late_update") == ()
     assert scheduler.profiler_snapshot()["plan_builds"] == 3
+
+
+def test_rolled_back_epoch_id_does_not_reuse_phase_presence(_publish):
+    from infernux.engine.runtime_dispatch import has_runtime_phase
+
+    class Probe(ComponentLifecycleMixin):
+        def update(self, dt):
+            pass
+
+    publication = _publish(Probe, None)
+    assert has_runtime_phase(Probe, "update")
+    publication.rollback()
+    del Probe.update
+    replacement = _publish(Probe, None)
+    assert publication.after.epoch_id == replacement.after.epoch_id
+    assert not has_runtime_phase(Probe, "update")
+
+
+def test_scene_import_does_not_recheck_previous_scene_work(_publish, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from infernux.lib import _Infernux
+
+    class Resident(_EpochProbe):
+        pass
+
+    class Incoming(_EpochProbe):
+        pass
+
+    resident, incoming = Resident(), Incoming()
+    incoming._component_id = 2
+    _publish(Resident, resident)
+    _publish(Incoming, incoming)
+    scheduler = RuntimeExecutionScheduler(world_id=0, native_bridge=True)
+    scheduler.register_component(resident)
+    scheduler.register_component(incoming)
+    checked = []
+    levels = []
+    # These direct scheduler probes live in the unbound world.
+    monkeypatch.setattr(_Infernux, "_RuntimeWorldScope", nullcontext)
+    manager = SimpleNamespace(set_runtime_lifecycle_work_available=levels.append,
+                              set_runtime_lifecycle_plan=lambda *args: None)
+    scheduler.bind_native_bridge(manager)
+    original = scheduler._component_has_runtime_work
+
+    def counted(component):
+        checked.append(component)
+        return original(component)
+
+    monkeypatch.setattr(scheduler, "_component_has_runtime_work", counted)
+    Incoming.animation_update = lambda self, dt: None
+    _publish(Incoming, incoming)
+    assert checked == [incoming]
+    assert levels == [True]
+    scheduler.unbind_native_bridge()
 
 
 def test_idle_ui_skips_gameplay_planning_but_can_start_coroutines(scene, monkeypatch):

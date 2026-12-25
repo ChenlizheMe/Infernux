@@ -197,7 +197,8 @@ def test_stale_runtime_scene_generation_never_publishes(monkeypatch):
     assert SceneManager._load_state()._active_scene_transaction is None
 
 
-def test_prepare_scene_holds_ready_transaction_until_explicit_activation(monkeypatch):
+@pytest.mark.parametrize("cancel", [True, False])
+def test_prepare_scene_holds_ready_transaction_until_activation_or_cancel(monkeypatch, cancel):
     from infernux.scene import SceneManager
 
     calls = []
@@ -209,6 +210,11 @@ def test_prepare_scene_holds_ready_transaction_until_explicit_activation(monkeyp
 
         def start(self):
             calls.append("start")
+
+        def cancel(self):
+            calls.append("cancel")
+            self.status = "cancelled"
+            return True
 
         def poll(self):
             calls.append("commit")
@@ -237,7 +243,16 @@ def test_prepare_scene_holds_ready_transaction_until_explicit_activation(monkeyp
     SceneManager.process_pending_load()
     assert calls == ["start"]
 
+    if cancel:
+        assert SceneManager.cancel_prepared_scene()
+        assert not SceneManager.cancel_prepared_scene()
+        assert not SceneManager.is_scene_prepared()
+        SceneManager.process_pending_load()
+        assert calls == ["start", "cancel"]
+        return
+
     assert SceneManager.activate_prepared_scene() is True
+    assert not SceneManager.cancel_prepared_scene()
     SceneManager.process_pending_load()
     assert calls == ["start", "commit"]
 

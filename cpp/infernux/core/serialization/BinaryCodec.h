@@ -116,16 +116,24 @@ template <uint32_t MaximumStringBytes, bool AllowEmptyString = true> class Reade
             throw std::invalid_argument("artifact contains a non-finite double");
         return value;
     }
+    // Borrow only from the contiguous input supplied to the constructor.
+    // A streaming block can be replaced by the next read.
+    std::string_view ReadStringView(bool allowEmpty = AllowEmptyString)
+    {
+        if (m_nextBlock)
+            throw std::logic_error("a borrowed string requires a contiguous artifact");
+        const uint32_t size = ReadStringLength(allowEmpty);
+        const auto value = m_block.substr(0, size);
+        Consume(size);
+        return value;
+    }
     std::string ReadString(bool allowEmpty = AllowEmptyString)
     {
         return ReadString(allowEmpty, [](uint32_t) {});
     }
     template <typename Charge> std::string ReadString(bool allowEmpty, Charge charge)
     {
-        const uint32_t size = ReadU32();
-        if ((!allowEmpty && size == 0) || size > MaximumStringBytes)
-            throw std::invalid_argument("artifact contains an invalid string length");
-        Require(size);
+        const uint32_t size = ReadStringLength(allowEmpty);
         charge(size);
         if (size <= m_block.size()) {
             std::string value(m_block.substr(0, size));
@@ -170,6 +178,15 @@ template <uint32_t MaximumStringBytes, bool AllowEmptyString = true> class Reade
     }
 
   private:
+    uint32_t ReadStringLength(bool allowEmpty)
+    {
+        const uint32_t size = ReadU32();
+        if ((!allowEmpty && size == 0) || size > MaximumStringBytes)
+            throw std::invalid_argument("artifact contains an invalid string length");
+        Require(size);
+        return size;
+    }
+
     void ReadInto(char *destination, size_t remaining)
     {
         while (remaining) {

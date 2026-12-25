@@ -37,7 +37,7 @@ from .component import InxComponent
 from .decorators import add_component_menu, disallow_multiple
 from .fields import get_raw_field_value, serialized_field
 from ._particle_publication import _GpuParticlePublication, _GpuParticlePublicationBatch
-from ._particle_system_gpu_graph import _ParticleGpuGraphMixin
+from ._particle_system_gpu_graph import _EmitterSnapshot, _ParticleGpuGraphMixin
 from ._particle_system_gizmos import _ParticleGizmoMixin
 from ._particle_system_bindings import _ParticleGpuBindingMixin
 from ._particle_system_overrides import _ParticleOverrideMixin
@@ -245,7 +245,7 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
     _graph_simulation_time_ticks: int = 0
     _unsubmitted_simulation_seconds: float = 0.0
     _unsubmitted_emitter_seconds: dict[int, float]
-    _emitter_to_world_cache: Optional["np.ndarray"] = None
+    _emitter_to_world_cache: Optional[_EmitterSnapshot] = None
     _gpu_transform_buffers: dict[bool, "np.ndarray"]
     _batch_id: int = 0
     _gpu_diagnostic_requests: set[int]
@@ -1332,16 +1332,6 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
         if scaled_delta_time < 0.0:
             return
         if self._gpu_controllers:
-            if not self._playing and not self._gpu_update_dirty:
-                # A paused graph keeps its last GPU draw registration. Only
-                # inspect the emitter transform here so moving the owner while
-                # paused still refreshes world-space particles without building
-                # controllers, bounds, and a full batch every frame.
-                emitter_to_world = self._emitter_matrix()
-                if self._emitter_to_world_cache is not None and self._matrix_equal(
-                    emitter_to_world, self._emitter_to_world_cache
-                ):
-                    return
             self._update_gpu_particle_graph(scaled_delta_time)
 
     def editor_preview_begin(self) -> bool:
@@ -1986,27 +1976,10 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
         loaded = self._load_saved_artifact(force=had_controllers)
         return bool(loaded and self._gpu_runtime_resident()), bool(loaded)
 
-    @staticmethod
-    def _matrix_equal(left, right) -> bool:
-        np = _particle_numpy()
-        if np is None:
-            return tuple(left) == tuple(right)
-        return bool(np.array_equal(left, right))
-
-    def _emitter_matrix(self):
-        flat = self.transform.local_to_world_matrix()
-        np = _particle_numpy()
-        if np is None:
-            return tuple(float(value) for value in flat)
-        return np.asarray(flat, dtype=np.float32).reshape((4, 4), order="F")
-
-    def _gpu_transform_buffer(self, local_simulation: bool):
+    def _gpu_transform_buffer(self, local_simulation: bool, emitter_to_world):
         cached = self._gpu_transform_buffers.get(local_simulation)
         if cached is not None:
             return cached
-        emitter_to_world = self._emitter_to_world_cache
-        if emitter_to_world is None:
-            emitter_to_world = self._emitter_matrix()
         np = _particle_numpy()
         if np is None:
             emitter_values = tuple(float(value) for value in emitter_to_world)

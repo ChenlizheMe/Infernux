@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <vulkan/vulkan_core.h>
 #else
 #include <signal.h>
 #include <sys/types.h>
@@ -27,6 +28,27 @@ namespace py = pybind11;
 PYBIND11_MODULE(_InfernuxBootstrap, m)
 {
     infernux::binding::BindPackFunctions(m);
+#if defined(_WIN32)
+    // The first loader query can trigger driver discovery. Run only the
+    // loader's count query off-thread, never SDL or window/device creation.
+    // Keep the bootstrap usable on hosts without the Vulkan runtime.
+    m.def(
+        "_inxplayer_discover_vulkan",
+        []() -> std::string {
+            const auto loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!loader)
+                return "system Vulkan loader unavailable, Windows error " + std::to_string(GetLastError());
+            const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+                GetProcAddress(loader, "vkEnumerateInstanceExtensionProperties"));
+            uint32_t count = 0;
+            const auto result = enumerate ? enumerate(nullptr, &count, nullptr) : VK_ERROR_INITIALIZATION_FAILED;
+            FreeLibrary(loader);
+            if (result != VK_SUCCESS)
+                return "Vulkan instance extension discovery returned " + std::to_string(result);
+            return {};
+        },
+        py::call_guard<py::gil_scoped_release>());
+#endif
     m.def(
         "_inxplayer_show_error",
         [](const py::str &title, const py::str &message) {

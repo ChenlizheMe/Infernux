@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 using namespace infernux::rhi;
@@ -163,6 +164,13 @@ class TestDevice final : public Device
 class TestRecordingContext final : public ComputeRecordingContext
 {
   public:
+    std::string barriers;
+    char pendingBarrier = '-';
+    void AfterDispatch(std::string_view) override
+    {
+        barriers += pendingBarrier;
+        pendingBarrier = '-';
+    }
     std::vector<std::pair<BufferHandle, uint64_t>> indirect;
     bool indirectDependency = false;
     ComputeCommandEncoder Compute() override
@@ -187,9 +195,12 @@ class TestRecordingContext final : public ComputeRecordingContext
     }
     void PipelineBarrier(PipelineStage, Access, PipelineStage destination, Access access) override
     {
-        indirectDependency |=
+        const bool indirectRead =
             (static_cast<uint64_t>(destination) & static_cast<uint64_t>(PipelineStage::DrawIndirect)) &&
             (static_cast<uint64_t>(access) & static_cast<uint64_t>(Access::IndirectRead));
+        indirectDependency |= indirectRead;
+        if (!barriers.empty())
+            pendingBarrier = indirectRead ? 'I' : 'C';
     }
     void Require(SubmissionTicket) override
     {
@@ -199,6 +210,7 @@ class TestRecordingContext final : public ComputeRecordingContext
 class TestQueue final : public ComputeQueue
 {
   public:
+    std::string barriers;
     uint64_t submissions = 0;
     uint64_t waits = 0;
     uint64_t completed = 0;
@@ -215,6 +227,7 @@ class TestQueue final : public ComputeQueue
     {
         TestRecordingContext context;
         assert(record(context));
+        barriers = context.barriers;
         indirect.insert(indirect.end(), context.indirect.begin(), context.indirect.end());
         indirectDependency |= context.indirectDependency;
         retained.emplace(submissions + 1, std::move(resources));
@@ -417,6 +430,46 @@ bool VerifyDispatchLimits()
     return failed == 0;
 }
 
+void VerifyDispatchDependencies()
+{
+    TestDevice device;
+    TestQueue queue;
+    ComputeHost host(device, queue);
+    const uint32_t spirv[] = {0x07230203u, 0, 0, 0, 0};
+    auto arguments = std::make_shared<ComputeBuffer>(
+        host, ComputeBufferDesc{4, ComputeScalarType::UInt32, 1, BufferUsageFlags::Indirect});
+    auto output = std::make_shared<ComputeBuffer>(host, ComputeBufferDesc{4, ComputeScalarType::UInt32});
+    ComputeDispatchDesc write;
+    write.kernel = std::make_shared<ComputeKernel>(host, spirv, 5, 1, 0);
+    write.buffers = {output};
+    write.bufferAccesses = {ComputeBufferAccess::Write};
+    write.proof = ComputeDispatchProof{{}, {{0, 0, 16}}};
+    auto produce = write;
+    produce.buffers = {arguments};
+    auto consume = write;
+    consume.indirectArguments = ComputeIndirectArguments{arguments, 4};
+    ComputeDispatchDesc read;
+    read.kernel = std::make_shared<ComputeKernel>(host, spirv, 5, 2, 0);
+    read.buffers = {output, output};
+    read.bufferAccesses = {ComputeBufferAccess::Read, ComputeBufferAccess::Read};
+    // A compute barrier releases shader accesses but not a pending indirect read.
+    // The next indirect dispatch only needs to synchronize its output write.
+    (void)SubmitComputeBatch(host, {}, {produce, write, read, read, consume, consume});
+    assert(queue.barriers == "--C-IC");
+
+    // Reading one allocation twice must not introduce an intra-dispatch hazard.
+    // Crossing a recorded block invalidates the previous access group.
+    auto block = PrepareComputeDispatchBlock(host, {write, read});
+    (void)PrepareComputeBatch(host, {}, {read, read, read, write}, {}, {}, {{block, 1, 1}})->Submit();
+    assert(queue.barriers == "-CCC-C");
+
+    // Entering an indirect block must not release arguments written at its end.
+    // A plain read between the block and the consumer only synchronizes shaders.
+    auto indirect = PrepareComputeDispatchBlock(host, {consume, produce});
+    (void)PrepareComputeBatch(host, {}, {write, read, consume}, {}, {}, {{indirect, 1, 1}})->Submit();
+    assert(queue.barriers == "-ICCI");
+}
+
 void VerifyIndirectLifetime()
 {
     TestDevice device;
@@ -512,6 +565,7 @@ int main()
     VerifyCompletionFailure();
     if (!VerifyDispatchLimits())
         return 1;
+    VerifyDispatchDependencies();
     VerifyIndirectLifetime();
     {
         using infernux::physics::inxphygpu::InxPhyGpuKernelCache;
@@ -558,6 +612,34 @@ int main()
         assert(!batch->HasWork() && batch->GetRetainedPayloadBytes() == 0);
         assert(device.bufferCreations == 0);
         assert(batch->Cancel());
+    }
+    {
+        TestDevice device;
+        TestQueue queue;
+        ComputeHost host(device, queue);
+        const uint32_t spirv[] = {0x07230203u, 0, 0, 0, 0};
+        const ShaderModuleDesc code{ShaderSourceLanguage::SpirV, spirv, sizeof(spirv)};
+        std::vector<std::shared_ptr<ComputeKernel>> kernels;
+        for (int i = 0; i < 9; ++i)
+            kernels.push_back(std::make_shared<ComputeKernel>(host, code, "main",
+                std::vector<ComputeBufferBinding>{{2}}, 0, ComputeKernel::PipelineCreation::FirstDispatch));
+        auto warmup = PreparedComputeBatch::CreatePipelinePreparation(host, kernels);
+        device.pipelinesReady = false;
+        for (int poll = 0; poll < 100; ++poll)
+            assert(!warmup->PreparePipelineWindow(2));
+        assert(device.scheduledPipelines == 2);
+        // A foreground scene can request a later kernel without waiting for warmup.
+        assert(!kernels.back()->TryPreparePipeline());
+        assert(device.scheduledPipelines == 3);
+        device.pipelinesReady = true;
+        assert(!warmup->PreparePipelineWindow(2));
+        assert(device.scheduledPipelines == 5);
+        assert(!warmup->PreparePipelineWindow(2));
+        assert(device.scheduledPipelines == 7);
+        assert(!warmup->PreparePipelineWindow(2));
+        assert(warmup->PreparePipelineWindow(2));
+        assert(device.scheduledPipelines == 9 && queue.submissions == 0);
+        assert(!warmup->RequiresPreparation());
     }
     TestDevice device;
     TestQueue originalQueue, replacementQueue;

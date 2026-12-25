@@ -1075,8 +1075,10 @@ class RenderGraph:
             raise ValueError("output_samples must be 0, 1, 2, 4, or 8")
         self._output_samples = output_samples
         self._name = name
-        self._textures: List[TextureHandle] = []
-        self._buffers: List[BufferHandle] = []
+        # Insertion order is also declaration order in the native description.
+        # Keep a single owner per resource through graph forks and effect replay.
+        self._textures_by_name: Dict[str, TextureHandle] = {}
+        self._buffers_by_name: Dict[str, BufferHandle] = {}
         self._work_bindings: List[WorkBinding] = []
         self._passes: List[RenderPassBuilder] = []
         self._output: Optional[str] = None
@@ -1137,11 +1139,19 @@ class RenderGraph:
 
     @property
     def texture_count(self) -> int:
-        return len(self._textures)
+        return len(self._textures_by_name)
 
     @property
     def buffer_count(self) -> int:
-        return len(self._buffers)
+        return len(self._buffers_by_name)
+
+    @property
+    def _textures(self):
+        return self._textures_by_name.values()
+
+    @property
+    def _buffers(self):
+        return self._buffers_by_name.values()
 
     @property
     def topology_sequence(self) -> List[Tuple[str, str]]:
@@ -1212,10 +1222,7 @@ class RenderGraph:
                 raise TypeError(
                     f"pass resource {semantic!r} must be a graph TextureHandle or BufferHandle"
                 )
-            if resource is not None and not (
-                isinstance(resource, TextureHandle) and self._owns_texture(resource)
-                or isinstance(resource, BufferHandle) and self._owns_buffer(resource)
-            ):
+            if resource is not None and not self._owns_resource(resource):
                 raise ValueError(
                     f"pass resource {semantic!r} does not belong to this RenderGraph"
                 )
@@ -1396,16 +1403,21 @@ class RenderGraph:
         return f"{self._name_scopes[-1]}/{raw}" if self._name_scopes else raw
 
     def _find_texture_exact(self, name: str) -> Optional[TextureHandle]:
-        return next((texture for texture in self._textures if texture.name == name), None)
+        return self._textures_by_name.get(name)
 
     def _owns_texture(self, handle: TextureHandle) -> bool:
-        return any(texture is handle for texture in self._textures)
+        return self._textures_by_name.get(handle.name) is handle
 
     def _find_buffer_exact(self, name: str) -> Optional[BufferHandle]:
-        return next((buffer for buffer in self._buffers if buffer.name == name), None)
+        return self._buffers_by_name.get(name)
 
     def _owns_buffer(self, handle: BufferHandle) -> bool:
-        return any(buffer is handle for buffer in self._buffers)
+        return self._buffers_by_name.get(handle.name) is handle
+
+    def _owns_resource(self, handle) -> bool:
+        if isinstance(handle, TextureHandle):
+            return self._owns_texture(handle)
+        return isinstance(handle, BufferHandle) and self._owns_buffer(handle)
 
     def create_texture(
         self,
@@ -1485,7 +1497,7 @@ class RenderGraph:
 
         handle = TextureHandle(resource_name, format, is_camera_target=camera_target,
                                size=size, size_divisor=size_divisor, samples=samples)
-        self._textures.append(handle)
+        self._textures_by_name[resource_name] = handle
         return handle
 
     def import_texture(self, name: str, texture, *, attachment: str = "color",
@@ -1543,7 +1555,7 @@ class RenderGraph:
             handle.asset_guid = guid
             handle.depth = depth
             handle.is_volume = dimension == "3d"
-            self._textures.append(handle)
+            self._textures_by_name[resource_name] = handle
             return handle
 
         if not isinstance(texture, RenderTexture):
@@ -1567,7 +1579,7 @@ class RenderGraph:
             if existing.render_texture is texture and existing.attachment == handle.attachment:
                 existing.require_current_write |= handle.require_current_write
                 return existing
-        self._textures.append(handle)
+        self._textures_by_name[resource_name] = handle
         return handle
 
     def create_temporal_history(
@@ -1675,7 +1687,7 @@ class RenderGraph:
         if usage == int(GraphBufferUsage.NONE):
             raise ValueError(f"Buffer '{name}' must declare at least one usage")
         handle = BufferHandle(resource_name, int(byte_size), usage)
-        self._buffers.append(handle)
+        self._buffers_by_name[resource_name] = handle
         return handle
 
     def create_view_light_list(self, name: str = "light_list") -> BufferHandle:
@@ -1717,7 +1729,7 @@ class RenderGraph:
                 if self._find_texture_exact(resource_name) is not None or self._find_buffer_exact(resource_name) is not None:
                     raise ValueError(f"Resource '{resource_name}' already exists in graph '{self._name}'")
                 page = TextureHandle(resource_name, format, temporal_role=role)
-                self._textures.append(page)
+                self._textures_by_name[resource_name] = page
             inputs[name] = page
         return inputs
 
@@ -1820,10 +1832,12 @@ class RenderGraph:
                 previous = binding._input_sources.get(slot)
                 if previous is None:
                     binding._input_sources[slot] = source
+        additions = {}
         for handle in resources:
-            if self._find_texture_exact(handle.name) is not None or self._find_buffer_exact(handle.name) is not None:
+            if handle.name in additions or handle.name in self._textures_by_name or handle.name in self._buffers_by_name:
                 raise ValueError(f"Resource '{handle.name}' already exists")
-        self._buffers.extend(resources)
+            additions[handle.name] = handle
+        self._buffers_by_name.update(additions)
         self._work_bindings.append(binding)
         return binding
 
@@ -1858,7 +1872,7 @@ class RenderGraph:
         handle = BufferHandle(resource_name, byte_size, int(GraphBufferUsage.STORAGE))
         handle.byte_offset = description.byte_offset
         handle._imported_buffer = buffer
-        self._buffers.append(handle)
+        self._buffers_by_name[resource_name] = handle
         return handle
 
     def get_buffer(self, name: str) -> Optional[BufferHandle]:
@@ -1979,6 +1993,17 @@ class RenderGraph:
                 p.write_color("color")
                 p.write_depth(depth)
                 p.draw_world_ui(layer_mask=world_ui_layer_mask)
+        # Depth-of-field and other scene effects can include projected labels
+        # without processing the camera's foreground controls.
+        if not self.has_effect_stage("after_world_ui"):
+            self.effects(
+                "after_world_ui",
+                scope="composite",
+                display_name="After World UI",
+                inputs=res,
+                outputs={"color"},
+                capabilities={"fullscreen"},
+            )
         if not self.has_pass("_ScreenUI_Camera"):
             with self.add_pass("_ScreenUI_Camera") as p:
                 p.write_color("color")
@@ -2021,6 +2046,7 @@ class RenderGraph:
         This is a convenience shortcut that emits::
 
             _WorldUI                  (draw_world_ui, layer-filtered)
+            after_world_ui            (effect stage)
             _ScreenUI_Camera          (draw_screen_ui list="camera")
             after_camera_ui           (effect stage)
             before_post_process       (legacy injection point)
@@ -2211,8 +2237,8 @@ class RenderGraph:
     def _validate_graph(self, passes) -> None:
         self.validate_no_ip_before_first_pass()
 
-        texture_map = {tex.name: tex for tex in self._textures}
-        buffer_map = {buffer.name: buffer for buffer in self._buffers}
+        texture_map = self._textures_by_name
+        buffer_map = self._buffers_by_name
         pass_names = set()
 
         for tex in self._textures:
@@ -2587,7 +2613,7 @@ class RenderGraph:
         desc.name = self._name
         desc.source_revision = next(_SOURCE_REVISION_COUNTER)
 
-        desc.textures = self._textures if textures is None else textures
+        desc.textures = list(self._textures if textures is None else textures)
 
         buffer_list = []
         for buffer in self._buffers:

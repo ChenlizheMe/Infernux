@@ -81,6 +81,7 @@ def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, p
         owner._activate_prepared_py_component(component._cpp_component)
     else:
         component = owner.add_component(LifecycleBoundary)
+    assert component._cpp_component._runtime_world_id == scene._runtime_world_id
     assert events == ([('awake', False), ('enable', False)] if edit_callbacks else [])
     if not edit_callbacks:
         component.enabled = False
@@ -91,7 +92,11 @@ def test_runtime_lifecycle_waits_for_play_unless_edit_mode_is_requested(scene, p
 
     runtime = _physics_play.start()
     with _physics_play.scope():
-        assert runtime.find("LifecycleBoundary") is not None
+        live_owner = runtime.find("LifecycleBoundary")
+        assert live_owner is not None
+        live = live_owner.get_component(LifecycleBoundary)
+        assert live._cpp_component._runtime_world_id == runtime._runtime_world_id
+        assert runtime._runtime_world_id != scene._runtime_world_id
         _physics_play.frames(1)
     # Play owns a separate live instance, even for edit-mode scripts.
     expected = [('awake', False), ('enable', False)] if edit_callbacks else []

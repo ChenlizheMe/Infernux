@@ -61,6 +61,7 @@ void BindComponent(pybind11::module_ &m);
 void BindTransform(pybind11::module_ &m);
 void BindRectLayout(pybind11::module_ &m);
 void BindMeshRenderer(pybind11::module_ &m);
+void BindMeshSplit(pybind11::module_ &m);
 void BindLineRenderer(pybind11::module_ &m);
 void BindSkinnedMeshRenderer(pybind11::module_ &m);
 void BindSkeletonInstance(pybind11::module_ &m);

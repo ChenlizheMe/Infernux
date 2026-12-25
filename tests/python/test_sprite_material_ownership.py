@@ -64,6 +64,40 @@ def _sprite(scene, name, material):
     return renderer
 
 
+def test_sprite_table_is_decoded_once_per_publication(scene, sprite_assets, monkeypatch):
+    from infernux.core import asset_types
+    from infernux.lib import AssetDependencyGraph
+
+    material, _, textures, frames = sprite_assets
+    guid = textures[0]
+    left = _sprite(scene, "Left", material)
+    right = _sprite(scene, "Right", material)
+    reads = []
+    read = asset_types.read_asset_metadata
+
+    def read_sheet(path, *, guid):
+        reads.append(guid)
+        return read(path, guid=guid)
+
+    monkeypatch.setattr(asset_types, "read_asset_metadata", read_sheet)
+    left.sprite = guid
+    right.sprite = {"guid": guid, "frame_id": frames[1].stable_id}
+    assert reads == [guid]
+    left.sprite_frames[0].name = "local"
+    assert right.sprite_frames[0].name == frames[0].name
+    assert left.frame_id == frames[0].stable_id
+    assert right.frame_id == frames[1].stable_id
+    with pytest.raises(ValueError, match="does not belong"):
+        right.sprite = {"guid": guid, "frame_id": "0" * 32}
+    assert right.frame_id == frames[1].stable_id
+    AssetDependencyGraph.instance().publish_content_change(guid)
+    right.sprite = guid
+    assert reads == [guid, guid]
+    AssetManager.invalidate(guid)
+    left.sprite = guid
+    assert reads == [guid, guid, guid]
+
+
 def test_sprite_instances_keep_shared_document_and_parameters_independent(scene, sprite_assets, monkeypatch):
     material, path, textures, frames = sprite_assets
     before = path.read_bytes()

@@ -101,12 +101,17 @@ class SceneManager:
         """Prepare a scene asynchronously and switch when it is ready."""
         ...
     @staticmethod
-    def prepare_scene(scene: Union[int, str], mode: LoadSceneMode = ...) -> bool:
+    def prepare_scene(scene: Union[int, str], mode: LoadSceneMode = ...,
+                      *, preload_modules: tuple[str, ...] = ...) -> bool:
         """Prepare a scene asynchronously without publishing it."""
         ...
     @staticmethod
     def is_scene_prepared() -> bool:
         """Return whether a held scene is ready to publish."""
+        ...
+    @staticmethod
+    def cancel_prepared_scene() -> bool:
+        """Release a prepared scene that has not been activated."""
         ...
     @staticmethod
     def activate_prepared_scene() -> bool:

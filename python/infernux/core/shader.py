@@ -117,7 +117,7 @@ class Shader:
             path = database.find_shader_path_by_id(selector)
             if not path:
                 raise FileNotFoundError(f"Shader ID is not registered: {selector}")
-            return database, path, database.get_guid_from_path(path)
+            return database, path, database.get_guid_from_catalog_path(path)
         candidate = Path(selector)
         if not candidate.is_absolute():
             candidate = Path(database.project_root) / candidate

@@ -439,14 +439,14 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         # parameters; only the built-in lighting declarations have this contract.
         from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
         from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline
+        from infernux.renderstack._platform_quality import lighting_profile_signature
 
         if type(pipeline) not in (DefaultForwardPipeline, DefaultDeferredPipeline):
             return None
         return (
             type(pipeline), Shader._runtime_revision,
             RenderEffectArtifactRegistry.topology_generation(),
-            tuple(sorted((name, value) for name, value in os.environ.items()
-                         if name == "INFERNUX_RENDER_PROFILE" or name.startswith("INFERNUX_MOBILE_"))),
+            lighting_profile_signature(),
             _json.dumps(RenderStack._encode_pipeline_params(pipeline) if params is None else params,
                         sort_keys=True, allow_nan=False),
         )
@@ -773,7 +773,10 @@ class RenderStack(PipelineReloadMixin, InxComponent):
 
     def _publish_pipeline_diagnostic(self) -> None:
         """One source-owned Console diagnostic across this stack's output variants."""
-        errors = tuple(dict.fromkeys(
+        # The Player has no Inspector. Include disabled effect slots in its
+        # diagnostic even if the remaining graph was accepted by the renderer.
+        player = os.environ.get("_INFERNUX_PLAYER_MODE") == "1"
+        errors = self.effect_compile_errors if player else tuple(dict.fromkeys(
             state.pipeline_error for state in (self._graph_states or {}).values()
             if state.pipeline_error
         ))
@@ -788,8 +791,13 @@ class RenderStack(PipelineReloadMixin, InxComponent):
 
             self._pipeline_console_source = source
             self._pipeline_console_message = message
+            diagnostic = f"[RenderStack:{self.component_id}] {message}"
+            if player:
+                from infernux.engine.player_log import write_player_log
+
+                write_player_log(f"[Error] {diagnostic}")
             DebugConsole.instance().log(LogEntry(
-                message=f"[RenderStack:{self.component_id}] {message}",
+                message=diagnostic,
                 log_type=LogType.ERROR,
                 timestamp=datetime.now(),
                 source_file=source,
@@ -882,6 +890,12 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         )
 
         effect_requirements = resolve_enabled_effect_requirements(self.effect_slots)
+        # A stage emitted by this graph already has a validated ID. Asking the
+        # Inspector to validate it again would re-enter define_topology while
+        # the pipeline is still writing the current graph.
+        slots_by_stage = {}
+        for slot in self._observed_effect_slots:
+            slots_by_stage.setdefault(slot.stage_id, []).append(slot)
         provider_names = {
             semantic for semantic, _phase in provider_specs(type(self.pipeline))
         }
@@ -912,7 +926,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             stage_color = bus.get(COLOR_TEXTURE)
             bindings, errors = compile_effect_slots(
                 stage,
-                self.get_effect_stage_slots(stage.stable_id),
+                slots_by_stage.get(stage.stable_id, ()),
                 graph,
                 bus,
             )

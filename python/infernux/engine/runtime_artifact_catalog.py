@@ -480,6 +480,8 @@ def logical_type_for_path(path: str) -> str:
     normalized = normalize_runtime_path(path)
     lower = normalized.casefold()
     suffix = PurePosixPath(normalized).suffix.casefold()
+    if suffix == ".inxtl":
+        return "animation_timeline_artifact"
     if suffix == ".inxdoc":
         return "document_artifact"
     if lower.startswith("infernux/resources/shaders/"):

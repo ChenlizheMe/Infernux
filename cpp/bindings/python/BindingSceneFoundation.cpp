@@ -121,6 +121,13 @@ void BindComponent(py::module_ &m)
              "Internal transactional restore hook")
         .def_property("enabled", &Component::IsEnabled, &Component::SetEnabled)
         .def_property_readonly("_preparation_ready", &Component::IsPreparationReady)
+        .def_property_readonly("_runtime_world_id",
+                               [](const Component &component) {
+                                   auto *owner = component.GetGameObject();
+                                   auto *scene = owner ? owner->GetScene() : nullptr;
+                                   auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+                                   return world ? world->id : 0;
+                               })
         .def_property("execution_order", &Component::GetExecutionOrder, &Component::SetExecutionOrder)
         .def_property_readonly(
             "game_object", [](Component *c) { return c->GetGameObject(); }, py::return_value_policy::reference,

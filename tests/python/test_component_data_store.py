@@ -56,6 +56,35 @@ def test_batch_write_preserves_field_ranges_and_publishes_changes(native_storage
         scheduler.clear()
 
 
+def test_destroy_retires_work_created_by_the_callback_once():
+    events = []
+
+    class Resource:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            events.append(self.name)
+
+    class Probe(InxComponent):
+        def acquire(self, phase):
+            self.__dict__["_runtime_execution_scope"] = (None, Resource(phase + " execution"))
+            self.__dict__["_physics_build_plan"] = Resource(phase + " physics")
+
+        def on_destroy(self):
+            events.append("destroy")
+            self.acquire("callback")
+
+    component = Probe()
+    assert component._call_awake()
+    component.acquire("initial")
+    component._call_on_destroy()
+    component._call_on_destroy()
+    assert events == ["initial physics", "initial execution", "destroy", "callback execution", "callback physics"]
+    assert "_runtime_execution_scope" not in component.__dict__
+    assert "_physics_build_plan" not in component.__dict__
+
+
 def test_batch_rejects_mixed_classes_before_accessing_colliding_slots():
     class First(InxComponent):
         value: float = 1.0

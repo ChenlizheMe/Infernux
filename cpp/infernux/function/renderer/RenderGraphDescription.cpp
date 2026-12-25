@@ -1251,28 +1251,24 @@ bool IsFullResolutionHdr(const GraphTextureDesc &texture)
            texture.sizeDivisor <= 1 && texture.samples == 1 && !texture.isVolume;
 }
 
-bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc)
+bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc, bool multisample)
 {
     constexpr std::string_view copyShader = "infernux/internal/fullscreen_copy";
     const auto boundary = desc.linearOutputPassCount;
     if (!desc.outputDisplayEncoded || desc.linearOutputTexture != desc.outputTexture || boundary == 0 ||
-        boundary >= desc.passes.size() || desc.passes.size() - boundary < 2)
+        boundary >= desc.passes.size())
         return false;
 
     auto &passes = desc.passes;
     auto &toLinear = passes[boundary - 1];
     auto &encode = passes[boundary];
-    auto &toDisplay = passes[boundary + 1];
-    if (encode.name != "_DisplayEncode" || toDisplay.name != "_DisplayEncode_Commit" ||
-        !IsDisplayTailPass(toLinear, copyShader) || !IsDisplayTailPass(encode, "infernux/internal/display_encode") ||
-        !IsDisplayTailPass(toDisplay, copyShader))
+    if (encode.name != "_DisplayEncode" || !IsDisplayTailPass(toLinear, copyShader) ||
+        !IsDisplayTailPass(encode, "infernux/internal/display_encode"))
         return false;
 
     const auto &color = desc.outputTexture;
     const auto resolved = toLinear.readTextures.front();
-    const auto intermediate = encode.writeColors.front().second;
-    if (toLinear.writeColors.front().second != color || encode.readTextures.front() != color ||
-        toDisplay.readTextures.front() != intermediate || toDisplay.writeColors.front().second != color)
+    if (toLinear.writeColors.front().second != color || encode.readTextures.front() != color)
         return false;
 
     const auto texture = [&](const std::string &name) {
@@ -1280,27 +1276,40 @@ bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc)
                             [&](const auto &item) { return item.name == name; });
     };
     const auto camera = texture(color);
-    const auto temporary = texture(intermediate);
     const auto source = texture(resolved);
-    if (camera == desc.textures.end() || !camera->IsViewColor() || temporary == desc.textures.end() ||
-        temporary->role != GraphTextureRole::Transient || !IsFullResolutionHdr(*temporary) ||
+    if (camera == desc.textures.end() || !camera->IsViewColor() ||
         source == desc.textures.end() || !IsFullResolutionHdr(*source) ||
         (source->role != GraphTextureRole::Transient && source->role != GraphTextureRole::TemporalWrite))
         return false;
-    if (std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
-            return &pass != &encode && &pass != &toDisplay &&
-                   (pass.ReadsTexture(intermediate) || pass.WritesTexture(intermediate));
-        }))
-        return false;
 
-    // Both copies preserve FP16 texels. Encode directly from the final linear
-    // image without sampling the camera attachment we are about to overwrite.
+    // MSAA graphs already encode into the camera through a resolved input.
+    // Copying a finished 1x FP16 post image to all samples only to resolve it
+    // again would add a full-resolution write and read before this same draw.
+    const auto intermediate = encode.writeColors.front().second;
+    if (multisample) {
+        if (intermediate != color)
+            return false;
+    } else {
+        if (boundary + 1 >= passes.size())
+            return false;
+        const auto &toDisplay = passes[boundary + 1];
+        const auto temporary = texture(intermediate);
+        if (toDisplay.name != "_DisplayEncode_Commit" || !IsDisplayTailPass(toDisplay, copyShader) ||
+            toDisplay.readTextures.front() != intermediate || toDisplay.writeColors.front().second != color ||
+            temporary == desc.textures.end() || temporary->role != GraphTextureRole::Transient ||
+            !IsFullResolutionHdr(*temporary) ||
+            std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
+                return &pass != &encode && &pass != &toDisplay &&
+                       (pass.ReadsTexture(intermediate) || pass.WritesTexture(intermediate));
+            }))
+            return false;
+        encode.writeColors.front().second = color;
+        passes.erase(passes.begin() + boundary + 1);
+        desc.textures.erase(temporary);
+    }
     encode.readTextures.front() = resolved;
     encode.commands.front().inputBindings.front().second = resolved;
-    encode.writeColors.front().second = color;
-    passes.erase(passes.begin() + boundary + 1);
     passes.erase(passes.begin() + boundary - 1);
-    desc.textures.erase(temporary);
     desc.linearOutputTexture = resolved;
     --desc.linearOutputPassCount;
     return true;
@@ -1421,9 +1430,10 @@ RenderGraphDescription NormalizeRenderGraphForOutput(
                                              return command && command->type == GraphCommandType::DrawScreenUI;
                                          }),
                           desc.passes.end());
-    } else if (actualSamples == rhi::SampleCount::One && desc.msaaSamples == 1 &&
+    } else if (static_cast<int>(actualSamples) == desc.msaaSamples &&
                colorFormat == rhi::PixelFormat::RGBA16SFloat) {
-        if (ForwardResolvedColorToDisplay(desc) && forwardTemporalColor)
+        const bool multisample = actualSamples != rhi::SampleCount::One;
+        if (ForwardResolvedColorToDisplay(desc, multisample) && !multisample && forwardTemporalColor)
             ForwardTemporalColorToPostEffects(desc);
     }
     CommitCameraColor(desc, colorFormat, acquireProgram);

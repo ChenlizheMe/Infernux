@@ -114,7 +114,7 @@ def write_document_text(
     write_scope: PathWriteScope | None = None,
 ) -> int:
     """Write one UTF-8 document and return its path generation."""
-    if Path(path).suffix.casefold() == ".inxdoc":
+    if Path(path).suffix.casefold() in (".inxdoc", ".inxtl"):
         raise ValueError("Cooked asset documents are read-only; save an authoring copy instead")
     options = DocumentWriteOptions()
     options.mode = mode
@@ -141,7 +141,7 @@ def submit_document_text(
     them atomically on its IO workers.  Callers that need durability before
     shutdown should use :meth:`DocumentStore.flush`.
     """
-    if Path(path).suffix.casefold() == ".inxdoc":
+    if Path(path).suffix.casefold() in (".inxdoc", ".inxtl"):
         raise ValueError("Cooked asset documents are read-only; save an authoring copy instead")
     options = DocumentWriteOptions()
     options.mode = mode

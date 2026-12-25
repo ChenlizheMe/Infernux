@@ -174,7 +174,85 @@ def _publish_cache_directory(temporary: Path, destination: Path) -> None:
             raise
 
 
-def _stage_project_modules(destination: Path, manifest: dict) -> None:
+class _MountedBytecode:
+    """Resolve packaged scripts without extracting a second copy of each module."""
+
+    def __init__(self, directory: Path, files: dict[str, str], fallback):
+        self.directory = directory
+        self.files = files
+        self.fallback = fallback
+        self.canonical_directory = None
+
+    def find_spec(self, fullname, target=None):
+        # Preserve FileFinder precedence for real packages and extension
+        # modules. A namespace directory alone does not override a module.
+        spec = self.fallback.find_spec(fullname, target)
+        filename = self.files.get(fullname.rpartition(".")[2])
+        if filename is None or (spec is not None and spec.loader is not None):
+            return spec
+        from importlib.util import spec_from_file_location
+        from .script_source import _PlayerBytecodeLoader
+
+        source = str(self.directory / filename)
+        return spec_from_file_location(fullname, source, loader=_PlayerBytecodeLoader(fullname, source))
+
+    def invalidate_caches(self):
+        self.fallback.invalidate_caches()
+
+    def iter_modules(self, prefix=""):
+        import pkgutil
+
+        entries = {prefix + name: False for name in self.files}
+        entries.update(pkgutil.iter_importer_modules(self.fallback, prefix))
+        yield from sorted(entries.items())
+
+
+def mounted_script_files(directory: Path):
+    finder = sys.path_importer_cache.get(str(directory))
+    return finder.files.values() if isinstance(finder, _MountedBytecode) else ()
+
+
+def is_canonical_mounted_script(path: str) -> bool:
+    """Match an exact archive entry without resolving a non-existent file on disk."""
+    directory, name = os.path.split(path)
+    finder = sys.path_importer_cache.get(directory)
+    if not isinstance(finder, _MountedBytecode) or finder.files.get(name[:-4]) != name:
+        return False
+    # The finder lives for one immutable import generation. A real file (including
+    # a link) still takes the normal filesystem route, just as in find_spec.
+    if finder.canonical_directory is None:
+        finder.canonical_directory = resolved_path(directory)
+    return finder.canonical_directory == directory and not os.path.lexists(path)
+
+
+def _stage_player_imports(root: Path, content: dict) -> None:
+    # Keep the normal package layout, package entry points and native libraries
+    # for the OS loader. Only cooked project modules use the indexed archive.
+    import pkgutil
+
+    modules = {}
+    physical = []
+    for record in content["files"]:
+        name = record["path"]
+        if name.startswith("Assets/") and name.endswith(".pyc") and not name.endswith("/__init__.pyc"):
+            folder, _, filename = name.rpartition("/")
+            modules.setdefault(folder, {})[filename[:-4]] = filename
+        else:
+            physical.append(record)
+    _stage_project_modules(root, {"files": physical}, directories=modules)
+    for folder, files in modules.items():
+        directory = root / folder
+        entry = str(directory)
+        # An earlier lookup can cache a missing folder before publication.
+        if sys.path_importer_cache.get(entry) is None:
+            sys.path_importer_cache.pop(entry, None)
+        fallback = pkgutil.get_importer(entry)
+        if isinstance(fallback, _MountedBytecode):
+            fallback = fallback.fallback
+        sys.path_importer_cache[entry] = _MountedBytecode(directory, files, fallback)
+
+
+def _stage_project_modules(destination: Path, manifest: dict, *, directories=()) -> None:
     """Give CPython and the OS loader files for ordinary module imports."""
     from infernux.core.vfs import VfsRegistry
 
@@ -186,15 +264,42 @@ def _stage_project_modules(destination: Path, manifest: dict) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
     try:
+        # Build directories on the owner thread. Read independent, immutable
+        # entries through the mounted VFS, never unpackage the whole archive.
+        modules = []
+        directories = {temporary / folder for folder in directories}
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
         for record in manifest["files"]:
-            relative = Path(record["path"])
-            if relative.parts[0] not in {"Assets", "Packages", "infernux"}:
+            logical = record["path"]
+            if not logical.startswith(("Assets/", "Packages/", "infernux/")):
                 continue
-            if relative.suffix.lower() not in _SCRIPT_FILE_SUFFIXES:
+            if os.path.splitext(logical)[1].lower() not in _SCRIPT_FILE_SUFFIXES:
                 continue
-            target = temporary / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(registry.read_all(str(destination / relative)))
+            target = temporary / logical
+            if target.parent not in directories:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                directories.add(target.parent)
+            modules.append((target, str(destination / logical)))
+
+        def stage(batch):
+            for target, source in batch:
+                target.write_bytes(registry.read_all(source))
+
+        # After virtualizing cooked scripts, the remaining package stubs are
+        # often cheaper to stage directly. Joining short-lived workers during
+        # graphics driver discovery can contend with the Windows loader lock.
+        # Always join every writer before publishing or discarding the tree.
+        workers = min(8, os.cpu_count() or 1, len(modules) // 32)
+        if workers < 2:
+            stage(modules)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="PlayerImport") as pool:
+                jobs = [pool.submit(stage, modules[i::workers]) for i in range(workers)]
+                for job in jobs:
+                    job.result()
         (temporary / ".ready").touch()
         _publish_cache_directory(temporary, destination)
     finally:
@@ -312,10 +417,10 @@ def prepare_platform_player(package_root: str, cache_root: str) -> str:
     archive, content = _validate_indexed_archive(package, "content", "Content.inxpkg")
     indexed = time.perf_counter()
     digest = str(content["archive_sha256"])
-    project_root = cache / f"{_SCRIPT_CACHE_PREFIX}{digest[:_CONTENT_CACHE_DIGEST_LENGTH]}"
+    project_root = cache / f"{_SCRIPT_CACHE_PREFIX}vfs-{digest[:_CONTENT_CACHE_DIGEST_LENGTH]}"
     _mount_content(archive, content, str(project_root), mmap=True)
     mounted = time.perf_counter()
-    _stage_project_modules(project_root, content)
+    _stage_player_imports(project_root, content)
     staged = time.perf_counter()
     os.environ["_INFERNUX_PLAYER_VFS_PROJECT_ROOT"] = str(project_root)
 

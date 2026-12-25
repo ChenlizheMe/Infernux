@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
@@ -167,6 +168,9 @@ class PlayerGUI(InxGUIRenderable):
 
         # Splash
         self._splash = None
+        # A video can finish and release its textures one frame before Play.
+        # Its output ownership must survive that cleanup until activation.
+        self._startup_screen = bool(splash_items)
         if splash_items:
             from infernux.engine.splash_player import SplashPlayer
             self._splash = SplashPlayer(splash_items, data_root)
@@ -219,6 +223,7 @@ class PlayerGUI(InxGUIRenderable):
                     # splash artwork can still be shown throughout loading.
                     if (splash.at_video_start and self._startup_ready is not None
                             and not self._startup_ready()):
+                        splash.prepare_first_frame(native)
                         native.request_full_speed_frame()
                     else:
                         splash.update(ctx, native, x0, y0, vp_w, vp_h, game_ready=False)
@@ -247,6 +252,12 @@ class PlayerGUI(InxGUIRenderable):
             return False
         if self._startup_ready is not None and not self._startup_ready():
             return False
+        if self._startup_screen:
+            # Transfer the warm output before dropping its hidden consumer.
+            # A gap here would retire the first sample and its render graph.
+            self._engine.set_game_camera_enabled(True)
+            self._engine._release_game_screen("player/startup")
+            self._startup_screen = False
         activate = self._activate_play
         if activate is None:
             getter = getattr(self._engine, "get_player_runtime", None)
@@ -319,6 +330,17 @@ class PlayerGUI(InxGUIRenderable):
                         snapshot["game_completed_sequence"] = screen["completed_sequence"]
                         snapshot["game_presented_count"] = screen["presented_count"]
                     snapshot.update(self._profile_window.finish(scene_manager, scheduler))
+                    if sys.platform == "android" and native:
+                        # Player logs are private on a release APK. Mirror only
+                        # bounded performance counters to logcat on opt-in.
+                        window = native.get_renderer_performance_window()
+                        native.begin_renderer_performance_window(240)
+                        timings = {name: round(stats["avg_ms"], 3)
+                                   for name, stats in window["timings"].items() if stats["avg_ms"] >= .01}
+                        print("[FrameProfile]", snapshot["game_target_width"], snapshot["game_target_height"],
+                              "draws", snapshot["game_draw_call_count"], "shadows", snapshot["game_shadow_draw_call_count"],
+                              "frames", snapshot["runtime_frames_window"], "fixed", snapshot["fixed_steps_window"],
+                              "gpu_busy_skips", window["unavailable_gpu_frames"], timings, flush=True)
                     _plog(f"[FrameProfile] {snapshot}")
                 except Exception as exc:
                     Debug.log_suppressed("player_gui.frame_profile", exc)
@@ -336,6 +358,15 @@ class PlayerGUI(InxGUIRenderable):
             self._engine.resize_game_render_target(
                 target_w, target_h, point_filter=self._render_output["filter"] == "nearest",
             )
+            if self._startup_screen:
+                # Readiness needs a completed frame at the current raster, but
+                # the film covers it. The screen registry parks hidden outputs
+                # after the first sample and still honors captures and resizes.
+                from infernux.lib import SceneManager
+                self._engine._request_game_screen(
+                    "player/startup", SceneManager.instance()._authoring_runtime_world_id,
+                    target_w, target_h, nearest=self._render_output["filter"] == "nearest", hidden=True,
+                )
             self._last_w = target_w
             self._last_h = target_h
 

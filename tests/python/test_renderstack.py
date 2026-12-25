@@ -27,6 +27,26 @@ from infernux.renderstack.fullscreen_effect import FullScreenEffect
 from infernux.renderstack.render_pipeline import RenderPipeline
 
 
+def test_player_logs_an_unbound_effect_once_per_active_error(tmp_path, monkeypatch):
+    from infernux.renderstack.render_stack import RenderStack, _ViewGraphState
+
+    log = tmp_path / "player.log"
+    monkeypatch.setenv("_INFERNUX_PLAYER_MODE", "1")
+    monkeypatch.setenv("_INFERNUX_PLAYER_LOG", str(log))
+    stack = RenderStack()
+    failure = "final/film: unknown render effect feature: 'tests.post.missing'"
+    stack._graph_states = {1: _ViewGraphState(errors=(failure,)), 4: _ViewGraphState(errors=(failure,))}
+    try:
+        stack._publish_pipeline_diagnostic()
+        stack._publish_pipeline_diagnostic()
+        assert log.read_text(encoding="utf-8").count(failure) == 1
+        stack._graph_states.clear()
+        stack._publish_pipeline_diagnostic()
+        assert not stack._pipeline_console_message
+    finally:
+        stack._clear_pipeline_diagnostic()
+
+
 def test_pipeline_subclass_only_registers_its_own_name(monkeypatch):
     from infernux.renderstack.discovery import _collect_subclasses
 
@@ -58,6 +78,36 @@ def test_pipeline_subclass_only_registers_its_own_name(monkeypatch):
     catalog = {}
     assert set(_collect_subclasses(Base, catalog, "name")) == {"Stylized"}
     assert catalog == {"Deferred": Deferred}
+
+
+def test_cooked_render_discovery_selects_only_requested_inheritance_and_effects(tmp_path, monkeypatch):
+    import json
+    from infernux.engine.project_context import set_render_script_index, using_project_root
+    from infernux.renderstack import discovery
+
+    root = tmp_path / "Assets"
+    root.mkdir()
+    index = {}
+    for name, source in {
+        "child": "class GamePass(Middle): pass",
+        "middle": "from vendor import ExternalPass as Base\nclass Middle(Base): pass",
+        "foo": "raise RuntimeError('do not execute at startup')",
+        "actors": "class Actor(Component): pass",
+        "glow": "@render_effect_feature('glow')\nclass Glow(FullScreenEffect): pass",
+    }.items():
+        discovery._index_render_script(index, f"Assets/{name}.pyc", source)
+    with using_project_root(str(tmp_path)):
+        set_render_script_index(json.loads(json.dumps(index)))
+        monkeypatch.setattr(discovery, "_catalog_class_names", set())
+        monkeypatch.setattr(discovery.os, "walk", lambda *_: pytest.fail("walked cooked sources"))
+        assert discovery._candidate_source_paths(str(root), {"ExternalPass"}) == [
+            str(root / "middle.pyc"), str(root / "child.pyc")]
+        assert discovery._candidate_source_paths(str(root), {"RenderPipeline"}) == []
+        assert discovery._effect_source_paths(str(root)) == [str(root / "glow.pyc")]
+        set_render_script_index({})
+        assert discovery._candidate_source_paths(str(root), {"ExternalPass"}) == []
+        with pytest.raises(ValueError, match="script path"):
+            set_render_script_index({"../escape.pyc": {}})
 
 
 def test_player_pipeline_catalog_follows_published_bytecode_module(monkeypatch):

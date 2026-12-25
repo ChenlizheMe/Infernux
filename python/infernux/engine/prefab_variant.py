@@ -284,7 +284,7 @@ def _project_root(root, object_sources, component_sources):
         for component in node["components"]:
             component["component_id"] = components[component["component_id"]]
             for key, value in tuple(component.items()):
-                component[key] = _remap_local_reference_document(value, objects, key, components)
+                component[key] = _remap_local_reference_document(value, objects, components)
         if "nested_prefab" in node:
             link = node["nested_prefab"]
             # Only the enclosing namespace changes. The inner source and its

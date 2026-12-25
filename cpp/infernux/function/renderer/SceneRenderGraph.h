@@ -111,6 +111,12 @@ class SceneRenderGraph : public NativeLifetimeOwner
         return m_resourceAccessRevision;
     }
     [[nodiscard]] RenderViewAccess GetResourceAccess() const;
+    // A hint never owns a pooled effect or makes its first use a prerequisite
+    // for displaying this frame. Use the next view's actual pass formats.
+    void QueueMeshMaterials(const std::vector<std::shared_ptr<InxMaterial>> &materials)
+    {
+        m_meshMaterialHints.insert(m_meshMaterialHints.end(), materials.begin(), materials.end());
+    }
     [[nodiscard]] bool HasPendingPipelines() const;
     [[nodiscard]] bool HasPendingBufferInputs(bool forStep = false) const;
     [[nodiscard]] bool HasPendingRayInputs() const noexcept
@@ -920,6 +926,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     };
     [[nodiscard]] bool PrepareMeshPipelines();
     std::array<uint64_t, 7> m_preparedMeshPipelineInputs{};
+    std::vector<std::weak_ptr<InxMaterial>> m_meshMaterialHints;
     bool m_meshPipelinesPending = false;
     bool m_builtinComputePipelinesPending = false;
     [[nodiscard]] bool PrepareParticlePipelines();

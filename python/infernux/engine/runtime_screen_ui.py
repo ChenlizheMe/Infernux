@@ -1062,7 +1062,8 @@ class RuntimeScreenUISubmission:
         scenes = runtime_ui_scenes(SceneManager.instance())
         canvases = collect_sorted_runtime_canvases(*scenes)
         world_elements = _collect_world_ui_elements(*scenes)
-        canvas_elem_lists = tuple((canvas, canvas_elements(canvas)) for canvas in canvases)
+        canvas_elem_lists = tuple((canvas, canvas_elements(canvas)) for canvas in canvases
+                                  if canvas.enabled and canvas.game_object.active_in_hierarchy)
         cache_key = (
             tuple(
                 (id(s), int(getattr(s, "world_id", 0)), int(getattr(s, "temporal_discontinuity_revision", 0)))
@@ -1081,8 +1082,6 @@ class RuntimeScreenUISubmission:
                    if element.enabled and element.game_object.active_in_hierarchy}
         local = {}
         for canvas, elems in canvas_elem_lists:
-            if not canvas.enabled or not canvas.game_object.active_in_hierarchy:
-                continue
             local[canvas.game_object.id] = canvas.game_object
             for element in elems:
                 if element.enabled and element.game_object.active_in_hierarchy:
@@ -1127,7 +1126,11 @@ class RuntimeScreenUISubmission:
             if canvas_token != self._canvas_snapshot_token:
                 self._canvas_snapshot = tuple(collect_sorted_runtime_canvases(*scenes))
                 self._canvas_snapshot_token = canvas_token
-            canvases = self._canvas_snapshot
+            # Keep disabled canvases registered so their children cannot be
+            # picked up as world UI. Only visible canvases need draw dependencies
+            # and texture bindings. Activation does not require a structural edit.
+            canvases = tuple(canvas for canvas in self._canvas_snapshot
+                             if canvas.enabled and canvas.game_object.active_in_hierarchy)
         world_elements = _collect_world_ui_elements(*scenes) if include_world else ()
         if not canvases and not world_elements:
             # An empty command list has no layout, texture or material dependencies.
@@ -1174,7 +1177,9 @@ class RuntimeScreenUISubmission:
             None, canvases, width, height, texture_cache.generation,
             world_elements, None, scenes, dependencies=packets.dependencies,
         )
-        texture_cache.prepare_imported(engine, packets.dependencies.imported_textures)
+        # Canvas membership includes inactive panels. Do not undo an explicit
+        # release by prefetching their authored texture references again.
+        texture_cache.prepare_imported(engine, packets.dependencies.imported_textures, retained=True)
         revision = hash((revision, camera_size)) & ((1 << 63) - 1) or 1
         font_epoch = renderer.command_packet_epoch()
         # Each sealed packet retains its exact atlas allocation and UVs.

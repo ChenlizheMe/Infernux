@@ -214,6 +214,7 @@ void RegisterAssetRegistryBindings(py::module_ &m)
         .def("find_shader_path_by_id", &AssetDatabase::FindShaderPathById, py::arg("shader_id"),
              py::arg("shader_type") = "")
         .def("get_guid_from_path", &AssetDatabase::GetGuidFromPath, py::arg("path"))
+        .def("get_guid_from_catalog_path", &AssetDatabase::GetGuidFromCatalogPath, py::arg("path"))
         .def("get_path_from_guid", &AssetDatabase::GetPathFromGuid, py::arg("guid"))
         .def(
             "get_meta_by_guid",

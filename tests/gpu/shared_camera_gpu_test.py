@@ -7,8 +7,21 @@ if __package__:
 else:
     from renderer_fixture import GameFrames
 import infernux as inx
+from infernux.compute import buffer
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f
+
+
+OFFSET = '''import infernux.shader as shader
+
+class LayerOffset(shader.vert):
+    shader_id = "tests/shared_view/offset"
+    offsets = shader.material.buffer(shader.vec4)
+
+    def deform(self, vertex: shader.VertexData, ctx: shader.VertexContext) -> shader.VertexData:
+        vertex.position_os = vertex.position_os + self.offsets[0].xyz
+        return vertex
+'''
 
 
 MONITOR='''import infernux.shader as shader
@@ -61,6 +74,8 @@ def main():
         for name in ('Assets','Packages','ProjectSettings'):(project/name).mkdir()
         mesh=project/'Assets/Quad.obj';mesh.write_text('v -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nvn 0 0 -1\nf 1//1 3//1 2//1\nf 1//1 4//1 3//1\n',encoding='ascii')
         shader=project/'Assets/monitor.frag.py';shader.write_text(MONITOR,encoding='ascii')
+        offset_shader = project/'Assets/offset.vert.py'
+        offset_shader.write_text(OFFSET, encoding='ascii')
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=256
         if args.pipeline == 'deferred':
@@ -68,12 +83,15 @@ def main():
             router.shared.temporal_aa = False
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two Cameras share one Python topology but retain independent native views, culling/matrices and differently sized saved targets. Consumer depth is first; independently move each side, reverse scheduling and resize one target.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
+        offsets = None
         try:
             frontend.init_renderer(160,120,str(project));frontend.resize_game_render_target(160,120)
             native.set_scene_view_visible(False);native.set_editor_fps_cap(240);native.set_editor_idle_fps(0)
             db=frontend.get_asset_database()
             imported=AssetManager.import_asset(str(mesh),database=db);assert imported,imported.error;mesh_guid=imported.guid
             imported=AssetManager.import_asset(str(shader),database=db);assert imported,imported.error
+            imported = AssetManager.import_asset(str(offset_shader), database=db)
+            assert imported, imported.error
             scene=SceneManager.instance().get_active_scene()
             for obj in scene.get_root_objects():scene.destroy_game_object(obj)
             cameras=[];owners=[];targets=[];objects=[]
@@ -88,11 +106,20 @@ def main():
                 camera.background_color=vec4f(0,0,0,1);camera.clear_flags=CameraClearFlags.SolidColor;cameras.append(camera)
                 obj=scene.create_game_object('Layer'+str(i));obj.layer=i;obj.transform.position=Vector3(x,0,0);objects.append(obj)
                 renderer=obj.add_component(inx.MeshRenderer);renderer.set_mesh_asset_guid(mesh_guid)
-                material=inx.Material.create_unlit();material.set_color('base_color',*color);renderer.set_material(0,material)
+                material=inx.Material.create_unlit();material.set_color('base_color',*color)
+                # An indirect draw with zero visible instances still binds its material.
+                # Only the first camera owns this buffer in its render graph.
+                if i == 0:
+                    offsets = buffer(shape=1, dtype='float4', device='gpu',
+                                     data=np.array([[.1, 0., 0., 0.]], dtype=np.float32))
+                    material.vert_shader_name = 'tests/shared_view/offset'
+                    material.set_buffer('offsets', offsets)
+                renderer.set_material(0,material)
             owner=scene.create_game_object('Monitor');owner.transform.position=Vector3(0,0,-5);monitor=owner.add_component(inx.Camera);monitor.culling_mask=0;monitor.depth=-1;scene.main_camera=monitor
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
-            phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored')
+            phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored',
+                    'camera_a_covered','camera_a_reopened','camera_a_facing_empty_space','camera_a_returned')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
             completed = GameFrames(native)
             def after_draw():
@@ -107,6 +134,17 @@ def main():
                         # The monitor can publish a clear before the two
                         # offscreen producers finish preparing their graphs.
                         if phase == 0 and (not left.any() or not right.any()):
+                            changed, ticket = frame, None
+                            return
+                        if phases[phase] in ('camera_a_covered', 'camera_a_facing_empty_space'):
+                            assert not left.any(), phases[phase]
+                            np.testing.assert_array_equal(right, initial[:, 80:, :3])
+                            proof['phases'].append({'phase': phases[phase], 'views': router.shared.views.copy()})
+                            if phases[phase] == 'camera_a_covered':
+                                cameras[0].culling_mask = 1
+                            else:
+                                owners[0].transform.position = Vector3(0,0,-5)
+                            phase += 1
                             changed, ticket = frame, None
                             return
                         red=(left[...,0]>.9)&(left[...,1]<.02)&(left[...,2]<.02)
@@ -139,9 +177,13 @@ def main():
                         elif phase==2:objects[1].transform.position=Vector3(-.4,0,0)
                         elif phase==3:cameras[0].depth=4;cameras[1].depth=3;monitor.depth=5
                         elif phase==4:assert targets[0].resize(79,47)
-                        else:
+                        elif phase == 5:
                             owners[0].transform.position=Vector3(0,0,-5);objects[1].transform.position=Vector3(.4,0,0)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1;assert targets[0].resize(53,29)
+                        elif phases[phase] == 'camera_a_covered':
+                            cameras[0].culling_mask = 0
+                        elif phases[phase] == 'camera_a_facing_empty_space':
+                            owners[0].transform.position = Vector3(100,0,-5)
                         changed=frame;ticket=None
                     if frame-changed>180:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
@@ -149,7 +191,12 @@ def main():
             if failures:raise failures[0]
             assert complete
         finally:
-            frontend.set_render_pipeline(None);router.dispose();native.cleanup()
+            frontend.set_render_pipeline(None)
+            router.dispose()
+            if offsets is not None:
+                offsets.close()
+            inx.compute._release_engine_resources()
+            native.cleanup()
         print(json.dumps(proof,indent=2),flush=True)
         print('PASS shared-camera '+args.pipeline,flush=True)
 

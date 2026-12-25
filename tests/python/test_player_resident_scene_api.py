@@ -182,6 +182,47 @@ def player_worlds(scene, player_runtime, tmp_path, monkeypatch):
             service.cancel_pending_load()
 
 
+@pytest.mark.parametrize("invalid", ["Actors", {"Actors", "UI"}, (".UI",), ("",), (None,)])
+def test_preload_requires_ordered_absolute_names(invalid):
+    with pytest.raises((TypeError, ValueError), match="preload_modules"):
+        SceneManager.prepare_scene("Third", preload_modules=invalid)
+
+
+def test_prepared_modules_import_on_owner_and_hold_activation(player_worlds, monkeypatch):
+    from infernux.engine.runtime_worlds import current_world_runtime
+
+    state = player_worlds
+    imports = []
+    monkeypatch.setattr(SceneManager, "_resolve_load_path", lambda name: f"guid-{name}")
+    monkeypatch.setattr(current_world_runtime().modules, "import_module", imports.append)
+    assert SceneManager.prepare_scene("Third", mode="additive",
+                                      preload_modules=("Actors", "Landscape", "Actors"))
+    assert not imports
+    deadline = time.monotonic() + 5.
+    while state.service.is_load_pending and not state.service.is_prepared and time.monotonic() < deadline:
+        state.service.process_pending_load()
+        time.sleep(.001)
+    assert state.service.is_prepared, state.service.last_error
+    assert imports == ["Actors", "Landscape"]
+    assert SceneManager.get_active_scene() is state.first
+    assert SceneManager.cancel_prepared_scene()
+
+
+def test_cancel_held_player_scene_keeps_active_world_and_allows_retry(player_worlds):
+    state = player_worlds
+    state.load("Third", hold=True)
+    assert SceneManager.cancel_prepared_scene()
+    assert not state.service.is_load_pending
+    assert not SceneManager.cancel_prepared_scene()
+    assert SceneManager.get_active_scene() is state.first
+    assert state.native.get_scene("Third") is None
+    state.load("Third", hold=True)
+    assert SceneManager.activate_prepared_scene()
+    assert not SceneManager.cancel_prepared_scene()
+    state.service.process_pending_load()
+    assert state.native.get_scene("Third") is not None
+
+
 def test_player_preparation_commits_scene_work_without_advancing_time(player_runtime, player_worlds):
     from infernux.timing import Time
 

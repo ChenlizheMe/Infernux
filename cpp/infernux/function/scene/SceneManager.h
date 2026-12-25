@@ -157,7 +157,7 @@ class SceneManager
         return m_runtimeFramePeriod > 0;
     }
     [[nodiscard]] uint64_t GetTotalRuntimeFrameCount() const noexcept;
-    [[nodiscard]] double GetSecondsUntilNextPacedFrame() const noexcept;
+    [[nodiscard]] double GetSecondsUntilNextPacedFrame(uint64_t queuedDisplayWorld = 0) const noexcept;
     void RecordPresentedWorldFrame(uint64_t worldId, uint64_t simulationEpoch, uint64_t completedWorldFrame,
                                    uint64_t acceptedNs) noexcept;
     [[nodiscard]] std::vector<RuntimeWorld::FixedStepTimingSample> GetFixedStepTimings() const;

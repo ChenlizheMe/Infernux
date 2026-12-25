@@ -119,6 +119,7 @@ class SceneDocumentTransaction:
         self._model_meshes: list[tuple[str, int, Any]] = []
         self._resource_preflight_started: Optional[float] = None
         self._prepared_graph = None
+        self._preload_modules = iter(())
         self._python_preflight = None
         self._python_preflight_revision = None
         self._atomic_script_preflight = False
@@ -395,6 +396,18 @@ class SceneDocumentTransaction:
             # and value-decoding contexts always end before returning to host.
             with value_world(scene_owner(self._scene)):
                 if self._python_preflight is None:
+                    # Only this owner safe point can register new component
+                    # classes. Keep the caller's live Update epoch immutable.
+                    for name in self._preload_modules:
+                        from infernux.engine.runtime_worlds import current_world_runtime
+                        domain = current_world_runtime()
+                        if domain is None:
+                            import importlib
+                            importlib.import_module(name)
+                        else:
+                            domain.modules.import_module(name)
+                        if bounded and time.perf_counter() - started >= self._preflight_slice:
+                            return
                     self._python_preflight = _iter_preflight_scene_python_components(
                         self._document, asset_database=self._asset_database,
                         prefer_loaded_types=self._prefer_loaded_types,
@@ -837,10 +850,11 @@ class SceneDocumentTransaction:
             return
         self._fail(cause)
 
-    def start(self) -> "SceneDocumentTransaction":
+    def start(self, *, preload_modules: tuple[str, ...] = ()) -> "SceneDocumentTransaction":
         self._require_owner_thread()
         if self._state is not SceneDocumentTransactionState.CREATED:
             raise RuntimeError(f"cannot start transaction in state {self.status}")
+        self._preload_modules = iter(dict.fromkeys(preload_modules))
         if self._path is None:
             self._state = SceneDocumentTransactionState.DOCUMENT_READY
         else:

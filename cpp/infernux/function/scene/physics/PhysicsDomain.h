@@ -248,6 +248,9 @@ struct PhysicsDomain final
         bool mayResize = false;
         uint32_t remainingTicks = 0;
         bool capacityRetry = false;
+        bool conservativeCcd = false;
+        uint32_t initialImpactScale = 1;
+        uint32_t collisionSteps = 1;
         std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> retryPublication;
         std::vector<rhi::ComputeBufferRead> retryState;
         bool recordConstraints = false;

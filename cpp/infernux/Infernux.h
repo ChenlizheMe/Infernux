@@ -17,6 +17,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <function/renderer/InxRenderer.h>
@@ -187,7 +188,8 @@ class Infernux
     /// thread before a scene becomes live.
     [[nodiscard]] std::shared_ptr<LinkedShaderProgramLoadTicket>
     BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids,
-                                     const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
+                                     const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {},
+                                     const std::vector<std::pair<std::string, std::string>> &shaderPairs = {});
     bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket,
                                        size_t maxPrograms = 0);
 

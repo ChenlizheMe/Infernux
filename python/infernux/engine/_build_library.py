@@ -544,6 +544,13 @@ class BuildLibraryContentMixin:
             if isinstance(binding, dict) and binding.get("source_guid")
         }
 
+        # Only emit new payloads for a Player that advertises the decoder.
+        packed_timelines = False
+        if getattr(self, "_runtime_platform", "") in ("windows", "linux"):
+            manifest = Path(self.player_runtime_root, "Player.inxmanifest")
+            if manifest.is_file():
+                packed_timelines = json.loads(manifest.read_text(encoding="utf-8")).get("packed_timeline_version") == 1
+
         def prefab_path_for_guid(prefab_guid):
             entry = self._cooked_asset_entries.get(prefab_guid)
             if entry is None:
@@ -601,14 +608,23 @@ class BuildLibraryContentMixin:
             # RuntimeAssetRecords still owns their GUID identity. Editor and
             # Player use the same reader and resident Slang compiler.
             artifact_suffix = ".inxasset" if logical_type == "data_asset" else suffix
-            if suffix in RUNTIME_BINARY_DOCUMENT_SUFFIXES:
+            if packed_timelines and suffix == ".animtimeline":
+                artifact_suffix = ".inxtl"
+            elif suffix in RUNTIME_BINARY_DOCUMENT_SUFFIXES:
                 artifact_suffix = ".inxdoc"
             artifact_name = source_relative if is_gpu_source(source_relative) else f"{guid}{artifact_suffix}"
             runtime_path = f"Library/Artifacts/{artifact_directory}/{artifact_name}"
             destination = os.path.join(data_dir, *runtime_path.split("/"))
             os.makedirs(os.path.dirname(destination), exist_ok=True)
             mesh_dependencies = []
-            if imported_document is not None and suffix != ".scene":
+            if artifact_suffix == ".inxtl":
+                from infernux.core.animation_timeline import encode_timeline
+
+                # Transform tracks have no path references. Validate and cook
+                # directly without writing and reading an intermediate JSON file.
+                source = imported_document if imported_document is not None else Path(staged_source).read_bytes()
+                Path(destination).write_bytes(encode_timeline(json.loads(source)))
+            elif imported_document is not None and suffix != ".scene":
                 # Importer-owned documents are already immutable source products,
                 # not files under the Project tree. Cook the same loader format.
                 if suffix not in RUNTIME_JSON_DOCUMENT_SUFFIXES:
@@ -689,7 +705,7 @@ class BuildLibraryContentMixin:
                 if suffix in RUNTIME_AUTHORING_DOCUMENT_SUFFIXES:
                     self._rewrite_player_document_paths(destination, suffix)
 
-            if suffix in RUNTIME_BINARY_DOCUMENT_SUFFIXES:
+            if artifact_suffix == ".inxdoc":
                 from infernux.core.asset_document import encode_asset_document
 
                 with open(destination, "r", encoding="utf-8") as document_stream:

@@ -13,7 +13,8 @@ from enum import Enum
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
-from typing import Any, Iterator, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any, Iterator, Optional
 
 from .path_utils import (
     is_lexical_path_within,
@@ -30,7 +31,9 @@ _KNOWN_OPTIONAL_SUBSYSTEMS = frozenset({"splash"})
 
 
 def _freeze_document(value: Any) -> Any:
-    if isinstance(value, Mapping):
+    if type(value) in (str, int, float, bool) or value is None:
+        return value
+    if type(value) is dict or isinstance(value, Mapping):
         return MappingProxyType(
             {str(key): _freeze_document(item) for key, item in value.items()}
         )

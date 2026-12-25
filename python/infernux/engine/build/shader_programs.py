@@ -17,7 +17,7 @@ WEB_STARTUP_GRAPHICS_FILENAME = "StartupGraphics.json"
 
 _IMPLICIT_FRAGMENT = {
     "MeshRenderer": "infernux/lit", "SkinnedMeshRenderer": "infernux/lit",
-    "SpriteRenderer": "infernux/unlit", "LineRenderer": "infernux/unlit", "TrailRenderer": "infernux/unlit",
+    "SpriteRenderer": "infernux/sprite/unlit", "LineRenderer": "infernux/unlit", "TrailRenderer": "infernux/unlit",
 }
 
 
@@ -106,7 +106,8 @@ def _script_programs(path):
 
 
 def stage_scene_shader_programs(data_root, catalog_path, source_entries, scenes, resource_root, build_cache, web,
-                                *, startup_graphics=None, script_sources=None, script_programs=None):
+                                *, startup_graphics=None, script_sources=None, script_programs=None,
+                                script_shader_pairs=None):
     data_root, resource_root = Path(data_root), Path(resource_root)
     records, paths, shader_paths, shader_ids = _cooked_shader_sources(data_root, catalog_path, resource_root)
     fragment_paths = {record["runtime_path"].replace("\\", "/").casefold(): guid for guid, record in records.items()
@@ -133,6 +134,7 @@ def stage_scene_shader_programs(data_root, catalog_path, source_entries, scenes,
             selections.add((vert, ""))
             if vert != shader_ids.get(("infernux/standard", ".vert.py")):
                 selections.add((frag, vert))
+                return frag, vert
 
     def material(document):
         stages = document["shaders"]
@@ -178,7 +180,9 @@ def stage_scene_shader_programs(data_root, catalog_path, source_entries, scenes,
     for name in _authored_fullscreen_commands(script_sources or {}):
         select_fullscreen(name)
     for fragment, vertex in _script_programs(script_programs):
-        select({"shader_id": fragment}, {"shader_id": vertex})
+        pair = select({"shader_id": fragment}, {"shader_id": vertex})
+        if pair and script_shader_pairs is not None:
+            script_shader_pairs.append(pair)
 
     startup_graph = None
     vulkan_graphs = {}

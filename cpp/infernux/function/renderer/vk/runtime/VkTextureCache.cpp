@@ -112,8 +112,26 @@ std::shared_ptr<rhi::TextureGpuViewSlot> VkTextureCache::FindAsset(const std::st
         throw std::invalid_argument("GPU texture lookup requires a published asset identity");
     std::lock_guard<std::mutex> lock(m_mutex);
     auto entry = m_textures.find(key);
-    if (entry == m_textures.end())
+    if (entry == m_textures.end()) {
+        // Removing the lookup entry does not free an image still referenced by UI.
+        // Transfer its existing byte charge back to the live slot without uploading it again.
+        for (auto lease = m_retiredLeases.begin(); lease != m_retiredLeases.end(); ++lease) {
+            if (lease->reusableKey.empty() || lease->reusableKey != key || lease->contentGeneration != contentGeneration)
+                continue;
+            auto view = lease->publication.lock();
+            if (!view || view->GetSourceId() != assetGuid || view->GetRevision() != runtimeVersion)
+                continue;
+            auto slot = std::make_shared<rhi::TextureGpuViewSlot>(key);
+            if (!slot->TryPublish(std::move(view)))
+                throw std::logic_error("GPU texture slot rejected a retained publication");
+            m_textures.emplace(key, Entry{slot, lease->residentBytes, frame, false, assetGuid, runtimeVersion,
+                                          contentGeneration});
+            m_retiredLeases.erase(lease);
+            m_latestFrame = (std::max)(m_latestFrame, frame);
+            return slot;
+        }
         return {};
+    }
     if (entry->second.assetGuid != assetGuid || entry->second.runtimeVersion != runtimeVersion ||
         entry->second.contentGeneration != contentGeneration || !entry->second.slot ||
         entry->second.slot->NeedsRefresh()) {
@@ -146,6 +164,13 @@ size_t VkTextureCache::RequestAssetRevision(const std::string &assetGuid, uint64
     if (assetGuid.empty() || runtimeVersion == 0)
         throw std::invalid_argument("GPU texture revision request requires an asset GUID and runtime version");
     std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto &lease : m_retiredLeases) {
+        if (lease.reusableKey.empty())
+            continue;
+        const auto view = lease.publication.lock();
+        if (view && view->GetSourceId() == assetGuid && view->GetRevision() < runtimeVersion)
+            lease.reusableKey.clear();
+    }
     size_t requested = 0;
     for (auto &[key, entry] : m_textures) {
         (void)key;
@@ -161,10 +186,15 @@ size_t VkTextureCache::EvictByPrefix(const std::string &prefix)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     SweepRetiredLeasesLocked();
+    const auto namespaced = prefix + "::";
+    for (auto &lease : m_retiredLeases) {
+        if (lease.reusableKey == prefix || lease.reusableKey.rfind(namespaced, 0) == 0)
+            lease.reusableKey.clear();
+    }
     std::vector<std::string> keysToRemove;
     for (const auto &[key, entry] : m_textures) {
         (void)entry;
-        if (key == prefix || key.rfind(prefix + "::", 0) == 0) {
+        if (key == prefix || key.rfind(namespaced, 0) == 0) {
             keysToRemove.push_back(key);
         }
     }
@@ -187,6 +217,8 @@ void VkTextureCache::Clear()
     }
     m_textures.clear();
     SweepRetiredLeasesLocked();
+    for (auto &lease : m_retiredLeases)
+        lease.reusableKey.clear();
 }
 
 void VkTextureCache::SetBudgetBytes(uint64_t bytes)
@@ -225,7 +257,7 @@ size_t VkTextureCache::TrimToBudget()
         projected -= candidate->second.residentBytes;
         Entry retired = std::move(candidate->second);
         m_textures.erase(candidate);
-        RetireEntryLocked(std::move(retired));
+        RetireEntryLocked(std::move(retired), true);
         ++evicted;
         ++m_evictionCount;
     }
@@ -306,7 +338,7 @@ uint64_t VkTextureCache::EvictOldest()
     const uint64_t bytes = candidate->second.residentBytes;
     Entry retired = std::move(candidate->second);
     m_textures.erase(candidate);
-    RetireEntryLocked(std::move(retired));
+    RetireEntryLocked(std::move(retired), true);
     ++m_evictionCount;
     return bytes;
 }
@@ -326,7 +358,7 @@ std::vector<GpuAssetResidencyRecord> VkTextureCache::GetAssetResidency() const
     return records;
 }
 
-void VkTextureCache::RetireEntryLocked(Entry entry)
+void VkTextureCache::RetireEntryLocked(Entry entry, bool budgetEviction)
 {
     if (!entry.slot)
         throw std::logic_error("VkTextureCache cannot retire an empty entry");
@@ -339,7 +371,9 @@ void VkTextureCache::RetireEntryLocked(Entry entry)
         m_residentBytes -= entry.residentBytes;
         return;
     }
-    m_retiredLeases.push_back({publication, entry.residentBytes});
+    const bool reusable = budgetEviction && !entry.assetGuid.empty() && !entry.slot->NeedsRefresh();
+    m_retiredLeases.push_back({publication, entry.residentBytes, reusable ? entry.slot->GetKey() : std::string{},
+                               entry.contentGeneration});
 }
 
 void VkTextureCache::RetirePublicationLocked(std::shared_ptr<const rhi::TextureGpuView> publication,
@@ -351,7 +385,7 @@ void VkTextureCache::RetirePublicationLocked(std::shared_ptr<const rhi::TextureG
         m_residentBytes -= residentBytes;
         return;
     }
-    m_retiredLeases.push_back({publication, residentBytes});
+    m_retiredLeases.push_back({publication, residentBytes, {}, 0});
 }
 
 void VkTextureCache::SweepRetiredLeasesLocked() const

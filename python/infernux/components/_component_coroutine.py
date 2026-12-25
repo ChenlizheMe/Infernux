@@ -98,11 +98,26 @@ class ComponentCoroutineMixin:
     @classmethod
     def _clear_all_instances(cls) -> None:
         """Detach registry ownership; resident objects retain their field storage."""
-        instances = tuple(instance for group in cls._active_instances.values() for instance in group)
         from infernux.engine.runtime_worlds import component_world_id
         from infernux.lib import SceneManager
+        from ._component_lifecycle import RuntimeExecutionScheduler
+
         identity = int(SceneManager.instance()._current_runtime_world_id)
-        for instance in instances:
-            if component_world_id(instance) == identity:
-                instance._remove_from_active_registry()
+        registry = cls._active_instances
+        # The same object ID can be live in two Worlds. Filter real native
+        # ownership first, then notify the scheduler that recorded each bind.
+        retiring = []
+        for key, group in tuple(registry.items()):
+            survivors = []
+            for instance in group:
+                if component_world_id(instance) == identity:
+                    instance.__dict__["_registered_go_id"] = None
+                    retiring.append(instance)
+                else:
+                    survivors.append(instance)
+            if not survivors:
+                del registry[key]
+            elif len(survivors) != len(group):
+                group[:] = survivors
+        RuntimeExecutionScheduler._notify_scene_removals(retiring)
 

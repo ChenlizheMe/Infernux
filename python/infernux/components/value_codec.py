@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 from enum import Enum
+from functools import cache
 import math
 from typing import Any, Callable
 from .value_ownership import UNSET, value_world
@@ -78,8 +79,12 @@ class ValueCodecRegistry:
         raise AssertionError("the built-in codec must be the final encode fallback")
 
     def validate(self, value: Any, field_meta_or_type: Any, path: str = "value") -> None:
+        self._validated_decoder(value, field_meta_or_type, path)
+
+    def _validated_decoder(self, value: Any, field_meta_or_type: Any, path: str) -> ValueCodecDescriptor:
         codec = self._select_decoder(field_meta_or_type)
         codec.validate(value, field_meta_or_type, path, self)
+        return codec
 
     def decode(self, value: Any, field_meta_or_type: Any, path: str = "value", *, _owner_world_id=UNSET) -> Any:
         # Concrete scene refs and SO decoders establish their own provenance.
@@ -90,8 +95,7 @@ class ValueCodecRegistry:
             return self._decode(value, field_meta_or_type, path)
 
     def _decode(self, value: Any, field_meta_or_type: Any, path: str = "value") -> Any:
-        codec = self._select_decoder(field_meta_or_type)
-        codec.validate(value, field_meta_or_type, path, self)
+        codec = self._validated_decoder(value, field_meta_or_type, path)
         return codec.decode(value, field_meta_or_type, path, self)
 
     def _select_decoder(self, field_meta_or_type: Any) -> ValueCodecDescriptor:
@@ -367,16 +371,17 @@ class ValueCodecRegistry:
         return element_field
 
     @staticmethod
-    def _reference_field_types() -> set[Any]:
+    @cache
+    def _reference_field_types() -> frozenset[Any]:
         from .fields import FieldType
-        return {
+        return frozenset((
             FieldType.GAME_OBJECT,
             FieldType.COMPONENT,
             FieldType.MATERIAL,
             FieldType.TEXTURE,
             FieldType.SHADER,
             FieldType.ASSET,
-        }
+        ))
 
     @staticmethod
     def _validate_vector(value: Any, size: int, path: str) -> None:

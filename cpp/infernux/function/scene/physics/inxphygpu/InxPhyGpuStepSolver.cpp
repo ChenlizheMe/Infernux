@@ -14,8 +14,10 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
                                               const InxPhyGpuContactSolver &solver, uint32_t impactCapacity,
                                               uint32_t positions)
 {
+    const uint32_t flags = (collision.filterConnectedBodies ? INX_CCD_FILTER_CONNECTED : 0u) |
+                           (solver.conservativeCcd ? INX_CCD_CONSERVATIVE : 0u);
     const ModelWords settings{impactCapacity, FloatWord(solver.linearCastThreshold),
-                              FloatWord(solver.minimumRestitutionSpeed), collision.filterConnectedBodies};
+                              FloatWord(solver.minimumRestitutionSpeed), flags};
     // Packed CCD table: settings, state/layout dimensions, section offsets,
     // world and material strides, and body rows. Offsets address uint4 records; the embedded
     // ray records retain their relative offsets and sweep indices stay scalar.
@@ -184,7 +186,7 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
               {{9, bodies, R}, {10, ccd.table, R}, {12, velocities, R}, {14, motion, RW}, {30, ccd.work, RW}}, true);
 
     const bool reduced = ccd.work != NoModelIndex;
-    constexpr uint64_t continuationRows = 27;
+    const uint64_t continuationRows = INX_CCD_STATE_ROWS(ccd.impactCapacity);
     const auto state = b.Slot(4 * continuationRows * b.worlds);
     const uint64_t roundRows = uint64_t{ccd.impactCapacity} / 2 + 1;
     const std::array<uint32_t, 2> grids{b.Slot(4 * (roundRows + 2), BufferUsageFlags::Indirect),
@@ -262,9 +264,11 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
     }
 
     if (reduced) {
-        roundPasses.push_back(b.Dispatch("scene_ccd", "advance_reduced_ccd", 1,
-                                         {{10, ccd.table, R}, {14, motion, RW}, {30, ccd.work, RW}, {33, state, RW}},
-                                         true));
+        roundPasses.push_back(b.Dispatch(
+            "scene_ccd", "advance_reduced_ccd", 1,
+            {{9, bodies, R}, {10, ccd.table, R}, {14, motion, RW}, {17, geometry.geometries, R},
+             {30, ccd.work, RW}, {33, state, RW}},
+            true));
         const auto refresh = b.Dispatch(
             "scene_ccd", "refresh_reduced_ccd", 1,
             {{9, bodies, R}, {10, ccd.table, R}, {14, motion, RW}, {30, ccd.work, RW}, {33, state, R}}, true);

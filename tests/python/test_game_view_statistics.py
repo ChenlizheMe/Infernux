@@ -204,6 +204,50 @@ def test_play_handoff_keeps_pending_scene_preview_until_camera_is_known():
     assert panel._play_presentation_samples == ()
 
 
+def test_startup_waits_for_active_scene_after_a_camera_free_publication(engine, scene):
+    from infernux.engine.player_runtime import PlayerRuntimeSession
+
+    manager = SceneManager.instance()
+    world = manager._authoring_runtime_world_id
+    session = SimpleNamespace(initial_scene_loaded=True, _native_engine=engine, _startup_physics_ready=True)
+    pipeline = DefaultForwardPipeline()
+    pipeline.msaa_samples = 1
+    pipeline.shadows_enabled = False
+    engine.set_render_pipeline(pipeline)
+    engine.set_game_camera_enabled(False)
+    engine._request_game_screen("test/startup", world, 128, 80, hidden=True)
+    original = [(obj, obj.active_self) for index in range(manager.scene_count)
+                for obj in manager.get_scene_at(index).get_root_objects()]
+    incoming = None
+    try:
+        for obj, _ in original:
+            obj.active = False
+        deadline = monotonic() + 30.
+        while not engine._game_screen_status(world)["no_camera"]:
+            engine.tick(1 / 60)
+            assert monotonic() < deadline, engine._game_screen_status(world)
+        assert PlayerRuntimeSession.startup_ready.fget(session)
+        incoming = manager.create_scene("Incoming camera")
+        incoming.main_camera = incoming.create_game_object("Camera").add_component("Camera")
+        manager.set_active_scene(incoming)
+        # Commit happens in prepare_frame, before this iteration's extraction.
+        assert not engine._game_screen_status(world)["no_camera"]
+        assert not PlayerRuntimeSession.startup_ready.fget(session)
+        while not PlayerRuntimeSession.startup_ready.fget(session):
+            engine.tick(1 / 60)
+            assert monotonic() < deadline, engine._game_screen_status(world)
+        assert engine._acquire_game_screen(world).active_scene_id == incoming.world_id
+    finally:
+        engine._release_game_screen("test/startup")
+        manager.set_active_scene(scene)
+        if incoming is not None:
+            manager.unload_scene(incoming)
+        for obj, active in original:
+            obj.active = active
+        engine.set_game_camera_enabled(True)
+        engine.set_render_pipeline(None)
+
+
 @pytest.mark.parametrize("presentation", ["visible", "hidden", "hidden-resident", "without-scene-view-world"])
 def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene, presentation):
     manager = SceneManager.instance()

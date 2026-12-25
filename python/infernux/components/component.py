@@ -22,6 +22,10 @@ from typing import Optional, Dict, Any, TYPE_CHECKING, List
 import threading
 import weakref
 
+# Loading the Engine package eagerly would import components during their
+# own bootstrap. Resolve the module once, but look up ownership per instance.
+_reload_owners = None
+
 
 def _default_lifecycle_method(function):
     """Mark framework no-ops so runtime dispatch only schedules real overrides."""
@@ -59,10 +63,11 @@ if TYPE_CHECKING:
     from infernux.lib import GameObject, Transform
 
 from ._component_native import ComponentNativeMixin
-from ._component_lifecycle import ComponentLifecycleMixin
+from ._component_lifecycle import ComponentLifecycleMixin, _empty_lifecycle_hook
 from ._component_physics import ComponentPhysicsMixin
 from ._component_coroutine import ComponentCoroutineMixin
 from ._component_serialization import ComponentSerializationMixin
+from . import fields as _fields
 
 
 class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysicsMixin, ComponentCoroutineMixin, ComponentSerializationMixin):
@@ -190,8 +195,10 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         Overriding ``__init__`` is enforced as a ``TypeError`` at class
         creation time (see ``__init_subclass__``).
         """
-        from infernux.engine.reload.owners import owner_for
-        reload_owner = owner_for(type(self))
+        global _reload_owners
+        if _reload_owners is None:
+            from infernux.engine.reload import owners as _reload_owners
+        reload_owner = _reload_owners.owner_for(type(self))
         self._reload_owner = reload_owner.child() if reload_owner is not None else None
         self._script_path = ""
         if reload_owner is not None:
@@ -252,23 +259,10 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     def _init_serialized_fields(self):
         """Initialize all serialized fields with their default values."""
-        from .fields import (
-            SerializedFieldDescriptor,
-            copy_serialized_field_default,
-            get_serialized_fields,
-        )
-        fields = get_serialized_fields(self.__class__)
-        for name, metadata in fields.items():
-            descriptor = next(
-                (base.__dict__[name] for base in self.__class__.__mro__ if name in base.__dict__),
-                None,
-            )
-            # Native properties read their defaults from the C++ component.
-            if hasattr(descriptor, '_is_cpp_property'):
-                continue
-            default_value = copy_serialized_field_default(metadata)
+        for name, metadata, descriptor in _fields._default_fields(type(self)):
+            default_value = _fields.copy_serialized_field_default(metadata)
 
-            if isinstance(descriptor, SerializedFieldDescriptor):
+            if descriptor is not None:
                 # CDS-backed fields: write default to C++ store.
                 if (descriptor._cds_class_id is not None
                         and self._cds_slot is not None
@@ -487,6 +481,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def awake(self):
         """
         Called when the component first becomes active in the hierarchy.
@@ -494,6 +489,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
     
+    @_empty_lifecycle_hook
     def start(self):
         """
         Called before the first update, after all awake() calls.
@@ -608,6 +604,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         else:
             go.remove_py_component(self)
 
+    @_empty_lifecycle_hook
     def on_destroy(self):
         """
         Called when the component is being destroyed.
@@ -615,6 +612,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_enable(self):
         """
         Called when the component becomes enabled.
@@ -622,6 +620,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_disable(self):
         """
         Called when the component becomes disabled.
@@ -689,6 +688,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_after_deserialize(self):
         """
         Called after component fields have been deserialized.
@@ -701,6 +701,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_before_serialize(self):
         """
         Called before component fields are serialized.

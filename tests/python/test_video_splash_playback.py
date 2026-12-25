@@ -186,6 +186,31 @@ def test_cleanup_retires_a_video_that_has_not_uploaded(tmp_path,clock):
     assert player._vfile is None
 
 
+def test_first_upload_overlaps_scene_preparation_without_advancing_video(tmp_path, clock):
+    frames = write_video(tmp_path/'Intro.infsplash', fps=24.)
+    player = module.SplashPlayer([item('Intro.infsplash')], str(tmp_path))
+    queue, draw = ControlledQueue(), DrawRecorder()
+    try:
+        player.prepare_first_frame(queue)
+        first, = queue.scheduled
+        clock.value += .2
+        player.prepare_first_frame(queue)
+        queue.complete(first)
+        clock.value += .3
+        player.prepare_first_frame(queue)
+        assert player.at_video_start and queue.scheduled == [first]
+        player.update(draw, queue, 0, 0, 100, 100)
+        assert queue.payloads[draw.draws[-1][0]] == frames[0]
+        assert [token[2] for token in queue.scheduled] == [1, 2]
+        queue.complete(queue.scheduled[-1])
+        clock.value += 1.01 / 24.
+        player.update(draw, queue, 0, 0, 100, 100)
+        assert queue.payloads[draw.draws[-1][0]] == frames[1]
+    finally:
+        player.cleanup(queue)
+    assert not queue.ready and not queue.pending
+
+
 def test_video_decodes_ahead_but_waits_for_presentation(tmp_path, clock):
     frames = write_video(tmp_path/'Intro.infsplash', fps=24.)
     player = module.SplashPlayer([item('Intro.infsplash')], str(tmp_path))

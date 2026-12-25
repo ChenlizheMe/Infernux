@@ -85,6 +85,85 @@ def test_reload_prepares_and_commits_each_world(monkeypatch):
     assert committed == [11, 21, 31], committed
 
 
+def test_cooked_imports_keep_package_precedence_and_read_mounted_bytes(tmp_path, monkeypatch):
+    import py_compile
+    from infernux.engine import project_context, platform_player_bootstrap
+    from infernux.engine.runtime_worlds import ProjectModules
+    from infernux.engine.script_source import prepare_module_code
+
+    assets = tmp_path / 'Assets'
+    package = assets / 'nested' / 'shared'
+    package.mkdir(parents=True)
+    source = assets / 'nested' / 'shared.py'
+    source.write_text('value = 42', encoding='utf8')
+    compiled = package / '__init__.pyc'
+    py_compile.compile(str(source), cfile=str(compiled), doraise=True)
+    archive = {str(compiled): compiled.read_bytes()}
+    compiled.write_bytes(b'not the mounted version')
+    monkeypatch.setenv('_INFERNUX_PLAYER_VFS_PROJECT_ROOT', str(tmp_path.resolve()))
+    monkeypatch.setattr(project_context, 'get_project_script_roots', lambda: (assets,))
+    from types import SimpleNamespace
+    registry = SimpleNamespace(exists=archive.__contains__, read_all=archive.__getitem__)
+    monkeypatch.setattr(platform_player_bootstrap, 'mounted_project_vfs', lambda path: registry)
+    world = ProjectModules(-813, {})
+    try:
+        assert world._path('nested') == assets / 'nested'
+        assert world._path('nested.shared') == compiled
+        assert world._path('nested.unknown') is None
+        assert world._player_dirs
+        code = prepare_module_code('nested.shared', str(compiled))
+        namespace = {}
+        code.execute(namespace)
+        assert namespace['value'] == 42
+        from contextlib import nullcontext
+        from infernux.components import script_loader, value_ownership
+        monkeypatch.setattr(value_ownership, 'value_world', nullcontext)
+        cooked = world.load('nested.shared')
+        assert cooked.value == 42
+        assert cooked not in script_loader._module_literal_defaults
+        assert cooked.__infernux_reload_owner__ is not None
+        editable = world.load_file('editable', source)
+        assert editable in script_loader._module_literal_defaults
+    finally:
+        world.close()
+
+
+def test_world_restore_releases_scope_between_slices_and_discards_in_owner(monkeypatch):
+    from types import SimpleNamespace
+    from infernux.engine import runtime_worlds
+    from infernux.components import value_ownership
+
+    events = []
+    times = iter(range(30))
+    monkeypatch.setattr(runtime_worlds, 'time', SimpleNamespace(perf_counter=lambda: next(times)))
+    monkeypatch.setattr(infernux.lib._Infernux, '_RuntimeWorldScope', lambda i: _Scope(i, events))
+    monkeypatch.setattr(value_ownership, 'value_world', lambda i: _Scope(i, events))
+
+    def records():
+        try:
+            events.append('restored')
+            yield
+            return 'graph'
+        finally:
+            events.append('released')
+
+    for cancel in (True, False):
+        events.clear()
+        work = runtime_worlds._prepare_world_components(17, records())
+        next(work)
+        assert events == [('enter', 17)] * 2 + ['restored'] + [('exit', 17)] * 2
+        if cancel:
+            work.close()
+        else:
+            result = []
+            def consume():
+                result.append((yield from work))
+            assert list(consume()) == []
+            assert result == ['graph']
+        assert events.count('released') == 1
+        assert events[5:10] == [('enter', 17)] * 2 + ['released'] + [('exit', 17)] * 2
+
+
 def test_repeated_world_import_does_not_probe_the_source(monkeypatch):
     from types import ModuleType
     from infernux.engine.runtime_worlds import ProjectModules

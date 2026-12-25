@@ -177,7 +177,7 @@ target_link_libraries(_Infernux PRIVATE InfernuxRuntime)
 add_dependencies(_Infernux InfernuxModelImport)
 target_link_libraries(_InfernuxBootstrap PRIVATE InfernuxFoundation)
 if(WIN32)
-    target_link_libraries(_InfernuxBootstrap PRIVATE user32)
+    target_link_libraries(_InfernuxBootstrap PRIVATE user32 Vulkan::Headers)
 endif()
 
 if(MSVC)

@@ -17,6 +17,8 @@ import weakref
 
 import numpy as np
 
+from .fields import _active_write_barrier
+
 
 _INT32_MIN = -2147483648
 _INT32_MAX = 2147483647
@@ -297,20 +299,11 @@ class AdaptiveListProxy(MutableSequence):
 
     def _before_mutate(self) -> None:
         owner = self._owner_ref() if self._owner_ref is not None else None
-        if owner is None or not self._field_name or getattr(owner, "_is_destroyed", False):
+        if owner is None or not self._field_name:
             return
-        if getattr(owner, "_inf_deserializing", False):
-            return
-        try:
-            from infernux.engine.undo import UndoManager
-
-            mgr = UndoManager.instance()
-            if mgr is not None and bool(getattr(mgr, "has_active_write_barrier", False)):
-                notify = getattr(mgr, "notify_component_field_write_barrier", None)
-                if callable(notify):
-                    notify(owner, self._field_name)
-        except ImportError:
-            pass
+        manager = _active_write_barrier(owner)
+        if manager is not None:
+            manager.notify_component_field_write_barrier(owner, self._field_name)
 
     def _after_mutate(self) -> None:
         owner = self._owner_ref() if self._owner_ref is not None else None

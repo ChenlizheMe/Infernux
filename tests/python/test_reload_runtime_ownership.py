@@ -17,6 +17,36 @@ from infernux.runtime_services import (
 )
 
 
+def test_retiring_source_removes_only_its_current_module_bindings(monkeypatch):
+    from infernux.engine.reload import owners
+
+    class Bindings(dict):
+        def __iter__(self):
+            raise AssertionError("retiring a component scanned unrelated source modules")
+
+    registry = Bindings()
+    monkeypatch.setattr(owners, "_modules", registry)
+    first = owners.ReloadOwner(("a.py",))
+    second = owners.ReloadOwner(("b.py",))
+    first.bind_modules(("shared", "a", "a"))
+    first.bind_modules(("aux",))
+    child = first.child()
+    child.bind_modules(("old_child",))
+    second.bind_modules(iter(("shared", "b")))
+    cleanups = []
+    first.add_cleanup(lambda: cleanups.append("first"))
+    child.add_cleanup(lambda: cleanups.append("child"))
+    first.child().close()
+    first.close()
+    first.close()
+    assert cleanups == ["child", "first"]
+    assert registry == {"shared": second, "b": second}
+    first.bind_modules(("retired", "shared"))
+    assert registry == {"shared": second, "b": second}
+    second.close()
+    assert not registry
+
+
 @pytest.mark.parametrize("entry", ["update", "listener", "receiver", "deferred"])
 def test_work_created_during_callback_inherits_source_lifetime(reload_project, entry):
     _scene, coordinator, write = reload_project
