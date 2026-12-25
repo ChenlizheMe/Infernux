@@ -48,6 +48,11 @@ For installed-wheel validation, clear `PYTHONPATH` and
 `INFERNUX_NATIVE_MODULE_DIR` and pass `-o pythonpath=`. On headless Linux, use
 Xvfb and the Vulkan configuration from the desktop workflow.
 
+Run `python -m pytest tests/python/test_render_effect_runtime.py -q` to check
+live effect publication. The Bloom test preserves file length and modification
+time across an edit and verifies that repeating an unchanged publication keeps
+the same artifact revision.
+
 Run `python -m pytest tests/python/test_temporal_aa_gpu.py -q` for thin gaps,
 sky reprojection, soft shadows and distant slats. The thin-gap pan advances
 one eighth of a pixel per accepted Game view. It captures 16 consecutive
