@@ -8,9 +8,9 @@
   "last_verified": "2026-11-10",
   "build": {
     "status": "stamped",
-    "source_commit": "46906fb1f579b8ea5f44299eb11280594b71e701",
-    "source_url": "https://github.com/ChenlizheMe/Infernux/commit/46906fb1f579b8ea5f44299eb11280594b71e701",
-    "generated_at": "2026-12-22T02:39:26.000Z",
+    "source_commit": "1847ed47d54f3dfc9a99def465c450ff0826d25c",
+    "source_url": "https://github.com/ChenlizheMe/Infernux/commit/1847ed47d54f3dfc9a99def465c450ff0826d25c",
+    "generated_at": "2026-12-25T10:21:26.000Z",
     "timestamp_source": "source-commit"
   },
   "languages": [
