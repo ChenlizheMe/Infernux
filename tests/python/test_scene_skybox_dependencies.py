@@ -51,6 +51,20 @@ def test_skybox_is_preloaded_before_scene_commit(engine, scene, skybox_asset, sn
     publish_skybox(scene, guid, database, engine, snapshot)
 
 
+def _run_skybox_frames(engine, after_draw, failures):
+    engine.set_post_draw_callback(after_draw)
+    try:
+        engine.run()
+    finally:
+        engine.set_post_draw_callback(None)
+    if failures:
+        raise failures[0]
+    # Resume the shared host while this test still owns the pipeline. Otherwise
+    # the next test's host fixture performs its resume tick without a pipeline.
+    if engine.exit_requested:
+        engine.tick(0.0)
+
+
 @pytest.mark.parametrize(
     "pipeline_name,snapshot,skybox_asset",
     [("DefaultForwardPipeline", False, "procedural"), ("DefaultDeferredPipeline", True, "procedural"),
@@ -58,6 +72,14 @@ def test_skybox_is_preloaded_before_scene_commit(engine, scene, skybox_asset, sn
     indirect=["skybox_asset"],
 )
 def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, snapshot, pipeline_name):
+    _check_published_skybox(engine, scene, skybox_asset, snapshot, pipeline_name)
+
+
+def test_deferred_skybox_before_first_camera_write(engine, scene, skybox_asset):
+    _check_published_skybox(engine, scene, skybox_asset, True, "DefaultDeferredPipeline", delay_capture=True)
+
+
+def _check_published_skybox(engine, scene, skybox_asset, snapshot, pipeline_name, *, delay_capture=False):
     import infernux.renderstack as pipelines
 
     _, guid, database = skybox_asset
@@ -68,6 +90,7 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
         for obj in manager.get_scene_at(index).get_root_objects()
     ]
     previous_rendering = engine.is_play_mode_rendering()
+    previous_camera_enabled = engine.is_game_camera_enabled()
     pipeline = getattr(pipelines, pipeline_name)()
     if hasattr(pipeline, "temporal_aa"):
         # Repeated frames must match exactly; a jittered camera never does.
@@ -102,6 +125,8 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
             capture.culling_mask = 1 << 7
             capture.depth = camera.depth - 1
             capture.render_to_texture = True
+            if delay_capture:
+                capture.render_on_demand = True
             capture.memory_output_size = Vector2(40, 32)
             target = engine._camera_output_texture(capture._require_cpp_component())
             monitor = scene.create_primitive(PrimitiveType.Cube, "Transparent texture witness")
@@ -125,13 +150,23 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
         # Keep the very first completed screen as the skybox witness.
         deadline = monotonic() + 120.0
         images = []
+        awaiting_capture = False
+        unwritten = None
 
         def after_draw():
-            nonlocal ticket, changed
+            nonlocal ticket, changed, awaiting_capture, unwritten
             try:
                 engine.request_full_speed_frame()
                 screen = engine._game_screen_status(world)
-                assert monotonic() < deadline, screen
+                assert monotonic() < deadline, (screen, awaiting_capture, len(images))
+                if awaiting_capture:
+                    producer = engine.get_camera_render_graph(capture.component_id)
+                    if producer is not None and producer.execution_count > 0:
+                        # A completed screen can still predate the offscreen draw.
+                        # Require a new screen after the first accepted camera write.
+                        changed = screen["accepted_sequence"]
+                        awaiting_capture = False
+                    return
                 execution = screen["completed_sequence"]
                 # The first completed screen must include its authored sky.
                 # Waiting several frames hid late sky-only pipeline requests.
@@ -141,6 +176,7 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
                     assert not ticket.error, ticket.error
                     pixels = ticket.result_numpy().copy()
                     phase = len(images)
+                    first_deferred_screen = check_deferred_occlusion and not results
                     if check_deferred_occlusion:
                         # Sample both the sky and the opaque center of the same completed frame.
                         center = pixels[57:63, 77:83, :3]
@@ -154,9 +190,6 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
                         assert "GBuffer" in graph
                         assert " DeferredLightingPass (RETAINED:" not in graph
                         assert " SkyboxPass (RETAINED:" not in graph
-                        middle = pixels[40:80, :, :3]
-                        assert ((middle[..., 2] > middle[..., 0] + .25) &
-                                (middle[..., 2] > middle[..., 1] + .25)).sum() >= 12
                         if phase == 3:
                             assert "SkyboxPass" not in names
                             assert names.index("DeferredLightingPass") < names.index("TransparentPass")
@@ -165,15 +198,33 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
                             results.append(observe_skybox(pixels[:24]))
                             assert (names.index("DeferredLightingPass") < names.index("SkyboxPass")
                                     < names.index("TransparentPass"))
+                        middle = pixels[40:80, :, :3]
+                        if first_deferred_screen:
+                            # Ordinary material reads sample the resident image, initially
+                            # black. The sky and foreground above must already be correct.
+                            if delay_capture:
+                                unwritten = middle.max(axis=-1) < .02
+                                assert unwritten.sum() >= 12
+                                capture.render_on_demand = False
+                        else:
+                            blue = ((middle[..., 2] > middle[..., 0] + .25) &
+                                    (middle[..., 2] > middle[..., 1] + .25))
+                            assert blue.sum() >= 12
+                            if unwritten is not None:
+                                assert (blue & unwritten).sum() >= 12
                     else:
                         results.append(observe_skybox(pixels))
-                    images.append(pixels)
                     issues = [
                         item
                         for item in console._get_visible_log_snapshot(1000)
                         if item["level"] in ("ERROR", "FATAL", "WARN", "WARNING")
                     ]
                     assert not issues, issues
+                    if first_deferred_screen:
+                        ticket = None
+                        awaiting_capture = True
+                        return
+                    images.append(pixels)
                     if len(images) == 1:
                         camera.dithering = True
                     elif len(images) == 2:
@@ -197,13 +248,10 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
                 failures.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        if failures:
-            raise failures[0]
-        assert len(results) == (4 if check_deferred_occlusion else 3)
+        _run_skybox_frames(engine, after_draw, failures)
+        assert len(results) == (5 if check_deferred_occlusion else 3)
     finally:
-        engine.set_post_draw_callback(None)
+        engine.set_game_camera_enabled(previous_camera_enabled)
         engine.set_render_pipeline(None)
         engine.set_play_mode_rendering(previous_rendering)
         pipeline.dispose()
@@ -223,6 +271,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
         for obj in manager.get_scene_at(index).get_root_objects()
     ]
     previous_rendering = engine.is_play_mode_rendering()
+    previous_camera_enabled = engine.is_game_camera_enabled()
     pipeline = DefaultDeferredPipeline()
     pipeline.global_illumination = True
     errors = []
@@ -305,10 +354,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
                 errors.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        if errors:
-            raise errors[0]
+        _run_skybox_frames(engine, after_draw, errors)
         assert len(samples) == 3
         noon_sky, noon_lit = samples[0]
         edited_sky, _ = samples[1]
@@ -317,7 +363,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
         assert noon_sky[0] > max(noon_sky[1:]) + .15 and noon_lit[0] > max(noon_lit[1:]) + .15, samples
         assert night_sky[2] > night_sky[0] + .05 and night_lit[2] > night_lit[0] + .05, samples
     finally:
-        engine.set_post_draw_callback(None)
+        engine.set_game_camera_enabled(previous_camera_enabled)
         engine.set_render_pipeline(None)
         engine.set_play_mode_rendering(previous_rendering)
         pipeline.dispose()

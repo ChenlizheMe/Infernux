@@ -17,6 +17,12 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Run `python -m pytest tests/python/test_scene_skybox_dependencies.py -q` to
+check the authored sky and opaque foreground on the first completed Game image.
+The deferred tests also check the transparent monitor on a new image after its
+camera writes. One test holds that camera on demand through the first readback
+and verifies that the same pixels change from black to blue.
+
 On a Windows desktop with room to the right of a 1090 × 765 editor window,
 run `python -m tests.acceptance.editor_panel_drag`. The probe opens a disposable
 workspace, clicks the Game speaker, drags the tab outside the main window,
