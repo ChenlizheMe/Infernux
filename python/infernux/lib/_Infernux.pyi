@@ -1684,6 +1684,7 @@ class AudioEngine:
     @property
     def active_listener_game_object_id(self) -> int: ...
     master_volume: float
+    game_muted: bool
     max_real_voices: int
     @property
     def real_voice_count(self) -> int: ...

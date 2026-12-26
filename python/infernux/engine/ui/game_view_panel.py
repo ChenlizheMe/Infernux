@@ -8,7 +8,7 @@ It displays what the player would see through the scene's main Camera component.
 import configparser
 from time import perf_counter as _pc
 from typing import Optional
-from infernux.lib import InxGUIContext, InputManager as _NativeInputManager, SceneManager as _SM
+from infernux.lib import AudioEngine, InxGUIContext, InputManager as _NativeInputManager, SceneManager as _SM
 from infernux.lib import _get_native_game_camera
 from infernux.engine.i18n import t
 from infernux.engine.interaction import (
@@ -520,13 +520,22 @@ class GameViewPanel(EditorPanel):
         world_rows = self._world_view.rows
         stats_label = t("game_view.stats")
         stats_width = max(54.0 * dpi, ctx.calc_text_width(stats_label) + 18.0 * dpi)
+        audio_width = 30.0 * dpi
+        controls_width = audio_width + 4.0 * dpi + stats_width
         self._render_resolution_toolbar(ctx, dpi)
         if self._world_view.layout == 0:
-            target_w, target_h, zoom = self._render_scale_toolbar(ctx, dpi, stats_width)
+            target_w, target_h, zoom = self._render_scale_toolbar(ctx, dpi, controls_width)
         else:
             target_w, target_h = self._current_target_resolution()
             zoom = None
-        self._render_statistics_button(ctx, dpi, stats_label, stats_width)
+        x = max(0.0, ctx.get_window_width() - controls_width - 10.0 * dpi)
+        if ctx.get_item_rect_max_x() + 6.0 * dpi <= ctx.get_window_pos_x() + x:
+            ctx.same_line(x)
+        else:
+            ctx.set_cursor_pos_x(x)
+        self._render_audio_button(ctx, dpi, audio_width)
+        ctx.same_line(0.0, 4.0 * dpi)
+        self._render_statistics_button(ctx, stats_label, stats_width)
         stats_right = ctx.get_item_rect_max_x()
         # Keep the viewport close to the controls. ``NewLine`` after a row
         # that already used SameLine reserves another full row in ImGui.
@@ -625,21 +634,51 @@ class GameViewPanel(EditorPanel):
 
         return target_w, target_h, None if self._fit_mode else self._display_scale
 
-    def _render_statistics_button(self, ctx, dpi, label, width):
-        x = max(0.0, ctx.get_window_width() - width - 10.0 * dpi)
-        if ctx.get_item_rect_max_x() + 6.0 * dpi <= ctx.get_window_pos_x() + x:
-            ctx.same_line(x)
-        else:
-            ctx.set_cursor_pos_x(x)
-        selected = self._statistics.visible
+    @staticmethod
+    def _toolbar_toggle(ctx, label, width, selected):
         ctx.push_style_color(ImGuiCol.Button, *(Theme.BTN_SELECTED if selected else Theme.BTN_NORMAL))
         ctx.push_style_color(ImGuiCol.ButtonHovered, *Theme.BTN_SUBTLE_HOVER)
         ctx.push_style_color(ImGuiCol.ButtonActive, *Theme.BTN_ACTIVE)
         ctx.push_style_var_float(ImGuiStyleVar.FrameBorderSize, 0.0)
-        pressed = ctx.button(f"{label}##game_view_statistics", width=width, height=0)
+        pressed = ctx.button(label, width=width, height=0)
         ctx.pop_style_var(1)
         ctx.pop_style_color(3)
-        if pressed:
+        return pressed
+
+    def _render_audio_button(self, ctx, dpi, width):
+        audio = AudioEngine.instance()
+        muted = audio.game_muted
+        if self._toolbar_toggle(ctx, "##game_view_mute", width, muted):
+            muted = not muted
+            audio.game_muted = muted
+        label = t("game_view.unmute" if muted else "game_view.mute")
+        if ctx.semantic_capture_enabled:
+            ctx.record_semantic_item("checkbox", label, True, "game_view.mute", muted)
+
+        # Use the same geometry at every DPI, independent of the installed icon font.
+        x = (ctx.get_item_rect_min_x() + ctx.get_item_rect_max_x()) * 0.5
+        y = (ctx.get_item_rect_min_y() + ctx.get_item_rect_max_y()) * 0.5
+
+        def point(dx, dy):
+            return x + dx * dpi, y + dy * dpi
+
+        color = Theme.TEXT
+        ctx.draw_filled_rect(*point(-8, -2.5), *point(-4, 2.5), *color)
+        ctx.draw_triangle_filled(point(-7, 0), point(-1, -6), point(-1, 6), color)
+        if muted:
+            ctx.draw_line(*point(2, -3), *point(8, 3), *color, 1.7 * dpi)
+            ctx.draw_line(*point(2, 3), *point(8, -3), *color, 1.7 * dpi)
+        else:
+            for r in (4, 7):
+                ctx.draw_polyline([point(r * u, r * v) for u, v in (
+                    (0.65, -0.76), (0.91, -0.41), (1, 0), (0.91, 0.41), (0.65, 0.76)
+                )], color, 1.5 * dpi)
+        if ctx.is_item_hovered():
+            ctx.set_tooltip(label)
+
+    def _render_statistics_button(self, ctx, label, width):
+        selected = self._statistics.visible
+        if self._toolbar_toggle(ctx, f"{label}##game_view_statistics", width, selected):
             self._statistics.visible = not selected
             if selected:
                 self._statistics.release(self._engine)

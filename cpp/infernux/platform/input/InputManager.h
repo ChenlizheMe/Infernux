@@ -571,6 +571,10 @@ class InputManager
 
     /// @brief Store the SDL window handle so cursor lock can target it.
     void SetWindow(SDL_Window *window);
+    void SetEditorDesktopCoordinates(bool enabled)
+    {
+        m_editorDesktopCoordinates = enabled;
+    }
 
     /// @brief Enable/disable cursor lock (SDL relative mouse mode).
     ///        When locked the cursor is hidden and mouse deltas are captured.
@@ -721,6 +725,8 @@ class InputManager
     bool m_gyroscopeAvailable = false;
 
     SDL_Window *m_window = nullptr;
+    bool m_editorDesktopCoordinates = false;
+    uint32_t m_captureWindowId = 0;
     bool m_cursorLocked = false;
     bool m_editorCursorCaptureManaged = false;
     bool m_editorCursorCaptureAllowed = false;

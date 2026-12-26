@@ -947,6 +947,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool desktopSubmitted =
         presentDesktop && (submittedPresentation.acceptedNs || m_vkCore->HasQueuedPresentation());
     if (desktopSubmitted) {
+        if (m_gui && m_gui->HasPlatformWindows() &&
+            m_vkCore->GetLastSubmittedCompletionEpoch() != previousCompletionEpoch)
+            RecordGuiWindows({});
         if (auditPresent)
             SDL_Log("INFERNUX_PRESENT_WINDOW epoch=%llu hidden=%d occluded=%d minimized=%d focused=%d",
                     static_cast<unsigned long long>(m_vkCore->GetLastSubmittedCompletionEpoch()),

@@ -76,6 +76,7 @@ namespace rhi
 class Backend;
 class ComputeHost;
 class RendererBackendHost;
+struct CommandRecordingHandle;
 class RenderTexture;
 struct RenderTextureDesc;
 class TextureReadbackTicket;
@@ -861,6 +862,7 @@ class InxRenderer
     void InvalidateGpuViewStateForSceneBoundary();
     void EnsureScreenUIRenderer();
     void ConfigureFrameSubmission();
+    void RecordGuiWindows(rhi::CommandRecordingHandle command);
     static const RenderViewData *MainScreenCamera(const RenderWorldFrame &frame);
     void ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &renderer);
 

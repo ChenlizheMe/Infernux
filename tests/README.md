@@ -17,6 +17,13 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+On a Windows desktop with room to the right of a 1090 × 765 editor window,
+run `python -m tests.acceptance.editor_panel_drag`. The probe opens a disposable
+workspace, clicks the Game speaker, drags the tab outside the main window,
+checks the full-size native window before and after release, restores audio
+there and docks it back beside Scene. Run `python -m pytest tests/python/test_audio_streaming.py -q`
+to verify playback time, independent asset previews and mixer gain while muted.
+
 Run `python -m pytest tests/isolated/test_player_background_programs.py tests/python/test_player_resident_scene_api.py -q`
 to check that held Player loads continue warming physics pipelines without
 repeating scene compilation, activating the scene or advancing simulation time.

@@ -414,20 +414,7 @@ void InxRenderer::PreparePipeline()
 
         ConfigureFrameSubmission();
 
-        m_vkCore->SetGuiCommandRecorder([this](rhi::CommandRecordingHandle command) {
-            struct EncodingScope
-            {
-                const std::vector<std::pair<SceneRenderTarget *, bool>> &targets;
-                ~EncodingScope()
-                {
-                    for (const auto &[target, encoded] : targets)
-                        target->RestoreDisplayEncoding();
-                }
-            } scope{m_guiTargetEncodings};
-            for (const auto &[target, encoded] : m_guiTargetEncodings)
-                target->SetRecordingDisplayEncoded(encoded);
-            m_gui->RecordCommand(command);
-        });
+        m_vkCore->SetGuiCommandRecorder([this](rhi::CommandRecordingHandle command) { RecordGuiWindows(command); });
 
         // The Scene RenderGraph owns the outline passes and target layouts.
         m_outlineRenderer = std::make_unique<OutlineRenderer>();
@@ -878,6 +865,25 @@ void InxRenderer::UnregisterGUIRenderable(const char *name)
     } else {
         INXLOG_ERROR("InxGUI is not initialized.");
     }
+}
+
+void InxRenderer::RecordGuiWindows(rhi::CommandRecordingHandle command)
+{
+    struct EncodingScope
+    {
+        const std::vector<std::pair<SceneRenderTarget *, bool>> &targets;
+        ~EncodingScope()
+        {
+            for (const auto &[target, encoded] : targets)
+                target->RestoreDisplayEncoding();
+        }
+    } scope{m_guiTargetEncodings};
+    for (const auto &[target, encoded] : m_guiTargetEncodings)
+        target->SetRecordingDisplayEncoded(encoded);
+    if (command)
+        m_gui->RecordCommand(command);
+    else
+        m_gui->PresentPlatformWindows(); // The platform backend owns its command buffers.
 }
 
 void InxRenderer::SetGUIPlayerMode(bool enabled)

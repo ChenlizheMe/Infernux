@@ -1985,6 +1985,8 @@ void InputManager::SetWindow(SDL_Window *window)
 {
     m_window = window;
     if (window == nullptr) {
+        m_editorDesktopCoordinates = false;
+        m_captureWindowId = 0;
         m_editorMouseCaptured = false;
         m_editorCursorCaptureManaged = false;
         m_editorCursorCaptureAllowed = false;
@@ -2101,14 +2103,22 @@ bool InputManager::WarpCursor(float x, float y)
     if (!m_window || m_cursorLocked || m_cursorConfined || m_editorMouseCaptured)
         return false;
 
-    const float targetX = std::clamp(x, 0.0f, static_cast<float>(std::max(0, m_screenState.logicalWidth - 1)));
-    const float targetY = std::clamp(y, 0.0f, static_cast<float>(std::max(0, m_screenState.logicalHeight - 1)));
+    auto *window = m_editorDesktopCoordinates ? SDL_GetKeyboardFocus() : m_window;
+    if (!window)
+        return false;
+    int originX = 0, originY = 0, width = m_screenState.logicalWidth, height = m_screenState.logicalHeight;
+    if (m_editorDesktopCoordinates) {
+        SDL_GetWindowPosition(window, &originX, &originY);
+        SDL_GetWindowSize(window, &width, &height);
+    }
+    const float targetX = std::clamp(x - originX, 0.0f, static_cast<float>(std::max(0, width - 1))) + originX;
+    const float targetY = std::clamp(y - originY, 0.0f, static_cast<float>(std::max(0, height - 1))) + originY;
     m_mouseX = targetX;
     m_mouseY = targetY;
     m_warpTargetX = targetX;
     m_warpTargetY = targetY;
     m_warpMotionPending = true;
-    SDL_WarpMouseInWindow(m_window, targetX, targetY);
+    SDL_WarpMouseInWindow(window, targetX - originX, targetY - originY);
     return true;
 #endif
 }
@@ -2180,14 +2190,29 @@ void InputManager::ApplyCursorState()
     if (!m_window)
         return;
 
-    const bool focused = (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    auto *window = m_editorDesktopCoordinates ? SDL_GetKeyboardFocus() : m_window;
+    const auto id = window ? SDL_GetWindowID(window) : 0;
+    if (m_captureWindowId && m_captureWindowId != id) {
+        if (auto *previous = SDL_GetWindowFromID(m_captureWindowId)) {
+            SDL_SetWindowRelativeMouseMode(previous, false);
+            SDL_SetWindowMouseGrab(previous, false);
+        }
+        m_captureWindowId = 0;
+    }
+    if (!window) {
+        SDL_ShowCursor();
+        return;
+    }
+    const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     const bool relativeMouseEnabled = focused && (IsCursorLocked() || m_editorMouseCaptured);
     const bool editorReleased = m_editorCursorCaptureManaged && !m_editorCursorCaptureAllowed;
     // SDL owns the physical cursor for relative motion. Game code still sees
     // the selected viewport's logical center through CursorLockPosition().
-    if (relativeMouseEnabled != SDL_GetWindowRelativeMouseMode(m_window))
-        SDL_SetWindowRelativeMouseMode(m_window, relativeMouseEnabled);
-    SDL_SetWindowMouseGrab(m_window, focused && !editorReleased && m_cursorConfined);
+    const bool grab = focused && !editorReleased && m_cursorConfined;
+    if (relativeMouseEnabled != SDL_GetWindowRelativeMouseMode(window))
+        SDL_SetWindowRelativeMouseMode(window, relativeMouseEnabled);
+    SDL_SetWindowMouseGrab(window, grab);
+    m_captureWindowId = relativeMouseEnabled || grab ? id : 0;
     if (focused && IsCursorHidden())
         SDL_HideCursor();
     else
