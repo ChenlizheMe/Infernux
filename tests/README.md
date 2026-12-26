@@ -17,6 +17,10 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+Run `python -m pytest tests/isolated/test_player_background_programs.py tests/python/test_player_resident_scene_api.py -q`
+to check that held Player loads continue warming physics pipelines without
+repeating scene compilation, activating the scene or advancing simulation time.
+
 Run `python -m pytest tests/python/test_inxpackage_plugins.py tests/isolated/test_editor_plugin_asset_errors.py -q`
 to check package updates and rollback. The Windows test opens real readers
 during removal, metadata publication and audio restoration. A separate test
@@ -185,6 +189,11 @@ image from the Player capture queue during presentation. Inspect
 `canvasReadbacks[].presentedFrame` alongside the independent Chromium compositor
 sample. A paused capture reads the requested frame directly because the game
 will not submit another frame.
+
+Keep scene binding translation units under `cpp/bindings/python/BindingScene*.cpp`.
+The Web runtime selects that group separately from the desktop binding manifest.
+After renaming a source, run `python cmake/check_source_manifest.py` and verify
+the Web runtime link in the platform workflow.
 
 The fixture click must publish a new diagnostic after the tap. Run
 `node --test tests/acceptance/web_canvas_capture_contract.test.cjs` to verify
