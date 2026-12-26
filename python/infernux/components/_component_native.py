@@ -204,7 +204,7 @@ class ComponentNativeMixin:
             self._is_builtin_component_wrapper
             and self._cpp_component is None
             and cpp_component is not None
-            and game_object is not None
+            and isinstance(game_object, GameObject)
             and not self._registers_active_instance
             and not _fields._owner_fields(type(self))
         ):
