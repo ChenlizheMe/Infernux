@@ -2530,6 +2530,8 @@ class DocumentRegistry:
 
     def process_deferred_saves(self) -> tuple[DocumentActionResult, ...]:
         """Run queued UI saves after the frame that requested them, when ready."""
+        if not self._deferred_save_requests:
+            return ()
         requests = tuple(self._deferred_save_requests.items())
         self._deferred_save_requests.clear()
         results = []
@@ -2546,17 +2548,26 @@ class DocumentRegistry:
 
     def process_pending_saves(self) -> int:
         """Poll unique document controllers that own asynchronous persistence."""
+        if not self._documents:
+            return 0
+        cached = getattr(self, "_pollable_controllers_cache", None)
+        if cached is None or cached[0] != self._revision:
+            polls = []
+            visited: set[int] = set()
+            for document in self._documents.values():
+                controller = document.controller
+                controller_id = id(controller)
+                if controller is None or controller_id in visited:
+                    continue
+                visited.add(controller_id)
+                poll = getattr(controller, "poll_pending_writes", None)
+                if callable(poll):
+                    polls.append(poll)
+            cached = (self._revision, tuple(polls))
+            self._pollable_controllers_cache = cached
         completed = 0
-        visited: set[int] = set()
-        for document in tuple(self._documents.values()):
-            controller = document.controller
-            controller_id = id(controller)
-            if controller is None or controller_id in visited:
-                continue
-            visited.add(controller_id)
-            poll = getattr(controller, "poll_pending_writes", None)
-            if callable(poll):
-                completed += int(poll() or 0)
+        for poll in cached[1]:
+            completed += int(poll() or 0)
         return completed
 
     def begin_save(self, document_id: str, *, save_as: bool = False) -> SaveTicket:

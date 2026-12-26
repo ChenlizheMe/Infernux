@@ -1464,9 +1464,17 @@ class PlayModeManager(PlayModeSerializationMixin):
         """Commit active loads before frame admission and queue held preloads as background work."""
         if not self.is_playing:
             return
+        session = self._runtime_world_session
+        if session is not None:
+            domains = session.engine._world_runtimes
+            if not any(
+                domain.scene_loads._pending_scene_load is not None
+                or domain.scene_loads._active_scene_transaction is not None
+                for domain in domains.values()
+            ):
+                return
         from infernux.lib import RuntimeMode, _Infernux
         manager = self._get_scene_manager()
-        session = self._runtime_world_session
         domains = session.engine._world_runtimes
         graphical = self._native_engine is not None and self._native_engine.runtime_mode == RuntimeMode.Graphical
         for identity in manager._runtime_world_ids:
