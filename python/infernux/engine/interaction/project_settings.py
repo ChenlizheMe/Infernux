@@ -331,6 +331,8 @@ class ProjectSettingsDocumentController:
         return not pending.submission_errors
 
     def poll_pending_writes(self) -> int:
+        if not self._pending_writes:
+            return 0
         registry = DocumentRegistry.instance()
         completed = 0
         for key, pending in tuple(self._pending_writes.items()):

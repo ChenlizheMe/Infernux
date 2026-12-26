@@ -224,3 +224,118 @@ def test_particle_builtin_texture_values_and_live_changes(
         assert remove_runtime_service("gpu-particles", engine)
         for path in (graph, shader):
             assert database.delete_asset(str(path))
+
+
+TWO_INPUT_SOURCE = '''
+from infernux.particle import EmitterSettings, Parameter, ParticleBurst, ParticleEmitter, ParticleScript
+class TwoInputs(ParticleScript):
+    parameters = (Parameter("a", "A", "f32", 2.5), Parameter("b", "B", "f32", 0.25))
+    class Emitter(ParticleEmitter):
+        stable_id = "emitter"
+        settings = EmitterSettings(capacity=8, spawn_rate=0.0, duration=1000.0, loop=False,
+                                   bursts=(ParticleBurst(time=0.0, count=1),))
+        def init(self, ctx, particles):
+            particles.set_position((0.0, 0.0, 0.0))
+            particles.set_size(2.0)
+            particles.set_lifetime(1000.0)
+        def update(self, ctx, particles):
+            pass
+        def rendering(self, ctx, particles):
+            particles.sprite(shader="infernux/particle/unlit",
+                             properties={"glow": ctx.parameter("a"), "base_color": ctx.parameter("b")})
+'''
+
+
+def test_targeted_material_refresh_writes_only_the_selected_parameter_inputs():
+    compiled = ParticleScriptCompiler().compile(TWO_INPUT_SOURCE)
+    output = compiled.emitters[0].render_plan.outputs[0]
+    component = ParticleSystem()
+    component._ensure_runtime_state()
+    material = component._gpu_material_binding(output, "emitter", compiled.parameters)["native"]
+    base_color = lambda: material.serialize_document()["properties"]["base_color"]["value"]
+    assert material.get_float("glow") == 2.5 and base_color() == [.25] * 4
+
+    component._parameter_overrides.update(a=4.0, b=.75)
+    targeted = component._gpu_material_binding(
+        output, "emitter", compiled.parameters, only_parameter_ids=frozenset({"a"}),
+    )["native"]
+    assert targeted is material
+    assert material.get_float("glow") == 4.0 and base_color() == [.25] * 4
+
+    component._gpu_material_binding(output, "emitter", compiled.parameters)
+    assert material.get_float("glow") == 4.0 and base_color() == [.75] * 4
+
+
+def test_targeted_material_refresh_initializes_every_input_of_a_new_material():
+    compiled = ParticleScriptCompiler().compile(TWO_INPUT_SOURCE)
+    output = compiled.emitters[0].render_plan.outputs[0]
+    component = ParticleSystem()
+    component._ensure_runtime_state()
+    component._parameter_overrides.update(a=4.0, b=.75)
+    material = component._gpu_material_binding(
+        output, "emitter", compiled.parameters, only_parameter_ids=frozenset({"a"}),
+    )["native"]
+    assert material.get_float("glow") == 4.0
+    assert material.serialize_document()["properties"]["base_color"]["value"] == [.75] * 4
+
+
+def test_parameter_material_refresh_visits_only_connected_outputs():
+    from types import SimpleNamespace
+    from infernux.components._particle_system_overrides import _ParticleOverrideMixin
+
+    class Refresh(_ParticleOverrideMixin):
+        def __init__(self, metadata):
+            self._particle_metadata = metadata
+            self.calls = []
+
+        def _has_runtime(self):
+            return True
+
+        def _has_unpublished_candidate(self):
+            return False
+
+        def _gpu_material_binding(self, output, emitter_id, parameters, *, only_parameter_ids=None):
+            self.calls.append((emitter_id, output.output_id, only_parameter_ids))
+
+    binding = lambda parameter_id: SimpleNamespace(parameter_id=parameter_id)
+    sized = SimpleNamespace(output_id="sized", shader_properties=(binding("size"), binding("")))
+    colored = SimpleNamespace(output_id="colored", shader_properties=(binding("color"),))
+    metadata = SimpleNamespace(parameters=(), emitters=(SimpleNamespace(stable_id="e", outputs=(sized, colored)),))
+    refresh = Refresh(metadata)
+
+    refresh._refresh_parameter_material_bindings(("size",))
+    assert refresh.calls == [("e", "sized", frozenset({"size"}))]
+    refresh.calls.clear()
+    refresh._refresh_parameter_material_bindings(())
+    assert refresh.calls == []
+    refresh._refresh_parameter_material_bindings()
+    assert refresh.calls == [("e", "sized", None), ("e", "colored", None)]
+
+
+def test_exposed_parameter_lookup_keeps_stable_id_precedence_across_publications():
+    from types import SimpleNamespace
+    from infernux.components._particle_system_overrides import _ParticleOverrideMixin
+
+    class Lookup(_ParticleOverrideMixin):
+        def __init__(self, metadata):
+            self.metadata = metadata
+
+        def _authoring_metadata(self):
+            return self.metadata
+
+    parameter = lambda stable_id, name, exposed=True: SimpleNamespace(stable_id=stable_id, name=name, exposed=exposed)
+    hidden = parameter("speed", "Speed", exposed=False)
+    named = parameter("p1", "speed")
+    identified = parameter("speed", "Velocity")
+    duplicate = parameter("p2", "speed")
+    lookup = Lookup(SimpleNamespace(parameters=(hidden, named, identified, duplicate)))
+    find = lambda name: lookup._find_exposed_parameter(name, compile_if_needed=False)
+    assert find("speed") is identified
+    assert find("Velocity") is identified
+    assert find("p2") is duplicate
+    assert find("Speed") is None
+    assert find("") is None
+
+    replacement = parameter("speed", "Speed")
+    lookup.metadata = SimpleNamespace(parameters=(replacement,))
+    assert find("speed") is replacement and find("Speed") is replacement

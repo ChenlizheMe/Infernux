@@ -30,6 +30,12 @@ class VkDeviceContext;
 class VulkanQueueManager
 {
   public:
+    // The platform-window backend submits and presents directly on our graphics queue.
+    [[nodiscard]] auto LockPlatformQueues()
+    {
+        return std::scoped_lock(m_mutex, m_presentMutex);
+    }
+
     struct QueueSnapshot
     {
         VkQueue queue = VK_NULL_HANDLE;

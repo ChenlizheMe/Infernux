@@ -225,17 +225,21 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             for (const auto &head : output.heads) {
                 const size_t srcIdx = output.sourceDrawIndices[head.firstInstance];
                 const auto &draw = draws[srcIdx];
-                const auto *previous = history.Previous(draw.identity, draw.skinContinuity, draw.devicePose);
-                const auto &previousPose = previous ? previous->devicePose : draw.devicePose;
                 const auto currentBounds = draw.devicePose.value ? draw.devicePose.value->bounds : nullptr;
                 const auto &cachedBounds = output.plan.batchBounds[head.batch];
                 if (bool(currentBounds) != bool(cachedBounds) ||
-                    (currentBounds && currentBounds->GetBuffer() != cachedBounds->GetBuffer()) ||
-                    (draw.devicePose.value && draw.devicePose.value->models->GetBuffer() !=
-                                                  (previousPose.value ? previousPose.value->models->GetBuffer()
-                                                                      : draw.devicePose.value->models->GetBuffer()))) {
+                    (currentBounds && currentBounds->GetBuffer() != cachedBounds->GetBuffer())) {
                     poseBuffersMatch = false;
                     break;
+                }
+                if (draw.devicePose.value) {
+                    const auto *previous = history.Previous(draw.identity, draw.skinContinuity, draw.devicePose);
+                    const auto &previousPose = previous ? previous->devicePose : draw.devicePose;
+                    if (previousPose.value &&
+                        draw.devicePose.value->models->GetBuffer() != previousPose.value->models->GetBuffer()) {
+                        poseBuffersMatch = false;
+                        break;
+                    }
                 }
             }
             if (poseBuffersMatch) {
@@ -361,6 +365,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.resolvedPreviousPoses.clear();
         output.heads.clear();
         output.bufferHeads.clear();
+        output.headQueueValues.clear();
         output.ClearInstances(draws);
         output.sources.reserve(draws.size());
         output.sourceDrawIndices.reserve(draws.size());
@@ -534,6 +539,11 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                     (draw.parameterBlock && !draw.parameterBlock->buffers.empty()))
                     output.bufferHeads.push_back(output.heads.size());
                 output.heads.push_back({instance, location.batch});
+                const int headQueue = draw.material->GetRenderQueue();
+                if (std::find(output.headQueueValues.begin(), output.headQueueValues.end(), headQueue) ==
+                    output.headQueueValues.end()) {
+                    output.headQueueValues.push_back(headQueue);
+                }
             }
         }
         output.FinalizeInstances();
@@ -605,7 +615,7 @@ bool InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         ++output.inputRevision;
         ++output.topologyRevision;
     }
-    const uint64_t materialPublicationGen = m_materialPipelineManager.GetPublicationGeneration();
+    const uint64_t materialPublicationGen = m_materialPipelineManager.GetPipelinePublicationGeneration();
     if (output.stationaryMotionInputRevision != output.inputRevision ||
         output.stationaryMotionPublicationGeneration != materialPublicationGen) {
         for (auto &head : output.heads) {

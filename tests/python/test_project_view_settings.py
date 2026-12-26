@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -45,7 +46,7 @@ def test_opening_editor_views_does_not_create_shared_settings(tmp_path, monkeypa
 
 
 def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, monkeypatch, scene):
-    from infernux.lib import SceneManager
+    from infernux.lib import InxGUIContext, SceneManager
     from infernux.engine.interaction import ViewCommandService
     from infernux.engine.ui import game_view_panel as module
     from infernux.engine.undo import UndoManager
@@ -123,7 +124,7 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     before_measurement = len(resized)
     panel.prepare_render_target()
     assert len(resized) == before_measurement
-    assert panel._render_scale_toolbar(toolbar, 1.0) == (0, 0, 1.0)
+    assert panel._render_scale_toolbar(toolbar, 1.0) == (0, 0, None)
 
     screen = SimpleNamespace(logical_width=1200, logical_height=800,
                              framebuffer_width=2400, framebuffer_height=1600, pixel_ratio=3.0)
@@ -151,10 +152,10 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
             return 1.0
 
         def get_item_rect_min_x(self):
-            return 20
+            return 20 + self.x
 
         def get_item_rect_min_y(self):
-            return 30
+            return 30 + self.y
 
         def is_item_hovered(self):
             return False
@@ -174,15 +175,16 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
         get_cursor_pos_y = get_cursor_pos_x
 
         def set_cursor_pos_x(self, value):
-            assert value == 0.0
+            self.x = value
 
-        set_cursor_pos_y = set_cursor_pos_x
+        def set_cursor_pos_y(self, value):
+            self.y = value
 
         def image(self, texture, width, height, *uv):
             self.images.append((width, height))
 
         def invisible_button(self, name, width, height):
-            assert (width, height) == self.available
+            assert (width, height) == self.images[-1]
 
         def record_semantic_item(self, *args):
             pass
@@ -194,7 +196,8 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
             return False
 
         def get_item_visible_rect(self):
-            return (20, 30, *self.available)
+            width, height = self.images[-1]
+            return (20 + self.x, 30 + self.y, min(width, self.available[0]), min(height, self.available[1]))
 
     from infernux.ui import UIButton, UICanvas
     owner = scene.create_game_object("Canvas")
@@ -208,16 +211,17 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
         viewport.available = available
         viewport.semantic_capture_enabled = capture
         sample.width, sample.height = expected
-        panel._render_game_viewport(viewport, *panel._current_target_resolution(), 1.0,
+        panel._render_game_viewport(viewport, *panel._current_target_resolution(), None,
                                     world_rows=((world, 'ready', '', True),))
         assert requested[-1] == (world, *expected, False)
         assert panel.render_target_size == expected == routed_sizes[-1]
         assert viewport.images[-1] == available
+        assert (viewport.x, viewport.y) == (0., 0.)
         assert published_rects[-1][0] == (20, 30, *available)
         assert panel._display_scale == 0.5
         assert [row[-1] for row in semantic_rects] == ([f"game_view.ui_button.{child.id}"] if capture else [])
 
-    assert panel._render_scale_toolbar(toolbar, 1.0) == (800, 1000, 1.0)
+    assert panel._render_scale_toolbar(toolbar, 1.0) == (800, 1000, None)
     auto_state = panel._capture_view_state()
     panel._apply_project_output({"build": {"render_output": {"width": 480, "height": 270, "filter": "nearest"}}})
     assert panel._capture_view_state() == auto_state
@@ -234,3 +238,48 @@ def test_fixed_project_output_does_not_lock_user_game_view_resolution(tmp_path, 
     panel._set_resolution_preset(2)
     assert panel._current_target_resolution() == (2560, 1440)
     assert panel._fit_mode is True
+
+    # Zoom changes both the image and its hit rectangle, never the GPU request.
+    scale_bar = Mock(spec=InxGUIContext)
+    scale_bar.is_item_active.return_value = scale_bar.is_item_deactivated_after_edit.return_value = False
+    scale_bar.calc_text_size.return_value = (36., 16.)
+    scale_bar.calc_text_width.return_value = 32.
+    scale_bar.get_item_rect_max_x.return_value = 160.
+    scale_bar.get_window_pos_x.return_value = scale_bar.get_cursor_pos_x.return_value = 0.
+    scale_bar.get_window_width.return_value = 920.
+    viewport.semantic_capture_enabled = False
+    viewport.available = (920., 600.)
+    sample.width, sample.height = panel._current_target_resolution()
+    requests = len(requested)
+    for zoom, size, offset in ((.25, (640., 360.), (140., 120.)),
+                               (.5, (1280., 720.), (0., 0.)),
+                               (None, (920., 517.5), (0., 41.25))):
+        if zoom is None:
+            scale_bar.button.side_effect = lambda label, callback, **kwargs: callback()
+        else:
+            scale_bar.float_slider.return_value = zoom
+        settings = panel._render_scale_toolbar(scale_bar, 1.)
+        assert settings == (sample.width, sample.height, zoom)
+        assert panel._fit_mode is (zoom is None)
+        panel._render_game_viewport(viewport, *settings,
+                                    world_rows=((world, 'ready', '', True),))
+        assert (viewport.x, viewport.y) == offset
+        assert viewport.images[-1] == size
+        origin = (20. + offset[0], 30. + offset[1])
+        visible = tuple(min(a, b) for a, b in zip(viewport.available, size))
+        assert published_rects[-1] == ((*origin, *size), (*origin, *visible))
+        assert panel.render_target_size == routed_sizes[-1] == (2560, 1440)
+        assert len(requested) == requests + 1
+    assert panel._display_scale == pytest.approx(920. / 2560.)
+
+    # A new aspect ratio must use the same manual zoom, with independent clipping on each axis.
+    scale_bar.button.side_effect = None
+    scale_bar.float_slider.return_value = .5
+    for preset, target, preview in ((4, (1080, 1920), (190., 0., 540., 960.)),
+                                    (5, (1600, 1000), (60., 50., 800., 500.))):
+        panel._set_resolution_preset(preset)
+        sample.width, sample.height = target
+        panel._render_game_viewport(viewport, *panel._render_scale_toolbar(scale_bar, 1.),
+                                    world_rows=((world, 'ready', '', True),))
+        assert (viewport.x, viewport.y, *viewport.images[-1]) == preview
+        assert panel.render_target_size == routed_sizes[-1] == target

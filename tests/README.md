@@ -17,6 +17,17 @@ python -m pytest tests/python tests/isolated -q -ra
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
 
+On a Windows desktop with room to the right of a 1090 × 765 editor window,
+run `python -m tests.acceptance.editor_panel_drag`. The probe opens a disposable
+workspace, clicks the Game speaker, drags the tab outside the main window,
+checks the full-size native window before and after release, restores audio
+there and docks it back beside Scene. Run `python -m pytest tests/python/test_audio_streaming.py -q`
+to verify playback time, independent asset previews and mixer gain while muted.
+
+Run `python -m pytest tests/isolated/test_player_background_programs.py tests/python/test_player_resident_scene_api.py -q`
+to check that held Player loads continue warming physics pipelines without
+repeating scene compilation, activating the scene or advancing simulation time.
+
 Run `python -m pytest tests/python/test_inxpackage_plugins.py tests/isolated/test_editor_plugin_asset_errors.py -q`
 to check package updates and rollback. The Windows test opens real readers
 during removal, metadata publication and audio restoration. A separate test
@@ -66,6 +77,10 @@ extending a real workflow over another default snapshot or mock-only matrix.
 The current API and file formats are authoritative; historical migrations do not
 need a parallel test suite.
 
+`tests/python/test_editor_interaction_selection.py` checks that single- and
+multi-object Transform edits, deselection and tab switches undo and redo
+independently, including a pending edit committed by the click that clears selection.
+
 Plugin startup source ownership and canonical-path reuse are checked without
 an Editor window by `tests/isolated/test_startup_source_ownership.py`; source
 retirement remains covered by `tests/isolated/test_script_domain_relocation.py`.
@@ -110,6 +125,18 @@ CTest runs native C++ tests. Hosted desktop CI also runs the software Vulkan gat
 and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
+Hosted Windows and Linux jobs configure `-DINFERNUX_SOFTWARE_VULKAN_TESTS=ON`.
+CPU rasterization gets twice the render time and an extra 30 seconds for
+process startup and shutdown. This only affects Vulkan correctness tests.
+Hardware runs use the original limits by default. Both paths require the same
+rendered work, pixel checks and resource retirement.
+
+`infernux.gpu_upload` services previews on every owner callback but counts
+only Scene graph executions toward its 240-frame bound. It checks the bound
+texture's resident GPU version before switching the material and waits for
+the hot-reloaded version before forcing eviction. A separate wall-clock
+deadline catches a renderer that never executes the graph.
+
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
 change journal. Each cycle waits for the Scene render graph to execute after
 activation and before Play. The fixture has no Game camera and owner callbacks
@@ -118,7 +145,7 @@ Worlds immediately. The fixture waits for their deferred disposal before
 unloading the authoring scene, collects cyclic proxies once per unload, then
 checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
 material descriptors before sampling memory. Each drain has a five-second
-limit within the 90-second CTest timeout.
+limit. CTest allows 90 seconds on hardware or 210 seconds on software Vulkan.
 
 `infernux.render_graph_compute_indirect` attempts a second particle submission
 before recording the first burst after reset. The scheduler must preserve the
@@ -144,6 +171,11 @@ When updating this driver, check the partial
 resolve readback in `infernux.render_graph_queue_replay`, the packaged Windows
 Player smoke test, GPU continuous collision tests and the mixed-precision
 and indexed-loss cases in `tests/python/test_nn_static_operators.py`.
+
+The GPU CCD chain in `test_integration_physics.py` checks momentum transfer from a
+single continuous source through initially discrete bodies, including a chain of
+72 balls. Run `TestContinuousCollisionDetection` on software Vulkan as well as
+hardware when changing how sweep sources or candidates are enumerated.
 
 The mesh domain audits check that an incompatible material shows the error
 surface on first use and retains its last valid rendering after an edit.
@@ -185,6 +217,11 @@ image from the Player capture queue during presentation. Inspect
 `canvasReadbacks[].presentedFrame` alongside the independent Chromium compositor
 sample. A paused capture reads the requested frame directly because the game
 will not submit another frame.
+
+Keep scene binding translation units under `cpp/bindings/python/BindingScene*.cpp`.
+The Web runtime selects that group separately from the desktop binding manifest.
+After renaming a source, run `python cmake/check_source_manifest.py` and verify
+the Web runtime link in the platform workflow.
 
 The fixture click must publish a new diagnostic after the tap. Run
 `node --test tests/acceptance/web_canvas_capture_contract.test.cjs` to verify

@@ -204,6 +204,7 @@ InxRenderer::~InxRenderer()
     m_gameRenderGraph = nullptr;
     m_gameLightingTransitions.clear();
     m_gameRenderGraphs.clear();
+    m_pendingWorldMeshMaterialHints.clear();
     m_retiringGameGraphs.clear();
     m_sceneCameraPreviewGraph.reset();
     m_sceneCameraPreviewTarget.reset();
@@ -413,20 +414,7 @@ void InxRenderer::PreparePipeline()
 
         ConfigureFrameSubmission();
 
-        m_vkCore->SetGuiCommandRecorder([this](rhi::CommandRecordingHandle command) {
-            struct EncodingScope
-            {
-                const std::vector<std::pair<SceneRenderTarget *, bool>> &targets;
-                ~EncodingScope()
-                {
-                    for (const auto &[target, encoded] : targets)
-                        target->RestoreDisplayEncoding();
-                }
-            } scope{m_guiTargetEncodings};
-            for (const auto &[target, encoded] : m_guiTargetEncodings)
-                target->SetRecordingDisplayEncoded(encoded);
-            m_gui->RecordCommand(command);
-        });
+        m_vkCore->SetGuiCommandRecorder([this](rhi::CommandRecordingHandle command) { RecordGuiWindows(command); });
 
         // The Scene RenderGraph owns the outline passes and target layouts.
         m_outlineRenderer = std::make_unique<OutlineRenderer>();
@@ -879,6 +867,25 @@ void InxRenderer::UnregisterGUIRenderable(const char *name)
     }
 }
 
+void InxRenderer::RecordGuiWindows(rhi::CommandRecordingHandle command)
+{
+    struct EncodingScope
+    {
+        const std::vector<std::pair<SceneRenderTarget *, bool>> &targets;
+        ~EncodingScope()
+        {
+            for (const auto &[target, encoded] : targets)
+                target->RestoreDisplayEncoding();
+        }
+    } scope{m_guiTargetEncodings};
+    for (const auto &[target, encoded] : m_guiTargetEncodings)
+        target->SetRecordingDisplayEncoded(encoded);
+    if (command)
+        m_gui->RecordCommand(command);
+    else
+        m_gui->PresentPlatformWindows(); // The platform backend owns its command buffers.
+}
+
 void InxRenderer::SetGUIPlayerMode(bool enabled)
 {
     m_guiPlayerMode = enabled;
@@ -935,12 +942,13 @@ uint64_t InxRenderer::PublishComputeBufferTextureForImGui(const std::string &nam
 }
 
 uint64_t InxRenderer::QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid,
-                                                   bool &progressed, bool &pending)
+                                                   bool &progressed, bool &pending, bool waitForPreparation)
 {
     pending = false;
     if (!m_gui || !m_vkCore || textureGuid.empty())
         return 0;
-    auto texture = m_vkCore->EditorPreviews().ResolveTextureForEditorPreview(textureGuid, progressed, pending);
+    auto texture =
+        m_vkCore->EditorPreviews().ResolveTextureForEditorPreview(textureGuid, progressed, pending, waitForPreparation);
     return texture ? m_gui->PublishTextureViewForImGui(name, std::move(texture)) : 0;
 }
 

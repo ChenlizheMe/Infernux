@@ -299,26 +299,27 @@ class CandidateImportTransaction:
     def _create_namespace(self, name: str) -> types.ModuleType:
         if name in self._modules:
             return self._modules[name]
-        child_paths = [
-            os.path.dirname(spec.file_path)
+        # A registered child already identifies this namespace. Scanning live
+        # siblings here also validates unrelated scripts from the open editor
+        # during an isolated cook. Validate each dependency when it is imported.
+        prefix = name + "."
+        child_path = next((
+            spec.file_path
             for child_name, spec in self._specs.items()
-            if child_name.startswith(name + ".") and spec.file_path
-        ]
-        # Imports performed while validating a live child can publish another
-        # module.  Namespace assembly needs one deterministic view of the
-        # interpreter table for the whole transaction step.
-        live_modules = tuple(sys.modules.items())
-        child_paths.extend(
-            os.path.dirname(resolved_path(getattr(module, "__file__", "")))
-            for child_name, module in live_modules
-            if child_name.startswith(name + ".")
-            and self._reuse_project_lkg(child_name) is not None
-            and getattr(module, "__file__", "")
-        )
-        if not child_paths:
+            if child_name.startswith(prefix) and spec.file_path
+        ), None)
+        if not child_path:
+            # Validation may itself import modules, so snapshot the table.
+            child_path = next((
+                resolved_path(module.__file__)
+                for child_name, module in tuple(sys.modules.items())
+                if child_name.startswith(prefix) and getattr(module, "__file__", None)
+                and self._reuse_project_lkg(child_name) is not None
+            ), None)
+        if not child_path:
             raise CandidateImportError(f"candidate namespace is not registered: '{name}'")
         module = types.ModuleType(name)
-        module.__path__ = [resolved_path(child_paths[0])]
+        module.__path__ = [resolved_path(os.path.dirname(child_path))]
         module.__package__ = name
         module.__file__ = None
         module.__spec__ = None

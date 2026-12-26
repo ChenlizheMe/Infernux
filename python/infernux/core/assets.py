@@ -2359,56 +2359,63 @@ class AssetManager:
         cls._pending_document_write_records.setdefault(normalized, []).append(record)
         return ticket
 
+    _render_effect_registry_cls = None
+
     @classmethod
     def poll_pending_asset_writes(cls) -> None:
         """Retire every submitted ticket without allowing an old one to regress state."""
-        for path, records in tuple(cls._pending_document_write_records.items()):
-            remaining: list[_PendingDocumentWrite] = []
-            for record in records:
-                ticket = record.ticket
-                if not ticket.is_complete:
-                    remaining.append(record)
-                    continue
-                status = ticket.status
-                state = cls._asset_revision_state(path)
-                if status == "succeeded":
-                    cls._register_self_write_commit(record)
-                    disk_is_current = (
-                        record.imported_disk_revision == state.imported_disk_revision
-                    )
-                    if disk_is_current:
-                        state.persisted_revision = max(
-                            state.persisted_revision,
-                            record.edit_revision,
+        if cls._pending_document_write_records:
+            for path, records in tuple(cls._pending_document_write_records.items()):
+                remaining: list[_PendingDocumentWrite] = []
+                for record in records:
+                    ticket = record.ticket
+                    if not ticket.is_complete:
+                        remaining.append(record)
+                        continue
+                    status = ticket.status
+                    state = cls._asset_revision_state(path)
+                    if status == "succeeded":
+                        cls._register_self_write_commit(record)
+                        disk_is_current = (
+                            record.imported_disk_revision == state.imported_disk_revision
                         )
-                    committed_state = ticket.committed_file_state
-                    if committed_state is not None and disk_is_current:
-                        state.persisted_file_state = committed_state
-                        state.expected_file_state = committed_state
-                    if record.content_token == state.content_token and record.callback is None:
-                        state.content_token = record.content_token
-                elif status not in {"superseded", "cancelled"}:
-                    detail = ticket.error.strip()
-                    Debug.log_error(
-                        f"Asset document write failed for '{path}' "
-                        f"({status or 'unknown'}): {detail or 'no diagnostic'}"
+                        if disk_is_current:
+                            state.persisted_revision = max(
+                                state.persisted_revision,
+                                record.edit_revision,
+                            )
+                        committed_state = ticket.committed_file_state
+                        if committed_state is not None and disk_is_current:
+                            state.persisted_file_state = committed_state
+                            state.expected_file_state = committed_state
+                        if record.content_token == state.content_token and record.callback is None:
+                            state.content_token = record.content_token
+                    elif status not in {"superseded", "cancelled"}:
+                        detail = ticket.error.strip()
+                        Debug.log_error(
+                            f"Asset document write failed for '{path}' "
+                            f"({status or 'unknown'}): {detail or 'no diagnostic'}"
+                        )
+                    current_revision = (
+                        record.content_token == state.content_token
+                        and record.requested_write_revision == state.requested_write_revision
+                        and record.imported_disk_revision == state.imported_disk_revision
                     )
-                current_revision = (
-                    record.content_token == state.content_token
-                    and record.requested_write_revision == state.requested_write_revision
-                    and record.imported_disk_revision == state.imported_disk_revision
-                )
-                if record.callback is not None and current_revision:
-                    record.callback(status)
+                    if record.callback is not None and current_revision:
+                        record.callback(status)
 
-            if remaining:
-                cls._pending_document_write_records[path] = remaining
-            else:
-                cls._pending_document_write_records.pop(path, None)
+                if remaining:
+                    cls._pending_document_write_records[path] = remaining
+                else:
+                    cls._pending_document_write_records.pop(path, None)
 
-        from infernux.renderstack.render_effect_compiler import RenderEffectArtifactRegistry
+        registry = cls._render_effect_registry_cls
+        if registry is None:
+            from infernux.renderstack.render_effect_compiler import RenderEffectArtifactRegistry as registry
 
-        RenderEffectArtifactRegistry.refresh_editor_sources()
+            cls._render_effect_registry_cls = registry
+        if registry._pending_editor_refresh:
+            registry.refresh_editor_sources()
 
     @classmethod
     def _save_render_effect_resource(cls, resource_obj):

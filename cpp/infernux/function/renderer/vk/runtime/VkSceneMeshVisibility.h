@@ -28,6 +28,7 @@ struct VkSceneMeshVisibility
     // Material inputs are bound once per indirect batch, even if GPU culling
     // eventually writes an instance count of zero.
     std::vector<size_t> bufferHeads;
+    std::vector<int> headQueueValues;
     uint32_t cameraLayerMask = UINT32_MAX;
 
     // A single indirect command can instance the same mesh on several

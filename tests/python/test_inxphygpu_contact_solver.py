@@ -599,6 +599,24 @@ void compare_certified_casts(uint3 id : SV_DispatchThreadID)
         contracts.close()
 
 
+def _ccd_layout(contracts, capacity):
+    # Query the shared Slang/C++ dispatch ABI before allocating the probe buffers.
+    layout = contracts.buffer(np.array([capacity, 0, 0, 0], np.uint32))
+    contracts.run("read_ccd_layout", r'''
+#include "contact_report_layout.slang"
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint4> layoutInfo;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void read_ccd_layout()
+{
+    const uint capacity = layoutInfo[0].x;
+    layoutInfo[0] = uint4(INX_CCD_STATE_ROWS(capacity), INX_CCD_HEADER_ROWS,
+                          INX_CCD_LINEAR_GROUPS, INX_CCD_ANGULAR_GROUPS);
+}
+''', {0: layout})
+    return tuple(map(int, contracts.read(layout)))
+
+
 def test_ccd_recovery_stops_at_certified_sweep_time(tmp_path, engine):
     contracts = _NativeContactContracts(tmp_path, engine)
     source = r'''
@@ -623,7 +641,8 @@ void advance_failed_sweep(uint lane : SV_GroupIndex)
         motion = np.zeros((4, 4, 4), np.float32)
         motion[:, 1, 0] = 1.
         motion[1:, 2, 0] = 8., -4., 1.
-        control = np.zeros((39, 4), np.uint32)
+        state_rows, _, linear_groups, _ = _ccd_layout(contracts, 6)
+        control = np.zeros((state_rows, 4), np.uint32)
         control[0] = 1, 0, 0, 0xFFFFFFFF
         control.view(np.float32)[1, 0] = .5
         control.view(np.float32)[2, 3] = .125
@@ -650,7 +669,7 @@ void advance_failed_sweep(uint lane : SV_GroupIndex)
                 # Only the pair stops. A new search is scheduled without
                 # inventing an impact or consuming any report slot.
                 np.testing.assert_array_equal(result[:4], [2, 0, 2, 0])
-                assert contracts.read(grid)[0] == 1
+                assert contracts.read(grid)[0] == linear_groups
                 np.testing.assert_array_equal(centers[:, 3], [1., 1., 1., 0.])
                 np.testing.assert_array_equal(rows[1:, 2, 0], [0., 0., 1.])
             else:
@@ -687,12 +706,11 @@ def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
         motion = np.zeros((bodies, 4, 4), np.float32)
         motion[0, 2, 3] = 1.0
         motion[1, 2, 0] = 10.0
-        # The screen uses 64 threads but a six-impact world owns just 39
-        # rows. A guard inside the bound buffer catches overwrites even on
-        # devices that discard out-of-bounds storage writes.
-        state_rows = 27 + 2 * capacity
+        # The screen may clear only the header. Guard both the support
+        # history and the next world's storage, even on robust-buffer devices.
+        state_rows, header_rows, linear_groups, _ = _ccd_layout(contracts, capacity)
         guard = np.uint32(0xBADCAFE)
-        state = contracts.buffer(np.full((64, 4), guard, np.uint32))
+        state = contracts.buffer(np.full((state_rows + 64, 4), guard, np.uint32))
         grid = contracts.buffer(np.zeros((capacity // 2 + 3, 4), np.uint32))
         motion_buffer = contracts.buffer(motion)
         bindings = {
@@ -711,9 +729,10 @@ def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
             motion_buffer.set_bytes(motion.tobytes())
             contracts.run("init_scene_ccd", '#include "scene_ccd.slang"\n', bindings)
             words = contracts.read(state)
-            assert np.all(words[4 * state_rows:] == guard)
+            assert np.all(words[8:4 * header_rows] == 0)
+            assert np.all(words[4 * header_rows:] == guard)
             active.append((words[0], contracts.read(grid)[0]))
-        assert active == [(0, 0), (1, 1)]
+        assert active == [(0, 0), (1, linear_groups)]
         # The same fast target is ignored for a continuous source until it
         # becomes kinematic and appears in the compact target list.
         table[6, 2] = 1
@@ -722,7 +741,7 @@ def test_ccd_screen_keeps_the_fastest_distinct_target(tmp_path, engine):
         bindings[10].set_bytes(table.tobytes())
         grid.set_bytes(np.zeros((capacity // 2 + 3, 4), np.uint32).tobytes())
         contracts.run("init_scene_ccd", '#include "scene_ccd.slang"\n', bindings)
-        assert (contracts.read(state)[0], contracts.read(grid)[0]) == (1, 1)
+        assert (contracts.read(state)[0], contracts.read(grid)[0]) == (1, linear_groups)
     finally:
         contracts.close()
 

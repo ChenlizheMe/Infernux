@@ -268,9 +268,27 @@ PhysicsECSStore::ActorHandle PhysicsECSStore::FindActor(const GameObject *owner)
 
 void PhysicsECSStore::AttachRigidbody(Rigidbody *body)
 {
-    Ragdoll::MarkPhysicsMembership(body->GetGameObject());
+    auto *owner = body->GetGameObject();
+    const auto existingHandle = GetRigidbody(body->GetECSHandle()).actorHandle;
+    if (IsValid(existingHandle) && GetActor(existingHandle).rigidbody == body && owner && owner->GetChildCount() == 0) {
+        bool allSiblingsBound = true;
+        for (const auto &comp : owner->GetAllComponents()) {
+            if (const auto *collider = dynamic_cast<const Collider *>(comp.get());
+                collider && !collider->IsBeingDestroyed() &&
+                GetCollider(collider->GetECSHandle()).actorHandle != existingHandle) {
+                allSiblingsBound = false;
+                break;
+            }
+        }
+        if (allSiblingsBound) {
+            Ragdoll::MarkPhysicsMembership(owner);
+            BindActorWorld(existingHandle);
+            return;
+        }
+    }
+    Ragdoll::MarkPhysicsMembership(owner);
     BindRigidbodyActor(body);
-    RefreshHierarchy(body->GetGameObject());
+    RefreshHierarchy(owner);
 }
 
 PhysicsECSStore::ActorHandle PhysicsECSStore::BindRigidbodyActor(Rigidbody *body)

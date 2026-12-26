@@ -402,7 +402,7 @@ std::shared_ptr<const InxPhyGpuTriangleMesh> CookHeightfieldSurface(const JPH::H
 
 template <typename T> struct BoundedCookedShapeCache
 {
-    static constexpr size_t kMaxEntries = 256;
+    static constexpr size_t kMaxEntries = 4096;
     std::mutex mutex;
     std::unordered_map<const JPH::Shape *, std::pair<JPH::RefConst<JPH::Shape>, std::shared_ptr<const T>>> entries;
     std::deque<const JPH::Shape *> order;
@@ -572,7 +572,7 @@ std::vector<ModelWords> CookInxPhyGpuPair(const InxPhyGpuQueryShape &first, cons
         model.geometries.emplace_back().indices = {0, kind, 0, 0};
     }
     auto cooked = BuildInxPhyGpuCollisionModel(model, shapes, {});
-    auto words = std::move(cooked.convexData);
+    std::vector<ModelWords> words = cooked.ConvexWords();
     if (words.empty())
         words.resize(1);
     words.front()[0] = static_cast<uint32_t>(words.size());
@@ -720,6 +720,8 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     geometries.reserve(surfaceCount);
     collision.reserve(surfaceCount);
     result.geometries.reserve(surfaceCount);
+    std::vector<PhysicsShapeLeaf> leaves;
+    leaves.reserve(8);
 
     for (uint32_t index = 0; index < actors.size(); ++index) {
         firstGeometry.push_back(static_cast<uint32_t>(geometries.size()));
@@ -792,7 +794,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         }
         bodies.push_back(std::move(body));
 
-        const auto leaves = CollectPhysicsShapeLeaves(*actor.shape, static_cast<uint32_t>(actor.colliders.size()));
+        CollectPhysicsShapeLeavesInto(*actor.shape, static_cast<uint32_t>(actor.colliders.size()), leaves);
         for (const auto &[leaf, member] : leaves) {
             const auto &surface = actor.colliders[member];
             auto &shape = collision.emplace_back();
@@ -1089,11 +1091,14 @@ bool InxPhyGpuSceneModel::MatchesImpl(const InxPhyGpuSceneModel &other, bool per
                                                                    return std::memcmp(&a, &b, sizeof(a)) == 0;
                                                                })
                                                   : SameModelRows<6>(ca.materials, cb.materials);
+    const bool sameConvexData =
+        (ca.sharedConvexData && ca.sharedConvexData == cb.sharedConvexData) || ca.ConvexWords() == cb.ConvexWords();
     if (!SameModelRows<4>(ca.bounds, cb.bounds) || !SameModelRows<2>(ca.shapes, cb.shapes) || !sameMaterials ||
-        std::tie(ca.pairRules, ca.rayGeometry, ca.convexData, ca.filterConnectedBodies, ca.convexPairs, ca.heightfields,
+        !sameConvexData ||
+        std::tie(ca.pairRules, ca.rayGeometry, ca.filterConnectedBodies, ca.convexPairs, ca.heightfields,
                  ca.triangleMeshes, ca.hasCandidatePairs) !=
-            std::tie(cb.pairRules, cb.rayGeometry, cb.convexData, cb.filterConnectedBodies, cb.convexPairs,
-                     cb.heightfields, cb.triangleMeshes, cb.hasCandidatePairs))
+            std::tie(cb.pairRules, cb.rayGeometry, cb.filterConnectedBodies, cb.convexPairs, cb.heightfields,
+                     cb.triangleMeshes, cb.hasCandidatePairs))
         return false;
     return std::equal(bodies.begin(), bodies.end(), other.bodies.begin(), other.bodies.end(),
                       [](const auto &x, const auto &y) {

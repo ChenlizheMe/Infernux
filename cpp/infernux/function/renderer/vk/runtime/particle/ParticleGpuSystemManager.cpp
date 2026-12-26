@@ -804,12 +804,13 @@ bool ParticleGpuSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
         }
     }
     spawnDomain->second->MarkFramePending();
-    bool drawEntriesChanged = false;
+    std::vector<GpuParticleDrawEntry> changedEntries;
     for (const auto &entry : prepared) {
+        bool emitterDrawChanged = false;
         entry.emitter->queuedFrameRequests.assign(entry.sequence.begin() + 1, entry.sequence.end());
         if (entry.item->request.render && !entry.emitter->hasRenderPublication) {
             entry.emitter->hasRenderPublication = true;
-            drawEntriesChanged = true;
+            emitterDrawChanged = true;
         }
         entry.emitter->hasFrameRequest = true;
         entry.emitter->lastFrameIndex = entry.item->request.frameIndex;
@@ -821,12 +822,14 @@ bool ParticleGpuSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
         auto &ownerLayerMask = entry.emitter->sourceProgram.ownerLayerMask;
         if (ownerLayerMask != entry.item->ownerLayerMask) {
             ownerLayerMask = entry.item->ownerLayerMask;
-            drawEntriesChanged = true;
+            emitterDrawChanged = emitterDrawChanged || entry.emitter->hasRenderPublication;
         }
+        if (emitterDrawChanged)
+            m_impl->AppendEmitterDrawEntries(*entry.emitter, changedEntries);
     }
     // Layer edits publish only draw metadata. The resident simulation, state
     // buffers, scheduler and emitter identities remain unchanged.
-    if (drawEntriesChanged && !m_impl->drawRegistry->Replace(m_impl->BuildDrawEntries(m_impl->emitters)))
+    if (!changedEntries.empty() && !m_impl->drawRegistry->UpsertBatch(std::move(changedEntries)))
         throw std::logic_error("Resident particle layer update produced invalid draw entries");
     if (resetCollisionDiagnostics)
         diagnostic->resetPending = false;
@@ -868,7 +871,7 @@ bool ParticleGpuSystemManager::Reset(uint64_t id)
     emitter->second->queuedFrameRequests.clear();
     scheduler->second->Reset();
     domain->second->MarkFramePending();
-    if (wasRendering && !m_impl->drawRegistry->Replace(m_impl->BuildDrawEntries(m_impl->emitters)))
+    if (wasRendering && !m_impl->drawRegistry->RemoveEmitter(id))
         throw std::logic_error("Particle reset produced invalid draw entries");
     m_impl->FailDiagnostics(emitter->second->graphInstanceId,
                             "GPU particle graph was reset before diagnostic recording completed");

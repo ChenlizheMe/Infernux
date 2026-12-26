@@ -102,6 +102,9 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
         readiness_queries = 0
         texture = 0
 
+        def _track_runtime_input_view(self, view):
+            assert self._runtime_input_view() is view
+
         def get_native_engine(self):
             self.readiness_queries += 1
             return self
@@ -156,17 +159,9 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
 
     monkeypatch.setattr(Input, "set_cursor_locked", reject_cursor_change)
 
-    player = PlayerGUI.__new__(PlayerGUI)
-    player._engine = _PlayerEngine()
-    player._pointer_state = _PlayerPointerState()
-    player._world_pointer_states = {}
-    player._active_pointer_world = None
-    player._presented_pointer_view = None
-    player._last_w = 0
-    player._last_h = 0
-    player._render_scale = 1.0
-    if fixed:
-        player._render_output = {"width": 480, "height": 270, "filter": "nearest"}
+    monkeypatch.delenv("INFERNUX_PLAYER_RENDER_SCALE", raising=False)
+    output = {"width": 480, "height": 270, "filter": "nearest"} if fixed else None
+    player = PlayerGUI(_PlayerEngine(), render_output=output)
     mouse_frame = (32.0, 48.0, 0.0, 0.0, True, True, False)
     samples = []
     routed = []

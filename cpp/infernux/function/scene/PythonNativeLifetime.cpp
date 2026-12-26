@@ -17,14 +17,44 @@ class PythonNativeObserver final : public NativeLifetimeObserver
 
     void Attach(py::detail::instance *instance, const std::shared_ptr<PythonNativeObserver> &self)
     {
-        m_reference = py::weakref(py::handle(reinterpret_cast<PyObject *>(instance)),
-                                  py::cpp_function([weak = std::weak_ptr<PythonNativeObserver>(self)](py::handle) {
-                                      if (auto observer = weak.lock()) {
-                                          if (NativeLifetimeOwner *owner = std::exchange(observer->m_owner, nullptr))
-                                              owner->ForgetNativeLifetimeObserver(observer.get());
-                                      }
-                                  }));
+        auto *weakCopy = new std::weak_ptr<PythonNativeObserver>(self);
+        py::object capsule =
+            py::reinterpret_steal<py::object>(PyCapsule_New(weakCopy, nullptr, &DestroyObserverWeakCapsule));
+        if (!capsule) {
+            delete weakCopy;
+            throw py::error_already_set();
+        }
+        py::object callback =
+            py::reinterpret_steal<py::object>(PyCFunction_NewEx(&s_observerCallbackDef, capsule.ptr(), nullptr));
+        if (!callback)
+            throw py::error_already_set();
+        PyObject *weakObj = PyWeakref_NewRef(reinterpret_cast<PyObject *>(instance), callback.ptr());
+        if (!weakObj)
+            throw py::error_already_set();
+        m_reference = py::reinterpret_steal<py::weakref>(weakObj);
     }
+
+    void OnPythonWrapperCollected() noexcept
+    {
+        if (NativeLifetimeOwner *owner = std::exchange(m_owner, nullptr))
+            owner->ForgetNativeLifetimeObserver(this);
+    }
+
+    static void DestroyObserverWeakCapsule(PyObject *capsule)
+    {
+        delete static_cast<std::weak_ptr<PythonNativeObserver> *>(PyCapsule_GetPointer(capsule, nullptr));
+    }
+
+    static PyObject *OnWeakrefExpired(PyObject *self, PyObject * /*weakrefObj*/)
+    {
+        if (auto *weak = static_cast<std::weak_ptr<PythonNativeObserver> *>(PyCapsule_GetPointer(self, nullptr))) {
+            if (auto observer = weak->lock())
+                observer->OnPythonWrapperCollected();
+        }
+        Py_RETURN_NONE;
+    }
+
+    inline static PyMethodDef s_observerCallbackDef{"_native_lifetime_retired", &OnWeakrefExpired, METH_O, nullptr};
 
     ~PythonNativeObserver() override
     {

@@ -83,6 +83,8 @@ class InxGUI
     }
 
     void RecordCommand(rhi::CommandRecordingHandle command);
+    [[nodiscard]] bool HasPlatformWindows() const;
+    void PresentPlatformWindows();
     void PrepareRuntimeFontTextures();
     void Shutdown();
 

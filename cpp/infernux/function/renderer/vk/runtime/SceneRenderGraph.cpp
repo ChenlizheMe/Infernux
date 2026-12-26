@@ -1787,14 +1787,23 @@ void SceneRenderGraph::EnsureGraphBuilt()
         if (!resident) {
             bool ready = true;
             if (fullWorldOwned) {
-                for (const auto &draw : GetCachedShadowDrawCalls())
-                    if (draw.meshVertices && draw.meshIndices)
-                        ready &= m_backend->vkCore->PrepareObjectBuffers(draw);
+                ready = m_backend->vkCore->PrepareObjectBuffersBatch(GetCachedShadowDrawCalls());
             } else {
                 const SceneShadowMeshDemand demand(shadowFrame);
-                for (const auto &draw : GetCachedShadowDrawCalls())
-                    if (draw.meshVertices && draw.meshIndices && demand.Includes(draw))
-                        ready &= m_backend->vkCore->PrepareObjectBuffers(draw);
+                std::vector<const DrawCall *> demandedDraws;
+                const auto &shadowDraws = GetCachedShadowDrawCalls();
+                demandedDraws.reserve(shadowDraws.size());
+                bool hasLastObjectId = false;
+                uint64_t lastObjectId = 0;
+                for (const auto &draw : shadowDraws) {
+                    if ((hasLastObjectId && draw.objectId == lastObjectId) || !draw.meshVertices || !draw.meshIndices ||
+                        !demand.Includes(draw))
+                        continue;
+                    hasLastObjectId = true;
+                    lastObjectId = draw.objectId;
+                    demandedDraws.push_back(&draw);
+                }
+                ready = m_backend->vkCore->PrepareObjectBuffersPointersBatch(demandedDraws);
             }
             m_preparedShadowMeshIdentity = ready ? m_cachedShadowMeshIdentity : 0;
             m_preparedShadowSourceRevision = ready ? m_cachedShadowSourceRevision : 0;

@@ -1289,7 +1289,9 @@ bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
 
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain, bool poseOnly) const
 {
-    return domain.nativeBodyLayoutDirty ||
+    // A rejected GPU proposal has consumed the dirty bit but its replacement
+    // still has to be published before queries may reuse the previous layout.
+    return domain.nativeBodyLayoutDirty || domain.nativeNeedsLayout ||
            (!domain.gpuBodyCommands.empty() && !(poseOnly && CanDeferFixedForces(domain))) ||
            HasPendingSceneControl(domain);
 }
@@ -1359,6 +1361,8 @@ bool PhysicsWorld::PrepareInitialGpuFixed()
         ApplyCpuControl(domain);
         return true;
     }
+    if (!PollStartupGpuPrograms(true))
+        return false;
     if (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && !HasActiveParticipants())
         return true;
     const auto substeps = EngineConfig::Get().physicsCollisionSteps;

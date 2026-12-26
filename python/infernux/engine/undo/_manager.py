@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import uuid
 from typing import Callable, Optional, Union
 
@@ -675,6 +675,7 @@ class UndoManager:
                     else pending.entry.before_context
                 )
                 status = self._restore_context(
+                    pending.entry.action,
                     context,
                     "prepare_undo" if is_undo else "prepare_redo",
                 )
@@ -698,6 +699,7 @@ class UndoManager:
                     else pending.entry.after_context
                 )
                 status = self._restore_context(
+                    pending.entry.action,
                     context,
                     "undo_complete" if is_undo else "redo_complete",
                 )
@@ -729,6 +731,7 @@ class UndoManager:
                 else pending.entry.before_context
             )
             status = self._restore_context(
+                pending.entry.action,
                 original_context,
                 "undo_rollback" if is_undo else "redo_rollback",
             )
@@ -871,12 +874,39 @@ class UndoManager:
 
     def _restore_context(
         self,
+        action: UndoCommand,
         context: Optional[EditorContextSnapshot],
         phase: str,
     ) -> ContextRestoreStatus:
         if context is None or self._context_restorer is None:
             return ContextRestoreStatus.READY
         try:
+            from ._structural_commands import GlobalFocusCommand, GlobalSelectionCommand
+
+            # History retains document ownership, but incidental UI snapshots
+            # are not instructions to navigate. In particular, a focus entry
+            # has its scene selection stripped when the entry is recorded.
+            navigation = isinstance(action, (GlobalFocusCommand, GlobalSelectionCommand))
+            if navigation and phase in ("prepare_undo", "prepare_redo"):
+                # Navigation commands have no data to prepare. Visiting the
+                # departure tab or selection first can itself trigger edits.
+                return ContextRestoreStatus.READY
+            if navigation or action._is_property_edit:
+                live = self._capture_context()
+                if live is None:
+                    return ContextRestoreStatus.FAILED
+                if isinstance(action, GlobalFocusCommand):
+                    context = context.with_selection(live.selection)
+                else:
+                    owns_selection = action.before_selection_snapshot is not None
+                    context = replace(
+                        context,
+                        focus=live.focus,
+                        window=None,
+                        restore_focus=False,
+                        selection=context.selection if owns_selection else live.selection,
+                        document=None if navigation or action.uses_scene_world() else context.document,
+                    )
             result = self._context_restorer(context, phase)
             if isinstance(result, ContextRestoreStatus):
                 return result
@@ -908,9 +938,14 @@ class UndoManager:
         from infernux.lib import SceneManager
 
         runtime_world_id = SceneManager.instance()._current_runtime_world_id if cmd.uses_scene_world() and cmd.scene_world_ids() else 0
+        live_after_context = after_context
+        isolate_from_user_action = bool(getattr(cmd, "separates_history", False))
+        if self.is_user_action_active and isolate_from_user_action:
+            # The journal can only collapse a contiguous tail. Finish the
+            # outgoing edit before appending the navigation step.
+            self._group_user_action_entries(before_context)
         before_context = self._owned_context(before_context, scene_epochs)
         after_context = self._owned_context(after_context, scene_epochs)
-        isolate_from_user_action = bool(getattr(cmd, "separates_history", False))
         if self.is_user_action_active and not isolate_from_user_action:
             operation_id = self._user_action_id
             transaction_id = self._user_action_id
@@ -933,35 +968,19 @@ class UndoManager:
             return False
 
         if self.is_user_action_active and isolate_from_user_action:
-            # A focus transition observed before the command body starts is a
-            # separate action and becomes the context baseline for that body.
-            # Without this split, finishing the user_action would silently
-            # fold the panel switch into a graph/property mutation.
-            if not self._journal.operation_entries(self._user_action_id):
-                self._user_action_before_context = after_context or self._capture_context()
+            # Compare the rest of the gesture to the live baseline. The stored
+            # focus entry deliberately has no ownership of scene selections.
+            self._user_action_before_context = live_after_context or self._capture_context()
 
         self._fire_state_changed()
         return True
 
-    def _finish_user_action(self) -> None:
+    def _group_user_action_entries(self, after_context: Optional[EditorContextSnapshot]) -> bool:
         from infernux.engine.undo._base import CompoundCommand
-        from infernux.engine.undo._structural_commands import GlobalContextCommand
 
         operation_id = self._user_action_id
-        description = self._user_action_description
-        origin = self._user_action_origin
-        command_id = self._user_action_command_id
         before_context = self._user_action_before_context
-        operation_scene_epochs = self._user_action_scene_epochs
-        after_context = self._capture_context()
-        self._user_action_id = ""
-        self._user_action_description = ""
-        self._user_action_origin = ActionOrigin.USER
-        self._user_action_command_id = ""
-        self._user_action_before_context = None
-
         entries = self._journal.operation_entries(operation_id)
-        self._user_action_scene_epochs = ()
         if len(entries) == 1:
             if not entries[0].action.preserves_explicit_context:
                 entries[0].before_context = self._owned_context(before_context, entries[0].scene_epochs)
@@ -970,7 +989,7 @@ class UndoManager:
             scene_epochs = tuple({stamp for entry in entries for stamp in entry.scene_epochs})
             command = CompoundCommand(
                 [entry.action for entry in entries],
-                description=description,
+                description=self._user_action_description,
                 world_ids=[int(entry.runtime_world_id or 0) for entry in entries],
             )
             command.bind_operation_id(operation_id)
@@ -979,29 +998,53 @@ class UndoManager:
                 command,
                 before_context=self._owned_context(before_context, scene_epochs),
                 after_context=self._owned_context(after_context, scene_epochs),
-                origin=origin,
+                origin=self._user_action_origin,
                 transaction_id=operation_id,
-                command_id=command_id,
+                command_id=self._user_action_command_id,
             )
-        else:
-            before_scene = before_context.scene.stable_id if before_context is not None and before_context.scene is not None else ""
-            after_scene = after_context.scene.stable_id if after_context is not None and after_context.scene is not None else ""
-            if before_scene != after_scene or not self._scene_history.is_current(operation_scene_epochs):
-                # Scene navigation ends its context-only user intent. A panel
-                # focus change accompanying the handoff is not another action.
-                return
+        return bool(entries)
+
+    def _finish_user_action(self) -> None:
+        from infernux.engine.undo._structural_commands import GlobalContextCommand, GlobalSelectionCommand
+
+        operation_id = self._user_action_id
+        description = self._user_action_description
+        origin = self._user_action_origin
+        command_id = self._user_action_command_id
+        before_context = self._user_action_before_context
+        operation_scene_epochs = self._user_action_scene_epochs
+        after_context = self._capture_context()
+        grouped = self._group_user_action_entries(after_context)
+        self._user_action_id = ""
+        self._user_action_description = ""
+        self._user_action_origin = ActionOrigin.USER
+        self._user_action_command_id = ""
+        self._user_action_before_context = None
+        self._user_action_scene_epochs = ()
+
+        if grouped:
+            self._fire_state_changed()
+            return
+        before_scene = before_context.scene.stable_id if before_context is not None and before_context.scene is not None else ""
+        after_scene = after_context.scene.stable_id if after_context is not None and after_context.scene is not None else ""
+        if before_scene != after_scene or not self._scene_history.is_current(operation_scene_epochs):
+            # Scene navigation ends its context-only user intent. A panel
+            # focus change accompanying the handoff is not another action.
+            return
         if (
-            not entries
-            and origin is not ActionOrigin.EXTERNAL
+            origin is not ActionOrigin.EXTERNAL
             and before_context is not None
             and after_context is not None
             and before_context != after_context
         ):
-            command = GlobalContextCommand(
-                before_context,
-                after_context,
-                description=description,
-            )
+            if before_context.selection != after_context.selection and (
+                before_context.with_selection(after_context.selection) == after_context
+            ):
+                command = GlobalSelectionCommand(
+                    before_context.selection, after_context.selection, description=description,
+                )
+            else:
+                command = GlobalContextCommand(before_context, after_context, description=description)
             command.bind_operation_id(operation_id)
             self.record(
                 command,
@@ -1011,10 +1054,6 @@ class UndoManager:
                 before_context=before_context,
                 after_context=after_context,
             )
-            return
-
-        if entries:
-            self._fire_state_changed()
 
     @staticmethod
     def _scene_revision_target_for_world(world_id: int = 0):

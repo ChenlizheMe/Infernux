@@ -58,6 +58,7 @@ class EditorContextSnapshot:
     document: Optional[DocumentLocator] = None
     window: Optional[WindowLocator] = None
     scene: Optional[DocumentLocator] = None
+    restore_focus: bool = True
 
     def for_scene_owners(self, owners: frozenset[str]) -> "EditorContextSnapshot":
         """Keep only scene context whose lifetime the recorded action owns."""
@@ -77,13 +78,7 @@ class EditorContextSnapshot:
     def with_selection(self, selection: SelectionSnapshot) -> "EditorContextSnapshot":
         if not isinstance(selection, SelectionSnapshot):
             raise TypeError("editor context selection must be a SelectionSnapshot")
-        return EditorContextSnapshot(
-            self.focus,
-            selection,
-            self.document,
-            self.window,
-            self.scene,
-        )
+        return replace(self, selection=selection)
 
 
 @dataclass(slots=True)

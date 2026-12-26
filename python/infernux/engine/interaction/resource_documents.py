@@ -351,6 +351,8 @@ class EditableResourceDocumentController:
 
     def poll_pending_writes(self) -> int:
         """Publish save points only after the underlying IO ticket completes."""
+        if not self._pending_writes:
+            return 0
         registry = DocumentRegistry.instance()
         completed = 0
         for key, pending in tuple(self._pending_writes.items()):

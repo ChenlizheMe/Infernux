@@ -500,6 +500,7 @@ class SceneManager
     uint64_t m_runtimeFrameSource = 0;
     uint64_t m_runtimeRetirementSource = 0;
     uint64_t m_runtimeContinuationNanoseconds = 0;
+    mutable uint64_t m_lastRenderExtractionOpportunity = 0;
     double m_runtimeFramePeriod = 0;
     double m_runtimeFrameNow = 0;
     bool m_runtimeFrameVSync = false;

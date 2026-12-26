@@ -570,6 +570,25 @@ bool DocumentStore::IsCurrentDiskSelfWrite(const std::string &path) const
 {
     if (path.empty())
         return false;
+    const std::string lexicalKey = LexicalFilesystemPathKey(path);
+    {
+        std::unique_lock lock(m_mutex);
+        if (m_history.empty())
+            return false;
+        const auto hasSelfWrites = [&](const std::string &key) {
+            const auto it = m_history.find(key);
+            return it != m_history.end() && it->second.selfWriteCount > 0;
+        };
+        if (!hasSelfWrites(lexicalKey)) {
+            lock.unlock();
+            const std::string resolvedKey = FilesystemPathKey(path);
+            if (resolvedKey == lexicalKey)
+                return false;
+            lock.lock();
+            if (!hasSelfWrites(resolvedKey))
+                return false;
+        }
+    }
     try {
         const auto current = CaptureFileState(path);
         return current.exists && MatchesRecentSelfWrite(path, current);
@@ -582,14 +601,23 @@ bool DocumentStore::HasInFlightWrite(const std::string &path) const
 {
     if (path.empty())
         return false;
-    const std::string resolvedKey = FilesystemPathKey(path);
     const std::string lexicalKey = LexicalFilesystemPathKey(path);
-    std::lock_guard lock(m_mutex);
     const auto activeOrPending = [&](const std::string &key) {
         const auto found = m_paths.find(key);
         return found != m_paths.end() && (found->second.active.has_value() || found->second.pending.has_value());
     };
-    return activeOrPending(resolvedKey) || (lexicalKey != resolvedKey && activeOrPending(lexicalKey));
+    {
+        std::unique_lock lock(m_mutex);
+        if (m_paths.empty())
+            return false;
+        if (activeOrPending(lexicalKey))
+            return true;
+    }
+    const std::string resolvedKey = FilesystemPathKey(path);
+    if (resolvedKey == lexicalKey)
+        return false;
+    std::lock_guard lock(m_mutex);
+    return activeOrPending(resolvedKey);
 }
 
 void DocumentStore::RecordSelfWriteState(const std::string &path, const DocumentFileState &state)

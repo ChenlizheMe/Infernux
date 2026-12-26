@@ -122,57 +122,30 @@ MaterialUBO::~MaterialUBO()
     Destroy();
 }
 
-bool MaterialUBO::Create(VmaAllocator allocator, VkDevice device, const MaterialUBOLayout &layout)
+bool MaterialUBO::Create(VmaAllocator allocator, VkDevice device, const MaterialUBOLayout &layout,
+                         std::shared_ptr<MaterialUboBufferPool> pool)
 {
     m_allocator = allocator;
     m_device = device;
     m_layout = layout;
     m_size = layout.size;
     m_uniformLayout = MaterialUniformLayout(layout.members);
+    m_pool = std::move(pool);
 
     if (m_size == 0) {
         INXLOG_WARN("Creating MaterialUBO with size 0");
         return true;
     }
 
-    // Create buffer via VMA
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = m_size;
-    bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    VmaAllocationCreateInfo allocCreateInfo{};
-    allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
-    allocCreateInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    allocCreateInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
-    VmaAllocationInfo allocInfo{};
-    VkResult result = vmaCreateBuffer(allocator, &bufferInfo, &allocCreateInfo, &m_buffer, &m_allocation, &allocInfo);
-    if (result != VK_SUCCESS) {
-        INXLOG_ERROR("Failed to create material UBO buffer via VMA");
-        return false;
-    }
-
-    m_mappedData = allocInfo.pMappedData;
-
-    // Zero-initialize
-    std::memset(m_mappedData, 0, m_size);
-
-    return true;
+    return MaterialUboBufferPool::AcquireOrCreate(m_pool, allocator, m_size, m_buffer, m_allocation, m_mappedData);
 }
 
 void MaterialUBO::Destroy()
 {
-    if (m_buffer != VK_NULL_HANDLE && m_allocator != VK_NULL_HANDLE) {
-        m_mappedData = nullptr;
-        vmaDestroyBuffer(m_allocator, m_buffer, m_allocation);
-        m_buffer = VK_NULL_HANDLE;
-        m_allocation = VK_NULL_HANDLE;
-    }
-
-    m_allocator = VK_NULL_HANDLE;
-    m_device = VK_NULL_HANDLE;
+    MaterialUboBufferPool::ReleaseOrDestroy(m_pool, m_allocator, m_buffer, m_allocation, m_mappedData, m_size);
+    m_pool.reset();
+    m_allocator = {};
+    m_device = {};
     m_uniformLayout = {};
 }
 
@@ -232,11 +205,15 @@ void MaterialDescriptorManager::Initialize(VmaAllocator allocator, VkDevice devi
     m_device = device;
     m_physicalDevice = physicalDevice;
     m_descriptorManager = descriptorManager;
+    m_uboPool = std::make_shared<MaterialUboBufferPool>(allocator);
 }
 
 void MaterialDescriptorManager::Shutdown()
 {
+    if (m_uboPool)
+        m_uboPool->Shutdown();
     Clear();
+    m_uboPool.reset();
 
     // Default bindings participate in the same revisioned texture publication
     // ownership as material bindings. Release them explicitly while the RHI
@@ -436,7 +413,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
     const MaterialUBOLayout *uboLayout = program.GetMaterialUBOLayout();
     if (uboLayout != nullptr && uboLayout->size > 0) {
         matDescSet->materialUBO = std::make_unique<MaterialUBO>();
-        if (!matDescSet->materialUBO->Create(m_vmaAllocator, m_device, *uboLayout)) {
+        if (!matDescSet->materialUBO->Create(m_vmaAllocator, m_device, *uboLayout, m_uboPool)) {
             INXLOG_ERROR("Failed to create material UBO for: ", materialName);
         } else {
             // Update UBO with current material values
@@ -448,7 +425,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
     const MaterialUBOLayout *vertUboLayout = program.GetVertexMaterialUBOLayout();
     if (vertUboLayout != nullptr && vertUboLayout->size > 0) {
         matDescSet->vertexMaterialUBO = std::make_unique<MaterialUBO>();
-        if (!matDescSet->vertexMaterialUBO->Create(m_vmaAllocator, m_device, *vertUboLayout)) {
+        if (!matDescSet->vertexMaterialUBO->Create(m_vmaAllocator, m_device, *vertUboLayout, m_uboPool)) {
             INXLOG_ERROR("Failed to create vertex material UBO for: ", materialName);
         } else {
             matDescSet->vertexMaterialUBO->Update(material);
@@ -464,7 +441,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
             textureIndexLayout.size = ShaderProgram::MaterialTextureIndexCapacity * sizeof(uint32_t);
         }
         matDescSet->textureIndexUBO = std::make_unique<MaterialUBO>();
-        if (!matDescSet->textureIndexUBO->Create(m_vmaAllocator, m_device, textureIndexLayout)) {
+        if (!matDescSet->textureIndexUBO->Create(m_vmaAllocator, m_device, textureIndexLayout, m_uboPool)) {
             INXLOG_ERROR("Failed to create bindless texture-index UBO for: ", materialName);
             matDescSet->textureIndexUBO.reset();
         }
@@ -692,7 +669,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateRendererDescriptorS
 
     if (const auto *materialLayout = baseProgram->GetMaterialUBOLayout(); materialLayout && materialLayout->size > 0) {
         descriptor->materialUBO = std::make_unique<MaterialUBO>();
-        if (!descriptor->materialUBO->Create(m_vmaAllocator, m_device, *materialLayout)) {
+        if (!descriptor->materialUBO->Create(m_vmaAllocator, m_device, *materialLayout, m_uboPool)) {
             RetireDescriptorSet(std::shared_ptr<MaterialDescriptorSet>(std::move(descriptor)));
             return nullptr;
         }
@@ -701,7 +678,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateRendererDescriptorS
     }
     if (const auto *vertexLayout = baseProgram->GetVertexMaterialUBOLayout(); vertexLayout && vertexLayout->size > 0) {
         descriptor->vertexMaterialUBO = std::make_unique<MaterialUBO>();
-        if (!descriptor->vertexMaterialUBO->Create(m_vmaAllocator, m_device, *vertexLayout)) {
+        if (!descriptor->vertexMaterialUBO->Create(m_vmaAllocator, m_device, *vertexLayout, m_uboPool)) {
             RetireDescriptorSet(std::shared_ptr<MaterialDescriptorSet>(std::move(descriptor)));
             return nullptr;
         }
@@ -787,7 +764,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateRendererDescriptorS
             indexLayout.size = ShaderProgram::MaterialTextureIndexCapacity * sizeof(uint32_t);
         }
         descriptor->textureIndexUBO = std::make_unique<MaterialUBO>();
-        if (!descriptor->textureIndexUBO->Create(m_vmaAllocator, m_device, indexLayout)) {
+        if (!descriptor->textureIndexUBO->Create(m_vmaAllocator, m_device, indexLayout, m_uboPool)) {
             RetireDescriptorSet(std::shared_ptr<MaterialDescriptorSet>(std::move(descriptor)));
             return nullptr;
         }
@@ -962,7 +939,7 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
         if (!material || !current)
             return true;
         replacement = std::make_unique<MaterialUBO>();
-        if (!replacement->Create(m_vmaAllocator, m_device, current->GetLayout()))
+        if (!replacement->Create(m_vmaAllocator, m_device, current->GetLayout(), m_uboPool))
             return false;
         replacement->Update(*material);
         return true;
@@ -991,7 +968,8 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
     std::vector<rhi::ResourceIndex> replacementTextureIndices;
     if (textureBindingsChanged && descriptorSet.textureIndexUBO) {
         replacementTextureIndexUBO = std::make_unique<MaterialUBO>();
-        if (!replacementTextureIndexUBO->Create(m_vmaAllocator, m_device, descriptorSet.textureIndexUBO->GetLayout())) {
+        if (!replacementTextureIndexUBO->Create(m_vmaAllocator, m_device, descriptorSet.textureIndexUBO->GetLayout(),
+                                                m_uboPool)) {
             m_descriptorManager->Retire(replacement);
             return false;
         }
@@ -1345,6 +1323,13 @@ void MaterialDescriptorManager::Clear()
     m_rendererDescriptorSets.clear();
     // All handles are now invalid — clear the live-handle tracking set.
     m_liveDescriptorHandles.clear();
+    FlushPooledUboBuffers();
+}
+
+void MaterialDescriptorManager::FlushPooledUboBuffers() noexcept
+{
+    if (m_uboPool)
+        m_uboPool->Flush();
 }
 
 void MaterialDescriptorManager::SetDefaultTexture(VkImageView imageView, VkSampler sampler,

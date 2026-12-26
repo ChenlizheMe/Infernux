@@ -18,6 +18,7 @@
 #include "PhysicsDomain.h"
 #include "PhysicsECSStore.h"
 #include "PhysicsShapeAuthoring.h"
+#include "PhysicsWorld.h"
 #include "core/config/EngineConfig.h"
 #include "inxphygpu/InxPhyGpuSceneModel.h"
 
@@ -104,6 +105,13 @@ void PhysicsActorPublication::ConsumeInitialVelocities(PhysicsActorHandle handle
 
 namespace
 {
+const JPH::RefConst<JPH::Shape> &SharedEmptyShape()
+{
+    (void)PhysicsWorld::Instance();
+    static const JPH::RefConst<JPH::Shape> s_empty(new JPH::EmptyShape());
+    return s_empty;
+}
+
 const Rigidbody *ActiveRigidbody(const PhysicsActorData &actor)
 {
     return actor.rigidbody && actor.rigidbody->IsEnabled() ? actor.rigidbody : nullptr;
@@ -158,7 +166,7 @@ JPH::RefConst<JPH::Shape> BuildShape(const PhysicsActorData &actor, const Rigidb
 
     JPH::RefConst<JPH::Shape> shape;
     if (childShapes.empty()) {
-        shape = new JPH::EmptyShape();
+        shape = SharedEmptyShape();
     } else if (childShapes.size() == 1) {
         shape = childShapes.front().second;
     } else {

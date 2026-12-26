@@ -40,18 +40,39 @@ class Mesh(ResourceProxy):
         name: str = "Mesh",
     ) -> "Mesh":
         """Create and populate a transient Mesh from NumPy-compatible arrays."""
-        mesh = Mesh.create(name)
-        mesh.set_data(
+        native = AssetRegistry.instance().create_runtime_mesh_from_data(
+            name,
             positions,
             indices,
-            normals=normals,
-            uvs=uvs,
-            tangents=tangents,
-            colors=colors,
-            submeshes=submeshes,
-            material_slots=material_slots,
+            normals,
+            uvs,
+            tangents,
+            colors,
+            None if submeshes is None else list(submeshes),
+            list(material_slots),
         )
-        return mesh
+        return Mesh(native)
+
+    @staticmethod
+    def from_data_batch(specs: Iterable[Mapping[str, Any]]) -> list["Mesh"]:
+        """Create and populate a batch of transient Meshes with parallel geometry derivation.
+
+        Each mapping in *specs* accepts ``indices`` together with either
+        ``positions`` (or ``interleaved_vertices`` shaped ``(N, 8)`` containing
+        ``[x, y, z, nx, ny, nz, u, v]``), and optional ``normals``, ``uvs``,
+        ``tangents``, ``colors``, ``submeshes``, ``material_slots``, ``name``.
+        """
+        natives = AssetRegistry.instance().create_runtime_meshes_from_data(
+            [spec if isinstance(spec, dict) else dict(spec) for spec in specs]
+        )
+        return [Mesh(native) for native in natives]
+
+    @staticmethod
+    def destroy_batch(meshes: Iterable[Mesh | str]) -> None:
+        """Destroy a batch of transient Meshes in one native call."""
+        guids = [m if isinstance(m, str) else m.guid for m in meshes]
+        if guids:
+            AssetRegistry.instance().destroy_runtime_meshes(guids)
 
     @staticmethod
     def load(path: str) -> Optional["Mesh"]:

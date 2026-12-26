@@ -24,13 +24,13 @@ def manager_with_package(tmp_path):
 def test_preload_reuses_file_projection_until_registry_external_revision_changes(tmp_path, monkeypatch):
     manager = manager_with_package(tmp_path)
     observed = []
-    original_key = preload.path_key
+    original_key = preload.script_path_key
 
     def observe(path):
         observed.append(path)
         return original_key(path)
 
-    monkeypatch.setattr(preload, "path_key", observe)
+    monkeypatch.setattr(preload, "script_path_key", observe)
     initial = manager._package_file_records()
     assert len(initial) == 2 and len(observed) == 2
     assert manager._package_file_records() is initial and len(observed) == 2

@@ -1,12 +1,11 @@
 SVG rasterization uses LunaSVG and its bundled PlutoVG.
 Source: https://github.com/sammycage/lunasvg
 Maintained fork: https://github.com/InfernuxEngine/lunasvg_for_infernux (infernux-support)
-Pinned revision: 83c58df8103dc7dca423dfd824992af94d49bed6
+Pinned revision: a10e8c2bdaaa0403bbc42a0267cef86ad7552776
 Both projects use the MIT license in LunaSVG-PlutoVG.txt.
 
-Infernux compiles a generated copy of LunaSVG's svgelement.cpp which disables
-external filesystem image hrefs. Embedded data images remain supported.
-All other renderer sources are unchanged.
+The Infernux fork limits SVG image references to embedded data images.
+External filesystem image references are ignored.
 
 PlutoVG contains code from the FreeType project. This software is based in
 part on the work of the FreeType Team (https://www.freetype.org).

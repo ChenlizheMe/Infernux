@@ -24,6 +24,7 @@
 #include <fstream>
 #include <mutex>
 #include <new>
+#include <utility>
 
 namespace infernux::vk
 {
@@ -557,11 +558,20 @@ bool MeetsVulkanDeviceRequirements(const VulkanCapabilityProbeData &probe, bool 
 const VulkanPhysicalDeviceCandidate *
 SelectVulkanPhysicalDevice(const std::vector<VulkanPhysicalDeviceCandidate> &candidates, bool rendering) noexcept
 {
+    // An integrated GPU can expose a large fraction of system RAM as a
+    // device-local heap. Compare memory-based scores only within a tier.
+    const auto rank = [](const VulkanPhysicalDeviceCandidate &candidate) {
+        const auto type = candidate.probe.properties.deviceType;
+        const int tier = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 2
+                         : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1
+                                                                          : 0;
+        return std::pair{tier, candidate.score};
+    };
     const VulkanPhysicalDeviceCandidate *best = nullptr;
     for (const auto &candidate : candidates) {
         if (candidate.device == VK_NULL_HANDLE || !MeetsVulkanDeviceRequirements(candidate.probe, rendering))
             continue;
-        if (best == nullptr || candidate.score > best->score)
+        if (best == nullptr || rank(candidate) > rank(*best))
             best = &candidate;
     }
     return best;

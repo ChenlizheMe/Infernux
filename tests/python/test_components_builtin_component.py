@@ -24,6 +24,7 @@ class DemoCpp:
 
     def __init__(self):
         self.component_id = 42
+        self._runtime_world_id = 0
         self._preparation_ready = True
         self.execution_order = 0
         self.enabled = True
@@ -404,7 +405,7 @@ class TestBuiltinComponent:
 
 
 class TestInxComponentSceneMutation:
-    def test_prefab_instantiate_structure_bump_keeps_script_game_object(self, monkeypatch):
+    def test_prefab_instantiate_structure_bump_keeps_script_game_object(self, monkeypatch, request):
         """Ordinary scene mutations must not unbind user scripts before start().
 
         Prefab instantiate / activate bumps Scene.structure_version.  That
@@ -420,7 +421,6 @@ class TestInxComponentSceneMutation:
                 self.seen_id = int(self.game_object.id)
 
         class _Scene:
-            _runtime_world_id = 0  # Explicit unbound native-owner double.
             structure_version = 4
 
             def _resolve_native_component(self, _handle, _owner):
@@ -448,6 +448,7 @@ class TestInxComponentSceneMutation:
         )
 
         probe = CoinStartProbe()
+        request.addfinalizer(probe._invalidate_native_binding)
         probe._bind_native_component(cpp, game_object)
         scene.structure_version += 1
 

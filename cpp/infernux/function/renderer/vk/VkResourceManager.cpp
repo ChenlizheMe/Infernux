@@ -129,6 +129,78 @@ VkResult WaitForFencePumpingEvents(VkDevice device, VkFence fence)
 // Constructor / Destructor / Move
 // ============================================================================
 
+struct BatchedBufferUploadSubmission
+{
+    rhi::SubmissionTicket upload{};
+    std::shared_ptr<GraphicsSubmissionTicket> graphicsSubmission;
+    std::vector<std::shared_ptr<VkBufferHandle>> stagingSlabs;
+    std::vector<std::shared_ptr<BufferUploadTicket>> tickets;
+    VkDeviceSize totalBytes = 0;
+    GpuWorkReceipt work;
+    bool complete = false;
+};
+
+struct VkResourceManager::ActiveBufferUploadBatch
+{
+    FrameWorkOwner *owner = nullptr;
+    VkDeviceSize slabBytesHint = 256 * 1024;
+    std::shared_ptr<BatchedBufferUploadSubmission> submission;
+    std::shared_ptr<VkBufferHandle> currentSlab;
+    void *currentSlabMapped = nullptr;
+    VkDeviceSize currentSlabOffset = 0;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    std::vector<VkBufferMemoryBarrier> pendingBarriers;
+    VkDeviceSize totalBytes = 0;
+    uint64_t predictedGpuNs = 0;
+    uint64_t maxTicketLastExecutionNs = 0;
+};
+
+VkResourceManager::BufferUploadBatchScope::BufferUploadBatchScope(VkResourceManager &manager, FrameWorkOwner *owner,
+                                                                  VkDeviceSize slabBytesHint)
+    : m_manager(&manager)
+{
+    if (manager.m_activeBufferUploadBatch) {
+        if (manager.m_activeBufferUploadBatch->owner == owner)
+            return;
+        manager.FlushBufferUploadBatch();
+    }
+    manager.BeginBufferUploadBatch(owner, slabBytesHint);
+    m_ownsBatch = true;
+}
+
+VkResourceManager::BufferUploadBatchScope::BufferUploadBatchScope(BufferUploadBatchScope &&other) noexcept
+    : m_manager(std::exchange(other.m_manager, nullptr)), m_ownsBatch(std::exchange(other.m_ownsBatch, false))
+{
+}
+
+VkResourceManager::BufferUploadBatchScope::~BufferUploadBatchScope() noexcept
+{
+    if (!m_ownsBatch || !m_manager)
+        return;
+    try {
+        m_manager->FlushBufferUploadBatch();
+    } catch (const std::exception &error) {
+        INXLOG_ERROR("Failed to flush GPU buffer upload batch: ", error.what());
+    } catch (...) {
+        INXLOG_ERROR("Failed to flush GPU buffer upload batch");
+    }
+}
+
+void VkResourceManager::BufferUploadBatchScope::Flush()
+{
+    if (!m_ownsBatch || !m_manager)
+        return;
+    m_manager->FlushBufferUploadBatch();
+}
+
+VkResourceManager::BufferUploadBatchScope VkResourceManager::OpenUploadBatchScope(FrameWorkOwner *owner,
+                                                                                  VkDeviceSize slabBytesHint)
+{
+    return BufferUploadBatchScope(*this, owner, slabBytesHint);
+}
+
+VkResourceManager::VkResourceManager() = default;
+
 VkResourceManager::~VkResourceManager()
 {
     Destroy();
@@ -268,14 +340,26 @@ void VkResourceManager::Destroy() noexcept
                 std::terminate();
         }
     }
+    AbandonActiveBufferUploadBatch();
     DrainBufferUploads();
     DrainAsyncGraphicsSubmissions();
     DrainImageReadbacks();
     // Device idle or loss proves resources are no longer executing, even if a
     // failed fence poll could not publish successful completion to a ticket.
+    for (const auto &batch : m_pendingBatchedBufferUploads) {
+        if (!batch)
+            continue;
+        batch->work.timestamps.reset();
+        batch->work.owner = nullptr;
+        batch->stagingSlabs.clear();
+        batch->tickets.clear();
+    }
+    m_pendingBatchedBufferUploads.clear();
     for (const auto &ticket : m_pendingBufferUploads) {
         ticket->m_work.timestamps.reset();
         ticket->m_work.owner = nullptr;
+        ticket->m_batchSubmission.reset();
+        ticket->m_batchedStagingBytes = 0;
     }
     m_pendingBufferUploads.clear();
     for (const auto &ticket : m_pendingTextureUploads) {
@@ -477,13 +561,260 @@ VkDeviceSize VkResourceManager::PlanBufferUploadBlock(const BufferUploadTicket &
 {
     if (ticket.IsPending() || ticket.m_submittedBytes == ticket.m_size)
         return 0;
-    auto bytes = (std::min)({ticket.m_size - ticket.m_submittedBytes, rhi::MaxPooledUploadStagingClass,
-                             owner.ResourceRemaining(FrameWorkResource::Transfer)});
+    const auto *batch = (m_activeBufferUploadBatch && m_activeBufferUploadBatch->owner == &owner)
+                            ? m_activeBufferUploadBatch.get()
+                            : nullptr;
+    const VkDeviceSize batchBytes = batch ? batch->totalBytes : 0;
+    const VkDeviceSize ownerRemaining = owner.ResourceRemaining(FrameWorkResource::Transfer);
+    if (batchBytes > 0 && ownerRemaining <= batchBytes)
+        return 0;
+    const VkDeviceSize availableTransfer = ownerRemaining > batchBytes ? ownerRemaining - batchBytes : 0;
+    auto bytes =
+        (std::min)({ticket.m_size - ticket.m_submittedBytes, rhi::MaxPooledUploadStagingClass, availableTransfer});
     bytes -= bytes % unit;
-    if (!bytes)
+    if (!bytes) {
+        if (batchBytes > 0)
+            return 0;
         bytes = unit;
+    }
+    if (batchBytes > 0) {
+        const VkDeviceSize nextTotalBytes = batchBytes + bytes;
+        const uint64_t nextMaxLast =
+            (std::max)(batch->maxTicketLastExecutionNs, ticket.m_work.lastExecutionNanoseconds);
+        const uint64_t nextPrediction = (std::max)(nextMaxLast, m_bufferUploadCosts.Predict(nextTotalBytes));
+        return CanPrepareGpuWork(&owner, nextPrediction, nextTotalBytes, false) ? bytes : 0;
+    }
     const auto prediction = (std::max)(ticket.m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
     return CanPrepareGpuWork(&owner, prediction, bytes, bytes == unit) ? bytes : 0;
+}
+
+void VkResourceManager::BeginBufferUploadBatch(FrameWorkOwner *owner, VkDeviceSize slabBytesHint)
+{
+    auto batch = std::make_unique<ActiveBufferUploadBatch>();
+    batch->owner = owner;
+    batch->slabBytesHint = (std::clamp)(slabBytesHint, VkDeviceSize{rhi::MinUploadStagingClass},
+                                        VkDeviceSize{rhi::MaxPooledUploadStagingClass});
+    m_activeBufferUploadBatch = std::move(batch);
+}
+
+void VkResourceManager::AbandonActiveBufferUploadBatch() noexcept
+{
+    if (!m_activeBufferUploadBatch)
+        return;
+    auto batch = std::move(m_activeBufferUploadBatch);
+    if (batch->currentSlab && batch->currentSlabMapped) {
+        batch->currentSlab->Unmap();
+        batch->currentSlabMapped = nullptr;
+    }
+    if (batch->commands != VK_NULL_HANDLE && !m_asyncTransfer)
+        DiscardSingleTimeCommands(batch->commands);
+    if (batch->submission) {
+        // Recording reserves bytes before queue submission. Keep earlier completed blocks intact.
+        for (const auto &ticket : batch->submission->tickets) {
+            ticket->m_submittedBytes = ticket->m_completedBytes;
+            ticket->m_batchedStagingBytes = 0;
+            ticket->m_batchSubmission.reset();
+            if (!ticket->m_completedBytes) {
+                ticket->m_async = false;
+                ticket->m_work.useTransfer = false;
+            }
+        }
+        batch->submission->work.timestamps.reset();
+        batch->submission->work.owner = nullptr;
+        for (auto &slab : batch->submission->stagingSlabs) {
+            if (m_rhiDevice && slab)
+                m_rhiDevice->RecycleStagingBuffer(std::move(slab));
+        }
+        batch->submission->stagingSlabs.clear();
+        batch->submission->tickets.clear();
+    }
+}
+
+void VkResourceManager::FlushBufferUploadBatch()
+try {
+    auto *batch = m_activeBufferUploadBatch.get();
+    if (!batch)
+        return;
+    if (!batch->submission || batch->submission->tickets.empty()) {
+        AbandonActiveBufferUploadBatch();
+        return;
+    }
+    if (batch->currentSlab && batch->currentSlabMapped) {
+        batch->currentSlab->Unmap();
+        batch->currentSlabMapped = nullptr;
+    }
+
+    if (!batch->pendingBarriers.empty()) {
+        const bool transferOnly = m_asyncTransfer && m_asyncTransfer->GetQueueFamily() != m_graphicsQueueFamily;
+        vkCmdPipelineBarrier(batch->commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             transferOnly ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                             nullptr, static_cast<uint32_t>(batch->pendingBarriers.size()),
+                             batch->pendingBarriers.data(), 0, nullptr);
+        batch->pendingBarriers.clear();
+    }
+
+    batch->submission->totalBytes = batch->totalBytes;
+    batch->submission->work.transferBytes = batch->totalBytes;
+    batch->submission->work.predictedExecutionNanoseconds = batch->predictedGpuNs;
+    FinishGpuWork(batch->submission->work, batch->commands);
+
+    if (m_pendingBufferUploads.size() + batch->submission->tickets.size() > m_pendingBufferUploads.capacity()) {
+        m_pendingBufferUploads.reserve((std::max)(m_pendingBufferUploads.size() + batch->submission->tickets.size(),
+                                                  m_pendingBufferUploads.capacity() * 2));
+    }
+    if (m_pendingBatchedBufferUploads.size() == m_pendingBatchedBufferUploads.capacity()) {
+        m_pendingBatchedBufferUploads.reserve((std::max)(size_t{4}, m_pendingBatchedBufferUploads.capacity() * 2));
+    }
+
+    // Both End paths take ownership even when submission fails. Build the callback before handing off.
+    if (m_asyncTransfer) {
+        const auto upload = m_asyncTransfer->EndAsync(std::exchange(batch->commands, VK_NULL_HANDLE));
+        if (!upload.IsValid())
+            throw std::runtime_error("failed to submit batched GPU buffer upload");
+        batch->submission->upload = upload;
+        for (const auto &ticket : batch->submission->tickets) {
+            ticket->m_upload = upload;
+            ticket->m_destination->m_uploadSubmission = upload;
+        }
+    } else {
+        std::function<void()> release = [slabs = batch->submission->stagingSlabs,
+                                         tickets = batch->submission->tickets]() mutable {
+            slabs.clear();
+            tickets.clear();
+        };
+        auto graphicsSub =
+            EndSingleTimeCommandsAsync(std::exchange(batch->commands, VK_NULL_HANDLE), std::move(release));
+        batch->submission->graphicsSubmission = graphicsSub;
+        for (const auto &ticket : batch->submission->tickets) {
+            ticket->m_graphicsSubmission = graphicsSub;
+            ticket->m_destination->m_uploadSubmission = graphicsSub->m_submission;
+        }
+    }
+
+    for (const auto &ticket : batch->submission->tickets)
+        m_pendingBufferUploads.push_back(ticket);
+    m_pendingBatchedBufferUploads.push_back(std::move(batch->submission));
+    m_activeBufferUploadBatch.reset();
+    AdmitGpuWork(m_pendingBatchedBufferUploads.back()->work);
+    ++m_bufferUploadSubmissionCount;
+} catch (...) {
+    AbandonActiveBufferUploadBatch();
+    throw;
+}
+
+bool VkResourceManager::AppendBatchedBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, const void *data,
+                                                  VkDeviceSize bytes, FrameWorkOwner *owner, bool indivisible,
+                                                  VkDeviceSize splitUnit, bool packIndex16,
+                                                  std::initializer_list<BufferUploadTicket *> pairedDestinations)
+{
+    auto &batch = *m_activeBufferUploadBatch;
+    const bool firstInBatch = !batch.submission || batch.submission->tickets.empty();
+    const VkDeviceSize nextTotalBytes = batch.totalBytes + bytes;
+    const uint64_t nextMaxLast = (std::max)(batch.maxTicketLastExecutionNs, ticket->m_work.lastExecutionNanoseconds);
+    const uint64_t nextPrediction = (std::max)(nextMaxLast, m_bufferUploadCosts.Predict(nextTotalBytes));
+    if (ticket->IsPending() || !CanPrepareGpuWork(owner, nextPrediction, nextTotalBytes, firstInBatch && indivisible))
+        return false;
+
+    if (!PrepareBufferUploadDestinations(*ticket, pairedDestinations, owner != nullptr)) {
+        if (!owner)
+            throw std::runtime_error("failed to allocate GPU upload destination buffer");
+        return false;
+    }
+
+    constexpr VkDeviceSize kSliceAlignment = 16;
+    const auto alignUp = [](VkDeviceSize value, VkDeviceSize alignment) noexcept {
+        return (value + alignment - 1) & ~(alignment - 1);
+    };
+
+    VkDeviceSize sliceOffset = batch.currentSlab ? alignUp(batch.currentSlabOffset, kSliceAlignment) : 0;
+    if (!batch.currentSlab || sliceOffset > batch.currentSlab->GetSize() ||
+        bytes > batch.currentSlab->GetSize() - sliceOffset) {
+        if (batch.currentSlab && batch.currentSlabMapped) {
+            batch.currentSlab->Unmap();
+            batch.currentSlabMapped = nullptr;
+        }
+        VkDeviceSize desiredSlabBytes = (std::max)(bytes, batch.slabBytesHint);
+        if (owner && desiredSlabBytes > bytes) {
+            const VkDeviceSize ownerRem = owner->ResourceRemaining(FrameWorkResource::Transfer);
+            const VkDeviceSize remAfterBatch = ownerRem > batch.totalBytes ? ownerRem - batch.totalBytes : bytes;
+            desiredSlabBytes = (std::max)(bytes, (std::min)(desiredSlabBytes, remAfterBatch));
+        }
+        auto slab = m_rhiDevice->AcquireStagingBuffer(desiredSlabBytes, owner != nullptr);
+        if (!slab && desiredSlabBytes > bytes)
+            slab = m_rhiDevice->AcquireStagingBuffer(bytes, owner != nullptr);
+        while (!slab) {
+            if (!owner)
+                throw std::runtime_error("failed to allocate GPU upload staging buffer");
+            if (!firstInBatch || !splitUnit)
+                return false;
+            bytes = SmallerStagingBlock(bytes, bytes, splitUnit);
+            if (!bytes)
+                return false;
+            slab = m_rhiDevice->AcquireStagingBuffer(bytes, true);
+        }
+        void *mapped = slab->Map();
+        if (!mapped) {
+            m_rhiDevice->RecycleStagingBuffer(std::move(slab));
+            throw std::runtime_error("failed to map GPU upload staging slab");
+        }
+        if (!batch.submission)
+            batch.submission = std::make_shared<BatchedBufferUploadSubmission>();
+        batch.submission->stagingSlabs.push_back(slab);
+        batch.currentSlab = std::move(slab);
+        batch.currentSlabMapped = mapped;
+        batch.currentSlabOffset = 0;
+        sliceOffset = 0;
+    }
+
+    if (firstInBatch) {
+        if (!batch.submission)
+            batch.submission = std::make_shared<BatchedBufferUploadSubmission>();
+        PrepareGpuWork(batch.submission->work, owner, 0, bool(m_asyncTransfer), 0);
+        batch.commands = m_asyncTransfer ? m_asyncTransfer->Begin() : BeginSingleTimeCommands();
+        if (batch.commands == VK_NULL_HANDLE)
+            throw std::runtime_error("failed to begin batched GPU buffer upload");
+        BeginGpuWork(batch.submission->work, batch.commands, "buffer.upload.batch");
+    }
+
+    auto *dstBytes = static_cast<std::byte *>(batch.currentSlabMapped) + sliceOffset;
+    if (packIndex16) {
+        auto *mapped16 = reinterpret_cast<uint16_t *>(dstBytes);
+        const auto *indices = static_cast<const uint32_t *>(data);
+        const size_t indexCount = static_cast<size_t>(bytes / sizeof(uint16_t));
+        for (size_t i = 0; i < indexCount; ++i)
+            mapped16[i] = static_cast<uint16_t>(indices[i]);
+    } else {
+        std::memcpy(dstBytes, data, static_cast<size_t>(bytes));
+    }
+    batch.currentSlabOffset = sliceOffset + bytes;
+
+    const VkBufferCopy copy{sliceOffset, ticket->m_submittedBytes, bytes};
+    vkCmdCopyBuffer(batch.commands, batch.currentSlab->GetBuffer(), ticket->m_destination->GetBuffer(), 1, &copy);
+    if (ticket->m_submittedBytes + bytes == ticket->m_size) {
+        const bool transferOnly = m_asyncTransfer && m_asyncTransfer->GetQueueFamily() != m_graphicsQueueFamily;
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = transferOnly ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_MEMORY_READ_BIT;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = ticket->m_destination->GetBuffer();
+        barrier.size = ticket->m_size;
+        batch.pendingBarriers.push_back(barrier);
+    }
+
+    const VkDeviceSize recomputedTotalBytes = batch.totalBytes + bytes;
+    const uint64_t recomputedMaxLast =
+        (std::max)(batch.maxTicketLastExecutionNs, ticket->m_work.lastExecutionNanoseconds);
+    batch.totalBytes = recomputedTotalBytes;
+    batch.maxTicketLastExecutionNs = recomputedMaxLast;
+    batch.predictedGpuNs = (std::max)(recomputedMaxLast, m_bufferUploadCosts.Predict(recomputedTotalBytes));
+
+    batch.submission->tickets.push_back(ticket);
+    ticket->m_batchSubmission = batch.submission;
+    ticket->m_batchedStagingBytes = bytes;
+    ticket->m_submittedBytes += bytes;
+    ticket->m_async = true;
+    ticket->m_work.useTransfer = bool(m_asyncTransfer);
+    return true;
 }
 
 bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, const void *data,
@@ -496,6 +827,9 @@ bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTic
         throw std::invalid_argument("GPU buffer upload ticket belongs to another resource manager");
     if (!data || !bytes || bytes > ticket->m_size - ticket->m_submittedBytes)
         throw std::invalid_argument("GPU buffer upload block exceeds its remaining destination");
+    if (m_activeBufferUploadBatch && m_activeBufferUploadBatch->owner == owner)
+        return AppendBatchedBufferUpload(ticket, data, bytes, owner, indivisible, splitUnit, packIndex16,
+                                         pairedDestinations);
     const auto gpuNanoseconds = (std::max)(ticket->m_work.lastExecutionNanoseconds, m_bufferUploadCosts.Predict(bytes));
     if (ticket->IsPending() || !CanPrepareGpuWork(owner, gpuNanoseconds, bytes, indivisible))
         return false;
@@ -567,7 +901,7 @@ bool VkResourceManager::AppendBufferUpload(const std::shared_ptr<BufferUploadTic
     return true;
 }
 
-bool VkResourceManager::TryPublishBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket)
+bool VkResourceManager::TryPublishBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, bool pollUploads)
 {
     if (!ticket || ticket->m_manager != this)
         throw std::invalid_argument("GPU buffer upload ticket belongs to another resource manager");
@@ -575,7 +909,8 @@ bool VkResourceManager::TryPublishBufferUpload(const std::shared_ptr<BufferUploa
         return true;
     if (ticket->m_submittedBytes != ticket->m_size)
         return false;
-    PollGpuUploads();
+    if (pollUploads)
+        PollGpuUploads();
     ticket->m_published = RecordUploadPublication(ticket->m_work, ticket->m_complete);
     return ticket->m_published;
 }
@@ -623,11 +958,67 @@ VkResourceManager::GetPublishedRhiBuffer(const std::shared_ptr<BufferUploadTicke
 
 void VkResourceManager::DrainBufferUploads() noexcept
 {
+    if (m_activeBufferUploadBatch) {
+        try {
+            FlushBufferUploadBatch();
+        } catch (const std::exception &error) {
+            INXLOG_ERROR("Failed while flushing active GPU buffer upload batch during drain: ", error.what());
+        }
+    }
     DrainAsyncGraphicsSubmissions();
+    for (const auto &batch : m_pendingBatchedBufferUploads) {
+        if (!batch || batch->complete)
+            continue;
+        try {
+            if (batch->upload.IsValid()) {
+                if (!m_asyncTransfer)
+                    continue;
+                m_asyncTransfer->Wait(batch->upload);
+                batch->upload = {};
+            }
+            if (batch->graphicsSubmission && !batch->graphicsSubmission->IsComplete())
+                continue;
+            batch->graphicsSubmission.reset();
+            const auto elapsed = RetireGpuWork(batch->work);
+            m_bufferUploadCosts.Observe(batch->totalBytes, elapsed);
+            for (auto &slab : batch->stagingSlabs)
+                m_rhiDevice->RecycleStagingBuffer(std::move(slab));
+            batch->stagingSlabs.clear();
+            if (elapsed > 0) {
+                for (const auto &ticket : batch->tickets) {
+                    if (!ticket)
+                        continue;
+                    ticket->m_work.executionNanoseconds += elapsed;
+                    ticket->m_work.lastExecutionNanoseconds = elapsed;
+                    ticket->m_work.hasExecutionTiming = true;
+                }
+            }
+            batch->tickets.clear();
+            batch->complete = true;
+        } catch (const std::exception &error) {
+            INXLOG_ERROR("Failed while draining a batched GPU buffer upload: ", error.what());
+        }
+    }
+    m_pendingBatchedBufferUploads.erase(std::remove_if(m_pendingBatchedBufferUploads.begin(),
+                                                       m_pendingBatchedBufferUploads.end(),
+                                                       [](const auto &batch) { return !batch || batch->complete; }),
+                                        m_pendingBatchedBufferUploads.end());
+
     for (const auto &ticket : m_pendingBufferUploads) {
         if (!ticket || !ticket->IsPending())
             continue;
         try {
+            if (ticket->m_batchSubmission) {
+                if (!ticket->m_batchSubmission->complete)
+                    continue;
+                ticket->m_upload = {};
+                ticket->m_graphicsSubmission.reset();
+                ticket->m_batchSubmission.reset();
+                ticket->m_batchedStagingBytes = 0;
+                ticket->m_completedBytes = ticket->m_submittedBytes;
+                ticket->m_complete = ticket->m_completedBytes == ticket->m_size;
+                continue;
+            }
             if (ticket->m_upload.IsValid()) {
                 if (!m_asyncTransfer)
                     continue;
@@ -672,12 +1063,65 @@ void VkResourceManager::DrainBufferUploads() noexcept
 void VkResourceManager::PollGpuUploads()
 {
     PollAsyncGraphicsSubmissions();
+    if (m_asyncTransfer && (!m_pendingBatchedBufferUploads.empty() || !m_pendingBufferUploads.empty() ||
+                            !m_pendingTextureUploads.empty())) {
+        m_asyncTransfer->Poll();
+    }
+
+    size_t batchWriteIndex = 0;
+    for (size_t index = 0; index < m_pendingBatchedBufferUploads.size(); ++index) {
+        auto &batch = m_pendingBatchedBufferUploads[index];
+        const bool completed =
+            batch && (batch->graphicsSubmission ? batch->graphicsSubmission->IsComplete()
+                                                : (m_asyncTransfer && !m_asyncTransfer->IsInFlight(batch->upload)));
+        if (completed) {
+            batch->upload = {};
+            batch->graphicsSubmission.reset();
+            const auto elapsed = RetireGpuWork(batch->work);
+            m_bufferUploadCosts.Observe(batch->totalBytes, elapsed);
+            for (auto &slab : batch->stagingSlabs)
+                m_rhiDevice->RecycleStagingBuffer(std::move(slab));
+            batch->stagingSlabs.clear();
+            if (elapsed > 0) {
+                for (const auto &ticket : batch->tickets) {
+                    if (!ticket)
+                        continue;
+                    ticket->m_work.executionNanoseconds += elapsed;
+                    ticket->m_work.lastExecutionNanoseconds = elapsed;
+                    ticket->m_work.hasExecutionTiming = true;
+                }
+            }
+            batch->tickets.clear();
+            batch->complete = true;
+            continue;
+        }
+        if (batchWriteIndex != index)
+            m_pendingBatchedBufferUploads[batchWriteIndex] = std::move(batch);
+        ++batchWriteIndex;
+    }
+    m_pendingBatchedBufferUploads.resize(batchWriteIndex);
+
     size_t bufferWriteIndex = 0;
     for (size_t index = 0; index < m_pendingBufferUploads.size(); ++index) {
         auto &ticket = m_pendingBufferUploads[index];
-        const bool completed =
-            ticket && (ticket->m_graphicsSubmission ? ticket->m_graphicsSubmission->IsComplete()
-                                                    : m_asyncTransfer && m_asyncTransfer->IsComplete(ticket->m_upload));
+        if (ticket && ticket->m_batchSubmission) {
+            if (ticket->m_batchSubmission->complete) {
+                ticket->m_upload = {};
+                ticket->m_graphicsSubmission.reset();
+                ticket->m_batchSubmission.reset();
+                ticket->m_batchedStagingBytes = 0;
+                ticket->m_completedBytes = ticket->m_submittedBytes;
+                ticket->m_complete = ticket->m_completedBytes == ticket->m_size;
+                continue;
+            }
+            if (bufferWriteIndex != index)
+                m_pendingBufferUploads[bufferWriteIndex] = std::move(ticket);
+            ++bufferWriteIndex;
+            continue;
+        }
+        const bool completed = ticket && (ticket->m_graphicsSubmission
+                                              ? ticket->m_graphicsSubmission->IsComplete()
+                                              : (m_asyncTransfer && !m_asyncTransfer->IsInFlight(ticket->m_upload)));
         if (completed) {
             ticket->m_upload = {};
             ticket->m_graphicsSubmission.reset();
@@ -693,9 +1137,9 @@ void VkResourceManager::PollGpuUploads()
     size_t textureWriteIndex = 0;
     for (size_t index = 0; index < m_pendingTextureUploads.size(); ++index) {
         auto &ticket = m_pendingTextureUploads[index];
-        const bool completed =
-            ticket && (ticket->m_graphicsSubmission ? ticket->m_graphicsSubmission->IsComplete()
-                                                    : m_asyncTransfer && m_asyncTransfer->IsComplete(ticket->m_upload));
+        const bool completed = ticket && (ticket->m_graphicsSubmission
+                                              ? ticket->m_graphicsSubmission->IsComplete()
+                                              : (m_asyncTransfer && !m_asyncTransfer->IsInFlight(ticket->m_upload)));
         if (completed) {
             ticket->m_upload = {};
             ticket->m_graphicsSubmission.reset();

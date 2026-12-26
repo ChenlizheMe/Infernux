@@ -642,7 +642,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         // geometry created by this very update. Share one short admission
         // window across all views. No waiting, no new transfer or GPU credits.
         const auto budget = m_frameWorkOwner->OwnerNanoseconds();
-        const int64_t viewSlice = (std::min)(uint64_t{750'000}, budget);
+        const int64_t viewSlice = (std::min)(uint64_t{2'000'000}, budget);
         const int64_t remaining = m_frameWorkOwner->Remaining();
         const FrameWorkOwner::RequiredHostAllowanceScope viewAllowance(
             *m_frameWorkOwner, remaining < viewSlice ? budget + (viewSlice - remaining) : 0);
@@ -947,6 +947,9 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool desktopSubmitted =
         presentDesktop && (submittedPresentation.acceptedNs || m_vkCore->HasQueuedPresentation());
     if (desktopSubmitted) {
+        if (m_gui && m_gui->HasPlatformWindows() &&
+            m_vkCore->GetLastSubmittedCompletionEpoch() != previousCompletionEpoch)
+            RecordGuiWindows({});
         if (auditPresent)
             SDL_Log("INFERNUX_PRESENT_WINDOW epoch=%llu hidden=%d occluded=%d minimized=%d focused=%d",
                     static_cast<unsigned long long>(m_vkCore->GetLastSubmittedCompletionEpoch()),

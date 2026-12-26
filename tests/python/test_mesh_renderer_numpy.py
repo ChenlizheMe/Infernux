@@ -147,6 +147,71 @@ def test_indexed_split_open_faces_missed_plane_and_invalid_indices():
             _section(v, faces, np.ones(3))
 
 
+def test_concave_mesh_split_ear_clips_and_closes_both_halves():
+    # Extruded L-prism whose 6-vertex section centroid (1, 1) sits directly on
+    # the reflex corner, forcing concave ear clipping rather than a star fan.
+    ring = np.array([[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]], dtype=np.float32)
+    v = np.zeros((12, 8), dtype=np.float32)
+    v[:6, 0], v[6:, 0] = -1.0, 1.0
+    v[:6, 1:3] = v[6:, 1:3] = ring
+    v[:, 3] = 1.0
+    tris = [
+        [0, 3, 1, 5], [1, 3, 2, 5], [0, 4, 3, 5], [0, 5, 4, 5],
+        [6, 7, 9, 5], [7, 8, 9, 5], [6, 9, 10, 5], [6, 10, 11, 5],
+    ]
+    for i in range(6):
+        j = (i + 1) % 6
+        tris.append([i, j, 6 + j, 5])
+        tris.append([i, 6 + j, 6 + i, 5])
+    faces = np.asarray(tris, dtype=np.int32)
+
+    normal = np.array([1., 0., 0.], dtype=np.float64)
+    u = np.cross(np.eye(3)[np.abs(normal).argmin()], normal)
+    u /= np.linalg.norm(u)
+    basis = np.column_stack((u, np.cross(normal, u)))
+    heights = v[:, :3].astype(np.float64) @ normal
+    indexed = _Infernux._split_indexed_mesh(v, faces, heights, normal, basis)
+    projected = _Infernux._split_projected_mesh(v, faces, heights, normal, 0.0, 1.e-6)
+    assert indexed is not None and projected is not None
+    assert len(indexed) == len(projected) == 2
+
+    for (pv, pf), (iv, ifaces), sign in zip(projected, indexed, (1.0, -1.0)):
+        np.testing.assert_array_equal(pv, iv)
+        np.testing.assert_array_equal(pf, ifaces)
+        assert np.all(pv[:, 0] * sign <= 1.e-6)
+        cap_tris = pv[pf[:, :3]]
+        on_plane = np.all(np.abs(cap_tris[:, :, 0]) <= 1.e-6, axis=1)
+        assert int(on_plane.sum()) == 10
+        cap = cap_tris[on_plane]
+        np.testing.assert_allclose(cap[:, :, 3], sign, atol=1.e-6)
+        cross = np.cross(cap[:, 1, :3] - cap[:, 0, :3], cap[:, 2, :3] - cap[:, 0, :3])
+        assert np.all(cross[:, 0] * sign > 0.0)
+        assert float(0.5 * np.abs(cross[:, 0]).sum()) == pytest.approx(3.0, abs=1.e-5)
+
+    # Recursive oblique re-cut through the ear-clipped concave cap must also stay native.
+    left_v, left_f = projected[0]
+    diag = np.array([0., 1., 1.], dtype=np.float64) / np.sqrt(2.0)
+    recut = _Infernux._split_projected_mesh(left_v, left_f, left_v[:, :3].astype(np.float64) @ diag, diag, 1.5 / np.sqrt(2.0), 1.e-6)
+    assert recut is not None and len(recut) == 2
+
+    # Parallel batch split and fragment OBB fitting must match single-mesh results.
+    batch = _Infernux._split_projected_mesh_batch([
+        (v, faces, heights, normal, 0.0, 1.e-6),
+        (v, faces, None, normal, 0.0, 1.e-6),
+        (left_v, left_f, None, diag, 1.5 / np.sqrt(2.0), 1.e-6),
+        (left_v, left_f, None, normal, 5.0, 1.e-6),
+    ])
+    assert len(batch) == 4 and batch[3] == ()
+    for b_idx in (0, 1):
+        for (bv, bf), (pv, pf) in zip(batch[b_idx], projected):
+            np.testing.assert_array_equal(bv, pv)
+            np.testing.assert_array_equal(bf, pf)
+    fit_v = left_v.copy()
+    area, volume, center, size, rot = _Infernux._fit_fragment_skin(fit_v, left_f, False, True)
+    assert area > 0.0 and volume == pytest.approx(3.0, abs=1.e-4)
+    assert len(center) == 3 and len(size) == 3 and (rot is None or len(rot) == 4)
+
+
 @pytest.mark.parametrize("type_name", ["MeshRenderer", "SpriteRenderer", "LineRenderer", "SkinnedMeshRenderer"])
 def test_renderer_clone_keeps_fresh_identity_and_source_references(scene, type_name):
     from infernux.engine.component_restore import clone_game_object_transactionally
@@ -586,3 +651,218 @@ def test_destroyed_cooking_owner_cannot_publish_to_replacement(scene):
     hit = Physics.raycast(Vector3(0, 10, 0), Vector3(0, -1, 0), 20)
     assert hit is not None
     assert hit.point.y == pytest.approx(7)
+
+
+def test_runtime_mesh_from_data_batch_and_destroy_batch_preserve_exact_geometry(scene):
+    from types import MappingProxyType
+
+    from infernux.core.mesh import Mesh
+
+    specs = []
+    singles = []
+    for index in range(6):
+        offset = float(index) * 2.5
+        positions = np.array(
+            [
+                [offset, 0.0, 0.0],
+                [offset + 1.0, 0.0, 0.0],
+                [offset + 1.0, 1.0, 0.0],
+                [offset, 1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        uvs = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+        indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+        submeshes = [
+            {"index_start": 0, "index_count": 3, "material_slot": 0, "name": "Lower"},
+            {"index_start": 3, "index_count": 3, "material_slot": 1, "name": "Upper"},
+        ]
+        slots = ("Stone", "Trim")
+        name = f"BatchChip_{index}"
+        specs.append(
+            {
+                "positions": positions,
+                "indices": indices,
+                "uvs": uvs,
+                "submeshes": submeshes,
+                "material_slots": slots,
+                "name": name,
+            }
+        )
+        singles.append(
+            Mesh.from_data(
+                positions,
+                indices,
+                uvs=uvs,
+                submeshes=submeshes,
+                material_slots=slots,
+                name=name,
+            )
+        )
+
+    batched = Mesh.from_data_batch([MappingProxyType(specs[0]), *specs[1:]])
+    assert len(batched) == len(singles) == 6
+    assert len({m.guid for m in batched}) == 6
+
+    for single, batch_mesh in zip(singles, batched):
+        assert batch_mesh.name == single.name
+        assert batch_mesh.vertex_count == single.vertex_count == 4
+        assert batch_mesh.index_count == single.index_count == 6
+        assert batch_mesh.submesh_count == single.submesh_count == 2
+        assert batch_mesh.material_slots == single.material_slots == ("Stone", "Trim")
+        assert batch_mesh.bounds == pytest.approx(single.bounds)
+        s_vb = single.vertex_buffer
+        b_vb = batch_mesh.vertex_buffer
+        for stream in ("positions", "normals", "tangents", "uvs"):
+            np.testing.assert_allclose(b_vb[stream], s_vb[stream], atol=1e-6)
+        np.testing.assert_array_equal(batch_mesh.index_buffer, single.index_buffer)
+
+    updated_pos = np.array([[10.0, 2.0, -1.0], [11.0, 3.0, -1.0]], dtype=np.float32)
+    batched[0].update_vertices(1, positions=updated_pos)
+    np.testing.assert_allclose(batched[0].vertex_buffer["positions"][1:3], updated_pos, atol=1e-6)
+
+    batch_guids = [m.guid for m in batched]
+    Mesh.destroy_batch(batched)
+    Mesh.destroy_batch(singles)
+    for guid in batch_guids:
+        assert Mesh.load_guid(guid) is None
+
+
+
+def test_mesh_renderer_assign_batch_binds_meshes_and_material_groups(scene):
+    from infernux.components.builtin.mesh_renderer import MeshRenderer
+    from infernux.core.mesh import Mesh
+
+    positions = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+    meshes = Mesh.from_data_batch(
+        [
+            {"positions": positions, "indices": indices, "name": "AssignBatchA"},
+            {
+                "positions": positions * 2.0,
+                "indices": indices,
+                "submeshes": [
+                    {"index_start": 0, "index_count": 3, "material_slot": 0},
+                    {"index_start": 3, "index_count": 3, "material_slot": 1},
+                ],
+                "material_slots": ("slot_0", "slot_1"),
+                "name": "AssignBatchB",
+            },
+        ]
+    )
+    try:
+        r0 = scene.create_game_object("assign_batch_0").add_component("MeshRenderer")
+        r1 = scene.create_game_object("assign_batch_1").add_component("MeshRenderer")
+        r2 = scene.create_game_object("assign_batch_2").add_component("MeshRenderer")
+
+        mat_a = r0.get_effective_material().clone()
+        mat_b = r0.get_effective_material().clone()
+        mat_a.set_color("base_color", 0.9, 0.1, 0.1, 1.0)
+        mat_b.set_color("base_color", 0.1, 0.9, 0.2, 1.0)
+
+        MeshRenderer.assign_batch(
+            [r0, r1, r2],
+            [meshes[0].guid, meshes[1].guid, ""],
+            [[mat_a], [mat_b.native, mat_a]],
+            np.array([0, 1, 0], dtype=np.int32),
+        )
+
+        assert r0.mesh_asset_guid == meshes[0].guid
+        assert r1.mesh_asset_guid == meshes[1].guid
+        assert r2.mesh_asset_guid == ""
+        assert r0.material_count == 1
+        assert r1.material_count == 2
+        assert tuple(r0.get_material(0).get_color("base_color")) == pytest.approx((0.9, 0.1, 0.1, 1.0))
+        assert tuple(r1.get_material(0).get_color("base_color")) == pytest.approx((0.1, 0.9, 0.2, 1.0))
+        assert tuple(r1.get_material(1).get_color("base_color")) == pytest.approx((0.9, 0.1, 0.1, 1.0))
+    finally:
+        Mesh.destroy_batch(meshes)
+
+
+def test_mesh_from_data_batch_interleaved_and_assign_batch_game_objects(scene):
+    from infernux.components.builtin.mesh_renderer import MeshRenderer
+    from infernux.core.mesh import Mesh
+
+    interleaved = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+    reference = Mesh.from_data(
+        np.ascontiguousarray(interleaved[:, :3]),
+        indices,
+        normals=np.ascontiguousarray(interleaved[:, 3:6]),
+        uvs=np.ascontiguousarray(interleaved[:, 6:8]),
+        submeshes=[
+            {"index_start": 0, "index_count": 3, "material_slot": 0},
+            {"index_start": 3, "index_count": 3, "material_slot": 1},
+        ],
+        material_slots=("FaceA", "FaceB"),
+        name="ReferenceInterleaved",
+    )
+    meshes = Mesh.from_data_batch(
+        [
+            {
+                "interleaved_vertices": interleaved,
+                "indices": indices,
+                "submeshes": [(0, 3, 0), (3, 3, 1)],
+                "material_slots": ("FaceA", "FaceB"),
+                "name": "InterleavedBatchMesh",
+            },
+            {
+                "positions": interleaved[:, :3],
+                "normals": interleaved[:, 3:6],
+                "uvs": interleaved[:, 6:8],
+                "indices": indices,
+                "submeshes": [(0, 3, 0), (3, 3, 1)],
+                "material_slots": ("FaceA", "FaceB"),
+                "name": "StridedViewBatchMesh",
+            },
+        ]
+    )
+    try:
+        ref_vb = reference.vertex_buffer
+        for mesh in meshes:
+            assert mesh.submesh_count == 2
+            assert mesh.material_slots == ("FaceA", "FaceB")
+            assert mesh.bounds == pytest.approx(reference.bounds)
+            vb = mesh.vertex_buffer
+            for stream in ("positions", "normals", "tangents", "uvs"):
+                np.testing.assert_allclose(vb[stream], ref_vb[stream], atol=1e-6)
+            np.testing.assert_array_equal(mesh.index_buffer, reference.index_buffer)
+
+        go_with_mr = scene.create_game_object("assign_batch_go_existing")
+        existing_mr = go_with_mr.add_component("MeshRenderer")
+        go_without_mr = scene.create_game_object("assign_batch_go_added")
+
+        mat_a = existing_mr.get_effective_material().clone()
+        mat_b = existing_mr.get_effective_material().clone()
+        mat_a.set_color("base_color", 0.8, 0.2, 0.1, 1.0)
+        mat_b.set_color("base_color", 0.2, 0.7, 0.4, 1.0)
+
+        MeshRenderer.assign_batch(
+            [go_with_mr, go_without_mr],
+            [meshes[0], meshes[1].guid],
+            [[mat_a.native, mat_b.native]],
+            np.array([0, 0], dtype=np.int32),
+        )
+
+        added_mr = go_without_mr.get_component("MeshRenderer")
+        assert added_mr is not None
+        assert existing_mr.mesh_asset_guid == meshes[0].guid
+        assert added_mr.mesh_asset_guid == meshes[1].guid
+        assert existing_mr.material_count == 2
+        assert added_mr.material_count == 2
+        assert tuple(added_mr.get_material(0).get_color("base_color")) == pytest.approx((0.8, 0.2, 0.1, 1.0))
+        assert tuple(added_mr.get_material(1).get_color("base_color")) == pytest.approx((0.2, 0.7, 0.4, 1.0))
+    finally:
+        reference.destroy()
+        Mesh.destroy_batch(meshes)

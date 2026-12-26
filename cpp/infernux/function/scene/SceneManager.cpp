@@ -547,6 +547,8 @@ bool SceneManager::RuntimeResultsReady(RuntimeFrameBarrier boundary) const
 
 void SceneManager::EmitRuntimeFrameBarrier(RuntimeFrameBarrier barrier) const
 {
+    if (barrier == RuntimeFrameBarrier::RenderExtraction && m_runtimeFrameWork && m_runtimeFrameWork->IsActive())
+        m_lastRenderExtractionOpportunity = m_runtimeFrameWork->Opportunity();
     // Host services and actual Transform publication still observe their
     // barriers outside a script scope, including during Edit and Pause.
     const auto &world = CurrentWorld();
@@ -680,6 +682,7 @@ void SceneManager::UnbindRuntimeFrameWork() noexcept
         m_runtimeFrameWork->RemoveSource(m_runtimeRetirementSource);
     m_runtimeFrameSource = 0;
     m_runtimeRetirementSource = 0;
+    m_lastRenderExtractionOpportunity = 0;
     m_runtimeFrameWork = nullptr;
 }
 

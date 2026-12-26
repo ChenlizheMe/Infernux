@@ -77,16 +77,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out\build\windows-msvc-release
-          key: windows-player-native-${{ env.VULKAN_SDK_VERSION }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'cpp/**') }}
+          key: windows-player-system-loader-${{ env.VULKAN_SDK_VERSION }}-${{ hashFiles('cmake/**', 'CMakeLists.txt', 'external/CMakeLists.txt', 'external/svg/CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
-            windows-player-native-${{ env.VULKAN_SDK_VERSION }}-
+            windows-player-system-loader-${{ env.VULKAN_SDK_VERSION }}-
 
       - name: Cache pinned Windows software Vulkan driver
         id: cache-windows-swiftshader
         uses: actions/cache/restore@v4
         with:
           path: out\toolchains\windows-swiftshader
-          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v4
+          key: windows-swiftshader-${{ hashFiles('scripts/setup/build_windows_swiftshader.ps1', 'scripts/setup/patches/swiftshader-*.patch') }}
 
       - name: Build pinned Windows software Vulkan driver
         if: steps.cache-windows-swiftshader.outputs.cache-hit != 'true'
@@ -108,30 +108,11 @@ jobs:
           conda activate infernux
           python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Provide pinned software Vulkan to the build and Player closure
-        shell: pwsh
-        run: |
-          $softwareVulkan = Resolve-Path "out\toolchains\windows-swiftshader\runtime\vk_swiftshader.dll"
-          Copy-Item -LiteralPath $softwareVulkan -Destination "python\infernux\lib\vulkan-1.dll" -Force
-          New-Item -ItemType Directory -Path "out\build\windows-msvc-release\Release" -Force | Out-Null
-          Copy-Item -LiteralPath $softwareVulkan -Destination "out\build\windows-msvc-release\Release\vulkan-1.dll" -Force
-          $swiftShaderManifest = Resolve-Path "out\toolchains\windows-swiftshader\runtime\vk_swiftshader_icd.json"
-          if (-not (Test-Path -LiteralPath $swiftShaderManifest)) {
-            throw "The pinned Windows SwiftShader Vulkan ICD is missing."
-          }
-          "VK_DRIVER_FILES=$swiftShaderManifest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VK_ICD_FILENAMES=$swiftShaderManifest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Validate Windows software Vulkan surface support
+      - name: Select and validate software Vulkan through the system loader
         shell: pwsh
         run: |
           conda activate infernux
-          $env:VK_DRIVER_FILES = "${{ github.workspace }}\out\toolchains\windows-swiftshader\runtime\vk_swiftshader_icd.json"
-          $env:VK_ICD_FILENAMES = $env:VK_DRIVER_FILES
-          python tests\acceptance\validate_vulkan_extensions.py `
-            --loader python\infernux\lib\vulkan-1.dll `
-            --require VK_KHR_surface `
-            --require VK_KHR_win32_surface
+          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -HostedRunner
 
       - name: Build Windows Player runtime
         shell: pwsh
@@ -139,7 +120,7 @@ jobs:
           conda activate infernux
           $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
           # The Player and wheel targets build the native artifacts used below.
-          cmake --preset windows-msvc-release -DINFERNUX_BUILD_TESTS=OFF "-DCMAKE_PROJECT_Infernux_INCLUDE=$PWD/tests/acceptance/windows_software_vulkan.cmake"
+          cmake --preset windows-msvc-release -DINFERNUX_BUILD_TESTS=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build --preset windows-msvc-player
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -203,6 +184,11 @@ jobs:
             New-Item -ItemType Directory -Path out/test-results -Force | Out-Null
             $faults | Format-List | Out-String -Width 4096 | Tee-Object out/test-results/windows-player-faults.log
           }
+
+      - name: Unregister the job's software Vulkan driver
+        if: always() && env.INFERNUX_CI_REGISTERED_ICD != ''
+        shell: pwsh
+        run: ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -Cleanup
 
       - name: Upload Windows Player evidence
         if: always()

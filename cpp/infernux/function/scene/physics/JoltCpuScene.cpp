@@ -384,6 +384,9 @@ void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
     bodies.AddBodiesFinalize(nativeIds.data(), count, addState, JPH::EActivation::Activate);
     ++m_unoptimizedBroadphaseAdds;
     const auto &noLock = m_system.GetBodyLockInterfaceNoLock();
+    std::vector<JPH::AABox> wakeBounds;
+    if (hadSleepingDynamicInBroadphase)
+        wakeBounds.reserve(nativeIds.size());
     for (const auto native : nativeIds) {
         const auto *body = noLock.TryGetBody(native);
         const uint32_t id = static_cast<uint32_t>(body->GetUserData());
@@ -393,8 +396,10 @@ void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
         MarkPoseUpdate(id, record);
         m_constraints.OnBodyResidenceChanged(id);
         if (hadSleepingDynamicInBroadphase)
-            WakeBodiesInBounds(body->GetWorldSpaceBounds(), native);
+            wakeBounds.push_back(body->GetWorldSpaceBounds());
     }
+    if (hadSleepingDynamicInBroadphase)
+        WakeBodiesInBoundsBatch(wakeBounds.data(), wakeBounds.size(), nativeIds.data(), nativeIds.size());
 }
 
 void JoltCpuScene::RemoveBodyFromBroadphase(uint32_t bodyId, bool preserveVelocity)
@@ -541,10 +546,8 @@ void JoltCpuScene::DestroyBodiesBatch(const uint32_t *bodyIds, size_t count)
         m_bodies.erase(bodyId);
     }
 
-    if (wakeSurvivors) {
-        for (const auto &box : oldBounds)
-            WakeBodiesInBounds(box);
-    }
+    if (wakeSurvivors)
+        WakeBodiesInBoundsBatch(oldBounds.data(), oldBounds.size());
     if (m_bodies.empty() && m_unreclaimedBroadphaseRemovals > 0) {
         m_system.OptimizeBroadPhase();
         m_unreclaimedBroadphaseRemovals = 0;
@@ -554,14 +557,48 @@ void JoltCpuScene::DestroyBodiesBatch(const uint32_t *bodyIds, size_t count)
 
 void JoltCpuScene::WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude)
 {
-    bounds.ExpandBy(JPH::Vec3::sReplicate(m_system.GetPhysicsSettings().mSpeculativeContactDistance));
+    WakeBodiesInBoundsBatch(&bounds, 1, exclude.IsInvalid() ? nullptr : &exclude, exclude.IsInvalid() ? 0 : 1);
+}
+
+void JoltCpuScene::WakeBodiesInBoundsBatch(const JPH::AABox *bounds, size_t count, const JPH::BodyID *excludes,
+                                           size_t excludeCount)
+{
+    if (count == 0)
+        return;
+    const auto expand = JPH::Vec3::sReplicate(m_system.GetPhysicsSettings().mSpeculativeContactDistance);
+    const auto &broadphase = m_system.GetBroadPhaseQuery();
     JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> collector;
-    m_system.GetBroadPhaseQuery().CollideAABox(bounds, collector);
+    for (size_t i = 0; i < count; ++i) {
+        JPH::AABox box = bounds[i];
+        box.ExpandBy(expand);
+        broadphase.CollideAABox(box, collector);
+    }
     auto &hits = collector.mHits;
+    if (hits.empty())
+        return;
+    if (hits.size() > 1) {
+        std::sort(hits.begin(), hits.end());
+        hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+    }
+    std::vector<JPH::BodyID> sortedExcludes;
+    if (excludes && excludeCount > 1) {
+        sortedExcludes.assign(excludes, excludes + excludeCount);
+        std::sort(sortedExcludes.begin(), sortedExcludes.end());
+    }
+    const auto isExcluded = [&](JPH::BodyID native) {
+        if (!excludes || excludeCount == 0)
+            return false;
+        if (excludeCount == 1)
+            return native == excludes[0];
+        return std::binary_search(sortedExcludes.begin(), sortedExcludes.end(), native);
+    };
+    const auto &lockInterface = m_system.GetBodyLockInterface();
     hits.erase(std::remove_if(hits.begin(), hits.end(),
                               [&](JPH::BodyID native) {
-                                  JPH::BodyLockRead lock(m_system.GetBodyLockInterface(), native);
-                                  if (native == exclude || !lock.SucceededAndIsInBroadPhase())
+                                  if (isExcluded(native))
+                                      return true;
+                                  JPH::BodyLockRead lock(lockInterface, native);
+                                  if (!lock.SucceededAndIsInBroadPhase())
                                       return true;
                                   const auto id = static_cast<uint32_t>(lock.GetBody().GetUserData());
                                   auto &record = NativeRecord(native);
@@ -572,7 +609,8 @@ void JoltCpuScene::WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude)
                                   return false;
                               }),
                hits.end());
-    m_system.GetBodyInterface().ActivateBodies(hits.data(), static_cast<int>(hits.size()));
+    if (!hits.empty())
+        m_system.GetBodyInterface().ActivateBodies(hits.data(), static_cast<int>(hits.size()));
 }
 
 JPH::BodyID JoltCpuScene::NativeBody(uint32_t bodyId) const

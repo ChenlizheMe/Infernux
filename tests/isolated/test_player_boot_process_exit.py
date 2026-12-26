@@ -41,6 +41,8 @@ from pathlib import Path
 
 atexit.register(lambda: Path(sys.argv[2]).write_text("finalized", encoding="utf-8"))
 native = types.ModuleType("_InfernuxBootstrap")
+native._inxplayer_discover_vulkan = lambda: ""
+sys.modules["infernux.plugins"] = types.ModuleType("infernux.plugins")
 native._inxplayer_show_error = lambda *_args: (_ for _ in ()).throw(AssertionError("Managed startup must not show a dialog"))
 sys.modules[native.__name__] = native
 public = types.ModuleType("infernux")

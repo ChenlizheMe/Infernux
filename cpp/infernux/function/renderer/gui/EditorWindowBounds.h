@@ -39,6 +39,8 @@ inline void RescaleDockspaceForViewport(ImGuiID dockspaceId, const ImVec2 &size)
 
 inline void ConstrainNextFloatingWindowToMainViewport(const char *name, int flags)
 {
+    if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) && !(flags & ImGuiWindowFlags_NoDocking))
+        return;
     ImGuiViewport *viewport = ImGui::GetMainViewport();
     if (!viewport || (flags & ImGuiWindowFlags_ChildWindow) != 0)
         return;

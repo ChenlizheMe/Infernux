@@ -1002,7 +1002,7 @@ MeshTeamPair prepareMeshTeamPair(CollisionCandidate candidate, CollisionShape ot
                        convexSupport(shape, -y, convexModel).point.y,
                        convexSupport(shape, -z, convexModel).point.z) - inflate;
     }
-    const uint2 hullTopology = other.type.x == GeomMesh ? convexTopology(convexModel, pair.x).xy : uint2(NoIndex);
+    const uint2 hullTopology = other.type.x == GeomMesh ? convexTopology(convexModel, uint(other.size.x)).xy : uint2(NoIndex);
     const TriangleMeshTree tree = triangleMeshTree(convexModel, mesh);
     const MeshSpeculativeMotion motion = resolveMeshMotion(base, pair, frame);
     lower += min(motion.advanceRadius.xyz, float3(0.0)) - motion.advanceRadius.w;

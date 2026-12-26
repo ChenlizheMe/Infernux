@@ -200,6 +200,39 @@ class ComponentNativeMixin:
 
     def _bind_native_component(self, cpp_component, game_object=None):
         """Bind this Python instance to its native lifecycle authority."""
+        if (
+            self._is_builtin_component_wrapper
+            and self._cpp_component is None
+            and cpp_component is not None
+            and isinstance(game_object, GameObject)
+            and not self._registers_active_instance
+            and not _fields._owner_fields(type(self))
+        ):
+            self._cpp_component = cpp_component
+            self._native_handle = cpp_component.handle
+            scene = game_object.scene
+            self._native_scene = scene
+            fget = ComponentNativeMixin._cached_scene_structure_fget
+            if scene is not None and fget is not None and type(scene) is ComponentNativeMixin._cached_scene_cls:
+                try:
+                    rev = int(fget(scene))
+                except (TypeError, ValueError, AttributeError, RuntimeError):
+                    rev = None
+            else:
+                rev = self._native_binding_scene_revision()
+            self._bound_structure_version = rev
+            self._native_game_object_handle = game_object.handle
+            self._native_generation = 1
+            self._is_destroyed = False
+            self._game_object = game_object
+            self._game_object_ref = weakref.ref(game_object)
+            self._game_object_bound_version = rev
+            self._component_id = int(cpp_component.component_id)
+            self._execution_order = int(cpp_component.execution_order)
+            self._enabled = bool(cpp_component.enabled)
+            self.__dict__['_physics_preparing'] = not cpp_component._preparation_ready
+            return
+
         # DontDestroyOnLoad refreshes world-scoped handles by rebinding the
         # same proxy.  Registered callbacks still belong to this component.
         same_native_proxy = self._cpp_component is cpp_component and cpp_component is not None

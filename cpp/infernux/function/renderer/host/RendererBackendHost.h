@@ -266,8 +266,10 @@ class BackendEditorPreviews
     virtual ~BackendEditorPreviews() = default;
 
     [[nodiscard]] virtual std::shared_ptr<const TextureGpuView>
-    ResolveTextureForEditorPreview(const std::string &, bool &progressed, bool &pending)
+    ResolveTextureForEditorPreview(const std::string &, bool &progressed, bool &pending,
+                                   bool waitForPreparation = false)
     {
+        (void)waitForPreparation;
         progressed = false;
         pending = false;
         return nullptr;
@@ -400,6 +402,20 @@ class BackendSceneExecution
     virtual ~BackendSceneExecution() = default;
 
     [[nodiscard]] virtual bool PrepareObjectBuffers(const DrawCall &draw) = 0;
+    [[nodiscard]] virtual bool PrepareObjectBuffersBatch(const std::vector<DrawCall> &draws)
+    {
+        bool ready = true;
+        bool hasLastEnsured = false;
+        uint64_t lastEnsuredId = 0;
+        for (const auto &draw : draws) {
+            if ((hasLastEnsured && draw.objectId == lastEnsuredId) || !draw.meshVertices || !draw.meshIndices)
+                continue;
+            hasLastEnsured = true;
+            lastEnsuredId = draw.objectId;
+            ready &= PrepareObjectBuffers(draw);
+        }
+        return ready;
+    }
     virtual void PrepareSceneAssets(const std::vector<const DrawCall *> &draws, bool waitForMeshUploads) = 0;
     virtual void AdvanceEnsureFrame() = 0;
     virtual void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false,
@@ -731,6 +747,10 @@ class RendererBackendHost : public RenderHost
     [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw)
     {
         return SceneExecution().PrepareObjectBuffers(draw);
+    }
+    [[nodiscard]] bool PrepareObjectBuffersBatch(const std::vector<DrawCall> &draws)
+    {
+        return SceneExecution().PrepareObjectBuffersBatch(draws);
     }
     void PrepareSceneAssets(const std::vector<const DrawCall *> &draws, bool waitForMeshUploads)
     {

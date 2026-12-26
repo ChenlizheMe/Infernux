@@ -1100,7 +1100,7 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
     // Open the project log before creating the native window/swapchain so
     // startup geometry and initialization failures are not lost on Hub launch.
     // Debug / RelWithDebInfo: truncate on startup and write through.
-    // Release: retain only the last 100 lines and dump them on exit.
+    // Release: snapshot the renderer startup details, then dump the tail on exit.
 #if INFERNUX_FILE_LOGGING
     {
         auto logsDir = ToFsPath(JoinPath({projectPath, "Logs"}));
@@ -1117,6 +1117,10 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
     auto phaseBegin = StartupClock::now();
     m_renderer->Init(width, height, m_metadata, ProjectCacheDirectory(projectPath),
                      [this](const char *name, double milliseconds) { m_startupPhaseTimingsMs[name] = milliseconds; });
+#if INFERNUX_FILE_LOGGING && INFERNUX_DEFERRED_FILE_LOGGING
+    // A driver fault on the first frame can bypass normal shutdown.
+    INXLOG_FLUSH_FILE();
+#endif
     m_textureWorkSource = m_renderer->RegisterFrameWork(m_frameWork);
     startupPhase("renderer_init", phaseBegin);
     if (!m_renderer->PumpStartupEvents())

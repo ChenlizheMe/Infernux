@@ -7,10 +7,12 @@
 
 namespace infernux
 {
-std::string GenerateGuid()
+namespace
 {
-    static std::mutex mutex;
-    static std::mt19937_64 generator = [] {
+std::mt19937_64 &ThreadGuidGenerator()
+{
+    static std::mutex s_seedMutex;
+    static std::mt19937_64 s_seedGenerator = [] {
         std::random_device device;
         std::array<uint32_t, 10> entropy{};
         for (auto &value : entropy)
@@ -18,20 +20,36 @@ std::string GenerateGuid()
         std::seed_seq seed(entropy.begin(), entropy.end());
         return std::mt19937_64(seed);
     }();
+    thread_local std::mt19937_64 s_threadGenerator = [] {
+        std::array<uint32_t, 8> threadSeed{};
+        {
+            std::lock_guard lock(s_seedMutex);
+            for (size_t i = 0; i < threadSeed.size(); i += 2) {
+                const uint64_t word = s_seedGenerator();
+                threadSeed[i] = static_cast<uint32_t>(word);
+                threadSeed[i + 1] = static_cast<uint32_t>(word >> 32u);
+            }
+        }
+        std::seed_seq seq(threadSeed.begin(), threadSeed.end());
+        return std::mt19937_64(seq);
+    }();
+    return s_threadGenerator;
+}
+} // namespace
 
-    std::array<uint64_t, 2> words;
-    {
-        std::lock_guard lock(mutex);
-        words = {generator(), generator()};
-    }
-    // UUID v4 version/variant bits also exclude the reserved all-zero identity.
-    words[0] = (words[0] & 0xffffffffffff0fffULL) | 0x4000ULL;
-    words[1] = (words[1] & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+std::string GenerateGuid()
+{
+    auto &generator = ThreadGuidGenerator();
+    uint64_t w0 = (generator() & 0xffffffffffff0fffULL) | 0x4000ULL;
+    uint64_t w1 = (generator() & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+
     constexpr char digits[] = "0123456789abcdef";
-    std::string result(32, '0');
-    for (size_t word = 0; word < words.size(); ++word)
-        for (size_t digit = 0; digit < 16; ++digit)
-            result[word * 16 + digit] = digits[(words[word] >> ((15 - digit) * 4)) & 0xf];
+    std::string result(32, '\0');
+    char *out = result.data();
+    for (int shift = 60; shift >= 0; shift -= 4)
+        *out++ = digits[(w0 >> shift) & 0xfu];
+    for (int shift = 60; shift >= 0; shift -= 4)
+        *out++ = digits[(w1 >> shift) & 0xfu];
     return result;
 }
 } // namespace infernux

@@ -285,6 +285,24 @@ AsyncTransferContext::RetireLocked(std::vector<InFlightUpload>::iterator complet
     return m_inFlight.erase(completed);
 }
 
+void AsyncTransferContext::Poll()
+{
+    if (m_device == VK_NULL_HANDLE)
+        return;
+    std::lock_guard<std::mutex> guard(m_mutex);
+    if (!m_inFlight.empty())
+        ReapCompletedLocked();
+}
+
+bool AsyncTransferContext::IsInFlight(rhi::SubmissionTicket submission) const
+{
+    if (!submission.IsValid() || m_device == VK_NULL_HANDLE)
+        return false;
+    std::lock_guard<std::mutex> guard(m_mutex);
+    return std::any_of(m_inFlight.begin(), m_inFlight.end(),
+                       [&](const auto &upload) { return upload.ticket == submission; });
+}
+
 bool AsyncTransferContext::IsComplete(rhi::SubmissionTicket submission)
 {
     if (!submission.IsValid() || m_device == VK_NULL_HANDLE)

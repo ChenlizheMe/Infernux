@@ -190,7 +190,8 @@ struct VulkanPhysicalDeviceCandidate final
 };
 
 /// Returns a candidate owned by the input vector, or nullptr when none qualify.
-/// Equal scores retain enumeration order; unsupported devices never participate.
+/// Prefer compatible discrete, then integrated GPUs. Within a tier, higher
+/// scores win and ties retain enumeration order.
 [[nodiscard]] INFERNUX_VULKAN_BACKEND_API const VulkanPhysicalDeviceCandidate *
 SelectVulkanPhysicalDevice(const std::vector<VulkanPhysicalDeviceCandidate> &candidates,
                            bool rendering = true) noexcept;

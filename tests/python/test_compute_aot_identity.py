@@ -339,10 +339,14 @@ def test_player_keeps_distinct_same_name_helper_definitions(tmp_path, engine, mo
     stage_compute_artifacts(tmp_path, (path, library), data)
     record, = project_records(data)
     assert record['function'] == 'Scripts.Work.solve'
-    cooked = CandidateImportTransaction()
-    for name, file, text in sources:
-        cooked.register(name, str(file), code=compile(embed_compute_sources(text), file.relative_to(tmp_path).as_posix(), 'exec'))
-        file.unlink()
+    # The transaction captures import roots at construction. Never borrow the
+    # editor project's Scripts package while preparing the Player namespace.
+    with using_project_root(data):
+        cooked = CandidateImportTransaction()
+        for name, file, text in sources:
+            code = compile(embed_compute_sources(text), file.relative_to(tmp_path).as_posix(), 'exec')
+            cooked.register(name, str(file), code=code)
+            file.unlink()
     linecache.clearcache()
     monkeypatch.setattr(Application, 'is_player', staticmethod(lambda: True))
     monkeypatch.setattr(_Infernux, '_compile_shader_program',

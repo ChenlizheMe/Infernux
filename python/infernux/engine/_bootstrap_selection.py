@@ -768,6 +768,10 @@ class BootstrapSelectionMixin:
                     focus_snapshot,
                     active_document_id=document.document_id,
                 )
+        if not context.restore_focus:
+            if SelectionService.instance().snapshot != context.selection:
+                self._apply_selection_snapshot(context.selection)
+            return ContextRestoreStatus.READY
         window_locator = getattr(context, "window", None)
         window_already_visible = False
         if window_locator is not None and self.window_manager is not None:
@@ -1109,7 +1113,9 @@ class BootstrapSelectionMixin:
         if not record or previous_snapshot == next_snapshot:
             return
         manager = UndoManager.instance()
-        if manager is None or manager.is_executing or manager.is_user_action_active:
+        # An explicit click can also commit the previous Inspector edit.
+        # Structural commands publish their own selection with record_history=False.
+        if manager is None or manager.is_executing:
             return
         manager.record(GlobalSelectionCommand(
             previous_snapshot,

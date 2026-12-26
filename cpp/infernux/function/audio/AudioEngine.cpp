@@ -86,6 +86,7 @@ struct AudioEngine::AudioVoiceState
 {
     AudioEngine *engine = nullptr;
     AudioSource *source = nullptr; // Owner thread only; never read by the device callback.
+    bool gameVoice = false;        // Immutable after registration with SDL.
     std::atomic<size_t> busSlot{0};
     std::shared_ptr<const AudioPlaybackPcm> pcm;
     std::unique_ptr<AudioStreamBuffer> streaming;
@@ -328,9 +329,10 @@ void SDLCALL AudioEngine::FeedVoiceStream(void *userdata, SDL_AudioStream *strea
         }
     }
 
-    const float targetGain =
-        voice->gain.load(std::memory_order_relaxed) *
+    const float busGain =
         voice->engine->m_audioBusGains[voice->busSlot.load(std::memory_order_relaxed)].load(std::memory_order_relaxed);
+    const float targetGain =
+        voice->gameVoice && voice->engine->IsGameMuted() ? 0.0f : voice->gain.load(std::memory_order_relaxed) * busGain;
     const float targetSpatialGain = voice->spatialGain.load(std::memory_order_relaxed);
     const float targetPan = voice->pan.load(std::memory_order_relaxed);
     const float targetSpatialBlend = voice->spatialBlend.load(std::memory_order_relaxed);
@@ -534,6 +536,7 @@ SDL_AudioStream *AudioEngine::CreateVoice(AudioSource *source, AudioClip *clip, 
 
     voiceState->engine = this;
     voiceState->source = source;
+    voiceState->gameVoice = source != nullptr;
     voiceState->stream = stream;
     voiceState->order = m_nextVoiceOrder++;
     voiceState->pcm = std::move(pcm);

@@ -76,6 +76,7 @@ namespace rhi
 class Backend;
 class ComputeHost;
 class RendererBackendHost;
+struct CommandRecordingHandle;
 class RenderTexture;
 struct RenderTextureDesc;
 class TextureReadbackTicket;
@@ -514,7 +515,7 @@ class InxRenderer
                                                  int width, int height,
                                                  rhi::FilterMode filter = rhi::FilterMode::Linear, bool pinned = false);
     uint64_t QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid, bool &progressed,
-                                          bool &pending);
+                                          bool &pending, bool waitForPreparation = false);
     uint64_t SubmitDocumentTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
                                            std::function<bool()> canPublish,
                                            std::shared_ptr<FrameCpuStorageClaim> storage = {});
@@ -861,6 +862,7 @@ class InxRenderer
     void InvalidateGpuViewStateForSceneBoundary();
     void EnsureScreenUIRenderer();
     void ConfigureFrameSubmission();
+    void RecordGuiWindows(rhi::CommandRecordingHandle command);
     static const RenderViewData *MainScreenCamera(const RenderWorldFrame &frame);
     void ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &renderer);
 
@@ -1063,6 +1065,7 @@ class InxRenderer
     std::vector<std::pair<uint32_t, std::shared_ptr<FullscreenPipeline>>> m_startupGraphicsPipelines;
     void SyncRequiredScreenWork();
     std::unordered_map<uint64_t, uint64_t> m_gameGraphWorlds;
+    std::unordered_map<uint64_t, std::vector<std::weak_ptr<InxMaterial>>> m_pendingWorldMeshMaterialHints;
     std::vector<std::shared_ptr<SceneRenderGraph>> m_retiringGameGraphs;
     std::shared_ptr<const RenderWorldFrame> m_cameraPreviewFrame;
     std::unordered_map<uint64_t, std::array<uint64_t, 2>> m_cameraRenderRequests;

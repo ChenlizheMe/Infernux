@@ -1,179 +1,145 @@
-# ============================================================================
-# Build outputs
-# ============================================================================
+# CMake and native build trees
 /build/
 /out/
-/Library/
-/tests/fixtures/*/Cache/
-/tests/fixtures/*/Library/
-/tests/fixtures/*/Logs/
-/tests/fixtures/*/.runtime/
-# Project package working copies are source and remain tracked. Only package
-# manager staging/cache directories are generated state.
-**/Packages/.staging/
-**/Packages/.cache/
-/packaging/runtime/
-/packaging/InfernuxHubData/
-# Local research and documentation stay outside version control.
-/dev/
-/research/
-/mcp_captures/
-/packaging/_vendor/
+/Release/
+Debug/
+x64/
+x86/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
 
-# ============================================================================
-# Compiled binaries & libraries
-# ============================================================================
-*.lib
+# Compiled code, shader binaries and debug symbols
+*.a
 *.dll
-*.so
 *.dylib
-*.pyd
-*.obj
-!/tests/native/fixtures/*.obj
-*.o
 *.exe
-*.ilk
 *.exp
+*.ilk
+*.iobj
+*.ipdb
+*.lib
+*.o
+*.obj
+# The native importer tests use Wavefront models.
+!/tests/native/fixtures/*.obj
+*.pch
+*.pdb
+*.pyd
+*.so
+*.spv
 
-# ============================================================================
-# Python packaging & distribution
-# ============================================================================
-/dist/
-*.egg-info/
-*.egg
-*.whl
-/python/infernux.egg-info/
-MANIFEST
-
-# ============================================================================
-# Python runtime
-# ============================================================================
+# Python environments, caches and distributions
+.conda/
+.runtime/
+.venv/
+env/
+venv/
 __pycache__/
 /pycache/
 *.py[cod]
 *$py.class
+.mypy_cache/
 .pytest_cache/
 /.pytest_cache-installed-wheel/
-.mypy_cache/
 .ruff_cache/
-
-# ============================================================================
-# Virtual environments & Conda
-# ============================================================================
-.venv/
-venv/
-env/
-.runtime/
-.conda/
+/dist/
 *.conda
+*.egg
+*.egg-info/
+*.whl
+MANIFEST
+
+# Hub, runtime and wheel staging
+/packaging/_vendor/
+/packaging/InfernuxHubData/
+/packaging/runtime/
+/python/infernux/_runtime_modules/
+/python/infernux/_runtime_packs/
+/packaging/Nuitka/
+/packaging/nuitka-crash-report.xml
+*.build/
+*.dist/
+*.onefile-build/
+
+# Player builds and official plugin archives
+*.inxpkg
+/*.zip
+BuildManifest.json
+_script_guid_map.json
+_InfBuild/
+# Windows staging paths can acquire a drive prefix when passed through WSL.
+/*_InfBuild/
+/*_InxBuild/
+
+# Local state when the engine checkout itself is opened as a project.
+# Keep package sources and project settings in other projects visible.
+/.infernux-engine-lock.guard
+/Cache/
+/Library/
+/Logs/
+/Temp/
+/Packages/infernux/mcp/
+/ProjectSettings/InxPackages.lock.json
+/ProjectSettings/InxPlugins.json
+
+# Package manager scratch space, asset sidecars and test project caches
+**/Packages/.cache/
+**/Packages/.staging/
+/python/**/*.meta
+/tests/fixtures/*/Cache/
+/tests/fixtures/*/Library/
+/tests/fixtures/*/Logs/
+
+# Web development
 node_modules/
 .wrangler/
 .dev.vars
 
-# ============================================================================
-# Visual Studio
-# ============================================================================
+# Visual Studio and other editors
 .vs/
-*.pdb
-*.user
-*.suo
-*.ncb
-*.sdf
-*.opensdf
-*.VC.db
-*.VC.opendb
-*.vcxproj.user
-x64/
-x86/
-Debug/
-/Release/
 *.ipch
 ipch/
-
-# ============================================================================
-# IDE & Editor
-# ============================================================================
+*.ncb
+*.opensdf
+*.sdf
+*.suo
+*.user
+*.VC.db
+*.VC.opendb
+.idea/
 .vscode/
-.gemini/
+*.code-workspace
+*.swo
+*.swp
+*~
+
+# Local tooling, research and captures
 .codex/
+.gemini/
 .workbuddy/
 /AGENTS.md
-.idea/
-*.swp
-*.swo
-*~
-*.code-workspace
+/dev/
+/mcp_captures/
+/research/
+/update_distributions.py
 
-# ============================================================================
-# OS files
-# ============================================================================
-Thumbs.db
-ehthumbs.db
-.DS_Store
-desktop.ini
-$RECYCLE.BIN/
-
-# ============================================================================
-# Temporary & log files
-# ============================================================================
+# Diagnostics and temporary runtime files
 /tmp/
-*.tmp
-*.log
 *.bak
-*.orig
-# Official plugin archives are produced by infernux_official_plugins after
-# the native module builds. Player Content.inxpkg files are also generated.
-*.inxpkg
-
-# ============================================================================
-# Vulkan / GPU
-# ============================================================================
-*.spv
-
-# ============================================================================
-# Launcher database (user-specific)
-# ============================================================================
 *.db-journal
-
-# ============================================================================
-# ImGui config (generated at runtime)
-# ============================================================================
+*.dmp
+*.log
+*.orig
+*.stackdump
+*.tmp
 imgui.ini
 
-# ============================================================================
-# Nuitka build staging & output
-# ============================================================================
-*.build/
-*.dist/
-*.onefile-build/
-/packaging/Nuitka/
-/packaging/nuitka-crash-report.xml
-# Global staging directory used by GameBuilder
-# (usually C:\_InfBuild, but ignore any local leftovers)
-_InfBuild/
-# A Windows staging path passed verbatim through WSL can appear as a malformed
-# repository-local directory with a Unicode drive prefix.
-/*_InxBuild/
-/*_InfBuild/
-# Generated by the release workflow before wheel assembly.
-/python/infernux/_runtime_packs/
-/python/infernux/_runtime_modules/
-# AssetDatabase sidecars are generated state, not Python package sources.
-/python/**/*.meta
-
-# ============================================================================
-# Packaged game output (exe + runtime data)
-# ============================================================================
-player.log
-BuildManifest.json
-_script_guid_map.json
-
-# ============================================================================
-# Local distribution operator
-# ============================================================================
-/update_distributions.py
+# Operating system metadata
+.DS_Store
+$RECYCLE.BIN/
+desktop.ini
+ehthumbs.db
+Thumbs.db

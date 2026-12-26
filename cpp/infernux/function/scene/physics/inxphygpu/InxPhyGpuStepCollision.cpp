@@ -35,7 +35,7 @@ GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const In
     return {b.Shared("geometries", model.geometries), b.Shared("localBounds", collision.bounds),
             count != 0 ? b.Slot(16 * uint64_t{count} * b.worlds) : b.Seed("geometryFrames", 16, nullptr),
             b.Shared("collisionShapes", collision.shapes),
-            rays || !collision.convexData.empty() ? b.Shared("convexModel", collision.convexData) : NoModelIndex};
+            rays || collision.HasConvexData() ? b.BindConvexModel(collision) : NoModelIndex};
 }
 
 void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32_t bodyPose,
@@ -202,7 +202,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     if (batchCapacity > UINT32_MAX)
         throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
     const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
-    const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
+    const auto pairs = b.TransientScratch("collisionCandidates", 4 * batchCapacity);
     const auto rules = b.Shared("collisionPairRules", collision.pairRules);
     constexpr uint32_t boundsFilters = 15;
     constexpr uint32_t parentFilter = 16;
@@ -252,13 +252,13 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
           b.sceneMaterialStride}}};
     const auto settings = b.Seed("contactSettings", 8, &narrowOptions);
     const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
-    const auto contacts =
-        b.Zero("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld, BufferUsageFlags::TransferSource);
+    const auto contacts = b.TransientScratch("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld,
+                                             BufferUsageFlags::TransferSource);
     const auto arguments = b.Slot(12, BufferUsageFlags::Indirect);
     const auto spans = b.Slot(uint64_t{b.worlds} + 1);
     const auto status = b.Slot(b.worlds);
     const auto advancedPairCount = b.Slot(1);
-    const auto advancedPairs = convexWorkers != 0 ? b.Zero("advancedPairs", batchCapacity) : NoModelIndex;
+    const auto advancedPairs = convexWorkers != 0 ? b.TransientScratch("advancedPairs", batchCapacity) : NoModelIndex;
     const auto meshFallbackWork = convexWorkers != 0 ? b.Slot(4, BufferUsageFlags::Indirect) : NoModelIndex;
     const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
     const auto rowTileCount = b.Slot(1);
@@ -303,9 +303,10 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         b.Add("primitive_contacts", "prepare_advanced_narrowphase", 1,
               {{0, settings, R}, {8, arguments, RW}, {12, advancedPairCount, R}, {14, meshFallbackWork, W, true}});
         b.dispatches.back().groupCountY = 1;
-        const auto &layout = collision.convexData[0];
-        const auto polygonRecords = 5 * uint64_t{collision.convexData[1][3]};
-        const auto candidateRecords = 2 * uint64_t{collision.convexData[3][2]};
+        const auto &convexWords = collision.ConvexWords();
+        const auto &layout = convexWords[0];
+        const auto polygonRecords = 5 * uint64_t{convexWords[1][3]};
+        const auto candidateRecords = 2 * uint64_t{convexWords[3][2]};
         const auto workerRecords = 2 * uint64_t{layout[1]} + layout[2] + std::max(polygonRecords, candidateRecords);
         const auto scratch = b.Slot(4 * convexWorkers * workerRecords);
         const auto horizon = b.Slot(uint64_t{convexWorkers} * layout[3]);
@@ -337,7 +338,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         if (collision.triangleMeshes) {
             const auto sweepMotion =
                 meshMotion == NoModelIndex ? b.Zero("unusedMeshSpeculativeMotion", meshMotionWords) : meshMotion;
-            const auto meshFallbackPairs = b.Zero("meshFallbackPairs", batchCapacity);
+            const auto meshFallbackPairs = b.TransientScratch("meshFallbackPairs", batchCapacity);
             auto fastDispatch =
                 b.Dispatch("triangle_mesh_contacts", "collide_triangle_mesh_fast", static_cast<uint32_t>(batchCapacity),
                            {{0, settings, R},
@@ -406,7 +407,7 @@ RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpu
     const auto geometryCount = model.dimensions.layout[0];
     const ModelWords settings{geometryCount, layout.raysPerWorld, inputRows, 0};
     const auto query = b.Seed("raySettings", 4, &settings);
-    const auto index = BuildInxPhyGpuRayIndex(model, collision, b.ReferenceInitial());
+    const auto &index = b.EnsureRayIndex(model, collision);
     const auto nodes = b.Shared("rayIndex", index.records);
     const auto bounds = b.Zero("rayBounds", 8 * uint64_t{std::max(1u, index.nodeCount)} * worlds);
     const auto metadata = b.Shared("rayGeometry", collision.rayGeometry);
@@ -496,6 +497,56 @@ RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpu
             describeFrames(result.overlap);
             result.overlap.groupCountY = 1;
         }
+    }
+    return result;
+}
+
+RaySlots AddPublishedQuerySlots(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                                const GeometrySlots &geometry, InxPhyGpuRayBatchLayout layout)
+{
+    if (layout.raysPerWorld > UINT32_MAX)
+        throw std::length_error("inxphygpu ray batch exceeds the shader address space");
+    const auto geometryCount = model.dimensions.layout[0];
+    const ModelWords settings{geometryCount, layout.raysPerWorld, 1u, 0};
+    const auto query = b.Seed("raySettings", 4, &settings);
+    const auto metadata = b.Shared("rayGeometry", collision.rayGeometry);
+    const auto describeFrames = [&](ComputeWorkDispatch &dispatch) {
+        if (geometryCount == 0)
+            return;
+        for (auto &binding : dispatch.bindings)
+            if (binding.range.slot == geometry.frames)
+                binding.range.byteSize = uint64_t{geometryCount} * 4 * sizeof(ModelVector);
+    };
+    RaySlots result{};
+    result.particlePoses = geometry.geometries;
+    result.particleShapes = geometry.shapes;
+    result.particleCold = geometry.data;
+    result.settings = query;
+    result.metadata = metadata;
+    result.lazyRayBvh = true;
+    if (geometryCount != 0) {
+        result.closestSettings = b.Slot(8, BufferUsageFlags::TransferDestination);
+        result.closestResult = b.Slot(4, BufferUsageFlags::TransferSource);
+        result.closest = b.Dispatch("ray_queries", "closest_collider_point", 1,
+                                    {{2, geometry.frames, R},
+                                     {3, geometry.shapes, R},
+                                     {5, geometry.data, R},
+                                     {24, result.closestSettings, R},
+                                     {25, result.closestResult, W, true}});
+        describeFrames(result.closest);
+        result.closest.groupCountY = 1;
+        result.overlapRequest = b.Slot(16, BufferUsageFlags::TransferDestination);
+        result.overlapMask = b.Slot((uint64_t{geometryCount} + 31) / 32, BufferUsageFlags::TransferSource);
+        result.overlap = b.Dispatch("ray_queries", "overlap_scene_shapes", geometryCount,
+                                    {{2, geometry.frames, R},
+                                     {3, geometry.shapes, R},
+                                     {4, metadata, R},
+                                     {5, geometry.data, R},
+                                     {20, geometry.bounds, R},
+                                     {26, result.overlapRequest, R},
+                                     {27, result.overlapMask, W, true}});
+        describeFrames(result.overlap);
+        result.overlap.groupCountY = 1;
     }
     return result;
 }

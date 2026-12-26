@@ -134,6 +134,7 @@ class CompoundCommand(UndoCommand):
             # enclosing replay scope. Scene IDs identify documents only.
             self._command_world_ids = (0,) * len(self._commands)
         self.marks_dirty = any(c.marks_dirty for c in self._commands)
+        self._is_property_edit = bool(self._commands) and all(c._is_property_edit for c in self._commands)
         self.preserves_explicit_context = bool(self._commands) and all(
             command.preserves_explicit_context for command in self._commands
         )

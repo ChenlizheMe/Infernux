@@ -681,6 +681,7 @@ void InxMaterial::ResetRenderStateAuthorship()
     m_renderStateOverrides = 0;
     m_pipelineDirty = true;
     ++m_version;
+    ++m_resourceVersion;
     NotifyRoutingChanged();
 }
 
@@ -713,6 +714,7 @@ InxMaterial &InxMaterial::operator=(const InxMaterial &other)
     m_propertiesDirty = true;
     m_version = 0;
     m_derivedVersion = 0;
+    ++m_resourceVersion;
     m_isDeleted = other.m_isDeleted;
 
     NotifyRoutingChanged();
@@ -762,7 +764,8 @@ void InxMaterial::SetPropertyValue(const std::string &name, MaterialPropertyType
         !existing->second.inheritsShaderDefault &&
         (!m_rendererMaterialOverrides || m_rendererMaterialOverrides->properties.count(name)))
         return;
-    if (m_renderTextures.erase(name) || replacesTexture)
+    const bool erasedRenderTexture = m_renderTextures.erase(name) != 0;
+    if (erasedRenderTexture || replacesTexture)
         m_textureAssetsPending = true;
     if (m_rendererMaterialOverrides)
         m_rendererMaterialOverrides->properties.insert(name);
@@ -774,6 +777,8 @@ void InxMaterial::SetPropertyValue(const std::string &name, MaterialPropertyType
                                            : std::string{};
     m_properties[name] = MaterialProperty{name, type, std::move(value), hdr, range, textureDefault};
     m_propertiesDirty = true;
+    if (erasedRenderTexture || replacesTexture || type == MaterialPropertyType::Texture2D)
+        ++m_resourceVersion;
     if (replacesTexture)
         PublishDependencies();
     AdvanceAuthorVersion();
@@ -942,6 +947,7 @@ void InxMaterial::SetRenderTexture(const std::string &name, std::shared_ptr<rhi:
     m_runtimeTextureOverrides.insert(name);
     m_textureAssetsPending = true;
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
 }
 
@@ -958,6 +964,7 @@ void InxMaterial::SetBuffer(const std::string &name, std::shared_ptr<rhi::Comput
     if (!buffer) {
         if (m_buffers.erase(name) != 0) {
             m_propertiesDirty = true;
+            ++m_resourceVersion;
             AdvanceAuthorVersion();
         }
         return;
@@ -965,6 +972,7 @@ void InxMaterial::SetBuffer(const std::string &name, std::shared_ptr<rhi::Comput
     ValidateMaterialBufferBinding(*this, name, *buffer);
     m_buffers[name] = std::move(buffer);
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
 }
 
@@ -984,6 +992,7 @@ void InxMaterial::PublishTextureAssets(std::unordered_map<std::string, std::shar
         MarkPropertiesDirty();
         ++m_version;
         ++m_derivedVersion;
+        ++m_resourceVersion;
     }
     m_textureAssetsPending = false;
     if (changed)
@@ -1029,6 +1038,7 @@ void InxMaterial::InvalidateTextureAssets(const std::string &guid, bool deleted)
     MarkPropertiesDirty();
     ++m_version;
     ++m_derivedVersion;
+    ++m_resourceVersion;
 }
 
 void InxMaterial::SetTextureGuid(const std::string &name, const std::string &textureGuid)
@@ -1061,6 +1071,7 @@ void InxMaterial::SetTextureGuid(const std::string &name, const std::string &tex
     m_properties[name] =
         MaterialProperty{name, MaterialPropertyType::Texture2D, validatedGuid, hdr, range, textureDefault};
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
 
     PublishDependencies();
@@ -1072,6 +1083,7 @@ void InxMaterial::ClearTexture(const std::string &name)
     m_textureAssetsPending = true;
     if (m_renderTextures.erase(name)) {
         m_propertiesDirty = true;
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
     }
     auto it = m_properties.find(name);
@@ -1084,6 +1096,7 @@ void InxMaterial::ClearTexture(const std::string &name)
             return;
         it->second.value = std::string{};
         m_propertiesDirty = true;
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
         PublishDependencies();
     }
@@ -1106,6 +1119,7 @@ bool InxMaterial::RemoveProperty(const std::string &name)
     InvalidateShaderSelection();
     m_properties.erase(it);
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
     PublishDependencies();
     return true;
@@ -1211,6 +1225,7 @@ bool InxMaterial::SynchronizeShaderPropertyDefaults(const ShaderProgramArtifact 
         m_propertiesDirty = true;
         ++m_version;
         ++m_derivedVersion;
+        ++m_resourceVersion;
     }
     return changed;
 }
@@ -1383,6 +1398,7 @@ void InxMaterial::ApplyShaderRenderMeta(const std::string &cullMode, const std::
         InvalidateShaderSelection();
         m_pipelineDirty = true;
         ++m_version;
+        ++m_resourceVersion;
         NotifyRoutingChanged();
     }
     m_derivedVersion += m_version - previousVersion;
@@ -1601,6 +1617,7 @@ void InxMaterial::BeginPreviewOverlay()
     frame.shaderPropertyOrder = m_shaderPropertyOrder;
     frame.version = m_version;
     frame.derivedVersion = m_derivedVersion;
+    frame.resourceVersion = m_resourceVersion;
     m_previewOverlays.push_back(std::move(frame));
 }
 
@@ -1639,6 +1656,7 @@ void InxMaterial::EndPreviewOverlay(bool commit)
     }
     m_pipelineDirty = true;
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
     NotifyRoutingChanged();
     TrackRuntimeShaderReferences();
@@ -1748,6 +1766,7 @@ void InxMaterial::SetShader(const std::string &name)
     if (switched)
         ResetRenderStateAuthorship();
     m_pipelineDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
     NotifyRoutingChanged();
     PublishDependencies();
@@ -1882,6 +1901,7 @@ void InxMaterial::PublishDocument(InxMaterial &&staged, bool keepRuntimeBuffers)
     }
     m_pipelineDirty = true;
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
     NotifyRoutingChanged();
     TrackRuntimeShaderReferences();
@@ -2295,6 +2315,7 @@ void InxMaterial::SetTextureSampler(const std::string &name, const MaterialTextu
         return;
     m_textureSamplers[name] = sampler;
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
 }
 
@@ -2311,6 +2332,7 @@ void InxMaterial::ClearTextureSampler(const std::string &name)
     if (m_textureSamplers.erase(name) == 0)
         return;
     m_propertiesDirty = true;
+    ++m_resourceVersion;
     AdvanceAuthorVersion();
 }
 
@@ -2482,6 +2504,7 @@ std::shared_ptr<InxMaterial> InxMaterial::CaptureRenderPublication() const
     next->m_runtimeTextureOverrides = m_runtimeTextureOverrides;
     next->m_textureAssetsPending = false;
     next->m_textureAssetRevision = m_textureAssetRevision;
+    next->m_resourceVersion = m_resourceVersion;
     next->m_isDeleted = m_isDeleted;
     next->m_isRenderPublication = true;
     // Existing ComputeBuffer reader protection gives World buffers actual

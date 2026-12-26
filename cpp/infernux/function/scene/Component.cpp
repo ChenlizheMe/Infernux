@@ -143,7 +143,8 @@ bool Component::IsComponentType(const std::string &typeName) const
 {
     if (typeName.empty())
         return false;
-    if (typeName == GetConstraintTypeId() || typeName == GetTypeName())
+    // Match plain names first. Script proxies supply their own canonical type ID.
+    if (typeName == GetTypeName() || typeName == GetConstraintTypeId())
         return true;
     const auto &aliases = GetComponentTypeConstraints().satisfiedTypes;
     return std::find(aliases.begin(), aliases.end(), typeName) != aliases.end();
