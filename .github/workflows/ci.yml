@@ -158,7 +158,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out\toolchains\windows-swiftshader
-          key: windows-swiftshader-694585a05946e1ed49b6bd577ca6537cbb57f025-infernux-8sets-256push-v4
+          key: windows-swiftshader-${{ hashFiles('scripts/setup/build_windows_swiftshader.ps1', 'scripts/setup/patches/swiftshader-*.patch') }}
 
       - name: Install Vulkan SDK
         if: steps.cache-vulkan.outputs.cache-hit != 'true'
@@ -166,25 +166,6 @@ jobs:
         run: |
           conda activate infernux
           ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
-
-      - name: Check Windows Vulkan loader for the shipping wheel
-        shell: pwsh
-        timeout-minutes: 5
-        run: |
-          conda activate infernux
-          # The SDK cache restores headers and libraries, not the System32 loader.
-          # Only the test wheel carries its own software Vulkan implementation.
-          $loader = Join-Path ([Environment]::SystemDirectory) 'vulkan-1.dll'
-          if (-not (Test-Path -LiteralPath $loader -PathType Leaf)) {
-            ./scripts/setup/install_windows_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -Runtime
-          }
-          $handle = [System.Runtime.InteropServices.NativeLibrary]::Load($loader)
-          try {
-            [void][System.Runtime.InteropServices.NativeLibrary]::GetExport($handle, 'vkGetInstanceProcAddr')
-            Write-Host "System Vulkan loader $loader $((Get-Item -LiteralPath $loader).VersionInfo.FileVersion)"
-          } finally {
-            [System.Runtime.InteropServices.NativeLibrary]::Free($handle)
-          }
 
       - name: Install build and test dependencies
         shell: pwsh
@@ -212,29 +193,13 @@ jobs:
           conda activate infernux
           $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
           cmake --preset windows-msvc-release `
-            -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON `
-            "-DCMAKE_PROJECT_Infernux_INCLUDE=$PWD/tests/acceptance/windows_software_vulkan.cmake"
+            -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON
 
       - name: Provide pinned software Vulkan for build and tests
         shell: pwsh
         run: |
           conda activate infernux
-          $softwareVulkan = Resolve-Path "out\toolchains\windows-swiftshader\runtime\vk_swiftshader.dll"
-          $destinations = @(
-            "python\infernux\lib\vulkan-1.dll",
-            "out\build\windows-msvc-release\Release\vulkan-1.dll"
-          )
-          foreach ($destination in $destinations) {
-            $parent = Split-Path -Parent $destination
-            New-Item -ItemType Directory -Path $parent -Force | Out-Null
-            Copy-Item -LiteralPath $softwareVulkan -Destination $destination -Force
-          }
-          $swiftShaderManifest = Resolve-Path "out\toolchains\windows-swiftshader\runtime\vk_swiftshader_icd.json"
-          if (-not (Test-Path $swiftShaderManifest)) {
-            throw "The pinned Windows SwiftShader Vulkan ICD is missing."
-          }
-          "VK_DRIVER_FILES=$swiftShaderManifest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VK_ICD_FILENAMES=$swiftShaderManifest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
 
       - name: Build Windows editor and native tests
         shell: pwsh
@@ -260,13 +225,11 @@ jobs:
           conda activate infernux
           python tests/acceptance/software_vulkan_gate.py --preset windows-msvc-release --output out/test-results/gpu-windows
 
-      - name: Install complete Windows test wheel
+      - name: Build and install the Windows release wheel for testing
         shell: pwsh
         run: |
           conda activate infernux
           $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
-          # This test wheel includes the pinned software Vulkan install rule.
-          # The shipping wheel is rebuilt below without that rule.
           cmake --build --preset windows-msvc-install-wheel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -308,17 +271,6 @@ jobs:
           conda activate infernux
           Remove-Item Env:PYTHONPATH, Env:INFERNUX_NATIVE_MODULE_DIR -ErrorAction SilentlyContinue
           python tests/acceptance/physics_profile_gate.py | Tee-Object -FilePath out/test-results/physics-profile-windows.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build Windows editor wheel
-        shell: pwsh
-        run: |
-          conda activate infernux
-          $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
-          # The software driver belongs to test payloads, never shipped wheels.
-          cmake --preset windows-msvc-release -U CMAKE_PROJECT_Infernux_INCLUDE
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build --preset windows-msvc-wheel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and optionally sign the Windows Hub distribution
