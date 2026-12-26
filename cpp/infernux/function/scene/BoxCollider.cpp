@@ -43,6 +43,8 @@ void BoxCollider::SetSize(const glm::vec3 &size)
     if (!std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) || size.x < 0.001f ||
         size.y < 0.001f || size.z < 0.001f)
         throw std::invalid_argument("box size must be finite and at least 0.001 on every axis");
+    if (m_size == size && Data().deserialized)
+        return;
     m_size = size;
     DataMut().deserialized = true; // Explicit authoring precedes attachment too.
     RebuildShape();

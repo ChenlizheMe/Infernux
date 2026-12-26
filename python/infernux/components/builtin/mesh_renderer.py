@@ -417,6 +417,27 @@ class MeshRenderer(BuiltinComponent):
     def shared_mesh(self, value) -> None:
         self.mesh = value
 
+    @staticmethod
+    def assign_batch(
+        renderers,
+        mesh_guids,
+        material_groups,
+        group_indices,
+    ) -> None:
+        """Batch-assign shared material groups and registered mesh GUIDs across *renderers*.
+
+        Elements of *renderers* may be ``MeshRenderer`` instances or ``GameObject``
+        instances (resolving or adding ``MeshRenderer`` natively).
+        """
+        from infernux.lib import MeshRenderer as _NativeMeshRenderer
+
+        _NativeMeshRenderer._assign_batch(
+            renderers,
+            mesh_guids,
+            material_groups,
+            group_indices,
+        )
+
     def get_material_slot_names(self) -> List[str]:
         """Material slot names from the model file (e.g. 'Body', 'Glass')."""
         if self.model_node_missing:

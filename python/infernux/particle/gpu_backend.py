@@ -1995,6 +1995,29 @@ def _parameter_slot_layout(
     return slots, cursor
 
 
+# Kernel parameter tuples are immutable publications shared by every update
+# of one graph. Keep the layout beside its tuple so per-call setters do not
+# rebuild it; the strong reference keeps the identity key unique.
+_SLOT_LAYOUT_CACHE: dict[int, tuple[tuple, dict[str, tuple[int, TypeRef]]]] = {}
+_SLOT_LAYOUT_CACHE_LIMIT = 256
+
+
+def _shared_parameter_slots(
+    parameters: tuple[KernelParameter, ...],
+) -> dict[str, tuple[int, TypeRef]]:
+    """Return a read-only slot table for *parameters*."""
+    if type(parameters) is not tuple:
+        return _parameter_slot_layout(parameters)[0]
+    cached = _SLOT_LAYOUT_CACHE.get(id(parameters))
+    if cached is not None and cached[0] is parameters:
+        return cached[1]
+    slots, _ = _parameter_slot_layout(parameters)
+    if len(_SLOT_LAYOUT_CACHE) >= _SLOT_LAYOUT_CACHE_LIMIT:
+        _SLOT_LAYOUT_CACHE.clear()
+    _SLOT_LAYOUT_CACHE[id(parameters)] = (parameters, slots)
+    return slots
+
+
 def pack_gpu_particle_parameters(
     parameters: tuple[KernelParameter, ...],
     overrides: Mapping[str, Any] | None = None,
@@ -2170,7 +2193,7 @@ def pack_gpu_particle_parameter_updates(
     CPU overrides are not a mirror of GPU parameter state. Diffing a full CPU
     block cannot express writing the same value again after a GPU mutation.
     """
-    slots, _ = _parameter_slot_layout(parameters)
+    slots = _shared_parameter_slots(parameters)
     selected = set(parameter_ids)
     unknown = (selected | set(overrides)) - slots.keys()
     if unknown:

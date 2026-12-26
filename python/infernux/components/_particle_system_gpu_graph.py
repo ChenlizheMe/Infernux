@@ -444,6 +444,14 @@ class _ParticleGpuGraphMixin:
         metadata = self._particle_metadata
         if metadata is None:
             return
+        if (
+            not self._playing
+            and not self._gpu_update_dirty
+            and self._graph_simulation_time_ticks == 0
+            and not self._pending_seek_seconds
+            and all(getattr(c, "simulation_step", 0) == 0 for c in self._gpu_controllers)
+        ):
+            return
         # The native getter returns a fresh column-major list of 16 floats.
         # Compare before boxing it as a NumPy matrix, once for the whole graph.
         owner = self.game_object

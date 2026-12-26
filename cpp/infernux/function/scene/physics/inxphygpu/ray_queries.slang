@@ -713,7 +713,7 @@ void closest_collider_point()
 
 RaySurface rayHull(float3 origin, float3 direction, CollisionShape shape, uint geometry)
 {
-    const uint2 faces = convexTopology(rayModel, geometry).xy;
+    const uint2 faces = convexTopology(rayModel, uint(shape.size.x)).xy;
     float earliest = 0.0;
     float latest = 3.402823e38;
     float depth = -latest;

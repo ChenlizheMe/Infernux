@@ -49,8 +49,10 @@ class ParticleGpuDrawRegistry
     INFERNUX_PARTICLE_RUNTIME_API ParticleGpuDrawRegistry();
 
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool Set(GpuParticleDrawEntry entry);
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool UpsertBatch(std::vector<GpuParticleDrawEntry> entries);
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool Replace(std::vector<GpuParticleDrawEntry> entries);
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool Remove(uint64_t id);
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool RemoveEmitter(uint64_t emitterId);
     INFERNUX_PARTICLE_RUNTIME_API void Clear();
 
     // The shared handle keeps the immutable result alive without copying the

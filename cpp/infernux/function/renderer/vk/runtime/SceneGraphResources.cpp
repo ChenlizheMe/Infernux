@@ -73,7 +73,7 @@ void SceneRenderGraph::RefreshDeferredFallbackPasses()
                                          worldDrawsOnly ? world->MeshMaterialRevision() : 0,
                                          m_pythonGraphSourceRevision,
                                          m_particleDrawRegistry ? m_particleDrawRegistry->Revision() : 0,
-                                         materials.GetPublicationGeneration(),
+                                         materials.GetPipelinePublicationGeneration(),
                                          InxMaterial::GetRoutingPublicationRevision(),
                                          core.GetShaderCache().GetRenderMetaRevision()};
     if (inputs == m_deferredFallbackInputs)
@@ -178,7 +178,7 @@ bool SceneRenderGraph::PrepareMeshPipelines()
     }
     const std::array inputs{pipelineSubmissionKey,
                             m_resourceAccessRevision,
-                            core.GetMaterialPipelineManager().GetPublicationGeneration(),
+                            core.GetMaterialPipelineManager().GetPipelinePublicationGeneration(),
                             InxMaterial::GetRoutingPublicationRevision(),
                             meshes && meshes->active ? meshes->geometryRevision : uint64_t{0},
                             useShadows ? core.GetObjectBufferRevision() : uint64_t{0},
@@ -391,8 +391,9 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
         for (size_t index = 0; index < m_cachedMaterialResourceScan.uniqueMaterials.size(); ++index) {
             const auto &mat = m_cachedMaterialResourceScan.uniqueMaterials[index];
             m_backend->vkCore->PrepareMaterialTextureAssets(mat);
-            materialVersionsMatch &= index < m_cachedMaterialResourceScan.uniqueMaterialVersions.size() &&
-                                     mat->GetVersion() == m_cachedMaterialResourceScan.uniqueMaterialVersions[index];
+            materialVersionsMatch &=
+                index < m_cachedMaterialResourceScan.uniqueMaterialVersions.size() &&
+                mat->GetResourceVersion() == m_cachedMaterialResourceScan.uniqueMaterialVersions[index];
             if (!mat->GetRenderTextures().empty() || !mat->GetBuffers().empty())
                 anyMaterialResources = true;
         }
@@ -539,7 +540,7 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
             m_cachedMaterialResourceScan.uniqueMaterials = std::move(uniqueMats);
             m_cachedMaterialResourceScan.uniqueMaterialVersions.clear();
             for (const auto &material : m_cachedMaterialResourceScan.uniqueMaterials)
-                m_cachedMaterialResourceScan.uniqueMaterialVersions.push_back(material->GetVersion());
+                m_cachedMaterialResourceScan.uniqueMaterialVersions.push_back(material->GetResourceVersion());
             m_cachedMaterialResourceScan.viewResourceDrawIndices = std::move(viewResourceIndices);
             m_cachedMaterialResourceScan.valid = true;
         } else {

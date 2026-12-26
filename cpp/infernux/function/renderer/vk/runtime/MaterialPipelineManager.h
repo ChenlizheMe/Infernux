@@ -316,7 +316,20 @@ class MaterialPipelineManager
         return m_publicationGeneration;
     }
 
+    /// Monotonic generation for pipeline/program invalidations only.
+    /// Does not advance on in-place material uniform or texture descriptor updates.
+    [[nodiscard]] uint64_t GetPipelinePublicationGeneration() const noexcept
+    {
+        return m_pipelinePublicationGeneration;
+    }
+
   private:
+    void AdvancePipelinePublicationGeneration() noexcept
+    {
+        ++m_pipelinePublicationGeneration;
+        ++m_publicationGeneration;
+    }
+
     VkDevice m_device = VK_NULL_HANDLE;
     vk::VulkanRhiDevice *m_rhiDevice = nullptr;
     VmaAllocator m_allocator = VK_NULL_HANDLE;
@@ -325,6 +338,7 @@ class MaterialPipelineManager
     VkFormat m_depthFormat = VK_FORMAT_UNDEFINED;
     VkSampleCountFlagBits m_sampleCount = VK_SAMPLE_COUNT_1_BIT;
     uint64_t m_publicationGeneration = 1;
+    uint64_t m_pipelinePublicationGeneration = 1;
 
     // Injected dependency — owned externally by InxVkCoreModular
     ShaderProgramCache *m_shaderProgramCache = nullptr;

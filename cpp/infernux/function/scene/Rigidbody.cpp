@@ -349,9 +349,11 @@ void Rigidbody::SetMass(float mass)
 {
     const auto properties = PrepareMass(mass);
     auto &d = DataMut();
+    const bool unchanged = d.mass == mass && !m_massProperties && !properties;
     d.mass = mass;
     m_massProperties = properties;
-    ApplyConstraints();
+    if (!unchanged)
+        ApplyConstraints();
 }
 
 void Rigidbody::SetMassProperties(float mass, const glm::vec3 &center, const glm::vec3 &moments,
@@ -382,7 +384,10 @@ void Rigidbody::SetDrag(float drag)
 {
     if (!std::isfinite(drag) || drag < 0.0f)
         throw std::invalid_argument("drag must be finite and non-negative");
-    DataMut().drag = drag;
+    auto &d = DataMut();
+    if (d.drag == drag)
+        return;
+    d.drag = drag;
     ApplyDragSettings();
 }
 
@@ -390,7 +395,10 @@ void Rigidbody::SetAngularDrag(float drag)
 {
     if (!std::isfinite(drag) || drag < 0.0f)
         throw std::invalid_argument("angular drag must be finite and non-negative");
-    DataMut().angularDrag = drag;
+    auto &d = DataMut();
+    if (d.angularDrag == drag)
+        return;
+    d.angularDrag = drag;
     ApplyDragSettings();
 }
 
@@ -452,7 +460,7 @@ void Rigidbody::SetCollisionDetectionMode(int mode)
     if (d.collisionDetectionMode == mode)
         return;
     d.collisionDetectionMode = mode;
-    ForEachBody([](PhysicsWorld &world, uint32_t id) { world.RefreshBodyLayers(id); });
+    ForEachBody([mode](PhysicsWorld &world, uint32_t id) { world.SetBodyCollisionDetectionMode(id, mode); });
 }
 
 void Rigidbody::SetInterpolation(int mode)
@@ -471,16 +479,22 @@ void Rigidbody::SetMaxAngularVelocity(float vel)
 {
     if (!std::isfinite(vel) || vel < 0.0f)
         throw std::invalid_argument("max angular velocity must be finite and non-negative");
-    DataMut().maxAngularVelocity = vel;
-    ApplyVelocityLimits();
+    auto &d = DataMut();
+    if (d.maxAngularVelocity == vel)
+        return;
+    d.maxAngularVelocity = vel;
+    ForEachBody([vel](PhysicsWorld &pw, uint32_t id) { pw.SetBodyMaxAngularVelocity(id, vel); });
 }
 
 void Rigidbody::SetMaxLinearVelocity(float vel)
 {
     if (!std::isfinite(vel) || vel < 0.0f)
         throw std::invalid_argument("max linear velocity must be finite and non-negative");
-    DataMut().maxLinearVelocity = vel;
-    ApplyVelocityLimits();
+    auto &d = DataMut();
+    if (d.maxLinearVelocity == vel)
+        return;
+    d.maxLinearVelocity = vel;
+    ForEachBody([vel](PhysicsWorld &pw, uint32_t id) { pw.SetBodyMaxLinearVelocity(id, vel); });
 }
 
 // ============================================================================

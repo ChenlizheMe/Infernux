@@ -738,7 +738,7 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
     m_drawQueueValuesOverflow = false;
     if (!drawCalls)
         return;
-    constexpr size_t kTrackedQueueLimit = 16;
+    constexpr size_t kTrackedQueueLimit = 32;
     m_drawListMetadata.reserve(drawCalls->size());
     m_skyboxDrawCallIndices.reserve(1);
     m_drawQueueValues.reserve(kTrackedQueueLimit);
@@ -763,7 +763,7 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
         } else {
             m_drawListMetadata.push_back({drawCall.objectId, material, queue, {}, {}, 0});
         }
-        if (!material || DrawSetForDomain(drawCall.identity.domain) != RenderDrawSet::Scene)
+        if (DrawSetForDomain(drawCall.identity.domain) != RenderDrawSet::Scene)
             continue;
         if (m_drawQueueValuesOverflow)
             continue;
@@ -963,11 +963,16 @@ void InxVkCoreModular::DrawSceneFiltered(
         (selection && selection->Size() == 0))
         return;
 
-    if (!meshVisibility && drawSet == RenderDrawSet::Scene && !m_drawQueueValuesOverflow) {
-        const bool queuePresent =
-            std::any_of(m_drawQueueValues.begin(), m_drawQueueValues.end(),
-                        [queueMin, queueMax](int queue) { return queue >= queueMin && queue <= queueMax; });
-        if (!queuePresent)
+    bool visibilityMayHaveQueue = meshVisibility && !meshVisibility->heads.empty();
+    if (drawSet == RenderDrawSet::Scene) {
+        const auto queueInRange = [queueMin, queueMax](int queue) { return queue >= queueMin && queue <= queueMax; };
+        const bool directMayHaveQueue =
+            !drawCalls().empty() && (m_drawQueueValuesOverflow ||
+                                     std::any_of(m_drawQueueValues.begin(), m_drawQueueValues.end(), queueInRange));
+        visibilityMayHaveQueue =
+            visibilityMayHaveQueue &&
+            std::any_of(meshVisibility->headQueueValues.begin(), meshVisibility->headQueueValues.end(), queueInRange);
+        if (!directMayHaveQueue && !visibilityMayHaveQueue)
             return;
     }
 #if INFERNUX_FRAME_PROFILE
@@ -1010,7 +1015,7 @@ void InxVkCoreModular::DrawSceneFiltered(
 
     const auto &activeDrawCalls = drawCalls();
     const bool skyboxPass = drawSet == RenderDrawSet::Skybox;
-    const uint64_t materialPublicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
+    const uint64_t materialPublicationGeneration = m_materialPipelineManager.GetPipelinePublicationGeneration();
     auto staticFilterCache = m_staticFilteredListCaches.end();
     if (!meshVisibility && !selection && excludedObjectId == 0 && !requireSourceDepthWrite &&
         overrideMaterial.empty() && sortMode != "back_to_front" &&
@@ -1219,7 +1224,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
     };
 
-    if (meshVisibility) {
+    if (meshVisibility && (drawSet != RenderDrawSet::Scene || visibilityMayHaveQueue)) {
         for (const auto &head : meshVisibility->heads) {
             if (!meshVisibility->IntersectsCameraLayers(head))
                 continue;
@@ -1441,6 +1446,8 @@ void InxVkCoreModular::DrawSceneFiltered(
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
         ShaderProgramPublication program;
+        bool requiresMaterialBuffer = false;
+        bool descriptorVerifiedLive = false;
 
         [[nodiscard]] bool IsValid() const noexcept
         {
@@ -1461,11 +1468,20 @@ void InxVkCoreModular::DrawSceneFiltered(
     size_t materialUpdateCalls = 0;
 
     const auto syncPersistentMaterialPassCache = [&]() {
-        const uint64_t publicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
+        const uint64_t publicationGeneration = m_materialPipelineManager.GetPipelinePublicationGeneration();
         if (m_materialPassResolutionCacheGeneration == publicationGeneration)
             return;
         ReleaseMaterialPassResolutionCache();
         m_materialPassResolutionCacheGeneration = publicationGeneration;
+    };
+
+    const auto programRequiresSet0Buffer = [](const ShaderProgram *prog) noexcept {
+        if (!prog)
+            return false;
+        const auto &bindings = prog->GetDescriptorBindings();
+        return std::any_of(bindings.begin(), bindings.end(), [](const MergedDescriptorBinding &binding) {
+            return binding.set == 0 && binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        });
     };
 
     auto resolveMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner, bool visibleInstances,
@@ -1480,8 +1496,12 @@ void InxVkCoreModular::DrawSceneFiltered(
         const MaterialPassPipelineDescriptor defaultForward =
             m_materialPipelineManager.GetDefaultPassPipelineDescriptor(ShaderCompileTarget::Forward);
         if (!visibleInstances && activePass == defaultForward) {
-            return {m_materialPipelineManager.ResolveDefaultForwardPipeline(*forward), forward->pipelineLayout,
-                    forward->descriptorSet, forward->shaderProgram};
+            return {m_materialPipelineManager.ResolveDefaultForwardPipeline(*forward),
+                    forward->pipelineLayout,
+                    forward->descriptorSet,
+                    forward->shaderProgram,
+                    programRequiresSet0Buffer(forward->shaderProgram.get()),
+                    false};
         }
 
         auto program = ResolveMeshPassProgram(*forward, activePass.target, visibleInstances,
@@ -1504,7 +1524,12 @@ void InxVkCoreModular::DrawSceneFiltered(
             }
             return {};
         }
-        return {pass->pipeline, pass->pipelineLayout, pass->descriptorSet, pass->shaderProgram};
+        return {pass->pipeline,
+                pass->pipelineLayout,
+                pass->descriptorSet,
+                pass->shaderProgram,
+                programRequiresSet0Buffer(pass->shaderProgram.get()),
+                false};
     };
 
     const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner, bool visibleInstances) {
@@ -1544,8 +1569,9 @@ void InxVkCoreModular::DrawSceneFiltered(
                                      m_materialPipelineManager.IsDescriptorSetLive(cached.descriptorSet);
             if (cacheUsable) {
                 ++materialCacheHits;
-                const ResolvedMaterialPass resolved{cached.pipelineHandle, cached.pipelineLayout, cached.descriptorSet,
-                                                    cached.shaderProgram};
+                const ResolvedMaterialPass resolved{cached.pipelineHandle,         cached.pipelineLayout,
+                                                    cached.descriptorSet,          cached.shaderProgram,
+                                                    cached.requiresMaterialBuffer, true};
                 resolvedMaterialCache.emplace(owner.get(), resolved);
                 return resolved;
             }
@@ -1555,6 +1581,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         ++materialResolveCalls;
         ResolvedMaterialPass resolved = resolveMaterialPass(owner, visibleInstances, forward);
         if (resolved.IsValid()) {
+            resolved.descriptorVerifiedLive = m_materialPipelineManager.IsDescriptorSetLive(resolved.descriptorSet);
             resolvedMaterialCache.emplace(owner.get(), resolved);
             MaterialPassResolutionCacheEntry cached;
             cached.owner = owner;
@@ -1563,6 +1590,7 @@ void InxVkCoreModular::DrawSceneFiltered(
             cached.pipelineLayout = resolved.layout;
             cached.descriptorSet = resolved.descriptorSet;
             cached.shaderProgram = resolved.program;
+            cached.requiresMaterialBuffer = resolved.requiresMaterialBuffer;
             m_materialPassResolutionCache[persistentKey] = std::move(cached);
         }
         return resolved;
@@ -1718,6 +1746,7 @@ void InxVkCoreModular::DrawSceneFiltered(
                 continue;
             }
             resolved.descriptorSet = rendererDescriptor->descriptorSet;
+            resolved.descriptorVerifiedLive = false;
         }
 
         VkPipeline pipeline = resolved.pipeline;
@@ -1733,12 +1762,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         const VkDescriptorSet poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx),
                                                                       indirect ? meshVisibility->active : nullptr);
 
-        const bool requiresMaterialBuffer =
-            std::any_of(resolved.program->GetDescriptorBindings().begin(),
-                        resolved.program->GetDescriptorBindings().end(), [](const MergedDescriptorBinding &binding) {
-                            return binding.set == 0 && binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                        });
-        if (requiresMaterialBuffer &&
+        if (resolved.requiresMaterialBuffer &&
             !m_materialPipelineManager.GetDescriptorManager().IsDescriptorSetComplete(descriptorSet)) {
             emitBatch();
             continue;
@@ -1802,7 +1826,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
 
         if (descriptorSet != currentDescriptorSet || pipelineLayout != currentLayout) {
-            if (!m_materialPipelineManager.IsDescriptorSetLive(descriptorSet)) {
+            if (!resolved.descriptorVerifiedLive && !m_materialPipelineManager.IsDescriptorSetLive(descriptorSet)) {
                 static int staleSet0WarnCount = 0;
                 if (staleSet0WarnCount++ < 32) {
                     const uint64_t rawHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptorSet));

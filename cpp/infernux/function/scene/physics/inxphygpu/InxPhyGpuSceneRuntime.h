@@ -90,6 +90,7 @@ struct InxPhyGpuScenePredecessor
 {
     const InxPhyGpuFixedPublication *publication;
     const InxPhyGpuSceneRuntime *runtime;
+    bool stealTransientScratch = false;
 };
 
 /// Prepare a device layout from a complete candidate graph. Endpoint identity
@@ -215,6 +216,8 @@ struct InxPhyGpuFixedPublication
     [[nodiscard]] InxPhyGpuBodyPoseRows RenderPoseRows() const;
     [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding> FindPoseBody(uint32_t world, PhysicsActorHandle actor,
                                                                         uint32_t bodyId) const;
+    [[nodiscard]] bool HasUneditedBody(uint32_t world, PhysicsActorHandle actor, uint32_t bodyId,
+                                       uint64_t shapeRevision) const noexcept;
     [[nodiscard]] PhysicsGpuMotionExport GatherMotion(uint32_t world, const std::vector<uint32_t> &bodies) const;
     [[nodiscard]] PhysicsGpuBoxExport GatherBoxes(uint32_t world, const std::vector<uint32_t> &bodies,
                                                   bool includeTriggers) const;
@@ -234,6 +237,8 @@ struct InxPhyGpuFixedPublication
     std::shared_ptr<rhi::ComputeBuffer> m_pendingWrenches;
     std::shared_ptr<rhi::ComputeBuffer> m_jointParameters;
     std::shared_ptr<rhi::ComputeBuffer> m_jointState, m_jointReaction;
+    std::shared_ptr<const std::vector<ModelWords>> m_sharedConvexSource;
+    std::shared_ptr<rhi::ComputeBuffer> m_convexModelBuffer;
     uint32_t m_reactionJointCount = 0;
     mutable std::vector<ModelWords> m_jointStates;
     mutable std::vector<ModelVector> m_jointValues;

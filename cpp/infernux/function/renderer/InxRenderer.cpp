@@ -204,6 +204,7 @@ InxRenderer::~InxRenderer()
     m_gameRenderGraph = nullptr;
     m_gameLightingTransitions.clear();
     m_gameRenderGraphs.clear();
+    m_pendingWorldMeshMaterialHints.clear();
     m_retiringGameGraphs.clear();
     m_sceneCameraPreviewGraph.reset();
     m_sceneCameraPreviewTarget.reset();
@@ -935,12 +936,13 @@ uint64_t InxRenderer::PublishComputeBufferTextureForImGui(const std::string &nam
 }
 
 uint64_t InxRenderer::QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid,
-                                                   bool &progressed, bool &pending)
+                                                   bool &progressed, bool &pending, bool waitForPreparation)
 {
     pending = false;
     if (!m_gui || !m_vkCore || textureGuid.empty())
         return 0;
-    auto texture = m_vkCore->EditorPreviews().ResolveTextureForEditorPreview(textureGuid, progressed, pending);
+    auto texture =
+        m_vkCore->EditorPreviews().ResolveTextureForEditorPreview(textureGuid, progressed, pending, waitForPreparation);
     return texture ? m_gui->PublishTextureViewForImGui(name, std::move(texture)) : 0;
 }
 

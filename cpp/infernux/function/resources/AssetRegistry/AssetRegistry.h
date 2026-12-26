@@ -209,12 +209,15 @@ class AssetRegistry
     /// Create a transient Mesh in the same versioned registry used by imported assets.
     /// Runtime Mesh identities exist for this engine lifetime and are not serialized as project assets.
     [[nodiscard]] std::shared_ptr<InxMesh> CreateRuntimeMesh(const std::string &name);
+    [[nodiscard]] std::shared_ptr<InxMesh> CreateRuntimeMeshWithData(InxMesh populated);
+    [[nodiscard]] std::vector<std::shared_ptr<InxMesh>> CreateRuntimeMeshesWithData(std::vector<InxMesh> populated);
 
     /// Copy a loaded Mesh into an independently versioned transient Mesh.
     [[nodiscard]] std::shared_ptr<InxMesh> CloneRuntimeMesh(const std::string &guid, const std::string &name);
 
     /// Destroy a transient Mesh and invalidate every live renderer reference.
     void DestroyRuntimeMesh(const std::string &guid);
+    void DestroyRuntimeMeshes(const std::vector<std::string> &guids);
 
     /// Atomically replace a Mesh payload while preserving its registered identity.
     void PublishMesh(const std::string &guid, InxMesh replacement);

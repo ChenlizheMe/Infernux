@@ -413,6 +413,7 @@ void InxRenderer::RetireRuntimeRenderFrame(uint64_t worldId, bool keepScreenCons
     m_gameCameraCacheValid = false;
     m_gameSources.erase(worldId);
     m_gamePublications.erase(worldId);
+    m_pendingWorldMeshMaterialHints.erase(worldId);
     if (m_cameraPreviewFrame && m_cameraPreviewFrame->WorldId() == worldId) {
         m_cameraPreviewFrame.reset();
         const auto epoch = m_vkCore->GetLastReservedCompletionEpoch();
@@ -481,6 +482,20 @@ SceneRenderGraph *InxRenderer::EnsureGameRenderGraph(const RenderViewData *camer
     graph->SetOutputTextureGeneration(camera->outputTexture, camera->outputGeneration);
     if (!graph->SetCameraViewport(*camera))
         return nullptr;
+    if (!camera->renderToTexture) {
+        if (const auto pending = m_pendingWorldMeshMaterialHints.find(camera->worldId);
+            pending != m_pendingWorldMeshMaterialHints.end()) {
+            std::vector<std::shared_ptr<InxMaterial>> hinted;
+            hinted.reserve(pending->second.size());
+            for (const auto &weakMaterial : pending->second) {
+                if (auto material = weakMaterial.lock())
+                    hinted.push_back(std::move(material));
+            }
+            m_pendingWorldMeshMaterialHints.erase(pending);
+            if (!hinted.empty())
+                graph->QueueMeshMaterials(hinted);
+        }
+    }
     if (m_cachedGameCamera && m_cachedGameCamera->cameraId == camera->cameraId)
         m_gameRenderGraph = graph;
     RefreshPrimaryScreenAliases();

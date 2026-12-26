@@ -534,6 +534,56 @@ std::shared_ptr<InxMesh> AssetRegistry::CreateRuntimeMesh(const std::string &nam
     return mesh;
 }
 
+std::shared_ptr<InxMesh> AssetRegistry::CreateRuntimeMeshWithData(InxMesh populated)
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Runtime Mesh creation requires the initialized registry owner thread");
+    if (m_runtimeMeshSerial == std::numeric_limits<uint64_t>::max())
+        throw std::overflow_error("Runtime Mesh identity serial overflow");
+
+    const std::string guid = "runtime-mesh:" + std::to_string(++m_runtimeMeshSerial);
+    if (populated.GetName().empty())
+        populated.SetName("Mesh");
+    populated.SetGuid(guid);
+    populated.SetFilePath({});
+    populated.m_primaryArtifactRevision.reset();
+    auto mesh = std::make_shared<InxMesh>(std::move(populated));
+    InsertEntry(guid, RuntimeAssetPayload(mesh), ResourceType::Mesh);
+    ++m_assetMutationGenerations[guid];
+    ++m_assetContentGenerations[guid];
+    (void)TrimCpuBudget();
+    return mesh;
+}
+
+std::vector<std::shared_ptr<InxMesh>> AssetRegistry::CreateRuntimeMeshesWithData(std::vector<InxMesh> populated)
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Runtime Mesh creation requires the initialized registry owner thread");
+    if (populated.empty())
+        return {};
+    if (populated.size() > std::numeric_limits<uint64_t>::max() - m_runtimeMeshSerial)
+        throw std::overflow_error("Runtime Mesh identity serial overflow");
+
+    std::vector<std::shared_ptr<InxMesh>> result;
+    result.reserve(populated.size());
+    m_loadedAssets.reserve(m_loadedAssets.size() + populated.size());
+    for (auto &candidate : populated) {
+        const std::string guid = "runtime-mesh:" + std::to_string(++m_runtimeMeshSerial);
+        if (candidate.GetName().empty())
+            candidate.SetName("Mesh");
+        candidate.SetGuid(guid);
+        candidate.SetFilePath({});
+        candidate.m_primaryArtifactRevision.reset();
+        auto mesh = std::make_shared<InxMesh>(std::move(candidate));
+        InsertEntry(guid, RuntimeAssetPayload(mesh), ResourceType::Mesh);
+        ++m_assetMutationGenerations[guid];
+        ++m_assetContentGenerations[guid];
+        result.push_back(std::move(mesh));
+    }
+    (void)TrimCpuBudget();
+    return result;
+}
+
 std::shared_ptr<InxMesh> AssetRegistry::CloneRuntimeMesh(const std::string &guid, const std::string &name)
 {
     auto source = GetAsset<InxMesh>(guid);
@@ -568,6 +618,14 @@ void AssetRegistry::DestroyRuntimeMesh(const std::string &guid)
     ++m_assetMutationGenerations[guid];
     ++m_assetContentGenerations[guid];
     graph.RemoveAsset(guid);
+}
+
+void AssetRegistry::DestroyRuntimeMeshes(const std::vector<std::string> &guids)
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Runtime Mesh destruction requires the initialized registry owner thread");
+    for (const auto &guid : guids)
+        DestroyRuntimeMesh(guid);
 }
 
 void AssetRegistry::PublishMesh(const std::string &guid, InxMesh replacement)

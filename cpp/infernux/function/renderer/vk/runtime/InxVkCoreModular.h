@@ -475,8 +475,10 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     /// Prepare the requested geometry and optional resident vertex stream as one binding.
     /// A pending upload leaves the previous complete binding available for drawing.
-    [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw);
-    void PrepareSceneAssets(const std::vector<const DrawCall *> &draws, bool waitForMeshUploads);
+    [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw) override;
+    [[nodiscard]] bool PrepareObjectBuffersBatch(const std::vector<DrawCall> &draws) override;
+    [[nodiscard]] bool PrepareObjectBuffersPointersBatch(const std::vector<const DrawCall *> &draws);
+    void PrepareSceneAssets(const std::vector<const DrawCall *> &draws, bool waitForMeshUploads) override;
 
     /// @brief Advance the frame counter for mesh preparation and retention.
     /// Call once per frame before any Render calls.
@@ -828,7 +830,8 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     /// editor preview. The pending output distinguishes an asynchronous wait
     /// from terminal failure (which the texture resolver diagnoses and memoizes).
     [[nodiscard]] std::shared_ptr<const rhi::TextureGpuView>
-    ResolveTextureForEditorPreview(const std::string &textureGuid, bool &progressed, bool &pending);
+    ResolveTextureForEditorPreview(const std::string &textureGuid, bool &progressed, bool &pending,
+                                   bool waitForPreparation = false) override;
 
     /// Resolve a GUID-backed texture for an explicit render-graph sample binding.
     /// The returned immutable publication owns the texture, view, and authored sampler.
@@ -1315,6 +1318,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
         ShaderProgramPublication shaderProgram;
+        bool requiresMaterialBuffer = false;
 
         [[nodiscard]] bool IsValid() const noexcept
         {
@@ -1552,6 +1556,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     /// @brief Shared mesh GPU buffer cache keyed by vertex/index storage pointers.
     std::unordered_map<SharedMeshKey, SharedMeshBuffers, SharedMeshKeyHash> m_sharedMeshBuffers;
+    size_t m_dynamicObjectSharedMeshCount = 0;
     std::unordered_map<SharedMeshKey, PendingSharedMeshBuffers, SharedMeshKeyHash> m_pendingSharedMeshBuffers;
     std::unordered_map<uint64_t, RuntimeMeshUpload> m_runtimeMeshUploads;
     std::unordered_map<AssetMeshViewIdentity, SharedMeshKey, AssetMeshViewIdentityHash> m_assetMeshViewKeys;
@@ -1564,6 +1569,8 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     uint64_t m_asyncMeshUploadCount = 0;
     uint64_t m_meshWorkSource = 0, m_meshWorkToken = 0, m_lastMeshGpuToken = 0;
     bool m_requiredMeshOnly = false;
+    bool m_deferViewMeshAdvance = false;
+    bool m_deferredViewMeshAdvanceNeeded = false;
 
     void PublishSharedMeshBuffers(const SharedMeshKey &key, SharedMeshBuffers buffers);
     void RetireSharedMeshBuffers(SharedMeshBuffers buffers, bool eviction);
@@ -1776,6 +1783,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     uint64_t m_shadowScratchDrawListActivation = 0;
     uint64_t m_shadowScratchBufferIdentity = 0;
     uint64_t m_shadowScratchMaterialPublicationGeneration = 0;
+    uint64_t m_shadowScratchPipelinePublicationGeneration = 0;
     VkFormat m_shadowScratchDepthFormat = VK_FORMAT_UNDEFINED;
     int m_shadowScratchQueueMin = 0;
     int m_shadowScratchQueueMax = 0;

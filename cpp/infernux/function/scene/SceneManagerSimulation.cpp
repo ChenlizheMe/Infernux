@@ -1016,24 +1016,39 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
     const auto publishedBefore = yieldToPublication ? completedFrames() : 0;
     const auto publicationReady = [&] { return yieldToPublication && completedFrames() != publishedBefore; };
 
+    const bool postRenderExtraction =
+        work.IsActive() && work.Opportunity() != 0 && m_lastRenderExtractionOpportunity == work.Opportunity();
+    const auto hasPlayingFixedInFlight = [&] {
+        for (const auto &world : m_runtimeWorlds) {
+            if (world->simulation.isPlaying && !world->simulation.isPaused &&
+                world->frame.phase != RuntimeWorld::FramePhase::Idle)
+                return true;
+        }
+        return false;
+    };
+
     // Give an uncapped renderer its next opportunity as soon as a world can
-    // supply a new snapshot. An admitted Fixed step can finish next time.
+    // supply a new snapshot. Before RenderExtraction we return immediately so
+    // CPU graphics recording overlaps GPU physics; after RenderExtraction we
+    // retire in-flight GPU Fixed step(s) within this opportunity rather than
+    // stranding catch-up steps across multiple display intervals.
     bool pending = advance();
     if (!pending || publicationReady()) {
         if (pending)
             m_runtimeContinuationNanoseconds = allowance;
         return;
     }
-    // A cap or an unused graphics opportunity can leave time for accepted
-    // Fixed work without opening a new opportunity or waiting for a display receipt.
+    const auto start = Clock::now();
+    const bool drainSubmittedGpuFixed = postRenderExtraction && hasPlayingFixedInFlight();
     if (pacingDeadline == Clock::time_point{}) {
-        if (!graphicsOpportunityUnused) {
+        if (!graphicsOpportunityUnused && !drainSubmittedGpuFixed) {
             m_runtimeContinuationNanoseconds = allowance;
             return;
         }
-        pacingDeadline = Clock::time_point::max();
+        pacingDeadline = drainSubmittedGpuFixed ? (start + std::chrono::milliseconds(8)) : Clock::time_point::max();
+    } else if (drainSubmittedGpuFixed) {
+        pacingDeadline = (std::max)(pacingDeadline, start + std::chrono::milliseconds(8));
     }
-    const auto start = Clock::now();
     if (start >= pacingDeadline) {
         m_runtimeContinuationNanoseconds = allowance;
         return;
@@ -1042,6 +1057,8 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
         start + std::min(pacingDeadline - start,
                          std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(allowance)));
     while (pending && work.IsAccepting()) {
+        if (drainSubmittedGpuFixed && !hasPlayingFixedInFlight())
+            break;
         const auto now = Clock::now();
         if (now >= deadline)
             break;

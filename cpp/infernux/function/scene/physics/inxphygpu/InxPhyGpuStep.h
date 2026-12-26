@@ -29,6 +29,10 @@ namespace infernux::physics::inxphygpu
 
 class InxPhyGpuStep;
 struct InxPhyGpuCollisionModel;
+namespace detail
+{
+struct LazyPublishedRayState;
+}
 
 enum class ConstraintTapeBuffer : uint8_t
 {
@@ -230,16 +234,21 @@ class InxPhyGpuPublishedRayQuery
 
   private:
     friend class InxPhyGpuStep;
+    void EnsureRayWork(rhi::ComputeHost &host, std::vector<rhi::ComputeBufferUpdate> &updates) const;
     void AppendGeometry(std::vector<rhi::ComputeDispatchDesc> &dispatches, const PhysicsGpuPoseSource &source) const;
-    std::shared_ptr<rhi::ComputeBuffer> m_inputs, m_settings, m_inputSettings, m_outputSettings;
+    mutable std::shared_ptr<rhi::ComputeBuffer> m_inputs;
+    std::shared_ptr<rhi::ComputeBuffer> m_settings;
+    mutable std::shared_ptr<rhi::ComputeBuffer> m_inputSettings, m_outputSettings;
     std::shared_ptr<rhi::ComputeBuffer> m_boundsRequest, m_boundsMask, m_closestRequest, m_closestResult;
     std::shared_ptr<rhi::ComputeBuffer> m_overlapRequest, m_overlapMask;
     std::shared_ptr<rhi::ComputeBuffer> m_particlePoses, m_particleShapes, m_particleCold;
-    rhi::ComputeDispatchDesc m_geometry, m_pack, m_project, m_traceAll;
+    rhi::ComputeDispatchDesc m_geometry;
+    mutable rhi::ComputeDispatchDesc m_pack, m_project, m_traceAll;
     rhi::ComputeDispatchDesc m_selectBounds, m_closest, m_overlap;
     mutable rhi::ComputeDispatchDesc m_shapeCast;
     mutable std::unordered_map<uint64_t, std::shared_ptr<rhi::ComputeBuffer>> m_shapeCastRequests;
-    std::vector<rhi::ComputeDispatchDesc> m_rayWork;
+    mutable std::vector<rhi::ComputeDispatchDesc> m_rayWork;
+    mutable std::shared_ptr<detail::LazyPublishedRayState> m_lazyRays;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_inputScratch, m_output;
     struct RayGeometry
     {
@@ -389,6 +398,9 @@ struct InxPhyGpuStateHandoff
     std::vector<Source> sources;
     std::vector<PoseTarget> poseTargets{};
     std::vector<WorldClockSeed> worldClocks{};
+    std::shared_ptr<const std::vector<ModelWords>> sharedConvexSource{};
+    std::shared_ptr<rhi::ComputeBuffer> sharedConvexModel{};
+    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> reusableScratchPorts{};
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -540,6 +552,15 @@ class InxPhyGpuStep
     {
         return m_sceneJoints.parameters;
     }
+    [[nodiscard]] const std::shared_ptr<const std::vector<ModelWords>> &SharedConvexSource() const noexcept
+    {
+        return m_sharedConvexSource;
+    }
+    [[nodiscard]] std::shared_ptr<rhi::ComputeBuffer> FrozenConvexModelBuffer() const
+    {
+        return m_convexModelBuffer ? m_convexModelBuffer->Freeze() : nullptr;
+    }
+    void CollectReusableScratchPorts(std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &out) const;
 
     [[nodiscard]] PhysicsGpuJointMotionRead PrepareJointMotion(const PhysicsGpuPoseSource &source,
                                                                const std::vector<uint32_t> &rows, bool readback) const;
@@ -765,6 +786,9 @@ class InxPhyGpuStep
     SceneJoints m_sceneJoints;
     InxPhyGpuPublishedRayQuery m_publishedRays;
     FixedInputs m_fixedInputs;
+    std::shared_ptr<const std::vector<ModelWords>> m_sharedConvexSource;
+    std::shared_ptr<rhi::ComputeBuffer> m_convexModelBuffer;
+    std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>> m_reusableScratchPorts;
     ModelDimensions m_dimensions{};
     ShaderCodeTarget m_shaderTarget{ShaderCodeTarget::SpirV};
     mutable std::unordered_map<uint64_t, VramSnapshotTemplate> m_vramSnapshots;

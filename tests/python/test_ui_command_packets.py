@@ -530,6 +530,46 @@ def test_image_packets_track_atlas_region_and_async_texture_publication(ui):
     assert polled.count("atlas-texture") == 1
 
 
+def test_collect_project_module_texture_refs_discovers_nested_ui_atlases(tmp_path, monkeypatch):
+    import sys
+    import types
+    from infernux.core.asset_ref import TextureRef
+    import infernux.engine.runtime_screen_ui as runtime_ui
+    from infernux.engine import project_context
+
+    proj = tmp_path / "proj"
+    scripts = proj / "Assets" / "Scripts" / "UI"
+    scripts.mkdir(parents=True)
+    mod_file = scripts / "BattleIcons.py"
+    mod_file.write_text("# stub\n", encoding="utf-8")
+
+    mod = types.ModuleType("_test_proj_battle_icons")
+    mod.__file__ = str(mod_file)
+    mod.PRIMARY = TextureRef(guid="11111111111111111111111111111111")
+    mod.PLATES = {
+        "a": TextureRef(guid="22222222222222222222222222222222"),
+        "b": (TextureRef(guid="33333333333333333333333333333333"), "rect"),
+    }
+    mod.MISSING = TextureRef(guid="99999999999999999999999999999999")
+
+    valid_guids = {
+        "11111111111111111111111111111111": "Assets/UI/Primary.png",
+        "22222222222222222222222222222222": "Assets/UI/PlateA.png",
+        "33333333333333333333333333333333": "Assets/UI/PlateB.png",
+    }
+    adb = SimpleNamespace(
+        get_path_from_guid=lambda g: valid_guids.get(g, ""),
+        get_import_error=lambda _g: "",
+    )
+    fake_engine = SimpleNamespace(get_asset_database=lambda: adb)
+    monkeypatch.setattr(project_context, "get_project_root", lambda: str(proj))
+    monkeypatch.setitem(sys.modules, "_test_proj_battle_icons", mod)
+
+    discovered: set[str] = set()
+    runtime_ui._collect_project_module_texture_ref_guids(fake_engine, discovered, TextureRef)
+    assert discovered == set(valid_guids.keys())
+
+
 @pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
 def test_unrelated_scene_edits_retain_screen_geometry(ui, monkeypatch):
     from infernux.ui import UIGroup, UIImage
@@ -1797,3 +1837,35 @@ def test_incomplete_glyph_packet_and_zero_measure_retry_until_atlas_ready(ui, mo
     assert label.get_resolved_size()[0] > 400.0
     text_cmd = next(args for name, args, _ in commands2 if name == "add_text")
     assert text_cmd[3] - text_cmd[1] > 400.0
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_submission_pass_deduplicates_imported_texture_queries_across_elements(ui):
+    from infernux.core.asset_ref import TextureRef
+    from infernux.ui import UIImage
+
+    images = [ui.add(UIImage) for _ in range(12)]
+    for idx, image in enumerate(images):
+        image.texture = TextureRef(guid="atlas-texture")
+        image.set_rect(idx * 10, 0, 8, 8, 1920, 1080)
+
+    native = ui.submission._engine_ref().get_native_engine()
+    query = native._get_imported_texture_ui_texture_id
+    polled = []
+
+    def observe_query(key, guid, *rest):
+        polled.append(guid)
+        return query(key, guid, *rest)
+
+    native._get_imported_texture_ui_texture_id = observe_query
+    rebuilt, commands = ui.frame()
+    assert rebuilt
+    assert sum(name == "add_image" for name, _, _ in commands) == 12
+    assert polled.count("atlas-texture") <= 2
+
+    polled.clear()
+    images[0].uv_rect = (0.0, 0.0, 0.5, 0.5)
+    images[1].uv_rect = (0.5, 0.0, 0.5, 0.5)
+    images[2].uv_rect = (0.0, 0.5, 0.5, 0.5)
+    assert ui.frame()[0]
+    assert polled.count("atlas-texture") == 1

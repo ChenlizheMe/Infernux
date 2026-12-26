@@ -748,6 +748,8 @@ void Scene::ReserveCapacity(size_t count)
 {
     m_rootObjects.reserve(m_rootObjects.size() + count);
     m_objectsById.reserve(m_objectsById.size() + count);
+    m_authoringIdentity.objects.reserve(m_authoringIdentity.objects.size() + count);
+    m_authoringIdentity.components.reserve(m_authoringIdentity.components.size() + count * 4u);
     // Each GO gets ~2-3 components that queue for Start()
     m_pendingStartComponentIds.reserve(m_pendingStartComponentIds.size() + count * 3);
 }
@@ -1132,17 +1134,14 @@ std::vector<GameObject *> Scene::GetRootsContainingPrefabInstances() const
 
 std::vector<GameObject *> Scene::GetPyComponentObjects() const
 {
+    auto *mutableSelf = const_cast<Scene *>(this);
+    mutableSelf->RebuildRuntimeLifecycleObjectCaches();
     std::vector<GameObject *> result;
-    const auto collect = [&](const auto &self, GameObject *object) -> void {
-        if (!object || IsPendingDestroy(object))
-            return;
-        if (object->m_hasPyProxy)
+    result.reserve(m_pyProxyObjects.size());
+    for (const ObjectHandle &handle : m_pyProxyObjects) {
+        if (GameObject *object = ResolveGameObject(handle); object && object->m_hasPyProxy && !IsPendingDestroy(object))
             result.push_back(object);
-        for (const auto &child : object->GetChildren())
-            self(self, child.get());
-    };
-    for (const auto &root : m_rootObjects)
-        collect(collect, root.get());
+    }
     return result;
 }
 
@@ -1374,6 +1373,20 @@ GameObject *Scene::BindPreparedHierarchy(GameObject *obj, PreparedObjectGraphPhy
         }
     };
     const auto root = obj ? obj->GetHandle() : ObjectHandle{};
+    if (obj && !obj->m_hasPyProxy && obj->GetChildCount() == 0 && (!prepared || prepared->allocations.empty()) &&
+        !IsPendingDestroy(obj)) {
+        const auto &ordered = obj->GetComponentsInExecutionOrderCached();
+        for (Component *component : ordered) {
+            if (SceneManager::Instance().GetSimulationState() != admittedState)
+                return nullptr;
+            if (component && !component->IsDestroyed() && !component->IsBeingDestroyed())
+                component->OnHierarchyPublished();
+        }
+        if (SceneManager::Instance().GetSimulationState() != admittedState)
+            return nullptr;
+        obj = ResolveGameObject(root);
+        return (!obj || IsPendingDestroy(obj)) ? nullptr : obj;
+    }
     const auto publish = [&](const auto &self, GameObject *object) -> void {
         if (SceneManager::Instance().GetSimulationState() != admittedState)
             return;
@@ -1561,6 +1574,8 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
             wantsLate = wantsLate || component->WantsRuntimeLateUpdate();
         }
     }
+    if (obj->m_hasPyProxy)
+        m_pyProxyObjects.push_back(obj->GetHandle());
     if (wantsUpdate)
         m_updateObjects.push_back(obj->GetHandle());
     obj->m_hasEditorUpdateSubtreeReceivers = obj->m_hasEditorUpdateReceivers;
@@ -1591,6 +1606,7 @@ void Scene::RebuildRuntimeLifecycleObjectCaches()
     m_fixedUpdateObjects.clear();
     m_lateUpdateObjects.clear();
     m_contactCallbackObjects.clear();
+    m_pyProxyObjects.clear();
     for (const auto &root : m_rootObjects) {
         CollectRuntimeLifecycleObjects(root.get());
         if (root && root->m_hasEditorUpdateSubtreeReceivers)
@@ -2169,13 +2185,45 @@ std::vector<GameObject *> Scene::InstantiateGameObjects(GameObject &source, Game
     roots.reserve(placements.size());
     if (publishedIds)
         publishedIds->resize(placements.size());
+    const std::string clonedName = source.GetName() + " (Clone)";
+    const bool hasPrefabLinks = source.HasPrefabLinksInSubtree();
+    const bool hasModelSource = !source.GetModelSourcePath().empty();
+    const bool needsRemap = source.NeedsCloneReferenceRemapInSubtree();
+    std::unordered_map<uint64_t, uint64_t> componentIdRemap;
+    std::vector<Component *> clonedComponents;
     for (size_t i = 0; i < placements.size(); ++i) {
-        InstantiationIds ids;
-        auto clone = CloneObjectGraph(source, publishedIds ? (*publishedIds)[i] : ids);
+        if (needsRemap) {
+            componentIdRemap.clear();
+            clonedComponents.clear();
+        }
+        auto clone = source.CloneGraph(this, publishedIds ? &(*publishedIds)[i] : nullptr,
+                                       needsRemap ? &componentIdRemap : nullptr,
+                                       needsRemap ? &clonedComponents : nullptr, &clonedName);
         if (!clone)
             throw std::runtime_error("Native ObjectGraph batch preparation failed");
+        if (needsRemap) {
+            for (Component *component : clonedComponents)
+                component->RemapComponentReferences(componentIdRemap);
+        }
+        if (hasPrefabLinks)
+            clone->RetireExternalPrefabLinks();
+        if (hasModelSource) {
+            const auto detach = [&](const auto &self, GameObject &object) -> void {
+                if (object.GetComponent<SkeletonInstance>())
+                    return;
+                if (&object != clone.get() && !object.GetModelSourceGuid().empty() &&
+                    object.GetModelSourcePath().empty())
+                    return;
+                object.SetModelSource({}, {});
+                for (const auto &child : object.GetChildren())
+                    self(self, *child);
+            };
+            detach(detach, *clone);
+        }
+        clone->ValidateHierarchy();
         roots.push_back(std::move(clone));
     }
+    ++m_objectNameRevision;
 
     if (instantiateInWorldSpace)
         PreserveCloneWorldPose(source, placements);

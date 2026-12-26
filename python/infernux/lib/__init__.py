@@ -640,18 +640,10 @@ def _game_object_instantiate(original, *args, **kwargs):
         if source_kind == "game_object" and source is None:
             return []
 
-        def _contains_python_components(root):
-            stack = [root]
-            while stack:
-                current = stack.pop()
-                if current.get_py_components():
-                    return True
-                stack.extend(current.get_children())
-            return False
-
         if source_kind == "game_object":
             destination = parent.scene if parent is not None else source.scene
-            if _contains_python_components(source):
+            has_py = source._has_py_components_in_subtree()
+            if has_py:
                 from infernux.engine.component_restore import clone_game_objects_transactionally
 
                 result = clone_game_objects_transactionally(
@@ -667,7 +659,7 @@ def _game_object_instantiate(original, *args, **kwargs):
                 instantiate_in_world_space,
                 return_objects,
             )
-            return list(result) if return_objects else int(result)
+            return result if isinstance(result, list) or not return_objects else list(result)
 
         result = []
         for index in range(positions.shape[0]):
@@ -925,7 +917,20 @@ def _unwrap_component_argument(game_object, component):
     return (component, False)
 
 
+_CONCRETE_BUILTIN_WRAPPERS: dict = {}
+
+
 def _game_object_add_component(self, component_type):
+    if isinstance(component_type, type):
+        cpp_type_name = _CONCRETE_BUILTIN_WRAPPERS.get(component_type)
+        if cpp_type_name is not None:
+            cpp_component = _call_native_game_object(
+                "add_component", _native_game_object_add_component, self, cpp_type_name
+            )
+            if cpp_component is None:
+                return None
+            return component_type._get_or_create_wrapper(cpp_component, self)
+
     python_component_cls = _resolve_python_component_class(component_type)
     if python_component_cls is not None:
         return self.add_py_component(python_component_cls())
@@ -935,6 +940,8 @@ def _game_object_add_component(self, component_type):
         cpp_type_name = builtin_wrapper_cls._cpp_type_name
         if isabstract(builtin_wrapper_cls) or not cpp_type_name:
             raise TypeError(f"Cannot add abstract component {builtin_wrapper_cls.__name__}")
+        if component_type is builtin_wrapper_cls:
+            _CONCRETE_BUILTIN_WRAPPERS[builtin_wrapper_cls] = cpp_type_name
         cpp_component = _call_native_game_object(
             "add_component", _native_game_object_add_component, self, cpp_type_name
         )
@@ -944,9 +951,23 @@ def _game_object_add_component(self, component_type):
 
 
 def _game_object_get_component(self, component_type):
+    if isinstance(component_type, type):
+        cpp_type_name = _CONCRETE_BUILTIN_WRAPPERS.get(component_type)
+        if cpp_type_name is not None:
+            cpp_component = self.get_cpp_component(cpp_type_name)
+            if cpp_component is None:
+                return None
+            return component_type._get_or_create_wrapper(cpp_component, self)
+
     builtin_wrapper_cls = _resolve_builtin_wrapper(component_type)
     if builtin_wrapper_cls is not None:
         cpp_type_name = builtin_wrapper_cls._cpp_type_name or builtin_wrapper_cls.__name__
+        if (
+            component_type is builtin_wrapper_cls
+            and builtin_wrapper_cls._cpp_type_name
+            and not isabstract(builtin_wrapper_cls)
+        ):
+            _CONCRETE_BUILTIN_WRAPPERS[builtin_wrapper_cls] = builtin_wrapper_cls._cpp_type_name
         cpp_component = self.get_cpp_component(cpp_type_name)
         return _wrap_builtin_component(self, builtin_wrapper_cls, cpp_component)
 

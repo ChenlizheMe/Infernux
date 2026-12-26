@@ -46,6 +46,19 @@ struct InxPhyGpuConvexHull
 {
     std::vector<ModelVector> vertices;
     std::vector<InxPhyGpuHullFace> faces;
+    struct CachedHull
+    {
+        std::vector<ModelWords> packedVerticesAndNormals;
+        std::vector<uint32_t> faceSizes;
+        std::vector<uint32_t> incidenceSizes;
+        std::vector<uint32_t> links;
+        std::vector<uint32_t> adjacency; // Local offsets; relocate header/neighbor offsets when packing if needed.
+        ModelVector center{};
+        ModelVector halfExtent{};
+        float radius = 0.0f;
+        uint32_t polygonVertices = 4;
+    };
+    mutable std::shared_ptr<const CachedHull> cachedHull;
 };
 
 struct InxPhyGpuHeightfield
@@ -122,12 +135,23 @@ struct InxPhyGpuCollisionModel
     std::vector<ModelWords> pairRules;
     std::vector<ModelWords> rayGeometry; // Body row, layer mask, flags, subshape.
     std::vector<ModelWords> convexData;
+    std::shared_ptr<const std::vector<ModelWords>> sharedConvexData;
     bool filterConnectedBodies = true;
     bool convexPairs = false;
     bool heightfields = false;
     bool triangleMeshes = false;
     bool hasCandidatePairs = true;
     bool hasJointSuppression = false;
+
+    [[nodiscard]] const std::vector<ModelWords> &ConvexWords() const noexcept
+    {
+        return sharedConvexData ? *sharedConvexData : convexData;
+    }
+
+    [[nodiscard]] bool HasConvexData() const noexcept
+    {
+        return sharedConvexData ? !sharedConvexData->empty() : !convexData.empty();
+    }
 };
 
 /// Build rows in the same geometry order as model.geometries. Pair overrides can arrive in any order.

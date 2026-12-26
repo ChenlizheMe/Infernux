@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <vk_mem_alloc.h>
 #include <vulkan/vulkan.h>
 
 namespace infernux::vk
@@ -140,3 +142,43 @@ class VkDescriptorManager
 };
 
 } // namespace infernux::vk
+
+namespace infernux
+{
+
+struct PooledMaterialUboAllocation
+{
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    void *mappedData = nullptr;
+    uint32_t size = 0;
+};
+
+struct INFERNUX_VULKAN_BACKEND_API MaterialUboBufferPool
+{
+    static constexpr size_t kMaxBuffersPerSizeBucket = 128;
+    static constexpr size_t kMaxTotalPooledBytes = 4 * 1024 * 1024;
+
+    std::mutex mutex;
+    VmaAllocator allocator = VK_NULL_HANDLE;
+    bool active = true;
+    size_t totalPooledBytes = 0;
+    std::unordered_map<uint32_t, std::vector<PooledMaterialUboAllocation>> freeBySize;
+
+    explicit MaterialUboBufferPool(VmaAllocator vma) noexcept;
+    ~MaterialUboBufferPool();
+
+    [[nodiscard]] bool TryAcquire(uint32_t size, PooledMaterialUboAllocation &out) noexcept;
+    void Release(PooledMaterialUboAllocation alloc) noexcept;
+    void Flush() noexcept;
+    void Shutdown() noexcept;
+
+    [[nodiscard]] static bool AcquireOrCreate(const std::shared_ptr<MaterialUboBufferPool> &pool,
+                                              VmaAllocator fallbackAllocator, uint32_t size, VkBuffer &outBuffer,
+                                              VmaAllocation &outAllocation, void *&outMappedData);
+    static void ReleaseOrDestroy(const std::shared_ptr<MaterialUboBufferPool> &pool, VmaAllocator fallbackAllocator,
+                                 VkBuffer &buffer, VmaAllocation &allocation, void *&mappedData,
+                                 uint32_t size) noexcept;
+};
+
+} // namespace infernux

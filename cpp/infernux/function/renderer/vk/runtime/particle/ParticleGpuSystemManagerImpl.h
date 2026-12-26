@@ -2168,6 +2168,46 @@ struct ParticleGpuSystemManager::Impl
         return state;
     }
 
+    void AppendEmitterDrawEntries(const Emitter &emitter, std::vector<GpuParticleDrawEntry> &entries) const
+    {
+        if (!emitter.hasRenderPublication)
+            return;
+        for (const auto &output : emitter.outputs) {
+            GpuParticleDrawEntry entry;
+            entry.id = output.id;
+            entry.emitterId = emitter.id;
+            entry.graphInstanceId = emitter.graphInstanceId;
+            entry.emitterIndex = emitter.sourceProgram.graphEmitterIndex;
+            entry.outputStableId = output.stableId;
+            entry.ownerObjectId = emitter.sourceProgram.ownerObjectId;
+            entry.ownerLayerMask = emitter.sourceProgram.ownerLayerMask;
+            entry.capacity = emitter.runtime->Capacity();
+            entry.instances = emitter.runtime->InstanceBuffer();
+            entry.visibility = emitter.runtime->VisibilityBuffer();
+            entry.renderIndices = output.renderer->RenderIndexBuffer();
+            entry.indirectArguments = output.type == GpuParticleOutputType::Ribbon
+                                          ? emitter.ribbonTopology->DrawIndirectBuffer()
+                                          : emitter.runtime->IndirectBuffer();
+            entry.bounds = emitter.bounds->BoundsBuffer();
+            entry.simulationControl = emitter.runtime->SimulationControlBuffer();
+            entry.renderer = output.renderer;
+            entry.cullProgram = cullProgram;
+            entry.computePrograms = computePrograms;
+            entry.cullMode = output.type == GpuParticleOutputType::Ribbon ? GpuParticleCullMode::RibbonSegments
+                                                                          : GpuParticleCullMode::Instances;
+            entry.sortProgram =
+                output.type == GpuParticleOutputType::Ribbon || output.semantics.sortMode == ParticleSortMode::None
+                    ? nullptr
+                    : sortProgram;
+            entry.semantics = output.semantics;
+            if (output.type == GpuParticleOutputType::Ribbon) {
+                entry.semantics.sortMode = ParticleSortMode::None;
+                entry.semantics.castShadows = false;
+            }
+            entries.push_back(std::move(entry));
+        }
+    }
+
     [[nodiscard]] std::vector<GpuParticleDrawEntry> BuildDrawEntries(const EmitterMap &candidateEmitters) const
     {
         std::vector<GpuParticleDrawEntry> entries;
@@ -2182,42 +2222,7 @@ struct ParticleGpuSystemManager::Impl
             // Registration reserves resources; a frame request declares the
             // published draw state. Paused particles retain their last output;
             // never-started and explicitly cleared pools need no view passes.
-            if (!emitter->hasRenderPublication)
-                continue;
-            for (const auto &output : emitter->outputs) {
-                GpuParticleDrawEntry entry;
-                entry.id = output.id;
-                entry.emitterId = emitter->id;
-                entry.graphInstanceId = emitter->graphInstanceId;
-                entry.emitterIndex = emitter->sourceProgram.graphEmitterIndex;
-                entry.outputStableId = output.stableId;
-                entry.ownerObjectId = emitter->sourceProgram.ownerObjectId;
-                entry.ownerLayerMask = emitter->sourceProgram.ownerLayerMask;
-                entry.capacity = emitter->runtime->Capacity();
-                entry.instances = emitter->runtime->InstanceBuffer();
-                entry.visibility = emitter->runtime->VisibilityBuffer();
-                entry.renderIndices = output.renderer->RenderIndexBuffer();
-                entry.indirectArguments = output.type == GpuParticleOutputType::Ribbon
-                                              ? emitter->ribbonTopology->DrawIndirectBuffer()
-                                              : emitter->runtime->IndirectBuffer();
-                entry.bounds = emitter->bounds->BoundsBuffer();
-                entry.simulationControl = emitter->runtime->SimulationControlBuffer();
-                entry.renderer = output.renderer;
-                entry.cullProgram = cullProgram;
-                entry.computePrograms = computePrograms;
-                entry.cullMode = output.type == GpuParticleOutputType::Ribbon ? GpuParticleCullMode::RibbonSegments
-                                                                              : GpuParticleCullMode::Instances;
-                entry.sortProgram =
-                    output.type == GpuParticleOutputType::Ribbon || output.semantics.sortMode == ParticleSortMode::None
-                        ? nullptr
-                        : sortProgram;
-                entry.semantics = output.semantics;
-                if (output.type == GpuParticleOutputType::Ribbon) {
-                    entry.semantics.sortMode = ParticleSortMode::None;
-                    entry.semantics.castShadows = false;
-                }
-                entries.push_back(std::move(entry));
-            }
+            AppendEmitterDrawEntries(*emitter, entries);
         }
         return entries;
     }

@@ -401,6 +401,7 @@ class InxMesh
     /// overall/submesh bounds; topology and other vertex attributes are caller-owned.
     /// This CPU operation does not imply a partial GPU upload.
     void UpdateVertexRange(size_t first, const std::vector<Vertex> &vertices);
+    void ReplaceVerticesPreservingTopology(std::vector<Vertex> vertices);
 
     /**
      * @brief Set material slot names extracted from the model file.

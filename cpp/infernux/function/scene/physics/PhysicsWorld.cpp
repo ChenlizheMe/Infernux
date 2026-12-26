@@ -1359,6 +1359,8 @@ bool PhysicsWorld::PrepareInitialGpuFixed()
         ApplyCpuControl(domain);
         return true;
     }
+    if (!PollStartupGpuPrograms(true))
+        return false;
     if (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && !HasActiveParticipants())
         return true;
     const auto substeps = EngineConfig::Get().physicsCollisionSteps;

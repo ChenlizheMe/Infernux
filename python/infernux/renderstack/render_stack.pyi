@@ -24,6 +24,11 @@ class RenderStack(InxComponent):
         """Return the current active RenderStack, or None."""
         ...
 
+    @classmethod
+    def has_bound_candidate(cls, scene: Any, *, exclude: Optional[RenderStack] = ...) -> bool:
+        """Return whether any bound stack other than *exclude* can own *scene*."""
+        ...
+
     def awake(self) -> None:
         """Initialize the render stack on component awake."""
         ...

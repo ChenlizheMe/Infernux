@@ -4,14 +4,39 @@
 // Rigidbody and Collider registration, shape rebinding, force/impulse/velocity commands,
 // kinematic and static boundary motion, sleep control, and collider pair filtering.
 
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include "../ArticulationBody.h"
 #include "../Joint.h"
 #include "PhysicsWorldInternal.h"
 
 namespace infernux
 {
+struct PhysicsWorld::CachedGpuActorCapture
+{
+    const PhysicsActorAuthoring *author = nullptr;
+    uint64_t shapeRevision = UINT64_MAX;
+    float gravityFactor = 1.0f;
+    physics::inxphygpu::InxPhyGpuSceneCapture capture;
+};
+
 namespace
 {
+const JPH::RefConst<JPH::Shape> &SharedEmptyShape()
+{
+    (void)PhysicsWorld::Instance();
+    static const JPH::RefConst<JPH::Shape> s_empty(new JPH::EmptyShape());
+    return s_empty;
+}
+
+bool HasActiveEnabledCollider(const PhysicsActorData &actor)
+{
+    for (const auto *col : actor.colliders)
+        if (col && !col->IsBeingDestroyed() && col->IsEnabled() && col->GetGameObject()->IsActiveInHierarchy())
+            return true;
+    return false;
+}
+
 void ValidateArticulationCartesianCommand(const PhysicsActorData &actor, bool poseOnly)
 {
     const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
@@ -461,10 +486,60 @@ void PhysicsWorld::RefreshBodyLayers(uint32_t id)
     auto &actor = ActorForBody(id);
     StageActorModel(actor, actor);
 }
+template <typename EditFn> bool PhysicsWorld::TryStageGpuRigidbodyParameters(uint32_t id, EditFn &&edit)
+{
+    RequireOwnerThread();
+    const auto [domainPtr, regPtr] = FindBodyEntry(id);
+    if (!domainPtr || !regPtr || !domainPtr->UsesGpu() || !regPtr->HasGpuBody())
+        return false;
+    auto &domain = *domainPtr;
+    auto &entry = *const_cast<BodyRegistration *>(regPtr);
+    if (!entry.nativeAuthor || !entry.nativeAuthor->shape || !entry.nativeAuthor->body)
+        return false;
+    auto &store = *domain.owner.stores.physics;
+    auto &actor = store.GetActor(entry.actor);
+    if (NeedsBodyBindingChange(actor) || actor.shapeTransformDirty || actor.centerTransformDirty || !actor.rigidbody ||
+        !actor.rigidbody->IsEnabled() || actor.rigidbody->IsArticulationBody() ||
+        actor.rigidbody->GetAuthoredMassProperties().has_value())
+        return false;
+    const auto *transform = actor.owner->GetTransform();
+    TransformECSStore::PhysicsPoseReadScope authored(transform->Store());
+    const auto scale = transform->GetWorldScale();
+    if (scale != entry.nativeAuthor->scale || actor.owner->GetLayer() != entry.nativeAuthor->objectLayer)
+        return false;
+    RequireHealthyStep(domain);
+    auto &author = entry.nativeAuthor;
+    if (author.use_count() > 1)
+        author = std::make_shared<PhysicsActorAuthoring>(*author);
+    author->position = transform->GetPosition();
+    author->rotation = transform->GetWorldRotation();
+    const auto &rbData = store.GetRigidbody(actor.rigidbody->GetECSHandle());
+    author->publication.linearVelocity =
+        rbData.hasLinearVelocity ? std::make_optional(rbData.linearVelocity) : std::nullopt;
+    author->publication.angularVelocity =
+        rbData.hasAngularVelocity ? std::make_optional(rbData.angularVelocity) : std::nullopt;
+    edit(*author);
+    entry.cachedGpuCapture.reset();
+    ++entry.stagedShapeRevision;
+    domain.MarkInxPhyGpuTopology();
+    actor.rigidbody->FlushPendingBodyCommands();
+    return true;
+}
+void PhysicsWorld::SetBodyCollisionDetectionMode(uint32_t id, int mode)
+{
+    if (TryStageGpuRigidbodyParameters(id, [=](PhysicsActorAuthoring &a) { a.body->collisionDetectionMode = mode; }))
+        return;
+    RefreshBodyLayers(id);
+}
 void PhysicsWorld::SetBodyDamping(uint32_t id, float linear, float angular)
 {
     if (!std::isfinite(linear) || !std::isfinite(angular) || linear < 0 || angular < 0)
         throw std::invalid_argument("Damping must be finite and nonnegative");
+    if (TryStageGpuRigidbodyParameters(id, [=](PhysicsActorAuthoring &a) {
+            a.body->drag = linear;
+            a.body->angularDrag = angular;
+        }))
+        return;
     auto &actor = ActorForBody(id);
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body) {
@@ -503,6 +578,7 @@ void PhysicsWorld::SetBodyGravityFactor(uint32_t id, float factor)
                         if (author.use_count() > 1)
                             author = std::make_shared<PhysicsActorAuthoring>(*author);
                         author->body->gravityFactor = factor;
+                        entry.cachedGpuCapture.reset();
                     }
                     if (domain.nativeRuntime && !domain.nativeNeedsLayout && !domain.nativeTopology) {
                         if (domain.gpuBodyCommands.empty())
@@ -542,6 +618,8 @@ void PhysicsWorld::SetBodyRestitution(uint32_t id, float value)
 }
 void PhysicsWorld::SetBodyMaxAngularVelocity(uint32_t id, float value)
 {
+    if (TryStageGpuRigidbodyParameters(id, [=](PhysicsActorAuthoring &a) { a.body->maxAngularVelocity = value; }))
+        return;
     auto &actor = ActorForBody(id);
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body)
@@ -550,6 +628,8 @@ void PhysicsWorld::SetBodyMaxAngularVelocity(uint32_t id, float value)
 }
 void PhysicsWorld::SetBodyMaxLinearVelocity(uint32_t id, float value)
 {
+    if (TryStageGpuRigidbodyParameters(id, [=](PhysicsActorAuthoring &a) { a.body->maxLinearVelocity = value; }))
+        return;
     auto &actor = ActorForBody(id);
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body)
@@ -562,6 +642,14 @@ void PhysicsWorld::SetBodyAllowedDOFs(uint32_t id, int allowed, float mass)
         throw std::invalid_argument("Allowed degrees of freedom contain unknown bits");
     if (!std::isfinite(mass) || mass <= 0)
         throw std::invalid_argument("Body mass must be positive and finite");
+    if (TryStageGpuRigidbodyParameters(id, [=](PhysicsActorAuthoring &a) {
+            a.body->constraints = (~allowed & 0x3f) << 1;
+            if (!a.body->kinematic || !a.shape->MustBeStatic())
+                a.body->mass = PrepareBodyMass(a.shape.GetPtr(), mass, nullptr, a.scale);
+            else
+                a.body->mass.reset();
+        }))
+        return;
     auto &actor = ActorForBody(id);
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body)
@@ -585,7 +673,25 @@ void PhysicsWorld::ValidateBodyMassProperties(const Rigidbody &body, float mass,
     const auto handle = store.FindActor(owner);
     if (!store.IsValid(handle))
         return;
-    auto shape = BuildActorShape(store.GetActor(handle));
+    const auto &actor = store.GetActor(handle);
+    if (!HasActiveEnabledCollider(actor)) {
+        const auto &empty = SharedEmptyShape();
+        if (!(body.IsKinematic() && empty->MustBeStatic()))
+            (void)PrepareBodyMass(empty.GetPtr(), mass, nullptr, scale);
+        return;
+    }
+    if (actor.bodyId != UINT32_MAX && !actor.shapeTransformDirty && !actor.centerTransformDirty &&
+        !body.GetAuthoredMassProperties().has_value()) {
+        const auto [domainPtr, regPtr] = FindBodyEntry(actor.bodyId);
+        if (domainPtr && regPtr && regPtr->nativeAuthor && regPtr->nativeAuthor->shape &&
+            regPtr->nativeAuthor->scale == scale) {
+            const auto &cachedShape = regPtr->nativeAuthor->shape;
+            if (!(body.IsKinematic() && cachedShape->MustBeStatic()))
+                (void)PrepareBodyMass(cachedShape.GetPtr(), mass, nullptr, scale);
+            return;
+        }
+    }
+    auto shape = BuildActorShape(actor);
     if (shape && !(body.IsKinematic() && shape->MustBeStatic()))
         (void)PrepareBodyMass(shape.GetPtr(), mass, nullptr, scale);
 }
@@ -770,15 +876,35 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
                 binding.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(*captured);
             author = &*captured;
         }
-        auto prepared = PrepareInxPhyGpuSceneActor(*author);
-        if (binding.staticModel) {
-            prepared.actor.position = binding.staticModel->position;
-            prepared.actor.rotation = binding.staticModel->rotation;
-        }
+        const float authorGravity = author->body ? author->body->gravityFactor : 1.0f;
+        const bool canCacheCapture = !captured && binding.nativeAuthor.get() == author;
         auto bodyTarget = author->body ? author->body->target : PhysicsTargetReference{};
-        bodies.push_back(
-            {id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), std::move(bodyTarget)});
-        actors.push_back(std::move(prepared.actor));
+        if (canCacheCapture && binding.cachedGpuCapture && binding.cachedGpuCapture->author == author &&
+            binding.cachedGpuCapture->shapeRevision == binding.stagedShapeRevision &&
+            binding.cachedGpuCapture->gravityFactor == authorGravity) {
+            const auto &cached = binding.cachedGpuCapture->capture;
+            bodies.push_back({id, binding.stagedShapeRevision, binding.actor, cached.surfaces, std::move(bodyTarget)});
+            auto &dstActor = actors.emplace_back(cached.actor);
+            if (binding.staticModel) {
+                dstActor.position = binding.staticModel->position;
+                dstActor.rotation = binding.staticModel->rotation;
+            }
+        } else {
+            auto prepared = PrepareInxPhyGpuSceneActor(*author);
+            if (canCacheCapture) {
+                binding.cachedGpuCapture = std::make_shared<CachedGpuActorCapture>(
+                    CachedGpuActorCapture{author, binding.stagedShapeRevision, authorGravity, prepared});
+            } else {
+                binding.cachedGpuCapture.reset();
+            }
+            if (binding.staticModel) {
+                prepared.actor.position = binding.staticModel->position;
+                prepared.actor.rotation = binding.staticModel->rotation;
+            }
+            bodies.push_back(
+                {id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), std::move(bodyTarget)});
+            actors.push_back(std::move(prepared.actor));
+        }
     }
 
     std::vector<InxPhyGpuTopologyJoint> joints;

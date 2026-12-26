@@ -269,9 +269,10 @@ void GameObject::HandleActiveStateChanged(bool wasActiveInHierarchy, bool isActi
         }
     }
 
-    if (interrupted() || scene->ResolveGameObject(owner) != this)
+    if (interrupted() || scene->ResolveGameObject(owner) != this || m_children.empty())
         return;
     std::vector<ObjectHandle> children;
+    children.reserve(m_children.size());
     for (const auto &child : m_children)
         children.push_back(child->GetHandle());
     for (ObjectHandle handle : children) {
@@ -333,6 +334,7 @@ std::shared_ptr<const std::vector<ObjectHandle>> GameObject::GetComponentDispatc
 void GameObject::RefreshLifecycleDispatchFlags()
 {
     const bool hadEditorUpdateReceivers = m_hasEditorUpdateReceivers;
+    const bool hadPyProxy = m_hasPyProxy;
     m_hasPyProxy = false;
     m_hasUpdateReceivers = false;
     m_hasFixedUpdateReceivers = false;
@@ -366,7 +368,7 @@ void GameObject::RefreshLifecycleDispatchFlags()
         if (component->WantsRuntimeLateUpdate())
             m_hasLateUpdateReceivers = true;
     }
-    if (m_scene && hadEditorUpdateReceivers != m_hasEditorUpdateReceivers)
+    if (m_scene && (hadEditorUpdateReceivers != m_hasEditorUpdateReceivers || hadPyProxy != m_hasPyProxy))
         m_scene->m_lifecycleObjectCacheVersion = UINT64_MAX;
 }
 
@@ -667,6 +669,8 @@ std::vector<std::string> GameObject::GetAttachmentBlockers(const std::string &co
         });
     };
 
+    const bool hasExclusiveGroups = !constraints.exclusiveGroups.empty();
+    const bool hasIncompatibleTypes = !constraints.incompatibleTypes.empty();
     for (const auto &entry : m_components) {
         const Component *existing = entry.get();
         if (!existing || existing == replacing)
@@ -675,24 +679,30 @@ std::vector<std::string> GameObject::GetAttachmentBlockers(const std::string &co
         if (!constraints.allowMultiple && existing->GetConstraintTypeId() == constraintTypeId)
             blockers.emplace_back("only one instance is allowed per GameObject");
 
-        if (sharesExclusiveGroup(constraints, existingConstraints)) {
+        if (hasExclusiveGroups && !existingConstraints.exclusiveGroups.empty() &&
+            sharesExclusiveGroup(constraints, existingConstraints)) {
             blockers.push_back("exclusive component group already owned by '" + std::string(existing->GetTypeName()) +
                                "'");
             continue;
         }
 
-        const bool candidateRejectsExisting = std::any_of(
-            constraints.incompatibleTypes.begin(), constraints.incompatibleTypes.end(),
-            [&](const std::string &incompatibleType) { return existing->IsComponentType(incompatibleType); });
+        const bool candidateRejectsExisting =
+            hasIncompatibleTypes &&
+            std::any_of(
+                constraints.incompatibleTypes.begin(), constraints.incompatibleTypes.end(),
+                [&](const std::string &incompatibleType) { return existing->IsComponentType(incompatibleType); });
         const bool existingRejectsCandidate =
+            !existingConstraints.incompatibleTypes.empty() &&
             std::any_of(existingConstraints.incompatibleTypes.begin(), existingConstraints.incompatibleTypes.end(),
                         candidateSatisfies);
         if (candidateRejectsExisting || existingRejectsCandidate)
             blockers.push_back("incompatible with existing component '" + std::string(existing->GetTypeName()) + "'");
     }
 
-    std::sort(blockers.begin(), blockers.end());
-    blockers.erase(std::unique(blockers.begin(), blockers.end()), blockers.end());
+    if (blockers.size() > 1) {
+        std::sort(blockers.begin(), blockers.end());
+        blockers.erase(std::unique(blockers.begin(), blockers.end()), blockers.end());
+    }
     return blockers;
 }
 
@@ -1999,6 +2009,51 @@ void GameObject::CollectAllDescendants(std::vector<GameObject *> &out) const
     }
 }
 
+bool GameObject::HasPythonComponentsInSubtree() const noexcept
+{
+    if (m_hasPyProxy)
+        return true;
+    for (const auto &child : m_children) {
+        if (child && child->HasPythonComponentsInSubtree())
+            return true;
+    }
+    return false;
+}
+
+bool GameObject::HasPrefabLinksInSubtree() const noexcept
+{
+    if (m_prefabRoot || m_prefabSourceDocument || !m_prefabGuid.empty() || m_prefabSourceId != 0)
+        return true;
+    for (const auto &comp : m_components) {
+        if (comp && comp->GetPrefabSourceID() != 0)
+            return true;
+    }
+    for (const auto &child : m_children) {
+        if (child && child->HasPrefabLinksInSubtree())
+            return true;
+    }
+    return false;
+}
+
+bool GameObject::NeedsCloneReferenceRemapInSubtree() const noexcept
+{
+    if (m_hasPyProxy)
+        return true;
+    for (const auto &comp : m_components) {
+        if (!comp)
+            continue;
+        if (!dynamic_cast<const Collider *>(comp.get()) && !dynamic_cast<const Rigidbody *>(comp.get()) &&
+            !dynamic_cast<const MeshRenderer *>(comp.get())) {
+            return true;
+        }
+    }
+    for (const auto &child : m_children) {
+        if (child && child->NeedsCloneReferenceRemapInSubtree())
+            return true;
+    }
+    return false;
+}
+
 std::unique_ptr<GameObject> GameObject::Clone(Scene *scene, InstantiationIds &ids) const
 {
     Scene *ownerScene = scene ? scene : m_scene;
@@ -2007,19 +2062,24 @@ std::unique_ptr<GameObject> GameObject::Clone(Scene *scene, InstantiationIds &id
                           ? ownerScene->GetRuntimeWorld()
                           : (ownerScene->IsPreview() ? &SceneManager::Instance().AuthoringWorld() : nullptr))
                    : nullptr);
+    const bool needsRemap = NeedsCloneReferenceRemapInSubtree();
     std::unordered_map<uint64_t, uint64_t> componentIdRemap;
     std::vector<Component *> clonedComponents;
-    auto clone = CloneGraph(scene, ids, componentIdRemap, clonedComponents);
-    for (Component *component : clonedComponents)
-        component->RemapComponentReferences(componentIdRemap);
+    auto clone = CloneGraph(scene, &ids, needsRemap ? &componentIdRemap : nullptr,
+                            needsRemap ? &clonedComponents : nullptr, nullptr);
+    if (needsRemap) {
+        for (Component *component : clonedComponents)
+            component->RemapComponentReferences(componentIdRemap);
+    }
     return clone;
 }
 
-std::unique_ptr<GameObject> GameObject::CloneGraph(Scene *scene, InstantiationIds &ids,
-                                                   std::unordered_map<uint64_t, uint64_t> &componentIdRemap,
-                                                   std::vector<Component *> &clonedComponents) const
+std::unique_ptr<GameObject> GameObject::CloneGraph(Scene *scene, InstantiationIds *ids,
+                                                   std::unordered_map<uint64_t, uint64_t> *componentIdRemap,
+                                                   std::vector<Component *> *clonedComponents,
+                                                   const std::string *overrideName) const
 {
-    auto obj = std::make_unique<GameObject>(m_name); // fresh ID
+    auto obj = std::make_unique<GameObject>(overrideName ? *overrideName : m_name); // fresh ID
     obj->m_scene = scene;
     obj->m_active = m_active;
     obj->m_isStatic = m_isStatic;
@@ -2034,16 +2094,25 @@ std::unique_ptr<GameObject> GameObject::CloneGraph(Scene *scene, InstantiationId
 
     // Clone transform data (ECS store copy, no JSON)
     m_transform.CloneDataTo(obj->m_transform);
-    componentIdRemap.emplace(m_transform.GetComponentID(), obj->m_transform.GetComponentID());
-    clonedComponents.push_back(&obj->m_transform);
-    auto &publishedIds = ids[m_id];
-    publishedIds.object = obj->GetID();
-    publishedIds.transform = obj->m_transform.GetComponentID();
+    if (componentIdRemap)
+        componentIdRemap->emplace(m_transform.GetComponentID(), obj->m_transform.GetComponentID());
+    if (clonedComponents)
+        clonedComponents->push_back(&obj->m_transform);
+    InstantiationIds::mapped_type *publishedIds = nullptr;
+    if (ids) {
+        publishedIds = &(*ids)[m_id];
+        publishedIds->object = obj->GetID();
+        publishedIds->transform = obj->m_transform.GetComponentID();
+        if (!m_components.empty())
+            publishedIds->components.reserve(m_components.size());
+    }
 
     // Clone components
+    if (!m_components.empty())
+        obj->m_components.reserve(m_components.size());
     for (size_t componentIndex = 0; componentIndex < m_components.size(); ++componentIndex) {
         const auto &comp = m_components[componentIndex];
-        const PyComponentProxy *proxy = dynamic_cast<const PyComponentProxy *>(comp.get());
+        const PyComponentProxy *proxy = m_hasPyProxy ? dynamic_cast<const PyComponentProxy *>(comp.get()) : nullptr;
         if (proxy) {
             // Python components → push to Scene pending list (C++ can't clone py::object)
             if (scene) {
@@ -2058,8 +2127,10 @@ std::unique_ptr<GameObject> GameObject::CloneGraph(Scene *scene, InstantiationId
                 pending.fieldsDocument = proxy->SerializePyFieldsDocument();
                 pending.fieldsDocument["__component_id__"] = Component::ReserveDocumentID();
                 const auto id = pending.fieldsDocument["__component_id__"].get<uint64_t>();
-                publishedIds.components.push_back(id);
-                componentIdRemap.emplace(comp->GetComponentID(), id);
+                if (publishedIds)
+                    publishedIds->components.push_back(id);
+                if (componentIdRemap)
+                    componentIdRemap->emplace(comp->GetComponentID(), id);
                 scene->AddPendingPyComponent(std::move(pending));
             }
         } else {
@@ -2068,20 +2139,26 @@ std::unique_ptr<GameObject> GameObject::CloneGraph(Scene *scene, InstantiationId
                 throw std::logic_error(std::string("Component does not implement Clone: ") + comp->GetTypeName());
             clonedComp->SetPrefabSource(comp->GetPrefabSourceID(), comp->GetPrefabSourceGuid());
             clonedComp->SetGameObject(obj.get());
-            componentIdRemap.emplace(comp->GetComponentID(), clonedComp->GetComponentID());
-            clonedComponents.push_back(clonedComp.get());
-            publishedIds.components.push_back(clonedComp->GetComponentID());
+            if (componentIdRemap)
+                componentIdRemap->emplace(comp->GetComponentID(), clonedComp->GetComponentID());
+            if (clonedComponents)
+                clonedComponents->push_back(clonedComp.get());
+            if (publishedIds)
+                publishedIds->components.push_back(clonedComp->GetComponentID());
             obj->m_components.push_back(std::move(clonedComp));
         }
     }
 
     // Recursively clone children
-    for (const auto &child : m_children) {
-        if (m_scene && m_scene->IsPendingDestroy(child.get()))
-            continue;
-        auto clonedChild = child->CloneGraph(scene, ids, componentIdRemap, clonedComponents);
-        if (clonedChild) {
-            obj->AttachChild(std::move(clonedChild));
+    if (!m_children.empty()) {
+        obj->m_children.reserve(m_children.size());
+        for (const auto &child : m_children) {
+            if (m_scene && m_scene->IsPendingDestroy(child.get()))
+                continue;
+            auto clonedChild = child->CloneGraph(scene, ids, componentIdRemap, clonedComponents, nullptr);
+            if (clonedChild) {
+                obj->AttachChild(std::move(clonedChild));
+            }
         }
     }
 

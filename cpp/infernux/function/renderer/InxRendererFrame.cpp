@@ -642,7 +642,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         // geometry created by this very update. Share one short admission
         // window across all views. No waiting, no new transfer or GPU credits.
         const auto budget = m_frameWorkOwner->OwnerNanoseconds();
-        const int64_t viewSlice = (std::min)(uint64_t{750'000}, budget);
+        const int64_t viewSlice = (std::min)(uint64_t{2'000'000}, budget);
         const int64_t remaining = m_frameWorkOwner->Remaining();
         const FrameWorkOwner::RequiredHostAllowanceScope viewAllowance(
             *m_frameWorkOwner, remaining < viewSlice ? budget + (viewSlice - remaining) : 0);

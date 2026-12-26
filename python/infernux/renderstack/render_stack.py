@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json as _json
 import os
+import weakref
 from dataclasses import dataclass, field
 from contextlib import nullcontext
 from typing import Dict, Optional
@@ -93,6 +94,10 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     # Keep this separate from InxComponent._active_instances, whose values are
     # lists keyed by GameObject ID. A World ID may legally equal an object ID.
     _scene_instances: Dict[int, "RenderStack"] = {}
+    # Every stack bound to a native component, including dormant ones. Scene
+    # lookups use it to prove that no candidate exists without walking every
+    # GameObject after each structural change.
+    _bound_instances = weakref.WeakSet()
 
     @staticmethod
     def _scene_key(scene) -> int:
@@ -122,6 +127,33 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             cls._scene_instances.pop(key, None)
             return None
         return inst
+
+    def _bind_native_component(self, cpp_component, game_object=None):
+        super()._bind_native_component(cpp_component, game_object)
+        if cpp_component is not None:
+            RenderStack._bound_instances.add(self)
+
+    def _set_game_object(self, game_object):
+        super()._set_game_object(game_object)
+        if game_object is not None:
+            RenderStack._bound_instances.add(self)
+
+    @classmethod
+    def has_bound_candidate(cls, scene, *, exclude: Optional["RenderStack"] = None) -> bool:
+        """Return whether any bound stack other than *exclude* can own *scene*.
+
+        The bound set is a superset of every stack reachable through the
+        scene graph, so ``False`` proves that a full scene scan would find
+        nothing.
+        """
+        for stack in tuple(RenderStack._bound_instances):
+            if (
+                stack is not exclude
+                and isinstance(stack, cls)
+                and cls._is_effectively_active(stack, scene=scene)
+            ):
+                return True
+        return False
 
     @classmethod
     def clear_active_instance(cls, scene=None) -> None:
@@ -157,6 +189,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             return None
         key = cls._scene_key(scene)
         cls._scene_instances.pop(key, None)
+        if not cls.has_bound_candidate(scene, exclude=exclude):
+            return None
         get_py_objects = getattr(scene, "_get_py_component_objects", None)
         candidates = get_py_objects() if callable(get_py_objects) else (scene.get_all_objects() or ())
         for obj in candidates:
@@ -280,6 +314,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         self._unregister_pipeline_catalog_reload()
         self._unregister_pipeline_reload()
         self._clear_pipeline_diagnostic()
+        RenderStack._bound_instances.discard(self)
         scene = self._owning_scene
         key = RenderStack._scene_key(scene)
         was_active = RenderStack._scene_instances.get(key) is self

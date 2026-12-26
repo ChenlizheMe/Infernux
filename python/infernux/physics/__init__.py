@@ -303,6 +303,58 @@ class Physics(metaclass=_PhysicsMeta):
         _CppPhysics.sync_transforms()
 
     @staticmethod
+    def configure_rigidbody_batch(
+        objects,
+        local_positions,
+        local_rotations,
+        box_sizes,
+        masses,
+        drags,
+        angular_drags,
+        velocities,
+        angular_velocities,
+        names=None,
+        return_body_ids=False,
+    ):
+        """Batch-configure local pose, BoxCollider size, Rigidbody parameters/velocities, and activate GameObjects."""
+        return _CppPhysics.configure_rigidbody_batch(
+            objects,
+            local_positions,
+            local_rotations,
+            box_sizes,
+            masses,
+            drags,
+            angular_drags,
+            velocities,
+            angular_velocities,
+            names,
+            return_body_ids,
+        )
+
+    @staticmethod
+    def prepare_rigidbody_states_ids(component_ids, fields=None):
+        """Include a one-shot CPU state observation in the next fixed step using a 1D uint64 Rigidbody component_id array."""
+        return RigidbodyStateSelection(
+            _CppPhysics.prepare_rigidbody_states_ids(component_ids, fields)
+        )
+
+    @staticmethod
+    def get_rigidbody_states_ids(component_ids, out=None, fields=None):
+        """Read current solver state for a 1D uint64 Rigidbody component_id array without Python wrapper unboxing."""
+        output = None
+        if out is not None:
+            if not isinstance(out, dict):
+                raise TypeError("Rigidbody state output must be a dictionary")
+            output = {
+                name: _cpu_physics_array(
+                    value, writable=True, gpu_error="CPU Rigidbody state outputs cannot mix with GPU storage"
+                )
+                for name, value in out.items()
+            }
+        result = _CppPhysics.get_rigidbody_states_ids(component_ids, output, fields)
+        return result if out is None else out
+
+    @staticmethod
     def prepare_rigidbody_states(rigidbodies, *, fields=None):
         """Include a one-shot CPU state observation in the next fixed step.
 
@@ -322,6 +374,10 @@ class Physics(metaclass=_PhysicsMeta):
                 raise TypeError("Rigidbody state selection already defines its fields")
             rigidbodies._native.prepare()
             return rigidbodies
+        if isinstance(rigidbodies, (list, tuple)):
+            return RigidbodyStateSelection(
+                _CppPhysics._prepare_rigidbody_states_seq(rigidbodies, fields)
+            )
         return RigidbodyStateSelection(
             _CppPhysics.prepare_rigidbody_states(_rigidbody_state_sources(rigidbodies), fields)
         )

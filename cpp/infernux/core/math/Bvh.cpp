@@ -83,11 +83,11 @@ struct BvhBuild::State
             return;
         }
 
-        // Reserve raw storage once. Growing any of these vectors during an
-        // advance could relocate an entire previously processed range.
-        centers.reserve(source.size());
-        scratch.reserve(source.size());
-        result.primitiveOrder.reserve(source.size());
+        // Pre-size raw storage once so budgeted advances write directly without
+        // per-element capacity checks or vector reallocation.
+        centers.resize(source.size());
+        scratch.resize(source.size(), 0u);
+        result.primitiveOrder.resize(source.size());
         result.nodes.reserve(source.size() * 2 - 1);
         range.end = static_cast<uint32_t>(source.size());
     }
@@ -123,16 +123,23 @@ struct BvhBuild::State
 
     void Initialize(uint32_t stop)
     {
-        for (; cursor < stop; ++cursor) {
-            const auto &bound = primitiveBounds[cursor];
-            for (unsigned component = 0; component < 3; ++component)
+        const auto *src = primitiveBounds.data();
+        auto *dstCenters = centers.data();
+        auto *dstOrder = result.primitiveOrder.data();
+        uint32_t index = cursor;
+        for (; index < stop; ++index) {
+            const auto &bound = src[index];
+            for (unsigned component = 0; component < 3; ++component) {
                 if (!std::isfinite(bound.minimum[component]) || !std::isfinite(bound.maximum[component]) ||
-                    bound.minimum[component] > bound.maximum[component])
+                    bound.minimum[component] > bound.maximum[component]) {
+                    cursor = index;
                     throw std::invalid_argument("BVH requires finite, ordered primitive bounds");
-            centers.push_back(bound.Center());
-            scratch.push_back(0);
-            result.primitiveOrder.push_back(cursor);
+                }
+            }
+            dstCenters[index] = bound.Center();
+            dstOrder[index] = index;
         }
+        cursor = index;
         if (cursor == range.end) {
             cursor = 0;
             phase = Phase::ScanBounds;
@@ -141,12 +148,21 @@ struct BvhBuild::State
 
     void ScanBounds(uint32_t stop)
     {
-        for (; cursor < stop; ++cursor) {
-            const auto primitive = result.primitiveOrder[cursor];
-            bounds.Include(primitiveBounds[primitive]);
-            const auto center = centers[primitive];
-            centerBounds.Include({center, center});
+        const auto *order = result.primitiveOrder.data();
+        const auto *srcBounds = primitiveBounds.data();
+        const auto *srcCenters = centers.data();
+        Bounds localBounds = bounds;
+        Bounds localCenterBounds = centerBounds;
+        for (uint32_t index = cursor; index < stop; ++index) {
+            const auto primitive = order[index];
+            localBounds.Include(srcBounds[primitive]);
+            const auto center = srcCenters[primitive];
+            localCenterBounds.minimum = glm::min(localCenterBounds.minimum, center);
+            localCenterBounds.maximum = glm::max(localCenterBounds.maximum, center);
         }
+        bounds = localBounds;
+        centerBounds = localCenterBounds;
+        cursor = stop;
         if (cursor == range.end)
             EmitNode();
     }
@@ -198,12 +214,17 @@ struct BvhBuild::State
 
     void BucketAxis(uint32_t stop)
     {
-        for (; cursor < stop; ++cursor) {
-            const auto primitive = result.primitiveOrder[cursor];
-            auto &bucket = buckets[axisSplit.BucketOf(centers[primitive])];
-            bucket.bounds.Include(primitiveBounds[primitive]);
+        const auto *order = result.primitiveOrder.data();
+        const auto *srcBounds = primitiveBounds.data();
+        const auto *srcCenters = centers.data();
+        const Split split = axisSplit;
+        for (uint32_t index = cursor; index < stop; ++index) {
+            const auto primitive = order[index];
+            auto &bucket = buckets[split.BucketOf(srcCenters[primitive])];
+            bucket.bounds.Include(srcBounds[primitive]);
             ++bucket.count;
         }
+        cursor = stop;
         if (cursor == range.end) {
             ScoreAxis();
             ++axis;
@@ -243,11 +264,20 @@ struct BvhBuild::State
 
     void Partition(uint32_t stop)
     {
-        for (; cursor < stop; ++cursor) {
-            const auto primitive = result.primitiveOrder[cursor];
-            const bool goesLeft = best.BucketOf(centers[primitive]) <= best.lastLeftBucket;
-            scratch[goesLeft ? left++ : right++] = primitive;
+        const auto *order = result.primitiveOrder.data();
+        const auto *srcCenters = centers.data();
+        auto *dstScratch = scratch.data();
+        const Split split = best;
+        uint32_t l = left;
+        uint32_t r = right;
+        for (uint32_t index = cursor; index < stop; ++index) {
+            const auto primitive = order[index];
+            const bool goesLeft = split.BucketOf(srcCenters[primitive]) <= split.lastLeftBucket;
+            dstScratch[goesLeft ? l++ : r++] = primitive;
         }
+        left = l;
+        right = r;
+        cursor = stop;
         if (cursor == range.end) {
             cursor = range.first;
             phase = Phase::Commit;

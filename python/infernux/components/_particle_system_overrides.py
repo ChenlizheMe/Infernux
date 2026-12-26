@@ -87,10 +87,7 @@ class _ParticleOverrideMixin:
         )
         if get_raw_field_value(self, "_parameter_overrides_json") != encoded:
             self._parameter_overrides_json = encoded
-        self._serialized_parameter_overrides_cache = str(
-            get_raw_field_value(self, "_parameter_overrides_json") or "{}"
-        )
-        self._parameter_overrides = self._decode_parameter_overrides()
+        self._serialized_parameter_overrides_cache = encoded or "{}"
         self._instance_overrides_dirty = False
 
     def _store_emitter_overrides(self) -> None:
@@ -104,11 +101,10 @@ class _ParticleOverrideMixin:
         )
         if get_raw_field_value(self, "_emitter_overrides_json") != encoded:
             self._emitter_overrides_json = encoded
-        self._serialized_emitter_overrides_cache = str(
-            get_raw_field_value(self, "_emitter_overrides_json") or "{}"
-        )
-        self._emitter_overrides = self._decode_emitter_overrides()
-        self._published_emitter_overrides = copy.deepcopy(self._emitter_overrides)
+        self._serialized_emitter_overrides_cache = encoded or "{}"
+        self._published_emitter_overrides = {
+            stable_id: dict(options) for stable_id, options in self._emitter_overrides.items()
+        }
         self._instance_overrides_dirty = False
 
     def _sync_serialized_instance_overrides(self) -> None:
@@ -156,7 +152,7 @@ class _ParticleOverrideMixin:
                         self._serialized_parameter_overrides_cache = previous_serialized
                         raise
                     if changed_ids:
-                        self._refresh_parameter_material_bindings()
+                        self._refresh_parameter_material_bindings(changed_ids)
         emitter_raw = str(
             get_raw_field_value(self, "_emitter_overrides_json") or "{}"
         )
@@ -229,14 +225,26 @@ class _ParticleOverrideMixin:
             self._ensure_runtime_state()
             self._load_saved_artifact(force=True)
             metadata = self._authoring_metadata()
-        parameters = getattr(metadata, "parameters", ())
-        for parameter in parameters:
-            if parameter.exposed and parameter.stable_id == name:
-                return parameter
-        for parameter in parameters:
-            if parameter.exposed and parameter.name == name:
-                return parameter
-        return None
+        by_id, by_name = self._exposed_parameter_index(metadata)
+        parameter = by_id.get(name)
+        return parameter if parameter is not None else by_name.get(name)
+
+    def _exposed_parameter_index(self, metadata):
+        # Metadata is an immutable publication. Index it once so per-frame
+        # setters do not scan the parameter list twice for every call.
+        cached = self.__dict__.get("_exposed_parameter_lookup")
+        if cached is not None and cached[0] is metadata:
+            return cached[1], cached[2]
+        by_id = {}
+        by_name = {}
+        for parameter in getattr(metadata, "parameters", ()):
+            if parameter.exposed:
+                # Stable IDs take precedence over names, and the first
+                # declaration wins within each key space.
+                by_id.setdefault(parameter.stable_id, parameter)
+                by_name.setdefault(parameter.name, parameter)
+        self.__dict__["_exposed_parameter_lookup"] = (metadata, by_id, by_name)
+        return by_id, by_name
 
     def _require_exposed_parameter(self, name: str):
         parameter = self._find_exposed_parameter(name, compile_if_needed=True)
@@ -320,7 +328,7 @@ class _ParticleOverrideMixin:
                 f"particle parameter {parameter.name!r} is {parameter.value_type.value_type.value}, "
                 f"not {expected.value}"
             )
-        self.set_parameter(parameter.stable_id, value)
+        self._set_resolved_parameter(parameter, value)
 
     def _get_typed_parameter(self, name: str, expected: ValueType, default):
         parameter = self._find_exposed_parameter(name, compile_if_needed=True)
@@ -349,10 +357,25 @@ class _ParticleOverrideMixin:
         if error:
             raise RuntimeError(error)
 
-    def _refresh_parameter_material_bindings(self) -> None:
+    def _refresh_parameter_material_bindings(self, parameter_ids=None) -> None:
+        """Re-author output material inputs connected to graph parameters.
+
+        ``None`` re-applies every binding. A collection limits work to the
+        outputs and bindings connected to those parameters; other bindings
+        already hold the values written when they last changed.
+        """
         if not self._has_runtime() or self._has_unpublished_candidate():
             return
         metadata = self._particle_metadata
+        selected = None if parameter_ids is None else frozenset(parameter_ids)
+        if selected is not None and not selected:
+            return
         for emitter in metadata.emitters:
             for output in emitter.outputs:
-                self._gpu_material_binding(output, emitter.stable_id, metadata.parameters)
+                if selected is not None and not any(
+                    binding.parameter_id in selected for binding in output.shader_properties
+                ):
+                    continue
+                self._gpu_material_binding(
+                    output, emitter.stable_id, metadata.parameters, only_parameter_ids=selected,
+                )

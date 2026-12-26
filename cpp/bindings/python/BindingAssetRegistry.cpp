@@ -1,6 +1,7 @@
 #include "BindingRegistration.h"
 #include "JsonPyBridge.h"
 #include "ResourceMetaPyView.h"
+#include <core/threading/JobSystem.h>
 #include <function/audio/AudioClip.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
@@ -19,9 +20,11 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace py = pybind11;
 
@@ -74,10 +77,12 @@ py::dict MeshVertexData(const InxMesh &mesh)
     return result;
 }
 
-void RequireFinite(float value, const char *name)
+void RequireFiniteStream(const float *values, size_t count, const char *name)
 {
-    if (!std::isfinite(value))
-        throw py::value_error(std::string(name) + " must contain finite values");
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(values[i]))
+            throw py::value_error(std::string(name) + " must contain finite values");
+    }
 }
 
 template <size_t Columns, typename Assign>
@@ -89,12 +94,10 @@ void ApplyOptionalRows(const py::object &value, size_t rows, const char *name, A
     if (array.ndim() != 2 || array.shape(0) != static_cast<py::ssize_t>(rows) ||
         array.shape(1) != static_cast<py::ssize_t>(Columns))
         throw py::value_error(std::string(name) + " must have shape (N, " + std::to_string(Columns) + ")");
-    const auto input = array.unchecked<2>();
-    for (size_t row = 0; row < rows; ++row) {
-        for (size_t column = 0; column < Columns; ++column)
-            RequireFinite(input(static_cast<py::ssize_t>(row), static_cast<py::ssize_t>(column)), name);
-        assign(row, input, static_cast<py::ssize_t>(row));
-    }
+    const float *ptr = array.data();
+    RequireFiniteStream(ptr, rows * Columns, name);
+    for (size_t row = 0; row < rows; ++row)
+        assign(row, ptr + row * Columns);
 }
 
 std::vector<Vertex> DecodeMeshVertices(const py::array_t<float, py::array::c_style | py::array::forcecast> &positions,
@@ -104,26 +107,21 @@ std::vector<Vertex> DecodeMeshVertices(const py::array_t<float, py::array::c_sty
     if (positions.ndim() != 2 || positions.shape(1) != 3)
         throw py::value_error("positions must have shape (N, 3)");
     const size_t count = static_cast<size_t>(positions.shape(0));
+    const float *posPtr = positions.data();
+    RequireFiniteStream(posPtr, count * 3, "positions");
     std::vector<Vertex> vertices(count);
-    const auto positionData = positions.unchecked<2>();
+    Vertex *dst = vertices.data();
     for (size_t row = 0; row < count; ++row) {
-        const auto index = static_cast<py::ssize_t>(row);
-        for (py::ssize_t column = 0; column < 3; ++column)
-            RequireFinite(positionData(index, column), "positions");
-        vertices[row].pos = {positionData(index, 0), positionData(index, 1), positionData(index, 2)};
+        const float *p = posPtr + row * 3;
+        dst[row].pos = {p[0], p[1], p[2]};
     }
-    ApplyOptionalRows<3>(normals, count, "normals", [&](size_t row, const auto &data, py::ssize_t index) {
-        vertices[row].normal = {data(index, 0), data(index, 1), data(index, 2)};
-    });
-    ApplyOptionalRows<2>(uvs, count, "uvs", [&](size_t row, const auto &data, py::ssize_t index) {
-        vertices[row].texCoord = {data(index, 0), data(index, 1)};
-    });
-    ApplyOptionalRows<4>(tangents, count, "tangents", [&](size_t row, const auto &data, py::ssize_t index) {
-        vertices[row].tangent = {data(index, 0), data(index, 1), data(index, 2), data(index, 3)};
-    });
-    ApplyOptionalRows<3>(colors, count, "colors", [&](size_t row, const auto &data, py::ssize_t index) {
-        vertices[row].color = {data(index, 0), data(index, 1), data(index, 2)};
-    });
+    ApplyOptionalRows<3>(normals, count, "normals",
+                         [&](size_t row, const float *p) { dst[row].normal = {p[0], p[1], p[2]}; });
+    ApplyOptionalRows<2>(uvs, count, "uvs", [&](size_t row, const float *p) { dst[row].texCoord = {p[0], p[1]}; });
+    ApplyOptionalRows<4>(tangents, count, "tangents",
+                         [&](size_t row, const float *p) { dst[row].tangent = {p[0], p[1], p[2], p[3]}; });
+    ApplyOptionalRows<3>(colors, count, "colors",
+                         [&](size_t row, const float *p) { dst[row].color = {p[0], p[1], p[2]}; });
     generatedNormals = normals.is_none();
     generatedTangents = tangents.is_none();
     return vertices;
@@ -136,14 +134,118 @@ std::vector<uint32_t> DecodeMeshIndices(const py::array_t<uint32_t, py::array::c
         throw py::value_error("indices must have shape (M,)");
     if (indices.shape(0) % 3 != 0)
         throw py::value_error("indices must contain complete triangles");
-    std::vector<uint32_t> result(static_cast<size_t>(indices.shape(0)));
-    const auto input = indices.unchecked<1>();
-    for (size_t index = 0; index < result.size(); ++index) {
-        result[index] = input(static_cast<py::ssize_t>(index));
-        if (result[index] >= vertexCount)
+    const size_t count = static_cast<size_t>(indices.shape(0));
+    const uint32_t *idxPtr = indices.data();
+    for (size_t index = 0; index < count; ++index) {
+        if (idxPtr[index] >= vertexCount)
             throw py::value_error("indices contain a vertex index outside positions");
     }
+    std::vector<uint32_t> result(count);
+    if (count > 0)
+        std::memcpy(result.data(), idxPtr, count * sizeof(uint32_t));
     return result;
+}
+
+void ComputeMeshTangentsFast(std::vector<Vertex> &vertices, const std::vector<uint32_t> &indices)
+{
+    if (indices.size() % 3 != 0)
+        throw std::invalid_argument("Tangent generation requires complete triangles");
+    const size_t vertexCount = vertices.size();
+    if (vertexCount == 0)
+        return;
+
+    thread_local std::vector<glm::vec3> scratch;
+    scratch.assign(vertexCount * 2, glm::vec3(0.0f));
+    glm::vec3 *tangents = scratch.data();
+    glm::vec3 *bitangents = tangents + vertexCount;
+    Vertex *vtx = vertices.data();
+    const uint32_t *idx = indices.data();
+    const size_t indexCount = indices.size();
+    for (size_t i = 0; i < indexCount; i += 3) {
+        const uint32_t ia = idx[i];
+        const uint32_t ib = idx[i + 1];
+        const uint32_t ic = idx[i + 2];
+        if (ia >= vertexCount || ib >= vertexCount || ic >= vertexCount)
+            throw std::invalid_argument("Triangle index lies outside the vertex stream");
+        const glm::vec3 edge1 = vtx[ib].pos - vtx[ia].pos;
+        const glm::vec3 edge2 = vtx[ic].pos - vtx[ia].pos;
+        const glm::vec2 uv1 = vtx[ib].texCoord - vtx[ia].texCoord;
+        const glm::vec2 uv2 = vtx[ic].texCoord - vtx[ia].texCoord;
+        const float determinant = uv1.x * uv2.y - uv1.y * uv2.x;
+        if (std::abs(determinant) <= 1.0e-12f)
+            continue;
+        const float inverse = 1.0f / determinant;
+        const glm::vec3 tangent = (edge1 * uv2.y - edge2 * uv1.y) * inverse;
+        const glm::vec3 bitangent = (edge2 * uv1.x - edge1 * uv2.x) * inverse;
+        tangents[ia] += tangent;
+        bitangents[ia] += bitangent;
+        tangents[ib] += tangent;
+        bitangents[ib] += bitangent;
+        tangents[ic] += tangent;
+        bitangents[ic] += bitangent;
+    }
+    for (size_t i = 0; i < vertexCount; ++i) {
+        const glm::vec3 authoredNormal = vtx[i].normal;
+        const float normalLength = glm::length(authoredNormal);
+        const glm::vec3 normal = normalLength > 1.0e-12f ? authoredNormal / normalLength : glm::vec3(0.0f);
+        glm::vec3 tangent = tangents[i] - normal * glm::dot(normal, tangents[i]);
+        float length = glm::length(tangent);
+        if (length <= 1.0e-12f) {
+            tangent = std::abs(normal.x) > std::abs(normal.z) ? glm::vec3(-normal.y, normal.x, 0.0f)
+                                                              : glm::vec3(0.0f, -normal.z, normal.y);
+            length = glm::length(tangent);
+        }
+        if (length <= 1.0e-12f) {
+            vtx[i].tangent = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+            continue;
+        }
+        tangent /= length;
+        const float handedness = glm::dot(glm::cross(normal, tangent), bitangents[i]) < 0.0f ? -1.0f : 1.0f;
+        vtx[i].tangent = glm::vec4(tangent, handedness);
+    }
+    if (scratch.capacity() > 65536) {
+        std::vector<glm::vec3>().swap(scratch);
+    }
+}
+
+struct DecodedRuntimeMeshInputs
+{
+    std::string name = "Mesh";
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<SubMesh> subMeshes;
+    std::vector<std::string> slotNames;
+    bool generatedNormals = false;
+    bool generatedTangents = false;
+};
+
+std::vector<std::string> ValidateAndBuildSlotNames(const std::vector<SubMesh> &decodedSubMeshes,
+                                                   std::vector<std::string> slotNames)
+{
+    uint32_t requiredSlots = 0;
+    for (const auto &subMesh : decodedSubMeshes) {
+        if (subMesh.materialSlot == std::numeric_limits<uint32_t>::max())
+            throw py::value_error("submesh material slot is out of range");
+        requiredSlots = std::max(requiredSlots, subMesh.materialSlot + 1);
+    }
+    if (requiredSlots > decodedSubMeshes.size())
+        throw py::value_error("submesh material slots must be contiguous from zero");
+    while (slotNames.size() < requiredSlots)
+        slotNames.push_back("Material_" + std::to_string(slotNames.size()));
+    return slotNames;
+}
+
+InxMesh FinalizeDecodedRuntimeMesh(DecodedRuntimeMeshInputs &&input)
+{
+    if (input.generatedNormals)
+        RecalculateMeshNormals(input.vertices, input.indices);
+    if (input.generatedTangents)
+        ComputeMeshTangentsFast(input.vertices, input.indices);
+    InxMesh mesh(input.name.empty() ? "Mesh" : input.name);
+    mesh.SetData(std::move(input.vertices), std::move(input.indices), std::move(input.subMeshes));
+    mesh.SetMaterialSlotNames(std::move(input.slotNames));
+    mesh.SetMaterialSlotData(std::vector<MaterialSlotData>(mesh.GetMaterialSlotCount()));
+    return mesh;
 }
 
 std::vector<SubMesh> DecodeSubMeshes(const py::object &descriptions, const std::vector<uint32_t> &indices,
@@ -167,19 +269,31 @@ std::vector<SubMesh> DecodeSubMeshes(const py::object &descriptions, const std::
     }
     std::vector<SubMesh> result;
     for (const py::handle item : descriptions.cast<py::iterable>()) {
-        if (!py::isinstance<py::dict>(item))
-            throw py::type_error("submeshes must contain dictionaries");
-        const auto description = py::reinterpret_borrow<py::dict>(item);
         SubMesh subMesh;
-        subMesh.indexStart = description["index_start"].cast<uint32_t>();
-        subMesh.indexCount = description["index_count"].cast<uint32_t>();
-        subMesh.vertexStart = description.contains("vertex_start") ? description["vertex_start"].cast<uint32_t>() : 0;
-        subMesh.vertexCount = description.contains("vertex_count") ? description["vertex_count"].cast<uint32_t>()
-                                                                   : static_cast<uint32_t>(vertexCount);
-        subMesh.materialSlot =
-            description.contains("material_slot") ? description["material_slot"].cast<uint32_t>() : 0;
-        subMesh.nodeGroup = description.contains("node_group") ? description["node_group"].cast<uint32_t>() : 0;
-        subMesh.name = description.contains("name") ? description["name"].cast<std::string>() : "SubMesh";
+        if (py::isinstance<py::dict>(item)) {
+            const auto description = py::reinterpret_borrow<py::dict>(item);
+            subMesh.indexStart = description["index_start"].cast<uint32_t>();
+            subMesh.indexCount = description["index_count"].cast<uint32_t>();
+            subMesh.vertexStart =
+                description.contains("vertex_start") ? description["vertex_start"].cast<uint32_t>() : 0;
+            subMesh.vertexCount = description.contains("vertex_count") ? description["vertex_count"].cast<uint32_t>()
+                                                                       : static_cast<uint32_t>(vertexCount);
+            subMesh.materialSlot =
+                description.contains("material_slot") ? description["material_slot"].cast<uint32_t>() : 0;
+            subMesh.nodeGroup = description.contains("node_group") ? description["node_group"].cast<uint32_t>() : 0;
+            subMesh.name = description.contains("name") ? description["name"].cast<std::string>() : "SubMesh";
+        } else if (py::isinstance<py::tuple>(item) || py::isinstance<py::list>(item)) {
+            const auto seq = py::reinterpret_borrow<py::sequence>(item);
+            if (py::len(seq) != 3)
+                throw py::value_error("submesh sequence shorthand requires (index_start, index_count, material_slot)");
+            subMesh.indexStart = seq[0].cast<uint32_t>();
+            subMesh.indexCount = seq[1].cast<uint32_t>();
+            subMesh.vertexCount = static_cast<uint32_t>(vertexCount);
+            subMesh.materialSlot = seq[2].cast<uint32_t>();
+            subMesh.name = "SubMesh";
+        } else {
+            throw py::type_error("submeshes must contain dictionaries");
+        }
         if (subMesh.indexStart > indices.size() || subMesh.indexCount > indices.size() - subMesh.indexStart ||
             subMesh.indexCount % 3 != 0 || subMesh.vertexStart > vertexCount ||
             subMesh.vertexCount > vertexCount - subMesh.vertexStart)
@@ -196,6 +310,215 @@ std::vector<SubMesh> DecodeSubMeshes(const py::object &descriptions, const std::
         result.push_back(std::move(subMesh));
     }
     return result;
+}
+
+struct PinnedFloatStream2D
+{
+    py::object owner;
+    const char *byteData = nullptr;
+    size_t rows = 0;
+    ptrdiff_t rowByteStride = 0;
+    const char *streamName = "";
+
+    [[nodiscard]] bool IsPresent() const noexcept
+    {
+        return byteData != nullptr;
+    }
+
+    [[nodiscard]] const float *Row(size_t row) const noexcept
+    {
+        return reinterpret_cast<const float *>(byteData + static_cast<ptrdiff_t>(row) * rowByteStride);
+    }
+};
+
+PinnedFloatStream2D PinFloatStream2D(py::handle value, size_t expectedCols, const char *name,
+                                     std::optional<size_t> expectedRows = std::nullopt)
+{
+    PinnedFloatStream2D pinned;
+    if (!value || value.is_none())
+        return pinned;
+    pinned.streamName = name;
+    if (py::isinstance<py::array>(value)) {
+        auto arr = py::reinterpret_borrow<py::array>(value);
+        if (arr.dtype().is(py::dtype::of<float>()) && arr.ndim() == 2 &&
+            arr.shape(1) == static_cast<py::ssize_t>(expectedCols) &&
+            arr.strides(1) == static_cast<py::ssize_t>(sizeof(float)) && arr.strides(0) >= 0) {
+            if (expectedRows && arr.shape(0) != static_cast<py::ssize_t>(*expectedRows))
+                throw py::value_error(std::string(name) + " must have shape (N, " + std::to_string(expectedCols) + ")");
+            pinned.rows = static_cast<size_t>(arr.shape(0));
+            pinned.rowByteStride = static_cast<ptrdiff_t>(arr.strides(0));
+            pinned.byteData = static_cast<const char *>(arr.data());
+            pinned.owner = std::move(arr);
+            return pinned;
+        }
+    }
+    auto coerced = value.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+    if (coerced.ndim() != 2 || coerced.shape(1) != static_cast<py::ssize_t>(expectedCols) ||
+        (expectedRows && coerced.shape(0) != static_cast<py::ssize_t>(*expectedRows))) {
+        throw py::value_error(std::string(name) + " must have shape (N, " + std::to_string(expectedCols) + ")");
+    }
+    pinned.rows = static_cast<size_t>(coerced.shape(0));
+    pinned.rowByteStride = static_cast<ptrdiff_t>(expectedCols * sizeof(float));
+    pinned.byteData = reinterpret_cast<const char *>(coerced.data());
+    pinned.owner = std::move(coerced);
+    return pinned;
+}
+
+struct PinnedRuntimeMeshSpec
+{
+    std::string name = "Mesh";
+    PinnedFloatStream2D interleavedPnuv;
+    PinnedFloatStream2D positions;
+    PinnedFloatStream2D normals;
+    PinnedFloatStream2D uvs;
+    PinnedFloatStream2D tangents;
+    PinnedFloatStream2D colors;
+    py::array_t<uint32_t, py::array::c_style | py::array::forcecast> indicesOwner;
+    const uint32_t *indicesData = nullptr;
+    size_t vertexCount = 0;
+    size_t indexCount = 0;
+    bool hasExplicitSubMeshes = false;
+    std::vector<SubMesh> subMeshes;
+    std::vector<std::string> slotNames;
+};
+
+void RequireFiniteRowStream(const PinnedFloatStream2D &stream, size_t cols)
+{
+    if (!stream.IsPresent() || stream.rows == 0)
+        return;
+    if (stream.rowByteStride == static_cast<ptrdiff_t>(cols * sizeof(float))) {
+        const float *flat = reinterpret_cast<const float *>(stream.byteData);
+        const size_t total = stream.rows * cols;
+        for (size_t i = 0; i < total; ++i) {
+            if (!std::isfinite(flat[i]))
+                throw std::invalid_argument(std::string(stream.streamName) + " must contain finite values");
+        }
+        return;
+    }
+    for (size_t r = 0; r < stream.rows; ++r) {
+        const float *row = stream.Row(r);
+        for (size_t c = 0; c < cols; ++c) {
+            if (!std::isfinite(row[c]))
+                throw std::invalid_argument(std::string(stream.streamName) + " must contain finite values");
+        }
+    }
+}
+
+InxMesh BuildRuntimeMeshFromPinnedSpec(PinnedRuntimeMeshSpec &spec)
+{
+    const size_t vertexCount = spec.vertexCount;
+    const size_t indexCount = spec.indexCount;
+    bool generatedNormals = false;
+    bool generatedTangents = !spec.tangents.IsPresent();
+
+    std::vector<Vertex> vertices(vertexCount);
+    Vertex *dst = vertices.data();
+    if (spec.interleavedPnuv.IsPresent()) {
+        RequireFiniteRowStream(spec.interleavedPnuv, 8);
+        for (size_t row = 0; row < vertexCount; ++row) {
+            const float *p = spec.interleavedPnuv.Row(row);
+            auto &v = dst[row];
+            v.pos = {p[0], p[1], p[2]};
+            v.normal = {p[3], p[4], p[5]};
+            v.texCoord = {p[6], p[7]};
+        }
+        if (spec.normals.IsPresent()) {
+            RequireFiniteRowStream(spec.normals, 3);
+            for (size_t row = 0; row < vertexCount; ++row) {
+                const float *n = spec.normals.Row(row);
+                dst[row].normal = {n[0], n[1], n[2]};
+            }
+        }
+        if (spec.uvs.IsPresent()) {
+            RequireFiniteRowStream(spec.uvs, 2);
+            for (size_t row = 0; row < vertexCount; ++row) {
+                const float *uv = spec.uvs.Row(row);
+                dst[row].texCoord = {uv[0], uv[1]};
+            }
+        }
+    } else {
+        RequireFiniteRowStream(spec.positions, 3);
+        RequireFiniteRowStream(spec.normals, 3);
+        RequireFiniteRowStream(spec.uvs, 2);
+        const bool hasNormals = spec.normals.IsPresent();
+        const bool hasUvs = spec.uvs.IsPresent();
+        generatedNormals = !hasNormals;
+        for (size_t row = 0; row < vertexCount; ++row) {
+            const float *p = spec.positions.Row(row);
+            auto &v = dst[row];
+            v.pos = {p[0], p[1], p[2]};
+            if (hasNormals) {
+                const float *n = spec.normals.Row(row);
+                v.normal = {n[0], n[1], n[2]};
+            }
+            if (hasUvs) {
+                const float *uv = spec.uvs.Row(row);
+                v.texCoord = {uv[0], uv[1]};
+            }
+        }
+    }
+    if (spec.tangents.IsPresent()) {
+        RequireFiniteRowStream(spec.tangents, 4);
+        for (size_t row = 0; row < vertexCount; ++row) {
+            const float *t = spec.tangents.Row(row);
+            dst[row].tangent = {t[0], t[1], t[2], t[3]};
+        }
+    }
+    if (spec.colors.IsPresent()) {
+        RequireFiniteRowStream(spec.colors, 3);
+        for (size_t row = 0; row < vertexCount; ++row) {
+            const float *c = spec.colors.Row(row);
+            dst[row].color = {c[0], c[1], c[2]};
+        }
+    }
+
+    for (size_t i = 0; i < indexCount; ++i) {
+        if (spec.indicesData[i] >= vertexCount)
+            throw std::invalid_argument("indices contain a vertex index outside positions");
+    }
+    std::vector<uint32_t> indices(indexCount);
+    if (indexCount > 0)
+        std::memcpy(indices.data(), spec.indicesData, indexCount * sizeof(uint32_t));
+
+    std::vector<SubMesh> subMeshes;
+    if (!spec.hasExplicitSubMeshes) {
+        if (!indices.empty()) {
+            SubMesh whole;
+            whole.indexCount = static_cast<uint32_t>(indexCount);
+            whole.vertexCount = static_cast<uint32_t>(vertexCount);
+            whole.name = "Mesh";
+            whole.boundsMin = glm::vec3(std::numeric_limits<float>::max());
+            whole.boundsMax = glm::vec3(-std::numeric_limits<float>::max());
+            for (uint32_t idx : indices) {
+                whole.boundsMin = glm::min(whole.boundsMin, dst[idx].pos);
+                whole.boundsMax = glm::max(whole.boundsMax, dst[idx].pos);
+            }
+            subMeshes.push_back(std::move(whole));
+        }
+    } else {
+        subMeshes = std::move(spec.subMeshes);
+        for (auto &subMesh : subMeshes) {
+            if (subMesh.indexCount > 0) {
+                subMesh.boundsMin = glm::vec3(std::numeric_limits<float>::max());
+                subMesh.boundsMax = glm::vec3(-std::numeric_limits<float>::max());
+                for (size_t offset = 0; offset < subMesh.indexCount; ++offset) {
+                    const auto &position = dst[indices[subMesh.indexStart + offset]].pos;
+                    subMesh.boundsMin = glm::min(subMesh.boundsMin, position);
+                    subMesh.boundsMax = glm::max(subMesh.boundsMax, position);
+                }
+            }
+        }
+    }
+
+    DecodedRuntimeMeshInputs decoded;
+    decoded.name = std::move(spec.name);
+    decoded.vertices = std::move(vertices);
+    decoded.indices = std::move(indices);
+    decoded.subMeshes = std::move(subMeshes);
+    decoded.slotNames = std::move(spec.slotNames);
+    decoded.generatedNormals = generatedNormals;
+    decoded.generatedTangents = generatedTangents;
+    return FinalizeDecodedRuntimeMesh(std::move(decoded));
 }
 } // namespace
 
@@ -646,10 +969,170 @@ void RegisterAssetRegistryBindings(py::module_ &m)
         // Mesh convenience wrappers
         .def("create_runtime_mesh", &AssetRegistry::CreateRuntimeMesh, py::arg("name") = "Mesh",
              "Create a transient Mesh in the versioned AssetRegistry")
+        .def(
+            "create_runtime_mesh_from_data",
+            [](AssetRegistry &self, const std::string &name,
+               const py::array_t<float, py::array::c_style | py::array::forcecast> &positions,
+               const py::array_t<uint32_t, py::array::c_style | py::array::forcecast> &indices,
+               const py::object &normals, const py::object &uvs, const py::object &tangents, const py::object &colors,
+               const py::object &submeshes, const std::vector<std::string> &materialSlots) {
+                DecodedRuntimeMeshInputs decoded;
+                decoded.name = name;
+                decoded.vertices = DecodeMeshVertices(positions, normals, uvs, tangents, colors,
+                                                      decoded.generatedNormals, decoded.generatedTangents);
+                decoded.indices = DecodeMeshIndices(indices, decoded.vertices.size());
+                decoded.subMeshes = DecodeSubMeshes(submeshes, decoded.indices, decoded.vertices);
+                decoded.slotNames = ValidateAndBuildSlotNames(decoded.subMeshes, materialSlots);
+                py::gil_scoped_release release;
+                return self.CreateRuntimeMeshWithData(FinalizeDecodedRuntimeMesh(std::move(decoded)));
+            },
+            py::arg("name") = "Mesh", py::arg("positions"), py::arg("indices"), py::arg("normals") = py::none(),
+            py::arg("uvs") = py::none(), py::arg("tangents") = py::none(), py::arg("colors") = py::none(),
+            py::arg("submeshes") = py::none(), py::arg("material_slots") = std::vector<std::string>{},
+            "Create and populate a transient Mesh in one registry publication")
+        .def(
+            "create_runtime_meshes_from_data",
+            [](AssetRegistry &self, const py::iterable &specs) {
+                std::vector<PinnedRuntimeMeshSpec> pinnedBatch;
+                if (py::isinstance<py::sequence>(specs))
+                    pinnedBatch.reserve(py::len(specs));
+
+                for (const py::handle item : specs) {
+                    if (!py::isinstance<py::dict>(item))
+                        throw py::type_error("create_runtime_meshes_from_data items must be dictionaries");
+                    const auto spec = py::reinterpret_borrow<py::dict>(item);
+                    const bool hasInterleaved =
+                        spec.contains("interleaved_vertices") && !spec["interleaved_vertices"].is_none();
+                    const bool hasPositions = spec.contains("positions") && !spec["positions"].is_none();
+                    if ((!hasInterleaved && !hasPositions) || !spec.contains("indices"))
+                        throw py::value_error(
+                            "mesh batch item requires ('positions' or 'interleaved_vertices') and 'indices'");
+
+                    PinnedRuntimeMeshSpec pinned;
+                    if (spec.contains("name") && !spec["name"].is_none())
+                        pinned.name = spec["name"].cast<std::string>();
+
+                    if (hasInterleaved) {
+                        pinned.interleavedPnuv =
+                            PinFloatStream2D(spec["interleaved_vertices"], 8, "interleaved_vertices");
+                        pinned.vertexCount = pinned.interleavedPnuv.rows;
+                    } else {
+                        pinned.positions = PinFloatStream2D(spec["positions"], 3, "positions");
+                        pinned.vertexCount = pinned.positions.rows;
+                    }
+                    if (spec.contains("normals") && !spec["normals"].is_none())
+                        pinned.normals = PinFloatStream2D(spec["normals"], 3, "normals", pinned.vertexCount);
+                    if (spec.contains("uvs") && !spec["uvs"].is_none())
+                        pinned.uvs = PinFloatStream2D(spec["uvs"], 2, "uvs", pinned.vertexCount);
+                    if (spec.contains("tangents") && !spec["tangents"].is_none())
+                        pinned.tangents = PinFloatStream2D(spec["tangents"], 4, "tangents", pinned.vertexCount);
+                    if (spec.contains("colors") && !spec["colors"].is_none())
+                        pinned.colors = PinFloatStream2D(spec["colors"], 3, "colors", pinned.vertexCount);
+
+                    pinned.indicesOwner =
+                        spec["indices"].cast<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>();
+                    if (pinned.indicesOwner.ndim() != 1)
+                        throw py::value_error("indices must have shape (M,)");
+                    if (pinned.indicesOwner.shape(0) % 3 != 0)
+                        throw py::value_error("indices must contain complete triangles");
+                    pinned.indexCount = static_cast<size_t>(pinned.indicesOwner.shape(0));
+                    pinned.indicesData = pinned.indicesOwner.data();
+
+                    if (spec.contains("submeshes") && !spec["submeshes"].is_none()) {
+                        pinned.hasExplicitSubMeshes = true;
+                        for (const py::handle subItem : spec["submeshes"].cast<py::iterable>()) {
+                            SubMesh subMesh;
+                            if (py::isinstance<py::dict>(subItem)) {
+                                const auto desc = py::reinterpret_borrow<py::dict>(subItem);
+                                subMesh.indexStart = desc["index_start"].cast<uint32_t>();
+                                subMesh.indexCount = desc["index_count"].cast<uint32_t>();
+                                subMesh.vertexStart =
+                                    desc.contains("vertex_start") ? desc["vertex_start"].cast<uint32_t>() : 0;
+                                subMesh.vertexCount = desc.contains("vertex_count")
+                                                          ? desc["vertex_count"].cast<uint32_t>()
+                                                          : static_cast<uint32_t>(pinned.vertexCount);
+                                subMesh.materialSlot =
+                                    desc.contains("material_slot") ? desc["material_slot"].cast<uint32_t>() : 0;
+                                subMesh.nodeGroup =
+                                    desc.contains("node_group") ? desc["node_group"].cast<uint32_t>() : 0;
+                                subMesh.name = desc.contains("name") ? desc["name"].cast<std::string>() : "SubMesh";
+                            } else if (py::isinstance<py::tuple>(subItem) || py::isinstance<py::list>(subItem)) {
+                                const auto seq = py::reinterpret_borrow<py::sequence>(subItem);
+                                if (py::len(seq) != 3)
+                                    throw py::value_error("submesh sequence shorthand requires (index_start, "
+                                                          "index_count, material_slot)");
+                                subMesh.indexStart = seq[0].cast<uint32_t>();
+                                subMesh.indexCount = seq[1].cast<uint32_t>();
+                                subMesh.vertexCount = static_cast<uint32_t>(pinned.vertexCount);
+                                subMesh.materialSlot = seq[2].cast<uint32_t>();
+                                subMesh.name = "SubMesh";
+                            } else {
+                                throw py::type_error("submeshes must contain dictionaries");
+                            }
+                            if (subMesh.indexStart > pinned.indexCount ||
+                                subMesh.indexCount > pinned.indexCount - subMesh.indexStart ||
+                                subMesh.indexCount % 3 != 0 || subMesh.vertexStart > pinned.vertexCount ||
+                                subMesh.vertexCount > pinned.vertexCount - subMesh.vertexStart)
+                                throw py::value_error("submeshes contain an invalid vertex or triangle range");
+                            pinned.subMeshes.push_back(std::move(subMesh));
+                        }
+                    }
+
+                    std::vector<std::string> materialSlots;
+                    if (spec.contains("material_slots") && !spec["material_slots"].is_none())
+                        materialSlots = spec["material_slots"].cast<std::vector<std::string>>();
+                    if (pinned.hasExplicitSubMeshes) {
+                        pinned.slotNames = ValidateAndBuildSlotNames(pinned.subMeshes, std::move(materialSlots));
+                    } else {
+                        if (materialSlots.empty() && pinned.indexCount > 0)
+                            materialSlots.push_back("Material_0");
+                        pinned.slotNames = std::move(materialSlots);
+                    }
+                    pinnedBatch.push_back(std::move(pinned));
+                }
+                if (pinnedBatch.empty())
+                    return std::vector<std::shared_ptr<InxMesh>>{};
+
+                std::vector<InxMesh> builtMeshes(pinnedBatch.size());
+                std::atomic<bool> failed{false};
+                std::mutex errorMutex;
+                std::string firstError;
+                std::vector<std::shared_ptr<InxMesh>> published;
+                {
+                    py::gil_scoped_release release;
+                    auto buildOne = [&](size_t idx) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        try {
+                            builtMeshes[idx] = BuildRuntimeMeshFromPinnedSpec(pinnedBatch[idx]);
+                        } catch (const std::exception &err) {
+                            std::lock_guard<std::mutex> lock(errorMutex);
+                            if (!failed.exchange(true, std::memory_order_relaxed))
+                                firstError = err.what();
+                        }
+                    };
+                    if (pinnedBatch.size() >= 4) {
+                        JobSystem::Get().ParallelFor(
+                            static_cast<uint32_t>(pinnedBatch.size()),
+                            [&](uint32_t idx) { buildOne(static_cast<size_t>(idx)); }, JobDomain::Asset);
+                    } else {
+                        for (size_t idx = 0; idx < pinnedBatch.size(); ++idx)
+                            buildOne(idx);
+                    }
+                    if (!failed.load(std::memory_order_relaxed))
+                        published = self.CreateRuntimeMeshesWithData(std::move(builtMeshes));
+                }
+                if (failed.load(std::memory_order_relaxed))
+                    throw py::value_error(firstError);
+                return published;
+            },
+            py::arg("specs"), "Create and populate a batch of transient Meshes with parallel geometry derivation")
         .def("copy_mesh", &AssetRegistry::CloneRuntimeMesh, py::arg("guid"), py::arg("name") = "",
              "Create an independently versioned transient copy of a loaded Mesh")
         .def("destroy_runtime_mesh", &AssetRegistry::DestroyRuntimeMesh, py::arg("guid"),
              "Destroy a transient Mesh and invalidate its live renderer references")
+        .def("destroy_runtime_meshes", &AssetRegistry::DestroyRuntimeMeshes, py::arg("guids"),
+             "Destroy a batch of transient Meshes in one native call")
         .def(
             "set_mesh_data",
             [](AssetRegistry &self, const std::string &guid,
@@ -666,21 +1149,12 @@ void RegisterAssetRegistryBindings(py::module_ &m)
                     DecodeMeshVertices(positions, normals, uvs, tangents, colors, generatedNormals, generatedTangents);
                 auto encodedIndices = DecodeMeshIndices(indices, vertices.size());
                 auto decodedSubMeshes = DecodeSubMeshes(submeshes, encodedIndices, vertices);
-                uint32_t requiredSlots = 0;
-                for (const auto &subMesh : decodedSubMeshes) {
-                    if (subMesh.materialSlot == std::numeric_limits<uint32_t>::max())
-                        throw py::value_error("submesh material slot is out of range");
-                    requiredSlots = std::max(requiredSlots, subMesh.materialSlot + 1);
-                }
-                if (requiredSlots > decodedSubMeshes.size())
-                    throw py::value_error("submesh material slots must be contiguous from zero");
-                std::vector<std::string> slotNames = materialSlots;
-                while (slotNames.size() < requiredSlots)
-                    slotNames.push_back("Material_" + std::to_string(slotNames.size()));
+                auto slotNames = ValidateAndBuildSlotNames(decodedSubMeshes, materialSlots);
+                py::gil_scoped_release release;
                 if (generatedNormals)
                     RecalculateMeshNormals(vertices, encodedIndices);
                 if (generatedTangents)
-                    RecalculateMeshTangents(vertices, encodedIndices);
+                    ComputeMeshTangentsFast(vertices, encodedIndices);
                 InxMesh replacement = *current;
                 replacement.SetData(std::move(vertices), std::move(encodedIndices), std::move(decodedSubMeshes));
                 replacement.SetMaterialSlotNames(std::move(slotNames));
@@ -723,25 +1197,23 @@ void RegisterAssetRegistryBindings(py::module_ &m)
                 const auto &source = current->GetVertices();
                 if (first > source.size() || count > source.size() - first)
                     throw py::value_error("Mesh vertex update exceeds the existing vertex range");
-                std::vector<Vertex> vertices(source.begin() + first, source.begin() + first + count);
+                if (count == 0)
+                    return;
+                std::vector<Vertex> allVertices = source;
+                Vertex *dst = allVertices.data() + first;
                 ApplyOptionalRows<3>(positions, count, "positions",
-                                     [&](size_t row, const auto &data, py::ssize_t index) {
-                                         vertices[row].pos = {data(index, 0), data(index, 1), data(index, 2)};
-                                     });
-                ApplyOptionalRows<3>(normals, count, "normals", [&](size_t row, const auto &data, py::ssize_t index) {
-                    vertices[row].normal = {data(index, 0), data(index, 1), data(index, 2)};
-                });
-                ApplyOptionalRows<2>(uvs, count, "uvs", [&](size_t row, const auto &data, py::ssize_t index) {
-                    vertices[row].texCoord = {data(index, 0), data(index, 1)};
-                });
-                ApplyOptionalRows<4>(tangents, count, "tangents", [&](size_t row, const auto &data, py::ssize_t index) {
-                    vertices[row].tangent = {data(index, 0), data(index, 1), data(index, 2), data(index, 3)};
-                });
-                ApplyOptionalRows<3>(colors, count, "colors", [&](size_t row, const auto &data, py::ssize_t index) {
-                    vertices[row].color = {data(index, 0), data(index, 1), data(index, 2)};
-                });
+                                     [&](size_t row, const float *p) { dst[row].pos = {p[0], p[1], p[2]}; });
+                ApplyOptionalRows<3>(normals, count, "normals",
+                                     [&](size_t row, const float *p) { dst[row].normal = {p[0], p[1], p[2]}; });
+                ApplyOptionalRows<2>(uvs, count, "uvs",
+                                     [&](size_t row, const float *p) { dst[row].texCoord = {p[0], p[1]}; });
+                ApplyOptionalRows<4>(tangents, count, "tangents",
+                                     [&](size_t row, const float *p) { dst[row].tangent = {p[0], p[1], p[2], p[3]}; });
+                ApplyOptionalRows<3>(colors, count, "colors",
+                                     [&](size_t row, const float *p) { dst[row].color = {p[0], p[1], p[2]}; });
+                py::gil_scoped_release release;
                 InxMesh replacement = *current;
-                replacement.UpdateVertexRange(first, vertices);
+                replacement.ReplaceVerticesPreservingTopology(std::move(allVertices));
                 self.PublishMesh(guid, std::move(replacement));
             },
             py::arg("guid"), py::arg("first"), py::arg("positions") = py::none(), py::arg("normals") = py::none(),
@@ -753,10 +1225,11 @@ void RegisterAssetRegistryBindings(py::module_ &m)
                 auto current = self.GetAsset<InxMesh>(guid);
                 if (!current)
                     throw py::value_error("normal recalculation requires a loaded Mesh GUID");
+                py::gil_scoped_release release;
                 auto vertices = current->GetVertices();
                 RecalculateMeshNormals(vertices, current->GetIndices());
                 InxMesh replacement = *current;
-                replacement.UpdateVertexRange(0, vertices);
+                replacement.ReplaceVerticesPreservingTopology(std::move(vertices));
                 self.PublishMesh(guid, std::move(replacement));
             },
             py::arg("guid"), "Recalculate and publish all Mesh normals")
@@ -766,10 +1239,11 @@ void RegisterAssetRegistryBindings(py::module_ &m)
                 auto current = self.GetAsset<InxMesh>(guid);
                 if (!current)
                     throw py::value_error("tangent recalculation requires a loaded Mesh GUID");
+                py::gil_scoped_release release;
                 auto vertices = current->GetVertices();
-                RecalculateMeshTangents(vertices, current->GetIndices());
+                ComputeMeshTangentsFast(vertices, current->GetIndices());
                 InxMesh replacement = *current;
-                replacement.UpdateVertexRange(0, vertices);
+                replacement.ReplaceVerticesPreservingTopology(std::move(vertices));
                 self.PublishMesh(guid, std::move(replacement));
             },
             py::arg("guid"), "Recalculate and publish all Mesh tangents")

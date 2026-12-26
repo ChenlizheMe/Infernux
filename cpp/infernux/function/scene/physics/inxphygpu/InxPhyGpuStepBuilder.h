@@ -23,6 +23,8 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -120,6 +122,53 @@ class StepBuilder
         return initialWorlds ? initialWorlds->front().state : nullptr;
     }
 
+    const PhysicsRayIndex &EnsureRayIndex(const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision)
+    {
+        if (!m_rayIndex || m_rayIndexModel != &model || m_rayIndexCollision != &collision) {
+            m_rayIndex = BuildInxPhyGpuRayIndex(model, collision, ReferenceInitial());
+            m_rayIndexModel = &model;
+            m_rayIndexCollision = &collision;
+        }
+        return *m_rayIndex;
+    }
+
+    [[nodiscard]] bool HasBuiltRayIndex() const noexcept
+    {
+        return m_rayIndex.has_value();
+    }
+
+    [[nodiscard]] std::optional<PhysicsRayIndex> TakeBuiltRayIndex() noexcept
+    {
+        m_rayIndexModel = nullptr;
+        m_rayIndexCollision = nullptr;
+        return std::exchange(m_rayIndex, std::nullopt);
+    }
+
+    uint32_t BindConvexModel(const InxPhyGpuCollisionModel &collision)
+    {
+        const auto &words = collision.ConvexWords();
+        const uint64_t expectedWords = std::max(size_t{1}, words.size()) * (sizeof(ModelWords) / sizeof(uint32_t));
+        const uint64_t expectedBytes = expectedWords * sizeof(uint32_t);
+        if (!programsOnly && sharedConvexModel && collision.sharedConvexData &&
+            sharedConvexSource == collision.sharedConvexData) {
+            const auto ticket = sharedConvexModel->GetLastWriteSubmission();
+            const ComputeBufferDesc required{expectedWords, ComputeScalarType::UInt32, 1, BufferUsageFlags::Storage};
+            const ComputeWorkSlot candidate{required, sharedConvexModel, false};
+            if (sharedConvexModel->GetHost().SharesServicesWith(host) &&
+                candidate.Accepts(sharedConvexModel->GetDesc()) && sharedConvexModel->GetBuffer().IsValid() &&
+                ticket.IsValid() && ticket.device == host.device.GetDeviceId() &&
+                sharedConvexModel->HasInitializedRange(0, expectedBytes)) {
+                const auto index = static_cast<uint32_t>(slots.size());
+                slots.push_back(candidate);
+                convexModelSlot = index;
+                return index;
+            }
+        }
+        const auto slot = Shared("convexModel", words);
+        convexModelSlot = slot;
+        return slot;
+    }
+
     ComputeWorkRange Range(uint32_t slot) const
     {
         return {slot, 0, slots[slot].allocation.GetByteSize()};
@@ -134,7 +183,13 @@ class StepBuilder
             initial.push_back({slot, {}});
             return slot;
         }
-        auto &value = initial.emplace_back(InitialValue{slot, std::vector<uint8_t>(Range(slot).byteSize)});
+        const auto totalBytes = Range(slot).byteSize;
+        if (row && rowWords != 0 && rows == 1) {
+            const auto *bytes = static_cast<const uint8_t *>(row);
+            initial.emplace_back(InitialValue{slot, std::vector<uint8_t>(bytes, bytes + totalBytes)});
+            return slot;
+        }
+        auto &value = initial.emplace_back(InitialValue{slot, std::vector<uint8_t>(totalBytes)});
         if (row && rowWords != 0) {
             const auto rowBytes = rowWords * sizeof(uint32_t);
             for (uint32_t index = 0; index < rows; ++index)
@@ -383,6 +438,49 @@ class StepBuilder
         return slot;
     }
 
+    uint32_t ReusableZero(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
+    {
+        const auto slot = Slot(words, usage);
+        if (!programsOnly && reusableScratchPorts) {
+            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
+                const auto &buffer = found->second;
+                const auto range = Range(slot);
+                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
+                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
+                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
+                    const auto portIndex = static_cast<uint32_t>(ports.size());
+                    reusedPortInputs.emplace_back(portIndex, buffer);
+                }
+            }
+        }
+        scratchPortSlots.emplace_back(name, slot);
+        ClearOnInitialize(std::move(name), slot);
+        return slot;
+    }
+
+    uint32_t TransientScratch(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
+    {
+        const auto slot = Slot(words, usage);
+        if (!programsOnly && reusableScratchPorts) {
+            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
+                const auto &buffer = found->second;
+                const auto range = Range(slot);
+                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
+                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
+                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
+                    const auto portIndex = static_cast<uint32_t>(ports.size());
+                    ports.push_back({name, range, true});
+                    reusedPortInputs.emplace_back(portIndex, buffer);
+                    scratchPortSlots.emplace_back(std::move(name), slot);
+                    return slot;
+                }
+            }
+        }
+        scratchPortSlots.emplace_back(name, slot);
+        ClearOnInitialize(std::move(name), slot);
+        return slot;
+    }
+
     uint32_t AdmittedScratch(std::string name, uint64_t words)
     {
         // Sparse writers leave the unadmitted rows initialized by the scene load.
@@ -461,11 +559,17 @@ class StepBuilder
     uint32_t admittedRows = NoModelIndex;
     uint32_t sceneJointState = NoModelIndex, sceneJointCount = 0;
     uint32_t sceneJointWatch = NoModelIndex, sceneJointReaction = NoModelIndex;
+    uint32_t convexModelSlot = NoModelIndex;
+    std::shared_ptr<const std::vector<ModelWords>> sharedConvexSource;
+    std::shared_ptr<ComputeBuffer> sharedConvexModel;
     std::vector<ComputeWorkSlot> slots;
     std::vector<ComputeWorkPort> ports;
     std::vector<ComputeWorkDispatch> dispatches;
     std::vector<ComputeWorkDispatch> initialize;
     std::vector<InitialValue> initial;
+    const std::unordered_map<std::string, std::shared_ptr<ComputeBuffer>> *reusableScratchPorts = nullptr;
+    std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> reusedPortInputs;
+    std::vector<std::pair<std::string, uint32_t>> scratchPortSlots;
 
   private:
     std::shared_ptr<ComputeKernel> AcquireCachedKernel(const ShaderEntryPointCode &entry,
@@ -481,6 +585,9 @@ class StepBuilder
     std::array<std::unordered_map<std::string_view, const ShaderTargetCode *>, 2> programs;
     std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
     std::vector<std::shared_ptr<ComputeKernel>> programOrder;
+    std::optional<PhysicsRayIndex> m_rayIndex;
+    const InxPhyGpuModel *m_rayIndexModel = nullptr;
+    const InxPhyGpuCollisionModel *m_rayIndexCollision = nullptr;
 };
 
 inline ComputeDispatchDesc BindDispatch(ComputeWorkDispatch command,
@@ -541,13 +648,37 @@ struct BodyControlSlots
 
 struct RaySlots
 {
-    uint32_t inputs, hits, settings;
-    uint32_t metadata;
+    uint32_t inputs = NoModelIndex, hits = NoModelIndex, settings = NoModelIndex;
+    uint32_t metadata = NoModelIndex;
     uint32_t inputSettings = NoModelIndex, outputSettings = NoModelIndex;
     uint32_t closestSettings = NoModelIndex, closestResult = NoModelIndex;
     uint32_t overlapRequest = NoModelIndex, overlapMask = NoModelIndex;
-    uint32_t particlePoses, particleShapes, particleCold;
+    uint32_t particlePoses = NoModelIndex, particleShapes = NoModelIndex, particleCold = NoModelIndex;
     ComputeWorkDispatch pack, project, traceAll, closest, overlap;
+    bool lazyRayBvh = false;
+};
+
+struct LazyPublishedRayState
+{
+    std::mutex mutex;
+    ShaderCodeTarget shaderTarget{ShaderCodeTarget::SpirV};
+    InxPhyGpuRayBatchLayout layout{};
+    uint32_t geometryCount = 0;
+    std::shared_ptr<ComputeBuffer> localBounds;
+    std::shared_ptr<ComputeBuffer> geometryFrames;
+    std::shared_ptr<ComputeBuffer> collisionShapes;
+    std::shared_ptr<ComputeBuffer> rayMetadata;
+    std::shared_ptr<ComputeBuffer> convexData;
+    std::optional<PhysicsRayIndex> prebuiltIndex;
+    std::optional<LazyRayBvhSource> source;
+
+    bool built = false;
+    std::shared_ptr<ComputeBuffer> nodesBuffer;
+    std::vector<uint8_t> nodesUpload;
+    std::shared_ptr<ComputeBuffer> refitSubtreesBuffer;
+    ModelWords refitSubtreesWords{};
+    std::shared_ptr<ComputeBuffer> refitRootBuffer;
+    ModelWords refitRootWords{};
 };
 
 constexpr uint32_t SavedMotionWords = 44;
@@ -661,6 +792,8 @@ ContactSlots BindEmptyContactStream(StepBuilder &b);
 RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
                     const GeometrySlots &geometry, InxPhyGpuRayBatchLayout layout,
                     std::vector<ComputeWorkDispatch> &work, bool published);
+RaySlots AddPublishedQuerySlots(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                                const GeometrySlots &geometry, InxPhyGpuRayBatchLayout layout);
 BodyBoundsSlots AddPublishedBodyBounds(StepBuilder &b, const GeometrySlots &geometry, uint32_t metadata,
                                        uint32_t bodyCount, const std::vector<ModelGeometry> &geometries,
                                        std::vector<uint32_t> bodyRows);

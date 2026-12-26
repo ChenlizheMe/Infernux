@@ -385,20 +385,39 @@ void InxMesh::UpdateVertexRange(size_t first, const std::vector<Vertex> &replace
         return;
 
     auto vertices = m_geometry->vertices;
-    auto subMeshes = m_geometry->subMeshes;
     std::copy(replacement.begin(), replacement.end(), vertices.begin() + first);
+    ReplaceVerticesPreservingTopology(std::move(vertices));
+}
+
+void InxMesh::ReplaceVerticesPreservingTopology(std::vector<Vertex> vertices)
+{
+    RequireCpuReadable("Mesh.update_vertices");
+    if (vertices.size() != m_geometry->vertices.size())
+        throw std::invalid_argument("Mesh vertex replacement must match the existing vertex count");
+    if (vertices.empty())
+        return;
+
+    auto subMeshes = m_geometry->subMeshes;
+    const Vertex *vtx = vertices.data();
+    const size_t totalVertices = vertices.size();
     for (auto &subMesh : subMeshes) {
         subMesh.boundsMin = glm::vec3(0.0f);
         subMesh.boundsMax = glm::vec3(0.0f);
         if (subMesh.vertexCount == 0)
             continue;
-        subMesh.boundsMin = glm::vec3(std::numeric_limits<float>::max());
-        subMesh.boundsMax = glm::vec3(-std::numeric_limits<float>::max());
-        for (size_t offset = 0; offset < subMesh.vertexCount; ++offset) {
-            const auto &position = vertices.at(static_cast<size_t>(subMesh.vertexStart) + offset).pos;
-            subMesh.boundsMin = glm::min(subMesh.boundsMin, position);
-            subMesh.boundsMax = glm::max(subMesh.boundsMax, position);
+        if (subMesh.vertexStart > totalVertices || subMesh.vertexCount > totalVertices - subMesh.vertexStart)
+            throw std::out_of_range("SubMesh vertex range exceeds mesh vertex stream");
+        glm::vec3 bMin(std::numeric_limits<float>::max());
+        glm::vec3 bMax(-std::numeric_limits<float>::max());
+        const size_t start = static_cast<size_t>(subMesh.vertexStart);
+        const size_t count = static_cast<size_t>(subMesh.vertexCount);
+        for (size_t offset = 0; offset < count; ++offset) {
+            const auto &position = vtx[start + offset].pos;
+            bMin = glm::min(bMin, position);
+            bMax = glm::max(bMax, position);
         }
+        subMesh.boundsMin = bMin;
+        subMesh.boundsMax = bMax;
     }
     SetData(std::move(vertices), m_geometry->indices, std::move(subMeshes), m_geometry->morphTargets);
 }
