@@ -138,6 +138,7 @@ class ImGuiWindowFlags:
     NoBackground                = 1 << 7
     NoSavedSettings             = 1 << 8
     NoMouseInputs               = 1 << 9
+    HorizontalScrollbar         = 1 << 11
     NoFocusOnAppearing          = 1 << 12
     NoBringToFrontOnFocus       = 1 << 13
     NoNavInputs                 = 1 << 16

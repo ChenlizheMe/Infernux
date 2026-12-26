@@ -35,7 +35,7 @@ from .editor_panel import EditorPanel
 from .closable_panel import ClosablePanel
 from .igui import IGUI
 from .panel_registry import editor_panel
-from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .theme import Theme, ImGuiCol, ImGuiStyleVar, ImGuiWindowFlags
 from .viewport_utils import ViewActivityDelay, play_view_load_stage
 from infernux.debug import Debug
 
@@ -425,14 +425,16 @@ class GameViewPanel(EditorPanel):
         self._fit_mode = True
         self._commit_view_state(before, "Fit Game View")
 
-    @staticmethod
-    def _fit_into_region(src_w: int, src_h: int, region_w: float, region_h: float, *, point_filter=False):
-        if src_w <= 0 or src_h <= 0 or region_w <= 0 or region_h <= 0:
-            return 0.0, 0.0
-        scale = min(region_w / float(src_w), region_h / float(src_h))
-        if point_filter and scale >= 1.0:
-            scale = float(int(scale))
-        return float(src_w) * scale, float(src_h) * scale
+    def _preview_rect(self, sample, region_w, region_h, zoom):
+        # Size the image that's actually being presented, including during
+        # handoff to another resolution. Zoom never changes the render target.
+        if zoom is None:
+            zoom = min(region_w / sample.width, region_h / sample.height)
+            if self._render_output['filter'] == 'nearest' and zoom >= 1.0:
+                zoom = float(int(zoom))
+        width, height = sample.width * zoom, sample.height * zoom
+        # Negative padding would put the top or left edge outside the scroll range.
+        return max(0., (region_w - width) * .5), max(0., (region_h - height) * .5), width, height
 
     # ------------------------------------------------------------------
     # EditorPanel hooks
@@ -520,17 +522,17 @@ class GameViewPanel(EditorPanel):
         stats_width = max(54.0 * dpi, ctx.calc_text_width(stats_label) + 18.0 * dpi)
         self._render_resolution_toolbar(ctx, dpi)
         if self._world_view.layout == 0:
-            target_w, target_h, fit_scale = self._render_scale_toolbar(ctx, dpi, stats_width)
+            target_w, target_h, zoom = self._render_scale_toolbar(ctx, dpi, stats_width)
         else:
             target_w, target_h = self._current_target_resolution()
-            fit_scale = 1.0
+            zoom = None
         self._render_statistics_button(ctx, dpi, stats_label, stats_width)
         stats_right = ctx.get_item_rect_max_x()
         # Keep the viewport close to the controls. ``NewLine`` after a row
         # that already used SameLine reserves another full row in ImGui.
         ctx.spacing()
 
-        self._render_game_viewport(ctx, target_w, target_h, fit_scale, world_rows=world_rows,
+        self._render_game_viewport(ctx, target_w, target_h, zoom, world_rows=world_rows,
                                    dpi=dpi, stats_right=stats_right)
 
     def _render_resolution_toolbar(self, ctx, dpi: float):
@@ -574,24 +576,13 @@ class GameViewPanel(EditorPanel):
     def _render_scale_toolbar(self, ctx, dpi: float, stats_width=0.0):
         """Scale slider, percentage label, and Fit button.
 
-        Returns ``(target_w, target_h, fit_scale)``.
+        Return the requested pixels and manual zoom. Fit uses the final child bounds.
         """
         target_w, target_h = self._current_target_resolution()
         if self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX:
             ctx.same_line(0, 12.0 * dpi)
             ctx.label(f"{target_w}\u00d7{target_h}" if target_w > 0 and target_h > 0 else "\u2014")
-            return target_w, target_h, 1.0
-
-        avail_width = ctx.get_content_region_avail_width()
-        avail_height = ctx.get_content_region_avail_height()
-
-        fit_scale = 1.0
-        if target_w > 0 and target_h > 0 and avail_width > 0 and avail_height > 0:
-            fit_scale = min(avail_width / float(target_w), avail_height / float(target_h))
-            fit_scale = max(0.01, fit_scale)
-
-        if self._fit_mode:
-            self._display_scale = fit_scale
+            return target_w, target_h, None
 
         scale_label_w, _ = ctx.calc_text_size("200%")
         fit_label = t("game_view.fit")
@@ -600,18 +591,18 @@ class GameViewPanel(EditorPanel):
         compact_slider = min(230.0 * dpi, ctx.get_window_width() - previous_right
                              - scale_label_w - fit_w - stats_width - 40.0 * dpi)
         if compact_slider < 56.0 * dpi:
-            return target_w, target_h, fit_scale
+            return target_w, target_h, None if self._fit_mode else self._display_scale
         ctx.same_line(0, 12.0 * dpi)
         scale_label_x = ctx.get_cursor_pos_x()
         ctx.label(f"{round(self._display_scale * 100)}%")
         ctx.same_line(scale_label_x + scale_label_w + 4.0 * dpi)
         ctx.set_next_item_width(compact_slider)
         scale_before = self._capture_view_state()
-        old_scale = self._display_scale
+        old_scale = max(0.10, min(2.0, self._display_scale))
         new_scale = round(IGUI.slider_float(ctx, "##Scale", old_scale, 0.10, 2.0, format="%.2f"), 3)
-        scale_changed = abs(old_scale - new_scale) > 0.001
-        self._display_scale = new_scale
+        scale_changed = round(old_scale, 3) != new_scale
         if scale_changed:
+            self._display_scale = new_scale
             self._fit_mode = False
         self._track_continuous_view_edit(
             ctx,
@@ -632,7 +623,7 @@ class GameViewPanel(EditorPanel):
         ctx.pop_style_var(1)
         ctx.pop_style_color(4)
 
-        return target_w, target_h, fit_scale
+        return target_w, target_h, None if self._fit_mode else self._display_scale
 
     def _render_statistics_button(self, ctx, dpi, label, width):
         x = max(0.0, ctx.get_window_width() - width - 10.0 * dpi)
@@ -793,7 +784,7 @@ class GameViewPanel(EditorPanel):
             native._set_world_game_view(*routing)
             self._published_game_routing = routing
 
-    def _draw_retained_presentation(self, ctx, samples, width, height, start_x, start_y):
+    def _draw_retained_presentation(self, ctx, samples, width, height, start_x, start_y, zoom):
         if width <= 0 or height <= 0:
             return
         cell_w, cell_h, gap, label, columns = self._viewport_cells(ctx, len(samples), width, height)
@@ -804,10 +795,9 @@ class GameViewPanel(EditorPanel):
             ctx.set_cursor_pos_y(y)
             if label:
                 ctx.label(f'World {ordinal}')
-            draw_w, draw_h = self._fit_into_region(sample.width, sample.height, cell_w, cell_h,
-                                                 point_filter=self._render_output['filter'] == 'nearest')
-            ctx.set_cursor_pos_x(x + (cell_w - draw_w) * .5)
-            ctx.set_cursor_pos_y(y + label + (cell_h - draw_h) * .5)
+            pad_x, pad_y, draw_w, draw_h = self._preview_rect(sample, cell_w, cell_h, zoom if len(samples) == 1 else None)
+            ctx.set_cursor_pos_x(x + pad_x)
+            ctx.set_cursor_pos_y(y + label + pad_y)
             # Freeze the acquired sample, not a live descriptor retargeted to a new World.
             ctx.image(self._engine._game_screen_image(sample), float(draw_w), float(draw_h), 0., 0., 1., 1.)
 
@@ -827,7 +817,7 @@ class GameViewPanel(EditorPanel):
                     and sample.active_scene_id == scene.world_id
                     and sample.active_scene_revision == scene.temporal_discontinuity_revision)
 
-    def _render_game_viewport(self, ctx, target_w, target_h, fit_scale, *, world_rows, dpi=1.0, stats_right=0.0):
+    def _render_game_viewport(self, ctx, target_w, target_h, zoom, *, world_rows, dpi=1.0, stats_right=0.0):
         all_rows = world_rows
         ordinals = self._world_view.ordinals
         rows = tuple(row for row in all_rows if row[3] and row[1] in ('ready','preparing'))
@@ -850,7 +840,8 @@ class GameViewPanel(EditorPanel):
         native = _NativeInputManager.instance()
         held = any(native.get_mouse_button(button) for button in range(3))
         self._game_viewport_presented = False
-        visible = ctx.begin_child('##GameViewportRegion', 0, 0, False)
+        flags = ImGuiWindowFlags.HorizontalScrollbar if zoom is not None else ImGuiWindowFlags.NoScrollbar
+        visible = ctx.begin_child('##GameViewportRegion', 0, 0, False, flags | ImGuiWindowFlags.NoScrollWithMouse)
         try:
             if not visible:
                 self._release_game_screens(keep_last_image=True)
@@ -905,7 +896,7 @@ class GameViewPanel(EditorPanel):
                 if ready_worlds and len(worlds_without_cameras) == len(ready_worlds):
                     ctx.label(t('game_view.no_camera'))
                 elif retained:
-                    self._draw_retained_presentation(ctx, retained, avail_w, avail_h, start_x, start_y)
+                    self._draw_retained_presentation(ctx, retained, avail_w, avail_h, start_x, start_y, zoom)
                 elif editing and not errors:
                     ctx.label(t('game_view.waiting_image'))
                 for error in dict.fromkeys(errors):
@@ -932,7 +923,7 @@ class GameViewPanel(EditorPanel):
                     if state == 'preparing' and single_world and self._hidden_screen_sample is not None:
                         previous = self._hidden_screen_sample
                         self._draw_retained_presentation(
-                            ctx, ((previous.world_id, ordinals[world], previous),), avail_w, avail_h, start_x, start_y)
+                            ctx, ((previous.world_id, ordinals[world], previous),), avail_w, avail_h, start_x, start_y, zoom)
                     if state != 'ready' or cell_w <= 0 or image_h <= 0:
                         if editing and state == 'preparing' and not error:
                             pending_images.append((world, 'preparing'))
@@ -976,9 +967,8 @@ class GameViewPanel(EditorPanel):
                         texture = self._engine._game_screen_live_image(world)
                         if not showing_previous:
                             self._screen_extents[world] = (sample_width, sample_height)
-                    draw_w,draw_h = self._fit_into_region(sample_width,sample_height,cell_w,image_h,
-                        point_filter=self._render_output['filter'] == 'nearest')
-                    image_x,image_y = x+(cell_w-draw_w)*.5,y+label_h+(image_h-draw_h)*.5
+                    pad_x, pad_y, draw_w, draw_h = self._preview_rect(sample, cell_w, image_h, zoom)
+                    image_x, image_y = x + pad_x, y + label_h + pad_y
                     ctx.set_cursor_pos_x(image_x); ctx.set_cursor_pos_y(image_y)
                     ctx.image(texture,float(draw_w),float(draw_h),0.,0.,1.,1.)
                     if status['error']:
@@ -1042,6 +1032,7 @@ class GameViewPanel(EditorPanel):
         self._last_game_width, self._last_game_height = width, height
         if self._selected_resolution_idx == self._AUTO_RESOLUTION_INDEX:
             self._auto_resolution = (width, height)
+        if single_world and zoom is None:
             self._display_scale = min(rect[2] / width, rect[3] / height)
         self._route_game_input(ctx,width,height,clicked)
         Input.set_game_viewport_origin(rect[0],rect[1])
