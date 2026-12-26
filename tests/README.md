@@ -125,6 +125,18 @@ CTest runs native C++ tests. Hosted desktop CI also runs the software Vulkan gat
 and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
+Hosted Windows and Linux jobs configure `-DINFERNUX_SOFTWARE_VULKAN_TESTS=ON`.
+CPU rasterization gets twice the render time and an extra 30 seconds for
+process startup and shutdown. This only affects Vulkan correctness tests.
+Hardware runs use the original limits by default. Both paths require the same
+rendered work, pixel checks and resource retirement.
+
+`infernux.gpu_upload` services previews on every owner callback but counts
+only Scene graph executions toward its 240-frame bound. It checks the bound
+texture's resident GPU version before switching the material and waits for
+the hot-reloaded version before forcing eviction. A separate wall-clock
+deadline catches a renderer that never executes the graph.
+
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
 change journal. Each cycle waits for the Scene render graph to execute after
 activation and before Play. The fixture has no Game camera and owner callbacks
@@ -133,7 +145,7 @@ Worlds immediately. The fixture waits for their deferred disposal before
 unloading the authoring scene, collects cyclic proxies once per unload, then
 checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
 material descriptors before sampling memory. Each drain has a five-second
-limit within the 90-second CTest timeout.
+limit. CTest allows 90 seconds on hardware or 210 seconds on software Vulkan.
 
 `infernux.render_graph_compute_indirect` attempts a second particle submission
 before recording the first burst after reset. The scheduler must preserve the

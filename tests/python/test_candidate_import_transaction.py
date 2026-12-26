@@ -44,6 +44,29 @@ def _broker(assets: Path, name: str, source: str) -> CandidateImportTransaction:
     return broker
 
 
+def test_registered_namespace_does_not_import_or_validate_unrequested_siblings(candidate_project, monkeypatch):
+    scripts = candidate_project / "isolated_scripts"
+    scripts.mkdir()
+    helper = scripts / "helper.py"
+    helper.write_text("VALUE = 7\n", encoding="utf-8")
+    sibling = types.ModuleType("isolated_scripts.stale")
+    renamed = scripts / "renamed.py"
+    renamed.touch()
+    sibling.__file__ = str(renamed)
+    monkeypatch.setitem(sys.modules, sibling.__name__, sibling)
+    broker = _broker(candidate_project, "isolated_consumer", "import isolated_scripts.helper as helper\n")
+    broker.register("isolated_scripts.helper", str(helper))
+    try:
+        assert broker.load("isolated_consumer").helper.VALUE == 7
+        assert [Path(p) for p in broker.module_for("isolated_scripts").__path__] == [scripts]
+        # The existing path/name check must still apply to an actual import.
+        with pytest.raises(CandidateImportError, match="path/name mismatch"):
+            broker.load(sibling.__name__)
+        assert sys.modules[sibling.__name__] is sibling
+    finally:
+        broker.rollback()
+
+
 def test_candidate_policy_allows_enum_member_names_that_shadow_imports():
     from infernux.engine.script_candidate_policy import analyze_script_candidate
 

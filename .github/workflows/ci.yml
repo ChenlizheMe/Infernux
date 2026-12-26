@@ -193,6 +193,7 @@ jobs:
           conda activate infernux
           $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
           cmake --preset windows-msvc-release `
+            -DINFERNUX_SOFTWARE_VULKAN_TESTS=ON `
             -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON
 
       - name: Provide pinned software Vulkan for build and tests
@@ -352,6 +353,7 @@ jobs:
         run: |
           conda activate infernux
           cmake --preset linux-clang-release \
+            -DINFERNUX_SOFTWARE_VULKAN_TESTS=ON \
             -DINFERNUX_REFRESH_EDITOR_PLUGIN_RESOURCES=OFF -DINFERNUX_REQUIRE_CLEAN_WHEEL_SOURCE=ON
 
       - name: Build Linux editor and native tests
