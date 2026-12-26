@@ -694,6 +694,7 @@ class GlobalSelectionCommand(UndoCommand):
     """Record a typed selection transition without replay side effects."""
 
     marks_dirty: bool = False
+    separates_history: bool = True
 
     def __init__(self, old_snapshot, new_snapshot, description: str = ""):
         from infernux.engine.interaction import SelectionSnapshot

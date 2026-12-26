@@ -70,6 +70,10 @@ extending a real workflow over another default snapshot or mock-only matrix.
 The current API and file formats are authoritative; historical migrations do not
 need a parallel test suite.
 
+`tests/python/test_editor_interaction_selection.py` checks that single- and
+multi-object Transform edits, deselection and tab switches undo and redo
+independently, including a pending edit committed by the click that clears selection.
+
 Plugin startup source ownership and canonical-path reuse are checked without
 an Editor window by `tests/isolated/test_startup_source_ownership.py`; source
 retirement remains covered by `tests/isolated/test_script_domain_relocation.py`.
