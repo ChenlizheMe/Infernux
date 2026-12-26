@@ -5,6 +5,7 @@
 
 #include "VkHandle.h"
 #include "AsyncTransferContext.h"
+#include "VkDescriptorManager.h"
 #include <algorithm>
 #include <cstring>
 #include <shared_mutex>
@@ -559,4 +560,127 @@ void VkSamplerHandle::Destroy() noexcept
 }
 
 } // namespace vk
+
+MaterialUboBufferPool::MaterialUboBufferPool(VmaAllocator vma) noexcept : allocator(vma)
+{
+}
+
+MaterialUboBufferPool::~MaterialUboBufferPool()
+{
+    Shutdown();
+}
+
+bool MaterialUboBufferPool::TryAcquire(uint32_t size, PooledMaterialUboAllocation &out) noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!active)
+        return false;
+    const auto found = freeBySize.find(size);
+    if (found == freeBySize.end() || found->second.empty())
+        return false;
+    out = found->second.back();
+    found->second.pop_back();
+    totalPooledBytes -= out.size;
+    return true;
+}
+
+void MaterialUboBufferPool::Release(PooledMaterialUboAllocation alloc) noexcept
+{
+    if (alloc.buffer == VK_NULL_HANDLE || allocator == VK_NULL_HANDLE)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active && totalPooledBytes + alloc.size <= kMaxTotalPooledBytes) {
+            auto &bucket = freeBySize[alloc.size];
+            if (bucket.size() < kMaxBuffersPerSizeBucket) {
+                totalPooledBytes += alloc.size;
+                bucket.push_back(alloc);
+                return;
+            }
+        }
+    }
+    vmaDestroyBuffer(allocator, alloc.buffer, alloc.allocation);
+}
+
+void MaterialUboBufferPool::Flush() noexcept
+{
+    std::unordered_map<uint32_t, std::vector<PooledMaterialUboAllocation>> drained;
+    VmaAllocator vma = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        vma = allocator;
+        drained.swap(freeBySize);
+        totalPooledBytes = 0;
+    }
+    if (vma == VK_NULL_HANDLE)
+        return;
+    for (auto &[size, bucket] : drained) {
+        (void)size;
+        for (const auto &alloc : bucket) {
+            if (alloc.buffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(vma, alloc.buffer, alloc.allocation);
+        }
+    }
+}
+
+void MaterialUboBufferPool::Shutdown() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        active = false;
+    }
+    Flush();
+}
+
+bool MaterialUboBufferPool::AcquireOrCreate(const std::shared_ptr<MaterialUboBufferPool> &pool,
+                                            VmaAllocator fallbackAllocator, uint32_t size, VkBuffer &outBuffer,
+                                            VmaAllocation &outAllocation, void *&outMappedData)
+{
+    PooledMaterialUboAllocation recycled{};
+    if (pool && pool->TryAcquire(size, recycled)) {
+        outBuffer = recycled.buffer;
+        outAllocation = recycled.allocation;
+        outMappedData = recycled.mappedData;
+        std::memset(outMappedData, 0, size);
+        return true;
+    }
+
+    VkBufferCreateInfo bufferInfo{};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = size;
+    bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo allocCreateInfo{};
+    allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    allocCreateInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    allocCreateInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    VmaAllocationInfo allocInfo{};
+    const VkResult result =
+        vmaCreateBuffer(fallbackAllocator, &bufferInfo, &allocCreateInfo, &outBuffer, &outAllocation, &allocInfo);
+    if (result != VK_SUCCESS) {
+        INXLOG_ERROR("Failed to create material UBO buffer via VMA");
+        return false;
+    }
+    outMappedData = allocInfo.pMappedData;
+    std::memset(outMappedData, 0, size);
+    return true;
+}
+
+void MaterialUboBufferPool::ReleaseOrDestroy(const std::shared_ptr<MaterialUboBufferPool> &pool,
+                                             VmaAllocator fallbackAllocator, VkBuffer &buffer,
+                                             VmaAllocation &allocation, void *&mappedData, uint32_t size) noexcept
+{
+    if (buffer != VK_NULL_HANDLE && fallbackAllocator != VK_NULL_HANDLE) {
+        if (pool)
+            pool->Release({buffer, allocation, mappedData, size});
+        else
+            vmaDestroyBuffer(fallbackAllocator, buffer, allocation);
+    }
+    mappedData = nullptr;
+    buffer = VK_NULL_HANDLE;
+    allocation = VK_NULL_HANDLE;
+}
+
 } // namespace infernux

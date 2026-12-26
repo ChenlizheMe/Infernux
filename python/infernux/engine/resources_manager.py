@@ -3093,25 +3093,26 @@ class ResourcesManager:
         self._engine.request_full_speed_frame()
         return True
 
-    def process_pending_reloads(self, *, force: bool = False) -> int:
+    def process_pending_reloads(self, *, force: bool = False, _skip_persistence_poll: bool = False) -> int:
         """Commit worker artifacts and asset events on the main thread."""
         # Settle completed DocumentStore writes so `durable_file_state`
         # and the self-write history are current before processing delayed
         # OS file-watcher notification is evaluated (fixes frame-order inversion).
-        try:
-            from infernux.application import Application
+        if not _skip_persistence_poll:
+            try:
+                from infernux.application import Application
 
-            if not Application.is_player():
-                from infernux.core.assets import AssetManager
-                from infernux.engine.interaction import DocumentRegistry, EditorInteractionCore
+                if not Application.is_player():
+                    from infernux.core.assets import AssetManager
+                    from infernux.engine.interaction import DocumentRegistry, EditorInteractionCore
 
-                AssetManager.poll_pending_asset_writes()
-                if EditorInteractionCore.instance() is not None:
-                    DocumentRegistry.instance().process_pending_saves()
-        except Exception as exc:
-            from infernux.debug import Debug
+                    AssetManager.poll_pending_asset_writes()
+                    if EditorInteractionCore.instance() is not None:
+                        DocumentRegistry.instance().process_pending_saves()
+            except Exception as exc:
+                from infernux.debug import Debug
 
-            Debug.log_suppressed("ResourcesManager.process_pending_reloads.saves", exc)
+                Debug.log_suppressed("ResourcesManager.process_pending_reloads.saves", exc)
         if self._engine_source_scopes is not None:
             try:
                 self._engine_source_scopes.submit_pending()

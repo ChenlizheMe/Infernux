@@ -709,22 +709,33 @@ class Engine(RuntimeWorldHost):
         # before polling the watcher so delayed self-write notifications
         # observe the current durable file state and self-write history.
         if not _PLAYER_MODE:
-            from infernux.core.assets import AssetManager as _AssetManager
-            from infernux.engine.interaction import DocumentRegistry as _DocumentRegistry
+            asset_mgr = getattr(self, "_cached_asset_manager_cls", None)
+            doc_reg_cls = getattr(self, "_cached_doc_registry_cls", None)
+            if asset_mgr is None or doc_reg_cls is None:
+                from infernux.core.assets import AssetManager as asset_mgr
+                from infernux.engine.interaction import DocumentRegistry as doc_reg_cls
+
+                self._cached_asset_manager_cls = asset_mgr
+                self._cached_doc_registry_cls = doc_reg_cls
 
             if not is_playing and (pmm is None or pmm.is_edit_mode):
                 self._flush_pending_material_saves()
-                _AssetManager.flush_scheduled_saves()
-            _AssetManager.poll_pending_asset_writes()
-            _DocumentRegistry.instance().process_pending_saves()
-            _DocumentRegistry.instance().process_deferred_saves()
+                asset_mgr.flush_scheduled_saves()
+            asset_mgr.poll_pending_asset_writes()
+            doc_reg = doc_reg_cls.instance()
+            doc_reg.process_pending_saves()
+            doc_reg.process_deferred_saves()
 
         # Process pending script reloads on the main thread, but throttle polling.
         rm = self._resources_manager
         if rm and current_time >= self._next_reload_poll_time and not (pmm and pmm.is_restoring):
-            from infernux.lib import SceneManager, _Infernux
-            with _Infernux._RuntimeWorldScope(SceneManager.instance()._authoring_runtime_world_id):
-                rm.process_pending_reloads()
+            world_scope_cls = getattr(self, "_cached_runtime_world_scope_cls", None)
+            if world_scope_cls is None:
+                from infernux.lib import _Infernux
+                world_scope_cls = _Infernux._RuntimeWorldScope
+                self._cached_runtime_world_scope_cls = world_scope_cls
+            with world_scope_cls(self._runtime_scene_manager._authoring_runtime_world_id):
+                rm.process_pending_reloads(_skip_persistence_poll=not _PLAYER_MODE)
             if pmm is not None and (pmm.is_paused or pmm.is_edit_mode):
                 from infernux.components.particle_system import ParticleSystem
 
@@ -735,19 +746,17 @@ class Engine(RuntimeWorldHost):
         # callers use the same native clock without a Python timing hook.
         if player_runtime is not None:
             player_runtime.prepare_frame()
-            if player_runtime.is_playing:
-                self._tick_runtime_acceptance(delta_time)
-            else:
-                RuntimeAcceptance, _ = _runtime_acceptance_services()
-                if RuntimeAcceptance.is_active():
-                    RuntimeAcceptance.reset()
+            is_playing = player_runtime.is_playing
         elif is_playing:
             pmm.prepare_frame()
+
+        # Completed sessions are no longer active but still have an exit status to consume.
+        if is_playing:
             self._tick_runtime_acceptance(delta_time)
         else:
-            RuntimeAcceptance, _ = _runtime_acceptance_services()
-            if RuntimeAcceptance.is_active():
-                RuntimeAcceptance.reset()
+            acceptance_cls, _ = _runtime_acceptance_services()
+            if acceptance_cls.is_active():
+                acceptance_cls.reset()
 
         return delta_time
 

@@ -82,6 +82,60 @@ def _prepare_authoring_screen_materials(scene, native_engine) -> None:
     native_engine._prepare_authoring_screen_materials(sorted(materials))
 
 
+def _collect_nested_texture_ref_guids(values, out: set[str], texture_ref_cls, *, depth: int = 2) -> None:
+    for item in values:
+        if isinstance(item, texture_ref_cls):
+            guid = item.guid
+            if guid:
+                out.add(str(guid))
+        elif depth > 0:
+            if isinstance(item, dict) and len(item) <= 256:
+                _collect_nested_texture_ref_guids(item.values(), out, texture_ref_cls, depth=depth - 1)
+            elif isinstance(item, (tuple, list, set, frozenset)) and len(item) <= 256:
+                _collect_nested_texture_ref_guids(item, out, texture_ref_cls, depth=depth - 1)
+
+
+def _filter_resolvable_texture_guids(engine, candidates: set[str], out: set[str]) -> None:
+    if not candidates:
+        return
+    get_adb = getattr(engine, "get_asset_database", None)
+    adb = get_adb() if callable(get_adb) else None
+    get_path = getattr(adb, "get_path_from_guid", None) if adb is not None else None
+    if not callable(get_path):
+        return
+    get_err = getattr(adb, "get_import_error", None)
+    for guid in candidates:
+        if guid in out:
+            continue
+        if get_path(guid) and (not callable(get_err) or not get_err(guid)):
+            out.add(guid)
+
+
+def _collect_project_module_texture_ref_guids(engine, out: set[str], texture_ref_cls) -> None:
+    import os
+    import sys
+    from infernux.engine.project_context import get_project_root
+
+    project_root = get_project_root()
+    if not project_root:
+        return
+    root_norm = os.path.normcase(os.path.abspath(project_root))
+    root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    candidates: set[str] = set()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str) or not mod_file:
+            continue
+        try:
+            norm_file = os.path.normcase(os.path.abspath(mod_file))
+        except OSError:
+            continue
+        if not norm_file.startswith(root_prefix):
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if isinstance(mod_dict, dict):
+            _collect_nested_texture_ref_guids(mod_dict.values(), candidates, texture_ref_cls, depth=2)
+    _filter_resolvable_texture_guids(engine, candidates, out)
 
 
 def prepare_world_ui_assets(engine, world_id: int) -> None:
@@ -173,17 +227,26 @@ def prepare_world_ui_assets(engine, world_id: int) -> None:
                                 mat_tex = str(nat_mat.get_texture("albedo_map") or "")
                                 if mat_tex:
                                     texture_guids.add(mat_tex)
-                    tex_field = (
-                        type(element).texture
-                        if isinstance(element, UIImage)
-                        else type(element).background_texture
-                        if isinstance(element, UIButton)
-                        else None
-                    )
-                    if tex_field is not None:
+                    if isinstance(element, UIImage):
+                        tex_fields = (type(element).texture,)
+                    elif isinstance(element, UIButton):
+                        tex_fields = tuple(
+                            field
+                            for attr in ("background_texture", "hover_texture", "pressed_texture", "disabled_texture")
+                            if (field := getattr(type(element), attr, None)) is not None
+                        )
+                    else:
+                        tex_fields = ()
+                    for tex_field in tex_fields:
                         tex_ref = tex_field.get_raw(element)
                         if isinstance(tex_ref, TextureRef) and tex_ref.guid:
                             texture_guids.add(str(tex_ref.guid))
+                    if isinstance(element, InxUIScreenComponent):
+                        elem_dict = getattr(element, "__dict__", None)
+                        if isinstance(elem_dict, dict):
+                            elem_candidates: set[str] = set()
+                            _collect_nested_texture_ref_guids(elem_dict.values(), elem_candidates, TextureRef)
+                            _filter_resolvable_texture_guids(engine, elem_candidates, texture_guids)
                     if renderer is not None and callable(getattr(element, "resolve_text_layout", None)):
                         _resolve_text_layout(element, renderer.measure_text, text_scale)
                         raw_text = getattr(element, "text", None)
@@ -199,6 +262,7 @@ def prepare_world_ui_assets(engine, world_id: int) -> None:
                         for scale in text_scales:
                             key = max(1.0, font_size * scale), font_path, fallbacks
                             scaled_labels.setdefault(key, {})[raw_text] = None
+        _collect_project_module_texture_ref_guids(engine, texture_guids, TextureRef)
         if renderer is not None and scaled_labels:
             # Reserve atlas space for the text each face and size actually draws.
             # Text produced later by scripts loads through normal UI submission.
@@ -1200,8 +1264,12 @@ class RuntimeScreenUISubmission:
                 return False
 
         get_texture_id = texture_cache.get_bound(engine)
-        self._submit_prepared_elements(world_elements, prepared_canvases, renderer, get_texture_id, packets,
-                                       output_size, camera_size, canvas_revision, prepared_pose_reads)
+        texture_cache.begin_submission_pass(engine)
+        try:
+            self._submit_prepared_elements(world_elements, prepared_canvases, renderer, get_texture_id, packets,
+                                           output_size, camera_size, canvas_revision, prepared_pose_reads)
+        finally:
+            texture_cache.end_submission_pass()
         if capture_key is not None:
             packets.seal_capture()
         if not force:

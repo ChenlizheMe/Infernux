@@ -123,6 +123,11 @@ class RenderStackPipeline(RenderPipeline):
         if inst is not None:
             return inst
 
+        # Spawning or destroying objects advances structure_version. Without
+        # any bound candidate, a rescan of every GameObject cannot find one.
+        if not RenderStack.has_bound_candidate(scene):
+            return None
+
         # Fast path: use cached scan result if structure hasn't changed
         scene_key = _scene_cache_key(scene)
         ver = scene.structure_version

@@ -416,17 +416,23 @@ def test_gpu_batched_topology_failure_releases_every_member(parallel_physics_wor
     fields = ("position", "linear_velocity")
     with monkeypatch.context() as invalid_configuration:
         invalid_configuration.setattr(EngineConfig.get(), "physics_time_before_sleep", 0.0)
+        # Unedited rows remain readable from the last publication. Only a
+        # request including the changed rows needs the shared candidate.
+        published = Physics.get_rigidbody_states([first_bodies[0], second_bodies[0]], fields=fields)
+        assert tuple(published["position"][:, 0]) == pytest.approx((dt, 2 * dt), abs=1e-5)
         with pytest.raises((ValueError, RuntimeError), match="sleep requires positive quiet time"):
-            Physics.get_rigidbody_states([first_bodies[0], second_bodies[0]], fields=fields)
+            Physics.get_rigidbody_states([first_bodies[-1], second_bodies[-1]], fields=fields)
         assert clock(first) == first_before
         assert clock(second) == second_before
 
     # The first failed member must not leave its sibling holding the failed
     # shared candidate. Query that second world alone before touching the first.
-    second_state = Physics.get_rigidbody_states([second_bodies[0]], fields=fields)
+    second_state = Physics.get_rigidbody_states(second_bodies, fields=(*fields, "inverse_mass"))
+    assert second_state["inverse_mass"][-1] == pytest.approx(.5)
     assert tuple(second_state["position"][0]) == pytest.approx((2 * dt, 10, 0), abs=1e-5)
     assert tuple(second_state["linear_velocity"][0]) == pytest.approx((2, 0, 0), abs=1e-5)
-    first_state = Physics.get_rigidbody_states([first_bodies[0]], fields=fields)
+    first_state = Physics.get_rigidbody_states(first_bodies, fields=(*fields, "inverse_mass"))
+    assert first_state["inverse_mass"][-1] == pytest.approx(.5)
     assert tuple(first_state["position"][0]) == pytest.approx((dt, 10, 0), abs=1e-5)
     assert tuple(first_state["linear_velocity"][0]) == pytest.approx((1, 0, 0), abs=1e-5)
     assert first_handle.state == second_handle.state == "ready"

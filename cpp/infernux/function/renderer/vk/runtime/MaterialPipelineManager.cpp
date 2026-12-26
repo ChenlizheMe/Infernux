@@ -66,7 +66,7 @@ void MaterialPipelineManager::Initialize(vk::VkDeviceContext &context, VkFormat 
                                          VkSampleCountFlagBits sampleCount, ShaderProgramCache &shaderProgramCache,
                                          GpuRetirementQueue *deletionQueue)
 {
-    ++m_publicationGeneration;
+    AdvancePipelinePublicationGeneration();
     m_device = context.GetDevice();
     m_rhiDevice = &context.GetRhiDevice();
     m_allocator = context.GetVmaAllocator();
@@ -99,7 +99,7 @@ void MaterialPipelineManager::Shutdown(bool skipWaitIdle)
         return;
     }
 
-    ++m_publicationGeneration;
+    AdvancePipelinePublicationGeneration();
 
     if (!skipWaitIdle) {
         vkDeviceWaitIdle(m_device);
@@ -255,7 +255,7 @@ bool MaterialPipelineManager::ReconfigureSampleCount(VkSampleCountFlagBits sampl
     for (VkPipeline pipeline : retiredPipelines)
         RetirePipelineIfUnreferenced(pipeline, true);
 
-    ++m_publicationGeneration;
+    AdvancePipelinePublicationGeneration();
 
     return true;
 }
@@ -596,10 +596,11 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
 
     // Commit only after the full replacement is valid. Semantic pass entries
     // borrow Forward set 0 and are invalidated at this same commit point.
-    const uint64_t generationBeforeRemove = m_publicationGeneration;
+    const bool replacingExisting = (it != m_renderDataMap.end());
+    const uint64_t pipelineGenBeforeRemove = m_pipelinePublicationGeneration;
     RemovePassRenderData(name);
-    if (m_publicationGeneration == generationBeforeRemove)
-        ++m_publicationGeneration;
+    if (replacingExisting && m_pipelinePublicationGeneration == pipelineGenBeforeRemove)
+        AdvancePipelinePublicationGeneration();
     m_failedForwardPipelineHashes.erase(name);
     material->ClearPipelineDirty();
 
@@ -1018,7 +1019,7 @@ void MaterialPipelineManager::InvalidateAllMaterialPipelines()
     // MarkPipelineDirty is intentionally a material-local flag and does not
     // change InxMaterial::GetVersion(). Publish a manager generation as well so
     // renderer-side resolved-pass caches cannot reuse the old pipeline.
-    ++m_publicationGeneration;
+    AdvancePipelinePublicationGeneration();
     (void)count;
 }
 
@@ -1039,7 +1040,7 @@ void MaterialPipelineManager::RemovePassRenderData(const std::string &materialKe
     for (auto pipeline : pipelines)
         RetirePipelineIfUnreferenced(pipeline);
     if (removed)
-        ++m_publicationGeneration;
+        AdvancePipelinePublicationGeneration();
 }
 
 void MaterialPipelineManager::RemoveAllPassRenderData()
@@ -1055,7 +1056,7 @@ void MaterialPipelineManager::RemoveAllPassRenderData()
     for (auto pipeline : pipelines)
         RetirePipelineIfUnreferenced(pipeline);
     if (!pipelines.empty())
-        ++m_publicationGeneration;
+        AdvancePipelinePublicationGeneration();
 }
 
 void MaterialPipelineManager::DestroyCachedPipeline(size_t hash)
@@ -1093,7 +1094,7 @@ void MaterialPipelineManager::DestroyCachedPipeline(size_t hash)
             }
         }
         if (invalidated)
-            ++m_publicationGeneration;
+            AdvancePipelinePublicationGeneration();
 
         if (m_deletionQueue) {
             const auto device = m_device;
@@ -1188,7 +1189,7 @@ void MaterialPipelineManager::RemoveRenderData(const std::string &materialName)
     const auto forwardPipeline = it->second ? it->second->pipeline : decltype(m_pipelineCache)::mapped_type{};
     m_renderDataMap.erase(it);
     RetirePipelineIfUnreferenced(forwardPipeline);
-    ++m_publicationGeneration;
+    AdvancePipelinePublicationGeneration();
 }
 
 size_t MaterialPipelineManager::CollectUnusedRenderData()
@@ -1211,7 +1212,7 @@ size_t MaterialPipelineManager::CollectUnusedRenderData()
             ++internalReferences[data->material.get()];
     }
 
-    std::vector<std::string> unused;
+    std::unordered_set<std::string> unused;
     unused.reserve(m_renderDataMap.size());
     for (const auto &[name, data] : m_renderDataMap) {
         if (!data || !data->material || data.get() == m_defaultRenderData)
@@ -1222,10 +1223,67 @@ size_t MaterialPipelineManager::CollectUnusedRenderData()
         const auto internal = internalReferences.find(data->material.get());
         const size_t internalCount = internal == internalReferences.end() ? 0u : internal->second;
         if (data->material.use_count() <= internalCount)
-            unused.push_back(name);
+            unused.insert(name);
     }
-    for (const auto &name : unused)
-        RemoveRenderData(name);
+    if (unused.empty())
+        return 0;
+
+    std::unordered_set<VkPipeline> candidatePipelines;
+    candidatePipelines.reserve(unused.size() * 2);
+    for (auto it = m_passRenderDataMap.begin(); it != m_passRenderDataMap.end();) {
+        if (unused.count(it->first.materialKey) != 0) {
+            if (it->second && it->second->pipeline != VK_NULL_HANDLE)
+                candidatePipelines.insert(it->second->pipeline);
+            it = m_passRenderDataMap.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (const auto &name : unused) {
+        m_failedForwardPipelineHashes.erase(name);
+        m_descriptorManager.RemoveDescriptorSet(name);
+        const auto it = m_renderDataMap.find(name);
+        if (it != m_renderDataMap.end()) {
+            if (it->second && it->second->pipeline != VK_NULL_HANDLE)
+                candidatePipelines.insert(it->second->pipeline);
+            m_renderDataMap.erase(it);
+        }
+    }
+
+    if (!candidatePipelines.empty()) {
+        std::unordered_set<VkPipeline> livePipelines;
+        livePipelines.reserve(m_renderDataMap.size() + m_passRenderDataMap.size());
+        for (const auto &[name, data] : m_renderDataMap) {
+            (void)name;
+            if (data && data->pipeline != VK_NULL_HANDLE)
+                livePipelines.insert(data->pipeline);
+        }
+        for (const auto &[key, data] : m_passRenderDataMap) {
+            (void)key;
+            if (data && data->pipeline != VK_NULL_HANDLE)
+                livePipelines.insert(data->pipeline);
+        }
+
+        std::vector<size_t> hashesToDestroy;
+        for (const auto &[hash, cached] : m_pipelineCache) {
+            if (!cached || candidatePipelines.count(cached) == 0 || livePipelines.count(cached) != 0)
+                continue;
+            const auto progIt = m_pipelinePrograms.find(hash);
+            const bool canRetain = m_deletionQueue != nullptr && progIt != m_pipelinePrograms.end() && progIt->second &&
+                                   progIt->second->GetDomain() == ShaderProgramDomain::Mesh;
+            if (!canRetain) {
+                hashesToDestroy.push_back(hash);
+            } else {
+                TouchCachedPipeline(hash);
+                m_unreferencedPipelineOrder.push_back(hash);
+            }
+        }
+        for (const size_t hash : hashesToDestroy)
+            DestroyCachedPipeline(hash);
+        TrimUnreferencedPipelines();
+    }
+
     return unused.size();
 }
 

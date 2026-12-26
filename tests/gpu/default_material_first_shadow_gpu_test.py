@@ -6,6 +6,7 @@ from time import monotonic
 from infernux import Engine, Shader
 from infernux.lib import ConsolePanel, LightShadows, PrimitiveType, SceneManager, Vector3
 from infernux.renderstack import DefaultForwardPipeline
+from renderer_fixture import render_deadline
 
 
 def main() -> None:
@@ -44,7 +45,7 @@ def main() -> None:
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)
             engine.set_game_camera_enabled(True)
-            deadline = monotonic() + 10
+            deadline = render_deadline(10)
 
             def after_draw():
                 nonlocal completed

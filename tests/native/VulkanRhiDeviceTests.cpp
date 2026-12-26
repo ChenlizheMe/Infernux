@@ -237,6 +237,19 @@ void TestPhysicalDeviceSelection()
     candidates = {{VK_NULL_HANDLE, 10000, core}};
     assert(vk::SelectVulkanPhysicalDevice(candidates) == nullptr);
     assert(vk::SelectVulkanPhysicalDevice({}) == nullptr);
+
+    // Shared system memory can make the integrated adapter's heap much
+    // larger than the discrete GPU's dedicated memory on a hybrid laptop.
+    auto integrated = core;
+    integrated.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    auto discrete = khr;
+    discrete.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    candidates = {{compatible, 16384 + 32768, integrated}, {fast, 16384 + 8192, discrete}};
+    assert(vk::SelectVulkanPhysicalDevice(candidates)->device == fast);
+    std::swap(candidates[0], candidates[1]);
+    assert(vk::SelectVulkanPhysicalDevice(candidates)->device == fast);
+    candidates[0].probe.synchronization2Extension = false;
+    assert(vk::SelectVulkanPhysicalDevice(candidates)->device == compatible);
 }
 
 } // namespace

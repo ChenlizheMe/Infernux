@@ -305,6 +305,155 @@ std::vector<uint32_t> InxPhyGpuPreparedBodyBounds::ReadMatchingRows() const
     return matches;
 }
 
+void InxPhyGpuPublishedRayQuery::EnsureRayWork(rhi::ComputeHost &host,
+                                               std::vector<rhi::ComputeBufferUpdate> &updates) const
+{
+    if (!m_lazyRays)
+        return;
+    std::lock_guard<std::mutex> lock(m_lazyRays->mutex);
+    if (!m_lazyRays->built) {
+        PhysicsRayIndex index = m_lazyRays->prebuiltIndex ? std::move(*m_lazyRays->prebuiltIndex)
+                                                          : BuildRayIndexFromLazySource(*m_lazyRays->source);
+        m_lazyRays->prebuiltIndex.reset();
+        m_lazyRays->source.reset();
+
+        const auto allocate = [&](uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None) {
+            auto buffer = ComputeBuffer::TryCreatePrivate(
+                host, {std::max<uint64_t>(1u, words), ComputeScalarType::UInt32, 1, BufferUsageFlags::Storage | usage});
+            if (!buffer)
+                throw std::runtime_error("Could not allocate inxphygpu lazy ray query storage");
+            return buffer;
+        };
+
+        const auto inputRows = m_lazyRays->layout.sharedRays ? 1u : 1u;
+        m_inputs = allocate(12 * uint64_t{m_capacity} * inputRows, BufferUsageFlags::TransferDestination);
+        auto dummyHits = allocate(8, BufferUsageFlags::TransferSource);
+        m_inputSettings = allocate(8, BufferUsageFlags::TransferDestination);
+        m_outputSettings = allocate(8, BufferUsageFlags::TransferDestination);
+
+        const uint64_t nodeWords = std::max<size_t>(1u, index.records.size()) * 4u;
+        m_lazyRays->nodesBuffer = allocate(nodeWords, BufferUsageFlags::TransferDestination);
+        m_lazyRays->nodesUpload.assign(nodeWords * sizeof(uint32_t), 0u);
+        if (!index.records.empty()) {
+            std::memcpy(m_lazyRays->nodesUpload.data(), index.records.data(),
+                        index.records.size() * sizeof(RayIndexWord));
+        }
+
+        StepBuilder b(host, m_lazyRays->shaderTarget, 1);
+        std::vector<std::shared_ptr<ComputeBuffer>> lazyBuffers;
+        const auto importBuffer = [&](const std::shared_ptr<ComputeBuffer> &buf) {
+            const auto slot = static_cast<uint32_t>(b.slots.size());
+            b.slots.push_back({buf->GetDesc(), {}, false});
+            lazyBuffers.push_back(buf);
+            return slot;
+        };
+        const auto importPlaceholderSlot = [&](uint64_t words) {
+            const auto slot = b.Slot(words);
+            lazyBuffers.push_back(nullptr);
+            return slot;
+        };
+
+        const uint32_t geometryCount = m_lazyRays->geometryCount;
+        const uint32_t boundsSlot = importBuffer(m_lazyRays->localBounds);
+        const uint32_t framesSlot = importBuffer(m_lazyRays->geometryFrames);
+        const uint32_t shapesSlot = importBuffer(m_lazyRays->collisionShapes);
+        const uint32_t metadataSlot = importBuffer(m_lazyRays->rayMetadata);
+        const uint32_t dataSlot = importBuffer(m_lazyRays->convexData);
+        const uint32_t querySlot = importBuffer(m_settings);
+        const uint32_t inputsSlot = importBuffer(m_inputs);
+        const uint32_t hitsSlot = importBuffer(dummyHits);
+        const uint32_t nodesSlot = importBuffer(m_lazyRays->nodesBuffer);
+        const uint32_t rayBoundsSlot = importPlaceholderSlot(8 * uint64_t{std::max(1u, index.nodeCount)});
+        const uint32_t inputSettingsSlot = importBuffer(m_inputSettings);
+        const uint32_t outputSettingsSlot = importBuffer(m_outputSettings);
+
+        const auto describeFrames = [&](ComputeWorkDispatch &dispatch) {
+            if (geometryCount == 0)
+                return;
+            for (auto &binding : dispatch.bindings)
+                if (binding.range.slot == framesSlot)
+                    binding.range.byteSize = uint64_t{geometryCount} * 4 * sizeof(ModelVector);
+        };
+
+        std::vector<ComputeWorkDispatch> rawRayWork;
+        if (index.refitSubtrees != 0) {
+            m_lazyRays->refitSubtreesWords = {geometryCount, 0u, 0u, 0u};
+            m_lazyRays->refitSubtreesBuffer = allocate(4, BufferUsageFlags::TransferDestination);
+            const uint32_t subSlot = importBuffer(m_lazyRays->refitSubtreesBuffer);
+            rawRayWork.push_back(b.Dispatch("ray_bvh_refit", "refit_ray_bvh", index.refitSubtrees,
+                                            {{0, subSlot, R},
+                                             {1, boundsSlot, R},
+                                             {2, nodesSlot, R},
+                                             {3, rayBoundsSlot, RW, !index.refitRoot},
+                                             {4, framesSlot, R}},
+                                            true));
+            describeFrames(rawRayWork.back());
+            if (index.refitRoot) {
+                m_lazyRays->refitRootWords = {geometryCount, index.refitSubtrees, 0u, 0u};
+                m_lazyRays->refitRootBuffer = allocate(4, BufferUsageFlags::TransferDestination);
+                const uint32_t rootSlot = importBuffer(m_lazyRays->refitRootBuffer);
+                rawRayWork.push_back(b.Dispatch("ray_bvh_refit", "refit_ray_bvh", 1,
+                                                {{0, rootSlot, R},
+                                                 {1, boundsSlot, R},
+                                                 {2, nodesSlot, R},
+                                                 {3, rayBoundsSlot, RW, true},
+                                                 {4, framesSlot, R}},
+                                                true));
+                describeFrames(rawRayWork.back());
+            }
+        }
+
+        const auto trace = [&](const char *entry, uint32_t count) {
+            auto dispatch = b.Dispatch("ray_queries", entry, count,
+                                       {{0, querySlot, R},
+                                        {1, inputsSlot, R},
+                                        {2, framesSlot, R},
+                                        {3, shapesSlot, R},
+                                        {4, metadataSlot, R},
+                                        {5, dataSlot, R},
+                                        {7, hitsSlot, W, true},
+                                        {8, nodesSlot, R},
+                                        {9, rayBoundsSlot, R}});
+            describeFrames(dispatch);
+            return dispatch;
+        };
+        rawRayWork.push_back(trace("raycast_worlds", m_capacity));
+
+        m_rayWork.reserve(rawRayWork.size());
+        for (auto &dispatch : rawRayWork)
+            m_rayWork.push_back(BindDispatch(std::move(dispatch), lazyBuffers));
+        m_traceAll = BindDispatch(trace("raycast_world_all", 1), lazyBuffers);
+        m_pack = BindDispatch(
+            b.Dispatch(
+                "ray_queries", "pack_scene_rays", m_capacity,
+                {{10, inputSettingsSlot, R}, {11, inputsSlot, R}, {12, inputsSlot, R}, {13, inputsSlot, W, true}}),
+            lazyBuffers);
+        m_project = BindDispatch(b.Dispatch("ray_queries", "project_scene_hits", m_capacity,
+                                            {{14, outputSettingsSlot, R},
+                                             {1, inputsSlot, R},
+                                             {15, hitsSlot, R},
+                                             {16, hitsSlot, W, true},
+                                             {17, hitsSlot, W, true},
+                                             {18, hitsSlot, W, true},
+                                             {19, hitsSlot, W, true}}),
+                                 lazyBuffers);
+        m_lazyRays->built = true;
+    }
+
+    if (!m_lazyRays->nodesBuffer->GetLastWriteSubmission().IsValid())
+        updates.push_back({m_lazyRays->nodesBuffer, 0, m_lazyRays->nodesUpload});
+    if (m_lazyRays->refitSubtreesBuffer && !m_lazyRays->refitSubtreesBuffer->GetLastWriteSubmission().IsValid()) {
+        std::vector<uint8_t> bytes(sizeof(ModelWords));
+        std::memcpy(bytes.data(), m_lazyRays->refitSubtreesWords.data(), sizeof(ModelWords));
+        updates.push_back({m_lazyRays->refitSubtreesBuffer, 0, std::move(bytes)});
+    }
+    if (m_lazyRays->refitRootBuffer && !m_lazyRays->refitRootBuffer->GetLastWriteSubmission().IsValid()) {
+        std::vector<uint8_t> bytes(sizeof(ModelWords));
+        std::memcpy(bytes.data(), m_lazyRays->refitRootWords.data(), sizeof(ModelWords));
+        updates.push_back({m_lazyRays->refitRootBuffer, 0, std::move(bytes)});
+    }
+}
+
 InxPhyGpuPreparedRayBatch
 InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPoseSource &source, uint32_t rayCount,
                                     bool publish, std::vector<rhi::ComputeBufferUpdate> updates,
@@ -313,6 +462,7 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
 {
     if (!m_settings || rayCount == 0 || (rayCount > m_capacity && !hostRays && !deviceRays))
         throw std::invalid_argument("inxphygpu published ray batch exceeds the scene query layout");
+    EnsureRayWork(host, updates);
     const auto inputBytes = uint64_t{rayCount} * sizeof(InxPhyGpuRay);
     auto input = m_inputs;
     if (rayCount > m_capacity) {

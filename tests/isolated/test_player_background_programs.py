@@ -1,6 +1,8 @@
 """Player preparation can use a native document without touching its live Scene."""
 from types import SimpleNamespace as S
 
+import pytest
+
 from infernux.engine.player_scene import PlayerSceneService
 from infernux.engine.runtime_scene_transaction import SceneDocumentTransaction, SceneDocumentTransactionState
 
@@ -26,15 +28,24 @@ def prepared_transaction():
     return transaction, old_scene
 
 
-def test_held_player_prepares_once_without_committing_old_scene():
+@pytest.mark.parametrize("with_compilation", [False, True])
+def test_held_player_prepares_once_without_committing_old_scene(with_compilation):
     transaction, scene = prepared_transaction()
     programs = Programs()
     calls = []
     transaction._document = S(_prepare_physics_core_programs=lambda: (calls.append(True) or 6, programs))
     service = PlayerSceneService()
+    compiled = []
+    if with_compilation:
+        service.configure_compilation(S(
+            warmup_records=lambda path: (),
+            ready=lambda path: compiled.append(path) or True,
+        ))
+    service._transaction_path = 'candidate.scene'
     service._transaction = transaction
     service._hold_for_activation = True
     service.process_pending_load()
+    assert service.is_prepared and programs.polls == 1
     service.process_pending_load()
     assert calls == [True]
     assert programs.polls == 2
@@ -47,6 +58,9 @@ def test_held_player_prepares_once_without_committing_old_scene():
     assert not transaction.background_programs['pending']
     assert 'physics_core_ready' in transaction.phase_timings_ms
     assert not programs.cancelled
+    service.process_pending_load()
+    assert service.is_prepared and programs.polls == 3 and calls == [True]
+    assert compiled == (['candidate.scene'] if with_compilation else [])
 
 
 def test_cancelled_request_releases_only_its_program_preparation():

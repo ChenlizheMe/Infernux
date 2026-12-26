@@ -196,6 +196,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         InvalidateShaderSelection();
         TrackRuntimeShaderReferences();
         m_pipelineDirty = true;
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
         NotifyRoutingChanged();
         PublishDependencies();
@@ -213,6 +214,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         if (switched)
             ResetRenderStateAuthorship();
         m_pipelineDirty = true;
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
         NotifyRoutingChanged();
         PublishDependencies();
@@ -277,6 +279,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         m_renderState = state;
         m_renderStateOverrides |= kAllRenderStateOverrides;
         m_pipelineDirty = true;
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
         NotifyRoutingChanged();
     }
@@ -291,6 +294,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
             return;
         m_renderState.renderQueue = queue;
         m_renderStateOverrides |= static_cast<uint32_t>(RenderStateOverride::RenderQueue);
+        ++m_resourceVersion;
         AdvanceAuthorVersion();
         NotifyRoutingChanged();
     }
@@ -302,6 +306,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     void SetPassTag(const std::string &tag)
     {
         if (m_passTag != tag) {
+            ++m_resourceVersion;
             AdvanceAuthorVersion();
             NotifyRoutingChanged();
         }
@@ -334,6 +339,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     {
         if (m_renderStateOverrides != overrides) {
             InvalidateShaderSelection();
+            ++m_resourceVersion;
             AdvanceAuthorVersion();
             NotifyRoutingChanged();
         }
@@ -685,6 +691,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     // Shader-default hydration and texture publication invalidate GPU caches,
     // but do not turn an imported default into an authored material override.
     uint64_t m_derivedVersion = 0;
+    // Resource/routing version — unchanged by pure numeric uniform edits.
+    uint64_t m_resourceVersion = 0;
 
     struct PreviewOverlayFrame
     {
@@ -699,6 +707,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         std::vector<std::string> shaderPropertyOrder;
         uint64_t version = 0;
         uint64_t derivedVersion = 0;
+        uint64_t resourceVersion = 0;
     };
     std::vector<PreviewOverlayFrame> m_previewOverlays;
 
@@ -735,6 +744,11 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     [[nodiscard]] uint64_t GetAuthoredVersion() const
     {
         return m_version - m_derivedVersion;
+    }
+    /// Monotonic version for resource bindings and render-state routing; ignores pure numeric uniform edits.
+    [[nodiscard]] uint64_t GetResourceVersion() const noexcept
+    {
+        return m_resourceVersion;
     }
 };
 

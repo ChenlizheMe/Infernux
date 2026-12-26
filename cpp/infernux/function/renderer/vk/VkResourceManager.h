@@ -62,6 +62,7 @@ class VkResourceManager;
 class GraphicsSubmissionTicket;
 class GraphicsImageReadbackRecorder;
 class VulkanRhiDevice;
+struct BatchedBufferUploadSubmission;
 
 // Retained by the original submission until its fence completes. Shared by
 // uploads, image readbacks and offscreen graphics.
@@ -119,7 +120,7 @@ class BufferUploadTicket final
     }
     [[nodiscard]] VkDeviceSize GetStagingBytes() const noexcept
     {
-        return m_staging ? m_staging->GetSize() : 0;
+        return m_staging ? m_staging->GetSize() : m_batchedStagingBytes;
     }
     [[nodiscard]] bool IsPending() const noexcept
     {
@@ -139,6 +140,8 @@ class BufferUploadTicket final
     std::weak_ptr<rhi::BufferResource> m_rhiBuffer;
     rhi::SubmissionTicket m_upload;
     std::shared_ptr<GraphicsSubmissionTicket> m_graphicsSubmission;
+    std::shared_ptr<BatchedBufferUploadSubmission> m_batchSubmission;
+    VkDeviceSize m_batchedStagingBytes = 0;
     VkDeviceSize m_size = 0;
     VkBufferUsageFlags m_destinationUsage = 0;
     std::vector<uint32_t> m_queueFamilies;
@@ -389,7 +392,7 @@ struct CommandBufferAllocation
 class VkResourceManager
 {
   public:
-    VkResourceManager() = default;
+    INFERNUX_VULKAN_BACKEND_API VkResourceManager();
     INFERNUX_VULKAN_BACKEND_API ~VkResourceManager();
 
     // Bound to one device/transfer context for its full lifetime.
@@ -428,6 +431,30 @@ class VkResourceManager
     // Buffer Management
     // ========================================================================
 
+    /// Coalesce multiple buffer upload blocks within one service round into a
+    /// shared staging slab and single command-buffer submission.
+    class INFERNUX_VULKAN_BACKEND_API BufferUploadBatchScope final
+    {
+      public:
+        explicit BufferUploadBatchScope(VkResourceManager &manager, FrameWorkOwner *owner = nullptr,
+                                        VkDeviceSize slabBytesHint = 256 * 1024);
+        BufferUploadBatchScope(BufferUploadBatchScope &&other) noexcept;
+        ~BufferUploadBatchScope() noexcept;
+
+        BufferUploadBatchScope(const BufferUploadBatchScope &) = delete;
+        BufferUploadBatchScope &operator=(const BufferUploadBatchScope &) = delete;
+        BufferUploadBatchScope &operator=(BufferUploadBatchScope &&) = delete;
+
+        void Flush();
+
+      private:
+        VkResourceManager *m_manager = nullptr;
+        bool m_ownsBatch = false;
+    };
+
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API BufferUploadBatchScope
+    OpenUploadBatchScope(FrameWorkOwner *owner = nullptr, VkDeviceSize slabBytesHint = 256 * 1024);
+
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::shared_ptr<BufferUploadTicket>
     BeginBufferUpload(const rhi::BufferUploadRequest &request);
     /// Allocate the private destination only. The caller retains immutable
@@ -450,7 +477,7 @@ class VkResourceManager
                                                                                  VkDeviceSize unit) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static VkDeviceSize GetUploadStagingBytes(VkDeviceSize bytes) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool
-    TryPublishBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket);
+    TryPublishBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, bool pollUploads = true);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::shared_ptr<rhi::BufferResource>
     GetPublishedRhiBuffer(const std::shared_ptr<BufferUploadTicket> &ticket);
     INFERNUX_VULKAN_BACKEND_API void DrainBufferUploads() noexcept;
@@ -759,7 +786,17 @@ class VkResourceManager
     uint32_t m_graphicsQueueFamily = 0;
     uint32_t m_computeQueueFamily = 0;
     uint32_t m_transferQueueFamily = 0;
+    struct ActiveBufferUploadBatch;
+    friend class BufferUploadBatchScope;
+    void BeginBufferUploadBatch(FrameWorkOwner *owner, VkDeviceSize slabBytesHint);
+    void FlushBufferUploadBatch();
+    void AbandonActiveBufferUploadBatch() noexcept;
+    bool AppendBatchedBufferUpload(const std::shared_ptr<BufferUploadTicket> &ticket, const void *data,
+                                   VkDeviceSize bytes, FrameWorkOwner *owner, bool indivisible, VkDeviceSize splitUnit,
+                                   bool packIndex16, std::initializer_list<BufferUploadTicket *> pairedDestinations);
     std::vector<std::shared_ptr<BufferUploadTicket>> m_pendingBufferUploads;
+    std::vector<std::shared_ptr<BatchedBufferUploadSubmission>> m_pendingBatchedBufferUploads;
+    std::unique_ptr<ActiveBufferUploadBatch> m_activeBufferUploadBatch;
     rhi::UploadCostProfile m_bufferUploadCosts;
     std::vector<std::shared_ptr<TextureUploadTicket>> m_pendingTextureUploads;
     VkDeviceSize m_textureUploadProfiledBytes = 0;

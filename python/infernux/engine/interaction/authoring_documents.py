@@ -257,6 +257,8 @@ class AuthoringDocumentController:
 
     def poll_pending_writes(self) -> int:
         """Finalize ready writes once, including reentrant asset publications."""
+        if not self._pending_writes:
+            return 0
         registry = DocumentRegistry.instance()
         completed = 0
         for key, pending in tuple(self._pending_writes.items()):

@@ -147,6 +147,8 @@ struct InxGUI::BackendState
 {
     InxVkCoreModular *vkCore = nullptr;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+    VkFormat viewportFormat = VK_FORMAT_UNDEFINED;
+    std::vector<ImageCommandOverride> platformImages;
     rhi::RenderTextureInitializations renderTextureInitializations;
     std::vector<PendingTextureUpload> pendingUploads;
     std::vector<std::unique_ptr<ManagedAtlasTexture>> atlasTextures;
@@ -279,11 +281,12 @@ void InxGUI::Init(SDL_Window *window)
     initInfo.PipelineInfoMain.Subpass = 0;
     initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 
-    VkFormat guiColorFormat = vkCore->GetSwapchainFormat();
+    m_backend->viewportFormat = vkCore->GetSwapchainFormat();
     initInfo.UseDynamicRendering = true;
     initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-    initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &guiColorFormat;
+    initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &m_backend->viewportFormat;
+    initInfo.PipelineInfoForViewports = initInfo.PipelineInfoMain;
 
     if (!ImGui_ImplVulkan_Init(&initInfo)) {
         INXLOG_FATAL("Failed to initialize ImGui Vulkan implementation.");
@@ -920,8 +923,22 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
 
     auto &input = InputManager::Instance();
     auto &io = ImGui::GetIO();
+    // Only the editor workspace installs the native shortcut host. Standalone
+    // renderables and Player operate in window-local coordinates.
+    if (!m_playerMode && m_editorShortcutInput && ImGui::GetFrameCount() == 0) {
+        constexpr auto required = ImGuiBackendFlags_PlatformHasViewports | ImGuiBackendFlags_RendererHasViewports;
+        const auto &queues = m_backend->vkCore->GetDeviceContext().GetQueueIndices();
+        if ((io.BackendFlags & required) == required && queues.graphicsFamily == queues.presentFamily) {
+            io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+            input.SetEditorDesktopCoordinates(true);
+            io.ConfigViewportsNoTaskBarIcon = true;
+            io.ConfigDockingTransparentPayload = true;
+        }
+    }
     const auto configFlags = io.ConfigFlags;
-    if (input.IsCursorHidden() && (SDL_GetWindowFlags(m_window_ptr) & SDL_WINDOW_INPUT_FOCUS) != 0) {
+    auto *focus = SDL_GetKeyboardFocus();
+    if (input.IsCursorHidden() && focus &&
+        (focus == m_window_ptr || (configFlags & ImGuiConfigFlags_ViewportsEnable))) {
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         io.WantSetMousePos = false;
     }
@@ -1069,6 +1086,14 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
     ImGui::Render();
     if (activeModal != nullptr)
         activeModal->Flags = activeModalFlags;
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+        if (ImGui::GetCurrentContext()->Viewports.Size > 1) {
+            auto lock = m_backend->vkCore->GetBackendContext().Queues().LockPlatformQueues();
+            ImGui::UpdatePlatformWindows();
+        } else {
+            ImGui::UpdatePlatformWindows();
+        }
+    }
     const ImDrawData *drawData = ImGui::GetDrawData();
     m_hasDrawData = drawData != nullptr && drawData->Valid;
     // ImGui's full texture list can contain non-atlas user textures too. All
@@ -1244,40 +1269,54 @@ void InxGUI::RecordCommand(rhi::CommandRecordingHandle command)
         auto &descriptors = vkCore->GetDeviceContext().GetRhiDevice().GetDescriptorManager();
         const auto epoch = vkdebug::GetDescriptorRecordingSubmissionSerial();
         VkDescriptorSet last = VK_NULL_HANDLE;
-        for (ImDrawList *list : drawData->CmdLists) {
-            for (ImDrawCmd &draw : list->CmdBuffer) {
-                if (draw.UserCallback || draw.ElemCount == 0)
-                    continue;
-                const auto clip = draw.ClipRect;
-                const auto origin = drawData->DisplayPos;
-                const auto scale = drawData->FramebufferScale;
-                if (std::max(clip.x, origin.x) >= std::min(clip.z, origin.x + extent.width / scale.x) ||
-                    std::max(clip.y, origin.y) >= std::min(clip.w, origin.y + extent.height / scale.y))
-                    continue;
-                const auto layoutId = static_cast<uint64_t>(draw.GetTexID());
-                const auto live = m_liveImageBindings.find(layoutId);
-                if (live != m_liveImageBindings.end()) {
-                    auto image = std::find_if(m_resolvedFrameImages.begin(), m_resolvedFrameImages.end(),
-                                              [layoutId](const auto &entry) { return entry.first == layoutId; });
-                    if (image == m_resolvedFrameImages.end()) {
-                        auto frame = live->second.resolve();
-                        if (frame.pixels)
-                            vkCore->GetRetirementQueue().RetireAfter(epoch, [pixels = frame.pixels] {});
-                        m_resolvedFrameImages.emplace_back(layoutId, std::move(frame));
-                        image = std::prev(m_resolvedFrameImages.end());
-                    }
-                    m_imageCommandOverrides.push_back({&draw, draw.TexRef, draw.ClipRect});
-                    if (image->second.textureId == 0) {
-                        draw.ClipRect = ImVec4(0, 0, 0, 0);
+        m_backend->platformImages.clear();
+        const auto prepareImages = [&](ImDrawData *data) {
+            for (ImDrawList *list : data->CmdLists) {
+                for (ImDrawCmd &draw : list->CmdBuffer) {
+                    if (draw.UserCallback || draw.ElemCount == 0)
                         continue;
+                    const auto clip = draw.ClipRect;
+                    const auto origin = data->DisplayPos;
+                    if (std::max(clip.x, origin.x) >= std::min(clip.z, origin.x + data->DisplaySize.x) ||
+                        std::max(clip.y, origin.y) >= std::min(clip.w, origin.y + data->DisplaySize.y))
+                        continue;
+                    const auto layoutId = static_cast<uint64_t>(draw.GetTexID());
+                    const auto live = m_liveImageBindings.find(layoutId);
+                    if (live != m_liveImageBindings.end()) {
+                        auto image = std::find_if(m_resolvedFrameImages.begin(), m_resolvedFrameImages.end(),
+                                                  [layoutId](const auto &entry) { return entry.first == layoutId; });
+                        if (image == m_resolvedFrameImages.end()) {
+                            auto frame = live->second.resolve();
+                            if (frame.pixels)
+                                vkCore->GetRetirementQueue().RetireAfter(epoch, [pixels = frame.pixels] {});
+                            m_resolvedFrameImages.emplace_back(layoutId, std::move(frame));
+                            image = std::prev(m_resolvedFrameImages.end());
+                        }
+                        m_imageCommandOverrides.push_back({&draw, draw.TexRef, draw.ClipRect});
+                        if (image->second.textureId == 0)
+                            draw.ClipRect = ImVec4(0, 0, 0, 0);
+                        else
+                            draw.TexRef = ImTextureRef(static_cast<ImTextureID>(image->second.textureId));
+                        if (data != drawData)
+                            m_backend->platformImages.push_back({&draw, draw.TexRef, draw.ClipRect});
+                        if (image->second.textureId == 0)
+                            continue;
                     }
-                    draw.TexRef = ImTextureRef(static_cast<ImTextureID>(image->second.textureId));
+                    const auto set = ToVkDescriptorSet(static_cast<uint64_t>(draw.GetTexID()));
+                    if (set != last) {
+                        descriptors.MarkUsed(&set, 1, epoch, cmdBuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                        last = set;
+                    }
                 }
-                const auto set = ToVkDescriptorSet(static_cast<uint64_t>(draw.GetTexID()));
-                if (set != last) {
-                    descriptors.MarkUsed(&set, 1, epoch, cmdBuf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-                    last = set;
-                }
+            }
+        };
+        prepareImages(drawData);
+        const auto &viewports = ImGui::GetPlatformIO().Viewports;
+        for (int i = 1; i < viewports.Size; ++i) {
+            auto *data = viewports[i]->DrawData;
+            if (data && data->Valid && !(viewports[i]->Flags & ImGuiViewportFlags_IsMinimized)) {
+                data->Textures = nullptr; // Shared atlas updates belong to the main submission.
+                prepareImages(data);
             }
         }
         ImGui_ImplVulkan_RenderDrawData(drawData, cmdBuf);
@@ -1298,6 +1337,52 @@ void InxGUI::RecordCommand(rhi::CommandRecordingHandle command)
     m_presentationGeometryMismatch = !matches;
 }
 
+bool InxGUI::HasPlatformWindows() const
+{
+    return m_hasDrawData && ImGui::GetPlatformIO().Viewports.Size > 1;
+}
+
+void InxGUI::PresentPlatformWindows()
+{
+    const auto &viewports = ImGui::GetPlatformIO().Viewports;
+
+    // Cached draw lists store stable layout IDs. Replay the exact frame images
+    // selected during recording, then put those IDs back for the next frame.
+    struct PlatformImages
+    {
+        std::vector<ImageCommandOverride> &images;
+        void Swap()
+        {
+            for (auto &entry : images) {
+                std::swap(entry.command->TexRef, entry.texture);
+                std::swap(entry.command->ClipRect, entry.clip);
+            }
+        }
+        ~PlatformImages()
+        {
+            Swap();
+        }
+    } scope{m_backend->platformImages};
+    scope.Swap();
+    auto *core = m_backend->vkCore;
+    {
+        auto lock = core->GetBackendContext().Queues().LockPlatformQueues();
+        ImGui::RenderPlatformWindowsDefault();
+    }
+    // The backend's submissions share frame descriptors but have their own
+    // fences. Finish those reads before the engine may recycle this epoch.
+    for (int i = 1; i < viewports.Size; ++i) {
+        if (viewports[i]->Flags & ImGuiViewportFlags_IsMinimized)
+            continue;
+        auto *window = ImGui_ImplVulkanH_GetWindowDataFromViewport(viewports[i]);
+        if (window && window->FrameIndex < window->ImageCount) {
+            const auto fence = window->Frames[window->FrameIndex].Fence;
+            if (vkWaitForFences(core->GetDevice(), 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                throw std::runtime_error("Failed to complete detached editor window rendering");
+        }
+    }
+}
+
 void InxGUI::Shutdown()
 {
     if (m_textureUploadOwner) {
@@ -1306,7 +1391,7 @@ void InxGUI::Shutdown()
     }
     auto *vkCore = m_backend ? m_backend->vkCore : nullptr;
     if (vkCore && vkCore->GetDevice() != VK_NULL_HANDLE)
-        vkDeviceWaitIdle(vkCore->GetDevice());
+        vkCore->GetDeviceContext().WaitIdleForShutdown();
 
     m_liveImageBindings.clear();
     m_imageCommandOverrides.clear();

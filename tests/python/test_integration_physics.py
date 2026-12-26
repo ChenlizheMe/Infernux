@@ -2458,14 +2458,14 @@ class TestContinuousCollisionDetection:
             finally:
                 PublicPhysics.set_contact_impulse_stream_enabled(False)
 
-    @pytest.mark.parametrize("count", [14, 52])
+    @pytest.mark.parametrize("count", [14, 52, 72])
     def test_gpu_ccd_grows_for_secondary_impacts(self, scene, _physics_play, monkeypatch, count):
         monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
         scene._set_authoring_physics_backend(PhysicsBackend.GPU)
         runtime = _physics_play.start()
         with _physics_play.scope():
-            # Only the first ball requests CCD. The longer chain exceeds
-            # the former 48-impact limit without any repeated contact.
+            # Only the first ball requests CCD. Transfer through more than
+            # 48 impacts and across the 64-body compact search boundary.
             diameter, gap = 0.2, 0.12
             bodies = []
             for i in range(count):
@@ -4146,3 +4146,414 @@ def test_gpu_avbd_high_mass_ratio_pendulum_momentum_matches_cpu(scene, _physics_
     assert gpu_ke_y < max(80.0, 2.5 * cpu_ke_y)
     assert gpu_min_hammer_vx > 0.5
 
+
+def test_unedited_gpu_body_reads_bypass_burst_spawn_and_joint_edits(scene, _physics_play):
+    import numpy as np
+
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    for name, x in (("ObserverStone", 0.0), ("EditedStone", 4.0), ("AnchorStone", 8.0)):
+        obj = scene.create_game_object(name)
+        obj.transform.position = Vector3(x, 6.0, 0.0)
+        box = obj.add_component("BoxCollider")
+        box.size = Vector3(1.0, 1.0, 1.0)
+        rb = obj.add_component("Rigidbody")
+        rb.use_gravity = False
+        rb.mass = 2.0
+        rb.drag = 0.0
+        rb.angular_drag = 0.05
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = SceneManager.instance().get_fixed_time_step()
+        observer_obj = runtime.find("ObserverStone")
+        edited_obj = runtime.find("EditedStone")
+        anchor_obj = runtime.find("AnchorStone")
+        observer = observer_obj.get_component("Rigidbody")
+        edited = edited_obj.get_component("Rigidbody")
+        anchor = anchor_obj.get_component("Rigidbody")
+        observer.velocity = Vector3(1.5, 0.0, 0.0)
+        _physics_play.frames(1, dt)
+
+        expected_x = float(observer.position.x)
+        records = []
+
+        class Burstprobe(InxComponent):
+            def fixed_update(self, _dt):
+                if getattr(self, "ran_fixed", False):
+                    return
+                self.ran_fixed = True
+                # Spawn new debris bodies, attach a FixedJoint, and mutate EditedStone,
+                # then read unedited ObserverStone and AnchorStone mid-burst.
+                debris = runtime.create_game_object("BurstDebris")
+                debris.active = False
+                debris.transform.position = Vector3(12.0, 6.0, 0.0)
+                dbox = debris.add_component("BoxCollider")
+                dbox.size = Vector3(0.5, 0.5, 0.5)
+                drb = debris.add_component("Rigidbody")
+                drb.use_gravity = False
+                drb.mass = 0.5
+                drb.drag = 0.1
+                drb.angular_drag = 0.2
+                debris.active = True
+                drb.velocity = Vector3(0.0, 2.0, 0.0)
+
+                joint = anchor_obj.add_component("FixedJoint")
+                joint.connected_body = edited
+                edited.velocity = Vector3(0.0, 5.0, 0.0)
+
+                obs_pos = tuple(observer.position)
+                obs_vel = tuple(observer.velocity)
+                batch = PublicPhysics.get_rigidbody_states(
+                    [observer, anchor], fields=("position", "linear_velocity")
+                )
+                edited_vel = tuple(edited.velocity)
+                records.append(("fixed", obs_pos, obs_vel, batch["position"].copy(), batch["linear_velocity"].copy(), edited_vel))
+
+            def update(self, _dt):
+                if getattr(self, "ran_update", False):
+                    return
+                self.ran_update = True
+                extra = runtime.create_game_object("UpdateDebris")
+                extra.transform.position = Vector3(16.0, 6.0, 0.0)
+                extra.add_component("BoxCollider")
+                erb = extra.add_component("Rigidbody")
+                erb.use_gravity = False
+                edited.add_force(Vector3(0.0, 0.0, 4.0), ForceMode.Impulse)
+                records.append(("update", tuple(observer_obj.transform.position), tuple(observer.velocity)))
+
+        observer_obj.add_component(Burstprobe)
+        _physics_play.frames(1, dt)
+
+        fixed_rec = next(r for r in records if r[0] == "fixed")
+        update_rec = next(r for r in records if r[0] == "update")
+        assert fixed_rec[1] == pytest.approx((expected_x, 6.0, 0.0), abs=1e-4)
+        assert fixed_rec[2] == pytest.approx((1.5, 0.0, 0.0), abs=1e-4)
+        np.testing.assert_allclose(fixed_rec[3], [[expected_x, 6.0, 0.0], [8.0, 6.0, 0.0]], atol=1e-4)
+        np.testing.assert_allclose(fixed_rec[4], [[1.5, 0.0, 0.0], [0.0, 0.0, 0.0]], atol=1e-4)
+        assert fixed_rec[5] == pytest.approx((0.0, 5.0, 0.0), abs=1e-4)
+        assert update_rec[1][0] == pytest.approx(expected_x + 1.5 * dt, abs=1e-3)
+        assert update_rec[2] == pytest.approx((1.5, 0.0, 0.0), abs=1e-4)
+
+
+def test_prepare_and_get_rigidbody_states_multi_sequence_ring_cache(scene, _physics_play):
+    """Alternating body sequences reuse C++ prepare/get ring-cache slots and invalidate retired bodies."""
+    import numpy as np
+    from infernux.components.builtin import BoxCollider as PublicBoxCollider
+    from infernux.components.builtin import Rigidbody as PublicRigidbody
+
+    sm = SceneManager.instance()
+
+    group_a = []
+    group_b = []
+    for idx in range(3):
+        go_a = scene.create_game_object(f"GroupA_{idx}")
+        go_a.transform.position = Vector3(float(idx) * 2.0, 4.0, 0.0)
+        box_a = go_a.add_component(PublicBoxCollider)
+        assert go_a.get_component(PublicBoxCollider) is box_a
+        rb_a = go_a.add_component(PublicRigidbody)
+        assert go_a.get_component(PublicRigidbody) is rb_a
+        rb_a.use_gravity = False
+        group_a.append(rb_a)
+
+        go_b = scene.create_game_object(f"GroupB_{idx}")
+        go_b.transform.position = Vector3(float(idx) * 2.0, 8.0, 0.0)
+        go_b.add_component(PublicBoxCollider)
+        rb_b = go_b.add_component(PublicRigidbody)
+        rb_b.use_gravity = False
+        group_b.append(rb_b)
+
+    dt = sm.get_fixed_time_step()
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        live_a = [runtime.find(f"GroupA_{idx}").get_component(PublicRigidbody) for idx in range(3)]
+        live_b = [runtime.find(f"GroupB_{idx}").get_component(PublicRigidbody) for idx in range(3)]
+        for idx, rb in enumerate(live_a):
+            rb.velocity = Vector3(float(idx + 1), 0.0, 0.0)
+        for idx, rb in enumerate(live_b):
+            rb.velocity = Vector3(0.0, float(idx + 2), 0.0)
+
+        fields = ("position", "linear_velocity")
+        sel_a = PublicPhysics.prepare_rigidbody_states(live_a, fields=fields)
+        sel_b = PublicPhysics.prepare_rigidbody_states(tuple(live_b), fields=fields)
+        _physics_play.frames(1, dt)
+
+        read_a1 = PublicPhysics.get_rigidbody_states(live_a, fields=fields)
+        read_b1 = PublicPhysics.get_rigidbody_states(tuple(live_b), fields=fields)
+        read_a2 = PublicPhysics.get_rigidbody_states(sel_a)
+        read_b2 = PublicPhysics.get_rigidbody_states(sel_b)
+        np.testing.assert_allclose(read_a1["position"], read_a2["position"], atol=1e-5)
+        np.testing.assert_allclose(read_b1["linear_velocity"], read_b2["linear_velocity"], atol=1e-5)
+
+        # Re-prepare both alternating sequences to exercise ring-cache hits.
+        PublicPhysics.prepare_rigidbody_states(live_a, fields=fields)
+        PublicPhysics.prepare_rigidbody_states(tuple(live_b), fields=fields)
+        _physics_play.frames(1, dt)
+        read_a3 = PublicPhysics.get_rigidbody_states(live_a, fields=fields)
+        assert read_a3["position"][0, 0] > read_a1["position"][0, 0]
+
+
+def test_configure_rigidbody_batch_and_multi_body_angular_ccd(scene, _physics_play):
+    """configure_rigidbody_batch configures and activates pooled bodies; multi-group angular CCD arrests impacts."""
+    import numpy as np
+    from infernux.components.builtin import BoxCollider as PublicBoxCollider
+    from infernux.components.builtin import Rigidbody as PublicRigidbody
+    from infernux.components.builtin.rigidbody import CollisionDetectionMode
+
+    sm = SceneManager.instance()
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+
+    floor = scene.create_game_object("Floor")
+    floor.transform.position = Vector3(0.0, -0.5, 0.0)
+    floor_box = floor.add_component(PublicBoxCollider)
+    floor_box.size = Vector3(40.0, 1.0, 40.0)
+
+    dt = sm.get_fixed_time_step()
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        count = 12
+        pooled = []
+        for idx in range(count):
+            obj = runtime.create_game_object(f"Pooled_{idx}")
+            obj.active = False
+            obj.add_component(PublicBoxCollider)
+            rb = obj.add_component(PublicRigidbody)
+            rb.collision_detection_mode = CollisionDetectionMode.Continuous
+            pooled.append(obj)
+
+        positions = np.zeros((count, 3), dtype=np.float32)
+        positions[:, 0] = np.linspace(-5.5, 5.5, count, dtype=np.float32)
+        positions[:, 1] = 0.6
+        rotations = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (count, 1))
+        sizes = np.full((count, 3), 0.3, dtype=np.float32)
+        masses = np.linspace(0.5, 1.6, count, dtype=np.float32)
+        drags = np.full(count, 0.05, dtype=np.float32)
+        ang_drags = np.full(count, 0.25, dtype=np.float32)
+        velocities = np.zeros((count, 3), dtype=np.float32)
+        velocities[:6, 1] = -35.0  # Fast downward impact against thin floor
+        velocities[6:, 1] = 0.0    # Resting/slow Continuous bodies pruned before BVH sweep
+        ang_velocities = np.zeros((count, 3), dtype=np.float32)
+        ang_velocities[:6, 2] = 12.0
+        names = [f"Debris_{idx}" for idx in range(count)]
+
+        collider_ids = PublicPhysics.configure_rigidbody_batch(
+            pooled, positions, rotations, sizes, masses, drags, ang_drags, velocities, ang_velocities, names=names
+        )
+        assert len(collider_ids) == count
+        for idx, obj in enumerate(pooled):
+            assert obj.active
+            assert obj.name == f"Debris_{idx}"
+            assert obj.get_component(PublicBoxCollider).component_id == collider_ids[idx]
+
+        # Also test return_body_ids=True + uint64 component_id state prepare/read fast paths.
+        extra = runtime.create_game_object("Pooled_Extra")
+        extra.active = False
+        extra.add_component(PublicBoxCollider)
+        extra.add_component(PublicRigidbody)
+        col_arr, rb_arr = PublicPhysics.configure_rigidbody_batch(
+            [extra],
+            np.array([[8.0, 2.0, 0.0]], dtype=np.float32),
+            np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+            np.array([[0.4, 0.4, 0.4]], dtype=np.float32),
+            np.array([1.0], dtype=np.float32),
+            np.array([0.05], dtype=np.float32),
+            np.array([0.25], dtype=np.float32),
+            np.array([[1.5, 0.0, 0.0]], dtype=np.float32),
+            np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+            return_body_ids=True,
+        )
+        assert col_arr.dtype == np.uint64 and rb_arr.dtype == np.uint64
+        assert int(col_arr[0]) == extra.get_component(PublicBoxCollider).component_id
+        assert int(rb_arr[0]) == extra.get_component(PublicRigidbody).component_id
+
+        all_rb_ids = np.array(
+            [obj.get_component(PublicRigidbody).component_id for obj in pooled] + [int(rb_arr[0])],
+            dtype=np.uint64,
+        )
+        # Activation registers the new bodies with the solver on the first fixed step.
+        _physics_play.frames(1, dt)
+        PublicPhysics.prepare_rigidbody_states_ids(all_rb_ids, fields=("position", "linear_velocity"))
+        _physics_play.frames(2, dt)
+        out_buf = {
+            "position": np.empty((count + 1, 3), dtype=np.float32),
+            "linear_velocity": np.empty((count + 1, 3), dtype=np.float32),
+        }
+        id_states = PublicPhysics.get_rigidbody_states_ids(
+            all_rb_ids, out=out_buf, fields=("position", "linear_velocity")
+        )
+        assert id_states["position"] is out_buf["position"]
+        live_rbs = [obj.get_component(PublicRigidbody) for obj in pooled]
+        states = PublicPhysics.get_rigidbody_states(live_rbs, fields=("position",))
+        np.testing.assert_allclose(id_states["position"][:count], states["position"], atol=1e-5)
+        # None of the fast spinning Continuous boxes may tunnel below the floor surface (y = 0).
+        assert np.all(states["position"][:, 1] > -0.05)
+
+
+def test_gpu_topology_handoff_lazy_rays_and_parallel_dynamic_bvh(scene, _physics_play):
+    """Topology rebuilds reuse shared convexModel buffers, shift hull rows cleanly, and lazily build parallel ray BVHs."""
+    import numpy as np
+    from infernux.components.builtin import BoxCollider as PublicBoxCollider
+    from infernux.components.builtin import Rigidbody as PublicRigidbody
+
+    sm = SceneManager.instance()
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+
+    # Static triangle mesh floor.
+    ground = scene.create_primitive(PrimitiveType.Cube, "MeshGround")
+    ground.transform.position = Vector3(0.0, -0.5, 0.0)
+    ground.transform.local_scale = Vector3(60.0, 1.0, 60.0)
+    ground.remove_component(ground.get_component("BoxCollider"))
+    ground.add_component("MeshCollider")
+
+    # Removable static brick created BEFORE the convex hull so deactivating it shifts the hull's geometry row.
+    removable = scene.create_game_object("RemovableBrick")
+    removable.transform.position = Vector3(-15.0, 1.0, 0.0)
+    removable.add_component("BoxCollider").size = Vector3(1.0, 1.0, 1.0)
+
+    # Dynamic convex hull resting above the static triangle mesh.
+    hull_obj = scene.create_primitive(PrimitiveType.Sphere, "DynamicHull")
+    hull_obj.transform.position = Vector3(0.0, 1.2, 0.0)
+    hull_obj.remove_component(hull_obj.get_component("SphereCollider"))
+    hull_mc = hull_obj.add_component("MeshCollider")
+    hull_mc.convex = True
+    hull_obj.add_component("Rigidbody")
+
+    dt = sm.get_fixed_time_step()
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        # Step 1: initial topology with static triangle mesh + removable brick + dynamic convex hull (no raycasts yet).
+        _physics_play.frames(4, dt)
+
+        # Step 2: deactivate earlier static brick (shifts hull geometry row) + activate 260 dynamic boxes
+        # (>= 256 dynamic geometries exercises parallel dynamic BVH build on subsequent lazy GPU raycast).
+        runtime.find("RemovableBrick").active = False
+        count = 260
+        debris = []
+        for idx in range(count):
+            obj = runtime.create_game_object(f"BurstDebris_{idx}")
+            obj.active = False
+            obj.add_component(PublicBoxCollider)
+            obj.add_component(PublicRigidbody)
+            debris.append(obj)
+
+        cols = 20
+        xs = (np.arange(count, dtype=np.float32) % cols - cols * 0.5) * 0.9
+        zs = (np.arange(count, dtype=np.float32) // cols) * 0.9 + 4.0
+        positions = np.stack([xs, np.full(count, 1.5, dtype=np.float32), zs], axis=1)
+        rotations = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (count, 1))
+        sizes = np.full((count, 3), 0.35, dtype=np.float32)
+        masses = np.full(count, 0.8, dtype=np.float32)
+        drags = np.full(count, 0.05, dtype=np.float32)
+        ang_drags = np.full(count, 0.25, dtype=np.float32)
+        velocities = np.zeros((count, 3), dtype=np.float32)
+        ang_velocities = np.zeros((count, 3), dtype=np.float32)
+        PublicPhysics.configure_rigidbody_batch(
+            debris, positions, rotations, sizes, masses, drags, ang_drags, velocities, ang_velocities
+        )
+
+        # Advance several steps without raycasting (lazy ray BVH stays deferred on topology rebuild).
+        _physics_play.frames(10, dt)
+
+        live_hull = runtime.find("DynamicHull")
+        assert live_hull.transform.position.y > 0.35
+
+        # Now issue GPU raycasts against the shifted convex hull, the static triangle mesh, and a dynamic debris box.
+        hit_hull = PublicPhysics.raycast(Vector3(0.0, 5.0, 0.0), Vector3(0.0, -1.0, 0.0), 10.0)
+        assert hit_hull is not None
+        assert hit_hull.collider.game_object.name == "DynamicHull"
+
+        hit_ground = PublicPhysics.raycast(Vector3(-12.0, 5.0, -12.0), Vector3(0.0, -1.0, 0.0), 10.0)
+        assert hit_ground is not None
+        assert hit_ground.collider.game_object.name == "MeshGround"
+
+        target_pos = debris[0].transform.position
+        hit_debris = PublicPhysics.raycast(
+            Vector3(target_pos.x, target_pos.y + 3.0, target_pos.z), Vector3(0.0, -1.0, 0.0), 6.0
+        )
+        assert hit_debris is not None
+        assert hit_debris.collider.game_object.name == "BurstDebris_0"
+
+
+def test_gpu_incremental_topology_scratch_reuse_and_batch_clone(scene, _physics_play):
+    import numpy as np
+    from infernux.components.builtin import (
+        BoxCollider as PublicBoxCollider,
+        MeshRenderer as PublicMeshRenderer,
+        Rigidbody as PublicRigidbody,
+    )
+
+    sm = SceneManager.instance()
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+
+    ground = scene.create_primitive(PrimitiveType.Cube, "Floor")
+    ground.transform.position = Vector3(0.0, -0.5, 0.0)
+    ground.transform.local_scale = Vector3(60.0, 1.0, 60.0)
+
+    dt = sm.get_fixed_time_step()
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        pool_root = runtime.create_game_object("PoolRoot")
+        template = runtime.create_primitive(PrimitiveType.Cube, "DebrisTemplate")
+        template.active = False
+        template.set_parent(pool_root, False)
+        template.add_component(PublicRigidbody)
+        assert not template._has_py_components_in_subtree()
+
+        class DummyPyComp(InxComponent):
+            pass
+
+        py_holder = runtime.create_game_object("PyHolder")
+        py_child = runtime.create_game_object("PyChild")
+        py_child.set_parent(py_holder, False)
+        py_child.add_component(DummyPyComp)
+        assert py_holder._has_py_components_in_subtree()
+
+        total = 178
+        spawn_positions = np.zeros((total, 3), dtype=np.float32)
+        spawn_positions[:, 1] = -500.0
+        clones = GameObject.instantiate(
+            template,
+            positions=spawn_positions,
+            parent=pool_root,
+            instantiate_in_world_space=False,
+            return_objects=True,
+        )
+        assert len(clones) == total
+
+        for probe in clones[:4]:
+            rb1 = probe.get_component(PublicRigidbody)
+            rb2 = probe.get_component(PublicRigidbody)
+            bc1 = probe.get_component(PublicBoxCollider)
+            mr1 = probe.get_component(PublicMeshRenderer)
+            assert rb1 is not None and rb1 is rb2
+            assert bc1 is not None and mr1 is not None
+            assert rb1.game_object.id == probe.id
+
+        # Activate in 4 incremental waves (>128 shapes) to exercise 256-shape capacity bucketing,
+        # transient scratch ComputeBuffer reuse across Rebuild(), and RenderPoseBuffer bucket reuse.
+        waves = [(0, 130), (130, 146), (146, 162), (162, 178)]
+        cols = 16
+        for start, end in waves:
+            wave = clones[start:end]
+            n = len(wave)
+            idx = np.arange(start, end, dtype=np.float32)
+            xs = (idx % cols - cols * 0.5) * 1.1
+            zs = (idx // cols - 6.0) * 1.1
+            pos = np.stack([xs, np.full(n, 0.8, dtype=np.float32), zs], axis=1)
+            rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n, 1))
+            sizes = np.full((n, 3), 0.4, dtype=np.float32)
+            masses = np.full(n, 1.0, dtype=np.float32)
+            drags = np.full(n, 0.05, dtype=np.float32)
+            ang_drags = np.full(n, 0.25, dtype=np.float32)
+            vel = np.zeros((n, 3), dtype=np.float32)
+            ang_vel = np.zeros((n, 3), dtype=np.float32)
+            PublicPhysics.configure_rigidbody_batch(
+                wave, pos, rot, sizes, masses, drags, ang_drags, vel, ang_vel
+            )
+            _physics_play.frames(2, dt)
+
+        _physics_play.frames(8, dt)
+        states = PublicPhysics.get_rigidbody_states(
+            [c.get_component(PublicRigidbody) for c in clones[::25]], fields=("position",)
+        )
+        assert np.all(np.isfinite(states["position"]))
+        assert np.all(states["position"][:, 1] > 0.1)

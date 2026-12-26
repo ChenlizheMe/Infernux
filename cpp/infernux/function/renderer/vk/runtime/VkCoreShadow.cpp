@@ -124,6 +124,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
     // Reuse the prepared caster list while the draw publication and its
     // material bindings are unchanged. The atlas can still redraw every frame.
     const uint64_t shadowMaterialPublicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
+    const uint64_t shadowPipelinePublicationGeneration = m_materialPipelineManager.GetPipelinePublicationGeneration();
     const uint64_t activeShadowBufferIdentity =
         m_shadowDrawCallsPtr ? m_shadowListBufferIdentity : m_drawListBufferIdentity;
 #if INFERNUX_FRAME_PROFILE
@@ -136,14 +137,23 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
     const bool usesMainDrawListMetadata = !m_shadowDrawCallsPtr && m_drawListMetadataSource == m_drawCallsPtr &&
                                           m_drawListMetadata.size() == activeShadowDrawCalls.size() &&
                                           m_drawListBufferRevision == m_objectBufferRevision;
+    bool shadowMaterialDescriptorsValid =
+        m_shadowScratchPipelinePublicationGeneration == shadowPipelinePublicationGeneration &&
+        (m_shadowScratchMaterialPublicationGeneration == shadowMaterialPublicationGeneration ||
+         std::all_of(m_resolvedShadowMaterialsScratch.begin(), m_resolvedShadowMaterialsScratch.end(),
+                     [this](const auto &entry) {
+                         return !entry.second.descriptorSet ||
+                                m_materialPipelineManager.IsDescriptorSetLive(entry.second.descriptorSet);
+                     }));
     bool reusedShadowScratch =
         m_shadowScratchValid &&
         (m_shadowScratchDrawListActivation == m_drawListActivation ||
          (activeShadowBufferIdentity != 0 && m_shadowScratchBufferIdentity == activeShadowBufferIdentity &&
           (hasShadowListMetadata || usesMainDrawListMetadata))) &&
-        m_shadowScratchMaterialPublicationGeneration == shadowMaterialPublicationGeneration &&
-        m_shadowScratchDepthFormat == depthFormat && m_shadowScratchQueueMin == queueMin &&
-        m_shadowScratchQueueMax == queueMax;
+        shadowMaterialDescriptorsValid && m_shadowScratchDepthFormat == depthFormat &&
+        m_shadowScratchQueueMin == queueMin && m_shadowScratchQueueMax == queueMax;
+    if (reusedShadowScratch)
+        m_shadowScratchMaterialPublicationGeneration = shadowMaterialPublicationGeneration;
     const auto readShadowCaster = [&](uint32_t index) {
         const auto &draw = m_shadowDrawScratch[index];
         return ShadowCasterForDraw(*draw.dc, draw.worldBounds);
@@ -403,6 +413,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         m_shadowScratchDrawListActivation = m_drawListActivation;
         m_shadowScratchBufferIdentity = activeShadowBufferIdentity;
         m_shadowScratchMaterialPublicationGeneration = shadowMaterialPublicationGeneration;
+        m_shadowScratchPipelinePublicationGeneration = shadowPipelinePublicationGeneration;
         m_shadowScratchDepthFormat = depthFormat;
         m_shadowScratchQueueMin = queueMin;
         m_shadowScratchQueueMax = queueMax;

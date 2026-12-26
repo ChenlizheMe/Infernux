@@ -165,6 +165,13 @@ class MeshRenderer(BuiltinComponent):
     def shared_mesh(self) -> Optional[Mesh]: ...
     @shared_mesh.setter
     def shared_mesh(self, value: Optional[Mesh]) -> None: ...
+    @staticmethod
+    def assign_batch(
+        renderers: Any,
+        mesh_guids: Any,
+        material_groups: Any,
+        group_indices: Any,
+    ) -> None: ...
     def get_material_slot_names(self) -> List[str]:
         """Return material slot names from the model file."""
         ...

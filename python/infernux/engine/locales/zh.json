@@ -592,6 +592,8 @@
   "game_view.engine_not_init": "引擎未初始化",
   "game_view.fit": "适应",
   "game_view.stats": "统计",
+  "game_view.mute": "静音游戏声音",
+  "game_view.unmute": "恢复游戏声音",
   "game_view.stats.title": "Game 输出统计",
   "game_view.stats.physics_backend": "物理后端",
   "game_view.stats.frame_time": "整帧间隔",

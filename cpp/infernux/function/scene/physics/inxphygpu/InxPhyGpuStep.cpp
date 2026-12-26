@@ -159,6 +159,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     const auto packedMass = model.dimensions.layout[3];
     const auto worldWords = [worlds](uint64_t words) { return words * worlds; };
     StepBuilder b(host, target, worlds, independentScene ? &initialWorlds : nullptr, programs != nullptr);
+    b.sharedConvexSource = handoff.sharedConvexSource;
+    b.sharedConvexModel = handoff.sharedConvexModel;
+    b.reusableScratchPorts = handoff.reusableScratchPorts.empty() ? nullptr : &handoff.reusableScratchPorts;
     const uint32_t allWorldsEnabled = 1;
     b.worldSelection = b.Seed("fixedWorldSelection", 1, &allWorldsEnabled, worlds);
     const auto dimensions = b.Seed("model", 8, &model.dimensions, 1, BufferUsageFlags::Uniform);
@@ -257,6 +260,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     std::vector<ComputeWorkDispatch> rayDispatches;
     const bool publishedRaysEnabled = traceRays && controlSlots;
     std::optional<GeometrySlots> particleGeometry;
+    std::optional<GeometrySlots> boundCollisionGeometry;
     uint32_t contactGeometryFrames = NoModelIndex;
     ComputeWorkDispatch publishedGeometry;
     BodyBoundsSlots publishedBodyBounds;
@@ -326,10 +330,12 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 capacity.contactsPerWorld == 0)
                 throw std::invalid_argument("inxphygpu collision requires geometry rows and nonzero stream capacities");
             const auto geometry = BindGeometry(b, model, *collision, traceRays || controlSlots);
+            boundCollisionGeometry = geometry;
             contactGeometryFrames = geometry.frames;
             if (controlSlots)
                 particleGeometry = geometry;
             if (traceRays) {
+                const bool deferPublishedRayBvh = publishedRaysEnabled && !programs;
                 if (!publishedRaysEnabled) {
                     if (branches != 0) {
                         if (fuseKinematicsIntoDynamics) {
@@ -353,7 +359,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                         {9, geometry.geometries, R},
                                                         {10, geometry.frames, W, true}}));
                 }
-                raySlots = AddRayWork(b, model, *collision, geometry, rayLayout, rayDispatches, publishedRaysEnabled);
+                raySlots = deferPublishedRayBvh ? AddPublishedQuerySlots(b, model, *collision, geometry, rayLayout)
+                                                : AddRayWork(b, model, *collision, geometry, rayLayout, rayDispatches,
+                                                             publishedRaysEnabled);
                 if (publishedRaysEnabled) {
                     publishedGeometry =
                         b.Dispatch("position", "published_geom_local_to_global", model.dimensions.layout[0],
@@ -1225,7 +1233,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     b.ports.resize(residentPorts);
     auto recipe =
         std::make_shared<rhi::ComputeWorkRecipe>(host, std::move(b.slots), std::move(b.ports), std::move(b.dispatches));
-    auto work = recipe->Instantiate();
+    if (!b.reusedPortInputs.empty()) {
+        b.reusedPortInputs.erase(
+            std::remove_if(b.reusedPortInputs.begin(), b.reusedPortInputs.end(),
+                           [residentPorts](const auto &entry) { return entry.first >= residentPorts; }),
+            b.reusedPortInputs.end());
+    }
+    auto work = b.reusedPortInputs.empty() ? recipe->Instantiate() : recipe->InstantiateIndexed(b.reusedPortInputs);
     if (!work)
         return {};
 
@@ -1305,18 +1319,38 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         publishedRays.m_particleCold = buffers[particleGeometry->data];
     }
     if (raySlots) {
-        rays = {buffers[raySlots->inputs], publishedRaysEnabled ? nullptr : buffers[raySlots->hits]};
-        rayWork.reserve(rayDispatches.size());
-        for (auto &dispatch : rayDispatches)
-            rayWork.push_back(BindDispatch(std::move(dispatch), buffers));
+        if (!raySlots->lazyRayBvh) {
+            rays = {buffers[raySlots->inputs], publishedRaysEnabled ? nullptr : buffers[raySlots->hits]};
+            rayWork.reserve(rayDispatches.size());
+            for (auto &dispatch : rayDispatches)
+                rayWork.push_back(BindDispatch(std::move(dispatch), buffers));
+        }
         if (publishedRaysEnabled) {
-            publishedRays.m_inputs = rays.inputs;
             publishedRays.m_settings = buffers[raySlots->settings];
-            publishedRays.m_inputSettings = buffers[raySlots->inputSettings];
-            publishedRays.m_outputSettings = buffers[raySlots->outputSettings];
-            publishedRays.m_pack = BindDispatch(std::move(raySlots->pack), buffers);
-            publishedRays.m_project = BindDispatch(std::move(raySlots->project), buffers);
-            publishedRays.m_traceAll = BindDispatch(std::move(raySlots->traceAll), buffers);
+            if (raySlots->lazyRayBvh) {
+                auto lazy = std::make_shared<LazyPublishedRayState>();
+                lazy->shaderTarget = target;
+                lazy->layout = rayLayout;
+                lazy->geometryCount = model.dimensions.layout[0];
+                lazy->localBounds = buffers[boundCollisionGeometry->bounds];
+                lazy->geometryFrames = buffers[boundCollisionGeometry->frames];
+                lazy->collisionShapes = buffers[boundCollisionGeometry->shapes];
+                lazy->rayMetadata = buffers[raySlots->metadata];
+                lazy->convexData = buffers[boundCollisionGeometry->data];
+                if (b.HasBuiltRayIndex())
+                    lazy->prebuiltIndex = b.TakeBuiltRayIndex();
+                else
+                    lazy->source = CaptureLazyRayBvhSource(model, *collision, b.ReferenceInitial());
+                publishedRays.m_lazyRays = std::move(lazy);
+            } else {
+                publishedRays.m_inputs = rays.inputs;
+                publishedRays.m_inputSettings = buffers[raySlots->inputSettings];
+                publishedRays.m_outputSettings = buffers[raySlots->outputSettings];
+                publishedRays.m_pack = BindDispatch(std::move(raySlots->pack), buffers);
+                publishedRays.m_project = BindDispatch(std::move(raySlots->project), buffers);
+                publishedRays.m_traceAll = BindDispatch(std::move(raySlots->traceAll), buffers);
+                publishedRays.m_rayWork = std::move(rayWork);
+            }
             if (raySlots->closest.kernel) {
                 publishedRays.m_closest = BindDispatch(std::move(raySlots->closest), buffers);
                 publishedRays.m_closestRequest = buffers[raySlots->closestSettings];
@@ -1328,7 +1362,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             publishedRays.m_geometryCount = model.dimensions.layout[0];
             publishedRays.m_bodyCount = nb;
             publishedRays.m_capacity = rayLayout.raysPerWorld;
-            publishedRays.m_rayWork = std::move(rayWork);
             if (publishedGeometry.kernel)
                 publishedRays.m_geometry = BindDispatch(std::move(publishedGeometry), buffers);
             if (publishedBodyBounds.select.kernel) {
@@ -1448,6 +1481,18 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         std::move(sceneJoints), std::move(publishedRays), std::move(fixedInputs)));
     step->m_dimensions = model.dimensions;
     step->m_shaderTarget = target;
+    if (collision && collision->sharedConvexData && b.convexModelSlot != NoModelIndex &&
+        b.convexModelSlot < buffers.size()) {
+        step->m_sharedConvexSource = collision->sharedConvexData;
+        step->m_convexModelBuffer = buffers[b.convexModelSlot];
+    }
+    if (!b.scratchPortSlots.empty()) {
+        step->m_reusableScratchPorts.reserve(b.scratchPortSlots.size());
+        for (auto &[name, slot] : b.scratchPortSlots) {
+            if (slot < residentSlots && slot < buffers.size() && buffers[slot])
+                step->m_reusableScratchPorts.emplace_back(std::move(name), buffers[slot]);
+        }
+    }
     if (response) {
         step->m_constraintRowCapacity = response->constraintRows;
         step->m_contactCapacity = capacity.contactsPerWorld;
@@ -1474,5 +1519,17 @@ InxPhyGpuStep::InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi
       m_substeps(std::move(substeps)), m_sceneJoints(std::move(sceneJoints)), m_publishedRays(std::move(publishedRays)),
       m_fixedInputs(std::move(fixedInputs))
 {
+}
+
+void InxPhyGpuStep::CollectReusableScratchPorts(
+    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &out) const
+{
+    out.reserve(out.size() + m_reusableScratchPorts.size());
+    for (const auto &[name, buffer] : m_reusableScratchPorts) {
+        if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
+            buffer->GetBuffer().IsValid()) {
+            out.try_emplace(name, buffer);
+        }
+    }
 }
 } // namespace infernux::physics::inxphygpu

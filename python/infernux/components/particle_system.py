@@ -619,6 +619,9 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
 
     def set_parameter(self, name: str, value) -> None:
         parameter = self._require_exposed_parameter(name)
+        self._set_resolved_parameter(parameter, value)
+
+    def _set_resolved_parameter(self, parameter, value) -> None:
         normalized = self._normalize_parameter_value(parameter, value)
         current = self._parameter_overrides.get(parameter.stable_id, parameter.default)
         if current == normalized:
@@ -628,7 +631,7 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
                 # An explicit setter still authors this range after the GPU
                 # has changed it; the CPU override is not a GPU readback.
                 self._upload_parameter_overrides((parameter.stable_id,))
-                self._refresh_parameter_material_bindings()
+                self._refresh_parameter_material_bindings((parameter.stable_id,))
             return
         marker = object()
         previous = self._parameter_overrides.get(parameter.stable_id, marker)
@@ -660,7 +663,7 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
             self._store_parameter_overrides()
         self._gpu_update_dirty = True
         if parameter.value_type.value_type not in {ValueType.TEXTURE2D, ValueType.MESH}:
-            self._refresh_parameter_material_bindings()
+            self._refresh_parameter_material_bindings((parameter.stable_id,))
 
     def get_parameter(self, name: str):
         parameter = self._require_exposed_parameter(name)
@@ -674,7 +677,7 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
                 return False
             if parameter.value_type.value_type not in {ValueType.TEXTURE2D, ValueType.MESH}:
                 self._upload_parameter_overrides((parameter.stable_id,))
-                self._refresh_parameter_material_bindings()
+                self._refresh_parameter_material_bindings((parameter.stable_id,))
             return False
         previous = self._parameter_overrides.pop(parameter.stable_id)
         if self._has_unpublished_candidate():
@@ -696,7 +699,7 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
             self._store_parameter_overrides()
         self._gpu_update_dirty = True
         if parameter.value_type.value_type not in {ValueType.TEXTURE2D, ValueType.MESH}:
-            self._refresh_parameter_material_bindings()
+            self._refresh_parameter_material_bindings((parameter.stable_id,))
         return True
 
     def set_texture(self, name: str, value) -> None:
@@ -902,12 +905,52 @@ class ParticleSystem(_ParticleGpuGraphMixin, _ParticleGizmoMixin, _ParticleGpuBi
     @property
     def is_resident(self) -> bool:
         """Whether this system currently owns valid native GPU runtime state."""
-        return bool(self.runtime_diagnostics()["resident"])
+        self._ensure_runtime_state()
+        metadata = self._particle_metadata
+        emitters = getattr(metadata, "emitters", None) if metadata is not None else None
+        if not emitters:
+            return False
+        emitter_ids = getattr(self, "_gpu_emitter_ids", ())
+        if not emitter_ids:
+            return False
+        native = self._native_engine()
+        if native is None:
+            return False
+        num_emitters = len(emitters)
+        for index, emitter_id in zip(getattr(self, "_gpu_emitter_indices", ()), emitter_ids):
+            if 0 <= index < num_emitters and emitter_id and int(native._gpu_particle_artifact_revision(emitter_id)) > 0:
+                return True
+        return False
 
     @property
     def is_playing(self) -> bool:
         """Whether at least one enabled resident emitter is advancing."""
-        return bool(self.runtime_diagnostics()["playing"])
+        self._ensure_runtime_state()
+        metadata = self._particle_metadata
+        emitters = getattr(metadata, "emitters", None) if metadata is not None else None
+        if not emitters:
+            return False
+        emitter_ids = getattr(self, "_gpu_emitter_ids", ())
+        if not emitter_ids:
+            return False
+        native = self._native_engine()
+        if native is None:
+            return False
+        num_emitters = len(emitters)
+        for index, emitter_id, runtime in zip(
+            getattr(self, "_gpu_emitter_indices", ()),
+            emitter_ids,
+            getattr(self, "_gpu_controllers", ()),
+        ):
+            if not (0 <= index < num_emitters) or not emitter_id:
+                continue
+            if not getattr(runtime, "is_playing", False):
+                continue
+            if not self._emitter_instance_options(emitters[index].stable_id)["enabled"]:
+                continue
+            if int(native._gpu_particle_artifact_revision(emitter_id)) > 0:
+                return True
+        return False
 
     @property
     def time(self) -> float:

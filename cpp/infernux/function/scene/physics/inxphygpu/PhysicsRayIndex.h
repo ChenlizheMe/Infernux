@@ -6,6 +6,8 @@
 #include "../../../../core/math/Bvh.h"
 #include "InxPhyGpuCollisionModel.h"
 
+#include <glm/gtc/quaternion.hpp>
+
 namespace infernux::physics::inxphygpu
 {
 
@@ -34,6 +36,26 @@ struct PhysicsRayIndex
 [[nodiscard]] PhysicsRayIndex BuildInxPhyGpuRayIndex(const InxPhyGpuModel &model,
                                                      const InxPhyGpuCollisionModel &collision,
                                                      const InxPhyGpuWorldInitialState *reference = nullptr);
+
+struct LazyRayBodyFrame
+{
+    glm::vec3 position{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    bool isStatic = false;
+};
+
+struct LazyRayBvhSource
+{
+    std::vector<LazyRayBodyFrame> bodies;
+    std::vector<ModelGeometry> geometries;
+    std::vector<InxPhyGpuLocalBound> bounds;
+};
+
+[[nodiscard]] LazyRayBvhSource CaptureLazyRayBvhSource(const InxPhyGpuModel &model,
+                                                       const InxPhyGpuCollisionModel &collision,
+                                                       const InxPhyGpuWorldInitialState *reference = nullptr);
+
+[[nodiscard]] PhysicsRayIndex BuildRayIndexFromLazySource(const LazyRayBvhSource &source);
 
 /// Append a mesh-local tree and return its descriptor index. Face indices address
 /// the same immutable vertex array as the convex and ray geometry programs.

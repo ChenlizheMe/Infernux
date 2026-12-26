@@ -149,6 +149,16 @@ class AudioEngine
         return GetBusVolume("Master");
     }
 
+    // Editor monitoring is independent of authored mixer automation and asset previews.
+    void SetGameMuted(bool muted)
+    {
+        m_gameMuted.store(muted, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool IsGameMuted() const
+    {
+        return m_gameMuted.load(std::memory_order_relaxed);
+    }
+
     /// @brief Configure one of Master/Music/SFX/Ambience/UI.
     void SetBusVolume(const std::string &busName, float volume);
     [[nodiscard]] float GetBusVolume(const std::string &busName) const;
@@ -260,6 +270,7 @@ class AudioEngine
 
     bool m_initialized = false;
     bool m_globalPaused = false;
+    std::atomic<bool> m_gameMuted{false};
     // Authored automation belongs to the owner thread; only complete snapshots
     // cross into the device callback. Master is included once in each bus gain,
     // before SDL sums/clamps voices, preserving output headroom.

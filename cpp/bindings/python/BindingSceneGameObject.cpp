@@ -438,6 +438,8 @@ static void BindPythonComponentAccess(NativeClass<GameObject> &cls)
                 return result;
             },
             "Get all Python components attached to this GameObject")
+        .def("_has_py_components_in_subtree", &GameObject::HasPythonComponentsInSubtree,
+             "Return true if this GameObject or any descendant attaches a Python component")
         .def(
             "remove_py_component",
             [](GameObject *obj, py::object pyComponent) {

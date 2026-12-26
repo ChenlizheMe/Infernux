@@ -5,6 +5,7 @@
 #include "function/resources/InxMaterial/InxMaterial.h"
 #include "function/resources/InxMesh/InxMesh.h"
 #include "function/resources/InxResource/InxResourceMeta.h"
+#include "function/scene/GameObject.h"
 #include "function/scene/MeshRenderer.h"
 #include <cstring>
 
@@ -61,7 +62,154 @@ static void BindRendererMaterials(NativeClass<MeshRenderer, Component> &cls)
              "Replace all slots with GUIDs, InxMaterial instances, or None")
         .def(
             "set_material_slot_count", [](MeshRenderer &mr, uint32_t count) { mr.SetMaterialSlotCount(count); },
-            py::arg("count"), "Set the number of material slots");
+            py::arg("count"), "Set the number of material slots")
+        .def_static(
+            "_assign_batch",
+            [](const py::sequence &pyRenderers, const py::sequence &pyMeshGuids, const py::sequence &pyMaterialGroups,
+               const py::handle &pyGroupIndices) {
+                const size_t count = py::len(pyRenderers);
+                if (py::len(pyMeshGuids) != count)
+                    throw py::value_error("MeshRenderer.assign_batch requires len(mesh_guids) == len(renderers)");
+
+                std::vector<int32_t> groupIndices(count, 0);
+                if (py::isinstance<py::buffer>(pyGroupIndices)) {
+                    py::buffer_info info = py::reinterpret_borrow<py::buffer>(pyGroupIndices).request();
+                    if (info.ndim != 1 || static_cast<size_t>(info.shape[0]) != count)
+                        throw py::value_error("MeshRenderer.assign_batch group_indices must be a 1D array of length N");
+                    const char *raw = static_cast<const char *>(info.ptr);
+                    const py::ssize_t stride = info.strides[0];
+                    if (info.itemsize == 4 && (info.format == "i" || info.format == "l")) {
+                        if (stride == 4 && count > 0) {
+                            std::memcpy(groupIndices.data(), raw, count * sizeof(int32_t));
+                        } else {
+                            for (size_t i = 0; i < count; ++i)
+                                groupIndices[i] =
+                                    *reinterpret_cast<const int32_t *>(raw + static_cast<py::ssize_t>(i) * stride);
+                        }
+                    } else if (info.itemsize == 8 && (info.format == "q" || info.format == "l")) {
+                        for (size_t i = 0; i < count; ++i) {
+                            const int64_t val =
+                                *reinterpret_cast<const int64_t *>(raw + static_cast<py::ssize_t>(i) * stride);
+                            groupIndices[i] = static_cast<int32_t>(val);
+                        }
+                    } else {
+                        const auto seq = py::reinterpret_borrow<py::sequence>(pyGroupIndices);
+                        for (size_t i = 0; i < count; ++i)
+                            groupIndices[i] = seq[i].cast<int32_t>();
+                    }
+                } else {
+                    const auto seq = py::reinterpret_borrow<py::sequence>(pyGroupIndices);
+                    if (py::len(seq) != count)
+                        throw py::value_error(
+                            "MeshRenderer.assign_batch requires len(group_indices) == len(renderers)");
+                    for (size_t i = 0; i < count; ++i)
+                        groupIndices[i] = seq[i].cast<int32_t>();
+                }
+
+                if (count == 0)
+                    return;
+
+                const size_t groupCount = py::len(pyMaterialGroups);
+                std::vector<std::vector<MeshRenderer::MaterialSlotValue>> resolvedGroups(groupCount);
+                for (size_t g = 0; g < groupCount; ++g) {
+                    const auto slotSeq = py::reinterpret_borrow<py::sequence>(pyMaterialGroups[g]);
+                    const size_t slotCount = py::len(slotSeq);
+                    auto &slots = resolvedGroups[g];
+                    slots.reserve(slotCount);
+                    for (size_t s = 0; s < slotCount; ++s) {
+                        py::handle item = slotSeq[s];
+                        if (item.is_none()) {
+                            slots.emplace_back(std::string{});
+                        } else if (py::isinstance<py::str>(item)) {
+                            slots.emplace_back(item.cast<std::string>());
+                        } else if (py::isinstance<InxMaterial>(item)) {
+                            slots.emplace_back(item.cast<std::shared_ptr<InxMaterial>>());
+                        } else {
+                            py::object candidate = py::reinterpret_borrow<py::object>(item);
+                            PyObject *nativeAttr = PyObject_GetAttrString(candidate.ptr(), "_native");
+                            if (!nativeAttr) {
+                                PyErr_Clear();
+                                nativeAttr = PyObject_GetAttrString(candidate.ptr(), "native");
+                                if (!nativeAttr)
+                                    PyErr_Clear();
+                            }
+                            if (nativeAttr) {
+                                py::object inner = py::reinterpret_steal<py::object>(nativeAttr);
+                                if (!inner.is_none())
+                                    candidate = std::move(inner);
+                            }
+                            if (!py::isinstance<InxMaterial>(candidate))
+                                throw py::type_error("MeshRenderer.assign_batch material slots expect Material, "
+                                                     "InxMaterial, GUID str, or None");
+                            slots.emplace_back(candidate.cast<std::shared_ptr<InxMaterial>>());
+                        }
+                    }
+                }
+
+                std::vector<MeshRenderer *> renderers(count, nullptr);
+                std::vector<std::string> meshGuids(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const int32_t gIdx = groupIndices[i];
+                    if (gIdx < 0 || static_cast<size_t>(gIdx) >= groupCount)
+                        throw py::index_error("MeshRenderer.assign_batch group_indices element out of range");
+
+                    py::handle rHandle = pyRenderers[i];
+                    if (rHandle.is_none())
+                        throw py::value_error("MeshRenderer.assign_batch renderer cannot be None");
+                    MeshRenderer *mr = nullptr;
+                    if (py::isinstance<MeshRenderer>(rHandle)) {
+                        mr = rHandle.cast<MeshRenderer *>();
+                    } else if (py::isinstance<GameObject>(rHandle)) {
+                        if (auto *go = rHandle.cast<GameObject *>()) {
+                            mr = go->GetComponent<MeshRenderer>();
+                            if (!mr)
+                                mr = go->AddComponent<MeshRenderer>();
+                        }
+                    } else {
+                        PyObject *cppAttr = PyObject_GetAttrString(rHandle.ptr(), "_cpp_component");
+                        if (cppAttr) {
+                            py::object cppObj = py::reinterpret_steal<py::object>(cppAttr);
+                            if (!cppObj.is_none() && py::isinstance<MeshRenderer>(cppObj))
+                                mr = cppObj.cast<MeshRenderer *>();
+                        } else {
+                            PyErr_Clear();
+                        }
+                    }
+                    if (!mr)
+                        throw py::type_error(
+                            "MeshRenderer.assign_batch expects live MeshRenderer or GameObject instances");
+                    renderers[i] = mr;
+
+                    py::handle gHandle = pyMeshGuids[i];
+                    if (!gHandle.is_none()) {
+                        if (py::isinstance<py::str>(gHandle)) {
+                            meshGuids[i] = gHandle.cast<std::string>();
+                        } else if (py::isinstance<InxMesh>(gHandle)) {
+                            if (const auto *m = gHandle.cast<const InxMesh *>())
+                                meshGuids[i] = m->GetGuid();
+                        } else {
+                            meshGuids[i] = gHandle.attr("guid").cast<std::string>();
+                        }
+                    }
+                }
+
+                py::gil_scoped_release release;
+                auto &registry = AssetRegistry::Instance();
+                for (size_t i = 0; i < count; ++i) {
+                    MeshRenderer *mr = renderers[i];
+                    mr->SetMaterialSlots(resolvedGroups[static_cast<size_t>(groupIndices[i])]);
+                    const std::string &guid = meshGuids[i];
+                    if (guid.empty()) {
+                        mr->ClearMeshAsset();
+                    } else if (auto mesh = registry.LoadAsset<InxMesh>(guid, ResourceType::Mesh)) {
+                        mr->SetMeshAsset(guid, std::move(mesh));
+                    } else {
+                        mr->SetMeshAssetGuid(guid);
+                    }
+                }
+            },
+            py::arg("renderers"), py::arg("mesh_guids"), py::arg("material_groups"), py::arg("group_indices"),
+            "Batch-assign shared material groups and registered mesh GUIDs across N MeshRenderers");
 }
 
 static void BindRendererParameters(NativeClass<MeshRenderer, Component> &cls)

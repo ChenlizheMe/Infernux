@@ -14,6 +14,7 @@ struct PhysicsShapeLeaf
 };
 
 /// Flatten already-scaled authoring geometry in Collider member and subshape order.
+void CollectPhysicsShapeLeavesInto(const JPH::Shape &shape, uint32_t memberCount, std::vector<PhysicsShapeLeaf> &out);
 [[nodiscard]] std::vector<PhysicsShapeLeaf> CollectPhysicsShapeLeaves(const JPH::Shape &shape, uint32_t memberCount);
 
 } // namespace infernux

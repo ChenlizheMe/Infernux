@@ -18,6 +18,7 @@ from infernux.core.asset_types import read_mesh_import_settings
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags, InxMaterial, SceneManager, Vector3
 from infernux.renderstack import DefaultForwardPipeline
+from renderer_fixture import render_deadline
 
 
 def main() -> int:
@@ -81,7 +82,7 @@ def main() -> int:
             renderer.set_mesh_asset_guid(imported.guid)
             renderer.set_material(0, InxMaterial.create_default_unlit())
 
-            deadline = monotonic() + 15.0
+            deadline = render_deadline(15.0)
             format_observed_at = None
             ticket = None
             first_pixels = None

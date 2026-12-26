@@ -1049,6 +1049,7 @@ void TransformECSStore::BeginFrameCache()
     }
     m_fcDirtyIndices.clear();
     m_fcPublishedPhysicsPose = false;
+    m_fcHasPendingAuthoredPoseWrites = false;
 
     m_frameCacheActive = true;
 }
@@ -1060,11 +1061,13 @@ bool TransformECSStore::EndFrameCache()
     }
     if (m_fcDirtyIndices.empty()) {
         m_frameCacheActive = false;
+        m_fcHasPendingAuthoredPoseWrites = false;
         return false;
     }
     PhysicsPoseReadScope maintenance(*this);
 
     m_frameCacheActive = false;
+    m_fcHasPendingAuthoredPoseWrites = false;
     bool requiresFullSync = false;
 
     // Ancestor publication invalidates descendant Euler caches. Preserve
@@ -1369,6 +1372,8 @@ void TransformECSStore::MarkFrameCacheDirty(uint32_t slotIndex, uint8_t bits)
     if (m_fcDirty[slotIndex] == 0)
         m_fcDirtyIndices.push_back(slotIndex);
     m_fcDirty[slotIndex] |= bits;
+    if ((bits & kAuthoredPosePending) != 0)
+        m_fcHasPendingAuthoredPoseWrites = true;
 }
 
 void TransformECSStore::InvalidateWorldMatrixCache(uint32_t slotIndex)
@@ -1407,8 +1412,9 @@ void TransformECSStore::MarkWorldMatrixDirty(uint32_t slotIndex)
 
 void TransformECSStore::ConsumeAuthoredPoseWrites(void (*visitor)(Transform *, bool))
 {
-    if (!m_frameCacheActive)
+    if (!m_frameCacheActive || !m_fcHasPendingAuthoredPoseWrites)
         return;
+    m_fcHasPendingAuthoredPoseWrites = false;
     // The sparse list is frame-local and allocation resets the flags. Local
     // setters need not populate the lazy world-pose cache (m_fcStamp).
     for (const uint32_t index : m_fcDirtyIndices) {

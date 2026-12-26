@@ -18,6 +18,42 @@ def wait_for(predicate):
     assert predicate()
 
 
+def test_game_mute_keeps_playback_mixer_and_preview_independent(scene, tmp_path):
+    path = tmp_path / "monitor.ogg"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "native/fixtures/audio/stream_probe.ogg", path)
+    clip = AudioClip()
+    assert clip.load_from_file(str(path))
+    owner = scene.create_game_object("Game mute probe")
+    source = owner.add_component("AudioSource")._require_cpp_component()
+    source.play_on_awake = False
+    source.spatial_blend = 0
+    source.track_count = 1
+    source.set_track_clip(0, clip)
+    audio = AudioEngine.instance()
+    previous = audio.game_muted, audio.master_volume
+    try:
+        audio.resume_all()
+        audio.master_volume = .65
+        audio.game_muted = False
+        source.play(0)
+        wait_for(lambda: audio.output_peak > .02 and source.get_track_time(0) > .05)
+        audio.game_muted = True
+        position = source.get_track_time(0)
+        wait_for(lambda: audio.output_peak == 0 and source.get_track_time(0) > position + .1)
+        assert audio.master_volume == pytest.approx(.65)
+        assert audio.play_preview(str(path))
+        wait_for(lambda: audio.output_peak > .02)
+        audio.stop_preview()
+        wait_for(lambda: audio.output_peak == 0)
+        audio.game_muted = False
+        wait_for(lambda: audio.output_peak > .02)
+    finally:
+        audio.stop_preview()
+        source.stop_all()
+        audio.game_muted, audio.master_volume = previous
+        scene.destroy_game_object(owner)
+
+
 @pytest.mark.parametrize("extension", ["ogg", "flac", "mp3"])
 @pytest.mark.parametrize("mode", ["decompress_on_load", "streaming"])
 @pytest.mark.parametrize("mono", [False, True])

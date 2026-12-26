@@ -142,7 +142,8 @@ class _ParticleGpuBindingMixin:
             Debug.log_error(f"Particle shader preparation failed: {exc}")
 
     def _gpu_material_binding(
-        self, output, emitter_id: str = "", parameters=(), *, parameter_overrides=None, materials=None
+        self, output, emitter_id: str = "", parameters=(), *, parameter_overrides=None, materials=None,
+        only_parameter_ids=None,
     ) -> dict[str, object]:
         overrides = self._parameter_overrides if parameter_overrides is None else parameter_overrides
         cache = self._output_materials if materials is None else materials
@@ -169,10 +170,14 @@ class _ParticleGpuBindingMixin:
             ):
                 material = self._create_gpu_output_material(output, emitter_id)
                 cache[cache_key] = material
+                # A new material has no authored inputs yet.
+                only_parameter_ids = None
             elif materials is not None:
                 Shader._apply_published_surface(material)
             parameters_by_id = {parameter.stable_id: parameter for parameter in parameters}
             for binding in output.shader_properties:
+                if only_parameter_ids is not None and binding.parameter_id not in only_parameter_ids:
+                    continue
                 # A connected graph parameter owns the value even before the
                 # first override, and after reset. Shader defaults only apply
                 # to unconnected shader inputs.

@@ -183,6 +183,8 @@ void RegisterAudioBindings(py::module_ &m)
                                "Stable identity of the active world AudioListener owner, or zero")
         .def_property("master_volume", &AudioEngine::GetMasterVolume, &AudioEngine::SetMasterVolume,
                       "Master volume (0.0 = silence, 1.0 = full)")
+        .def_property("game_muted", &AudioEngine::IsGameMuted, &AudioEngine::SetGameMuted,
+                      "Silence game voices without pausing playback or muting editor previews")
         .def("set_bus_volume", &AudioEngine::SetBusVolume, py::arg("bus_name"), py::arg("volume"),
              "Set the volume of Master, Music, SFX, Ambience, or UI")
         .def("get_bus_volume", &AudioEngine::GetBusVolume, py::arg("bus_name"), "Get a named bus volume")

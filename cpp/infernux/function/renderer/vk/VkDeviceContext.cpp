@@ -1307,17 +1307,7 @@ int VkDeviceContext::RateDeviceSuitability(VkPhysicalDevice device) const
     VkPhysicalDeviceProperties deviceProperties;
     vkGetPhysicalDeviceProperties(device, &deviceProperties);
 
-    int score = 0;
-
-    // Discrete GPUs have significant performance advantage
-    if (deviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-        score += 1000;
-    } else if (deviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        score += 100;
-    }
-
-    // Maximum possible size of textures affects graphics quality
-    score += deviceProperties.limits.maxImageDimension2D;
+    int score = static_cast<int>(deviceProperties.limits.maxImageDimension2D);
 
     // More VRAM is better
     VkPhysicalDeviceMemoryProperties memProps;

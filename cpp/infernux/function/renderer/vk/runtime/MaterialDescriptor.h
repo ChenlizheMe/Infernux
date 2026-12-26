@@ -13,6 +13,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,7 @@ namespace infernux
 {
 // Forward declaration
 class InxVkResourceManager;
+struct MaterialUboBufferPool;
 
 /**
  * @brief MaterialUBO - GPU uniform buffer for material properties
@@ -49,7 +51,8 @@ class MaterialUBO
      * @param layout The UBO layout from shader reflection
      * @return true if creation succeeded
      */
-    bool Create(VmaAllocator allocator, VkDevice device, const MaterialUBOLayout &layout);
+    bool Create(VmaAllocator allocator, VkDevice device, const MaterialUBOLayout &layout,
+                std::shared_ptr<MaterialUboBufferPool> pool = nullptr);
 
     /**
      * @brief Destroy UBO resources
@@ -103,6 +106,7 @@ class MaterialUBO
     VmaAllocation m_allocation = VK_NULL_HANDLE;
     void *m_mappedData = nullptr;
     uint32_t m_size = 0;
+    std::shared_ptr<MaterialUboBufferPool> m_pool;
 
     MaterialUBOLayout m_layout;
     MaterialUniformLayout m_uniformLayout;
@@ -357,6 +361,9 @@ class MaterialDescriptorManager
      */
     void Clear();
 
+    /// Release idle pooled UBO buffers back to VMA (called on empty-world drain and Clear/Shutdown).
+    void FlushPooledUboBuffers() noexcept;
+
     [[nodiscard]] size_t GetDescriptorSetCount() const noexcept
     {
         return m_descriptorSets.size();
@@ -406,6 +413,7 @@ class MaterialDescriptorManager
     VkPhysicalDevice m_physicalDevice = VK_NULL_HANDLE;
 
     vk::VkDescriptorManager *m_descriptorManager = nullptr;
+    std::shared_ptr<MaterialUboBufferPool> m_uboPool;
 
     std::unordered_map<std::string, std::unique_ptr<MaterialDescriptorSet>> m_descriptorSets;
     struct RendererDescriptorEntry

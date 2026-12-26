@@ -43,6 +43,20 @@ class UITextureCache:
         self._generation: int = 0
         self._packet_bindings = None
         self._packet_engine = None
+        self._pass_bindings: dict[str, tuple[int, bool, bool]] | None = None
+        self._pass_observed: set[str] | None = None
+        self._pass_engine = None
+
+    def begin_submission_pass(self, engine):
+        """Reuse resolved imported-texture bindings across elements in one UI submission pass."""
+        self._pass_bindings = {}
+        self._pass_observed = set()
+        self._pass_engine = engine
+
+    def end_submission_pass(self):
+        self._pass_bindings = None
+        self._pass_observed = None
+        self._pass_engine = None
 
     def begin_command_packet(self):
         """Record GUID texture bindings used by one retained draw packet."""
@@ -73,6 +87,34 @@ class UITextureCache:
             bound = bindings.get(guid)
             if bound and bound[0] and not bound[1] and self.binding_state(guid) == bound:
                 return bound[0]
+        pass_bindings = (
+            self._pass_bindings
+            if self._pass_bindings is not None and engine is not None and engine is self._pass_engine
+            else None
+        )
+        pass_observed = self._pass_observed if pass_bindings is not None else None
+        if pass_bindings is not None:
+            pass_bound = pass_bindings.get(guid)
+            if (
+                pass_bound is not None
+                and pass_bound[0]
+                and not pass_bound[1]
+                and self.binding_state(guid) == (pass_bound[0], False)
+            ):
+                if observe and _Infernux.__runtime_profile__ == "desktop":
+                    if pass_observed is not None:
+                        if guid not in pass_observed:
+                            pass_observed.add(guid)
+                            _Infernux._observe_presentation_asset(guid)
+                    else:
+                        _Infernux._observe_presentation_asset(guid)
+                if bindings is not None:
+                    if not bindings and observe:
+                        self._packet_engine = engine
+                    elif not observe or engine is not self._packet_engine:
+                        self._packet_engine = None
+                    bindings[guid] = (pass_bound[0], False)
+                return pass_bound[0]
         native = engine.get_native_engine() if engine is not None else None
         if native is None:
             return 0
@@ -80,9 +122,37 @@ class UITextureCache:
         if not callable(query):
             raise RuntimeError("The current engine lacks GUID-backed UI texture binding")
         if observe and _Infernux.__runtime_profile__ == "desktop":
-            _Infernux._observe_presentation_asset(guid)
-        tid, pending = query(f"ui_img|{guid}", guid)
+            if pass_observed is not None:
+                if guid not in pass_observed:
+                    pass_observed.add(guid)
+                    _Infernux._observe_presentation_asset(guid)
+            else:
+                _Infernux._observe_presentation_asset(guid)
+        wait_ready = (
+            observe
+            and bindings is not None
+            and isinstance(native, _Infernux.Infernux)
+            and _Infernux.SceneManager.instance().is_playing()
+        )
+        if pass_bindings is not None:
+            pass_bound = pass_bindings.get(guid)
+            if (
+                pass_bound is not None
+                and (pass_bound[2] or not wait_ready)
+                and self.binding_state(guid) == (pass_bound[0], pass_bound[1])
+            ):
+                if bindings is not None:
+                    if not bindings and observe:
+                        self._packet_engine = engine
+                    elif not observe or engine is not self._packet_engine:
+                        self._packet_engine = None
+                    bindings[guid] = (pass_bound[0], pass_bound[1])
+                return pass_bound[0]
+        tid, pending = (
+            query(f"ui_img|{guid}", guid, True) if wait_ready else query(f"ui_img|{guid}", guid)
+        )
         tid = int(tid)
+        pending = bool(pending)
         if tid != self._cache.get(guid, 0):
             self._generation += 1
         if tid:
@@ -94,6 +164,8 @@ class UITextureCache:
             self._pending_keys.add(guid)
         else:
             self._pending_keys.discard(guid)
+        if pass_bindings is not None:
+            pass_bindings[guid] = (tid, pending, bool(wait_ready))
         if bindings is not None:
             if not bindings and observe:
                 self._packet_engine = engine
@@ -316,6 +388,10 @@ class UITextureCache:
             self._pending_keys.clear()
             self._prefetch_failures.clear()
             self._released_imports.clear()
+            if self._pass_bindings is not None:
+                self._pass_bindings.clear()
+            if self._pass_observed is not None:
+                self._pass_observed.clear()
             self._generation += 1
         else:
             # Direct removal (identifier is a GUID key)
@@ -324,6 +400,10 @@ class UITextureCache:
             self._pending_keys.discard(identifier)
             self._prefetch_failures.discard(identifier)
             self._released_imports.discard(identifier)
+            if self._pass_bindings is not None:
+                self._pass_bindings.pop(identifier, None)
+            if self._pass_observed is not None:
+                self._pass_observed.discard(identifier)
             # Resolve path → key and remove that too
             resolved = self._path_to_key.pop(identifier, None)
             if resolved and resolved != identifier:
@@ -332,6 +412,10 @@ class UITextureCache:
                 self._pending_keys.discard(resolved)
                 self._prefetch_failures.discard(resolved)
                 self._released_imports.discard(resolved)
+                if self._pass_bindings is not None:
+                    self._pass_bindings.pop(resolved, None)
+                if self._pass_observed is not None:
+                    self._pass_observed.discard(resolved)
             self._generation += 1
 
 

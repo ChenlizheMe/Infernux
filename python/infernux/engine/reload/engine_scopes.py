@@ -78,7 +78,11 @@ class EngineSourceScopes(FileSystemEventHandler):
             self.resources._engine.request_editor_wake()
 
     def submit_pending(self):
+        if not self._pending:
+            return 0
         with self._lock:
+            if not self._pending:
+                return 0
             pending, self._pending = tuple(self._pending), {}
         changed = []
         for path in pending:

@@ -227,6 +227,7 @@ struct InxPhyGpuSceneLayout
 {
     struct World
     {
+        static constexpr uint32_t kMaxDenseBodyId = 131072u;
         struct SurfaceGeometryRange
         {
             uint64_t generation = 0;
@@ -234,18 +235,56 @@ struct InxPhyGpuSceneLayout
             uint32_t second = 0;
         };
         std::vector<InxPhyGpuRegisteredBody> bodies; // Device row, including world row zero.
-        std::unordered_map<uint32_t, uint32_t> rows;
+        std::vector<uint32_t> denseRows;
+        std::unordered_map<uint32_t, uint32_t> sparseRows;
         std::unordered_map<uint32_t, uint32_t> freeArticulationForces; // Body row to generalized force offset.
         std::unordered_map<uint64_t, InxPhyGpuSceneJointBinding> joints;
         std::vector<std::array<float, 2>> surfaceParameters; // Cooked geometry rows.
         std::vector<PhysicsGpuMotionBinding> motion;
         uint64_t topologyGeneration = 0;
-        std::unordered_map<uint64_t, SurfaceGeometryRange> surfaceRanges{};
+        std::vector<std::pair<uint64_t, SurfaceGeometryRange>> surfaceRanges{};
+
+        [[nodiscard]] bool InsertBodyRow(uint32_t bodyId, uint32_t row)
+        {
+            if (bodyId < kMaxDenseBodyId) {
+                if (bodyId >= denseRows.size())
+                    denseRows.resize(static_cast<size_t>(bodyId) + 1u, UINT32_MAX);
+                if (denseRows[bodyId] != UINT32_MAX)
+                    return false;
+                denseRows[bodyId] = row;
+                return true;
+            }
+            return sparseRows.emplace(bodyId, row).second;
+        }
 
         [[nodiscard]] std::optional<uint32_t> BodyRow(uint32_t bodyId) const
         {
-            const auto found = rows.find(bodyId);
-            return found == rows.end() ? std::nullopt : std::make_optional(found->second);
+            if (bodyId < denseRows.size()) {
+                const uint32_t row = denseRows[bodyId];
+                return row == UINT32_MAX ? std::nullopt : std::make_optional(row);
+            }
+            if (bodyId < kMaxDenseBodyId || sparseRows.empty())
+                return std::nullopt;
+            const auto found = sparseRows.find(bodyId);
+            return found == sparseRows.end() ? std::nullopt : std::make_optional(found->second);
+        }
+
+        [[nodiscard]] bool SameBodyRows(const World &other) const noexcept
+        {
+            if (bodies.size() != other.bodies.size())
+                return false;
+            for (size_t row = 0; row < bodies.size(); ++row) {
+                if (bodies[row].bodyId != other.bodies[row].bodyId)
+                    return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] const SurfaceGeometryRange *FindSurfaceRange(uint64_t colliderId) const noexcept
+        {
+            const auto it = std::lower_bound(surfaceRanges.begin(), surfaceRanges.end(), colliderId,
+                                             [](const auto &entry, uint64_t id) noexcept { return entry.first < id; });
+            return (it != surfaceRanges.end() && it->first == colliderId) ? &it->second : nullptr;
         }
 
         [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding> FindPoseBody(PhysicsActorHandle actor,
@@ -611,6 +650,18 @@ std::optional<PhysicsGpuBodyPoseBinding>
 InxPhyGpuFixedPublication::FindPoseBody(uint32_t world, PhysicsActorHandle actor, uint32_t bodyId) const
 {
     return m_layout->worlds.at(world).FindPoseBody(actor, bodyId);
+}
+
+bool InxPhyGpuFixedPublication::HasUneditedBody(uint32_t world, PhysicsActorHandle actor, uint32_t bodyId,
+                                                uint64_t shapeRevision) const noexcept
+{
+    if (!m_layout || world >= m_layout->worlds.size())
+        return false;
+    const auto &mapping = m_layout->worlds[world];
+    const auto row = mapping.BodyRow(bodyId);
+    if (!row || mapping.bodies[*row].shapeRevision != shapeRevision)
+        return false;
+    return mapping.FindPoseBody(actor, bodyId).has_value();
 }
 
 PhysicsGpuMotionExport InxPhyGpuFixedPublication::GatherMotion(uint32_t world,
@@ -990,9 +1041,18 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         const auto worldRow = static_cast<uint32_t>(layout->worlds.size());
         if (source.bodies.size() != scene.bodies.size() || !layout->worldRows.emplace(source.worldId, worldRow).second)
             throw std::invalid_argument("inxphygpu scene world does not match its shared model");
-        InxPhyGpuSceneLayout::World world{std::vector<InxPhyGpuRegisteredBody>(m_bodyCount), {}, {}, {}, {}};
+        InxPhyGpuSceneLayout::World world{std::vector<InxPhyGpuRegisteredBody>(m_bodyCount)};
         world.topologyGeneration = source.topologyGeneration;
-        world.rows.reserve(source.bodies.size());
+        uint32_t maxDenseBodyId = 0u;
+        bool hasDenseBodyIds = false;
+        for (const auto &binding : source.bodies) {
+            if (binding.bodyId < InxPhyGpuSceneLayout::World::kMaxDenseBodyId) {
+                maxDenseBodyId = std::max(maxDenseBodyId, binding.bodyId);
+                hasDenseBodyIds = true;
+            }
+        }
+        if (hasDenseBodyIds)
+            world.denseRows.assign(static_cast<size_t>(maxDenseBodyId) + 1u, UINT32_MAX);
         world.surfaceRanges.reserve(layout->colliderGeometry.size());
         const auto &bodyParameters = initialWorlds.back().model->bodies;
         if (bodyParameters.size() != m_bodyCount)
@@ -1028,7 +1088,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             auto &binding = source.bodies[index];
             const auto &authored = scene.bodies[index];
             const auto row = authored.bodyRow;
-            if (binding.bodyId == UINT32_MAX || !world.rows.emplace(binding.bodyId, row).second)
+            if (binding.bodyId == UINT32_MAX || !world.InsertBodyRow(binding.bodyId, row))
                 throw std::invalid_argument("Duplicate or invalid inxphygpu scene body identity");
             if (!binding.surfaces.empty() && binding.surfaces.size() != authored.surfaceCount)
                 throw std::invalid_argument("inxphygpu scene collider identities must match the shared model");
@@ -1041,11 +1101,15 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 const auto &surf = binding.surfaces[s];
                 const auto &geomRange = layout->colliderGeometry[layout->surfaceOffsets[row] + s];
                 if (geomRange.first < geomRange.second)
-                    world.surfaceRanges.emplace(surf.colliderId,
-                                                InxPhyGpuSceneLayout::World::SurfaceGeometryRange{
-                                                    surf.generation, geomRange.first, geomRange.second});
+                    world.surfaceRanges.emplace_back(surf.colliderId,
+                                                     InxPhyGpuSceneLayout::World::SurfaceGeometryRange{
+                                                         surf.generation, geomRange.first, geomRange.second});
             }
             world.bodies[row] = std::move(binding);
+        }
+        if (world.surfaceRanges.size() > 1u) {
+            std::sort(world.surfaceRanges.begin(), world.surfaceRanges.end(),
+                      [](const auto &a, const auto &b) noexcept { return a.first < b.first; });
         }
         world.joints.reserve(source.joints.size());
         for (const auto &binding : source.joints) {
@@ -1135,6 +1199,21 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                          static_cast<uint32_t>(next) * layout->jointParameterStride + joint.worldAnchorOffset});
             }
             const auto *oldRuntime = predecessors[next].runtime;
+            if (predecessors[next].stealTransientScratch && oldRuntime && oldRuntime->m_step &&
+                handoff.reusableScratchPorts.empty()) {
+                oldRuntime->m_step->CollectReusableScratchPorts(handoff.reusableScratchPorts);
+            }
+            if (!handoff.sharedConvexModel && scene.collision.sharedConvexData) {
+                if (previous->m_convexModelBuffer &&
+                    previous->m_sharedConvexSource == scene.collision.sharedConvexData) {
+                    handoff.sharedConvexSource = scene.collision.sharedConvexData;
+                    handoff.sharedConvexModel = previous->m_convexModelBuffer;
+                } else if (oldRuntime && oldRuntime->m_step &&
+                           oldRuntime->m_step->SharedConvexSource() == scene.collision.sharedConvexData) {
+                    handoff.sharedConvexSource = scene.collision.sharedConvexData;
+                    handoff.sharedConvexModel = oldRuntime->m_step->FrozenConvexModelBuffer();
+                }
+            }
             const auto &newWorld = layout->worlds[next];
             const auto oldWorldRow = old->second;
             const auto newWorldRow = static_cast<uint32_t>(next);
@@ -1189,8 +1268,11 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                      oldWorldRow * oldLayout.velocityStride + oldJoint.velocityOffset,
                      newWorldRow * layout->velocityStride + joint.velocityOffset, ball ? 3u : 1u});
             };
-            for (const auto &[id, row] : layout->worlds[next].rows) {
+            for (uint32_t row = 1; row < m_bodyCount; ++row) {
                 const auto &body = layout->worlds[next].bodies[row];
+                const uint32_t id = body.bodyId;
+                if (id == UINT32_MAX)
+                    continue;
                 const auto oldRow = oldWorld.BodyRow(id);
                 if (!oldRow || !body.actor.IsValid() || body.actor != oldWorld.bodies[*oldRow].actor ||
                     body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent())
@@ -1413,11 +1495,13 @@ InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpu
     const auto bodies = uint64_t{setup.model->model.dimensions.state[2]};
     const auto commandCapacity = grow(m_commandCapacity, m_capacityBodyRows, bodies);
     auto host = m_host;
+    const bool canStealScratch = !capacityOnly && m_layout->worlds.size() == 1 && m_enrolledWorlds.size() == 1 &&
+                                 !m_operation && !m_packet && !m_receipt;
     auto replacement = std::make_shared<InxPhyGpuSceneRuntime>(
         m_work, host, m_target, *setup.model, std::vector<InxPhyGpuRegisteredWorld>(1, setup.world), input.duration,
         ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, commandCapacity,
         m_contactReportsConfigured, substeps, m_rayLayout,
-        std::vector<InxPhyGpuScenePredecessor>{{&previous, capacityOnly ? nullptr : this}});
+        std::vector<InxPhyGpuScenePredecessor>{{&previous, capacityOnly ? nullptr : this, canStealScratch}});
     replacement->m_capacityBodyRows = std::max(m_capacityBodyRows, bodies);
     if (capacityOnly) {
         const auto world = capacityWorld;
@@ -1425,13 +1509,15 @@ InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpu
         const auto &source = m_layout->worlds[world];
         const auto &destination = replacement->m_layout->worlds.front();
         if (accepted.worldId != setup.world.worldId || setup.world.simulationEpoch != accepted.simulationEpoch ||
-            m_bodyCount != replacement->m_bodyCount || source.rows != destination.rows ||
+            m_bodyCount != replacement->m_bodyCount || !source.SameBodyRows(destination) ||
             source.joints.size() != destination.joints.size() ||
             m_layout->jointParameterStride != replacement->m_layout->jointParameterStride ||
             m_layout->drive != replacement->m_layout->drive)
             throw std::invalid_argument("inxphygpu capacity replacement cannot change its accepted topology");
-        for (const auto &[id, row] : source.rows) {
+        for (uint32_t row = 1; row < m_bodyCount; ++row) {
             const auto &before = source.bodies[row];
+            if (before.bodyId == UINT32_MAX)
+                continue;
             const auto &after = destination.bodies[row];
             if (before.actor != after.actor || before.shapeRevision != after.shapeRevision ||
                 before.bodyTarget.GetComponent() != after.bodyTarget.GetComponent() ||
@@ -1611,17 +1697,17 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
             std::vector<uint32_t> words(filterWords, basePairBits * 0x55555555u);
             words[0] = (!policy.events && !policy.impulses) ? ContactReportFilterWitnessOnly : 0u;
             if (basePairBits != 3u && policy.HasReceivers()) {
-                const auto &surfMap = worlds[row].surfaceRanges;
+                const auto &worldRowLayout = worlds[row];
                 for (const auto &entry : policy.surfaces) {
-                    const auto found = surfMap.find(entry.surface.first);
-                    if (found == surfMap.end() || found->second.generation != entry.surface.second)
+                    const auto *found = worldRowLayout.FindSurfaceRange(entry.surface.first);
+                    if (!found || found->generation != entry.surface.second)
                         continue;
                     const uint8_t mask = entry.combinedMask;
                     const uint32_t bits =
                         ((mask & collisionBits) != 0 ? 1u : 0u) | ((mask & triggerBits) != 0 ? 2u : 0u);
                     if ((bits & ~basePairBits) == 0u)
                         continue;
-                    for (uint32_t g = found->second.first; g < found->second.second; ++g)
+                    for (uint32_t g = found->first; g < found->second; ++g)
                         words[1u + (g >> 4u)] |= bits << ((g & 15u) * 2u);
                 }
             }
@@ -2839,6 +2925,8 @@ InxPhyGpuFixedPublication InxPhyGpuSceneRuntime::CapturePublication(rhi::Submiss
     result.m_jointParameters = m_step->SceneJointParameters();
     result.m_jointState = m_step->JointState();
     result.m_jointReaction = m_step->JointReactions();
+    result.m_sharedConvexSource = m_step->SharedConvexSource();
+    result.m_convexModelBuffer = m_step->FrozenConvexModelBuffer();
     result.m_reactionJointCount = m_step->ReactionJointCount();
     result.m_jointStates = m_latestJointStates;
     result.m_jointValues = m_latestJointValues;

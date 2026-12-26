@@ -277,6 +277,8 @@ class JoltCpuScene final : private JPH::ContactListener,
     JPH::BodyID ClearBodyMotion(uint32_t bodyId, bool wakeDetached = true);
     void WakeBody(BodyRecord &record, JPH::Body &body);
     void WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude = {});
+    void WakeBodiesInBoundsBatch(const JPH::AABox *bounds, size_t count, const JPH::BodyID *excludes = nullptr,
+                                 size_t excludeCount = 0);
     void WakeBodiesAtMovedBounds(JPH::BodyID source, const JPH::AABox &before);
     void MarkPoseUpdate(uint32_t bodyId, BodyRecord &record);
     void MarkActivePoseUpdates();

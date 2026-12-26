@@ -447,6 +447,30 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
     const bool wheel = event.type == SDL_EVENT_MOUSE_WHEEL;
     const bool keyboard =
         event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_TEXT_INPUT;
+    // ImGui converts SDL motion to desktop coordinates internally. Use the
+    // same coordinates for game hit tests without translating backend events twice.
+    SDL_Event inputEvent = event;
+    const bool drop = event.type >= SDL_EVENT_DROP_FILE && event.type <= SDL_EVENT_DROP_POSITION;
+    if (!syntheticScreenCoordinates && (mouseButton || wheel || event.type == SDL_EVENT_MOUSE_MOTION || drop) &&
+        ImGui::GetCurrentContext() && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)) {
+        int x = 0, y = 0;
+        auto *window = SDL_GetWindowFromEvent(&event);
+        if (window && SDL_GetWindowPosition(window, &x, &y)) {
+            if (mouseButton) {
+                inputEvent.button.x += x;
+                inputEvent.button.y += y;
+            } else if (wheel) {
+                inputEvent.wheel.mouse_x += x;
+                inputEvent.wheel.mouse_y += y;
+            } else if (drop) {
+                inputEvent.drop.x += x;
+                inputEvent.drop.y += y;
+            } else {
+                inputEvent.motion.x += x;
+                inputEvent.motion.y += y;
+            }
+        }
+    }
     bool gameInput = true;
     if (input.IsEditorInputManaged() && !syntheticScreenCoordinates && (mouseButton || wheel || keyboard)) {
         gameInput = !input.IsEditorMouseCaptureActive() && (!keyboard || !ImGui::GetIO().WantTextInput) &&
@@ -454,8 +478,8 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         if (gameInput && keyboard) {
             gameInput = InxGUISemantics::ReceivesKeyboard(input.GetEditorGameWindowId());
         } else if (gameInput && !input.IsCursorLocked()) {
-            const float x = mouseButton ? event.button.x : event.wheel.mouse_x;
-            const float y = mouseButton ? event.button.y : event.wheel.mouse_y;
+            const float x = mouseButton ? inputEvent.button.x : inputEvent.wheel.mouse_x;
+            const float y = mouseButton ? inputEvent.button.y : inputEvent.wheel.mouse_y;
             gameInput = input.IsInEditorGameInputRect(x, y) &&
                         InxGUISemantics::ReceivesPointerAt(input.GetEditorGameWindowId(), x, y);
         }
@@ -543,7 +567,7 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
 
     const auto inputManagerStart =
         m_profileInput ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    input.ProcessSDLEvent(event, gameInput);
+    input.ProcessSDLEvent(inputEvent, gameInput);
     if (m_profileInput)
         m_currentInputManagerDispatchMs +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inputManagerStart).count();
@@ -563,7 +587,7 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         hadInputEvent = true;
-        if (!gameInput || !input.IsEditorGameInputEvent(event))
+        if (!gameInput || !input.IsEditorGameInputEvent(inputEvent))
             m_needsImmediateGuiRefresh = true;
         break;
     }
@@ -582,7 +606,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         break;
     }
 
-    if (event.type == SDL_EVENT_QUIT && !m_closeRequested) {
+    const bool mainClose = event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && m_window &&
+                           event.window.windowID == SDL_GetWindowID(m_window);
+    if ((event.type == SDL_EVENT_QUIT || mainClose) && !m_closeRequested) {
         INXLOG_FILE_ONLY(LOG_INFO, syntheticScreenCoordinates ? "Editor received a synthetic quit event"
                                                               : "Window received SDL_EVENT_QUIT");
         m_closeRequested = true;

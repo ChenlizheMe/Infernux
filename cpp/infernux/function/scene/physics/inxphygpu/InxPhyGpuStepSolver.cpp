@@ -69,7 +69,7 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
         }
         sweepIndex[targetHeader] = static_cast<uint32_t>(sweepIndex.size() - targetHeader - 1u);
     }
-    const auto index = BuildInxPhyGpuRayIndex(model, collision, b.ReferenceInitial());
+    const auto &index = b.EnsureRayIndex(model, collision);
     const auto tableOffset = [&]() {
         if (table.size() > UINT32_MAX / 4u)
             throw std::length_error("inxphygpu CCD table exceeds the shader address space");
@@ -84,7 +84,9 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
 
     // Secondary impacts can promote initially discrete bodies, including reduced links.
     const auto isReduced = [](const auto &row) { return row[0] == NoModelIndex && row[1] != NoModelIndex; };
-    if (std::none_of(motions.begin(), motions.end(), isReduced))
+    if (std::none_of(motions.begin(), motions.end(), isReduced)) {
+        if (angular)
+            table[0][3] |= INX_CCD_HAS_ANGULAR;
         return {b.Shared("sceneCcdTable", table),
                 NoModelIndex,
                 index.nodeCount,
@@ -92,6 +94,7 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
                 index.refitRoot,
                 impactCapacity,
                 angular};
+    }
 
     table[3][2] = tableOffset();
     static_assert(sizeof(ModelJoint) == 3 * sizeof(ModelWords));
@@ -142,6 +145,8 @@ SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuMod
                   const auto &parent = model.bodies[body.hierarchy[0]];
                   return parent.hierarchy[0] == 0 && parent.dofs[1] == 0;
               });
+    if (angular)
+        table[0][3] |= INX_CCD_HAS_ANGULAR;
     SceneCcdSlots ccd{b.Shared("sceneCcdTable", table),
                       b.Zero("sceneCcdCoordinates", stride * b.worlds),
                       index.nodeCount,
@@ -163,7 +168,7 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
     const auto nb = model.dimensions.state[2];
     const auto ng = model.dimensions.layout[0];
     const auto motion = b.Slot(16 * uint64_t{nb} * b.worlds);
-    constexpr uint64_t workers = 8, records = 1360, edges = 512;
+    constexpr uint64_t workers = uint64_t{INX_CCD_LINEAR_GROUPS} * 64, records = 1360, edges = 512;
     const auto scratch = b.Slot(4 * workers * records * b.worlds);
     const auto horizon = b.Slot(workers * edges * b.worlds);
     const auto ccdBvhBounds = b.Zero("sceneCcdBvhBounds", 8 * uint64_t{std::max(1u, ccd.rayNodeCount)} * b.worlds);
@@ -254,12 +259,12 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
                   [](const auto &left, const auto &right) { return left.binding < right.binding; });
         return b.Bind("scene_ccd", entry, 1, uses, true);
     };
+    search.push_back({27, geometry.bounds, R});
     auto linearSearch = search;
     linearSearch.push_back({21, scratch, W});
     linearSearch.push_back({22, horizon, W});
     std::vector<ComputeWorkDispatch> roundPasses{bindCcdStage("search_scene_ccd", linearSearch)};
     if (ccd.angular) {
-        search.push_back({27, geometry.bounds, R});
         roundPasses.push_back(bindCcdStage("search_scene_ccd_angular", search));
     }
 
@@ -656,14 +661,14 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
 
     cfg.counters =
         cfg.detectContacts && wake.control ? b.AdmittedScratch("constraintCounts", across(2)) : b.Slot(across(2));
-    cfg.rowStore = b.Zero("constraintRows", across(12 * uint64_t{cfg.rows}));
+    cfg.rowStore = b.TransientScratch("constraintRows", across(12 * uint64_t{cfg.rows}));
     cfg.jointRows = b.sceneJointState != NoModelIndex
                         ? b.Zero("sceneJointRowCapture", across(4 * (1 + 2 * 12) * uint64_t{b.sceneJointCount}))
                         : NoModelIndex;
     const auto columnRecords =
         cfg.rigidContactColumns ? (uint64_t{cfg.columns} + 1) / 2 + cfg.contacts + cfg.hardColumnCapacity : cfg.columns;
-    cfg.columnStore = b.Zero("constraintColumns", across(2 * columnRecords));
-    cfg.constraintState = b.Zero("constraintSolveState", across(6 * uint64_t{cfg.rows}));
+    cfg.columnStore = b.TransientScratch("constraintColumns", across(2 * columnRecords));
+    cfg.constraintState = b.ReusableZero("constraintSolveState", across(6 * uint64_t{cfg.rows}));
     cfg.acceleration = b.Zero("contactAcceleration", across(cfg.nv));
 
     if (!cfg.detectContacts) {
@@ -675,7 +680,7 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
         return;
     }
 
-    cfg.reservations = b.Zero("contactReservations", across(4 * uint64_t{cfg.contacts}));
+    cfg.reservations = b.TransientScratch("contactReservations", across(4 * uint64_t{cfg.contacts}));
     auto order = NoModelIndex;
     const bool filterActiveSceneContacts =
         cfg.tiledContactRows && wake.control && cfg.mergeLevels != 0 && cfg.maxStorageBuffers >= 12u;
@@ -691,7 +696,7 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
                {3, cfg.contactTopology, R},
                {4, dyn.dofs, R},
                {6, cfg.reservations, W},
-               {20, order = b.Zero("contactOrder", across(4ull * uint64_t{cfg.contacts} * 2ull)), W},
+               {20, order = b.TransientScratch("contactOrder", across(4ull * uint64_t{cfg.contacts} * 2ull)), W},
                {25, wake.control->activity, R},
                {44, cfg.contactWork.offsets, R},
                {46, activeCounts, RW}});
@@ -706,8 +711,8 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
     }
     if (!cfg.singleTileContactRows) {
         if (order == NoModelIndex)
-            order =
-                b.Zero("contactOrder", across(4ull * uint64_t{cfg.contacts} * (cfg.mergeLevels != 0 ? 2ull : 1ull)));
+            order = b.TransientScratch("contactOrder",
+                                       across(4ull * uint64_t{cfg.contacts} * (cfg.mergeLevels != 0 ? 2ull : 1ull)));
         std::vector<Use> sortUses{{0, cfg.settings, R},
                                   {2, activeCounts, R},
                                   {20, order, filterActiveSceneContacts ? RW : W},
@@ -737,7 +742,8 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
     if (cfg.tiledContactRows) {
         const auto *measureEntry = wake.control ? "measure_scene_contact_tiles" : "measure_contact_tiles";
         const auto tileWidth = b.Resolve("contact_constraints", measureEntry).second.workgroupSize[0];
-        const auto prefixes = b.Zero("contactRowPrefixes", across(2ull * ((cfg.contacts - 1) / tileWidth + 1)));
+        const auto prefixes =
+            b.TransientScratch("contactRowPrefixes", across(2ull * ((cfg.contacts - 1) / tileWidth + 1)));
         const std::vector<Use> common{{0, cfg.settings, R},
                                       {1, stream.records, R},
                                       {2, activeCounts, R},
@@ -929,13 +935,13 @@ void AppendContactReportCapture(StepBuilder &b, const InxPhyGpuModel &model, con
     const uint32_t stationaryWords = StationaryReportWordsPerWorld(cfg, wake, contactReports, substeps);
     const auto reportCapacity = uint64_t{cfg.contacts} + swept.capacity;
     const auto output =
-        b.Zero("contactReports", across(24 * reportCapacity * substeps), BufferUsageFlags::TransferSource);
+        b.TransientScratch("contactReports", across(24 * reportCapacity * substeps), BufferUsageFlags::TransferSource);
     const uint32_t filterWordsPerWorld = 1u + std::max(1u, (model.dimensions.layout[0] + 15u) / 16u);
     std::vector<uint32_t> defaultFilter(filterWordsPerWorld, 0xFFFFFFFFu);
     defaultFilter[0] = 0u;
     const auto filter = b.Seed("contactReportFilter", filterWordsPerWorld, defaultFilter.data(), b.worlds);
-    const auto inlineOutput =
-        b.Zero("inlineContactReports", 24ull * InlineContactReportCapacity, BufferUsageFlags::TransferSource);
+    const auto inlineOutput = b.TransientScratch("inlineContactReports", 24ull * InlineContactReportCapacity,
+                                                 BufferUsageFlags::TransferSource);
     response.reportRecords = output;
     response.reportCapacity = static_cast<uint32_t>(reportCapacity);
     response.reportFilter = filter;
@@ -1164,10 +1170,10 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     const auto grids = b.Zero("avbdDispatch", 4u * (countGrid + 1u), BufferUsageFlags::Indirect);
     const auto motion = b.Zero("avbdDisplacement", across(2ull * cfg.nv));
     const auto velMotion = b.Zero("avbdVelocityDisplacement", across(cfg.nv));
-    const auto states = b.Zero("avbdRows", across(4ull * cfg.rows));
-    const auto denseBlocks = b.Zero("avbdDenseBlocks", across(4ull * cfg.rows));
-    const auto denseJacobians = b.Zero("avbdDenseJacobians", across(12ull * cfg.rows));
-    const auto dualLeaders = b.Zero("avbdDualLeaders", across(4ull * cfg.rows));
+    const auto states = b.TransientScratch("avbdRows", across(4ull * cfg.rows));
+    const auto denseBlocks = b.TransientScratch("avbdDenseBlocks", across(4ull * cfg.rows));
+    const auto denseJacobians = b.TransientScratch("avbdDenseJacobians", across(12ull * cfg.rows));
+    const auto dualLeaders = b.TransientScratch("avbdDualLeaders", across(4ull * cfg.rows));
     // The final dual update retires the leaders before projection writes its rows.
     const auto positionRows = dualLeaders;
     const auto dualLeaderCounts = b.Slot(b.worlds);

@@ -1,7 +1,13 @@
 """Count rendered frames in standalone renderer fixtures."""
+import os
 from time import monotonic
 
 from infernux.lib import SceneManager
+
+
+def render_deadline(seconds):
+    """CTest allows CPU rasterizers more time for the same rendered workload."""
+    return monotonic() + seconds * int(os.environ.get("INFERNUX_GPU_TEST_TIME_SCALE", "1"))
 
 
 class SceneFrames:
@@ -24,7 +30,7 @@ class GameFrames:
 
     def __init__(self, engine, *, timeout=60.0):
         self.engine = engine
-        self.deadline = monotonic() + timeout
+        self.deadline = render_deadline(timeout)
         self.previous = None
 
     def advance(self):

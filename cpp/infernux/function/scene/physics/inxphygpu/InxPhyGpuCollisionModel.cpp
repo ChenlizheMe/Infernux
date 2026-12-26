@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -67,7 +68,7 @@ void AppendScalars(std::vector<ModelWords> &records, const std::vector<uint32_t>
 struct PackedHull
 {
     ModelWords shape;
-    ModelWords topology;
+    float topologyRow = 0.0f;
     ModelVector center{};
     ModelVector halfExtent{};
     float radius = 0.0f;
@@ -81,82 +82,130 @@ struct PackedMesh
     float radius;
 };
 
-struct ConvexData
+std::shared_ptr<const InxPhyGpuConvexHull::CachedHull> EnsureCookedHullData(const InxPhyGpuConvexHull &hull)
 {
-    explicit ConvexData(size_t geometries) : topology(geometries, {NoModelIndex, NoModelIndex, 0, 0})
+    static std::mutex s_hullCacheMutex;
     {
+        std::lock_guard<std::mutex> lock(s_hullCacheMutex);
+        if (hull.cachedHull)
+            return hull.cachedHull;
+    }
+    const auto count = static_cast<uint32_t>(hull.vertices.size());
+    const auto faces = static_cast<uint32_t>(hull.faces.size());
+    if (count < 4 || faces < 4)
+        throw std::invalid_argument("inxphygpu convex hull has no closed surface");
+
+    auto built = std::make_shared<InxPhyGpuConvexHull::CachedHull>();
+    built->packedVerticesAndNormals.reserve(size_t{count} + faces);
+    auto minimum = hull.vertices.front(), maximum = minimum;
+    for (const auto &vertex : hull.vertices) {
+        built->packedVerticesAndNormals.push_back(FloatWords(vertex));
+        built->radius = std::max(built->radius, std::hypot(vertex[0], vertex[1], vertex[2]));
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            minimum[axis] = std::min(minimum[axis], vertex[axis]);
+            maximum[axis] = std::max(maximum[axis], vertex[axis]);
+        }
+    }
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        built->center[axis] = (maximum[axis] + minimum[axis]) * 0.5f;
+        built->halfExtent[axis] = (maximum[axis] - minimum[axis]) * 0.5f;
     }
 
+    built->faceSizes.reserve(faces);
+    std::vector<std::vector<uint32_t>> incident(count);
+    std::vector<std::vector<uint32_t>> neighbors(count);
+    for (uint32_t face = 0; face < faces; ++face) {
+        const auto &source = hull.faces[face];
+        const auto size = static_cast<uint32_t>(source.vertices.size());
+        if (size < 3 ||
+            std::any_of(source.vertices.begin(), source.vertices.end(), [count](uint32_t idx) { return idx >= count; }))
+            throw std::invalid_argument("Invalid inxphygpu convex hull face loop");
+        built->polygonVertices = std::max(built->polygonVertices, size);
+        built->faceSizes.push_back(size);
+        built->packedVerticesAndNormals.push_back(FloatWords(source.normal));
+        built->links.insert(built->links.end(), source.vertices.begin(), source.vertices.end());
+        for (uint32_t i = 0; i < size; ++i) {
+            const auto a = source.vertices[i];
+            const auto b = source.vertices[(i + 1) % size];
+            incident[a].push_back(face);
+            neighbors[a].push_back(b);
+            neighbors[b].push_back(a);
+        }
+    }
+    built->incidenceSizes.reserve(count);
+    for (const auto &adjacent : incident) {
+        built->incidenceSizes.push_back(static_cast<uint32_t>(adjacent.size()));
+        built->links.insert(built->links.end(), adjacent.begin(), adjacent.end());
+    }
+    if (count >= 10) {
+        built->adjacency.resize(2 + 2 * size_t{count});
+        built->adjacency[0] = count;
+        built->adjacency[1] = faces;
+        const auto neighborStart = static_cast<uint32_t>(built->adjacency.size());
+        for (uint32_t vertex = 0; vertex < count; ++vertex) {
+            auto &adjacent = neighbors[vertex];
+            std::sort(adjacent.begin(), adjacent.end());
+            const auto unique = std::unique(adjacent.begin(), adjacent.end());
+            built->adjacency[2 + vertex] = static_cast<uint32_t>(built->adjacency.size()) - neighborStart;
+            built->adjacency[2 + count + vertex] = vertex;
+            built->adjacency.insert(built->adjacency.end(), adjacent.begin(), unique);
+            built->adjacency.push_back(NoModelIndex);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(s_hullCacheMutex);
+    if (!hull.cachedHull)
+        hull.cachedHull = std::move(built);
+    return hull.cachedHull;
+}
+
+struct ConvexData
+{
     const PackedHull &AddHull(const InxPhyGpuConvexHull &hull)
     {
         const auto cached = hulls.find(&hull);
         if (cached != hulls.end())
             return cached->second;
+        const auto prebuilt = EnsureCookedHullData(hull);
         const auto count = static_cast<uint32_t>(hull.vertices.size());
         const auto faces = static_cast<uint32_t>(hull.faces.size());
-        if (count < 4 || faces < 4)
-            throw std::invalid_argument("inxphygpu convex hull has no closed surface");
 
         PackedHull packed;
-        packed.shape = {Hull, static_cast<uint32_t>(vertices.size()), count, NoModelIndex};
-        auto minimum = hull.vertices.front(), maximum = minimum;
-        for (const auto &vertex : hull.vertices) {
-            vertices.push_back(FloatWords(vertex));
-            packed.radius = std::max(packed.radius, std::hypot(vertex[0], vertex[1], vertex[2]));
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                minimum[axis] = std::min(minimum[axis], vertex[axis]);
-                maximum[axis] = std::max(maximum[axis], vertex[axis]);
-            }
-        }
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            packed.center[axis] = (maximum[axis] + minimum[axis]) * 0.5f;
-            packed.halfExtent[axis] = (maximum[axis] - minimum[axis]) * 0.5f;
-        }
+        const auto vertexStart = static_cast<uint32_t>(vertices.size());
+        packed.shape = {Hull, vertexStart, count, NoModelIndex};
+        packed.center = prebuilt->center;
+        packed.halfExtent = prebuilt->halfExtent;
+        packed.radius = prebuilt->radius;
+        polygonVertices = std::max(polygonVertices, prebuilt->polygonVertices);
 
-        const auto faceStart = static_cast<uint32_t>(topology.size());
+        vertices.insert(vertices.end(), prebuilt->packedVerticesAndNormals.begin(),
+                        prebuilt->packedVerticesAndNormals.end());
+
+        const auto headerRow = static_cast<uint32_t>(topology.size());
+        // IEEE-754 float32 represents integers up to 2^24 exactly.
+        if (headerRow > 16777216u)
+            throw std::length_error("inxphygpu convex hull topology exceeds exact float32 index range");
+        packed.topologyRow = static_cast<float>(headerRow);
+        const auto faceStart = headerRow + 1u;
         const auto incidenceStart = faceStart + faces;
-        packed.topology = {faceStart, incidenceStart, 0, 0};
-        std::vector<std::vector<uint32_t>> incident(count);
-        std::vector<std::vector<uint32_t>> neighbors(count);
+        auto linkCursor = static_cast<uint32_t>(links.size());
+        const auto normalStart = vertexStart + count;
+        topology.reserve(topology.size() + 1u + faces + count);
+        topology.push_back({faceStart, incidenceStart, 0, 0});
         for (uint32_t face = 0; face < faces; ++face) {
-            const auto &source = hull.faces[face];
-            const auto size = static_cast<uint32_t>(source.vertices.size());
-            if (size < 3 ||
-                std::any_of(
-                    source.vertices.begin(), source.vertices.end(), [count](uint32_t index) { return index >= count; }))
-                throw std::invalid_argument("Invalid inxphygpu convex hull face loop");
-            polygonVertices = std::max(polygonVertices, size);
-            topology.push_back({static_cast<uint32_t>(links.size()), size, static_cast<uint32_t>(vertices.size()), 0});
-            vertices.push_back(FloatWords(source.normal));
-            links.insert(links.end(), source.vertices.begin(), source.vertices.end());
-            for (uint32_t i = 0; i < size; ++i) {
-                const auto a = source.vertices[i];
-                const auto b = source.vertices[(i + 1) % size];
-                incident[a].push_back(face);
-                neighbors[a].push_back(b);
-                neighbors[b].push_back(a);
-            }
+            const auto size = prebuilt->faceSizes[face];
+            topology.push_back({linkCursor, size, normalStart + face, 0});
+            linkCursor += size;
         }
-        for (const auto &adjacent : incident) {
-            topology.push_back({static_cast<uint32_t>(links.size()), static_cast<uint32_t>(adjacent.size()), 0, 0});
-            links.insert(links.end(), adjacent.begin(), adjacent.end());
+        for (uint32_t vertex = 0; vertex < count; ++vertex) {
+            const auto size = prebuilt->incidenceSizes[vertex];
+            topology.push_back({linkCursor, size, 0, 0});
+            linkCursor += size;
         }
-        if (count >= 10) {
-            const auto graph = static_cast<uint32_t>(adjacency.size());
-            packed.shape[3] = graph;
-            adjacency.resize(adjacency.size() + 2 + 2 * uint64_t{count});
-            adjacency[graph] = count;
-            adjacency[graph + 1] = faces;
-            const auto neighborStart = static_cast<uint32_t>(adjacency.size());
-            for (uint32_t vertex = 0; vertex < count; ++vertex) {
-                auto &adjacent = neighbors[vertex];
-                std::sort(adjacent.begin(), adjacent.end());
-                const auto unique = std::unique(adjacent.begin(), adjacent.end());
-                adjacency[graph + 2 + vertex] = static_cast<uint32_t>(adjacency.size()) - neighborStart;
-                adjacency[graph + 2 + count + vertex] = vertex;
-                adjacency.insert(adjacency.end(), adjacent.begin(), unique);
-                adjacency.push_back(NoModelIndex);
-            }
+        links.insert(links.end(), prebuilt->links.begin(), prebuilt->links.end());
+        if (!prebuilt->adjacency.empty()) {
+            packed.shape[3] = static_cast<uint32_t>(adjacency.size());
+            adjacency.insert(adjacency.end(), prebuilt->adjacency.begin(), prebuilt->adjacency.end());
         }
         return hulls.emplace(&hull, std::move(packed)).first->second;
     }
@@ -211,7 +260,12 @@ struct ConvexData
     {
         // The reference collision loop uses a bounded GJK and EPA budget.
         constexpr uint32_t iterations = 50;
-        std::vector<ModelWords> result(5);
+        const size_t totalWords = 5 + vertices.size() + (adjacency.size() + 3) / 4 + topology.size() +
+                                  (links.size() + 3) / 4 + heightfields.size() + (samples.size() + 3) / 4 +
+                                  meshRecords.size();
+        std::vector<ModelWords> result;
+        result.reserve(totalWords);
+        result.resize(5);
         result[0] = {0, iterations + 5, 6 + 12 * iterations, 128};
         result[1] = {FloatWords({1.0e-6f, 0, 0, 0})[0], iterations, iterations, polygonVertices};
         ModelWords offsets;
@@ -240,6 +294,98 @@ struct ConvexData
     std::unordered_map<const InxPhyGpuHeightfield *, uint32_t> sampleOffsets;
     std::unordered_map<const InxPhyGpuTriangleMesh *, PackedMesh> triangleMeshes;
 };
+
+struct ConvexModelCacheKey
+{
+    bool hasCylinder = false;
+    std::vector<std::pair<uint8_t, const void *>> orderedUniqueSurfaces;
+    std::vector<std::pair<const InxPhyGpuHeightfield *, ModelWords>> heightfields;
+
+    [[nodiscard]] bool operator==(const ConvexModelCacheKey &other) const noexcept
+    {
+        return hasCylinder == other.hasCylinder && orderedUniqueSurfaces == other.orderedUniqueSurfaces &&
+               heightfields == other.heightfields;
+    }
+};
+
+struct CachedConvexModel
+{
+    ConvexModelCacheKey key;
+    std::vector<std::weak_ptr<const void>> lifetimes;
+    std::shared_ptr<const std::vector<ModelWords>> words;
+    std::unordered_map<const InxPhyGpuConvexHull *, PackedHull> hulls;
+    std::vector<uint32_t> heightfieldRows;
+    std::unordered_map<const InxPhyGpuTriangleMesh *, PackedMesh> triangleMeshes;
+
+    [[nodiscard]] bool IsAlive() const noexcept
+    {
+        if (!words)
+            return false;
+        for (const auto &ref : lifetimes) {
+            if (ref.expired())
+                return false;
+        }
+        return true;
+    }
+};
+
+std::shared_ptr<const CachedConvexModel>
+AcquireCachedConvexModel(const ConvexModelCacheKey &key, const std::vector<uint32_t> &complexGeoms,
+                         const std::vector<InxPhyGpuCollisionGeometry> &geometries, const InxPhyGpuModel &model)
+{
+    static std::mutex s_convexModelMutex;
+    static std::array<std::shared_ptr<const CachedConvexModel>, 8> s_cache;
+    static size_t s_nextSlot = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_convexModelMutex);
+        for (const auto &slot : s_cache) {
+            if (slot && slot->IsAlive() && slot->key == key)
+                return slot;
+        }
+    }
+
+    ConvexData convex;
+    auto built = std::make_shared<CachedConvexModel>();
+    built->key = key;
+    built->lifetimes.reserve(key.orderedUniqueSurfaces.size() + key.heightfields.size());
+    built->heightfieldRows.reserve(key.heightfields.size());
+
+    std::unordered_map<const void *, bool> recordedLifetime;
+    recordedLifetime.reserve(key.orderedUniqueSurfaces.size() + key.heightfields.size());
+    for (const uint32_t geom : complexGeoms) {
+        const auto &source = geometries[geom];
+        const uint32_t type = model.geometries[geom].indices[1];
+        if (type == Hull) {
+            (void)convex.AddHull(*source.hull);
+            if (recordedLifetime.emplace(source.hull.get(), true).second)
+                built->lifetimes.emplace_back(source.hull);
+        } else if (type == Heightfield) {
+            built->heightfieldRows.push_back(convex.AddHeightfield(*source.heightfield, source.size));
+            if (recordedLifetime.emplace(source.heightfield.get(), true).second)
+                built->lifetimes.emplace_back(source.heightfield);
+        } else if (type == TriangleMesh) {
+            (void)convex.AddTriangleMesh(*source.mesh);
+            if (recordedLifetime.emplace(source.mesh.get(), true).second)
+                built->lifetimes.emplace_back(source.mesh);
+        }
+    }
+    if (key.hasCylinder)
+        convex.polygonVertices = std::max(convex.polygonVertices, 16u);
+    built->words = std::make_shared<const std::vector<ModelWords>>(convex.Finish());
+    built->hulls = std::move(convex.hulls);
+    built->triangleMeshes = std::move(convex.triangleMeshes);
+
+    {
+        std::lock_guard<std::mutex> lock(s_convexModelMutex);
+        for (const auto &slot : s_cache) {
+            if (slot && slot->IsAlive() && slot->key == key)
+                return slot;
+        }
+        s_cache[s_nextSlot] = built;
+        s_nextSlot = (s_nextSlot + 1) % s_cache.size();
+    }
+    return built;
+}
 } // namespace
 
 InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model,
@@ -265,7 +411,9 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
     result.rayGeometry.reserve(count);
     result.pairRules.resize(uint64_t{count} + 1);
     result.pairRules.reserve(result.pairRules.size() + pairs.size());
-    ConvexData convex(count);
+    ConvexModelCacheKey convexKey;
+    std::vector<uint32_t> complexGeoms;
+    std::unordered_map<const void *, bool> seenSurface;
     uint32_t boxCount = 0, cylinderCount = 0;
     struct GeometryLayers
     {
@@ -285,34 +433,24 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
                                  {source.radius, material.parameters[0] + material.parameters[1], 0, 0},
                                  {type, body, collisionType, collisionAffinity}});
         result.shapes.push_back({source.size, {type, 0, 0, 0}});
-        auto &bounds = result.bounds.back();
-        auto &shape = result.shapes.back();
         if (type == Hull) {
             if (!source.hull)
                 throw std::invalid_argument("inxphygpu convex mesh requires its cooked hull");
-            const auto &hull = convex.AddHull(*source.hull);
-            shape.type = hull.shape;
-            convex.topology[geom] = hull.topology;
-            bounds.center = hull.center;
-            bounds.halfExtent = hull.halfExtent;
-            bounds.radii[0] = hull.radius;
+            complexGeoms.push_back(geom);
+            if (seenSurface.emplace(source.hull.get(), true).second)
+                convexKey.orderedUniqueSurfaces.emplace_back(static_cast<uint8_t>(Hull), source.hull.get());
         } else if (type == Heightfield) {
             if (!source.heightfield)
                 throw std::invalid_argument("inxphygpu heightfield requires its sample grid");
-            shape.type[1] = convex.AddHeightfield(*source.heightfield, source.size);
-            const auto [x, y, height, depth] = source.size;
-            bounds.center = {0, 0, (height - depth) * 0.5f, 0};
-            bounds.halfExtent = {x, y, (height + depth) * 0.5f, 0};
-            bounds.radii[0] = std::hypot(x, y, std::max(height, depth));
+            complexGeoms.push_back(geom);
+            convexKey.heightfields.emplace_back(source.heightfield.get(), FloatWords(source.size));
             result.heightfields = true;
         } else if (type == TriangleMesh) {
             if (!source.mesh || model.bodies[weld].dofs[1] != 0)
                 throw std::invalid_argument("inxphygpu triangle mesh requires cooked geometry on a non-dynamic body");
-            const auto &mesh = convex.AddTriangleMesh(*source.mesh);
-            shape.type = {TriangleMesh, mesh.descriptor, source.meshPath, source.meshPathBits};
-            bounds.center = mesh.center;
-            bounds.halfExtent = mesh.halfExtent;
-            bounds.radii[0] = mesh.radius;
+            complexGeoms.push_back(geom);
+            if (seenSurface.emplace(source.mesh.get(), true).second)
+                convexKey.orderedUniqueSurfaces.emplace_back(static_cast<uint8_t>(TriangleMesh), source.mesh.get());
             result.triangleMeshes = true;
         }
         hasConvexGeometry |= type == Hull || type == Ellipsoid;
@@ -335,9 +473,36 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
     hasConvexGeometry |= boxCount > 1 || cylinderCount > 1 || (cylinderCount != 0 && (boxCount != 0 || hasCapsule));
     // Queries also consume this geometry, even without a discrete convex pair.
     if (hasConvexGeometry || result.heightfields || result.triangleMeshes) {
-        if (cylinderCount != 0)
-            convex.polygonVertices = std::max(convex.polygonVertices, 16u);
-        result.convexData = convex.Finish();
+        convexKey.hasCylinder = cylinderCount != 0;
+        const auto cached = AcquireCachedConvexModel(convexKey, complexGeoms, geometries, model);
+        size_t heightfieldOrdinal = 0;
+        for (const uint32_t geom : complexGeoms) {
+            const auto &source = geometries[geom];
+            const uint32_t type = model.geometries[geom].indices[1];
+            auto &bounds = result.bounds[geom];
+            auto &shape = result.shapes[geom];
+            if (type == Hull) {
+                const auto &hull = cached->hulls.at(source.hull.get());
+                shape.size = {hull.topologyRow, 0.0f, 0.0f, 0.0f};
+                shape.type = hull.shape;
+                bounds.center = hull.center;
+                bounds.halfExtent = hull.halfExtent;
+                bounds.radii[0] = hull.radius;
+            } else if (type == Heightfield) {
+                shape.type[1] = cached->heightfieldRows.at(heightfieldOrdinal++);
+                const auto [x, y, height, depth] = source.size;
+                bounds.center = {0, 0, (height - depth) * 0.5f, 0};
+                bounds.halfExtent = {x, y, (height + depth) * 0.5f, 0};
+                bounds.radii[0] = std::hypot(x, y, std::max(height, depth));
+            } else if (type == TriangleMesh) {
+                const auto &mesh = cached->triangleMeshes.at(source.mesh.get());
+                shape.type = {TriangleMesh, mesh.descriptor, source.meshPath, source.meshPathBits};
+                bounds.center = mesh.center;
+                bounds.halfExtent = mesh.halfExtent;
+                bounds.radii[0] = mesh.radius;
+            }
+        }
+        result.sharedConvexData = cached->words;
     }
 
     for (auto &pair : pairs) {

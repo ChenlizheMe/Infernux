@@ -591,16 +591,20 @@ TextureResolveResult InxVkCoreModular::ResolveTextureAsset(
                 const auto state = request.read->GetState();
                 if (state == TextureReadState::Complete)
                     break;
-                if (request.ticket && request.ticket->IsPending())
-                    m_resourceManager.DrainBufferUploads();
                 const bool gpu = request.ticket && state == TextureReadState::Output;
+                if (gpu && request.ticket->IsPending())
+                    m_resourceManager.DrainBufferUploads();
                 (void)AdvanceTextureUpload(request, gpu);
             }
+        }
+        if (!PublishTextureUpload(cacheKey, request)) {
+            if (!waitForPreparation)
+                return {TextureResolveStatus::Pending, {}};
             if (request.ticket && request.ticket->IsPending())
                 m_resourceManager.DrainBufferUploads();
+            if (!PublishTextureUpload(cacheKey, request))
+                return {TextureResolveStatus::Pending, {}};
         }
-        if (!PublishTextureUpload(cacheKey, request))
-            return {TextureResolveStatus::Pending, {}};
         m_pendingTextureUploads.erase(pending);
         progressed = true;
         auto slot =
@@ -622,10 +626,12 @@ TextureResolveResult InxVkCoreModular::ResolveTextureAsset(
 }
 
 std::shared_ptr<const rhi::TextureGpuView>
-InxVkCoreModular::ResolveTextureForEditorPreview(const std::string &textureGuid, bool &progressed, bool &pending)
+InxVkCoreModular::ResolveTextureForEditorPreview(const std::string &textureGuid, bool &progressed, bool &pending,
+                                                 bool waitForPreparation)
 {
-    TextureResolveResult resolved = ResolveTextureAsset(
-        textureGuid, "EditorTexturePreview", TextureDimension::Texture2D, nullptr, nullptr, nullptr, progressed);
+    TextureResolveResult resolved =
+        ResolveTextureAsset(textureGuid, "EditorTexturePreview", TextureDimension::Texture2D, nullptr, nullptr, nullptr,
+                            progressed, waitForPreparation);
     pending = resolved.status == TextureResolveStatus::Pending;
     return resolved.status == TextureResolveStatus::Ready ? std::move(resolved.binding.gpuView) : nullptr;
 }

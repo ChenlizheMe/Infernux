@@ -195,15 +195,45 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         Overriding ``__init__`` is enforced as a ``TypeError`` at class
         creation time (see ``__init_subclass__``).
         """
+        cls = self.__class__
+        if getattr(cls, "_is_builtin_component_wrapper", False):
+            self._reload_owner = None
+            self._script_path = ""
+            self._component_id = 0
+            self._game_object = None
+            self._game_object_ref = None
+            self._cpp_component = None
+            self._native_handle = None
+            self._native_scene = None
+            self._bound_structure_version = None
+            self._native_game_object_handle = None
+            self._enabled = True
+            self._execution_order = 0
+            self._has_started = False
+            self._awake_called = False
+            self._is_destroyed = False
+            self._component_name = cls.__name__
+            self._script_guid = cls._asset_script_guid_ or cls._intrinsic_script_guid_
+            self._registered_go_id = None
+            self._native_generation = 0
+            self._coroutine_scheduler = None
+            self._cds_slot = None
+            self._cds_class_id = None
+            self._cds_key = None
+            self._cds_finalizer = None
+            if _fields._default_fields(cls):
+                self._init_serialized_fields()
+            return
+
         global _reload_owners
         if _reload_owners is None:
             from infernux.engine.reload import owners as _reload_owners
-        reload_owner = _reload_owners.owner_for(type(self))
+        reload_owner = _reload_owners.owner_for(cls)
         self._reload_owner = reload_owner.child() if reload_owner is not None else None
         self._script_path = ""
         if reload_owner is not None:
             if reload_owner.coordinator is not None:
-                source = reload_owner.coordinator.graph.module_for_name(type(self).__module__)
+                source = reload_owner.coordinator.graph.module_for_name(cls.__module__)
                 if source is not None:
                     self._script_path = source.source_path
             if not self._script_path:
@@ -228,9 +258,9 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         self._has_started = False
         self._awake_called = False
         self._is_destroyed = False  # Track destruction state
-        self._component_name = self.__class__.__name__
+        self._component_name = cls.__name__
         self._script_guid: str = (
-            self.__class__._asset_script_guid_ or self.__class__._intrinsic_script_guid_
+            cls._asset_script_guid_ or cls._intrinsic_script_guid_
         )
         self._registered_go_id: Optional[int] = None  # go_id this comp is registered under
         self._native_generation: int = 0
@@ -244,10 +274,11 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         self._cds_finalizer = None
         if self._uses_component_data_store:
             from ._cds_bridge import allocate_slot as _cds_alloc, get_class_id as _cds_class_id
-            self._set_component_data_slot(_cds_alloc(self.__class__), _cds_class_id(self.__class__))
+            self._set_component_data_slot(_cds_alloc(cls), _cds_class_id(cls))
 
         # Initialize serialized fields with defaults (from class-level declarations)
-        self._init_serialized_fields()
+        if _fields._default_fields(cls):
+            self._init_serialized_fields()
 
     @classmethod
     def _get_type_guid(cls) -> str:

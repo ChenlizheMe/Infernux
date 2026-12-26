@@ -259,13 +259,13 @@ class PlayerSceneService:
             self._discard_additive_target()
             self._clear_pending_load()
             return
-        # Once preflight and compilation are complete, only the caller's
-        # activation or cancellation can advance this transaction.
-        if self.is_prepared:
-            return
+        # Physics programs warm independently of scene readiness. Keep pumping
+        # them while activation is held, without repeating scene compilation.
         prepare_programs = getattr(transaction, "prepare_background_programs", None)
         if callable(prepare_programs):
             prepare_programs()
+        if self.is_prepared:
+            return
         if (self._compilation is not None or self._hold_for_activation) and transaction.status == "ready_to_commit":
             self._transaction_compiled = self._prepare_transaction_compilation(transaction)
             if not self._transaction_compiled or self._hold_for_activation:

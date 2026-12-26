@@ -63,6 +63,47 @@ bool ParticleGpuDrawRegistry::Set(GpuParticleDrawEntry entry)
     return true;
 }
 
+bool ParticleGpuDrawRegistry::UpsertBatch(std::vector<GpuParticleDrawEntry> entries)
+{
+    if (entries.empty())
+        return true;
+    if (!std::all_of(entries.begin(), entries.end(), IsValidEntry))
+        return false;
+    std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) { return left.id < right.id; });
+    if (std::adjacent_find(entries.begin(), entries.end(),
+                           [](const auto &left, const auto &right) { return left.id == right.id; }) != entries.end())
+        return false;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto currentState = std::atomic_load_explicit(&m_state, std::memory_order_acquire);
+    auto nextState = std::make_shared<RegistryState>();
+    nextState->revision = currentState->revision + 1;
+    nextState->entries.reserve(currentState->entries.size() + entries.size());
+
+    size_t curIdx = 0;
+    size_t upIdx = 0;
+    const auto &cur = currentState->entries;
+    while (curIdx < cur.size() && upIdx < entries.size()) {
+        if (cur[curIdx].id < entries[upIdx].id) {
+            nextState->entries.push_back(cur[curIdx++]);
+        } else if (entries[upIdx].id < cur[curIdx].id) {
+            nextState->entries.push_back(std::move(entries[upIdx++]));
+        } else {
+            nextState->entries.push_back(std::move(entries[upIdx++]));
+            ++curIdx;
+        }
+    }
+    while (curIdx < cur.size())
+        nextState->entries.push_back(cur[curIdx++]);
+    while (upIdx < entries.size())
+        nextState->entries.push_back(std::move(entries[upIdx++]));
+
+    std::atomic_store_explicit(&m_state, std::shared_ptr<const RegistryState>(std::move(nextState)),
+                               std::memory_order_release);
+    std::atomic_store_explicit(&m_snapshotCache, std::shared_ptr<const SnapshotCache>{}, std::memory_order_release);
+    return true;
+}
+
 bool ParticleGpuDrawRegistry::Replace(std::vector<GpuParticleDrawEntry> entries)
 {
     if (!std::all_of(entries.begin(), entries.end(), IsValidEntry))
@@ -97,6 +138,30 @@ bool ParticleGpuDrawRegistry::Remove(uint64_t id)
     if (nextState->entries.size() == previousSize)
         return false;
     ++nextState->revision;
+    std::atomic_store_explicit(&m_state, std::shared_ptr<const RegistryState>(std::move(nextState)),
+                               std::memory_order_release);
+    std::atomic_store_explicit(&m_snapshotCache, std::shared_ptr<const SnapshotCache>{}, std::memory_order_release);
+    return true;
+}
+
+bool ParticleGpuDrawRegistry::RemoveEmitter(uint64_t emitterId)
+{
+    if (emitterId == 0)
+        return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto currentState = std::atomic_load_explicit(&m_state, std::memory_order_acquire);
+    const bool anyMatch = std::any_of(currentState->entries.begin(), currentState->entries.end(),
+                                      [emitterId](const auto &entry) { return entry.emitterId == emitterId; });
+    if (!anyMatch)
+        return true;
+
+    auto nextState = std::make_shared<RegistryState>();
+    nextState->revision = currentState->revision + 1;
+    nextState->entries.reserve(currentState->entries.size());
+    for (const auto &entry : currentState->entries) {
+        if (entry.emitterId != emitterId)
+            nextState->entries.push_back(entry);
+    }
     std::atomic_store_explicit(&m_state, std::shared_ptr<const RegistryState>(std::move(nextState)),
                                std::memory_order_release);
     std::atomic_store_explicit(&m_snapshotCache, std::shared_ptr<const SnapshotCache>{}, std::memory_order_release);

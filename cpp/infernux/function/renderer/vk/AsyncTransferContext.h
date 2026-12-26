@@ -52,6 +52,17 @@ class AsyncTransferContext
     [[nodiscard]] rhi::SubmissionTicket EndAsync(VkCommandBuffer cmd);
 
     /**
+     * @brief Poll all in-flight upload fences once and retire completed ones.
+     */
+    INFERNUX_VULKAN_BACKEND_API void Poll();
+
+    /**
+     * @brief Check whether a submission ticket is still tracked in flight
+     *        without re-querying Vulkan fence status. Call after Poll().
+     */
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool IsInFlight(rhi::SubmissionTicket submission) const;
+
+    /**
      * @brief Non-blocking completion poll. Returns true once the GPU has
      *        signalled the upload's fence (also recycles the fence + cmd
      *        buffer back into the free list as a side effect).
@@ -101,7 +112,7 @@ class AsyncTransferContext
     rhi::QueueRole m_submissionRole = rhi::QueueRole::Transfer;
     VkSemaphore m_publicationTimeline = VK_NULL_HANDLE;
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     std::vector<VkFence> m_freeFences;
     std::vector<VkFence> m_allFences;
     std::vector<VkCommandBuffer> m_freeCmdBuffers;

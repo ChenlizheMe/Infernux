@@ -193,6 +193,40 @@ def test_script_stage_publishes_one_complete_generation_and_reuses_it(tmp_path, 
     _stage_project_modules(destination, {"files": records})
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Win32 MAX_PATH")
+def test_player_stage_accepts_module_crossing_max_path_in_temporary_tree(tmp_path, monkeypatch):
+    from pathlib import Path
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+    from infernux.engine.platform_player_bootstrap import _stage_project_modules
+
+    # A valid 251-unit destination becomes 261 units in the temporary generation.
+    root = tmp_path / "大远征" / "Cache" / ("content-scripts-vfs-" + "a" * 24)
+    logical = "Packages/animator/runtime/appearance.pyc"
+    padding = 251 - len(str(root / logical).encode("utf-16-le")) // 2
+    logical = logical.replace("animator", "animator" + "x" * padding)
+    archive = tmp_path / "scripts.inxpkg"
+    write_streaming_inxpack([(logical, b"bytecode")], archive, force_store=True)
+
+    # Exercise the default Win32 limit even when the developer machine opts in to long paths.
+    original_open = Path.open
+
+    def limited_open(path, *args, **kwargs):
+        name = str(path)
+        if not name.startswith("\\\\?\\") and len(name.encode("utf-16-le")) // 2 >= 260:
+            raise FileNotFoundError(name)
+        return original_open(path, *args, **kwargs)
+
+    registry = VfsRegistry.instance()
+    mount = registry.mount_inxpack(str(root), archive, mount_id="player-stage-long-path")
+    try:
+        with monkeypatch.context() as limits:
+            limits.setattr(Path, "open", limited_open)
+            _stage_project_modules(root, {"files": [{"path": logical}]})
+        assert (root / logical).read_bytes() == b"bytecode"
+    finally:
+        registry.unmount(mount)
+
+
 def test_mounted_player_imports_share_one_index_across_cold_and_warm_worlds(tmp_path, monkeypatch):
     import importlib
     import pkgutil

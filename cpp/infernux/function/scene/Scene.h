@@ -621,6 +621,7 @@ class Scene : public NativeLifetimeOwner
     bool m_hasEditorUpdateReceivers = false;
     std::vector<ObjectHandle> m_fixedUpdateObjects;
     std::vector<ObjectHandle> m_contactCallbackObjects;
+    std::vector<ObjectHandle> m_pyProxyObjects;
     std::pair<uint64_t, uint64_t> m_fixedDispatchStep{};
     std::vector<ObjectHandle> m_fixedDispatchObjects;
     size_t m_fixedDispatchCursor = 0;

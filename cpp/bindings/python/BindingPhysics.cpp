@@ -549,10 +549,11 @@ struct RigidbodyStateArrayWriter
 
     py::dict Write(const std::vector<PhysicsBodyMotionState> &states)
     {
-        return WriteRows(states.size(), [&](size_t row) -> const auto & { return states[row]; });
+        FillRows(states.size(), [&](size_t row) -> const auto & { return states[row]; });
+        return result;
     }
 
-    template <class StateAt> py::dict WriteRows(size_t size, StateAt stateAt)
+    template <class StateAt> void FillRows(size_t size, StateAt stateAt)
     {
         if (size != static_cast<size_t>(count))
             throw std::logic_error("Rigidbody state batch does not match its requested row count");
@@ -602,6 +603,11 @@ struct RigidbodyStateArrayWriter
                     destination[axis] = (*vector)[axis];
             }
         }
+    }
+
+    template <class StateAt> py::dict WriteRows(size_t size, StateAt stateAt)
+    {
+        FillRows(size, std::move(stateAt));
         return result;
     }
 };
@@ -621,12 +627,27 @@ struct CachedRigidbodySequenceSelection
     std::vector<PyTypeObject *> wrapperTypes;
     std::vector<uint8_t> isDirectNative;
     std::vector<ObjectHandle> handles;
+    std::shared_ptr<const std::vector<RigidbodyStateSource>> sources;
     std::vector<Rigidbody *> bodies;
     std::vector<const RigidbodyStateField *> selectedFields;
     uint32_t mask = 0;
     bool explicitFields = false;
     PhysicsRigidbodyStateSelection selection;
 };
+
+constexpr size_t kRigidbodySequenceCacheSlots = 4;
+
+std::array<CachedRigidbodySequenceSelection, kRigidbodySequenceCacheSlots> &RigidbodySequenceCache()
+{
+    static std::array<CachedRigidbodySequenceSelection, kRigidbodySequenceCacheSlots> caches;
+    return caches;
+}
+
+size_t &NextRigidbodySequenceCacheSlot()
+{
+    static size_t slot = 0;
+    return slot;
+}
 
 ObjectHandle ExtractWrapperNativeHandle(PyObject *item, uint8_t *outDirectNative = nullptr)
 {
@@ -661,6 +682,92 @@ ObjectHandle ExtractWrapperNativeHandle(PyObject *item, uint8_t *outDirectNative
     return py::cast<ObjectHandle>(py::handle(borrowed));
 }
 
+bool MatchCachedRigidbodySequence(const CachedRigidbodySequenceSelection &cache, PyObject *const *items,
+                                  py::ssize_t count, uint32_t mask, bool explicitFields,
+                                  const std::vector<const RigidbodyStateField *> &selectedFields)
+{
+    if (cache.wrapperPtrs.size() != static_cast<size_t>(count) || cache.mask != mask ||
+        cache.explicitFields != explicitFields || cache.selectedFields != selectedFields) {
+        return false;
+    }
+    static PyObject *const attrName = PyUnicode_InternFromString("_native_handle");
+    for (py::ssize_t i = 0; i < count; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        PyObject *item = items[i];
+        if (item != cache.wrapperPtrs[idx] || Py_TYPE(item) != cache.wrapperTypes[idx])
+            return false;
+        Rigidbody *body = cache.bodies[idx];
+        const ObjectHandle &expectedHandle = cache.handles[idx];
+        if (cache.isDirectNative[idx]) {
+            // A Python wrapper address can be reused while the old body
+            // is still alive. Check the current binding as well.
+            if (py::cast<Rigidbody *>(py::handle(item)) != body)
+                return false;
+        } else {
+            PyObject **dictPtr = _PyObject_GetDictPtr(item);
+            PyObject *borrowed = (dictPtr && *dictPtr) ? PyDict_GetItem(*dictPtr, attrName) : nullptr;
+            if (!borrowed || borrowed == Py_None || !py::isinstance<ObjectHandle>(py::handle(borrowed)))
+                return false;
+            const auto &handle = py::cast<const ObjectHandle &>(py::handle(borrowed));
+            if (!(handle == expectedHandle))
+                return false;
+        }
+        if (Component::FindByComponentId(expectedHandle.id) != static_cast<Component *>(body) ||
+            !(body->GetHandle() == expectedHandle) || !body->IsEnabled() || body->IsDestroyed() ||
+            !body->GetGameObject()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CachedRigidbodySequenceSelection &
+PopulateRigidbodySequenceCache(PhysicsWorld &physics, PyObject *const *items, py::ssize_t count, uint32_t mask,
+                               bool explicitFields, const std::vector<const RigidbodyStateField *> &selectedFields)
+{
+    auto sources = std::make_shared<std::vector<RigidbodyStateSource>>();
+    sources->reserve(static_cast<size_t>(count));
+    std::vector<ObjectHandle> handles;
+    handles.reserve(static_cast<size_t>(count));
+    std::vector<Rigidbody *> bodies;
+    bodies.reserve(static_cast<size_t>(count));
+    std::vector<PyTypeObject *> wrapperTypes;
+    wrapperTypes.reserve(static_cast<size_t>(count));
+    std::vector<uint8_t> isDirectNative(static_cast<size_t>(count), 0);
+    for (py::ssize_t i = 0; i < count; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        ObjectHandle handle = ExtractWrapperNativeHandle(items[i], &isDirectNative[idx]);
+        handles.push_back(handle);
+        wrapperTypes.push_back(Py_TYPE(items[i]));
+        sources->emplace_back(handle);
+        auto *comp = Component::FindByComponentId(handle.id);
+        auto *rb = dynamic_cast<Rigidbody *>(comp);
+        if (!rb || !(rb->GetHandle() == handle) || !rb->IsEnabled() || rb->IsDestroyed() || !rb->GetGameObject())
+            throw std::invalid_argument("Physics batch requires live enabled Rigidbody components");
+        bodies.push_back(rb);
+    }
+    // A changing contact subset can still be fully present in this tick's
+    // observation. Sequence identity only controls reuse of the row mapping.
+    CachedRigidbodySequenceSelection next;
+    next.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+    next.wrapperPtrs.assign(items, items + count);
+    next.wrapperTypes = std::move(wrapperTypes);
+    next.isDirectNative = std::move(isDirectNative);
+    next.handles = std::move(handles);
+    next.sources = std::move(sources);
+    next.bodies = std::move(bodies);
+    next.selectedFields = selectedFields;
+    next.mask = mask;
+    next.explicitFields = explicitFields;
+
+    auto &caches = RigidbodySequenceCache();
+    size_t &nextSlot = NextRigidbodySequenceCacheSlot();
+    auto &slot = caches[nextSlot];
+    nextSlot = (nextSlot + 1) % caches.size();
+    slot = std::move(next);
+    return slot;
+}
+
 py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::object fields)
 {
     auto &physics = PhysicsWorld::Instance();
@@ -669,7 +776,6 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
     const bool isFastSeq = PyList_CheckExact(seqPtr) || PyTuple_CheckExact(seqPtr);
     if (!isFastSeq) {
         py::list items(sequence);
-        seqPtr = items.ptr();
         return GetRigidbodyStatesSequence(items, output, fields);
     }
     const py::ssize_t count = PySequence_Fast_GET_SIZE(seqPtr);
@@ -683,103 +789,36 @@ py::dict GetRigidbodyStatesSequence(py::object sequence, py::object output, py::
         return writer.Write(empty);
     }
 
-    static CachedRigidbodySequenceSelection cache;
-    bool hit = cache.wrapperPtrs.size() == static_cast<size_t>(count) && cache.mask == mask &&
-               cache.explicitFields == explicitFields && cache.selectedFields == selectedFields;
-    if (hit) {
-        static PyObject *const attrName = PyUnicode_InternFromString("_native_handle");
-        for (py::ssize_t i = 0; i < count; ++i) {
-            const size_t idx = static_cast<size_t>(i);
-            PyObject *item = items[i];
-            if (item != cache.wrapperPtrs[idx] || Py_TYPE(item) != cache.wrapperTypes[idx]) {
-                hit = false;
-                break;
-            }
-            Rigidbody *body = cache.bodies[idx];
-            const ObjectHandle &expectedHandle = cache.handles[idx];
-            if (cache.isDirectNative[idx]) {
-                // A Python wrapper address can be reused while the old body
-                // is still alive. Check the current binding as well.
-                if (py::cast<Rigidbody *>(py::handle(item)) != body) {
-                    hit = false;
-                    break;
-                }
-            } else {
-                PyObject **dictPtr = _PyObject_GetDictPtr(item);
-                PyObject *borrowed = (dictPtr && *dictPtr) ? PyDict_GetItem(*dictPtr, attrName) : nullptr;
-                if (!borrowed || borrowed == Py_None || !py::isinstance<ObjectHandle>(py::handle(borrowed))) {
-                    hit = false;
-                    break;
-                }
-                const auto &handle = py::cast<const ObjectHandle &>(py::handle(borrowed));
-                if (!(handle == expectedHandle)) {
-                    hit = false;
-                    break;
-                }
-            }
-            if (Component::FindByComponentId(expectedHandle.id) != static_cast<Component *>(body) ||
-                !(body->GetHandle() == expectedHandle) || !body->IsEnabled() || body->IsDestroyed() ||
-                !body->GetGameObject()) {
-                hit = false;
-                break;
-            }
-        }
-    }
-
-    if (hit) {
+    auto &caches = RigidbodySequenceCache();
+    for (auto &cache : caches) {
+        if (!MatchCachedRigidbodySequence(cache, items, count, mask, explicitFields, selectedFields))
+            continue;
         std::optional<std::vector<const PhysicsBodyMotionState *>> states;
         try {
             states = physics.ReadPreparedRigidbodyStates(cache.selection);
         } catch (const std::invalid_argument &) {
             // The wrapper may outlive its previous world or body registration.
-            hit = false;
+            cache.wrapperPtrs.clear();
+            break;
         }
         if (states)
             return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
-        if (hit) {
-            const auto batch =
-                physics.GatherRigidbodyStates(cache.bodies, static_cast<PhysicsStateFields>(mask), false, true);
-            return writer.Write(batch.states);
-        }
+        const auto batch =
+            physics.GatherRigidbodyStates(cache.bodies, static_cast<PhysicsStateFields>(mask), false, true);
+        return writer.Write(batch.states);
     }
 
-    std::vector<RigidbodyStateSource> sources;
-    sources.reserve(static_cast<size_t>(count));
-    std::vector<ObjectHandle> handles;
-    handles.reserve(static_cast<size_t>(count));
-    std::vector<PyTypeObject *> wrapperTypes;
-    wrapperTypes.reserve(static_cast<size_t>(count));
-    std::vector<uint8_t> isDirectNative(static_cast<size_t>(count), 0);
-    for (py::ssize_t i = 0; i < count; ++i) {
-        ObjectHandle handle = ExtractWrapperNativeHandle(items[i], &isDirectNative[static_cast<size_t>(i)]);
-        handles.push_back(handle);
-        wrapperTypes.push_back(Py_TYPE(items[i]));
-        sources.emplace_back(handle);
-    }
-    const auto bodies = ResolveRigidbodyStateSources(sources);
-    // A changing contact subset can still be fully present in this tick's
-    // observation. Sequence identity only controls reuse of the row mapping.
-    CachedRigidbodySequenceSelection next;
-    next.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
-    next.wrapperPtrs.assign(items, items + count);
-    next.wrapperTypes = std::move(wrapperTypes);
-    next.isDirectNative = std::move(isDirectNative);
-    next.handles = std::move(handles);
-    next.bodies = bodies;
-    next.selectedFields = selectedFields;
-    next.mask = mask;
-    next.explicitFields = explicitFields;
-    cache = std::move(next);
-    if (auto states = physics.ReadPreparedRigidbodyStates(cache.selection))
+    auto &slot = PopulateRigidbodySequenceCache(physics, items, count, mask, explicitFields, selectedFields);
+    if (auto states = physics.ReadPreparedRigidbodyStates(slot.selection))
         return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
     return writer.Write(
-        physics.GatherRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask), false, true).states);
+        physics.GatherRigidbodyStates(slot.bodies, static_cast<PhysicsStateFields>(mask), false, true).states);
 }
 
 struct PreparedRigidbodyStateRead
 {
     PhysicsRigidbodyStateSelection selection;
-    std::vector<RigidbodyStateSource> sources;
+    std::shared_ptr<const std::vector<RigidbodyStateSource>> sources;
     std::vector<const RigidbodyStateField *> fields;
     bool explicitFields = false;
 
@@ -790,15 +829,17 @@ struct PreparedRigidbodyStateRead
 
     py::dict Read(py::object output) const
     {
-        RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sources.size()), output, fields, explicitFields,
+        const size_t sourceCount = sources ? sources->size() : 0;
+        RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sourceCount), output, fields, explicitFields,
                                          static_cast<uint32_t>(selection.fields));
         auto &physics = PhysicsWorld::Instance();
         // Array validation has already run. Writing uses only native pointers
         // and cannot replace the owner-thread publication behind the rows.
         if (auto states = physics.ReadPreparedRigidbodyStates(selection))
             return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
-        const auto batch =
-            physics.GatherRigidbodyStates(ResolveRigidbodyStateSources(sources), selection.fields, false, true);
+        static const std::vector<RigidbodyStateSource> emptySources;
+        const auto batch = physics.GatherRigidbodyStates(
+            ResolveRigidbodyStateSources(sources ? *sources : emptySources), selection.fields, false, true);
         return writer.Write(batch.states);
     }
 };
@@ -811,10 +852,436 @@ PreparedRigidbodyStateRead PrepareRigidbodyStates(const std::vector<RigidbodySta
     result.explicitFields = !fields.is_none();
     const auto bodies = ResolveRigidbodyStateSources(sources);
     result.selection = PhysicsWorld::Instance().SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
-    result.sources.reserve(bodies.size());
+    auto resolvedSources = std::make_shared<std::vector<RigidbodyStateSource>>();
+    resolvedSources->reserve(bodies.size());
     for (const auto *body : bodies)
-        result.sources.emplace_back(body->GetHandle());
+        resolvedSources->emplace_back(body->GetHandle());
+    result.sources = std::move(resolvedSources);
     result.Prepare();
+    return result;
+}
+
+PreparedRigidbodyStateRead PrepareRigidbodyStatesSequence(py::object sequence, py::object fields)
+{
+    auto &physics = PhysicsWorld::Instance();
+    physics.RequireOwnerThread();
+    PyObject *seqPtr = sequence.ptr();
+    const bool isFastSeq = PyList_CheckExact(seqPtr) || PyTuple_CheckExact(seqPtr);
+    if (!isFastSeq) {
+        py::list items(sequence);
+        return PrepareRigidbodyStatesSequence(items, fields);
+    }
+    const py::ssize_t count = PySequence_Fast_GET_SIZE(seqPtr);
+    PyObject **items = PySequence_Fast_ITEMS(seqPtr);
+    uint32_t mask = 0;
+    const auto selectedFields = SelectRigidbodyStateFields(fields, mask);
+    const bool explicitFields = !fields.is_none();
+    if (count == 0) {
+        static const auto emptySources = std::make_shared<const std::vector<RigidbodyStateSource>>();
+        PreparedRigidbodyStateRead emptyResult;
+        emptyResult.fields = selectedFields;
+        emptyResult.explicitFields = explicitFields;
+        emptyResult.selection = physics.SelectRigidbodyStates({}, static_cast<PhysicsStateFields>(mask));
+        emptyResult.sources = emptySources;
+        emptyResult.Prepare();
+        return emptyResult;
+    }
+
+    auto &caches = RigidbodySequenceCache();
+    for (auto &cache : caches) {
+        if (!MatchCachedRigidbodySequence(cache, items, count, mask, explicitFields, selectedFields))
+            continue;
+        PreparedRigidbodyStateRead result;
+        result.selection = cache.selection;
+        result.sources = cache.sources;
+        result.fields = selectedFields;
+        result.explicitFields = explicitFields;
+        try {
+            result.Prepare();
+            return result;
+        } catch (const std::invalid_argument &) {
+            cache.wrapperPtrs.clear();
+            break;
+        }
+    }
+
+    auto &slot = PopulateRigidbodySequenceCache(physics, items, count, mask, explicitFields, selectedFields);
+    PreparedRigidbodyStateRead result;
+    result.selection = slot.selection;
+    result.sources = slot.sources;
+    result.fields = selectedFields;
+    result.explicitFields = explicitFields;
+    result.Prepare();
+    return result;
+}
+
+struct CachedRigidbodyIdSelection
+{
+    std::vector<uint64_t> componentIds;
+    std::vector<ObjectHandle> handles;
+    std::shared_ptr<const std::vector<RigidbodyStateSource>> sources;
+    std::vector<Rigidbody *> bodies;
+    std::vector<const RigidbodyStateField *> selectedFields;
+    uint32_t mask = 0;
+    bool explicitFields = false;
+    PhysicsRigidbodyStateSelection selection;
+};
+
+constexpr size_t kRigidbodyIdCacheSlots = 8;
+
+std::array<CachedRigidbodyIdSelection, kRigidbodyIdCacheSlots> &RigidbodyIdCache()
+{
+    static std::array<CachedRigidbodyIdSelection, kRigidbodyIdCacheSlots> caches;
+    return caches;
+}
+
+size_t &NextRigidbodyIdCacheSlot()
+{
+    static size_t slot = 0;
+    return slot;
+}
+
+bool MatchCachedRigidbodyIds(const CachedRigidbodyIdSelection &cache, const uint64_t *ids, size_t count, uint32_t mask,
+                             bool explicitFields, const std::vector<const RigidbodyStateField *> &selectedFields)
+{
+    if (cache.componentIds.size() != count || cache.mask != mask || cache.explicitFields != explicitFields ||
+        cache.selectedFields != selectedFields) {
+        return false;
+    }
+    if (count > 0 && std::memcmp(cache.componentIds.data(), ids, count * sizeof(uint64_t)) != 0)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        Rigidbody *body = cache.bodies[i];
+        const ObjectHandle &expected = cache.handles[i];
+        if (Component::FindByComponentId(ids[i]) != static_cast<Component *>(body) ||
+            !(body->GetHandle() == expected) || !body->IsEnabled() || body->IsDestroyed() || !body->GetGameObject()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CachedRigidbodyIdSelection &PopulateRigidbodyIdCache(PhysicsWorld &physics, const uint64_t *ids, size_t count,
+                                                     uint32_t mask, bool explicitFields,
+                                                     const std::vector<const RigidbodyStateField *> &selectedFields)
+{
+    auto sources = std::make_shared<std::vector<RigidbodyStateSource>>();
+    sources->reserve(count);
+    std::vector<ObjectHandle> handles;
+    handles.reserve(count);
+    std::vector<Rigidbody *> bodies;
+    bodies.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto *comp = Component::FindByComponentId(ids[i]);
+        auto *rb = dynamic_cast<Rigidbody *>(comp);
+        if (!rb || !rb->IsEnabled() || rb->IsDestroyed() || !rb->GetGameObject())
+            throw std::invalid_argument("Physics batch requires live enabled Rigidbody component IDs");
+        const ObjectHandle handle = rb->GetHandle();
+        handles.push_back(handle);
+        sources->emplace_back(handle);
+        bodies.push_back(rb);
+    }
+    CachedRigidbodyIdSelection next;
+    next.selection = physics.SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+    next.componentIds.assign(ids, ids + count);
+    next.handles = std::move(handles);
+    next.sources = std::move(sources);
+    next.bodies = std::move(bodies);
+    next.selectedFields = selectedFields;
+    next.mask = mask;
+    next.explicitFields = explicitFields;
+
+    auto &caches = RigidbodyIdCache();
+    size_t &nextSlot = NextRigidbodyIdCacheSlot();
+    auto &slot = caches[nextSlot];
+    nextSlot = (nextSlot + 1) % caches.size();
+    slot = std::move(next);
+    return slot;
+}
+
+PreparedRigidbodyStateRead
+PrepareRigidbodyStatesIds(py::array_t<uint64_t, py::array::c_style | py::array::forcecast> componentIds,
+                          py::object fields)
+{
+    auto &physics = PhysicsWorld::Instance();
+    physics.RequireOwnerThread();
+    if (componentIds.ndim() != 1)
+        throw py::value_error("prepare_rigidbody_states_ids: component_ids must be a 1D uint64 array");
+    const size_t count = static_cast<size_t>(componentIds.shape(0));
+    const uint64_t *ids = componentIds.data();
+    uint32_t mask = 0;
+    const auto selectedFields = SelectRigidbodyStateFields(fields, mask);
+    const bool explicitFields = !fields.is_none();
+
+    py::gil_scoped_release release;
+    if (count == 0) {
+        static const auto emptySources = std::make_shared<const std::vector<RigidbodyStateSource>>();
+        PreparedRigidbodyStateRead emptyResult;
+        emptyResult.fields = selectedFields;
+        emptyResult.explicitFields = explicitFields;
+        emptyResult.selection = physics.SelectRigidbodyStates({}, static_cast<PhysicsStateFields>(mask));
+        emptyResult.sources = emptySources;
+        emptyResult.Prepare();
+        return emptyResult;
+    }
+
+    auto &caches = RigidbodyIdCache();
+    for (auto &cache : caches) {
+        if (!MatchCachedRigidbodyIds(cache, ids, count, mask, explicitFields, selectedFields))
+            continue;
+        PreparedRigidbodyStateRead result;
+        result.selection = cache.selection;
+        result.sources = cache.sources;
+        result.fields = selectedFields;
+        result.explicitFields = explicitFields;
+        try {
+            result.Prepare();
+            return result;
+        } catch (const std::invalid_argument &) {
+            cache.componentIds.clear();
+            break;
+        }
+    }
+
+    auto &slot = PopulateRigidbodyIdCache(physics, ids, count, mask, explicitFields, selectedFields);
+    PreparedRigidbodyStateRead result;
+    result.selection = slot.selection;
+    result.sources = slot.sources;
+    result.fields = selectedFields;
+    result.explicitFields = explicitFields;
+    result.Prepare();
+    return result;
+}
+
+py::dict GetRigidbodyStatesIds(py::array_t<uint64_t, py::array::c_style | py::array::forcecast> componentIds,
+                               py::object output, py::object fields)
+{
+    auto &physics = PhysicsWorld::Instance();
+    physics.RequireOwnerThread();
+    if (componentIds.ndim() != 1)
+        throw py::value_error("get_rigidbody_states_ids: component_ids must be a 1D uint64 array");
+    const py::ssize_t count = componentIds.shape(0);
+    const uint64_t *ids = componentIds.data();
+    uint32_t mask = 0;
+    const auto selectedFields = SelectRigidbodyStateFields(fields, mask);
+    const bool explicitFields = !fields.is_none();
+    RigidbodyStateArrayWriter writer(count, output, selectedFields, explicitFields, mask);
+    if (count == 0) {
+        const std::vector<PhysicsBodyMotionState> empty;
+        return writer.Write(empty);
+    }
+
+    {
+        py::gil_scoped_release release;
+        const size_t n = static_cast<size_t>(count);
+        auto &caches = RigidbodyIdCache();
+        bool filled = false;
+        for (auto &cache : caches) {
+            if (!MatchCachedRigidbodyIds(cache, ids, n, mask, explicitFields, selectedFields))
+                continue;
+            std::optional<std::vector<const PhysicsBodyMotionState *>> states;
+            try {
+                states = physics.ReadPreparedRigidbodyStates(cache.selection);
+            } catch (const std::invalid_argument &) {
+                cache.componentIds.clear();
+                break;
+            }
+            if (states) {
+                writer.FillRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+            } else {
+                const auto batch =
+                    physics.GatherRigidbodyStates(cache.bodies, static_cast<PhysicsStateFields>(mask), false, true);
+                writer.FillRows(batch.states.size(), [&](size_t row) -> const auto & { return batch.states[row]; });
+            }
+            filled = true;
+            break;
+        }
+
+        if (!filled) {
+            auto &slot = PopulateRigidbodyIdCache(physics, ids, n, mask, explicitFields, selectedFields);
+            if (auto states = physics.ReadPreparedRigidbodyStates(slot.selection)) {
+                writer.FillRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
+            } else {
+                const auto batch =
+                    physics.GatherRigidbodyStates(slot.bodies, static_cast<PhysicsStateFields>(mask), false, true);
+                writer.FillRows(batch.states.size(), [&](size_t row) -> const auto & { return batch.states[row]; });
+            }
+        }
+    }
+    return writer.result;
+}
+
+py::object ConfigureRigidbodyBatch(py::object objects,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> localPositions,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> localRotations,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> boxSizes,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> masses,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> drags,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> angularDrags,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> velocities,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> angularVelocities,
+                                   py::object names, bool returnBodyIds)
+{
+    PhysicsWorld::Instance().RequireOwnerThread();
+    PyObject *seqPtr = objects.ptr();
+    py::list ownedObjects;
+    if (!PyList_CheckExact(seqPtr) && !PyTuple_CheckExact(seqPtr)) {
+        ownedObjects = py::list(objects);
+        seqPtr = ownedObjects.ptr();
+    }
+    const py::ssize_t count = PySequence_Fast_GET_SIZE(seqPtr);
+    PyObject **objItems = PySequence_Fast_ITEMS(seqPtr);
+
+    auto requireShape2 = [count](const py::array &arr, py::ssize_t cols, const char *label) {
+        if (arr.ndim() != 2 || arr.shape(0) != count || arr.shape(1) != cols)
+            throw py::value_error(std::string("configure_rigidbody_batch: '") + label + "' has wrong shape");
+    };
+    auto requireShape1 = [count](const py::array &arr, const char *label) {
+        if (arr.ndim() != 1 || arr.shape(0) != count)
+            throw py::value_error(std::string("configure_rigidbody_batch: '") + label + "' has wrong shape");
+    };
+    requireShape2(localPositions, 3, "local_positions");
+    requireShape2(localRotations, 4, "local_rotations");
+    requireShape2(boxSizes, 3, "box_sizes");
+    requireShape1(masses, "masses");
+    requireShape1(drags, "drags");
+    requireShape1(angularDrags, "angular_drags");
+    requireShape2(velocities, 3, "velocities");
+    requireShape2(angularVelocities, 3, "angular_velocities");
+
+    const bool hasNames = !names.is_none();
+    py::list ownedNames;
+    PyObject **nameItems = nullptr;
+    if (hasNames) {
+        PyObject *nameSeq = names.ptr();
+        if (!PyList_CheckExact(nameSeq) && !PyTuple_CheckExact(nameSeq)) {
+            ownedNames = py::list(names);
+            nameSeq = ownedNames.ptr();
+        }
+        if (PySequence_Fast_GET_SIZE(nameSeq) != count)
+            throw py::value_error("configure_rigidbody_batch: 'names' length must match 'objects'");
+        nameItems = PySequence_Fast_ITEMS(nameSeq);
+    }
+
+    if (count == 0) {
+        if (returnBodyIds)
+            return py::make_tuple(py::array_t<uint64_t>(py::ssize_t(0)), py::array_t<uint64_t>(py::ssize_t(0)));
+        return py::list();
+    }
+
+    struct TargetItem
+    {
+        GameObject *go;
+        Transform *transform;
+        BoxCollider *box;
+        Rigidbody *rb;
+        std::string name;
+    };
+    std::vector<TargetItem> targets;
+    targets.reserve(static_cast<size_t>(count));
+
+    const float *posData = localPositions.data();
+    const float *rotData = localRotations.data();
+    const float *sizeData = boxSizes.data();
+    const float *massData = masses.data();
+    const float *dragData = drags.data();
+    const float *angDragData = angularDrags.data();
+    const float *velData = velocities.data();
+    const float *angVelData = angularVelocities.data();
+
+    for (py::ssize_t i = 0; i < count; ++i) {
+        auto *go = py::cast<GameObject *>(py::handle(objItems[i]));
+        if (!go || go->IsDestroying())
+            throw py::value_error("configure_rigidbody_batch: all objects must be live GameObjects");
+        auto *transform = go->GetTransform();
+        auto *box = go->GetComponent<BoxCollider>();
+        auto *rb = go->GetComponent<Rigidbody>();
+        if (!transform || !box || !rb)
+            throw py::value_error(
+                "configure_rigidbody_batch: each GameObject must have Transform, BoxCollider, and Rigidbody");
+
+        const size_t idx = static_cast<size_t>(i);
+        const float *p = posData + idx * 3;
+        const float *r = rotData + idx * 4;
+        const float *s = sizeData + idx * 3;
+        const float *v = velData + idx * 3;
+        const float *w = angVelData + idx * 3;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(r[0]) ||
+            !std::isfinite(r[1]) || !std::isfinite(r[2]) || !std::isfinite(r[3]) || !std::isfinite(s[0]) ||
+            !std::isfinite(s[1]) || !std::isfinite(s[2]) || s[0] < 0.001f || s[1] < 0.001f || s[2] < 0.001f ||
+            !std::isfinite(massData[idx]) || massData[idx] <= 0.0f || !std::isfinite(dragData[idx]) ||
+            dragData[idx] < 0.0f || !std::isfinite(angDragData[idx]) || angDragData[idx] < 0.0f ||
+            !std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(w[0]) ||
+            !std::isfinite(w[1]) || !std::isfinite(w[2])) {
+            throw py::value_error("configure_rigidbody_batch: non-finite or out-of-range numeric parameter");
+        }
+        const float qLen2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+        if (qLen2 <= 1.0e-12f)
+            throw py::value_error("configure_rigidbody_batch: local_rotations must be non-zero quaternions");
+
+        std::string itemName;
+        if (hasNames)
+            itemName = py::cast<std::string>(py::handle(nameItems[i]));
+        targets.push_back({go, transform, box, rb, std::move(itemName)});
+    }
+
+    if (returnBodyIds) {
+        py::array_t<uint64_t> colliderIds(count);
+        py::array_t<uint64_t> rigidbodyIds(count);
+        uint64_t *colOut = colliderIds.mutable_data();
+        uint64_t *rbOut = rigidbodyIds.mutable_data();
+        {
+            py::gil_scoped_release release;
+            for (py::ssize_t i = 0; i < count; ++i) {
+                const size_t idx = static_cast<size_t>(i);
+                auto &item = targets[idx];
+                if (hasNames)
+                    item.go->SetName(item.name);
+                const float *p = posData + idx * 3;
+                const float *r = rotData + idx * 4;
+                const float *s = sizeData + idx * 3;
+                const float *v = velData + idx * 3;
+                const float *w = angVelData + idx * 3;
+                item.transform->SetLocalPosition(glm::vec3(p[0], p[1], p[2]));
+                item.transform->SetLocalRotation(glm::normalize(glm::quat(r[3], r[0], r[1], r[2])));
+                item.box->SetSize(glm::vec3(s[0], s[1], s[2]));
+                item.rb->SetMass(massData[idx]);
+                item.rb->SetDrag(dragData[idx]);
+                item.rb->SetAngularDrag(angDragData[idx]);
+                if (!item.go->IsActive())
+                    item.go->SetActive(true);
+                item.rb->SetVelocity(glm::vec3(v[0], v[1], v[2]));
+                item.rb->SetAngularVelocity(glm::vec3(w[0], w[1], w[2]));
+                colOut[idx] = item.box->GetComponentID();
+                rbOut[idx] = item.rb->GetComponentID();
+            }
+        }
+        return py::make_tuple(std::move(colliderIds), std::move(rigidbodyIds));
+    }
+
+    py::list result(count);
+    for (py::ssize_t i = 0; i < count; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        auto &item = targets[idx];
+        if (hasNames)
+            item.go->SetName(item.name);
+        const float *p = posData + idx * 3;
+        const float *r = rotData + idx * 4;
+        const float *s = sizeData + idx * 3;
+        const float *v = velData + idx * 3;
+        const float *w = angVelData + idx * 3;
+        item.transform->SetLocalPosition(glm::vec3(p[0], p[1], p[2]));
+        item.transform->SetLocalRotation(glm::normalize(glm::quat(r[3], r[0], r[1], r[2])));
+        item.box->SetSize(glm::vec3(s[0], s[1], s[2]));
+        item.rb->SetMass(massData[idx]);
+        item.rb->SetDrag(dragData[idx]);
+        item.rb->SetAngularDrag(angDragData[idx]);
+        if (!item.go->IsActive())
+            item.go->SetActive(true);
+        item.rb->SetVelocity(glm::vec3(v[0], v[1], v[2]));
+        item.rb->SetAngularVelocity(glm::vec3(w[0], w[1], w[2]));
+        PyList_SET_ITEM(result.ptr(), i, PyLong_FromUnsignedLongLong(item.box->GetComponentID()));
+    }
     return result;
 }
 
@@ -2363,6 +2830,18 @@ void RegisterPhysicsBindings(py::module_ &m)
             "Pure primitive geometry query at supplied world poses; returns None or separation/contact data")
         .def_static("prepare_rigidbody_states", &PrepareRigidbodyStates, "rigidbodies"_a, "fields"_a = py::none(),
                     "Prepare the next fixed step's CPU motion observation for these bodies")
+        .def_static("_prepare_rigidbody_states_seq", &PrepareRigidbodyStatesSequence, "rigidbodies"_a,
+                    "fields"_a = py::none(), "Fast C++ sequence path for prepare_rigidbody_states")
+        .def_static("prepare_rigidbody_states_ids", &PrepareRigidbodyStatesIds, "component_ids"_a,
+                    "fields"_a = py::none(),
+                    "Prepare the next fixed step's CPU motion observation from a 1D uint64 Rigidbody component_id array")
+        .def_static("get_rigidbody_states_ids", &GetRigidbodyStatesIds, "component_ids"_a, "output"_a = py::none(),
+                    "fields"_a = py::none(),
+                    "Read selected solver fields in input order from a 1D uint64 Rigidbody component_id array")
+        .def_static("configure_rigidbody_batch", &ConfigureRigidbodyBatch, "objects"_a, "local_positions"_a,
+                    "local_rotations"_a, "box_sizes"_a, "masses"_a, "drags"_a, "angular_drags"_a, "velocities"_a,
+                    "angular_velocities"_a, "names"_a = py::none(), "return_body_ids"_a = false,
+                    "Batch-configure local pose, BoxCollider size, Rigidbody parameters/velocities, and activate GameObjects")
         .def_static("get_rigidbody_states", &GetRigidbodyStates, "rigidbodies"_a, "output"_a = py::none(),
                     "fields"_a = py::none(),
                     "Write selected solver fields in input body order; None selects the seven float fields")

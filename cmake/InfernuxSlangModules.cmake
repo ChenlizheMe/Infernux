@@ -75,9 +75,10 @@ function(infernux_add_rt_slang_module compiler_target)
     endif()
     set(_bvh_maximum_depth "${CMAKE_MATCH_1}")
     file(READ "${_layout}" _layout_source)
-    _infernux_embed_slang_source(
-        "${_layout_source}\npublic static const uint ray_bvh_maximum_depth = ${_bvh_maximum_depth}u;\n"
-        _ray_layout_source)
+    if(NOT _layout_source MATCHES "ray_bvh_maximum_depth = ${_bvh_maximum_depth}u;")
+        message(FATAL_ERROR "BVH traversal depth in ${_layout} must match ${_bvh_header}")
+    endif()
+    _infernux_embed_slang_source("${_layout_source}" _ray_layout_source)
     set(_output "${CMAKE_CURRENT_BINARY_DIR}/infernux-slang-modules")
     set(_header "${_output}/SlangRayModules.h")
     configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SlangRayModules.h.in" "${_header}" @ONLY)

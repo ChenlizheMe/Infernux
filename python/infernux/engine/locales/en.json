@@ -592,6 +592,8 @@
   "game_view.engine_not_init": "Engine not initialized",
   "game_view.fit": "Fit",
   "game_view.stats": "Stats",
+  "game_view.mute": "Mute game audio",
+  "game_view.unmute": "Unmute game audio",
   "game_view.stats.title": "Game output stats",
   "game_view.stats.physics_backend": "Physics Backend",
   "game_view.stats.frame_time": "Frame interval",

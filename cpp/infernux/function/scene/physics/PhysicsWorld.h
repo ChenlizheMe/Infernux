@@ -324,7 +324,7 @@ class PhysicsWorld
     PrepareCoreScenePrograms(bool independentRigidDynamics, bool sceneDynamics, bool triangleMeshes);
     void LoadGpuProgramArchive(const std::string &path);
     void PrepareStartupGpuPrograms(const std::string &path);
-    bool PollStartupGpuPrograms();
+    bool PollStartupGpuPrograms(bool urgent = false);
     /// Settle the admitted physical prefix and zero-dt authors without consuming Fixed.
     [[nodiscard]] bool ServicePausedAuthorPresentation();
     [[nodiscard]] bool ServicePresentationPoseReads(const std::vector<Transform *> &world,
@@ -417,6 +417,9 @@ class PhysicsWorld
 
     /// Update a body's user layer while preserving whether it is moving/static.
     void RefreshBodyLayers(uint32_t bodyId);
+
+    /// Update continuous/discrete collision detection mode on a Rigidbody.
+    void SetBodyCollisionDetectionMode(uint32_t bodyId, int mode);
 
     /// Set linear / angular damping (drag).
     void SetBodyDamping(uint32_t bodyId, float linearDamping, float angularDamping);
@@ -880,6 +883,7 @@ class PhysicsWorld
         Gpu,
         StaticBoundary
     };
+    struct CachedGpuActorCapture;
     struct BodyRegistration
     {
         PhysicsActorHandle actor;
@@ -890,6 +894,7 @@ class PhysicsWorld
         uint64_t stagedShapeRevision = 0;
         std::shared_ptr<PhysicsStaticBoundaryModel> staticModel;
         std::shared_ptr<PhysicsActorAuthoring> nativeAuthor;
+        mutable std::shared_ptr<const CachedGpuActorCapture> cachedGpuCapture;
         mutable size_t cpuPoseIndex = SIZE_MAX;
         [[nodiscard]] bool HasCpuBody() const noexcept
         {
@@ -1037,6 +1042,7 @@ class PhysicsWorld
     void RetireStagedBody(PhysicsDomain &, uint32_t bodyId, const BodyRegistration &);
     void StageActorModel(PhysicsActorData &actor, const PhysicsActorData &author,
                          const std::function<void(PhysicsActorAuthoring &)> &edit = {});
+    template <typename EditFn> bool TryStageGpuRigidbodyParameters(uint32_t bodyId, EditFn &&edit);
     void QueueBodyPose(uint32_t bodyId, const glm::vec3 *position, const glm::quat *rotation, bool cancelMove);
     void QueueBodyVelocity(uint32_t bodyId, const glm::vec3 &velocity, bool angular);
     void RequireGpuCommandOwner(PhysicsDomain &domain) const;

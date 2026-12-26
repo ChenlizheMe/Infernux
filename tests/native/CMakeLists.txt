@@ -1460,11 +1460,26 @@ if(INFERNUX_BUILD_TESTS)
         endif()
     endforeach()
 
+    option(INFERNUX_SOFTWARE_VULKAN_TESTS "Budget Vulkan correctness tests for CPU rasterization" OFF)
     get_property(_infernux_registered_tests DIRECTORY PROPERTY TESTS)
     foreach(_infernux_test IN LISTS _infernux_registered_tests)
         set_property(TEST ${_infernux_test} APPEND PROPERTY ENVIRONMENT
             "PYTHONPATH=${CMAKE_SOURCE_DIR}/python"
             "INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>")
+        if(INFERNUX_SOFTWARE_VULKAN_TESTS)
+            get_test_property(${_infernux_test} LABELS _labels)
+            get_test_property(${_infernux_test} TIMEOUT _seconds)
+            if("requires_vulkan_device" IN_LIST _labels AND _seconds AND NOT "performance" IN_LIST _labels)
+                # CPU rendering on hosted runners varies by over 2x. Bound the
+                # whole process separately from the fixture's rendering budget
+                # so cold startup and driver teardown do not eat that budget.
+                set(_render_scale 2)
+                math(EXPR _process_timeout "${_seconds} * ${_render_scale} + 30")
+                set_property(TEST ${_infernux_test} PROPERTY TIMEOUT "${_process_timeout}")
+                set_property(TEST ${_infernux_test} APPEND PROPERTY ENVIRONMENT
+                    "INFERNUX_GPU_TEST_TIME_SCALE=${_render_scale}")
+            endif()
+        endif()
     endforeach()
 
     # ELF test processes load the Python extension from the build tree, while

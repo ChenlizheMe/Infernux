@@ -255,14 +255,17 @@ def _stage_player_imports(root: Path, content: dict) -> None:
 def _stage_project_modules(destination: Path, manifest: dict, *, directories=()) -> None:
     """Give CPython and the OS loader files for ordinary module imports."""
     from infernux.core.vfs import VfsRegistry
+    from infernux.lib import _native_loader_path
 
-    ready = destination / ".ready"
-    if ready.is_file():
+    # The temporary suffix can push even valid import paths over MAX_PATH.
+    # Extend only OS paths, preserving the exact mount spelling for VFS reads.
+    io_root = Path(_native_loader_path(str(destination)))
+    if (io_root / ".ready").is_file():
         return
 
     registry = VfsRegistry.instance()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
+    io_root.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{io_root.name}-", dir=io_root.parent))
     try:
         # Build directories on the owner thread. Read independent, immutable
         # entries through the mounted VFS, never unpackage the whole archive.
@@ -301,7 +304,7 @@ def _stage_project_modules(destination: Path, manifest: dict, *, directories=())
                 for job in jobs:
                     job.result()
         (temporary / ".ready").touch()
-        _publish_cache_directory(temporary, destination)
+        _publish_cache_directory(temporary, io_root)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary, ignore_errors=True)

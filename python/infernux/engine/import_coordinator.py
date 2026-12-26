@@ -44,6 +44,28 @@ class AssetFsEvent:
 class _PendingEvent:
     event: AssetFsEvent
     ready_at: float
+    path_key: str = ""
+    destination_key: str = ""
+    unresolved_from_key: str = ""
+    identities: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.refresh_keys()
+
+    def refresh_keys(self) -> None:
+        ev = self.event
+        self.path_key = _path_key(ev.path)
+        self.destination_key = _path_key(ev.destination) if ev.destination else ""
+        self.unresolved_from_key = _path_key(ev.unresolved_from) if ev.unresolved_from else ""
+        target_key = self.destination_key if ev.kind is AssetFsEventKind.MOVED else self.path_key
+        ids = (target_key,)
+        if ev.kind is AssetFsEventKind.MOVED:
+            ids += (self.path_key,)
+        if self.unresolved_from_key:
+            ids += (self.unresolved_from_key,)
+        if ev.guid_hint and not ev.unresolved_identity:
+            ids += ("guid:" + ev.guid_hint,)
+        self.identities = ids
 
 
 def _absolute_path(path: str) -> str:
@@ -196,13 +218,17 @@ class ImportCoordinator:
         opposite = (
             AssetFsEventKind.DELETED if event.kind is AssetFsEventKind.CREATED else AssetFsEventKind.CREATED
         )
+        event_path_key: str | None = None
         for key, pending in self._pending.items():
             candidate = pending.event
             # GUID pairing identifies a move between paths. Same-path events
             # retain their order: create/delete cancels; delete/create replaces.
-            if (candidate.kind is opposite and not candidate.unresolved_identity and candidate.guid_hint == event.guid_hint
-                    and _path_key(candidate.path) != _path_key(event.path)):
-                return key, pending
+            if (candidate.kind is opposite and not candidate.unresolved_identity
+                    and candidate.guid_hint == event.guid_hint):
+                if event_path_key is None:
+                    event_path_key = _path_key(event.path)
+                if pending.path_key != event_path_key:
+                    return key, pending
         return None
 
     def _submit_locked(
@@ -232,15 +258,16 @@ class ImportCoordinator:
             )
 
         if event.kind is AssetFsEventKind.MOVED:
-            source_key = "asset:" + _path_key(event.path)
+            event_path_key = _path_key(event.path)
+            source_key = "asset:" + event_path_key
             destination_key = "asset:" + _path_key(event.destination)
             for key, pending in list(self._pending.items()):
                 previous = pending.event
-                if previous.kind is AssetFsEventKind.MOVED and _path_key(previous.destination) == _path_key(event.path):
+                if previous.kind is AssetFsEventKind.MOVED and pending.destination_key == event_path_key:
                     event = replace(event, path=previous.path, guid_hint=event.guid_hint or previous.guid_hint,
                                     project_write=event.project_write or previous.project_write)
                     del self._pending[key]
-                    source_key = "asset:" + _path_key(event.path)
+                    source_key = "asset:" + pending.path_key
                     break
             displaced = self._pending.pop(source_key, None)
             if displaced is not None and displaced.event.project_write is not None:
@@ -297,6 +324,7 @@ class ImportCoordinator:
                     previous, observed_at=event.observed_at, attempt=event.attempt,
                     guid_hint=event.guid_hint or previous.guid_hint,
                 )
+                previous_pending.refresh_keys()
                 previous_pending.ready_at = now + debounce
             return key
 
@@ -372,7 +400,7 @@ class ImportCoordinator:
                 }
                 ready = []
                 for key, pending in ordered:
-                    identities = self._identity_keys(key, pending.event)
+                    identities = pending.identities
                     if (key not in protected_deletes and pending.ready_at <= current
                             and not blocked.intersection(identities)):
                         ready.append((key, pending))
@@ -529,11 +557,17 @@ class ImportCoordinator:
             return self._has_source_successor_locked(event)
 
     def _has_source_successor_locked(self, event: AssetFsEvent) -> bool:
-        identities = {_path_key(event.destination or event.path)}
-        if event.project_write is not None and event.guid_hint:
-            identities.add("guid:" + event.guid_hint)
-        return any(key.startswith("asset:") and not identities.isdisjoint(self._identity_keys(key, item.event))
-                   for key, item in self._pending.items())
+        if not self._pending:
+            return False
+        target_key = _path_key(event.destination or event.path)
+        guid_key = ("guid:" + event.guid_hint) if (event.project_write is not None and event.guid_hint) else ""
+        for key, item in self._pending.items():
+            if not key.startswith("asset:"):
+                continue
+            ids = item.identities
+            if target_key in ids or (guid_key and guid_key in ids):
+                return True
+        return False
 
     def _requeue_locked(
         self, event: AssetFsEvent, current: float, *, retry: bool, asset_published: bool, authored_guid: str,
@@ -552,11 +586,11 @@ class ImportCoordinator:
                             unresolved_identity=False, unresolved_from="")
         key = self._event_key(event)
         following = (key, self._pending[key]) if key in self._pending else None
-        if following is None and event.kind not in (AssetFsEventKind.META_DELETED, AssetFsEventKind.META_MODIFIED):
-            target = _path_key(event.destination or event.path)
+        if following is None and event.kind not in (AssetFsEventKind.META_DELETED, AssetFsEventKind.META_MODIFIED) and self._pending:
+            target = key.partition(":")[2]
             following = next(((k, p) for k, p in self._pending.items()
-                              if ((p.event.kind is AssetFsEventKind.MOVED and _path_key(p.event.path) == target)
-                                  or (p.event.unresolved_from and _path_key(p.event.unresolved_from) == target))), None)
+                              if ((p.event.kind is AssetFsEventKind.MOVED and p.path_key == target)
+                                  or (p.unresolved_from_key and p.unresolved_from_key == target))), None)
         if following is None:
             following = self._find_guid_pair_locked(event)
         if following is not None:

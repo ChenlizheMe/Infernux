@@ -353,9 +353,111 @@ def test_project_click_records_focus_then_selection_as_distinct_user_actions(mon
     assert selection.snapshot.primary == SelectionTarget.scene_object(42)
     manager.undo()
     assert focus.snapshot.active_panel_id == "scene_view"
-    # Global panel focus survives independently of Scene lifetime; its context
-    # does not retain a Scene object selection owned by the preceding action.
-    assert selection.snapshot.primary is None
+    # A panel entry owns no Scene object. Its empty stored selection must not
+    # clear the live selection restored by the previous step.
+    assert selection.snapshot.primary == SelectionTarget.scene_object(42)
+
+
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("commit_on_clear", [False, True])
+def test_transform_deselect_and_tab_switch_replay_independently(
+    scene, monkeypatch, count, commit_on_clear,
+):
+    from types import SimpleNamespace
+    from infernux.engine._bootstrap_selection import BootstrapSelectionMixin
+    from infernux.engine.interaction import (
+        ContextRestoreStatus, ContinuousEditService, DocumentRegistry,
+        EditorInteractionCore, WindowLocator,
+    )
+    from infernux.engine.scene_manager import SceneFileManager
+    from infernux.engine.undo import UndoManager
+
+    monkeypatch.setattr(UndoManager, "_instance", None)
+    monkeypatch.setattr(SelectionService, "_instance", None)
+    monkeypatch.setattr(FocusService, "_instance", None)
+    monkeypatch.setattr(DocumentRegistry, "_instance", None)
+    monkeypatch.setattr(ContinuousEditService, "_instance", None)
+    monkeypatch.setattr(SceneFileManager, "_instance", None)
+    core = EditorInteractionCore()
+    files = SceneFileManager()
+    files.register_loaded_scene(scene, "")
+    assert files.activate_loaded_scene(scene)
+    manager = UndoManager(core.action_journal)
+    focus, selection = core.focus, core.selection
+    for owner in ("hierarchy", "scene_view"):
+        core.panels.register_selection_authority(owner, (SelectionDomain.SCENE_OBJECT,))
+    objects = [scene.create_game_object(f"Box {i}") for i in range(count)]
+    ids = [int(obj.id) for obj in objects]
+    selection.replace_scene_objects(ids, owner_id="hierarchy", record_history=False)
+    selected = selection.snapshot
+    focus.activate_panel("inspector", record_history=False)
+    restored_windows = []
+
+    core.set_window_locator_provider(
+        lambda active: WindowLocator(active.active_panel_id, active.active_panel_id)
+    )
+
+    def restore_window(locator):
+        restored_windows.append(locator.window_id)
+        return ContextRestoreStatus.READY
+
+    bootstrap = BootstrapSelectionMixin()
+    bootstrap.interaction_core = core
+    bootstrap.window_manager = SimpleNamespace(
+        is_window_content_visible=lambda _window: False,
+        restore_window=restore_window,
+        restore_panel_child_context=lambda panel, child: True,
+    )
+    bootstrap._present_selection_snapshot = lambda _snapshot: None
+    focus.add_change_listener(bootstrap._on_global_focus_changed)
+    manager.set_context_hooks(core.capture_context, bootstrap._restore_editor_context)
+    commands = core.scene_objects
+    values = [dict(position=[i + 1, 0, 0], rotation=[0, 0, 0], scale=[1, 1, 1]) for i in range(count)]
+    if commit_on_clear:
+        # Continuous edits commit before the selection history listener runs.
+        def commit_pending(session):
+            for object_id, value in zip(ids, session.current_value):
+                assert commands.set_transforms([object_id], [value])
+
+        core.continuous_edits.begin(
+            "position", owner_id="inspector", description="Translate",
+            initial_value=[], on_commit=commit_pending,
+        )
+        core.continuous_edits.update("position", values)
+    else:
+        with manager.user_action("Edit Transform"):
+            assert commands.set_transforms(ids, values)
+    selection.add_listener(bootstrap._on_global_selection_changed)
+    with manager.user_action("Clear and switch"):
+        bootstrap._on_scene_view_picked(0)
+        focus.activate_panel("game_view")
+    assert len(manager.action_journal.entries) == 3
+
+    manager.undo(defer=True)
+    assert manager.process_pending_replay() is ContextRestoreStatus.READY
+    assert focus.snapshot.active_panel_id == "inspector" and not selection.snapshot.targets
+    assert restored_windows == ["inspector"]
+    restored_windows.clear()
+    focus.activate_panel("scene_view", record_history=False)
+    manager.undo()
+    assert selection.snapshot == selected
+    assert focus.snapshot.active_panel_id == "scene_view"
+    assert [obj.transform.position.x for obj in objects] == list(range(1, count + 1))
+    selection.replace_scene_objects([ids[-1]], owner_id="scene_view", record_history=False)
+    live_selection = selection.snapshot
+    manager.undo()
+    assert [obj.transform.position.x for obj in objects] == [0] * count
+    assert selection.snapshot == live_selection and focus.snapshot.active_panel_id == "scene_view"
+    manager.redo()
+    assert [obj.transform.position.x for obj in objects] == list(range(1, count + 1))
+    assert selection.snapshot == live_selection and focus.snapshot.active_panel_id == "scene_view"
+    manager.redo()
+    assert not selection.snapshot.targets and focus.snapshot.active_panel_id == "scene_view"
+    assert not restored_windows
+    manager.redo()
+    assert focus.snapshot.active_panel_id == "game_view" and not selection.snapshot.targets
+    assert restored_windows == ["game_view"]
+    files.unregister_loaded_scene(scene)
 
 
 def test_input_context_stack_honors_priority_and_modal_barrier():

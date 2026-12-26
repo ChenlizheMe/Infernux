@@ -98,6 +98,7 @@ void StatusBarPanel::OnRender(InxGUIContext *ctx)
     float height = EditorThemeRegistry::Float("STATUS_BAR_BASE_HEIGHT") * dpi;
     ctx->PushUIFont(EditorThemeRegistry::Float("EDITOR_SMALL_FONT_SIZE"));
 
+    ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
     ctx->SetNextWindowPos(x0, y0 + dispH - height, ImGuiCond_Always, 0.0f, 0.0f);
     ctx->SetNextWindowSize(dispW, height, ImGuiCond_Always);
 

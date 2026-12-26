@@ -204,6 +204,9 @@ class GameObject : public NativeLifetimeOwner
         return !m_prefabGuid.empty();
     }
 
+    /// @brief Fast native check for whether this object or any descendant attaches a Python component.
+    [[nodiscard]] bool HasPythonComponentsInSubtree() const noexcept;
+
     // ========================================================================
     // Transform (always available)
     // ========================================================================
@@ -536,9 +539,12 @@ class GameObject : public NativeLifetimeOwner
     void RequireWritableStructure() const;
     void SetParentInternal(GameObject *parent, bool worldPositionStays, bool retirePrefabLinks);
 
-    [[nodiscard]] std::unique_ptr<GameObject> CloneGraph(Scene *scene, InstantiationIds &ids,
-                                                         std::unordered_map<uint64_t, uint64_t> &componentIdRemap,
-                                                         std::vector<Component *> &clonedComponents) const;
+    [[nodiscard]] std::unique_ptr<GameObject> CloneGraph(Scene *scene, InstantiationIds *ids,
+                                                         std::unordered_map<uint64_t, uint64_t> *componentIdRemap,
+                                                         std::vector<Component *> *clonedComponents,
+                                                         const std::string *overrideName = nullptr) const;
+    [[nodiscard]] bool HasPrefabLinksInSubtree() const noexcept;
+    [[nodiscard]] bool NeedsCloneReferenceRemapInSubtree() const noexcept;
 
     Component *AttachComponent(std::unique_ptr<Component> component, bool enforceUserAddable);
     [[nodiscard]] std::vector<std::string> GetAttachmentBlockers(const std::string &constraintTypeId,

@@ -241,20 +241,26 @@ InxPhyGpuSceneLimits(const InxPhyGpuSceneModel &model, size_t worldCount, GpuCap
         throw std::length_error("GPU physics contacts exceed the device storage binding limit");
     // Surface narrowphase emits unmerged per-triangle speculative contacts across dynamic bodies,
     // whereas convex/primitive narrowphase clips each pair to at most a 4-point manifold.
+    // Single-world scenes quantize shape-derived transient buffer capacities in 256-shape buckets so
+    // incremental runtime fracture/spawn steps reuse device-local collision and solver allocations.
+    const uint64_t capacityShapes =
+        (worldCount == 1 && shapes > 128ull) ? add(shapes, 255ull) & ~uint64_t{255ull} : shapes;
     const bool hasSurfaceMeshes = model.collision.triangleMeshes || model.collision.heightfields;
     const uint64_t midScalePerShape = hasSurfaceMeshes ? 40ull : 24ull;
-    const uint64_t singleWorldPerShape = shapes > 8200ull ? 16ull : (shapes > 1024ull ? midScalePerShape : 24ull);
+    const uint64_t singleWorldPerShape =
+        capacityShapes > 8200ull ? 16ull : (capacityShapes > 1024ull ? midScalePerShape : 24ull);
     const uint64_t perShapeContacts =
         multiply(compactMultiWorld ? 3ull : (largeWorldBatch ? 8ull : singleWorldPerShape), scale);
-    const uint64_t baselineContacts = multiply(shapes, perShapeContacts);
+    const uint64_t baselineContacts = multiply(capacityShapes, perShapeContacts);
     // Share bounded headroom for dense face contacts across the whole batch.
     constexpr uint64_t batchContactHeadroom = 4096;
     const auto headroom = std::min(baselineContacts, multiply(batchContactHeadroom, scale) / worldCount);
     const uint64_t targetContacts = compactMultiWorld ? baselineContacts : add(baselineContacts, headroom);
     // physicsMaxContactConstraints bounds 4-point manifolds on CPU; scale point-contact capacity accordingly.
-    const uint64_t surfaceTarget = (shapes > 1024ull && hasSurfaceMeshes && !largeWorldBatch)
-                                       ? targetContacts
-                                       : (largeWorldBatch ? 0ull : multiply(shapes * singleWorldPerShape, scale));
+    const uint64_t surfaceTarget =
+        (capacityShapes > 1024ull && hasSurfaceMeshes && !largeWorldBatch)
+            ? targetContacts
+            : (largeWorldBatch ? 0ull : multiply(capacityShapes * singleWorldPerShape, scale));
     const uint64_t maxPointContacts = std::min(
         contactLimit,
         std::max(
@@ -263,9 +269,9 @@ InxPhyGpuSceneLimits(const InxPhyGpuSceneModel &model, size_t worldCount, GpuCap
                      surfaceTarget)));
     const auto contacts = std::clamp(targetContacts, minimumContacts, maxPointContacts);
     const auto rows = contacts * rowsPerContact + jointRows;
-    const uint64_t singleWorldCandidateMult = shapes > 8200ull ? 48ull : 96ull;
+    const uint64_t singleWorldCandidateMult = capacityShapes > 8200ull ? 48ull : 96ull;
     const uint64_t candidateMult = compactMultiWorld ? 8ull : (largeWorldBatch ? 16ull : singleWorldCandidateMult);
-    const auto candidates = std::min(words / 4, std::max(contacts, multiply(shapes * candidateMult, scale)));
+    const auto candidates = std::min(words / 4, std::max(contacts, multiply(capacityShapes * candidateMult, scale)));
     const InxPhyGpuCollisionCapacity collision{static_cast<uint32_t>(candidates), static_cast<uint32_t>(contacts),
                                                capacityScale.ccdImpacts};
     solver.rowsPerWorld = static_cast<uint32_t>(rows);
@@ -395,11 +401,13 @@ void PhysicsWorld::PrepareStartupGpuPrograms(const std::string &path)
     m_startupGpuArchive = std::move(pending);
 }
 
-bool PhysicsWorld::PollStartupGpuPrograms()
+bool PhysicsWorld::PollStartupGpuPrograms(bool urgent)
 {
+    if (!m_gpuHost)
+        return true;
     if (m_startupGpuArchive) {
         RequireOwnerThread();
-        if (m_startupGpuArchive->read.IsValid() && !m_startupGpuArchive->read.IsComplete())
+        if (!urgent && m_startupGpuArchive->read.IsValid() && !m_startupGpuArchive->read.IsComplete())
             return false;
         auto ready = std::move(m_startupGpuArchive);
         if (ready->read.IsValid()) {
@@ -415,11 +423,12 @@ bool PhysicsWorld::PollStartupGpuPrograms()
     }
     if (!m_startupGpuPrograms)
         return true;
-    // The archive can contain hundreds of variants. Eagerly queueing all of
-    // them starves presentation and scene work on the same worker pool.
-    // An active scene can still prepare its own required pipelines directly.
+    // The archive can contain hundreds of variants. Background startup uses a
+    // bounded window while entering GPU Play queues all remaining variants onto
+    // the worker pool before Frame 0 simulation begins.
     const auto workers = JobSystem::IsAvailable() ? JobSystem::Get().GetWorkerCount() : 0u;
-    if (!m_startupGpuPrograms->PreparePipelineWindow(std::clamp(workers / 2, 1u, 4u)))
+    const size_t window = urgent ? 512u : std::clamp(workers * 2u, 4u, 24u);
+    if (!m_startupGpuPrograms->PreparePipelineWindow(window))
         return false;
     m_startupGpuPrograms.reset();
     INXLOG_INFO("InxPhyGPU startup pipelines ready");

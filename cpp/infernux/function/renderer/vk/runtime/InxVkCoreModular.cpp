@@ -179,6 +179,7 @@ InxVkCoreModular::~InxVkCoreModular()
     m_perObjectBuffers.clear();
     m_residentVertexObjects.clear();
     m_sharedMeshBuffers.clear();
+    m_dynamicObjectSharedMeshCount = 0;
     m_pendingSharedMeshBuffers.clear();
     m_runtimeMeshUploads.clear();
     m_assetMeshViewKeys.clear();
@@ -1091,10 +1092,19 @@ void InxVkCoreModular::CollectRetiredGpuResources()
     const auto completedEpoch = queues.GetCompletedCompletionEpoch();
     (void)m_bindlessTextureTable.Collect(completedEpoch);
     (void)m_deletionQueue.Collect(completedEpoch);
+    // These collectors walk every material, descriptor and texture owner.
+    // Running them on a 64-frame cadence keeps their cost out of the
+    // steady-state frame-time tail.
     if ((m_ensureFrameCounter & 63u) == 0u) {
         if (m_materialPipelineManagerInitialized) {
             (void)m_materialPipelineManager.GetDescriptorManager().CollectExpiredRendererDescriptorSets();
             (void)m_materialPipelineManager.CollectUnusedRenderData();
+        }
+        for (auto it = m_materialPassResolutionCache.begin(); it != m_materialPassResolutionCache.end();) {
+            if (it->second.owner.expired())
+                it = m_materialPassResolutionCache.erase(it);
+            else
+                ++it;
         }
         CollectUnusedMaterialTextureOwners();
     }
@@ -1128,6 +1138,8 @@ void InxVkCoreModular::DrainRetiredGpuResources(uint64_t timeoutNanoseconds)
     }
     CollectUnusedMaterialTextureOwners();
     CollectRetiredGpuResources();
+    if (m_materialPipelineManagerInitialized)
+        m_materialPipelineManager.GetDescriptorManager().FlushPooledUboBuffers();
 }
 
 void InxVkCoreModular::FlushRetiredGpuResources()

@@ -27,9 +27,15 @@ ConvexPolytope castWorkspace(uint worker)
 
 bool castPrecedes(ShapeCastHit a, ShapeCastHit b)
 {
-    return a.normalDistance.w < b.normalDistance.w ||
-           (a.normalDistance.w == b.normalDistance.w &&
-            (a.identity.y < b.identity.y || (a.identity.y == b.identity.y && a.identity.z < b.identity.z)));
+    if (a.normalDistance.w != b.normalDistance.w)
+        return a.normalDistance.w < b.normalDistance.w;
+    if (a.identity.x != b.identity.x)
+        return a.identity.x < b.identity.x;
+    if (a.identity.y != b.identity.y)
+        return a.identity.y < b.identity.y;
+    if (a.identity.z != b.identity.z)
+        return a.identity.z < b.identity.z;
+    return a.identity.w < b.identity.w;
 }
 
 // Retain the end of the certified interval. A real impact at or before

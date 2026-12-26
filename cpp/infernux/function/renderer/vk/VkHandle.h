@@ -14,8 +14,11 @@
 #include "../rhi/RhiSubmission.h"
 #include "VkTypes.h"
 #include <core/log/InxLog.h>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <vk_mem_alloc.h>
 

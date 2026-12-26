@@ -400,13 +400,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
     bool objectBuffersReady = true;
     if (!reuseObjectBuffers) {
-        uint64_t lastEnsuredId = 0;
-        for (const auto &draw : visibleDraws) {
-            if (draw.objectId == lastEnsuredId || !draw.meshVertices || !draw.meshIndices)
-                continue;
-            lastEnsuredId = draw.objectId;
-            objectBuffersReady &= m_vkCore->PrepareObjectBuffers(draw);
-        }
+        objectBuffersReady = m_vkCore->PrepareObjectBuffersBatch(visibleDraws);
     }
 #if INFERNUX_FRAME_PROFILE
     g_srcProfileSnapshot.ensureBuffersMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

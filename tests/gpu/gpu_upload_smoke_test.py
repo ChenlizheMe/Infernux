@@ -7,6 +7,7 @@ import sys
 import math
 import struct
 import threading
+from time import monotonic, sleep
 import numpy as np
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from infernux.lib import (
     PrimitiveType,
     SceneManager,
 )
+from renderer_fixture import SceneFrames, render_deadline
 
 
 def main() -> int:
@@ -92,9 +94,7 @@ def main() -> int:
             except (OSError, RuntimeError) as exception:
                 print(f"GPU upload ticket smoke test skipped: {exception}")
                 return 77
-            # This smoke test advances work from a post-draw callback and does
-            # not exercise editor frame pacing. Keep it out of the idle tier so
-            # its 240-frame failure guard remains a seconds-scale timeout.
+            # Keep preview and upload servicing out of the editor idle tier.
             engine.set_editor_fps_cap(240.0)
             engine.set_editor_idle_fps(0.0)
             scene = SceneManager.instance().get_active_scene()
@@ -183,7 +183,9 @@ def main() -> int:
                 == 0
             )
 
-            frames = 0
+            scene_frames = SceneFrames(engine)
+            polls = frames = 0
+            uploads_verified = False
             switched_texture = False
             budget_applied_frame: int | None = None
             eviction_count_before_budget = 0
@@ -213,6 +215,7 @@ def main() -> int:
             mesh_preview_complete = False
 
             def finish_after_uploads() -> None:
+                nonlocal polls, uploads_verified
                 nonlocal frames, switched_texture, budget_applied_frame
                 nonlocal eviction_count_before_budget, cache_entries_before_budget
                 nonlocal resident_bytes_before_budget
@@ -230,7 +233,10 @@ def main() -> int:
                 nonlocal shader_retirement_count_before_reload
                 nonlocal timeline_cube_preview_complete
                 nonlocal material_preview_complete, mesh_preview_complete
-                frames += 1
+                polls += 1
+                if monotonic() >= deadline or frames >= 240:
+                    engine.exit()
+                    return
                 engine.pump_preview_tasks()
                 material_preview_complete = (
                     material_preview_complete
@@ -274,6 +280,12 @@ def main() -> int:
                         assert (preview_width, preview_height) == (4, 2)
                         preview_job_complete = True
 
+                # Owner callbacks continue during cold pipeline preparation and
+                # when all graphics slots are busy. Keep pumping previews, but
+                # only count Scene executions towards readback and eviction.
+                if not scene_frames.advance():
+                    return
+                frames += 1
                 if frames == 3:
                     readback_ticket = frontend.request_render_target_readback(False)
                     cancelled_readback_ticket = frontend.request_render_target_readback(False)
@@ -329,6 +341,7 @@ def main() -> int:
                     and preview_job_complete
                     and material_preview_complete
                     and mesh_preview_complete
+                    and timeline_cube_preview_complete
                     and engine.get_imgui_texture_version("gpu-smoke-evictable") >= replacement_gui_version
                 ):
                     assert engine.get_imgui_texture_id("gpu-smoke-evictable") != first_gui_texture_id
@@ -357,6 +370,16 @@ def main() -> int:
                     and engine.pending_texture_cpu_load_count == 0
                     and engine.pending_texture_gpu_upload_count == 0
                 )
+                # A preview or another sampler can finish an upload before the
+                # replacement binding is even requested. Check the exact asset.
+                texture_record = None
+                if uploads_complete and budget_applied_frame is None:
+                    target = second_texture_guid if switched_texture else texture_guid
+                    texture_record = next((r for r in engine.asset_runtime_records if r.guid == target), None)
+                    uploads_complete = (
+                        texture_record is not None and texture_record.gpu_resident_bytes > 0
+                        and texture_record.gpu_version_synchronized
+                    )
                 if uploads_complete and preview_job_complete and not texture_cpu_release_verified:
                     texture_asset = AssetRegistry.instance().get_texture_asset(texture_guid)
                     assert texture_asset is not None
@@ -367,7 +390,7 @@ def main() -> int:
                     assert texture_asset.mip_count > 0
                     assert texture_asset.pixel_format
                     texture_cpu_release_verified = True
-                if uploads_complete and not switched_texture:
+                if uploads_complete and texture_cpu_release_verified and not switched_texture:
                     material.set_texture_guid("albedo_map", second_texture_guid)
                     switched_texture = True
                 elif (
@@ -378,9 +401,6 @@ def main() -> int:
                     and not texture_reload_requested
                 ):
                     texture_reload_wait_idle_count = engine.gpu_residency_snapshot["device_wait_idle_count"]
-                    texture_record = next(
-                        record for record in engine.asset_runtime_records if record.guid == second_texture_guid
-                    )
                     texture_runtime_version_before_reload = texture_record.runtime_version
                     mutated_texture = bytearray(second_texture_bytes)
                     mutated_texture[-2] ^= 0x55
@@ -396,15 +416,13 @@ def main() -> int:
                     and switched_texture
                     and texture_reload_requested
                     and texture_submitted >= 3
+                    and texture_record is not None
+                    and texture_record.runtime_version > texture_runtime_version_before_reload
                     and engine.staging_buffer_reuse_count > 0
                     and material_preview_complete
                     and mesh_preview_complete
                     and budget_applied_frame is None
                 ):
-                    texture_record = next(
-                        record for record in engine.asset_runtime_records if record.guid == second_texture_guid
-                    )
-                    assert texture_record.runtime_version > texture_runtime_version_before_reload
                     eviction_count_before_budget = engine.texture_gpu_eviction_count
                     cache_entries_before_budget = engine.texture_gpu_cache_entry_count
                     resident_bytes_before_budget = engine.texture_gpu_resident_bytes
@@ -429,14 +447,24 @@ def main() -> int:
                     and mesh_preview_complete
                     and texture_cpu_release_verified
                 ):
-                    engine.exit()
-                elif frames >= 240:
+                    uploads_verified = True
                     engine.exit()
 
             engine.set_post_draw_callback(finish_after_uploads)
             engine.set_play_mode_rendering(True)
+            deadline = render_deadline(45)
             engine.run()
             engine.set_play_mode_rendering(False)
+            assert uploads_verified, (
+                f"Upload sequence stalled: polls={polls}, scene_frames={frames}, "
+                f"switched={switched_texture}, reload={texture_reload_requested}, budget={budget_applied_frame}, "
+                f"mesh={engine.completed_mesh_gpu_upload_count}/{engine.submitted_mesh_gpu_upload_count}, "
+                f"texture={engine.completed_texture_gpu_upload_count}/{engine.submitted_texture_gpu_upload_count}, "
+                f"cpu_pending={engine.pending_texture_cpu_load_count}, gpu_pending={engine.pending_texture_gpu_upload_count}, "
+                f"previews={(preview_job_complete, material_preview_complete, mesh_preview_complete, timeline_cube_preview_complete)}, "
+                f"readback={readback_complete}, imgui={imgui_uploads_complete}"
+            )
+            print(f"GPU upload sequence completed after {frames} Scene frames and {polls} callbacks", flush=True)
 
             # Shader hot reload is a resource transaction, not a draw callback.
             # Exercise it after the frame loop has reached a stable boundary so
@@ -540,11 +568,14 @@ def main() -> int:
             # after the draw loop has stopped. Poll normal completion instead
             # of using a device-wide idle wait, then require every ticket to
             # retire before evaluating residency.
-            for _ in range(240):
+            transfer_deadline = monotonic() + 5
+            while True:
                 engine.poll_gpu_completions()
                 if engine.gpu_residency_snapshot["pending_gpu_transfer_count"] == 0:
                     break
-                threading.Event().wait(0.001)
+                if monotonic() >= transfer_deadline:
+                    raise AssertionError("Shader reload transfers did not retire within five seconds")
+                sleep(0.001)
 
             diagnostics = (
                 f"frames={frames}, submitted={engine.submitted_mesh_gpu_upload_count}, "
@@ -591,7 +622,6 @@ def main() -> int:
                 f"mesh_resident_before_budget={mesh_resident_bytes_before_budget}, "
                 f"mesh_entries_before_budget={mesh_cache_entries_before_budget}"
             )
-            assert frames < 240, diagnostics
             assert engine.submitted_mesh_gpu_upload_count >= 3
             assert engine.completed_mesh_gpu_upload_count == engine.submitted_mesh_gpu_upload_count
             assert engine.pending_mesh_gpu_upload_count == 0

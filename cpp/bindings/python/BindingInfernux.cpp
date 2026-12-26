@@ -435,14 +435,21 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             py::arg("guid"))
         .def(
             "_get_imported_texture_ui_texture_id",
-            [](Infernux &engine, const std::string &name, const std::string &textureGuid) {
+            [](Infernux &engine, const std::string &name, const std::string &textureGuid, bool waitForPreparation) {
                 bool progressed = false;
                 bool pending = false;
-                const auto textureId =
-                    RequireRenderer(engine).QueryImportedTextureForImGui(name, textureGuid, progressed, pending);
+                uint64_t textureId = 0;
+                if (waitForPreparation) {
+                    py::gil_scoped_release release;
+                    textureId = RequireRenderer(engine).QueryImportedTextureForImGui(
+                        name, textureGuid, progressed, pending, true);
+                } else {
+                    textureId = RequireRenderer(engine).QueryImportedTextureForImGui(
+                        name, textureGuid, progressed, pending, false);
+                }
                 return py::make_tuple(textureId, pending);
             },
-            py::arg("name"), py::arg("texture_guid"))
+            py::arg("name"), py::arg("texture_guid"), py::arg("wait_for_preparation") = false)
         .def("begin_prepare_linked_shader_programs", &Infernux::BeginPrepareLinkedShaderPrograms,
              py::arg("material_guids"), py::arg("material_tickets") = std::vector<std::shared_ptr<AssetLoadTicket>>{},
              py::arg("shader_pairs") = std::vector<std::pair<std::string, std::string>>{},

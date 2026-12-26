@@ -849,6 +849,27 @@ class TestComponentLifecycle:
         assert RenderStack.instance() is None
         RenderStack.clear_active_instance(scene)
         assert pipeline._find_render_stack(context) is None
+        assert stack in RenderStack._bound_instances
+        assert not RenderStack.has_bound_candidate(scene)
+        owner.active = True
+        assert RenderStack.has_bound_candidate(scene)
+        assert not RenderStack.has_bound_candidate(scene, exclude=stack)
+
+    def test_renderstack_lookup_skips_scene_scan_without_bound_candidate(self, scene):
+        class _ChangingScene:
+            world_id = 0x7FFF0001
+            structure_version = 0
+
+            def get_all_objects(self):
+                raise AssertionError("a scene without RenderStack candidates must not be scanned")
+
+        pipeline = RenderStackPipeline()
+        unrelated = _ChangingScene()
+        # Debris spawning advances the structure version on every frame.
+        for version in range(1, 5):
+            unrelated.structure_version = version
+            assert pipeline._find_scene_render_stack(unrelated) is None
+        assert RenderStack.refresh_active_instance(unrelated) is None
 
     def test_renderstack_pipeline_rejects_live_stack_owned_by_previous_scene(self, scene):
         previous_owner = scene.create_game_object("PreviousSceneRenderStack")

@@ -443,6 +443,10 @@ class TransformECSStore
 
     // Consume each authored pose once for physics, retaining its render notification.
     void ConsumeAuthoredPoseWrites(void (*visitor)(Transform *, bool));
+    [[nodiscard]] bool HasPendingAuthoredPoseWrites() const noexcept
+    {
+        return m_frameCacheActive && m_fcHasPendingAuthoredPoseWrites;
+    }
     [[nodiscard]] bool HasUncommittedPoseWrites() const noexcept
     {
         return m_frameCacheActive && !m_fcDirtyIndices.empty();
@@ -579,6 +583,7 @@ class TransformECSStore
     uint64_t m_frameCacheSerial = 0;
     bool m_frameCacheActive = false;
     bool m_fcPublishedPhysicsPose = false;
+    bool m_fcHasPendingAuthoredPoseWrites = false;
     InvalidationObserver m_invalidationObserver;
 };
 

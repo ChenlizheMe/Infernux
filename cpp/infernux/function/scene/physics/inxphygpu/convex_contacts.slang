@@ -50,7 +50,7 @@ void collidePlaneHull(uint world, uint4 pair, CartesianFrame plane, ConvexGeomet
     bool emittedSupport = false;
     writeContact(world, pair, 0, distance, first - 0.5 * distance * normal, basis, material, capacity, emittedSupport);
 
-    const uint2 mesh = convexTopology(convexModel, pair.y).xy;
+    const uint2 mesh = convexTopology(convexModel, uint(hull.shape.size.x)).xy;
     if (mesh.x == NoIndex || distance > material.parameters.x + material.parameters.y)
         return;
     const uint2 adjacent = convexTopology(convexModel, mesh.y + uint(support.vertex)).xy;
@@ -181,8 +181,8 @@ void collide_convex(uint3 id : SV_DispatchThreadID)
         if (convexPairHasManifold(typeA, typeB, flags) &&
             (result.face != NoIndex || (!needsPenetration && result.distance < 0.0 && seed.count > 0)))
         {
-            const uint2 meshA = typeA == GeomMesh ? convexTopology(convexModel, pair.x).xy : uint2(NoIndex);
-            const uint2 meshB = typeB == GeomMesh ? convexTopology(convexModel, pair.y).xy : uint2(NoIndex);
+            const uint2 meshA = typeA == GeomMesh ? convexTopology(convexModel, uint(shapeA.size.x)).xy : uint2(NoIndex);
+            const uint2 meshB = typeB == GeomMesh ? convexTopology(convexModel, uint(shapeB.size.x)).xy : uint2(NoIndex);
             if ((typeA != GeomMesh || meshA.x != NoIndex) && (typeB != GeomMesh || meshB.x != NoIndex))
             {
                 ConvexSimplexVertex support[3];

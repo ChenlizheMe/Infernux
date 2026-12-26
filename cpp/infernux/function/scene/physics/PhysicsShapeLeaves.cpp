@@ -42,26 +42,48 @@ uint32_t ColliderMember(const JPH::Shape &root, JPH::SubShapeID subShapeID, uint
 }
 } // namespace
 
-std::vector<PhysicsShapeLeaf> CollectPhysicsShapeLeaves(const JPH::Shape &shape, uint32_t memberCount)
+void CollectPhysicsShapeLeavesInto(const JPH::Shape &shape, uint32_t memberCount, std::vector<PhysicsShapeLeaf> &out)
 {
-    JPH::AllHitCollisionCollector<JPH::TransformedShapeCollector> collector;
+    out.clear();
+    const auto shapeType = shape.GetType();
+    if (shapeType != JPH::EShapeType::Compound && shapeType != JPH::EShapeType::Decorated) {
+        if (shape.GetSubType() == JPH::EShapeSubType::Empty)
+            return;
+        if (memberCount != 1)
+            throw std::invalid_argument("Physics leaf has no contributing compound member");
+        out.push_back({JPH::TransformedShape(JPH::RVec3::sZero(), JPH::Quat::sIdentity(), &shape, JPH::BodyID(),
+                                             JPH::SubShapeIDCreator()),
+                       0u});
+        return;
+    }
+
+    static thread_local JPH::AllHitCollisionCollector<JPH::TransformedShapeCollector> s_collector;
+    s_collector.Reset();
     shape.CollectTransformedShapes(JPH::AABox::sBiggest(), JPH::Vec3::sZero(), JPH::Quat::sIdentity(),
-                                   JPH::Vec3::sReplicate(1.0f), JPH::SubShapeIDCreator(), collector,
+                                   JPH::Vec3::sReplicate(1.0f), JPH::SubShapeIDCreator(), s_collector,
                                    JPH::ShapeFilter());
-    std::vector<PhysicsShapeLeaf> leaves;
-    leaves.reserve(collector.mHits.size());
-    for (const auto &leaf : collector.mHits) {
+    if (out.capacity() < s_collector.mHits.size())
+        out.reserve(s_collector.mHits.size());
+    for (const auto &leaf : s_collector.mHits) {
         if (leaf.mShape->GetSubType() == JPH::EShapeSubType::Empty)
             continue;
         if (leaf.GetShapeScale() != JPH::Vec3::sReplicate(1.0f))
             throw std::invalid_argument("Physics leaf scale must already be baked");
-        leaves.push_back({leaf, ColliderMember(shape, leaf.mSubShapeIDCreator.GetID(), memberCount)});
+        out.push_back({leaf, ColliderMember(shape, leaf.mSubShapeIDCreator.GetID(), memberCount)});
     }
-    std::sort(leaves.begin(), leaves.end(), [](const auto &a, const auto &b) {
-        if (a.member != b.member)
-            return a.member < b.member;
-        return a.shape.mSubShapeIDCreator.GetID().GetValue() < b.shape.mSubShapeIDCreator.GetID().GetValue();
-    });
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
+            if (a.member != b.member)
+                return a.member < b.member;
+            return a.shape.mSubShapeIDCreator.GetID().GetValue() < b.shape.mSubShapeIDCreator.GetID().GetValue();
+        });
+    }
+}
+
+std::vector<PhysicsShapeLeaf> CollectPhysicsShapeLeaves(const JPH::Shape &shape, uint32_t memberCount)
+{
+    std::vector<PhysicsShapeLeaf> leaves;
+    CollectPhysicsShapeLeavesInto(shape, memberCount, leaves);
     return leaves;
 }
 

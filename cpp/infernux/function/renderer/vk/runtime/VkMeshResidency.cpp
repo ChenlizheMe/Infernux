@@ -35,6 +35,24 @@ struct RequiredMeshScope
     bool previous;
 };
 
+struct DeferredViewMeshAdvanceScope
+{
+    DeferredViewMeshAdvanceScope(bool &deferFlag, bool &neededFlag)
+        : defer(deferFlag), needed(neededFlag), previousDefer(std::exchange(deferFlag, true)),
+          previousNeeded(std::exchange(neededFlag, false))
+    {
+    }
+    ~DeferredViewMeshAdvanceScope()
+    {
+        defer = previousDefer;
+        needed = previousNeeded;
+    }
+    bool &defer;
+    bool &needed;
+    bool previousDefer;
+    bool previousNeeded;
+};
+
 bool IsPackagedPlayerRuntime()
 {
     const char *playerMode = std::getenv("_INFERNUX_PLAYER_MODE");
@@ -77,17 +95,75 @@ void InxVkCoreModular::RegisterMeshUploadWork(FrameWorkOwner &owner)
         return facts;
     };
     source.advance = [this, &owner](bool, uint64_t token) {
+        auto batch = m_resourceManager.OpenUploadBatchScope(&owner, 1024 * 1024);
+        bool progressed = false;
+        constexpr size_t kMaxBatchedBlocksPerQuantum = 2048;
+        size_t appendedBlocks = 0;
+
+        const auto advanceEntry = [&](const SharedMeshKey &key, PendingSharedMeshBuffers &upload) {
+            bool entryProgressed = false;
+            for (const bool vertex : {true, false}) {
+                if (appendedBlocks >= kMaxBatchedBlocksPerQuantum)
+                    break;
+                if (progressed && owner.ServiceRemaining() <= 0)
+                    break;
+                const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
+                if (ticket->IsPending() || ticket->GetSubmittedBytes() == ticket->GetSize())
+                    continue;
+                const auto unit = vertex ? sizeof(float) : key.IndexBytes();
+                const auto bytes = m_resourceManager.PlanBufferUploadBlock(*ticket, owner, unit);
+                if (!bytes || !AppendMeshUploadBlock(key, upload, vertex, bytes, &owner))
+                    break;
+                m_lastMeshGpuToken = upload.token;
+                progressed = true;
+                entryProgressed = true;
+                ++appendedBlocks;
+            }
+            return entryProgressed;
+        };
+
         for (auto &[key, upload] : m_pendingSharedMeshBuffers) {
             if (upload.token != token)
                 continue;
-            m_lastMeshGpuToken = token;
-            const bool vertex = upload.vertexUpload->GetSubmittedBytes() != upload.vertexUpload->GetSize();
-            const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-            const auto unit = vertex ? sizeof(float) : key.IndexBytes();
-            const auto bytes = m_resourceManager.PlanBufferUploadBlock(*ticket, owner, unit);
-            return bytes && AppendMeshUploadBlock(key, upload, vertex, bytes, &owner);
+            if (!advanceEntry(key, upload))
+                return false;
+            break;
         }
-        return false;
+        if (!progressed)
+            return false;
+
+        if (appendedBlocks < kMaxBatchedBlocksPerQuantum && m_pendingSharedMeshBuffers.size() > 1 &&
+            owner.ServiceRemaining() > 0) {
+            using PendingPair = std::pair<const SharedMeshKey, PendingSharedMeshBuffers>;
+            std::vector<PendingPair *> candidates;
+            candidates.reserve(m_pendingSharedMeshBuffers.size() - 1);
+            for (auto &entry : m_pendingSharedMeshBuffers) {
+                auto &upload = entry.second;
+                if (upload.token == token)
+                    continue;
+                if (m_requiredMeshOnly && upload.requiredFrame != m_ensureFrameCounter)
+                    continue;
+                const bool hasRemaining =
+                    (!upload.vertexUpload->IsPending() &&
+                     upload.vertexUpload->GetSubmittedBytes() != upload.vertexUpload->GetSize()) ||
+                    (!upload.indexUpload->IsPending() &&
+                     upload.indexUpload->GetSubmittedBytes() != upload.indexUpload->GetSize());
+                if (hasRemaining)
+                    candidates.push_back(&entry);
+            }
+            std::sort(candidates.begin(), candidates.end(), [token](const PendingPair *lhs, const PendingPair *rhs) {
+                return std::pair(lhs->second.token <= token, lhs->second.token) <
+                       std::pair(rhs->second.token <= token, rhs->second.token);
+            });
+            for (PendingPair *candidate : candidates) {
+                if (appendedBlocks >= kMaxBatchedBlocksPerQuantum || owner.ServiceRemaining() <= 0)
+                    break;
+                if (!advanceEntry(candidate->first, candidate->second))
+                    break;
+            }
+        }
+        batch.Flush();
+        return progressed;
     };
     m_meshWorkSource = owner.AddSource(std::move(source));
 }
@@ -139,6 +215,17 @@ void InxVkCoreModular::PrepareSceneAssets(const std::vector<const DrawCall *> &d
     std::unordered_set<uint64_t> geometry;
     std::unordered_set<InxMaterial *> materials;
     auto *database = AssetRegistry::Instance().GetAssetDatabase();
+    if (!draws.empty() && m_frameWorkOwner && m_frameWorkOwner->IsActive() && !m_frameWorkOwner->IsLate() &&
+        !waitForMeshUploads) {
+        std::vector<const DrawCall *> geometryDraws;
+        geometryDraws.reserve(draws.size());
+        for (const auto *candidate : draws) {
+            if (candidate && candidate->meshVertices && candidate->meshIndices &&
+                geometry.insert(candidate->objectId).second)
+                geometryDraws.push_back(candidate);
+        }
+        (void)PrepareObjectBuffersPointersBatch(geometryDraws);
+    }
     for (const auto *candidate : draws) {
         const auto &draw = *candidate;
         if (draw.meshVertices && draw.meshIndices && geometry.insert(draw.objectId).second)
@@ -166,26 +253,30 @@ void InxVkCoreModular::PrepareSceneAssets(const std::vector<const DrawCall *> &d
         PumpPendingMeshUploads();
         VkDeviceSize remaining = rhi::UploadStagingPoolBytes;
         bool hasWork = false;
-        for (auto &[key, upload] : m_pendingSharedMeshBuffers) {
-            if (upload.requestedFrame != m_ensureFrameCounter)
-                continue;
-            hasWork = true;
-            for (const bool vertex : {true, false}) {
-                const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-                if (ticket->GetSubmittedBytes() == ticket->GetSize())
+        {
+            auto batch = m_resourceManager.OpenUploadBatchScope(nullptr, 1024 * 1024);
+            for (auto &[key, upload] : m_pendingSharedMeshBuffers) {
+                if (upload.requestedFrame != m_ensureFrameCounter)
                     continue;
-                if (ticket->IsPending())
-                    break;
-                const auto bytes = (std::min)(ticket->GetSize() - ticket->GetSubmittedBytes(),
-                                              VkDeviceSize{rhi::MaxPooledUploadStagingClass});
-                const auto staging = vk::VkResourceManager::GetUploadStagingBytes(bytes);
-                if (staging > remaining)
-                    break;
-                if (AppendMeshUploadBlock(key, upload, vertex, bytes, nullptr))
-                    remaining -= staging;
-                if (ticket->GetSubmittedBytes() != ticket->GetSize())
-                    break;
+                hasWork = true;
+                for (const bool vertex : {true, false}) {
+                    const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
+                    if (ticket->GetSubmittedBytes() == ticket->GetSize())
+                        continue;
+                    if (ticket->IsPending())
+                        break;
+                    const auto bytes = (std::min)(ticket->GetSize() - ticket->GetSubmittedBytes(),
+                                                  VkDeviceSize{rhi::MaxPooledUploadStagingClass});
+                    const auto staging = vk::VkResourceManager::GetUploadStagingBytes(bytes);
+                    if (staging > remaining)
+                        break;
+                    if (AppendMeshUploadBlock(key, upload, vertex, bytes, nullptr))
+                        remaining -= staging;
+                    if (ticket->GetSubmittedBytes() != ticket->GetSize())
+                        break;
+                }
             }
+            batch.Flush();
         }
         if (!hasWork)
             break;
@@ -205,32 +296,34 @@ void InxVkCoreModular::PumpPendingMeshUploads()
         return;
     // Pending uploads own CPU source storage until their accepted copies
     // finish. Count those internal owners separately from actual draw/world
-    // publications; two asset views can share one immutable geometry owner.
-    std::unordered_map<const void *, long> pendingOwners;
-    for (const auto &[key, upload] : m_pendingSharedMeshBuffers)
-        ++pendingOwners[upload.source.get()];
+    // publications only when a registry asset generation actually changed.
     auto &registry = AssetRegistry::Instance();
     for (auto pending = m_pendingSharedMeshBuffers.begin(); pending != m_pendingSharedMeshBuffers.end();) {
         const auto &key = pending->first;
-        const auto &source = pending->second.source;
-        auto &internalOwners = pendingOwners.at(source.get());
-        if (key.IsRegistryAsset() && key.runtimeVersion != registry.GetAssetVersion(key.assetGuid) &&
-            source.use_count() == internalOwners) {
-            --internalOwners;
-            m_assetMeshViewKeys.erase({key.assetGuid, key.runtimeVersion, key.geometryView});
-            // Accepted copies remain owned by VkResourceManager until their
-            // fences retire. Unsubmitted blocks no longer have a consumer.
-            pending = m_pendingSharedMeshBuffers.erase(pending);
-        } else {
-            ++pending;
+        if (key.IsRegistryAsset() && key.runtimeVersion != registry.GetAssetVersion(key.assetGuid)) {
+            const void *sourcePtr = pending->second.source.get();
+            long internalOwners = 0;
+            for (const auto &[otherKey, otherUpload] : m_pendingSharedMeshBuffers) {
+                (void)otherKey;
+                if (otherUpload.source.get() == sourcePtr)
+                    ++internalOwners;
+            }
+            if (pending->second.source.use_count() == internalOwners) {
+                m_assetMeshViewKeys.erase({key.assetGuid, key.runtimeVersion, key.geometryView});
+                // Accepted copies remain owned by VkResourceManager until their
+                // fences retire. Unsubmitted blocks no longer have a consumer.
+                pending = m_pendingSharedMeshBuffers.erase(pending);
+                continue;
+            }
         }
+        ++pending;
     }
     m_resourceManager.PollGpuUploads();
     bool publishedRuntimeMesh = false;
     for (auto pending = m_pendingSharedMeshBuffers.begin(); pending != m_pendingSharedMeshBuffers.end();) {
         const auto &key = pending->first;
-        const bool vertexReady = m_resourceManager.TryPublishBufferUpload(pending->second.vertexUpload);
-        const bool indexReady = m_resourceManager.TryPublishBufferUpload(pending->second.indexUpload);
+        const bool vertexReady = m_resourceManager.TryPublishBufferUpload(pending->second.vertexUpload, false);
+        const bool indexReady = m_resourceManager.TryPublishBufferUpload(pending->second.indexUpload, false);
         if (!vertexReady || !indexReady) {
             ++pending;
             continue;
@@ -501,10 +594,14 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
             !m_frameWorkOwner->IsLate() && !m_requiredMeshOnly && !m_frameWorkOwner->IsGpuForegroundBlocked() &&
             vertices.size() * sizeof(Vertex) + indices.size() * sharedKey.IndexBytes() <= maxViewUploadBytes &&
             !m_backend.GetFramePressure().recordingFrames) {
-            const RequiredMeshScope scope(m_requiredMeshOnly);
-            (void)m_frameWorkOwner->AdvanceDependency(m_meshWorkSource, [] { return FrameGpuAvailability::Ready; });
-            // Publication can insert multiple pairs and rehash the residency table.
-            sharedIt = m_sharedMeshBuffers.find(sharedKey);
+            if (m_deferViewMeshAdvance) {
+                m_deferredViewMeshAdvanceNeeded = true;
+            } else {
+                const RequiredMeshScope scope(m_requiredMeshOnly);
+                (void)m_frameWorkOwner->AdvanceDependency(m_meshWorkSource, [] { return FrameGpuAvailability::Ready; });
+                // Publication can insert multiple pairs and rehash the residency table.
+                sharedIt = m_sharedMeshBuffers.find(sharedKey);
+            }
         }
     }
     if (sharedIt == m_sharedMeshBuffers.end()) {
@@ -513,7 +610,7 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
             throw std::runtime_error("Mesh CPU geometry was released before its GPU generation became resident");
         // Render with the last complete pair while the requested revision is
         // private. A view with deferred geometry cannot reuse its bindings.
-        if (objectIt != m_perObjectBuffers.end()) {
+        if (objectIt != m_perObjectBuffers.end() && !m_deferredViewMeshAdvanceNeeded) {
             objectIt->second.ensuredOnFrame = m_ensureFrameCounter;
             if (objectIt->second.requestedGeometryReady) {
                 objectIt->second.requestedGeometryReady = false;
@@ -540,7 +637,8 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
     auto binding = m_perObjectBuffers.insert_or_assign(objectId, std::move(objectBuffers)).first;
     ++m_objectBufferRevision;
     sharedIt->second.lastUsedFrame = m_ensureFrameCounter;
-    (void)TrimMeshGpuBudget();
+    if (m_meshGpuResidentBytes > m_meshGpuBudgetBytes)
+        (void)TrimMeshGpuBudget();
     return requestedReady ? &binding->second : nullptr;
 }
 
@@ -579,6 +677,100 @@ bool InxVkCoreModular::PrepareObjectBuffers(const DrawCall &draw)
     ++m_objectBufferRevision;
     InvalidateDrawBufferCaches();
     return true;
+}
+
+bool InxVkCoreModular::PrepareObjectBuffersBatch(const std::vector<DrawCall> &draws)
+{
+    if (m_deferViewMeshAdvance) {
+        bool ready = true;
+        bool hasLastEnsured = false;
+        uint64_t lastEnsuredId = 0;
+        for (const auto &draw : draws) {
+            if ((hasLastEnsured && draw.objectId == lastEnsuredId) || !draw.meshVertices || !draw.meshIndices)
+                continue;
+            hasLastEnsured = true;
+            lastEnsuredId = draw.objectId;
+            ready &= PrepareObjectBuffers(draw);
+        }
+        return ready;
+    }
+
+    bool ready = true;
+    std::vector<const DrawCall *> deferred;
+    {
+        const DeferredViewMeshAdvanceScope deferScope(m_deferViewMeshAdvance, m_deferredViewMeshAdvanceNeeded);
+        bool hasLastEnsured = false;
+        uint64_t lastEnsuredId = 0;
+        for (const auto &draw : draws) {
+            if ((hasLastEnsured && draw.objectId == lastEnsuredId) || !draw.meshVertices || !draw.meshIndices)
+                continue;
+            hasLastEnsured = true;
+            lastEnsuredId = draw.objectId;
+            m_deferredViewMeshAdvanceNeeded = false;
+            const bool itemReady = PrepareObjectBuffers(draw);
+            if (!itemReady && m_deferredViewMeshAdvanceNeeded)
+                deferred.push_back(&draw);
+            else
+                ready &= itemReady;
+        }
+    }
+    if (!deferred.empty()) {
+        {
+            const RequiredMeshScope scope(m_requiredMeshOnly);
+            (void)m_frameWorkOwner->AdvanceDependency(m_meshWorkSource, [] { return FrameGpuAvailability::Ready; });
+        }
+        for (const DrawCall *draw : deferred)
+            ready &= PrepareObjectBuffers(*draw);
+    }
+    return ready;
+}
+
+bool InxVkCoreModular::PrepareObjectBuffersPointersBatch(const std::vector<const DrawCall *> &draws)
+{
+    if (m_deferViewMeshAdvance) {
+        bool ready = true;
+        bool hasLastEnsured = false;
+        uint64_t lastEnsuredId = 0;
+        for (const DrawCall *draw : draws) {
+            if (!draw || (hasLastEnsured && draw->objectId == lastEnsuredId) || !draw->meshVertices ||
+                !draw->meshIndices)
+                continue;
+            hasLastEnsured = true;
+            lastEnsuredId = draw->objectId;
+            ready &= PrepareObjectBuffers(*draw);
+        }
+        return ready;
+    }
+
+    bool ready = true;
+    std::vector<const DrawCall *> deferred;
+    {
+        const DeferredViewMeshAdvanceScope deferScope(m_deferViewMeshAdvance, m_deferredViewMeshAdvanceNeeded);
+        bool hasLastEnsured = false;
+        uint64_t lastEnsuredId = 0;
+        for (const DrawCall *draw : draws) {
+            if (!draw || (hasLastEnsured && draw->objectId == lastEnsuredId) || !draw->meshVertices ||
+                !draw->meshIndices)
+                continue;
+            hasLastEnsured = true;
+            lastEnsuredId = draw->objectId;
+            m_deferredViewMeshAdvanceNeeded = false;
+            const bool itemReady = PrepareObjectBuffers(*draw);
+            if (!itemReady && m_deferredViewMeshAdvanceNeeded)
+                deferred.push_back(draw);
+            else
+                ready &= itemReady;
+        }
+    }
+    if (!deferred.empty()) {
+        {
+            const RequiredMeshScope scope(m_requiredMeshOnly);
+            (void)m_frameWorkOwner->AdvanceDependency(m_meshWorkSource, [] { return FrameGpuAvailability::Ready; });
+        }
+        for (const DrawCall *draw : deferred)
+            ready &= PrepareObjectBuffers(*draw);
+    }
+    return ready;
 }
 
 void InxVkCoreModular::CaptureResidentPoseValues(const std::vector<std::shared_ptr<const RenderPoseValue>> &poseValues,
@@ -711,6 +903,8 @@ void InxVkCoreModular::RetireUnusedRuntimeMeshBuffers()
         else
             ++pending;
     }
+    if (m_dynamicObjectSharedMeshCount == 0)
+        return;
     // Losing a camera binding does not destroy its mesh. Keep completed
     // geometry in the existing budgeted LRU cache while the owning object
     // still exists in a prepared RenderWorld, and retire dynamic object
@@ -750,6 +944,7 @@ void InxVkCoreModular::RetireUnusedRuntimeMeshBuffers()
             ++entry;
             continue;
         }
+        --m_dynamicObjectSharedMeshCount;
         SharedMeshBuffers retired = std::move(entry->second);
         entry = m_sharedMeshBuffers.erase(entry);
         RetireSharedMeshBuffers(std::move(retired), false);
@@ -765,6 +960,8 @@ void InxVkCoreModular::InvalidateMeshCache(const std::string &meshGuid)
             ++entry;
             continue;
         }
+        if (entry->first.dynamicObjectId != 0)
+            --m_dynamicObjectSharedMeshCount;
         SharedMeshBuffers retired = std::move(entry->second);
         entry = m_sharedMeshBuffers.erase(entry);
         RetireSharedMeshBuffers(std::move(retired), false);
@@ -798,6 +995,8 @@ void InxVkCoreModular::PublishSharedMeshBuffers(const SharedMeshKey &key, Shared
 
     auto existing = m_sharedMeshBuffers.find(key);
     if (existing != m_sharedMeshBuffers.end()) {
+        if (existing->first.dynamicObjectId != 0)
+            --m_dynamicObjectSharedMeshCount;
         SharedMeshBuffers retired = std::move(existing->second);
         m_sharedMeshBuffers.erase(existing);
         RetireSharedMeshBuffers(std::move(retired), false);
@@ -809,6 +1008,8 @@ void InxVkCoreModular::PublishSharedMeshBuffers(const SharedMeshKey &key, Shared
     (void)inserted;
     if (!didInsert)
         throw std::logic_error("Shared mesh cache rejected a unique key");
+    if (key.dynamicObjectId != 0)
+        ++m_dynamicObjectSharedMeshCount;
     if (key.IsRegistryAsset()) {
         auto &registry = AssetRegistry::Instance();
         registry.MarkMeshGpuViewResident(key.assetGuid, key.runtimeVersion, key.geometryView);
@@ -821,12 +1022,19 @@ void InxVkCoreModular::PublishSharedMeshBuffers(const SharedMeshKey &key, Shared
     // Keep the latest complete generation across camera visibility changes.
     // Replacements retire old ownership; existing draws retain their leases
     // until the GPU completes, just as they do for ordinary budget eviction.
-    if (!key.assetGuid.empty() || key.dynamicObjectId != 0) {
+    // Asset mesh versions start at 1, so version 1 cannot supersede an older
+    // resident generation and does not need an O(N) residency table sweep.
+    const bool maySupersedeAsset = !key.assetGuid.empty() && key.runtimeVersion > 1;
+    const bool maySupersedeDynamic = key.assetGuid.empty() && key.dynamicObjectId != 0 && key.runtimeVersion > 0 &&
+                                     m_dynamicObjectSharedMeshCount > 1;
+    if (maySupersedeAsset || maySupersedeDynamic) {
         for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end();) {
             const bool sameSource = !key.assetGuid.empty() ? entry->first.assetGuid == key.assetGuid
                                                            : entry->first.assetGuid.empty() &&
                                                                  entry->first.dynamicObjectId == key.dynamicObjectId;
             if (sameSource && entry->first.runtimeVersion < key.runtimeVersion) {
+                if (entry->first.dynamicObjectId != 0)
+                    --m_dynamicObjectSharedMeshCount;
                 SharedMeshBuffers retired = std::move(entry->second);
                 entry = m_sharedMeshBuffers.erase(entry);
                 RetireSharedMeshBuffers(std::move(retired), false);
@@ -835,7 +1043,7 @@ void InxVkCoreModular::PublishSharedMeshBuffers(const SharedMeshKey &key, Shared
             }
         }
     }
-    if (!key.assetGuid.empty()) {
+    if (maySupersedeAsset) {
         for (auto entry = m_assetMeshViewKeys.begin(); entry != m_assetMeshViewKeys.end();) {
             if (entry->first.assetGuid == key.assetGuid && entry->first.runtimeVersion < key.runtimeVersion)
                 entry = m_assetMeshViewKeys.erase(entry);
@@ -977,6 +1185,8 @@ uint64_t InxVkCoreModular::EvictOldestMeshGpu()
     }
     if (candidate == m_sharedMeshBuffers.end())
         return 0;
+    if (candidate->first.dynamicObjectId != 0)
+        --m_dynamicObjectSharedMeshCount;
     SharedMeshBuffers retired = std::move(candidate->second);
     const uint64_t bytes = retired.residentBytes;
     m_sharedMeshBuffers.erase(candidate);
@@ -1011,6 +1221,8 @@ size_t InxVkCoreModular::TrimMeshGpuBudget()
         }
         if (candidate == m_sharedMeshBuffers.end())
             break;
+        if (candidate->first.dynamicObjectId != 0)
+            --m_dynamicObjectSharedMeshCount;
         SharedMeshBuffers retired = std::move(candidate->second);
         m_sharedMeshBuffers.erase(candidate);
         RetireSharedMeshBuffers(std::move(retired), true);

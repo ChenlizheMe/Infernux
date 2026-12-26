@@ -33,6 +33,7 @@ import sys
 import weakref
 from typing import Any, Dict, Optional, Type, TYPE_CHECKING
 
+from . import fields as _fields
 from .fields import FieldMetadata, FieldType
 from .component import InxComponent
 
@@ -440,8 +441,32 @@ class BuiltinComponent(InxComponent):
     _registers_active_instance = False
     _uses_component_data_store = False
 
-    # ---- Instance state (set by _bind_cpp) ----
+    # ---- Instance state / invariant defaults (overridden per instance by _bind_cpp) ----
     _cpp_component: Optional[Any] = None  # pybind11 C++ component reference
+    _reload_owner = None
+    _script_path: str = ""
+    _component_id: int = 0
+    _game_object = None
+    _game_object_ref = None
+    _native_handle = None
+    _native_scene = None
+    _bound_structure_version = None
+    _native_game_object_handle = None
+    _enabled: bool = True
+    _execution_order: int = 0
+    _has_started: bool = False
+    _awake_called: bool = False
+    _is_destroyed: bool = False
+    _component_name: str = "BuiltinComponent"
+    _script_guid: str = ""
+    _registered_go_id = None
+    _native_generation: int = 0
+    _coroutine_scheduler = None
+    _cds_slot = None
+    _cds_class_id = None
+    _cds_key = None
+    _cds_finalizer = None
+    _has_default_serialized_fields: bool = False
 
     # ---- Class-level registries ----
     _builtin_registry: Dict[str, Type["BuiltinComponent"]] = {}
@@ -456,6 +481,9 @@ class BuiltinComponent(InxComponent):
         # processes CppProperty descriptors (thanks to _is_cpp_property).
         super().__init_subclass__(**kwargs)
 
+        cls._component_name = cls.__name__
+        cls._script_guid = cls._asset_script_guid_ or cls._intrinsic_script_guid_
+        cls._has_default_serialized_fields = bool(_fields._default_fields(cls))
         cpp_name = getattr(cls, "_cpp_type_name", "")
         if cpp_name and cpp_name != BuiltinComponent._cpp_type_name:
             BuiltinComponent._builtin_registry[cpp_name] = cls
@@ -497,7 +525,9 @@ class BuiltinComponent(InxComponent):
             BuiltinComponent._wrapper_cache.pop(comp_id, None)
             existing._invalidate_native_binding()
 
-        wrapper = cls()
+        wrapper = cls.__new__(cls)
+        if cls._has_default_serialized_fields:
+            wrapper._init_serialized_fields()
         wrapper._bind_cpp(cpp_component, game_object)
         return wrapper
 

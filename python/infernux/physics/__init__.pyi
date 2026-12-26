@@ -67,6 +67,34 @@ class Physics:
     def sync_transforms() -> None: ...
 
     @staticmethod
+    def configure_rigidbody_batch(
+        objects: Sequence[Any],
+        local_positions: Any,
+        local_rotations: Any,
+        box_sizes: Any,
+        masses: Any,
+        drags: Any,
+        angular_drags: Any,
+        velocities: Any,
+        angular_velocities: Any,
+        names: Optional[Sequence[str]] = ...,
+        return_body_ids: bool = ...,
+    ) -> Any: ...
+
+    @staticmethod
+    def prepare_rigidbody_states_ids(
+        component_ids: npt.NDArray[np.uint64],
+        fields: Optional[Sequence[str]] = ...,
+    ) -> RigidbodyStateSelection: ...
+
+    @staticmethod
+    def get_rigidbody_states_ids(
+        component_ids: npt.NDArray[np.uint64],
+        out: Optional[dict[str, Any]] = ...,
+        fields: Optional[Sequence[str]] = ...,
+    ) -> dict[str, Any]: ...
+
+    @staticmethod
     def compute_penetration(collider_a: Any, position_a: Any, rotation_a: Any,
                             collider_b: Any, position_b: Any, rotation_b: Any) -> Optional[PenetrationResult]: ...
 

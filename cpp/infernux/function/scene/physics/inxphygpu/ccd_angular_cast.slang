@@ -36,31 +36,51 @@ float3 ccdAngularPointVelocity(CcdAngularTrajectory trajectory, float3 pivot, fl
 // The minimum signed support separation from linearized point trajectories,
 // less a bound on acceleration, is concave in the sample time. Its endpoints
 // certify the whole interval in the chosen co-rotating frame.
-float ccdAngularGapBound(ConvexGeometry first, ConvexGeometry second,
-                         CcdAngularTrajectory motionA, CcdAngularTrajectory motionB,
-                         float3 pivotA, float3 pivotB, float3 linearDifference, float3 frameSpin,
-                         float3 outward, float time, StructuredBuffer<uint4> geometryWords)
+float ccdAngularGapBoundPrecomputed(inout ConvexGeometry first, inout ConvexGeometry second,
+                                    CcdAngularTrajectory motionA, CcdAngularTrajectory motionB,
+                                    float3 pivotA, float3 pivotB, float3 difference, float diffLength,
+                                    float3 linearDifference, float translationSpeed,
+                                    float rawSpeedA, float rawSpeedB,
+                                    float3 frameSpin, float3 outward, float time,
+                                    StructuredBuffer<uint4> geometryWords)
 {
     const float3 angularA = motionA.angularRadius > 0.0 ? motionA.angular - frameSpin : float3(0.0);
     const float3 angularB = motionB.angularRadius > 0.0 ? motionB.angular - frameSpin : float3(0.0);
     const float3 axisA = outward + time * cross(outward, angularA);
     const float3 axisB = outward + time * cross(outward, angularB);
-    const float3 a = convexSupport(first, -normalize(axisA), geometryWords).point;
-    const float3 b = convexSupport(second, normalize(axisB), geometryWords).point;
-    const float3 difference = pivotA - pivotB;
-    const float frameSpeed = length(frameSpin), translationSpeed = length(linearDifference);
-    const float speedA = length(motionA.angular) + frameSpeed;
-    const float speedB = length(motionB.angular) + frameSpeed;
+    const ConvexSupportPoint supA = convexSupport(first, -normalize(axisA), geometryWords);
+    const ConvexSupportPoint supB = convexSupport(second, normalize(axisB), geometryWords);
+    first.cachedVertex = supA.cachedVertex;
+    second.cachedVertex = supB.cachedVertex;
+    const float3 a = supA.point;
+    const float3 b = supB.point;
+    const float frameSpeed = length(frameSpin);
+    const float speedA = rawSpeedA + frameSpeed;
+    const float speedB = rawSpeedB + frameSpeed;
     // In world space the support plane only sees acceleration along its normal.
     const float projectedSpeedA = frameSpeed == 0.0 ? length(cross(outward, angularA)) : speedA;
     const float projectedSpeedB = frameSpeed == 0.0 ? length(cross(outward, angularB)) : speedB;
     const float accelA = any(angularA != 0.0) ? projectedSpeedA * speedA * motionA.angularRadius : 0.0;
     const float accelB = any(angularB != 0.0) ? projectedSpeedB * speedB * motionB.angularRadius : 0.0;
     const float accelPivots = 2.0 * frameSpeed * translationSpeed +
-                              frameSpeed * frameSpeed * (length(difference) + translationSpeed * time);
+                              frameSpeed * frameSpeed * (diffLength + translationSpeed * time);
     const float3 drift = linearDifference - cross(frameSpin, difference);
     return dot(outward, difference + drift * time) + dot(axisA, a - pivotA) - dot(axisB, b - pivotB) -
            0.5 * (accelA + accelB + accelPivots) * time * time;
+}
+
+float ccdAngularGapBound(ConvexGeometry first, ConvexGeometry second,
+                         CcdAngularTrajectory motionA, CcdAngularTrajectory motionB,
+                         float3 pivotA, float3 pivotB, float3 linearDifference, float3 frameSpin,
+                         float3 outward, float time, StructuredBuffer<uint4> geometryWords)
+{
+    const float3 difference = pivotA - pivotB;
+    ConvexGeometry localA = first;
+    ConvexGeometry localB = second;
+    return ccdAngularGapBoundPrecomputed(localA, localB, motionA, motionB, pivotA, pivotB, difference,
+                                         length(difference), linearDifference, length(linearDifference),
+                                         length(motionA.angular), length(motionB.angular), frameSpin, outward,
+                                         time, geometryWords);
 }
 
 float3 ccdBoxEdge(CartesianFrame frame, float3 normal)
@@ -356,19 +376,33 @@ void castCcdAngularPair(CcdAngularTrajectory first, GeomModel firstGeometry, Col
                                      secondKind == GeomBox ? ccdBoxEdge(frameB, outward) : ccdHullEdge(distance, false);
                 edgeSpin = ccdEdgePlaneSpin(edgeA, edgeB, first.angular, second.angular);
             }
+            const float3 difference = pivotA - pivotB;
+            const float diffLength = length(difference);
+            const float translationSpeed = length(linearDifference);
+            float3 frameSpins[4];
+            uint frameCount = 1u;
+            frameSpins[0] = float3(0.0);
+            if (any(first.angular != 0.0))
+                frameSpins[frameCount++] = first.angular;
+            if (any(second.angular != 0.0) && any(second.angular != first.angular))
+                frameSpins[frameCount++] = second.angular;
+            if (any(edgeSpin != 0.0) && any(edgeSpin != first.angular) && any(edgeSpin != second.angular))
+                frameSpins[frameCount++] = edgeSpin;
             float skip = remaining;
-            for (uint attempt = 0u; attempt < 28u && skip > advance; ++attempt)
+            for (uint attempt = 0u; attempt < 28u && skip > advance && (time + skip > time); ++attempt)
             {
-                float endGap = -ConvexFarDistance;
-                for (uint frame = 0u; frame < 4u; ++frame)
+                bool certified = false;
+                for (uint frame = 0u; frame < frameCount; ++frame)
                 {
-                    const float3 frameSpin = frame == 0u ? float3(0.0) : frame == 1u ? first.angular :
-                                             frame == 2u ? second.angular : edgeSpin;
-                    if (frame == 0u || any(frameSpin != 0.0))
-                        endGap = max(endGap, ccdAngularGapBound(a, b, first, second, pivotA, pivotB, linearDifference,
-                                                               frameSpin, outward, skip, geometryWords));
+                    if (ccdAngularGapBoundPrecomputed(a, b, first, second, pivotA, pivotB, difference, diffLength,
+                                                      linearDifference, translationSpeed, speedA, speedB,
+                                                      frameSpins[frame], outward, skip, geometryWords) >= clearance)
+                    {
+                        certified = true;
+                        break;
+                    }
                 }
-                if (endGap >= clearance)
+                if (certified)
                 {
                     if (attempt == 0u)
                         return;
