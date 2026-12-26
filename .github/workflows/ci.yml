@@ -199,7 +199,7 @@ jobs:
         shell: pwsh
         run: |
           conda activate infernux
-          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
+          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -HostedRunner
 
       - name: Build Windows editor and native tests
         shell: pwsh
@@ -290,6 +290,11 @@ jobs:
             dist/releases/*/InfernuxHub-*-windows-x64-full.zip
             dist/releases/*/InfernuxHub-windows-x64-manifest.json
           if-no-files-found: error
+
+      - name: Unregister the job's software Vulkan driver
+        if: always() && env.INFERNUX_CI_REGISTERED_ICD != ''
+        shell: pwsh
+        run: ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -Cleanup
 
       - name: Upload Windows test evidence
         if: always()

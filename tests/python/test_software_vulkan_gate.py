@@ -54,7 +54,9 @@ def test_both_desktop_jobs_require_gpu_gate_and_upload_its_evidence():
         assert '--preset ' + preset in gate['run']
         assert '--output out/test-results/gpu-' + platform in gate['run']
         assert 'if' not in gate and not gate.get('continue-on-error', False)
-        assert steps.index(gate) < next(i for i, step in enumerate(steps) if 'Install complete' in step.get('name', ''))
+        install_preset = preset.removesuffix('-release') + '-install-wheel'
+        install = next(step for step in steps if f'--preset {install_preset}' in step.get('run', ''))
+        assert steps.index(gate) < steps.index(install)
         evidence = next(step for step in steps if
                         f'out/test-results/gpu-{platform}/' in step.get('with', {}).get('path', ''))
         assert evidence['if'] == 'always()'

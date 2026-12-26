@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: |
           conda activate infernux
-          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION
+          ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -HostedRunner
 
       - name: Build Windows Player runtime
         shell: pwsh
@@ -184,6 +184,11 @@ jobs:
             New-Item -ItemType Directory -Path out/test-results -Force | Out-Null
             $faults | Format-List | Out-String -Width 4096 | Tee-Object out/test-results/windows-player-faults.log
           }
+
+      - name: Unregister the job's software Vulkan driver
+        if: always() && env.INFERNUX_CI_REGISTERED_ICD != ''
+        shell: pwsh
+        run: ./tests/acceptance/use_windows_software_vulkan.ps1 -Version $env:VULKAN_SDK_VERSION -Cleanup
 
       - name: Upload Windows Player evidence
         if: always()
