@@ -2458,14 +2458,14 @@ class TestContinuousCollisionDetection:
             finally:
                 PublicPhysics.set_contact_impulse_stream_enabled(False)
 
-    @pytest.mark.parametrize("count", [14, 52])
+    @pytest.mark.parametrize("count", [14, 52, 72])
     def test_gpu_ccd_grows_for_secondary_impacts(self, scene, _physics_play, monkeypatch, count):
         monkeypatch.setattr(EngineConfig.get(), "physics_collision_steps", 1)
         scene._set_authoring_physics_backend(PhysicsBackend.GPU)
         runtime = _physics_play.start()
         with _physics_play.scope():
-            # Only the first ball requests CCD. The longer chain exceeds
-            # the former 48-impact limit without any repeated contact.
+            # Only the first ball requests CCD. Transfer through more than
+            # 48 impacts and across the 64-body compact search boundary.
             diameter, gap = 0.2, 0.12
             bodies = []
             for i in range(count):

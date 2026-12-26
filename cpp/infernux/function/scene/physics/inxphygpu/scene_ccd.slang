@@ -578,12 +578,22 @@ struct CcdCandidateCursor
     uint bounced, geometry, geometryEnd;
 };
 
-uint nextCcdCandidate(inout CcdCandidateCursor cursor, uint body, uint geometryCount,
-                      uint rayBase, uint4 bvh, uint nodeCount, uint boundsBase,
-                      uint bouncedCount, float3 low, float3 high)
+// Co-moving bodies have zero relative travel in a linear cast. Reject them
+// before enumerating their shapes. Angular casts still need the full trajectory.
+uint nextCcdCandidate<let Angular : bool>(inout CcdCandidateCursor cursor, uint body, uint geometryCount,
+                                         uint base, float3 velocity, uint rayBase, uint4 bvh, uint nodeCount,
+                                         uint boundsBase, uint bouncedCount, float3 low, float3 high)
 {
     if (bouncedCount > CcdMaxBouncedBodies)
-        return cursor.plane < geometryCount ? cursor.plane++ : NoIndex;
+    {
+        while (cursor.plane < geometryCount)
+        {
+            const uint target = cursor.plane++;
+            if (Angular || any(ccdMotion[base + ccdGeoms[target].indices.x].linear.xyz != velocity))
+                return target;
+        }
+        return NoIndex;
+    }
     if (cursor.plane < bvh.w)
         return rayIndexAt(ccdTable, rayBase + bvh.z, cursor.plane++);
     if (cursor.leaf < cursor.leafEnd)
@@ -608,7 +618,7 @@ uint nextCcdCandidate(inout CcdCandidateCursor cursor, uint body, uint geometryC
     while (cursor.geometry == cursor.geometryEnd && cursor.bounced < bouncedCount)
     {
         const uint candidate = ccdBouncedBodies[cursor.bounced++];
-        if (candidate == body)
+        if (candidate == body || (!Angular && all(ccdMotion[base + candidate].linear.xyz == velocity)))
             continue;
         const uint span = 1u + 2u * candidate;
         cursor.geometry = ccdSweepAt(span);
@@ -640,17 +650,18 @@ ShapeCastHit earliestLaneImpact<let Angular : bool>(uint world, uint lane, float
     uint spanStart = 0u;
     while (true)
     {
-        if (srcIdx >= spanSize)
+        // Keep empty and already-consumed spans out of the expensive cast loop.
+        // Each lane advances to its next geometry before the wave starts a new search.
+        while (srcIdx >= spanSize && !scanAll && span < bouncedCount)
         {
-            if (scanAll || span == bouncedCount)
-                break;
             srcIdx -= spanSize;
             const uint body = ccdBouncedBodies[span++];
             const uint offset = 1u + 2u * body;
             spanStart = ccdSweepAt(offset);
             spanSize = ccdBodyRow(body).z == 0u ? ccdSweepAt(offset + 1u) - spanStart : 0u;
-            continue;
         }
+        if (srcIdx >= spanSize)
+            break;
         uint first = spanStart + srcIdx;
         if (!scanAll && span == 0u)
             first = ccdSweepAt(sourceOffset + srcIdx);
@@ -699,8 +710,8 @@ ShapeCastHit earliestLaneImpact<let Angular : bool>(uint world, uint lane, float
                 Angular ? (padExtent + float3(min(2.0, angSpeedA * maxTime) * trajectory.angularRadius)) : padExtent;
             const float3 qLow = sweepCenter - dynExtent + min(float3(0.0), qDisp);
             const float3 qHigh = sweepCenter + dynExtent + max(float3(0.0), qDisp);
-            const uint second = nextCcdCandidate(candidates, a, size.layout.x, rayBase, bvhHeader, nodeCount,
-                                                 boundsBase, bouncedCount, qLow, qHigh);
+            const uint second = nextCcdCandidate<Angular>(candidates, a, size.layout.x, base, sweepVelocity,
+                rayBase, bvhHeader, nodeCount, boundsBase, bouncedCount, qLow, qHigh);
             if (second == NoIndex)
                 break;
             if (testCcdCandidate<Angular>(world, base, settings, duration, first,

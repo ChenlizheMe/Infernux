@@ -149,6 +149,11 @@ resolve readback in `infernux.render_graph_queue_replay`, the packaged Windows
 Player smoke test, GPU continuous collision tests and the mixed-precision
 and indexed-loss cases in `tests/python/test_nn_static_operators.py`.
 
+The GPU CCD chain in `test_integration_physics.py` checks momentum transfer from a
+single continuous source through initially discrete bodies, including a chain of
+72 balls. Run `TestContinuousCollisionDetection` on software Vulkan as well as
+hardware when changing how sweep sources or candidates are enumerated.
+
 The mesh domain audits check that an incompatible material shows the error
 surface on first use and retains its last valid rendering after an edit.
 The deformation audits compare all 15 combinations of pipeline, sample count
