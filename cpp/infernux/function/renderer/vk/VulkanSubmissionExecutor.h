@@ -88,6 +88,10 @@ class VulkanSubmissionExecutor
     /// after the frame completion fence has signaled.
     INFERNUX_VULKAN_BACKEND_API void CompleteFrame(uint32_t frameSlot) noexcept;
 
+    /// Return completed recording storage during a resource drain. Keep
+    /// command buffer handles and all slots that are still executing intact.
+    INFERNUX_VULKAN_BACKEND_API void ReleaseIdleCommandStorage();
+
     /// Actual retained page capacities across slots and roles. Observation
     /// neither collects completion nor resets or releases cached storage.
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API uint64_t GetRetainedUploadBytes() const noexcept;

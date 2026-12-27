@@ -1012,6 +1012,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         const bool uncappedRetirementBacklog =
             !pace && !explicitDelta && (pendingRetired > 4096 || retiredDescriptorSets > 4096);
         if (emptyAuthoringTransition || uncappedRetirementBacklog) {
+            // The final draw packet can still own its materials, so no descriptors
+            // need have entered retirement yet. Track the last pre-empty epoch
+            // once, without chasing the new empty frames on subsequent polls.
+            if (isEmptyAuthoring && m_pendingEmptyWorldDrain && previousCompletionEpoch != rhi::InvalidSubmissionSerial)
+                m_vkCore->GetRetirementQueue().RetireAfter(previousCompletionEpoch, [] {});
             m_vkCore->DrainRetiredGpuResources(explicitDelta ? 0 : 25'000'000);
             if (isEmptyAuthoring)
                 m_pendingEmptyWorldDrain = false;

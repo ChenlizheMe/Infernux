@@ -534,9 +534,6 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.pendingReadbackBytes = transferStats.pendingReadbackBytes;
     snapshot.pendingReadbackCount = transferStats.pendingReadbackCount;
     snapshot.pendingGpuTransferCount = transferStats.pendingGpuTransferCount;
-    const auto &manager = SceneManager::Instance();
-    snapshot.emptyWorldDrainPending =
-        m_pendingEmptyWorldDrain && manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive();
     snapshot.uploadTimelineEnabled = transferStats.uploadTimelineEnabled;
     snapshot.timelineUploadPublicationCount = transferStats.timelineUploadPublicationCount;
     snapshot.deviceWaitIdleCount = m_vkCore->GetDeviceWaitIdleCount();
@@ -561,6 +558,13 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.materialDescriptorSetCount = materialResidency.descriptorSetCount;
     snapshot.pendingMaterialTextureDescriptorSetCount = materialResidency.pendingTextureDescriptorSetCount;
     snapshot.retiredMaterialDescriptorSetCount = materialResidency.retiredDescriptorSetCount;
+    // A bounded drain (or a nonblocking explicit Tick) may return with
+    // the previous scene's frame, or its descriptor retirements, in flight.
+    const auto &manager = SceneManager::Instance();
+    snapshot.emptyWorldDrainPending =
+        manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive() &&
+        (m_pendingEmptyWorldDrain || m_vkCore->GetRetirementQueue().PendingCount() != 0 ||
+         snapshot.retiredMaterialDescriptorSetCount != 0);
     snapshot.materialDescriptorPoolCount = materialResidency.descriptorPoolCount;
     snapshot.materialPipelineCount = materialResidency.pipelineCount;
     snapshot.runtimeMeshEntryCount = m_vkCore->Residency().GetRuntimeMeshGpuEntryCount();

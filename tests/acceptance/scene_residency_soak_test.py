@@ -207,8 +207,13 @@ def main() -> int:
                     # The fixture has no Game camera. Exercise a real Scene
                     # draw before Play can hide that view. Owner callbacks
                     # alone can run through entire cycles during cold setup.
-                    execution = engine.renderer_frame_snapshot["scene_render_graph_execution_count"]
+                    frame = engine.renderer_frame_snapshot
+                    execution = frame["scene_render_graph_execution_count"]
                     if not execution or execution == state["last_execution"]:
+                        return
+                    state["last_execution"] = execution
+                    if (not frame["scene_draw_call_count"] or engine.pending_mesh_gpu_upload_count
+                            or engine.pending_texture_gpu_upload_count):
                         return
                     assert play_mode.enter_play_mode()
                     state["settle_frames"] = 3
@@ -276,6 +281,10 @@ def main() -> int:
                 # A busy frame slot still pumps the post-draw callback. No
                 # descriptors have entered retirement yet on that path.
                 drain_pending = residency["empty_world_drain_pending"]
+                if retired and not drain_pending:
+                    raise AssertionError(
+                        f"cycle {state['cycle']}: empty World reported drained with {retired} retiring descriptors"
+                    )
                 if drain_pending:
                     state["skipped_drains"] += 1
                 if drain_pending or retired:
@@ -356,7 +365,10 @@ def main() -> int:
                     engine.exit()
 
             engine.set_post_draw_callback(post_draw)
-            engine.run()
+            try:
+                engine.run()
+            finally:
+                engine.set_post_draw_callback(None)
             if callback_failures:
                 raise callback_failures[0]
 

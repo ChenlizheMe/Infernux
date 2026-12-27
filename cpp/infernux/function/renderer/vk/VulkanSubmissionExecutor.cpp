@@ -632,6 +632,26 @@ VulkanCommandUploads &VulkanSubmissionExecutor::CommandUploads(uint32_t frameSlo
     return *m_frames[frameSlot].roles[RoleIndex(role)].uploads;
 }
 
+void VulkanSubmissionExecutor::ReleaseIdleCommandStorage()
+{
+    // The pool ring amortizes command allocation across ordinary frames.
+    // After unloading a world, its high-water storage can otherwise stay
+    // resident in every slice even after all scene resources are gone.
+    for (auto &frame : m_frames) {
+        if (!frame.submittedTickets.empty())
+            continue;
+        for (auto &role : frame.roles) {
+            for (auto &slice : role.slices) {
+                if (slice.buffers.empty())
+                    continue;
+                if (vkResetCommandPool(m_device, slice.pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != VK_SUCCESS)
+                    throw std::runtime_error("Vulkan failed to release idle frame command storage");
+                slice.cursor = 0;
+            }
+        }
+    }
+}
+
 void VulkanSubmissionExecutor::CompleteFrame(uint32_t frameSlot) noexcept
 {
     if (!m_queues || frameSlot >= m_frames.size())

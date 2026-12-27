@@ -1138,6 +1138,7 @@ void InxVkCoreModular::DrainRetiredGpuResources(uint64_t timeoutNanoseconds)
     }
     CollectUnusedMaterialTextureOwners();
     CollectRetiredGpuResources();
+    m_submissionExecutor.ReleaseIdleCommandStorage();
     if (m_materialPipelineManagerInitialized)
         m_materialPipelineManager.GetDescriptorManager().FlushPooledUboBuffers();
 }
