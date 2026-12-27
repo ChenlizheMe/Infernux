@@ -205,11 +205,11 @@ class RenderWorldFrame final
 
     [[nodiscard]] bool OwnsUI(const std::shared_ptr<const RenderWorldFrame> &source) const noexcept
     {
-        return source.get() == this || m_sourceFrame == source;
+        return source.get() == this || (m_sourceFrame && m_sourceFrame->OwnsUI(source));
     }
     [[nodiscard]] bool IsSharedSceneView() const noexcept
     {
-        return static_cast<bool>(m_sourceFrame);
+        return m_sourceFrame && m_primaryView.editorView;
     }
 
     [[nodiscard]] const PausedAuthorProvenance &PausedAuthor() const noexcept
@@ -324,8 +324,9 @@ class RenderWorldFrame final
     friend class SceneRenderExtractor;
     friend class SceneRenderBridge;
 
-    // A Scene camera changes its view without copying a completed World's
-    // geometry or replacing the device-pose/storage owners of that value.
+    // A paused view can share a completed World, and a Scene camera can
+    // in turn share that view. Both retain the original pose and UI owners.
+    static std::shared_ptr<RenderWorldFrame> ShareSource(const std::shared_ptr<const RenderWorldFrame> &source);
     std::shared_ptr<const RenderWorldFrame> m_sourceFrame;
     // Non-physics render frames share immutable proxies and DrawCalls from the
     // latest geometry-producing frame instead of rescanning recycled pool slots.

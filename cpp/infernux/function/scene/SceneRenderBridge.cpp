@@ -12,6 +12,24 @@
 namespace infernux
 {
 
+std::shared_ptr<RenderWorldFrame> RenderWorldFrame::ShareSource(const std::shared_ptr<const RenderWorldFrame> &source)
+{
+    auto frame = std::make_shared<RenderWorldFrame>();
+    frame->m_sourceFrame = source;
+    frame->m_worldId = source->WorldId();
+    frame->m_completedWorldFrame = source->CompletedWorldFrame();
+    frame->m_pausedAuthor = source->PausedAuthor();
+    frame->m_simulationEpoch = source->SimulationEpoch();
+    frame->m_activeSceneId = source->ActiveSceneId();
+    frame->m_activeSceneRevision = source->ActiveSceneRevision();
+    frame->m_structuralRevision = source->StructuralRevision();
+    frame->m_transformRevision = source->TransformRevision();
+    frame->m_contentRevision = source->ContentRevision();
+    frame->m_poseRevision = source->PoseRevision();
+    frame->m_frameRevision = source->FrameRevision();
+    return frame;
+}
+
 bool RenderWorldPublication::Participates(uint64_t cameraId) const
 {
     return plans.at(cameraId)->state == RenderViewPlanState::Submitted;
@@ -157,12 +175,36 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
     const auto epoch = world.simulation.simulationEpoch;
     try {
         auto &pending = state->pausedPending;
+        auto &manager = SceneManager::Instance();
+        const auto base = std::atomic_load_explicit(&state->completed, std::memory_order_acquire);
+        const bool frozen = manager.HasPendingFixedStep();
         if (pending &&
             (pending->world->PausedAuthor().revision != serial || pending->world->SimulationEpoch() != epoch ||
-             pending->renderPolicyRevision != renderPolicyRevision))
+             pending->renderPolicyRevision != renderPolicyRevision || frozen != bool(pending->world->m_sourceFrame)))
             pending.reset();
-        if (!pending) {
-            auto &manager = SceneManager::Instance();
+        if (frozen && (!base || base->world->SimulationEpoch() != epoch))
+            return false;
+        if (!pending && frozen) {
+            // Re-capture the graph against the last complete cameras, poses
+            // and UI. A live extraction could expose a partially applied Fixed.
+            auto frame = RenderWorldFrame::ShareSource(base->world);
+            frame->m_completedWorldFrame = 0;
+            frame->m_pausedAuthor = {serial, base->world->CompletedWorldFrame()};
+            frame->m_views = base->world->Views();
+            frame->m_viewIndices = base->world->m_viewIndices;
+            frame->m_primaryView = base->world->PrimaryView();
+            const auto markPaused = [&](RenderViewData &view) {
+                view.completedWorldFrame = 0;
+                view.pausedAuthor = frame->m_pausedAuthor;
+            };
+            markPaused(frame->m_primaryView);
+            for (auto &view : frame->m_views)
+                markPaused(view);
+            pending = std::make_shared<RenderWorldPublication>();
+            pending->world = std::move(frame);
+            pending->screenConfig = base->screenConfig;
+            pending->renderPolicyRevision = renderPolicyRevision;
+        } else if (!pending) {
             std::vector<Transform *> transforms, localTransforms;
             manager.CollectPresentationWorldTransforms(transforms);
             manager.CollectPendingSkeletonTransforms(localTransforms);
@@ -188,7 +230,6 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
                 const PhysicsPresentationPoseReadScope preparedReads;
                 manager.PublishSkeletonPoses();
             }
-            const auto base = std::atomic_load_explicit(&state->completed, std::memory_order_acquire);
             PausedAuthorProvenance provenance;
             provenance.revision = serial;
             provenance.baseCompletedWorldFrame = base ? base->world->CompletedWorldFrame() : 0;
@@ -198,7 +239,7 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
             pending->screenConfig = screenConfig;
             pending->renderPolicyRevision = renderPolicyRevision;
         }
-        if (!capture(*pending, nullptr))
+        if (!capture(*pending, frozen ? base.get() : nullptr))
             return false;
         if (world.handle->destroyRequested || world.simulation.simulationEpoch != epoch ||
             world.pausedAuthor.requested != serial) {
@@ -380,20 +421,7 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
         const auto &source = m_preparedEditorPublication;
         const Camera *camera = GetEditorCamera();
         if (source && camera) {
-            const auto &world = source->world;
-            auto frame = std::make_shared<RenderWorldFrame>();
-            frame->m_sourceFrame = world;
-            frame->m_worldId = world->WorldId();
-            frame->m_completedWorldFrame = world->CompletedWorldFrame();
-            frame->m_pausedAuthor = world->PausedAuthor();
-            frame->m_simulationEpoch = world->SimulationEpoch();
-            frame->m_activeSceneId = world->ActiveSceneId();
-            frame->m_activeSceneRevision = world->ActiveSceneRevision();
-            frame->m_structuralRevision = world->StructuralRevision();
-            frame->m_transformRevision = world->TransformRevision();
-            frame->m_contentRevision = world->ContentRevision();
-            frame->m_poseRevision = world->PoseRevision();
-            frame->m_frameRevision = world->FrameRevision();
+            auto frame = RenderWorldFrame::ShareSource(source->world);
             auto view = SceneRenderExtractor::CaptureCameraView(*camera);
             view.worldId = frame->m_worldId;
             view.completedWorldFrame = frame->m_completedWorldFrame;

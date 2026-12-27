@@ -15,7 +15,7 @@ class RenderPipelineCallback;
 struct RenderWorldPublication;
 class FullscreenPipeline;
 class FullscreenPipelineCache;
-class FullscreenProgram;
+struct FullscreenProgram;
 class RhiScreenUIRenderer;
 struct FullscreenParameters;
 struct FullscreenViewResources;

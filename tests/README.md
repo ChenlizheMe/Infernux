@@ -154,6 +154,11 @@ recycling a frame that previously owned older material values and temporarily
 borrowed another frame's geometry. The neutral host regression in
 `infernux.rhi_render_host` cycles through the graphics slots and checks the
 accepted ticket, completion receipt and lifetime of the submitted resources.
+It also pauses at both integration and publication, changes a live camera
+and recaptures the view plans. The paused display must retain the last
+completed camera and UI without publishing the unfinished physics step.
+`infernux.presentation_sequence_gpu` checks the visible change from blue to
+red during Pause, stationary physics and normal progress after Resume.
 
 `infernux.gpu_upload` services previews on every owner callback but counts
 only Scene graph executions toward its 240-frame bound. It checks the bound

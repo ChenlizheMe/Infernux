@@ -5,20 +5,21 @@
 /// neutral Player host and exercises its lifecycle. This is the regression guard
 /// for "the engine asks RHI for backends and hosts, never a concrete API".
 
-#include <function/renderer/host/NeutralRenderHost.h>
-#include <function/renderer/host/PlayerRenderRuntime.h>
 #include <function/renderer/FullscreenRenderer.h>
 #include <function/renderer/RenderGraphDescription.h>
 #include <function/renderer/RhiSceneRenderer.h>
 #include <function/renderer/ScriptableRenderContext.h>
+#include <function/renderer/host/NeutralRenderHost.h>
+#include <function/renderer/host/PlayerRenderRuntime.h>
 #include <function/renderer/rhi/RhiBackend.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <function/scene/Camera.h>
 #include <function/scene/GameObject.h>
+#include <function/scene/RuntimeWorld.h>
 #include <function/scene/Scene.h>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
-#include <function/scene/RuntimeWorld.h>
+#include <function/scene/Transform.h>
 
 #include <core/threading/JobSystem.h>
 #include <function/renderer/rhi/RhiRenderHost.h>
@@ -47,13 +48,17 @@ void Require(bool condition, const char *message)
 class TestUISnapshot final : public CompletedUISnapshot
 {
   public:
-    explicit TestUISnapshot(std::shared_ptr<const RenderWorldFrame> world) : CompletedUISnapshot(std::move(world)) {}
+    explicit TestUISnapshot(std::shared_ptr<const RenderWorldFrame> world) : CompletedUISnapshot(std::move(world))
+    {
+    }
 };
 
 class ShimPipeline final : public RenderPipelineCallback
 {
   public:
-    explicit ShimPipeline(std::shared_ptr<const RenderWorldFrame> world) : m_world(std::move(world)) {}
+    explicit ShimPipeline(std::shared_ptr<const RenderWorldFrame> world) : m_world(std::move(world))
+    {
+    }
     void SetWorld(std::shared_ptr<const RenderWorldFrame> world)
     {
         m_world = std::move(world);
@@ -309,13 +314,12 @@ void Run()
                     "bridge could not publish a runtime frame through shared capture");
             published = SceneRenderBridge::Instance().AcquireLatestDisplayPublication(runtimeWorld.id);
         }
-        Require(published != nullptr && !published->plans.empty(),
-                "bridge published no runtime frame with view plans");
+        Require(published != nullptr && !published->plans.empty(), "bridge published no runtime frame with view plans");
 
         std::size_t sceneHookCount = 0;
-        runtime->SetSceneRecordHook(
-            [&](const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &, const rhi::RasterPassDescription &,
-                const MaterialPassPipelineDescriptor &, const rhi::TextureResource *) { ++sceneHookCount; });
+        runtime->SetSceneRecordHook([&](const rhi::GraphicsCommandEncoder &, const GraphCommandDesc &,
+                                        const rhi::RasterPassDescription &, const MaterialPassPipelineDescriptor &,
+                                        const rhi::TextureResource *) { ++sceneHookCount; });
         Require(runtime->SubmitFrame(capturedPublication, nullptr),
                 "runtime could not submit scene views captured through the shared context");
         Require(runtime->WaitFrame(), "real scene view did not complete");
@@ -372,6 +376,47 @@ void Run()
         Require(runtime->RunPublishedFrame(runtimeWorld.id, capturePipeline),
                 "runtime could not run a frame after resizing");
 
+        // Pin both sides of the solver boundary here. The windowed test can
+        // land on either side depending on how fast the device completes.
+        {
+            WorldExecutionScope scope(&runtimeWorld);
+            auto &bridge = SceneRenderBridge::Instance();
+            sceneManager.SetRuntimeFramePublicationCallbacks({}, {}, [&](RuntimeWorld &world) {
+                return bridge.PublishPausedAuthorPresentation(
+                    world,
+                    [&](RenderWorldPublication &display, const RenderWorldPublication *retained) {
+                        Require(retained == published.get(), "pending Fixed lost its completed view owner");
+                        return runtime->CaptureFrame(display, retained, capturePipeline);
+                    },
+                    0, std::nullopt, capturePipeline);
+            });
+            sceneManager.Pause();
+            const auto &source = published->world->Views().front();
+            const auto fixed = runtimeWorld.simulation.publishedFixedStepIndex;
+            for (auto phase : {RuntimeWorld::FixedPhase::Integration, RuntimeWorld::FixedPhase::Publication}) {
+                runtimeWorld.simulation.fixedPhase = phase;
+                cameraObject->GetTransform()->SetPosition(source.position + glm::vec3(4, 0, 0));
+                sceneManager.RequestPausedAuthorPresentation();
+                const auto serial = runtimeWorld.pausedAuthor.requested;
+                sceneManager.Update(0.0f);
+                const auto display = bridge.AcquireLatestDisplayPublication(runtimeWorld.id);
+                Require(display && display != published && display->world->IsPausedAuthorPresentation() &&
+                            display->world->PausedAuthor().revision == serial && !runtimeWorld.pausedAuthor.Pending(),
+                        "paused view edit waited for the next simulation step");
+                const auto *view = display->world->FindView(source.cameraId);
+                Require(view && view->pausedAuthor.revision == serial && !view->completedWorldFrame &&
+                            view->position == source.position && display->worldUI == published->worldUI &&
+                            !display->world->IsSharedSceneView(),
+                        "paused view exposed a live camera or lost the completed UI");
+                Require(runtimeWorld.simulation.fixedPhase == phase &&
+                            runtimeWorld.simulation.publishedFixedStepIndex == fixed &&
+                            bridge.AcquireLatestRuntimePublication(runtimeWorld.id) == published,
+                        "display edit published a partial Fixed or replaced the completed game frame");
+            }
+            runtimeWorld.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+            sceneManager.SetRuntimeFramePublicationCallbacks({}, {});
+        }
+
         runtime.reset();
         host.reset();
         backend->ReleaseSurface();
@@ -403,5 +448,3 @@ int main()
         return 1;
     }
 }
-
-

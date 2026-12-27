@@ -683,11 +683,16 @@ bool SceneManager::ServicePausedAuthorPresentation()
     auto &world = CurrentWorld();
     if (!world.pausedAuthor.Pending())
         return true;
-    auto &physics = PhysicsWorld::Instance();
-    if (!CanContinueRuntimeFrame() || !physics.ServicePausedAuthorPresentation())
+    if (!CanContinueRuntimeFrame())
         return false;
-    if (physics.IsFixedPublicationHeld(*world.physics))
-        return true; // Resume the held Fixed before consuming this author request.
+    if (HasPendingFixedStep()) {
+        // Pause may bisect a Fixed. Only the sealed display is safe to
+        // re-plan then. Resume/Step must first finish the admitted Fixed.
+        if (!world.simulation.isPaused || world.simulation.pausedStepPending)
+            return true;
+    } else if (!PhysicsWorld::Instance().ServicePausedAuthorPresentation()) {
+        return false;
+    }
     const auto serial = world.pausedAuthor.requested;
     const auto epoch = world.simulation.simulationEpoch;
     const auto publish = m_pausedAuthorPublication;
